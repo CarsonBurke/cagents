@@ -5713,6 +5713,7 @@ fn a_deferred_local_open_waits_only_for_a_dialog_or_a_save() {
             created_at_unix_ms: None,
         },
         warnings: Vec::new(),
+        resumes: None,
     };
     // The one open `task` releases.
     let released = |task: Task<Message>| {

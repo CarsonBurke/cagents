@@ -208,7 +208,10 @@ impl Cagents {
             return;
         };
         for worktree in &project.worktrees {
-            if let Some(branch) = &worktree.branch {
+            if worktree.detached {
+                // The branch it was on before is no longer its own.
+                self.channel_ui.known_branches.remove(&worktree.path);
+            } else if let Some(branch) = &worktree.branch {
                 let branch = branch.strip_prefix("refs/heads/").unwrap_or(branch);
                 self.channel_ui
                     .known_branches
@@ -334,11 +337,11 @@ impl Cagents {
                     return self.recreate_device_worktree(missing);
                 }
                 // A folder deleted without Git still names its branch in
-                // Git's records; one Git removed does not, and then the
-                // dialog asks for it rather than guess.
-                let branch = missing.branch.or_else(|| {
+                // Git's records, which know better than the last listing.
+                // Without either, the dialog asks for it rather than guess.
+                let branch =
                     cagents::workspace_model::checkout_branch(&missing.repository, &missing.path)
-                });
+                        .or(missing.branch);
                 self.open_worktree_dialog(
                     missing.project_id,
                     missing.repository,

@@ -223,6 +223,12 @@ impl Cagents {
         self.any_modal_matching(|layer| layer != ModalLayer::TerminalClose)
     }
 
+    /// Whether a dialog other than the conversation picker is open: one that
+    /// what was chosen in the picker must not open over.
+    pub(super) fn modal_beside_resume_is_open(&self) -> bool {
+        self.any_modal_matching(|layer| layer != ModalLayer::Resume)
+    }
+
     pub(super) fn other_modal_is_open(&self) -> bool {
         self.any_modal_matching(|layer| layer != ModalLayer::UpdateConfirmation)
     }

@@ -240,7 +240,7 @@ impl Runtime {
                     }
                     Some(reason) => match chat::ReadOnlyReason::from(reason) {
                         chat::ReadOnlyReason::FolderMissing(folder) => format!(
-                            "This chat ran in {}, which no longer exists. If that was a project's worktree, Resume chat can make it again.",
+                            "This chat ran in {}, which no longer exists. If that was a project's worktree, Resume chat can make it again. Otherwise put the folder back first.",
                             folder.display()
                         ),
                         chat::ReadOnlyReason::Other(words) => words,
@@ -644,7 +644,7 @@ impl Runtime {
             .primary?;
         if press == Press::ResumeSaved && missing_folder(&self.snapshot).is_some() {
             return Some(format!(
-                "Press {label} above to bring back the folder this chat ran in, then {then}."
+                "Bring back the folder this chat ran in, press {label} above, then {then}."
             ));
         }
         Some(match self.offer_waits_for() {

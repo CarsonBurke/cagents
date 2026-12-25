@@ -475,6 +475,8 @@ struct ProjectEntry {
     path: PathBuf,
     kind: ProjectEntryKind,
     held_registry: Option<uuid::Uuid>,
+    /// The chat a created worktree was made again for.
+    resumes: Option<Box<resume_ui::ReturningChat>>,
 }
 
 struct ProjectDiscovery {
@@ -1399,7 +1401,7 @@ impl Cagents {
             });
         }
         if entry.kind == ProjectEntryKind::CreatedWorktree {
-            return self.enter_created_worktree(entry.path);
+            return self.enter_created_worktree(entry.path, entry.resumes);
         }
         self.open_chosen_project(entry.path)
     }
@@ -1410,11 +1412,12 @@ impl Cagents {
         project_id: ProjectId,
         path: PathBuf,
         warnings: &[crate::process::ProcessFailure],
+        resumes: Option<Box<resume_ui::ReturningChat>>,
     ) -> Task<Message> {
         self.status = Some(worktree_operations::created_worktree_notice(
             &path, warnings,
         ));
-        self.enter_device_worktree(project_id, path, ProjectEntryKind::CreatedWorktree)
+        self.enter_device_worktree(project_id, path, ProjectEntryKind::CreatedWorktree, resumes)
     }
 
     /// Opens a pull request's existing checkout on the device, reading the
@@ -1431,17 +1434,18 @@ impl Cagents {
         if listed {
             self.open_checkout(path, false, DurableChange::Navigation).1
         } else {
-            self.enter_device_worktree(project_id, path, ProjectEntryKind::CreatedWorktree)
+            self.enter_device_worktree(project_id, path, ProjectEntryKind::CreatedWorktree, None)
         }
     }
 
     /// Reads the project again and, once the device lists its worktree at
-    /// `path`, opens it or asks about deleting it.
+    /// `path`, opens it, with the chat it `resumes`, or asks about deleting it.
     fn enter_device_worktree(
         &mut self,
         project_id: ProjectId,
         path: PathBuf,
         kind: ProjectEntryKind,
+        resumes: Option<Box<resume_ui::ReturningChat>>,
     ) -> Task<Message> {
         let held_registry = self
             .workspace_write_held()
@@ -1463,6 +1467,7 @@ impl Cagents {
             path,
             kind,
             held_registry,
+            resumes,
         });
         self.repository_load_task(repository, Some(project_id), false)
     }
@@ -1573,7 +1578,12 @@ impl Cagents {
                 worktree_id: Some(worktree_id),
                 command: sidebar::ProjectCommand::Delete,
             }),
-            None => self.enter_device_worktree(project_id, path, ProjectEntryKind::DeletedWorktree),
+            None => self.enter_device_worktree(
+                project_id,
+                path,
+                ProjectEntryKind::DeletedWorktree,
+                None,
+            ),
         }
     }
 
@@ -3094,6 +3104,7 @@ impl Cagents {
                             source.project_id,
                             path,
                             ProjectEntryKind::CreatedWorktree,
+                            None,
                         );
                         return Task::batch([focus, enter]);
                     }
@@ -3340,6 +3351,7 @@ impl Cagents {
                 ProjectEntryKind::Browse
             },
             held_registry: None,
+            resumes: None,
         });
         // The chooser closes first, so it doesn't hold back the entry it
         // chose.

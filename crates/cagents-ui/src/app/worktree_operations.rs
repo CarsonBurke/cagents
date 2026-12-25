@@ -433,6 +433,7 @@ impl Cagents {
             .draft
             .as_ref()
             .and_then(|draft| draft.resumes.clone());
+        let withdrawn = operation.termination_requested;
         let repository = operation
             .request
             .as_ref()
@@ -459,6 +460,12 @@ impl Cagents {
                 None
             }
         };
+        if resumes.is_some() && operation.created_worktree.is_none() {
+            operation.detail = format!(
+                "{} The chat wasn't resumed.",
+                worktree_dialog::punctuated(&operation.detail)
+            );
+        }
         self.sync_worktree_operation_rows();
         let close = self.complete_closed_projects();
         if elsewhere {
@@ -511,11 +518,6 @@ impl Cagents {
                     setup,
                 ]);
             }
-            if let Some(chat) = resumes {
-                self.resume_ui
-                    .coming_back
-                    .insert(worktree.path.clone(), chat);
-            }
             return Task::batch([
                 close,
                 cosmic::task::message(Message::WorktreeCreated {
@@ -523,6 +525,9 @@ impl Cagents {
                     repository,
                     worktree,
                     warnings,
+                    // Git can finish before a cancellation reaches it, which
+                    // called the chat off all the same.
+                    resumes: resumes.filter(|_| !withdrawn).map(Box::new),
                 }),
                 setup,
             ]);

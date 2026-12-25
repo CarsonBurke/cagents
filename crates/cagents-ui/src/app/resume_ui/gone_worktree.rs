@@ -3,7 +3,8 @@
 //! Deleting a worktree keeps its branch, and a provider finds a conversation
 //! by the folder it ran in. So the worktree is made again in that folder, on
 //! that branch, in the dialog that makes every worktree, and the chat goes on
-//! once it is there.
+//! once it is there. The chat travels with the request, so one that is
+//! cancelled, refused or dropped on the way takes it along.
 
 use super::*;
 
@@ -15,10 +16,96 @@ pub struct ReturningChat {
     session: chat::Session,
     /// Whether `card` is open, reading the chat's saved history.
     reader: bool,
-    /// The branch the chat was on, where anything still says.
-    pub(in crate::app) branch: Option<String>,
-    /// Whether that branch was given other commits after the chat last ran.
-    pub(in crate::app) moved: bool,
+    branch: LastBranch,
+    /// Whether that branch was given other commits after the chat last ran,
+    /// `None` on a device, whose files aren't here to tell.
+    moved: Option<bool>,
+}
+
+/// The branch a chat was on, by what says so, the best source first.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum LastBranch {
+    /// Git's record of the worktree, which outlives a folder deleted without
+    /// Git, says so.
+    Recorded(String),
+    /// Git's record says that it was on none.
+    Detached,
+    /// This window listed the worktree on it.
+    Listed(String),
+    /// The chat's transcript names it: Claude's with each message, Codex's
+    /// only where the chat began.
+    Transcript(String),
+    /// The transcript says that it was on none.
+    TranscriptDetached,
+    Unknown,
+}
+
+impl LastBranch {
+    fn transcript(branch: Option<String>) -> Self {
+        match branch {
+            // What Claude calls a checkout on no branch.
+            Some(branch) if branch == "HEAD" => Self::TranscriptDetached,
+            Some(branch) => Self::Transcript(branch),
+            None => Self::Unknown,
+        }
+    }
+
+    fn name(&self) -> Option<&str> {
+        match self {
+            Self::Recorded(branch) | Self::Listed(branch) | Self::Transcript(branch) => {
+                Some(branch)
+            }
+            Self::Detached | Self::TranscriptDetached | Self::Unknown => None,
+        }
+    }
+}
+
+impl ReturningChat {
+    /// Whether `branch` is the one the chat is thought to have been on.
+    pub(in crate::app) fn was_on(&self, branch: &str) -> bool {
+        self.branch.name() == Some(branch)
+    }
+
+    /// What to know before the chat goes on with `branch` in its worktree:
+    /// how sure it is that this was its branch, and what may differ since.
+    pub(in crate::app) fn caveats(&self, branch: &str) -> Vec<String> {
+        let mut said = Vec::new();
+        if matches!(self.branch, LastBranch::Recorded(_) | LastBranch::Detached) {
+            said.push(
+                "Git still has a record of this worktree. If its folder is on a disk that isn't connected, cancel and connect the disk instead."
+                    .to_owned(),
+            );
+        }
+        let branch = branch.trim();
+        match &self.branch {
+            LastBranch::Unknown => said.push(
+                "Nothing recorded which branch this chat was on. Enter its name to go on.".into(),
+            ),
+            LastBranch::Detached | LastBranch::TranscriptDetached => said.push(
+                "This chat's worktree was on no branch. Enter the branch to go on with.".into(),
+            ),
+            LastBranch::Transcript(_) if self.was_on(branch) => {
+                said.push(if self.session.launch.provider == Provider::Codex {
+                    format!("This chat started on {branch} and may have moved to another branch since.")
+                } else {
+                    format!("This chat last wrote that it was on {branch}, and may have moved to another branch since.")
+                });
+            }
+            _ => {}
+        }
+        if self.was_on(branch) {
+            match self.moved {
+                Some(true) => said.push(format!(
+                    "{branch} has changed since this chat last ran, so its files may not be as the chat left them."
+                )),
+                None => said.push(format!(
+                    "Whether {branch} has changed since this chat last ran can't be checked from this window."
+                )),
+                Some(false) => {}
+            }
+        }
+        said
+    }
 }
 
 /// A removed worktree, with what is known about it, to make again.
@@ -59,33 +146,50 @@ impl Cagents {
         Some((project, root))
     }
 
+    /// Whether `directory` was in a worktree of a project that no longer
+    /// lists it. Reads no files.
+    pub(super) fn worktree_was_removed(&self, directory: &Path) -> bool {
+        self.worktree_once_at(directory)
+            .is_some_and(|(project, root)| !lists(project, root))
+    }
+
     /// Offers to make the worktree `session` ran in again and go on with it
-    /// there. `None` when its folder wasn't a project's worktree, or is there.
+    /// there, or says why that can't be done yet. `None` when its folder
+    /// wasn't a project's worktree, or the worktree is there.
     pub(in crate::app) fn offer_gone_worktree(
         &self,
         card: CardId,
         title: String,
         session: &chat::Session,
         reader: bool,
-    ) -> Option<Task<Message>> {
+    ) -> Option<Result<Task<Message>, String>> {
         let directory = &session.launch.recipe.working_directory;
         let (project, root) = self.worktree_once_at(directory)?;
-        let gone = if crate::device::is_remote() {
-            project.worktrees.iter().all(|row| row.path != root)
+        let listed = self.channel_ui.known_branches.get(root).cloned();
+        let remote = crate::device::is_remote();
+        if remote {
+            if !read_without(project, root) {
+                return None;
+            }
         } else {
-            worktree_ui::worktree_is_missing(root)
-        };
-        if !gone {
-            return None;
+            if !worktree_ui::worktree_is_missing(root) {
+                return None;
+            }
+            if let Some(refusal) = may_be_elsewhere(&project.repository, root) {
+                return Some(Err(refusal));
+            }
         }
-        let known = self.channel_ui.known_branches.get(root).cloned();
-        // Read before the picker closes: a device's transcripts aren't here.
-        let listed = self
-            .resume_ui
-            .rows
-            .iter()
-            .find(|row| row.card == card)
-            .and_then(|row| row.summary.as_ref()?.branch.clone());
+        let branch = match listed {
+            Some(branch) => LastBranch::Listed(branch),
+            // Read before the picker closes: a device's transcripts aren't here.
+            None => LastBranch::transcript(
+                self.resume_ui
+                    .rows
+                    .iter()
+                    .find(|row| row.card == card)
+                    .and_then(|row| row.summary.as_ref()?.branch.clone()),
+            ),
+        };
         let mut found = GoneWorktree {
             project: project.id,
             repository: project.repository.clone(),
@@ -95,33 +199,40 @@ impl Cagents {
                 title,
                 session: session.clone(),
                 reader,
-                branch: known.or(listed).filter(|branch| branch != "HEAD"),
-                moved: false,
+                branch,
+                moved: None,
             },
         };
-        if crate::device::is_remote() {
-            return Some(cosmic::task::message(Message::ResumeConversation(
+        if remote {
+            return Some(Ok(cosmic::task::message(Message::ResumeConversation(
                 Action::WorktreeGone(Box::new(found)),
-            )));
+            ))));
         }
         let (repository, root) = (found.repository.clone(), found.root.clone());
         let (launch, known) = (session.launch.clone(), found.chat.branch.clone());
-        Some(cosmic::task::future(async move {
+        Some(Ok(cosmic::task::future(async move {
             let read = tokio::task::spawn_blocking(move || {
                 last_branch(&repository, &root, &launch, known)
             })
             .await;
             if let Ok((branch, moved)) = read {
-                (found.chat.branch, found.chat.moved) = (branch, moved);
+                (found.chat.branch, found.chat.moved) = (branch, Some(moved));
             }
             Message::ResumeConversation(Action::WorktreeGone(Box::new(found)))
-        }))
+        })))
     }
 
     /// Opens the dialog that makes `gone` again.
     pub(super) fn open_gone_worktree(&mut self, gone: GoneWorktree) -> Task<Message> {
-        // Another dialog, or another device's projects, came up meanwhile.
-        if self.dialogs.worktree.is_some() || self.sidebar_model.project(gone.project).is_none() {
+        // Another device's projects came up meanwhile.
+        if self.sidebar_model.project(gone.project).is_none() {
+            return Task::none();
+        }
+        if self.modal_beside_resume_is_open() {
+            self.status = Some(TransientNotice::warning(
+                Raised::Asked,
+                "Close the open dialog, then resume the chat again.",
+            ));
             return Task::none();
         }
         if self.resume_ui.open {
@@ -131,7 +242,7 @@ impl Cagents {
             gone.project,
             gone.repository,
             WorktreeDraft {
-                branch: gone.chat.branch.clone().unwrap_or_default(),
+                branch: gone.chat.branch.name().unwrap_or_default().to_owned(),
                 destination: gone.root.display().to_string(),
                 recreates: Some(folder_name(&gone.root)),
                 resumes: Some(gone.chat),
@@ -141,10 +252,14 @@ impl Cagents {
         )
     }
 
-    /// Opens the worktree just created at `path`: with the chat it was made
-    /// again for, or else with the pane a new one starts with.
-    pub(in crate::app) fn enter_created_worktree(&mut self, path: PathBuf) -> Task<Message> {
-        let Some(chat) = self.resume_ui.coming_back.remove(&path) else {
+    /// Opens the worktree just created at `path`: with the chat it `resumes`,
+    /// or else with the pane a new one starts with.
+    pub(in crate::app) fn enter_created_worktree(
+        &mut self,
+        path: PathBuf,
+        resumes: Option<Box<ReturningChat>>,
+    ) -> Task<Message> {
+        let Some(chat) = resumes.map(|chat| *chat) else {
             return self.open_checkout(path, true, DurableChange::Content).1;
         };
         self.resume_ui
@@ -170,32 +285,67 @@ impl Cagents {
     }
 }
 
+/// Whether `project` lists a worktree at `root`.
+fn lists(project: &sidebar::SidebarProject, root: &Path) -> bool {
+    project.worktrees.iter().any(|row| row.path == root)
+}
+
+/// Whether the device's worktrees were read to the end and `root` is none of
+/// them. A list still empty, or left from before, doesn't say.
+fn read_without(project: &sidebar::SidebarProject, root: &Path) -> bool {
+    !project.worktrees.is_empty()
+        && !project.reloading
+        && project.unreachable.is_none()
+        && project.awaiting.is_none()
+        && !lists(project, root)
+}
+
+/// Why the worktree at `root` of `repository` is not taken for deleted, where
+/// the folder that held it is missing too: a disk that isn't connected looks
+/// the same.
+fn may_be_elsewhere(repository: &Path, root: &Path) -> Option<String> {
+    let parent = root.parent()?;
+    if cagents::worktree_snapshot::is_there_or_deleted(parent, repository) {
+        return None;
+    }
+    let parent = parent.display();
+    let (record, there) =
+        if crate::workspace_model::registered_linked_worktree(repository, root).is_some() {
+            (
+                "Git still has a record of this chat's worktree, but the",
+                "is",
+            )
+        } else {
+            ("The", "may be")
+        };
+    Some(format!(
+        "{record} folder {parent}, which held it, can't be found. If it is on a disk that isn't connected, the worktree {there} still there: connect the disk, then resume the chat again. If you deleted {parent}, make it again as an empty folder, then resume the chat again."
+    ))
+}
+
 /// The branch a removed worktree was on, and whether it has moved since the
-/// chat of `launch` last wrote its transcript. `known` is what a listing said;
-/// Git still says for a folder deleted without it, and otherwise the
-/// transcript does.
+/// chat of `launch` last wrote its transcript. `known` is what this window
+/// says, which Git's own record outranks and the transcript only fills in for.
 fn last_branch(
     repository: &Path,
     root: &Path,
     launch: &chat::Launch,
-    known: Option<String>,
-) -> (Option<String>, bool) {
+    known: LastBranch,
+) -> (LastBranch, bool) {
     let transcript = crate::agent::native_history_path(launch);
-    let branch = known
-        .or_else(|| crate::workspace_model::checkout_branch(repository, root))
-        .or_else(|| {
-            let read = scan::scan(
-                launch.provider,
-                transcript.as_deref()?,
-                None,
-                &AtomicBool::new(false),
-            )?;
-            read.summary()?.branch.clone()
-        })
-        // What a transcript calls a checkout on no branch.
-        .filter(|branch| branch != "HEAD");
+    let branch = match (recorded_branch(repository, root), known) {
+        (Some(recorded), _) => recorded,
+        (None, listed @ LastBranch::Listed(_)) => listed,
+        (None, known) => transcript
+            .as_deref()
+            .and_then(|transcript| {
+                let read = scan::scan(launch.provider, transcript, None, &AtomicBool::new(false))?;
+                Some(LastBranch::transcript(read.summary()?.branch.clone()))
+            })
+            .unwrap_or(known),
+    };
     let moved = branch
-        .as_deref()
+        .name()
         .zip(transcript.as_deref())
         .and_then(|(branch, transcript)| {
             let last_ran = std::fs::metadata(transcript).ok()?.modified().ok()?;
@@ -203,6 +353,21 @@ fn last_branch(
             Some(last_moved(repository, branch)? > last_ran.as_secs())
         });
     (branch, moved.unwrap_or(false))
+}
+
+/// What Git's record of the worktree at `root`, kept while its folder went
+/// without Git, says it was on.
+fn recorded_branch(repository: &Path, root: &Path) -> Option<LastBranch> {
+    let record = crate::workspace_model::registered_linked_worktree(repository, root)?;
+    let head = std::fs::read_to_string(record.join("HEAD")).ok()?;
+    match head.trim_end().strip_prefix("ref: ") {
+        // Reftable keeps it elsewhere, and leaves a name no branch can have.
+        Some(name) => name
+            .strip_prefix("refs/heads/")
+            .filter(|branch| *branch != ".invalid")
+            .map(|branch| LastBranch::Recorded(branch.to_owned())),
+        None => Some(LastBranch::Detached),
+    }
 }
 
 /// When `branch` last came to name another commit, in Unix seconds, where Git
@@ -217,6 +382,8 @@ fn last_moved(repository: &Path, branch: &str) -> Option<u64> {
 
 #[cfg(test)]
 impl ReturningChat {
+    /// A Claude chat that ran on `branch`, as this window listed it, or on one
+    /// that nothing recorded.
     pub(in crate::app) fn for_test(branch: Option<&str>) -> Self {
         let session = chat::fresh_session(
             Provider::Claude,
@@ -230,8 +397,10 @@ impl ReturningChat {
             title: "Fix the login".into(),
             session,
             reader: false,
-            branch: branch.map(str::to_owned),
-            moved: false,
+            branch: branch.map_or(LastBranch::Unknown, |branch| {
+                LastBranch::Listed(branch.to_owned())
+            }),
+            moved: Some(false),
         }
     }
 }
@@ -240,57 +409,213 @@ impl ReturningChat {
 mod tests {
     use super::*;
 
-    /// With no listing and no Git record left, the transcript says which
-    /// branch the chat was on, and Git's log whether it has moved since.
-    #[test]
-    fn the_transcript_names_the_branch_and_git_whether_it_moved() {
-        let directory = tempfile::tempdir().unwrap();
-        let home = directory.path().canonicalize().unwrap();
-        let (repository, root) = (home.join("repo.git"), PathBuf::from("/gone/topic"));
-        let id = "f0e49307-af96-4edd-b23f-60b185fe4fea";
+    const ID: &str = "f0e49307-af96-4edd-b23f-60b185fe4fea";
+
+    /// A chat that ran in `/gone/topic`, with its account and its project's
+    /// Git directory under `home`.
+    fn launch(home: &Path) -> chat::Launch {
         let mut launch = ReturningChat::for_test(None).session.launch;
-        launch.recipe.working_directory = root.clone();
-        launch.session_id = Some(id.into());
+        launch.recipe.working_directory = "/gone/topic".into();
+        launch.session_id = Some(ID.into());
         launch.recipe.environment.insert(
             "CLAUDE_CONFIG_DIR".into(),
             home.join("claude").display().to_string(),
         );
-        let last = |known: Option<&str>| {
-            last_branch(&repository, &root, &launch, known.map(str::to_owned))
-        };
-        assert_eq!(last(None), (None, false), "nothing recorded it");
+        launch
+    }
 
+    /// Has the chat's transcript say it was on `branch`.
+    fn says(home: &Path, branch: &str) {
         let folder = home.join("claude/projects/-gone-topic");
         std::fs::create_dir_all(&folder).unwrap();
-        let says = |branch: &str| {
-            let record = serde_json::json!({
-                "type": "user",
-                "sessionId": id,
-                "cwd": root,
-                "gitBranch": branch,
-                "message": {"content": "Fix the login"},
-            });
-            std::fs::write(folder.join(format!("{id}.jsonl")), format!("{record}\n")).unwrap();
+        let record = serde_json::json!({
+            "type": "user",
+            "sessionId": ID,
+            "cwd": "/gone/topic",
+            "gitBranch": branch,
+            "message": {"content": "Fix the login"},
+        });
+        std::fs::write(folder.join(format!("{ID}.jsonl")), format!("{record}\n")).unwrap();
+    }
+
+    fn named(branch: &str) -> String {
+        branch.to_owned()
+    }
+
+    /// Git's record of the worktree says best which branch it was on, or that
+    /// it was on none; then what this window listed; then the transcript.
+    #[test]
+    fn the_surest_source_says_which_branch_it_was() {
+        let directory = tempfile::tempdir().unwrap();
+        let home = directory.path().canonicalize().unwrap();
+        let (repository, root) = (home.join("repo.git"), Path::new("/gone/topic"));
+        let launch = launch(&home);
+        let last = |known: LastBranch| last_branch(&repository, root, &launch, known).0;
+        let listed = || LastBranch::Listed(named("listed"));
+        assert_eq!(last(LastBranch::Unknown), LastBranch::Unknown);
+
+        says(&home, "HEAD");
+        assert_eq!(last(LastBranch::Unknown), LastBranch::TranscriptDetached);
+        says(&home, "said");
+        assert_eq!(
+            last(LastBranch::Unknown),
+            LastBranch::Transcript(named("said"))
+        );
+        assert_eq!(last(listed()), listed());
+
+        let record = repository.join("worktrees/topic");
+        std::fs::create_dir_all(&record).unwrap();
+        std::fs::write(record.join("gitdir"), "/gone/topic/.git\n").unwrap();
+        let head = |head: &str| std::fs::write(record.join("HEAD"), format!("{head}\n")).unwrap();
+        head("ref: refs/heads/recorded");
+        assert_eq!(last(listed()), LastBranch::Recorded(named("recorded")));
+        head(&"a".repeat(40));
+        assert_eq!(last(listed()), LastBranch::Detached);
+        head("ref: refs/heads/.invalid");
+        assert_eq!(last(listed()), listed(), "a reftable's stand-in is no name");
+    }
+
+    /// A device whose worktrees aren't read, or not anew, says nothing of one
+    /// that isn't among them.
+    #[test]
+    fn only_a_finished_read_says_a_devices_worktree_is_gone() {
+        let row = |path: &str| {
+            sidebar::SidebarWorktree::new(
+                crate::model::WorktreeId::new(),
+                path.into(),
+                None,
+                false,
+                false,
+                None,
+                None,
+                None,
+            )
         };
-        says("HEAD");
-        assert_eq!(last(None), (None, false), "it was on no branch");
-        says("feat/topic");
-        assert_eq!(last(None), (Some("feat/topic".into()), false));
+        let project = |rows| {
+            sidebar::SidebarProject::new(
+                ProjectId::new(),
+                RepositoryId::new(),
+                "project".into(),
+                "/repo".into(),
+                rows,
+                Vec::new(),
+            )
+        };
+        let root = Path::new("/repo/.worktrees/topic");
+        assert!(!read_without(&project(Vec::new()), root));
+        let mut read = project(vec![row("/repo")]);
+        assert!(read_without(&read, root));
+        read.reloading = true;
+        assert!(!read_without(&read, root));
+        read.reloading = false;
+        read.unreachable = Some("The device is away".into());
+        assert!(!read_without(&read, root));
+        let listed = project(vec![row("/repo"), row("/repo/.worktrees/topic")]);
+        assert!(!read_without(&listed, root));
+    }
+
+    /// A project's whole worktree folder can be deleted, but one that is
+    /// elsewhere may be on a disk that isn't connected.
+    #[test]
+    fn a_missing_folder_outside_the_project_may_be_on_another_disk() {
+        let directory = tempfile::tempdir().unwrap();
+        let home = directory.path().canonicalize().unwrap();
+        let repository = home.join("project/.git");
+        std::fs::create_dir_all(&repository).unwrap();
+        let within = home.join("project/.worktrees/topic");
+        assert_eq!(may_be_elsewhere(&repository, &within), None);
+
+        let elsewhere = Path::new("/gone/topic");
+        let said = may_be_elsewhere(&repository, elsewhere).unwrap();
+        assert!(said.starts_with("The folder /gone, which"), "{said}");
+        assert!(said.contains("a disk that isn't connected"), "{said}");
+        let record = repository.join("worktrees/topic");
+        std::fs::create_dir_all(&record).unwrap();
+        std::fs::write(record.join("gitdir"), "/gone/topic/.git\n").unwrap();
+        let said = may_be_elsewhere(&repository, elsewhere).unwrap();
+        assert!(said.starts_with("Git still has a record"), "{said}");
+    }
+
+    /// Git's log of the branch says whether it has moved since the chat ran.
+    #[test]
+    fn a_branch_with_newer_commits_than_the_chat_has_moved() {
+        let directory = tempfile::tempdir().unwrap();
+        let home = directory.path().canonicalize().unwrap();
+        let (repository, root) = (home.join("repo.git"), Path::new("/gone/topic"));
+        let launch = launch(&home);
+        says(&home, "feat/topic");
+        let moved = || last_branch(&repository, root, &launch, LastBranch::Unknown).1;
+        assert!(!moved(), "nothing says that it did");
 
         let logs = repository.join("logs/refs/heads/feat");
         std::fs::create_dir_all(&logs).unwrap();
-        for (at, moved) in [(1, false), (u64::from(u32::MAX), true)] {
+        for (at, expected) in [(1, false), (u64::from(u32::MAX), true)] {
             let entry = format!(
                 "{0} {0} A Name <a@example.invalid> {at} +0000\tcommit: x\n",
                 "0".repeat(40)
             );
             std::fs::write(logs.join("topic"), entry).unwrap();
-            assert_eq!(last(None), (Some("feat/topic".into()), moved));
+            assert_eq!(moved(), expected);
         }
+    }
+
+    /// A guess is shown as one, and a chat that was on no branch isn't said
+    /// to have left no trace of it.
+    #[test]
+    fn a_guessed_branch_is_said_to_be_one() {
+        let said = |branch: LastBranch, moved, provider, typed: &str| {
+            let mut chat = ReturningChat::for_test(None);
+            (chat.branch, chat.moved) = (branch, moved);
+            chat.session.launch.provider = provider;
+            chat.caveats(typed).join(" ")
+        };
+        let transcript = || LastBranch::Transcript(named("topic"));
+        let (claude, codex) = (Provider::Claude, Provider::Codex);
+
+        let started = said(transcript(), Some(false), codex, "topic");
         assert_eq!(
-            last(Some("feat/other")),
-            (Some("feat/other".into()), false),
-            "a listing knows better"
+            started,
+            "This chat started on topic and may have moved to another branch since."
+        );
+        let last = said(transcript(), Some(false), claude, "topic");
+        assert!(last.contains("may have moved to another branch"), "{last}");
+        assert_eq!(said(transcript(), Some(true), codex, "other"), "");
+
+        let device = said(LastBranch::Listed(named("topic")), None, claude, "topic");
+        assert!(device.contains("can't be checked"), "{device}");
+        let changed = said(
+            LastBranch::Listed(named("topic")),
+            Some(true),
+            claude,
+            "topic",
+        );
+        assert!(changed.starts_with("topic has changed"), "{changed}");
+        assert_eq!(
+            said(
+                LastBranch::Listed(named("topic")),
+                Some(false),
+                claude,
+                "topic"
+            ),
+            ""
+        );
+
+        let unknown = said(LastBranch::Unknown, Some(false), claude, "");
+        assert!(unknown.contains("Nothing recorded"), "{unknown}");
+        for detached in [LastBranch::Detached, LastBranch::TranscriptDetached] {
+            let detached = said(detached, Some(false), claude, "");
+            assert!(detached.contains("was on no branch"), "{detached}");
+            assert!(!detached.contains("Nothing recorded"), "{detached}");
+        }
+        let recorded = said(
+            LastBranch::Recorded(named("topic")),
+            Some(false),
+            claude,
+            "topic",
+        );
+        assert!(
+            recorded.contains("a disk that isn't connected"),
+            "{recorded}"
         );
     }
 }

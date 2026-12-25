@@ -2418,13 +2418,20 @@ folder. Press **Resume chat**: if the folder was a worktree of an open project,
 you can make it again there. A Codex chat asks as soon as you choose it. Any other
 folder is yours to put back.
 
-**Recreate and resume** checks out the chat's branch in the folder it ran in, runs
-the project's worktree setup if it has one, and resumes the chat. Deleting a
-worktree keeps its branch, so its commits are there. Changes that weren't
-committed aren't, unless [a snapshot kept them](#restore-what-a-removal-kept). The
-dialog says when the branch has changed since the chat last ran, no longer exists
-or is checked out in another worktree, and asks for the branch when nothing
-recorded it. On another device it can't tell whether the branch has changed.
+**Recreate and resume** checks out the branch it shows in the folder the chat ran
+in, runs the project's worktree setup if it has one, and resumes the chat.
+Deleting a worktree keeps its branch, so its commits are there. Changes that
+weren't committed aren't, unless
+[a snapshot kept them](#restore-what-a-removal-kept). The dialog says when it can
+only guess the branch from the chat, and asks for it when nothing recorded it or
+the worktree was on none. It also says when the branch has changed since the chat
+last ran, no longer exists or is checked out in another worktree. On another
+device it can't tell whether the branch has changed. If you cancel, the chat isn't
+resumed.
+
+A worktree isn't made again while the folder that held it is missing too, unless
+it was inside the project, as its disk may not be connected. Nor is it while Git's
+record of it still holds work, such as staged changes. The message says what to do.
 
 Saved Codex chats reconnect to their retained owner when it exists.
 After a confirmed close, or a kernel boot change, the picker resumes the exact

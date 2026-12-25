@@ -210,7 +210,7 @@ fn a_search_covers_the_open_projects_and_names_where_each_conversation_ran() {
     assert!(
         gone.unavailable
             .unwrap()
-            .contains("Resume it on the computer")
+            .contains("resume the chat on the computer")
     );
 }
 

@@ -46,9 +46,6 @@ pub(super) struct State {
     pub(super) query: String,
     /// What was said of it, beyond what the rows keep.
     listening: heard::Listening,
-    /// The chats to go on with once the worktrees being made again for them,
-    /// by path, are entered.
-    pub(super) coming_back: HashMap<PathBuf, ReturningChat>,
     rows: Vec<Row>,
     /// Indices of the rows the query and scope admit, best first.
     visible: Vec<usize>,
@@ -2984,7 +2981,10 @@ impl Cagents {
             if let Some(offer) =
                 self.offer_gone_worktree(entry.card, entry.title.clone(), session, false)
             {
-                return offer;
+                return offer.unwrap_or_else(|refusal| {
+                    self.resume_error(&refusal);
+                    Task::none()
+                });
             }
             self.resume_error(&missing_directory(session));
             return Task::none();

@@ -591,7 +591,7 @@ impl Cagents {
             ));
         }
         let missing = self.resume_ui.missing.contains(&row.directory);
-        if missing && self.worktree_once_at(&row.directory).is_some() {
+        if missing && self.worktree_was_removed(&row.directory) {
             return Some((
                 if row.provider == Provider::Claude {
                     "Its worktree was removed, so it opens read-only. Resume chat there can make the worktree again."

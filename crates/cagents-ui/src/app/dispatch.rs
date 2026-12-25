@@ -2681,6 +2681,7 @@ impl Cagents {
                     repository,
                     worktree,
                     warnings,
+                    resumes: None,
                 })
             }
             Message::WorktreeCreated {
@@ -2688,12 +2689,14 @@ impl Cagents {
                 repository,
                 worktree,
                 warnings,
+                resumes,
             } => {
                 if crate::device::is_remote() {
                     return self.enter_created_device_worktree(
                         project_id,
                         worktree.path,
                         &warnings,
+                        resumes,
                     );
                 }
                 if let Some(session) = &self.session {
@@ -2731,11 +2734,10 @@ impl Cagents {
                 // The new row, its channel and that channel's first pane
                 // are projected after this update.
                 let terminal = if self.workspace_write_held() {
-                    self.resume_ui.coming_back.remove(&worktree.path);
                     self.notices.record(TransientNotice::warning(Raised::Asked, chat_ui::WAITING_FOR_WORKSPACE));
                     Task::none()
                 } else {
-                    self.enter_created_worktree(worktree.path)
+                    self.enter_created_worktree(worktree.path, resumes)
                 };
                 Task::batch([
                     terminal,

@@ -21075,11 +21075,11 @@ fn a_missing_folder_is_named_with_the_way_to_continue() {
         let runtime = chat_runtime(&app, card);
         assert_eq!(
             runtime.stopped(false, false).guidance,
-            "This chat ran in /work/shed, which no longer exists. If that was a project's worktree, Resume chat can make it again."
+            "This chat ran in /work/shed, which no longer exists. If that was a project's worktree, Resume chat can make it again. Otherwise put the folder back first."
         );
         assert_eq!(
             runtime.way_back("send", false).as_deref(),
-            Some("Press Resume chat above to bring back the folder this chat ran in, then send.")
+            Some("Bring back the folder this chat ran in, press Resume chat above, then send.")
         );
         assert!(!app.chat_takes_resume(card));
     }
@@ -21158,6 +21158,13 @@ fn resume_offers_a_removed_worktree_again_before_it_continues() {
     let target = chat_runtime(&app, card).target;
     app.chat_runtime_mut(target).unwrap().session = source;
 
+    // Without the folder that held it, it may be on a disk that isn't there.
+    drop(app.handle_chat_ui(Action::ResumeSaved(target)));
+    assert!(app.chat_ui.attempt(card).is_none());
+    let note = chat_runtime(&app, card).composer_note().unwrap();
+    assert!(note.contains("a disk that isn't connected"), "{note}");
+
+    std::fs::create_dir(worktree.parent().unwrap()).unwrap();
     drop(app.handle_chat_ui(Action::ResumeSaved(target)));
     assert!(app.chat_ui.attempt(card).is_none());
 

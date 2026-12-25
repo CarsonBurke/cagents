@@ -20,7 +20,7 @@ mod record;
 
 pub use abandoned::{abandoned, forget};
 pub use hidden::hidden_edit;
-pub use record::{MissingWorktree, record_loss, unfinished_operation};
+pub use record::{MissingWorktree, is_there_or_deleted, record_loss, unfinished_operation};
 
 #[derive(Debug, thiserror::Error)]
 pub enum ContentError {

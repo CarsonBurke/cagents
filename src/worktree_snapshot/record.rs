@@ -94,7 +94,7 @@ pub fn record_loss(
 /// A disk mounted inside that folder leaves its mount point behind, so its
 /// worktrees pass for deleted. Only a mount table names a disk that isn't
 /// mounted, and not every one. What Git's record alone holds is still checked.
-fn is_there_or_deleted(folder: &Path, common: &Path) -> bool {
+pub fn is_there_or_deleted(folder: &Path, common: &Path) -> bool {
     if folder.is_dir() {
         return true;
     }

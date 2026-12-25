@@ -1468,7 +1468,12 @@ impl Cagents {
                     if let Some(offer) =
                         self.offer_gone_worktree(target.card, title, &session, true)
                     {
-                        return offer;
+                        return offer.unwrap_or_else(|refusal| {
+                            if let Some(runtime) = self.chat_runtime_mut(target) {
+                                runtime.note_attempt(refusal);
+                            }
+                            Task::none()
+                        });
                     }
                 }
                 let saved_reader = self.is_saved_history_reader(target.card, &session);

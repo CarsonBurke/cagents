@@ -760,6 +760,8 @@ pub enum Message {
         repository: PathBuf,
         worktree: WorktreeRecord,
         warnings: Vec<crate::process::ProcessFailure>,
+        /// The chat it was made again for, to go on there.
+        resumes: Option<Box<resume_ui::ReturningChat>>,
     },
     PullRequestBaseChanged(String),
     PullRequestHeadChanged(String),
