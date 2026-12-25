@@ -1357,6 +1357,8 @@ fn stale_account_home_replies_cannot_update_or_open_a_replacement() {
     app.account_ui.preparing_logins.insert(owner);
     let now = app.account_ui.now_ms;
     let cards = app.durable.cards.len();
+    app.status = None;
+    app.notices.clear();
     let _ = app.update(stale_probe);
     assert_eq!(app.account_ui.now_ms, now);
     assert!(
@@ -1374,7 +1376,7 @@ fn stale_account_home_replies_cannot_update_or_open_a_replacement() {
         device: false,
         program: Err("stale failure".into()),
     }));
-    assert!(app.status.is_none());
+    assert_eq!(crate::app::tests::last_notice(&app), None);
     assert_eq!(app.durable.cards.len(), cards);
     assert!(app.account_sign_in_running(&original));
     assert!(app.account_ui.preparing_logins.contains(&owner));
@@ -1385,7 +1387,7 @@ fn stale_account_home_replies_cannot_update_or_open_a_replacement() {
         old_owner,
         Err("stale remote failure".into()),
     )));
-    assert!(app.status.is_none());
+    assert_eq!(crate::app::tests::last_notice(&app), None);
     assert_eq!(app.durable.cards.len(), cards);
 }
 

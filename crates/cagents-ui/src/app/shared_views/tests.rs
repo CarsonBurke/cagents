@@ -11093,16 +11093,17 @@ fn a_kept_closed_pane_whose_stop_settles_off_strip_goes_with_its_strip() {
         let strip = Cagents::rebuild_workspace(&app.durable);
         app.workspace = Cagents::rebuild_workspace(&Default::default());
         app.status = None;
+        app.notices.clear();
         drop(
             app.update(Message::ChatUi(super::super::chat_ui::Action::Retired(
                 stopping,
                 Ok(()),
             ))),
         );
-        assert!(
-            app.status.is_none(),
-            "visited={visited}: nothing went wrong: {:?}",
-            app.status
+        assert_eq!(
+            super::super::tests::last_notice(&app),
+            None,
+            "visited={visited}: nothing went wrong"
         );
         assert!(
             app.closes_out_of_sight(pane.id),

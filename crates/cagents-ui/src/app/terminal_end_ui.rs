@@ -1236,6 +1236,7 @@ mod tests {
         let (mut app, card, terminal) = restored_ended_card();
         drop(app.attach_retained_outputs([card]));
         app.status = None;
+        app.notices.clear();
         let _ = app.update(Message::RetainedTerminalAttached {
             card,
             terminal,
@@ -1248,7 +1249,7 @@ mod tests {
         assert!(matches!(app.cards.get(&card), Some(CardRuntime::Completed)));
         // The end is already reported in the card; a missing old screen is
         // not an error the reader has to acknowledge.
-        assert!(app.status.is_none());
+        assert_eq!(crate::app::tests::last_notice(&app), None);
     }
 
     #[test]
