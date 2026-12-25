@@ -159,6 +159,7 @@ pub(super) fn publish(
     kind: ReceiptKind,
     indexed_receipts: bool,
     codex_parked: Option<&CodexParkedProof>,
+    busy_timeout: Option<std::time::Duration>,
 ) -> Result<(), String> {
     let receipt = Receipt {
         record: record.clone(),
@@ -175,11 +176,14 @@ pub(super) fn publish(
         codex_parked: codex_parked.cloned(),
     };
     let directory = registry::directory(Kind::Native)?;
-    if indexed_receipts
-        && kind.is_ordinary()
-        && Store::writer(&directory)?.publish(&receipt, kind)?
-    {
-        return Ok(());
+    if indexed_receipts && kind.is_ordinary() {
+        let mut store = match busy_timeout {
+            Some(timeout) => Store::writer_with_busy_timeout(&directory, timeout)?,
+            None => Store::writer(&directory)?,
+        };
+        if store.publish(&receipt, kind)? {
+            return Ok(());
+        }
     }
     save(
         &legacy::path(&directory, record.terminal, &record.holder, kind),
@@ -234,6 +238,8 @@ fn save(path: &Path, receipt: &Receipt) -> Result<(), String> {
     })();
     if result.is_err() {
         let _ = fs::remove_file(&temporary);
+    } else {
+        Legacy::invalidate(parent);
     }
     result
 }
@@ -390,6 +396,7 @@ impl Detached {
             &self.record.holder,
             ReceiptKind::Update,
             true,
+            Some(&self.proof),
             |receipt| self.matches_receipt(receipt) && receipt.recognizes(digest),
         )
     }
@@ -415,6 +422,7 @@ impl Detached {
             &self.record.holder,
             ReceiptKind::Exact,
             retain,
+            Some(&self.proof),
             |receipt| {
                 self.matches_receipt(receipt)
                     && parked.is_none_or(|proof| receipt.codex_parked.as_ref() == Some(proof))
@@ -430,6 +438,7 @@ impl Detached {
                 &self.record.holder,
                 ReceiptKind::Spared,
                 retain,
+                Some(&self.proof),
                 |receipt| self.matches_receipt(receipt),
             );
         }
@@ -454,6 +463,7 @@ impl Startup {
             &self.holder,
             ReceiptKind::Exact,
             false,
+            Some(&self.proof),
             |receipt| {
                 #[cfg(target_os = "macos")]
                 if !supports_scoped_spare(&receipt.record) {
@@ -477,6 +487,7 @@ fn consume(
     holder: &Process,
     kind: ReceiptKind,
     retain: bool,
+    retire_dead: Option<&HostSessionProof>,
     matches: impl FnOnce(&Receipt) -> bool,
 ) -> Result<bool, String> {
     let directory = registry::directory(Kind::Native)?;
@@ -502,8 +513,23 @@ fn consume(
     }
     // Publication precedes discovery retirement. Wait for that final step so
     // acknowledging cleanup also permits immediate same-session replacement.
+    // If the authenticated holder died after publishing and before retiring
+    // discovery (including a cross-role holder verified by `matches`), safely
+    // retire its stopped discovery while this caller holds the daemon lease.
     if registry::retirement_pending(&receipt.record).map_err(|error| error.to_string())? {
-        return Ok(false);
+        let retired = retire_dead
+            .filter(|proof| require_lease(proof).is_ok())
+            .map(|_| {
+                receipt
+                    .record
+                    .retire_dead_discovery(&directory)
+                    .map_err(|error| error.to_string())
+            })
+            .transpose()?
+            .unwrap_or(false);
+        if !retired {
+            return Ok(false);
+        }
     }
     if retain {
         if !in_store && kind.is_ordinary() {
@@ -565,17 +591,21 @@ fn inspect_closed_source_in(
     if has_discovery()? {
         return Ok(false);
     }
-    let matched = visit_source(
-        directory,
-        source,
-        boot,
-        None,
-        &[ReceiptKind::Exact],
-        |receipt, _| {
+    let matched = visit_source_with(
+        &SourceQuery {
+            directory,
+            source,
+            boot,
+            owner: None,
+            kinds: &[ReceiptKind::Exact],
+            retire_dead: false,
+        },
+        |receipt| {
             receipt.record.application == crate::instance::APPLICATION_ID
                 && receipt.proof == *issued
                 && receipt.paired_closed
         },
+        |_, _| true,
     )?;
     Ok(matched.is_some() && !has_discovery()?)
 }
@@ -609,7 +639,7 @@ pub fn parked_codex_source(
     }
     require_lease(proof)?;
     let directory = registry::directory(Kind::Native)?;
-    let parked = newest_source_receipt(&directory, source, proof)?
+    let parked = newest_source_receipt(&directory, source, proof, true)?
         .and_then(|receipt| receipt.parked_for(source).cloned());
     if parked.is_some() {
         require_no_replacement(&directory, source.id)?;
@@ -840,6 +870,7 @@ fn export_close_receipts(directory: &Path, boot: &BootId) -> Result<(), String> 
         // Its later consumption must not resurrect a stale copy on re-upgrade.
         store.finish_export(boot)
     })();
+    Legacy::invalidate(directory);
     if export.is_err()
         && let Err(error) = store.use_flat_publication(false)
     {
@@ -883,41 +914,53 @@ fn require_no_replacement(directory: &Path, source: TerminalId) -> Result<(), St
     Ok(())
 }
 
+struct SourceQuery<'a> {
+    directory: &'a Path,
+    source: &'a crate::chat::Session,
+    boot: &'a BootId,
+    owner: Option<&'a Record>,
+    kinds: &'a [ReceiptKind],
+    retire_dead: bool,
+}
+
 fn newest_source_receipt(
     directory: &Path,
     source: &crate::chat::Session,
     proof: &HostSessionProof,
+    retire_dead: bool,
 ) -> Result<Option<Receipt>, String> {
     let mut newest: Option<Receipt> = None;
     let mut ambiguous = false;
-    visit_source(
-        directory,
-        source,
-        &proof.boot_id,
-        None,
-        ReceiptKind::ORDINARY,
+    visit_source_with(
+        &SourceQuery {
+            directory,
+            source,
+            boot: &proof.boot_id,
+            owner: None,
+            kinds: ReceiptKind::ORDINARY,
+            retire_dead,
+        },
+        |receipt| authenticated_source_receipt(source, proof, receipt),
         |receipt, _| {
-            if authenticated_source_receipt(source, proof, receipt) {
-                match newest.as_ref().map(|previous| {
-                    receipt
-                        .record
-                        .holder
-                        .start
-                        .cmp(&previous.record.holder.start)
-                }) {
-                    None | Some(std::cmp::Ordering::Greater) => {
-                        newest = Some(receipt.clone());
-                        ambiguous = false;
-                    }
-                    Some(std::cmp::Ordering::Equal) => {
-                        ambiguous |= newest.as_ref().is_some_and(|previous| {
-                            previous.record != receipt.record
-                                || previous.proof != receipt.proof
-                                || previous.codex_parked != receipt.codex_parked
-                        });
-                    }
-                    Some(std::cmp::Ordering::Less) => {}
+            match newest.as_ref().map(|previous| {
+                receipt
+                    .record
+                    .holder
+                    .start
+                    .cmp(&previous.record.holder.start)
+            }) {
+                None | Some(std::cmp::Ordering::Greater) => {
+                    newest = Some(receipt.clone());
+                    ambiguous = false;
                 }
+                Some(std::cmp::Ordering::Equal) => {
+                    ambiguous |= newest.as_ref().is_some_and(|previous| {
+                        previous.record != receipt.record
+                            || previous.proof != receipt.proof
+                            || previous.codex_parked != receipt.codex_parked
+                    });
+                }
+                Some(std::cmp::Ordering::Less) => {}
             }
             // An ordinary receipt from a newer exact holder supersedes an older
             // timed one. Visit every matching issuer before inspecting its proof.
@@ -939,16 +982,17 @@ fn find_source(
     let directory = registry::directory(Kind::Native)?;
     #[cfg(target_os = "macos")]
     let mut spared = None;
-    let exact = visit_source(
-        &directory,
-        source,
-        &proof.boot_id,
-        owner,
-        ReceiptKind::ORDINARY,
+    let exact = visit_source_with(
+        &SourceQuery {
+            directory: &directory,
+            source,
+            boot: &proof.boot_id,
+            owner,
+            kinds: ReceiptKind::ORDINARY,
+            retire_dead: true,
+        },
+        |receipt| authenticated_source_receipt(source, proof, receipt),
         |receipt, kind| {
-            if !authenticated_source_receipt(source, proof, receipt) {
-                return false;
-            }
             #[cfg(target_os = "macos")]
             if kind == ReceiptKind::Spared || !supports_scoped_spare(&receipt.record) {
                 if kind == ReceiptKind::Exact || supports_scoped_spare(&receipt.record) {
@@ -957,7 +1001,7 @@ fn find_source(
                 return false;
             }
             #[cfg(target_os = "linux")]
-            let _ = kind;
+            let _ = (receipt, kind);
             true
         },
     )?;
@@ -979,26 +1023,60 @@ fn find_source(
     Ok(matched)
 }
 
+#[cfg(test)]
 fn visit_source(
     directory: &Path,
     source: &crate::chat::Session,
     boot: &BootId,
     owner: Option<&Record>,
     kinds: &[ReceiptKind],
+    accepts: impl FnMut(&Receipt, ReceiptKind) -> bool,
+) -> Result<Option<(Receipt, ReceiptKind)>, String> {
+    visit_source_with(
+        &SourceQuery {
+            directory,
+            source,
+            boot,
+            owner,
+            kinds,
+            retire_dead: false,
+        },
+        |_| true,
+        accepts,
+    )
+}
+
+fn visit_source_with(
+    query: &SourceQuery<'_>,
+    mut authorized: impl FnMut(&Receipt) -> bool,
     mut accepts: impl FnMut(&Receipt, ReceiptKind) -> bool,
 ) -> Result<Option<(Receipt, ReceiptKind)>, String> {
+    let directory = query.directory;
+    let source = query.source;
+    let boot = query.boot;
+    let owner = query.owner;
+    let kinds = query.kinds;
     let digest = source_digest(source)?;
     let mut admits = |receipt: &Receipt, kind| -> Result<bool, String> {
-        if kinds.contains(&kind)
-            && receipt.names(source.id, &receipt.record.holder)
-            && &receipt.record.boot == boot
-            && owner.is_none_or(|owner| *owner == receipt.record)
-            && !registry::retirement_pending_in(directory, &receipt.record)
-                .map_err(|error| error.to_string())?
+        if !kinds.contains(&kind)
+            || !receipt.names(source.id, &receipt.record.holder)
+            || &receipt.record.boot != boot
+            || !owner.is_none_or(|owner| *owner == receipt.record)
+            || !authorized(receipt)
         {
-            return Ok(accepts(receipt, kind));
+            return Ok(false);
         }
-        Ok(false)
+        if registry::retirement_pending_in(directory, &receipt.record)
+            .map_err(|error| error.to_string())?
+            && (!query.retire_dead
+                || !receipt
+                    .record
+                    .retire_dead_discovery(directory)
+                    .map_err(|error| error.to_string())?)
+        {
+            return Ok(false);
+        }
+        Ok(accepts(receipt, kind))
     };
     let read_index = || match Store::open(directory, false)? {
         Some(store) => store.source(boot, source.id, digest),
@@ -1009,27 +1087,57 @@ fn visit_source(
             return Ok(Some((receipt, kind)));
         }
     }
-    let (owners, mut check_import): (Vec<_>, _) = match owner {
-        Some(owner) => (vec![owner.holder.clone()], false),
+    let (owners, mut check_import, rescan_flat): (Vec<_>, _, _) = match owner {
+        Some(owner) => (vec![owner.holder.clone()], false, false),
         None => {
             let (legacy, cold) = Legacy::for_directory(directory)?;
-            (legacy.owners(source.id).collect(), cold)
+            (legacy.owners(source.id).collect(), cold, !cold)
         }
     };
-    for holder in owners {
+    for holder in &owners {
         for &kind in kinds {
-            let path = legacy::path(directory, source.id, &holder, kind);
+            let path = legacy::path(directory, source.id, holder, kind);
             let Some(receipt) = legacy::read(&path)? else {
                 check_import = true;
                 continue;
             };
-            if receipt.record.holder == holder
+            if receipt.record.holder == *holder
                 && receipt.recognizes(digest)
                 && admits(&receipt, kind)?
             {
                 return Ok(Some((receipt, kind)));
             }
         }
+    }
+    if rescan_flat {
+        // A flat receipt may have been exported or published after the cached
+        // scan (even within the same filesystem timestamp tick).
+        let fresh_owners = Legacy::scan_terminal_files(directory, source.id)?;
+        let mut discovered_new = false;
+        for holder in fresh_owners {
+            if owners.contains(&holder) {
+                continue;
+            }
+            discovered_new = true;
+            for &kind in kinds {
+                let path = legacy::path(directory, source.id, &holder, kind);
+                let Some(receipt) = legacy::read(&path)? else {
+                    check_import = true;
+                    continue;
+                };
+                if receipt.record.holder == holder
+                    && receipt.recognizes(digest)
+                    && admits(&receipt, kind)?
+                {
+                    Legacy::invalidate(directory);
+                    return Ok(Some((receipt, kind)));
+                }
+            }
+        }
+        if discovered_new {
+            Legacy::invalidate(directory);
+        }
+        check_import = true;
     }
     // A read-only inspector can run while the serving daemon imports a
     // flat receipt. If the file vanished, check the committed replacement.
@@ -1090,7 +1198,7 @@ mod tests {
             .insert([(receipt.clone(), ReceiptKind::Exact)])
             .unwrap();
         let read = |source: &crate::chat::Session, proof: &HostSessionProof| {
-            newest_source_receipt(directory, source, proof)
+            newest_source_receipt(directory, source, proof, false)
                 .unwrap()
                 .filter(|receipt| receipt.parked_for(source).is_some())
         };
@@ -1652,5 +1760,379 @@ mod tests {
         changed = receipt;
         changed.record.application = "another.installation".into();
         assert!(!detached.matches_receipt(&changed));
+    }
+
+    #[test]
+    fn legacy_index_sees_newly_exported_and_late_flat_receipts() {
+        let directory = crate::test_fixture::tempdir().unwrap();
+        let directory = directory.path();
+        let source = super::super::tests::recovery().source;
+        let boot = &source.proof.as_ref().unwrap().boot_id;
+        let receipt = receipt_for(&source, 100);
+
+        // Warm Legacy::INDEX while the directory is empty.
+        assert!(
+            visit_source(
+                directory,
+                &source,
+                boot,
+                None,
+                ReceiptKind::ORDINARY,
+                |_, _| true,
+            )
+            .unwrap()
+            .is_none()
+        );
+
+        // Export an indexed receipt to a flat file (as downgrade does) and
+        // confirm the warm cache does not hide it.
+        Store::writer(directory)
+            .unwrap()
+            .insert([(receipt.clone(), ReceiptKind::Exact)])
+            .unwrap();
+        export_close_receipts(directory, boot).unwrap();
+        let (matched, kind) = visit_source(
+            directory,
+            &source,
+            boot,
+            None,
+            ReceiptKind::ORDINARY,
+            |_, _| true,
+        )
+        .unwrap()
+        .expect("exported flat receipt must be visible after warm cache");
+        assert_eq!(matched.record, receipt.record);
+        assert!(kind == ReceiptKind::Exact);
+
+        // Simulate an out-of-process / same-tick flat receipt written directly
+        // without calling `save` or `Legacy::invalidate`.
+        let late_source = super::super::tests::recovery().source;
+        let late_receipt = receipt_for(&late_source, 101);
+        assert!(
+            visit_source(
+                directory,
+                &late_source,
+                boot,
+                None,
+                ReceiptKind::ORDINARY,
+                |_, _| true,
+            )
+            .unwrap()
+            .is_none()
+        );
+        let late_path = legacy::path(
+            directory,
+            late_source.id,
+            &late_receipt.record.holder,
+            ReceiptKind::Exact,
+        );
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&late_path)
+            .unwrap();
+        file.write_all(&serde_json::to_vec(&late_receipt).unwrap())
+            .unwrap();
+        drop(file);
+
+        let (matched, kind) = visit_source(
+            directory,
+            &late_source,
+            boot,
+            None,
+            ReceiptKind::ORDINARY,
+            |_, _| true,
+        )
+        .unwrap()
+        .expect("late flat receipt written outside save must not be hidden by Legacy::INDEX");
+        assert_eq!(matched.record, late_receipt.record);
+        assert!(kind == ReceiptKind::Exact);
+    }
+
+    #[test]
+    fn dead_cross_role_holder_discovery_is_retired_without_touching_live_or_foreign_holders() {
+        const STAGE: &str = "CAGENTS_NATIVE_CROSS_ROLE_RETIREMENT_TEST";
+        if std::env::var_os(STAGE).is_none() {
+            let directory = crate::test_fixture::tempdir().unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "chat::native_holder::cleanup::tests::dead_cross_role_holder_discovery_is_retired_without_touching_live_or_foreign_holders",
+                    "--nocapture",
+                ])
+                .env(STAGE, "1")
+                .env("XDG_RUNTIME_DIR", directory.path())
+                .env("XDG_DATA_HOME", directory.path().join("data"))
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        let boot = crate::daemon::read_boot_id().unwrap();
+        let issued = HostSessionProof {
+            host_session_id: crate::model::HostSessionId::new("cross-role-owner"),
+            boot_id: boot.clone(),
+            host_incarnation: crate::model::HostIncarnation::new("prior-role"),
+        };
+        let proof = HostSessionProof {
+            host_incarnation: crate::model::HostIncarnation::new("current-role"),
+            ..issued.clone()
+        };
+        let paths = crate::daemon::RuntimePaths::discover().unwrap();
+        let _lease = crate::daemon::HostLease::acquire(&paths, &proof).unwrap();
+        let directory = registry::directory(Kind::Native).unwrap();
+        crate::secure_file::prepare_private_directory(&directory).unwrap();
+
+        let current = Process::read(std::process::id() as i32).unwrap();
+        let dead_holder = Process {
+            pid: current.pid,
+            start: current.start.wrapping_add(1),
+        };
+        let dead_root = Process {
+            pid: current.pid,
+            start: current.start.wrapping_add(2),
+        };
+        let cross_role_app = match crate::instance::APPLICATION_ID {
+            "dev.cagents.Cagents" => "dev.cagents.Cagents.Browserless",
+            "dev.cagents.Cagents.Browserless" => "dev.cagents.Cagents",
+            development => development,
+        };
+        let make_source = |thread: &str| {
+            let mut source = super::super::tests::recovery().source;
+            source.proof = Some(issued.clone());
+            source.owned_codex_listener.as_mut().unwrap().allocator = issued.clone();
+            source.launch.session_id = Some(thread.into());
+            source.native_continuity = crate::chat::NativeContinuity::Durable {
+                provider_version: "0.157.1".into(),
+            };
+            source
+        };
+        let make_record =
+            |terminal: TerminalId, application: &str, holder: Process, root: Process| {
+                #[cfg(target_os = "macos")]
+                let build = {
+                    let mut build = registry::BuildIdentity::current(Kind::Native);
+                    build.capabilities.push(SCOPED_SPARE.into());
+                    build
+                };
+                #[cfg(not(target_os = "macos"))]
+                let build = registry::BuildIdentity::current(Kind::Native);
+                Record {
+                    version: 4,
+                    build: Some(build),
+                    kind: Kind::Native,
+                    application: application.into(),
+                    boot: boot.clone(),
+                    terminal,
+                    holder,
+                    root,
+                }
+            };
+
+        // 1. Dead cross-role holder died after publishing a receipt and before
+        // retiring its socket and discovery record.
+        let source = make_source("cross-role-dead");
+        let record = make_record(
+            source.id,
+            cross_role_app,
+            dead_holder.clone(),
+            dead_root.clone(),
+        );
+        #[cfg(target_os = "linux")]
+        let parked = {
+            let account = crate::account::scope::LaunchAccountScope {
+                provider: crate::agent::Provider::Codex,
+                canonical_home: directory.clone(),
+                device: 1,
+                inode: 2,
+                registered_id: None,
+                purge_ids: vec![],
+            };
+            super::super::CodexParkedLaunch::capture(&account, &Default::default()).park(
+                "cross-role-dead".into(),
+                Some("fixture-model".into()),
+                Some("medium".into()),
+                serde_json::from_value(serde_json::json!({
+                    "approval": "on-request",
+                    "sandbox": {"type": "workspaceWrite"},
+                    "service_tier": null
+                }))
+                .unwrap(),
+            )
+        };
+        let receipt = Receipt {
+            record: record.clone(),
+            proof: issued.clone(),
+            sources: vec![source_digest(&source).unwrap()],
+            archive_head: None,
+            paired_closed: true,
+            paired_holder: None,
+            #[cfg(target_os = "linux")]
+            codex_parked: Some(parked.clone()),
+            #[cfg(not(target_os = "linux"))]
+            codex_parked: None,
+        };
+        Store::writer(&directory)
+            .unwrap()
+            .insert([(receipt, ReceiptKind::Exact)])
+            .unwrap();
+        let socket = registry::socket(&directory, source.id);
+        drop(registry::bind(&socket).unwrap());
+        record.create(&directory).unwrap();
+
+        assert_eq!(
+            closed_source(&source, &proof).unwrap(),
+            Some((record.clone(), true))
+        );
+        assert!(!socket.exists());
+        assert!(registry::execution_record(&socket).unwrap().is_none());
+
+        #[cfg(target_os = "linux")]
+        {
+            drop(registry::bind(&socket).unwrap());
+            record.create(&directory).unwrap();
+            assert_eq!(parked_codex_source(&source, &proof).unwrap(), Some(parked));
+            assert!(!socket.exists());
+            assert!(registry::execution_record(&socket).unwrap().is_none());
+        }
+
+        // Detached::release_receipt also retires a dead cross-role holder's
+        // stale discovery after authenticating OriginalRole.
+        drop(registry::bind(&socket).unwrap());
+        record.create(&directory).unwrap();
+        let detached = Detached {
+            record: record.clone(),
+            source: source.clone(),
+            proof: proof.clone(),
+            original_role: registry::OriginalRole::authenticated(&record, &issued, &proof).unwrap(),
+            server_process: None,
+            receipt_proof: issued.clone(),
+        };
+        assert!(
+            detached
+                .release_receipt(true, DetachedWork::Stop, None)
+                .unwrap()
+        );
+        assert!(!socket.exists());
+        assert!(registry::execution_record(&socket).unwrap().is_none());
+
+        // 2. Live cross-role holder must remain completely untouched.
+        let live_source = make_source("cross-role-live");
+        let live_record = make_record(
+            live_source.id,
+            cross_role_app,
+            current.clone(),
+            dead_root.clone(),
+        );
+        let live_receipt = Receipt {
+            record: live_record.clone(),
+            proof: issued.clone(),
+            sources: vec![source_digest(&live_source).unwrap()],
+            archive_head: None,
+            paired_closed: true,
+            paired_holder: None,
+            codex_parked: None,
+        };
+        Store::writer(&directory)
+            .unwrap()
+            .insert([(live_receipt, ReceiptKind::Exact)])
+            .unwrap();
+        let live_socket = registry::socket(&directory, live_source.id);
+        let _live_listener = registry::bind(&live_socket).unwrap();
+        live_record.create(&directory).unwrap();
+        assert!(closed_source(&live_source, &proof).unwrap().is_none());
+        assert_eq!(
+            registry::execution_record(&live_socket).unwrap(),
+            Some(live_record)
+        );
+        assert!(live_socket.exists());
+
+        // 3. Dead cross-role holder whose socket is served by a live listener
+        // (e.g. a successor binding before replacing discovery) stays untouched.
+        let listening_source = make_source("cross-role-listening");
+        let listening_record = make_record(
+            listening_source.id,
+            cross_role_app,
+            dead_holder.clone(),
+            dead_root.clone(),
+        );
+        let listening_receipt = Receipt {
+            record: listening_record.clone(),
+            proof: issued.clone(),
+            sources: vec![source_digest(&listening_source).unwrap()],
+            archive_head: None,
+            paired_closed: true,
+            paired_holder: None,
+            codex_parked: None,
+        };
+        Store::writer(&directory)
+            .unwrap()
+            .insert([(listening_receipt, ReceiptKind::Exact)])
+            .unwrap();
+        let listening_socket = registry::socket(&directory, listening_source.id);
+        let _listening = registry::bind(&listening_socket).unwrap();
+        listening_record.create(&directory).unwrap();
+        assert!(closed_source(&listening_source, &proof).unwrap().is_none());
+        assert_eq!(
+            registry::execution_record(&listening_socket).unwrap(),
+            Some(listening_record)
+        );
+        assert!(listening_socket.exists());
+
+        // 4. Foreign unrelated application must never be touched.
+        let foreign_source = make_source("foreign-dead");
+        let foreign_record = make_record(
+            foreign_source.id,
+            "another.installation",
+            dead_holder,
+            dead_root,
+        );
+        let foreign_receipt = Receipt {
+            record: foreign_record.clone(),
+            proof: issued,
+            sources: vec![source_digest(&foreign_source).unwrap()],
+            archive_head: None,
+            paired_closed: true,
+            paired_holder: None,
+            codex_parked: None,
+        };
+        Store::writer(&directory)
+            .unwrap()
+            .insert([(foreign_receipt, ReceiptKind::Exact)])
+            .unwrap();
+        let foreign_socket = registry::socket(&directory, foreign_source.id);
+        drop(registry::bind(&foreign_socket).unwrap());
+        foreign_record.create(&directory).unwrap();
+        assert!(closed_source(&foreign_source, &proof).unwrap().is_none());
+        assert_eq!(
+            registry::execution_record(&foreign_socket).unwrap(),
+            Some(foreign_record)
+        );
+        assert!(foreign_socket.exists());
+
+        // 5. A replacement record for `source` is still rejected and preserved.
+        let successor = make_record(
+            source.id,
+            crate::instance::APPLICATION_ID,
+            current.clone(),
+            current,
+        );
+        successor.create(&directory).unwrap();
+        assert!(
+            closed_source(&source, &proof)
+                .unwrap_err()
+                .contains("replacement")
+        );
+        assert_eq!(
+            registry::execution_record(&socket).unwrap(),
+            Some(successor)
+        );
     }
 }

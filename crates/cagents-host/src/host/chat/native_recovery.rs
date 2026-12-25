@@ -506,21 +506,34 @@ fn restore_reserved(
     // permanent refusals and no failure authorizes a replacement provider.
     let (recovery, exited) = chat::native_holder::inspect_sources(&record, proof, &requested)
         .map_err(SetupError::Unavailable)?;
+    if !recovery.recognizes(source) {
+        return Err("Native holder does not recognize this exact issued descriptor".into());
+    }
     if exited {
         // Only a window shows the whole report. What the daemon itself asks
         // for, as client 0, it logs and keeps with the update's evidence.
+        // Capture the exit diagnostic before releasing, since retiring
+        // discovery removes the holder's exit note.
         let report = if client == 0 {
             chat::native_holder::exit_status_report
         } else {
             chat::native_holder::exit_report
-        };
-        return Err(SetupError::Invalid(report(
-            &record,
-            recovery.server_process.as_ref(),
-        )));
-    }
-    if !recovery.recognizes(source) {
-        return Err("Native holder does not recognize this exact issued descriptor".into());
+        }(&record, recovery.server_process.as_ref());
+        match release_exited_codex_holder(host, &record, &recovery, source, proof) {
+            Ok(()) => {
+                host.lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .settle_native_adoption(source.id);
+            }
+            Err(release_error) => {
+                tracing::warn!(
+                    session = %source.id,
+                    error = %release_error,
+                    "could not release exited Codex native holder"
+                );
+            }
+        }
+        return Err(SetupError::Invalid(report));
     }
     let result = restore_authenticated(
         host,
@@ -1262,6 +1275,8 @@ struct Orphan {
     /// The conversation as its provider names it. The source of a chat that was
     /// started under the daemon that left doesn't name it yet.
     confirmed: Option<String>,
+    /// Whether a Codex holder's provider server has already exited.
+    exited: bool,
 }
 
 impl Orphan {
@@ -1322,7 +1337,7 @@ pub(in crate::host) fn reattach_left<A>(
             return Ok(false);
         };
         // The start had already found that no update stopped it.
-        reattach(host, record, &orphan.source, true).map(|()| true)
+        reattach(host, record, &orphan, true).map(|()| true)
     });
     match reattached {
         Ok(true) => None,
@@ -1345,8 +1360,8 @@ fn reattach_orphan(
     if !begin(&orphan) {
         return Ok(false);
     }
-    let source = &orphan.source;
-    reattach(host, record, source, preserved.contains(&source.id)).map(|()| true)
+    let id = orphan.source.id;
+    reattach(host, record, &orphan, preserved.contains(&id)).map(|()| true)
 }
 
 /// Which conversation the helper says it has.
@@ -1362,15 +1377,17 @@ fn inspect_orphan(
                 Orphan {
                     source: inspection.source,
                     confirmed: inspection.state.session_id,
+                    exited: false,
                 }
             })
         })
     } else {
         taking_up.ask(HOLDER_INSPECTION, |answer_by| {
             chat::native_holder::inspect_sources_until(record, proof, &[], answer_by).map(
-                |(recovery, _)| Orphan {
+                |(recovery, exited)| Orphan {
                     source: recovery.source,
                     confirmed: recovery.confirmed_thread,
+                    exited,
                 },
             )
         })
@@ -1381,19 +1398,212 @@ fn inspect_orphan(
 fn reattach(
     host: &SharedHost,
     record: &registry::Record,
-    source: &Session,
+    orphan: &Orphan,
     previously_adopted: bool,
 ) -> Result<(), ProtocolError> {
-    if Handle::is_remote_record(record)
-        && super::retained_actor::finish_interrupted_exit(host, record).map_err(|error| {
+    if Handle::is_remote_record(record) {
+        if super::retained_actor::finish_interrupted_exit(host, record).map_err(|error| {
             retryable_unavailable(format!(
                 "An interrupted exit could not be finished: {error}"
             ))
-        })?
-    {
+        })? {
+            return Ok(());
+        }
+    } else if orphan.exited && finish_exited_codex_orphan(host, record, &orphan.source)? {
         return Ok(());
     }
-    restore_with_policy_for_start(host, 0, source, None, previously_adopted).map(|_| ())
+    restore_with_policy_for_start(host, 0, &orphan.source, None, previously_adopted).map(|_| ())
+}
+
+struct ExitedReleaseGuard<'a> {
+    host: &'a SharedHost,
+    id: TerminalId,
+    released: bool,
+}
+
+impl Drop for ExitedReleaseGuard<'_> {
+    fn drop(&mut self) {
+        let mut state = self.host.lock().unwrap_or_else(|p| p.into_inner());
+        state.chat_spawning.remove(&self.id);
+        if self.released {
+            state.settle_native_adoption(self.id);
+        }
+        state.inventory_changed();
+    }
+}
+
+/// Release an authenticated Codex native holder whose provider server has
+/// already exited, retaining its close receipt so `prepare_resume` can reopen
+/// the conversation from disk instead of looping on `has_native_owner`.
+///
+/// The caller must already have verified `recovery.recognizes(source)` and
+/// captured any exit report before calling, since retiring discovery removes
+/// the holder's exit note.
+fn release_exited_codex_holder(
+    host: &SharedHost,
+    record: &registry::Record,
+    recovery: &chat::native_holder::Recovery,
+    source: &Session,
+    proof: &HostSessionProof,
+) -> Result<(), String> {
+    let directory = registry::directory(Kind::Native)?;
+    let socket = registry::socket(&directory, record.terminal);
+    let mut holder = match chat::native_holder::adopt_for_close(record, source, proof) {
+        Ok(holder) => holder,
+        Err(error) => {
+            if registry::recovery_candidate(&socket, Kind::Native)?.is_none()
+                && chat::native_holder::closed_source_for_owner(source, proof, record, false)?
+                    .is_some()
+            {
+                return Ok(());
+            }
+            return Err(error);
+        }
+    };
+    // Spare preserves any accepted timed-park settings on Linux, still upgrades
+    // to Stop if the provider was force-stopped, and succeeds on macOS even if
+    // the provider had forked tools.
+    holder.close_retaining_receipt_with(crate::daemon::owned_children::DetachedWork::Spare)?;
+    if let Some(pair) = recovery.paired_holder.as_ref() {
+        let pair_live = host
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .terminals
+            .get(&pair.terminal)
+            .is_some_and(|current| !current.handle.is_completed());
+        if !pair_live
+            && let Some(issued) = recovery.source.proof.as_ref()
+            && let Ok(role) = registry::OriginalRole::authenticated(pair, issued, proof)
+            && crate::terminal::holder::cleanup::proved_released(pair, proof, role.as_ref())
+                .unwrap_or(false)
+        {
+            let _ = chat::native_holder::confirm_pair_closed(source, proof, record, false);
+        }
+    }
+    Ok(())
+}
+
+fn finish_exited_codex_orphan(
+    host: &SharedHost,
+    record: &registry::Record,
+    source: &Session,
+) -> Result<bool, ProtocolError> {
+    let (proof, mut guard) = {
+        let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
+        if state.shutting_down()
+            || state.chats.contains_key(&source.id)
+            || state.chat_spawning.contains_key(&source.id)
+            || state.chat_handoffs.contains_key(&source.id)
+            || state.native_closing.contains_key(&source.id)
+        {
+            return Err(retryable_unavailable(
+                "Exited Codex holder cleanup is unavailable while another transition is pending",
+            ));
+        }
+        state.chat_spawning.insert(source.id, source.clone());
+        state.inventory_changed();
+        (
+            state.proof().clone(),
+            ExitedReleaseGuard {
+                host,
+                id: source.id,
+                released: false,
+            },
+        )
+    };
+    let directory = registry::directory(Kind::Native).map_err(retryable_unavailable)?;
+    let socket = registry::socket(&directory, record.terminal);
+    match registry::recovery_candidate(&socket, Kind::Native).map_err(retryable_unavailable)? {
+        None => {
+            guard.released = true;
+            return Ok(true);
+        }
+        Some(current) if current != *record => return Ok(false),
+        Some(_) => {}
+    }
+    let (recovery, exited) =
+        chat::native_holder::inspect_sources(record, &proof, std::slice::from_ref(source))
+            .map_err(retryable_unavailable)?;
+    if !exited {
+        return Ok(false);
+    }
+    if !recovery.recognizes(source) {
+        return Err(error(
+            "Native holder does not recognize this exact issued descriptor",
+        ));
+    }
+    let report = chat::native_holder::exit_status_report(record, recovery.server_process.as_ref());
+    release_exited_codex_holder(host, record, &recovery, source, &proof)
+        .map_err(retryable_unavailable)?;
+    guard.released = true;
+    tracing::info!(
+        session = %record.terminal,
+        %report,
+        "released orphaned Codex holder whose provider had already exited"
+    );
+    Ok(true)
+}
+
+/// Release a dead-server Codex holder owned by `source` before `prepare_resume`
+/// checks `has_native_owner`, so a pane whose app-server exited while the
+/// daemon was down can immediately resume from disk without requiring an
+/// explicit close.
+pub(super) fn release_exited_codex_owner_for_start(
+    host: &SharedHost,
+    source: &Session,
+) -> Result<(), SetupError> {
+    if source.launch.provider != Provider::Codex {
+        return Ok(());
+    }
+    let (proof, mut guard) = {
+        let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
+        if state.shutting_down()
+            || state.chats.contains_key(&source.id)
+            || state.chat_spawning.contains_key(&source.id)
+            || state.chat_handoffs.contains_key(&source.id)
+            || state.native_closing.contains_key(&source.id)
+        {
+            return Ok(());
+        }
+        state.chat_spawning.insert(source.id, source.clone());
+        state.inventory_changed();
+        (
+            state.proof().clone(),
+            ExitedReleaseGuard {
+                host,
+                id: source.id,
+                released: false,
+            },
+        )
+    };
+    let directory = registry::directory(Kind::Native).map_err(SetupError::Unavailable)?;
+    let socket = registry::socket(&directory, source.id);
+    let Some(record) =
+        registry::recovery_candidate(&socket, Kind::Native).map_err(SetupError::Unavailable)?
+    else {
+        return Ok(());
+    };
+    if Handle::is_remote_record(&record) {
+        return Ok(());
+    }
+    let Ok((recovery, exited)) =
+        chat::native_holder::inspect_sources(&record, &proof, std::slice::from_ref(source))
+    else {
+        return Ok(());
+    };
+    if !exited || !recovery.recognizes(source) {
+        return Ok(());
+    }
+    let report = chat::native_holder::exit_status_report(&record, recovery.server_process.as_ref());
+    release_exited_codex_holder(host, &record, &recovery, source, &proof)
+        .map_err(SetupError::Unavailable)?;
+    guard.released = true;
+    tracing::info!(
+        session = %source.id,
+        %report,
+        "released exited Codex native holder before preparing resume"
+    );
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1414,6 +1624,7 @@ mod tests {
             Orphan {
                 source,
                 confirmed: confirmed.map(Into::into),
+                exited: false,
             }
         };
         let begun = Begun::default();
@@ -2130,5 +2341,246 @@ mod tests {
             later[0].event.content.as_ref().unwrap().preview,
             "Next prompt"
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn dead_server_codex_holder_is_released_and_prepare_resume_succeeds() {
+        use crate::{
+            chat::{Launch, NativeContinuity, OwnedCodexListener},
+            model::{HostIncarnation, HostSessionId, LaunchRecipe},
+        };
+        use std::{
+            io::Write,
+            os::unix::{ffi::OsStrExt, fs::OpenOptionsExt},
+        };
+
+        const STAGE: &str = "CAGENTS_NATIVE_DEAD_SERVER_CODEX_RESUME_TEST";
+        if std::env::var_os(STAGE).is_none() {
+            let root = crate::fixture_tempdir().unwrap();
+            let name = thread::current().name().unwrap().to_owned();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", &name, "--nocapture"])
+                .env(STAGE, "1")
+                .env("XDG_RUNTIME_DIR", root.path())
+                .env("XDG_DATA_HOME", root.path().join("data"))
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "stdout={}\nstderr={}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        let workspace = crate::fixture_tempdir().unwrap();
+        let boot = crate::daemon::read_boot_id().unwrap();
+        let original_proof = HostSessionProof {
+            host_session_id: HostSessionId::new("dead-codex-holder"),
+            host_incarnation: HostIncarnation::new("original"),
+            boot_id: boot,
+        };
+        let successor_proof = HostSessionProof {
+            host_incarnation: HostIncarnation::new("successor"),
+            ..original_proof.clone()
+        };
+        let paths = crate::daemon::RuntimePaths::discover().unwrap();
+        let original_lease = crate::daemon::HostLease::acquire(&paths, &original_proof).unwrap();
+
+        #[derive(Default)]
+        struct Cleanup(Vec<registry::Record>);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                for record in &self.0 {
+                    for process in [&record.holder, &record.root] {
+                        if process.is_current() {
+                            unsafe { libc::kill(process.pid, libc::SIGKILL) };
+                        }
+                    }
+                }
+            }
+        }
+        let mut cleanup = Cleanup::default();
+
+        let mut spawn_dead_server = |script: &str| -> (Session, registry::Record) {
+            let id = TerminalId::new();
+            let socket = workspace
+                .path()
+                .join(format!("cagents-codex-{id}/control.sock"));
+            let fifo = workspace.path().join(format!("finish-{id}"));
+            let fifo_cstr = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+            assert_eq!(unsafe { libc::mkfifo(fifo_cstr.as_ptr(), 0o600) }, 0);
+
+            let mut source = Session {
+                id,
+                launch: Launch {
+                    provider: Provider::Codex,
+                    recipe: LaunchRecipe {
+                        program: "codex".into(),
+                        arguments: vec!["--remote".into(), format!("unix://{}", socket.display())],
+                        working_directory: workspace.path().to_path_buf(),
+                        environment: Default::default(),
+                        unset_environment: Default::default(),
+                    },
+                    session_id: None,
+                    draft_model: None,
+                },
+                proof: Some(original_proof.clone()),
+                terminal: None,
+                owned_codex_listener: Some(OwnedCodexListener {
+                    socket: socket.clone(),
+                    allocator: original_proof.clone(),
+                }),
+                native_continuity: NativeContinuity::ReconnectOnly,
+            };
+            let context = Arc::new(chat::protocol::ExecutionContext::new(Some(Arc::new(
+                std::fs::File::open(workspace.path()).unwrap(),
+            ))));
+            let spec = chat::protocol::ProcessSpec {
+                stdout_noise: None,
+                followed: false,
+                execution: Some(context.clone()),
+                messages: None,
+                transport: chat::protocol::TransportSpec::OwnedUnixWebSocket { socket },
+                program: "/bin/sh".into(),
+                arguments: vec![
+                    "-c".into(),
+                    script.into(),
+                    "fixture".into(),
+                    fifo.to_string_lossy().into_owned(),
+                ],
+                working_directory: workspace.path().to_path_buf(),
+                environment: Default::default(),
+                unset_environment: Default::default(),
+            };
+            let mut holder = chat::native_holder::spawn(spec, source.clone()).unwrap();
+            context.installed();
+            let record = registry::evidence(
+                &registry::socket(&registry::directory(Kind::Native).unwrap(), id),
+                Kind::Native,
+            )
+            .unwrap()
+            .unwrap();
+            cleanup.0.push(record.clone());
+
+            let thread_id = uuid::Uuid::new_v4().to_string();
+            let identity = chat::protocol::ServerIdentity {
+                user_agent: "cagents/0.157.1 (Linux)".into(),
+                canonical_home: workspace.path().join("codex-home"),
+                reported_home: workspace.path().join("codex-home").display().to_string(),
+            };
+            holder
+                .confirm(thread_id.clone(), identity, record.root.clone())
+                .unwrap();
+            source.launch.session_id = Some(thread_id);
+            source.native_continuity = NativeContinuity::Durable {
+                provider_version: "0.157.1".into(),
+            };
+            chat::protocol::align_resume_identity(&mut source.launch).unwrap();
+            let _detached = holder.preserve();
+
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let mut writer = loop {
+                match std::fs::OpenOptions::new()
+                    .write(true)
+                    .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
+                    .open(&fifo)
+                {
+                    Ok(writer) => break writer,
+                    Err(error) if error.raw_os_error() == Some(libc::ENXIO) => {
+                        assert!(Instant::now() < deadline, "provider did not open fifo");
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(error) => panic!("{error}"),
+                }
+            };
+            writer.write_all(b"finish\n").unwrap();
+            drop(writer);
+            while !chat::native_holder::inspect(&record, &original_proof)
+                .unwrap()
+                .1
+            {
+                assert!(Instant::now() < deadline, "holder never reported exited");
+                thread::sleep(Duration::from_millis(10));
+            }
+            assert!(
+                record.root.is_current(),
+                "dead server should stay unreaped under its holder until released"
+            );
+            (source, record)
+        };
+
+        let (resume_source, resume_record) = spawn_dead_server("read line < \"$1\"");
+        let (diag_source, diag_record) =
+            spawn_dead_server("echo dead-server-stderr >&2; read line < \"$1\"; exit 7");
+        let (orphan_source, orphan_record) = spawn_dead_server("read line < \"$1\"");
+
+        drop(original_lease);
+        let _successor_lease = crate::daemon::HostLease::acquire(&paths, &successor_proof).unwrap();
+        let mut state = HostState::new(successor_proof.clone());
+        state.enable_holder_recovery();
+        state.register_client(0);
+        state.install_model(
+            crate::host::model::Registry::at(&workspace.path().join("model.sqlite3")).unwrap(),
+        );
+        let host = Arc::new(HostLock::new(state));
+
+        // 1. Direct prepare_resume releases the dead-server holder and returns
+        // a fresh successor descriptor instead of looping on has_native_owner.
+        assert!(has_native_owner(&resume_source).unwrap());
+        let resumed = prepare_resume(&host, resume_source.clone(), None, None, false).unwrap();
+        assert_ne!(resumed.id, resume_source.id);
+        assert_eq!(resumed.launch.session_id, resume_source.launch.session_id);
+        assert!(!has_native_owner(&resume_source).unwrap());
+        assert_eq!(
+            chat::native_holder::closed_source(&resume_source, &successor_proof).unwrap(),
+            Some((resume_record.clone(), true))
+        );
+        assert!(resume_record.holder.reaped());
+        assert!(resume_record.root.reaped());
+
+        // 2. Direct restore_for_start preserves the full exit diagnostic while
+        // releasing the dead-server holder so a follow-up prepare_resume works.
+        assert!(has_native_owner(&diag_source).unwrap());
+        let refusal = restore_for_start(&host, 1, &diag_source).unwrap_err();
+        assert!(
+            refusal
+                .message
+                .contains("Provider exited with exit status: 7"),
+            "unexpected refusal: {}",
+            refusal.message
+        );
+        assert!(
+            refusal.message.contains("dead-server-stderr"),
+            "stderr diagnostic was lost: {}",
+            refusal.message
+        );
+        assert!(!has_native_owner(&diag_source).unwrap());
+        assert_eq!(
+            chat::native_holder::closed_source(&diag_source, &successor_proof).unwrap(),
+            Some((diag_record.clone(), true))
+        );
+        assert!(diag_record.holder.reaped());
+        assert!(diag_record.root.reaped());
+        let resumed_diag = prepare_resume(&host, diag_source.clone(), None, None, false).unwrap();
+        assert_ne!(resumed_diag.id, diag_source.id);
+
+        // 3. Startup orphan recovery releases dead-server Codex holders cleanly
+        // so prepare_resume succeeds immediately afterward.
+        assert!(has_native_owner(&orphan_source).unwrap());
+        restore_orphaned_native(&host, &[]).unwrap();
+        assert!(!has_native_owner(&orphan_source).unwrap());
+        assert_eq!(
+            chat::native_holder::closed_source(&orphan_source, &successor_proof).unwrap(),
+            Some((orphan_record.clone(), true))
+        );
+        assert!(host.lock().unwrap().native_adoption_failures.is_empty());
+        assert!(orphan_record.holder.reaped());
+        assert!(orphan_record.root.reaped());
+        let resumed_orphan =
+            prepare_resume(&host, orphan_source.clone(), None, None, false).unwrap();
+        assert_ne!(resumed_orphan.id, orphan_source.id);
     }
 }

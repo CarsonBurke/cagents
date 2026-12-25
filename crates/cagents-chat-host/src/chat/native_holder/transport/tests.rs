@@ -2707,3 +2707,437 @@ fn send_and_receive_handle_would_block_and_report_clean_timeout() {
 fn the_protocol_number_is_the_one_every_version_takes() {
     assert_eq!(PROTOCOL, 3);
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn inspect_reports_exited_for_confirmed_zombie_server() {
+    const STAGE: &str = "CAGENTS_NATIVE_ZOMBIE_INSPECT_TEST";
+    if std::env::var_os(STAGE).is_none() {
+        let root = tempfile::tempdir().unwrap();
+        let name = std::thread::current().name().unwrap().to_owned();
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &name, "--nocapture"])
+            .env(STAGE, "1")
+            .env("XDG_RUNTIME_DIR", root.path())
+            .env("XDG_DATA_HOME", root.path().join("data"))
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "stdout={} stderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+
+    let directory = tempfile::tempdir().unwrap();
+    let fifo = directory.path().join("finish");
+    use std::os::unix::ffi::OsStrExt;
+    let path = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+    let mut source = super::super::tests::recovery().source;
+    let boot = crate::daemon::read_boot_id().unwrap();
+    source.proof.as_mut().unwrap().boot_id = boot.clone();
+    source
+        .owned_codex_listener
+        .as_mut()
+        .unwrap()
+        .allocator
+        .boot_id = boot;
+    let spec = ProcessSpec {
+        stdout_noise: None,
+        followed: false,
+        execution: None,
+        messages: None,
+        transport: TransportSpec::OwnedUnixWebSocket {
+            socket: source.owned_codex_listener.as_ref().unwrap().socket.clone(),
+        },
+        program: "/bin/sh".into(),
+        arguments: vec!["-c".into(), "read line < finish".into()],
+        working_directory: directory.path().into(),
+        environment: Default::default(),
+        unset_environment: Default::default(),
+    };
+    let paths = crate::daemon::RuntimePaths::discover().unwrap();
+    let proof = source.proof.clone().unwrap();
+    let _lease = crate::daemon::HostLease::acquire(&paths, &proof).unwrap();
+    let mut holder = spawn(spec, source).unwrap();
+    let record = holder.identity.record.clone();
+    holder
+        .confirm(
+            uuid::Uuid::new_v4().to_string(),
+            super::super::tests::server_identity(),
+            record.root.clone(),
+        )
+        .unwrap();
+    let detached = holder.preserve();
+    struct Cleanup(super::super::Detached);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = self.0.close();
+        }
+    }
+    let cleanup = Cleanup(detached);
+
+    let (_, exited_before) = inspect(&record, &proof).unwrap();
+    assert!(
+        !exited_before,
+        "running confirmed server must not report exited"
+    );
+
+    let pin = pin_provider_process(&record.root).unwrap();
+    use std::os::unix::fs::OpenOptionsExt;
+    let deadline = Instant::now() + TIMEOUT;
+    let mut writer = loop {
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
+            .open(&fifo)
+        {
+            Ok(writer) => break writer,
+            Err(error) if error.raw_os_error() == Some(libc::ENXIO) => {
+                assert!(Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(error) => panic!("{error}"),
+        }
+    };
+    writer.write_all(b"finish\n").unwrap();
+    drop(writer);
+    while ensure_provider_live(&pin).is_ok() {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        record.root.is_current(),
+        "confirmed server must remain an unreaped zombie owned by its holder"
+    );
+
+    let (_, exited_after) = inspect(&record, &proof).unwrap();
+    assert!(
+        exited_after,
+        "inspect must report exited=true for a confirmed zombie server"
+    );
+
+    cleanup.0.close().unwrap();
+    assert!(record.root.reaped());
+}
+
+#[test]
+fn holder_exits_with_cleanup_proved_only_after_recording_release() {
+    const STAGE: &str = "CAGENTS_NATIVE_CLEANUP_PROVED_EXIT_TEST";
+    if std::env::var_os(STAGE).is_none() {
+        let name = std::thread::current().name().unwrap().to_owned();
+        for stage in ["unrecordable", "busy-retry"] {
+            let directory = tempfile::tempdir_in("/var/tmp").unwrap();
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", &name, "--nocapture"])
+                .env(STAGE, stage)
+                .env("XDG_RUNTIME_DIR", directory.path())
+                .env("XDG_DATA_HOME", directory.path().join("data"))
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{stage}: stdout={}\nstderr={}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        return;
+    }
+
+    let stage = std::env::var(STAGE).unwrap();
+    let mut source = super::super::tests::recovery().source;
+    let boot = crate::daemon::read_boot_id().unwrap();
+    source.proof.as_mut().unwrap().boot_id = boot.clone();
+    source
+        .owned_codex_listener
+        .as_mut()
+        .unwrap()
+        .allocator
+        .boot_id = boot.clone();
+    let socket = source.owned_codex_listener.as_ref().unwrap().socket.clone();
+    let working = tempfile::tempdir_in("/var/tmp").unwrap();
+    let context = std::sync::Arc::new(crate::chat::protocol::ExecutionContext::new(Some(
+        std::sync::Arc::new(std::fs::File::open(working.path()).unwrap()),
+    )));
+    let spec = ProcessSpec {
+        stdout_noise: None,
+        followed: false,
+        execution: Some(context.clone()),
+        messages: None,
+        transport: TransportSpec::OwnedUnixWebSocket { socket },
+        program: "/bin/sleep".into(),
+        arguments: vec!["60".into()],
+        working_directory: working.path().to_owned(),
+        environment: Default::default(),
+        unset_environment: Default::default(),
+    };
+    let paths = crate::daemon::RuntimePaths::discover().unwrap();
+    let proof = source.proof.clone().unwrap();
+    let _lease = crate::daemon::HostLease::acquire(&paths, &proof).unwrap();
+
+    if stage == "unrecordable" {
+        let mut holder = spawn(spec, source).unwrap();
+        let record = holder.identity.record.clone();
+        // Replace the receipts directory with a regular file so receipt
+        // publication and discovery removal cannot succeed.
+        let receipts = registry::directory(Kind::Native).unwrap();
+        std::fs::remove_dir_all(&receipts).unwrap();
+        std::fs::write(&receipts, b"").unwrap();
+        holder.release_on_drop = false;
+        drop(holder);
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while record.holder.is_current() {
+            if Instant::now() >= deadline {
+                for process in [&record.holder, &record.root] {
+                    if process.is_current() {
+                        unsafe { libc::kill(process.pid, libc::SIGKILL) };
+                    }
+                }
+                panic!("the holder did not exit after unrecordable release");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(record.root.reaped());
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(
+            context.outcome(),
+            LaunchOutcome::Uncertain,
+            "failed receipt publication must not exit with CLEANUP_PROVED"
+        );
+        return;
+    }
+
+    // Pre-initialize the SQLite ledger with an unrelated receipt, then hold an
+    // IMMEDIATE write lock longer than FINAL_RELEASE_BUSY_SLICE so the first
+    // Drop release attempt fails busy and a retry must succeed.
+    let directory = registry::directory(Kind::Native).unwrap();
+    crate::secure_file::prepare_private_directory(&directory).unwrap();
+    let mut seed_source = super::super::tests::recovery().source;
+    seed_source.proof = Some(proof.clone());
+    seed_source.owned_codex_listener.as_mut().unwrap().allocator = proof.clone();
+    let seed_record = Record {
+        version: 4,
+        build: None,
+        kind: Kind::Native,
+        application: crate::instance::APPLICATION_ID.into(),
+        boot,
+        terminal: seed_source.id,
+        holder: Process { pid: 1, start: 1 },
+        root: Process { pid: 2, start: 2 },
+    };
+    super::super::publish_closed_source(&seed_record, &proof, &seed_source).unwrap();
+
+    let mut holder = spawn(spec, source).unwrap();
+    let record = holder.identity.record.clone();
+    let db_path = directory.join("close-receipts.sqlite");
+    let (locked_tx, locked_rx) = std::sync::mpsc::sync_channel(1);
+    let locker = std::thread::spawn(move || {
+        let mut connection = rusqlite::Connection::open(db_path).unwrap();
+        let tx = connection
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .unwrap();
+        locked_tx.send(()).unwrap();
+        std::thread::sleep(Duration::from_millis(2800));
+        tx.commit().unwrap();
+    });
+    locked_rx.recv_timeout(TIMEOUT).unwrap();
+    holder.release_on_drop = false;
+    drop(holder);
+    locker.join().unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(12);
+    while record.holder.is_current() {
+        assert!(
+            Instant::now() < deadline,
+            "the holder did not finish retrying release after SQLite lock cleared"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(record.root.reaped());
+    assert!(
+        registry::execution_record(&registry::socket(&directory, record.terminal))
+            .unwrap()
+            .is_none(),
+        "discovery record must be retired after busy-lock retry succeeds"
+    );
+    crate::test_timing::eventually("proved cleanup after busy-lock retry", || {
+        context.outcome() == LaunchOutcome::TeardownProved
+    });
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn release_parked_finishes_on_control_disconnect_after_slow_terminate() {
+    use crate::{account::scope::LaunchAccountScope, agent::Provider};
+
+    const STAGE: &str = "CAGENTS_NATIVE_PARKED_SLOW_TERMINATE_TEST";
+    if std::env::var_os(STAGE).is_none() {
+        let directory = tempfile::tempdir_in("/var/tmp").unwrap();
+        let name = std::thread::current().name().unwrap().to_owned();
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &name, "--nocapture"])
+            .env(STAGE, "1")
+            .env("XDG_RUNTIME_DIR", directory.path())
+            .env("XDG_DATA_HOME", directory.path().join("data"))
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+
+    let workspace = tempfile::tempdir_in("/var/tmp").unwrap();
+    let mut source = super::super::tests::recovery().source;
+    let boot = crate::daemon::read_boot_id().unwrap();
+    source.proof.as_mut().unwrap().boot_id = boot.clone();
+    let listener = source.owned_codex_listener.as_mut().unwrap();
+    listener.allocator.boot_id = boot;
+    let thread = uuid::Uuid::new_v4().to_string();
+    source.launch.session_id = Some(thread.clone());
+    // The launcher forks a detached keeper process (in its own session so
+    // ReleaseParked's sparing teardown does not kill it) which in turn spawns
+    // the confirmed server and keeps that server unreaped until `reap-server`
+    // appears, forcing the first `terminate(2s)` call to return `Ok(false)`.
+    let spec = ProcessSpec {
+        transport: TransportSpec::OwnedUnixWebSocket {
+            socket: listener.socket.clone(),
+        },
+        ..ProcessSpec::from(&crate::model::LaunchRecipe {
+            program: "/usr/bin/python3".into(),
+            arguments: vec![
+                "-c".into(),
+                r#"
+import os, pathlib, subprocess, time
+if os.fork() == 0:
+    os.setsid()
+    server = subprocess.Popen(['/bin/sleep', '30'])
+    pathlib.Path('pids.tmp').write_text(f'{os.getpid()} {server.pid}')
+    pathlib.Path('pids.tmp').rename('pids')
+    deadline = time.monotonic() + 20
+    while not pathlib.Path('reap-server').exists() and time.monotonic() < deadline:
+        time.sleep(0.02)
+    server.wait()
+    os._exit(0)
+time.sleep(30)
+"#
+                .into(),
+            ],
+            working_directory: workspace.path().into(),
+            environment: Default::default(),
+            unset_environment: Default::default(),
+        })
+    };
+
+    let paths = crate::daemon::RuntimePaths::discover().unwrap();
+    let proof = source.proof.clone().unwrap();
+    let _lease = crate::daemon::HostLease::acquire(&paths, &proof).unwrap();
+    let mut holder = spawn(spec, source.clone()).unwrap();
+    let record = holder.identity.record.clone();
+
+    let deadline = Instant::now() + TIMEOUT;
+    let pids = loop {
+        if let Ok(raw) = std::fs::read_to_string(workspace.path().join("pids")) {
+            break raw;
+        }
+        assert!(Instant::now() < deadline, "fixture did not publish pids");
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let mut pids = pids
+        .split_whitespace()
+        .map(|pid| Process::read(pid.parse().unwrap()).unwrap());
+    let keeper = pids.next().unwrap();
+    let server = pids.next().unwrap();
+    struct StopKeeper(crate::pinned_process::PinnedProcess);
+    impl Drop for StopKeeper {
+        fn drop(&mut self) {
+            let _ = self.0.signal(libc::SIGKILL);
+        }
+    }
+    let _keeper_guard = StopKeeper(pin_provider_process(&keeper).unwrap());
+
+    let identity = super::super::tests::server_identity();
+    let provider_version = super::super::codex_version(&identity.user_agent)
+        .unwrap()
+        .to_owned();
+    holder
+        .confirm(thread.clone(), identity, server.clone())
+        .unwrap();
+    source.native_continuity = crate::chat::NativeContinuity::Durable { provider_version };
+
+    let scope = LaunchAccountScope {
+        provider: Provider::Codex,
+        canonical_home: workspace.path().into(),
+        device: 1,
+        inode: 2,
+        registered_id: None,
+        purge_ids: vec![],
+    };
+    let parked = super::super::CodexParkedLaunch::capture(&scope, &BTreeMap::new()).park(
+        thread,
+        Some("fixture-model".into()),
+        Some("medium".into()),
+        serde_json::from_value(serde_json::json!({
+            "approval": "on-request",
+            "sandbox": {"type": "workspaceWrite"},
+            "service_tier": null
+        }))
+        .unwrap(),
+    );
+
+    let control = holder.control.take().unwrap();
+    holder.release_on_drop = false;
+    send(
+        &control,
+        &Request::ReleaseParked(Box::new(parked.clone())),
+        TIMEOUT,
+    )
+    .unwrap();
+    let reply: Option<Report> = receive(&control, CLOSE_TIMEOUT).unwrap();
+    match reply {
+        Some(Report::Failed(message)) => {
+            assert!(
+                message.contains("still stopping"),
+                "expected slow-terminate failure, got: {message}"
+            );
+        }
+        _ => panic!("expected Report::Failed while server remained unreaped"),
+    }
+
+    // Disconnect control (simulating daemon loss) right after ReleaseParked's
+    // initial terminate(2s) returned Ok(false), then let the keeper reap the
+    // killed server. The holder must drop Residence and publish the parked
+    // receipt instead of looping back into orphan().
+    drop(control);
+    std::fs::write(workspace.path().join("reap-server"), b"").unwrap();
+
+    let deadline = Instant::now() + TIMEOUT + Duration::from_secs(5);
+    while record.holder.is_current() {
+        assert!(
+            Instant::now() < deadline,
+            "holder looped back into orphan instead of finishing ReleaseParked on disconnect"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(server.reaped());
+    assert!(record.root.reaped());
+    assert!(
+        registry::evidence(
+            &registry::socket(&registry::directory(Kind::Native).unwrap(), source.id),
+            Kind::Native,
+        )
+        .unwrap()
+        .is_none()
+    );
+    assert_eq!(
+        super::super::parked_codex_source(&source, &proof).unwrap(),
+        Some(parked)
+    );
+}
