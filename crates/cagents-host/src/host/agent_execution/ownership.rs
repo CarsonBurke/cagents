@@ -21,6 +21,30 @@ pub(in crate::host) enum Reconciliation {
     UserOwned,
 }
 
+/// Who operates an agent from its conversation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::host) enum Operator {
+    /// The person, who takes the agent over from its owner by it.
+    Person,
+    /// An agent with Full approvals, which takes nothing over: the agent
+    /// keeps its owner, its controls and its run, and nothing records the
+    /// person as having done it.
+    Agent,
+}
+
+/// Who `client` operates an agent as, from its approvals as they are now, or
+/// why it may operate none. The caller holds neither the host's nor the
+/// registry's lock.
+pub(in crate::host) fn operator(
+    host: &SharedHost,
+    client: ClientId,
+) -> Result<Operator, ProtocolError> {
+    if super::terminals::acting_for(host, client).is_none() {
+        return Ok(Operator::Person);
+    }
+    super::terminals::require_full(host, client).map(|()| Operator::Agent)
+}
+
 #[cfg(test)]
 pub(in crate::host) fn interactive<R: From<ServerResponse>>(
     host: &SharedHost,
@@ -31,11 +55,14 @@ pub(in crate::host) fn interactive<R: From<ServerResponse>>(
     interactive_unless(host, client, request, |_| Ok(false), apply)
 }
 
-/// Runs `apply`, a person's `request`, once they direct the agent it operates,
-/// unless `came_late` says, when nothing else can give the agent work, that
+/// Runs `apply`, a `request` of the person or of an agent that may operate the
+/// agent it is for, unless `came_late` says, when nothing else can give the agent work, that
 /// the request was for what is over by now. It is then done, and leaves the
 /// agent, its owner and what waits as they are. `came_late` is told whether a
 /// run waits for its provider to take a prompt.
+///
+/// A person who directs the agent with it takes the agent over first. An agent
+/// doesn't: see [`Operator`].
 pub(in crate::host) fn interactive_unless<R: From<ServerResponse>>(
     host: &SharedHost,
     client: ClientId,
@@ -89,16 +116,10 @@ pub(in crate::host) fn interactive_unless<R: From<ServerResponse>>(
             }
             _ => true,
         };
-    // Operating a cagents agent from its conversation takes it over from its
-    // owner and records the person as having done so. An agent's connection
-    // doesn't, whatever its approvals: the owner keeps the agent's controls.
-    if claims && super::terminals::acting_for(host, client).is_some() {
-        return Err(ProtocolError::new(
-            ProtocolErrorCode::PermissionDenied,
-            super::terminals::Guardrail::AgentTakeover.refusal(),
-            false,
-        ));
-    }
+    // Whoever directs the agent needs its conversation to be the one they are
+    // attached to, with nothing on its way that changes it; only the person
+    // takes the agent over by it.
+    let agent_directs = claims && operator(host, client)? == Operator::Agent;
     // A background run is shown because it asked something, so answering it is
     // what the person was asked for. The conversation stays the automation's,
     // whose next run goes on with it, until they send a message of their own.
@@ -161,29 +182,43 @@ pub(in crate::host) fn interactive_unless<R: From<ServerResponse>>(
         if let Some(refusal) = refusal {
             return Err(unavailable(refusal.into()));
         }
-        let withdraws = dispatch.is_some()
-            && matches!(
-                &request,
-                ClientRequest::ChatCommand {
-                    command: Command::Interrupt,
-                    ..
-                }
-            );
-        if withdraws {
-            // The person stops the run itself, so not even an answer its
-            // provider saved is how it ends.
-            keep_cut_turn_of(host, &registry, agent.id);
-        }
-        if claim_from_owner(host, &registry, &agent).map_err(unavailable)? {
-            announce(host, &registry);
+        let interrupts = matches!(
+            &request,
+            ClientRequest::ChatCommand {
+                command: Command::Interrupt,
+                ..
+            }
+        );
+        let withdraws = interrupts && dispatch.is_some();
+        if agent_directs {
+            // With no takeover to end it, a run that waits to go on after it
+            // was cut off would go on in spite of the interrupt, so it is
+            // given up as its owner's interrupt gives it up.
+            if interrupts {
+                forgo_continuations(host, &registry, agent.id).map_err(unavailable)?;
+            }
+        } else {
+            if withdraws {
+                // The person stops the run itself, so not even an answer its
+                // provider saved is how it ends.
+                keep_cut_turn_of(host, &registry, agent.id);
+            }
+            if claim_from_owner(host, &registry, &agent).map_err(unavailable)? {
+                announce(host, &registry);
+            }
         }
         // Stopping a run whose provider is still starting withdraws its prompt;
         // otherwise its dispatcher would deliver it once the provider is ready.
-        // The provider has no turn yet, so the interrupt stops there. That the
-        // person stopped it is noted first: a message the withdrawn run was
-        // made of goes back to the courier.
+        // The provider has no turn yet, so the interrupt stops there. Who
+        // stopped it is noted first: a message the withdrawn run was made of
+        // goes back to the courier.
         if withdraws {
-            super::continuation::interrupted(host, id);
+            let who = if agent_directs {
+                Who::Owner
+            } else {
+                Who::Person
+            };
+            super::continuation::interrupted_by(host, id, who);
             withdraw_undelivered(host, &mut dispatch, None).map_err(unavailable)?;
             return Ok(ServerResponse::Accepted.into());
         }
@@ -192,7 +227,8 @@ pub(in crate::host) fn interactive_unless<R: From<ServerResponse>>(
 }
 
 /// Takes the agent whose conversation `chat` is, if it is one's, over from its
-/// owner, as a message the person sends it does.
+/// owner, as a message the person sends it does. An agent that may operate it
+/// leaves it with its owner: see [`Operator`].
 pub(in crate::host) fn take_over(
     host: &SharedHost,
     client: ClientId,
@@ -213,12 +249,8 @@ pub(in crate::host) fn take_over(
     let Some(bound) = agent()?.filter(|agent| !agent.closed) else {
         return Ok(());
     };
-    if super::terminals::acting_for(host, client).is_some() {
-        return Err(ProtocolError::new(
-            ProtocolErrorCode::PermissionDenied,
-            super::terminals::Guardrail::AgentTakeover.refusal(),
-            false,
-        ));
+    if operator(host, client)? == Operator::Agent {
+        return Ok(());
     }
     let gate = agent_gate(host, bound.id);
     let _dispatch = gate.lock().unwrap_or_else(|p| p.into_inner());

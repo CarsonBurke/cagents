@@ -230,8 +230,9 @@ fn the_persons_shell_acts_for_them_and_an_agents_terminal_inherits_its_standing(
         Some(Tier::ReadOnly)
     );
 
-    // No agent types into the person's shell, not even one running in it
-    // with nothing asking: the shell would run what it typed as the person.
+    // No agent whose approvals are limited types into the person's shell, not
+    // even one running in it: the shell would run what it typed as the person.
+    // One with Full approvals may, as it may into any terminal.
     request_as(
         GUEST,
         ClientRequest::Authenticate {
@@ -249,6 +250,7 @@ fn the_persons_shell_acts_for_them_and_an_agents_terminal_inherits_its_standing(
         "{}",
         error.message
     );
+    super::terminals::admit(&host, LEAD, &typing).unwrap();
     // A shell the lead started is the lead's to type in.
     super::terminals::admit(
         &host,

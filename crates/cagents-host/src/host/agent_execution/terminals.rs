@@ -11,14 +11,15 @@
 //!   as the person by other means (`systemd-run --user`, the person's shell
 //!   startup files), so refusing it ownership is no boundary; it only stops
 //!   legitimate work such as a lead agent arranging its workers' panes and
-//!   channels. It may also change other sessions and the shared workspace,
-//!   and each such change is logged with the agent's lineage, while a
-//!   request that carries an authority must carry its own, so the services
-//!   that record who acted record the agent.
-//! - Some requests stay the person's whatever the agent's approvals:
-//!   [`Guardrail`] lists them. They are consent guardrails, not security
-//!   boundaries: a request there is the person's own decision, speaks for
-//!   them, or decides whether a request for their decision reaches them.
+//!   channels. So it may do to any session on this computer, and to the
+//!   shared workspace, what the person may, as the agent it is: each such
+//!   change is logged with the agent's lineage, a request that carries an
+//!   authority must carry its own, so the services that record who acted
+//!   record the agent, and an agent it acts on keeps its owner and controls.
+//! - What would say that the person did it stays the person's whatever the
+//!   agent's approvals: words recorded as theirs, what they have seen, and
+//!   the authority they give another device. [`Guardrail`] lists those
+//!   requests. They are consent guardrails, not security boundaries.
 //!
 //! Starting a terminal, typing into one the agent started, and opening,
 //! closing or driving its browser panes are the agent's own work, which it
@@ -27,9 +28,10 @@
 //! requests it. They are refused only to a session a sandbox confines, or may
 //! confine, since the terminal or browser runs outside it: see
 //! [`Ceiling::sandbox`](crate::agent_execution::permission::Ceiling::sandbox).
-//! Typing into its own session or a delegated agent's could answer their
-//! permission prompts, so that requires Full, as approving a child's request
-//! does. A lineage acts only on the browser panes it or an agent it delegated
+//! Typing into any other terminal, its own session's included, could answer
+//! a permission prompt there, so that requires Full, as approving a child's
+//! request does: no agent whose approvals are limited widens them that way.
+//! An agent drives only the browser panes it or an agent it delegated
 //! to opened: see [`crate::browser_agent`]. A linked computer's session is
 //! held to the lineage rule and to Full for this work whatever its approvals,
 //! since it runs on another computer. Hosted peers must authenticate before
@@ -68,7 +70,13 @@ enum Access<'a> {
     Person(Guardrail),
 }
 
-/// Why a request stays the person's even for an agent with Full approvals.
+/// Why a request stays the person's even for an agent with Full approvals,
+/// which otherwise does what the person may, recorded as the agent. Each would
+/// make cagents say that the person did something they didn't: it records
+/// words, a name or a decision as theirs, says what they have seen, or lets
+/// another device act for them. Where an agent has a way of its own to the
+/// same end, the refusal names it.
+///
 /// Each is a consent guardrail, not a security boundary: an unsandboxed
 /// agent could reach the same effect another way, and these refusals keep a
 /// well-behaved one from taking the person's decision, or voice, by accident.
@@ -83,9 +91,6 @@ pub(in crate::host) enum Guardrail {
     Phones,
     /// Words a conversation would record as the person's own.
     Voice,
-    /// Input to a terminal the agent doesn't control, which could answer
-    /// that session's permission prompts and reads as the person's typing.
-    TypingElsewhere,
     /// The window's own start, resume and hand-over of a conversation or
     /// terminal, which records the result as the person's or hands another
     /// session's lineage to the caller, and the pane descriptors it starts
@@ -100,10 +105,6 @@ pub(in crate::host) enum Guardrail {
     Merging,
     /// Accepting what removing a worktree from the Work board would lose.
     WorkRemoval,
-    /// Operating a cagents agent from its conversation, which takes it over
-    /// from the session that started it and records the person as having
-    /// done so.
-    AgentTakeover,
     /// The name the person gave a pane or channel, which shows over any an
     /// agent gives it.
     Names,
@@ -130,10 +131,6 @@ impl Guardrail {
                 "Only the person speaks in their own name in a conversation: it would record this as theirs",
                 "Use `cagents send` or `cagents agent message`, which say it came from this agent.",
             ),
-            Self::TypingElsewhere => (
-                "Typing into another session's terminal could answer its permission prompts and reads as the person's input",
-                "Message it with `cagents send` instead.",
-            ),
             Self::WindowSessions => (
                 "A window writes what its panes show, and starts, resumes and hands over the person's own conversations and terminals, which records them as the person's",
                 "Use `cagents agent spawn`, `cagents agent resume`, `cagents terminal spawn` or `cagents channel move`, which record this agent.",
@@ -153,10 +150,6 @@ impl Guardrail {
             Self::WorkRemoval => (
                 "Only the person accepts what removing a worktree would lose",
                 "Ask the person to remove it from the Work board.",
-            ),
-            Self::AgentTakeover => (
-                "Operating a cagents agent from its conversation takes it over from the session that started it, as the person",
-                "Its owner controls it with `cagents agent interrupt` and `cagents agent close`; message it with `cagents send`.",
             ),
             Self::Names => (
                 "Only the person gives or changes their own name for a pane or channel",
@@ -776,15 +769,12 @@ fn admit_access(
             Reach::Limited => Err(denied(limited_refusal())),
             Reach::Peer => Err(denied(PEER_REFUSAL)),
         },
-        Access::Shared => match reach(host, client_id)? {
-            Reach::Full => {
-                shared(lineage)?;
-                attribute(lineage, request(), None);
-                Ok(AdmissionOutcome::Admitted)
-            }
-            Reach::Limited => Err(denied(limited_refusal())),
-            Reach::Peer => Err(denied(PEER_REFUSAL)),
-        },
+        Access::Shared => {
+            require_full(host, client_id)?;
+            shared(lineage)?;
+            attribute(lineage, request(), None);
+            Ok(AdmissionOutcome::Admitted)
+        }
         Access::Person(_) if is_peer(host, client_id)? => Err(denied(PEER_REFUSAL)),
         Access::Person(guardrail) => Err(denied(guardrail.refusal())),
         Access::Spawn(session) => {
@@ -895,7 +885,7 @@ fn admit_access(
         Access::Control(terminal) | Access::Input(terminal) => {
             let control = controls(host, lineage, terminal).map_err(internal)?;
             let Some(control) = control else {
-                return beyond_lineage(host, client_id, lineage, &access, terminal, request)
+                return beyond_lineage(host, client_id, lineage, terminal, request)
                     .map(|()| AdmissionOutcome::Admitted);
             };
             match access {
@@ -907,6 +897,7 @@ fn admit_access(
                     control,
                     client_request,
                     mode,
+                    request,
                 ),
                 _ => Ok(AdmissionOutcome::Admitted),
             }
@@ -914,31 +905,25 @@ fn admit_access(
     }
 }
 
-/// A Full agent changes a terminal another session controls, but never
-/// types into one: that could answer its permission prompts.
+/// A Full agent changes a terminal another session controls, or types into
+/// it, as the person may.
 fn beyond_lineage(
     host: &SharedHost,
     client_id: ClientId,
     lineage: Lineage,
-    access: &Access<'_>,
     terminal: TerminalId,
     request: impl FnOnce() -> &'static str,
 ) -> Result<(), ProtocolError> {
-    let reach = reach(host, client_id)?;
-    match (access, reach) {
-        (_, Reach::Peer) => Err(denied(format!(
-            "Terminal {terminal} belongs to another session; message it with `cagents send` instead"
-        ))),
-        (Access::Input(_), _) => Err(denied(format!(
-            "Terminal {terminal} belongs to another session. {}",
-            Guardrail::TypingElsewhere.refusal()
-        ))),
-        (_, Reach::Full) => {
+    match reach(host, client_id)? {
+        Reach::Full => {
             attribute(lineage, request(), Some(terminal));
             Ok(())
         }
-        (_, Reach::Limited) => Err(denied(format!(
+        Reach::Limited => Err(denied(format!(
             "Terminal {terminal} belongs to another session, and this agent can't change it because its approvals are limited. Message it with `cagents send` instead."
+        ))),
+        Reach::Peer => Err(denied(format!(
+            "Terminal {terminal} belongs to another session; message it with `cagents send` instead"
         ))),
     }
 }
@@ -976,6 +961,16 @@ pub(in crate::host) fn reach(
     } else {
         Reach::Limited
     })
+}
+
+/// Refuses the agent connection `client_id` unless its session has Full
+/// approvals now, as [`Reach::Full`].
+pub(super) fn require_full(host: &SharedHost, client_id: ClientId) -> Result<(), ProtocolError> {
+    match reach(host, client_id)? {
+        Reach::Full => Ok(()),
+        Reach::Limited => Err(denied(limited_refusal())),
+        Reach::Peer => Err(denied(PEER_REFUSAL)),
+    }
 }
 
 fn is_peer(host: &SharedHost, client_id: ClientId) -> Result<bool, ProtocolError> {
@@ -1389,7 +1384,9 @@ pub(in crate::host) fn full_agent(
 /// Admits typing into a terminal the caller's lineage controls. One it
 /// started is its own work. Its own session, and a delegated agent's, may
 /// show their permission prompts, which only an agent with Full approvals
-/// answers in the person's place.
+/// answers in the person's place. Nor does another type into the person's own
+/// shell, in whichever lineage: what it runs acts as the person.
+#[allow(clippy::too_many_arguments)]
 fn typing_into(
     host: &SharedHost,
     client_id: ClientId,
@@ -1398,10 +1395,8 @@ fn typing_into(
     control: Control,
     client_request: &ClientRequest,
     mode: OwnWorkMode,
+    request: impl FnOnce() -> &'static str,
 ) -> Result<AdmissionOutcome, ProtocolError> {
-    // What the person's own shell runs acts as the person, so an agent that
-    // typed a command there, even one running in that shell, would act as
-    // them.
     let launch = host
         .lock()
         .unwrap_or_else(|p| p.into_inner())
@@ -1409,9 +1404,13 @@ fn typing_into(
         .get(&terminal)
         .map(|record| record.execution_launch().clone());
     if launch.is_some_and(|launch| super::presenter::opened_by_person(host, terminal, &launch)) {
-        return Err(denied(format!(
-            "Terminal {terminal} is the person's own shell, where what is typed acts as the person. Only they type there."
-        )));
+        if reach(host, client_id)? != Reach::Full {
+            return Err(denied(format!(
+                "Terminal {terminal} is the person's own shell, where what is typed acts as the person. This agent can't type there because its approvals are limited."
+            )));
+        }
+        attribute(lineage, request(), Some(terminal));
+        return Ok(AdmissionOutcome::Admitted);
     }
     let target = || {
         let state = host.lock().unwrap_or_else(|p| p.into_inner());

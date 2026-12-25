@@ -20,6 +20,8 @@ use crate::{
 const USER: u64 = 1;
 const FULL: u64 = 2;
 const LIMITED: u64 = 3;
+/// A linked computer's session, whose own approvals are Full.
+const LINKED: u64 = 4;
 
 fn pane(kind: CardKind) -> Pane {
     Pane {
@@ -252,13 +254,52 @@ fn a_full_agent_arranges_other_sessions_but_a_limited_one_and_consent_stay_bound
     let message = refusal(admit(LIMITED, &resize));
     assert!(message.contains("belongs to another session"), "{message}");
 
-    // Neither types into another session's terminal: that could answer its
-    // permission prompts, which is the person's to do.
-    let typing = ClientRequest::Input {
-        terminal_id: worker.id,
-        bytes: b"y\n".to_vec(),
-    };
-    // Nor answers for the person, speaks in the person's name, links a
+    // The full one types there as well, though that can answer a permission
+    // prompt. A limited one doesn't, so it can't have a session with Full
+    // approvals act for it either, nor does a linked computer's session.
+    host.lock().unwrap().register_client(LINKED);
+    let token = host.lock().unwrap().peers.issue(
+        LINKED,
+        uuid::Uuid::new_v4(),
+        crate::agent_execution::Lineage(TerminalId::new()),
+        crate::agent_execution::permission::Ceiling::confirmed(
+            crate::agent::Provider::Claude,
+            Some("bypassPermissions"),
+        ),
+    );
+    request_as(
+        LINKED,
+        ClientRequest::Authenticate {
+            authority: Authority::session(token),
+        },
+    )
+    .unwrap();
+    for (terminal_id, clients) in [
+        (worker.id, &[LIMITED, LINKED][..]),
+        (lead.id, &[LIMITED, LINKED][..]),
+        (limited.id, &[LINKED][..]),
+    ] {
+        for request in [
+            ClientRequest::Input {
+                terminal_id,
+                bytes: b"y\n".to_vec(),
+            },
+            ClientRequest::Paste {
+                terminal_id,
+                text: "y".into(),
+                origin: crate::terminal::PasteOrigin::Clipboard,
+            },
+        ] {
+            admit(FULL, &request).unwrap();
+            admit(USER, &request).unwrap();
+            for &client in clients {
+                let message = refusal(admit(client, &request));
+                assert!(message.contains("belongs to another session"), "{message}");
+                assert!(message.contains("`cagents send`"), "{message}");
+            }
+        }
+    }
+    // Neither answers for the person, speaks in the person's name, links a
     // computer or says where the person is looking.
     let chat = |command| ClientRequest::ChatCommand {
         chat_id: worker.id,
@@ -271,7 +312,6 @@ fn a_full_agent_arranges_other_sessions_but_a_limited_one_and_consent_stay_bound
     let mut replaced = workers.clone();
     replaced.kind = CardKind::Terminal(relaunched);
     let guarded = [
-        typing,
         ClientRequest::EditWorkspaceModel {
             edit: ModelEdit::ChangeView {
                 scope: Scope::Channel(other),
@@ -376,6 +416,8 @@ fn a_full_agent_arranges_other_sessions_but_a_limited_one_and_consent_stay_bound
                 message.contains("because its approvals are limited"),
                 "{message}"
             );
+            let message = refusal(admit(LINKED, &request));
+            assert!(message.contains("only read terminals"), "{message}");
         }
     }
     // So are the provider accounts, and which one a conversation is on.
@@ -417,12 +459,12 @@ fn a_full_agent_arranges_other_sessions_but_a_limited_one_and_consent_stay_bound
     admit(FULL, &ClientRequest::ReadNotifications).unwrap();
 }
 
-/// Interrupting a cagents agent from its conversation takes it over from the
-/// session that started it, as the person: an agent's own connection never
-/// does that, whatever its approvals, while the person's window still does.
+/// The person takes a cagents agent over by interrupting it from its
+/// conversation. An agent with Full approvals interrupts it too, and leaves it
+/// with the session that started it; no other agent's connection does.
 #[test]
-fn an_agents_connection_takes_no_cagents_agent_over() {
-    if isolated("host::agent_execution::tests::full_access::an_agents_connection_takes_no_cagents_agent_over").is_some() {
+fn a_full_agent_operates_a_cagents_agent_without_taking_it_over() {
+    if isolated("host::agent_execution::tests::full_access::a_full_agent_operates_a_cagents_agent_without_taking_it_over").is_some() {
         return;
     }
     let (host, mut request, path) = fixture();
@@ -448,10 +490,172 @@ fn an_agents_connection_takes_no_cagents_agent_over() {
         working_directory: root.join("project"),
         environment: Default::default(),
     };
-    for client in [USER, FULL] {
+    for client in [USER, FULL, LIMITED, LINKED] {
         host.lock().unwrap().register_client(client);
     }
-    let ServerResponse::Spawned { terminal } = process_request(
+    let asking = LaunchRecipe {
+        arguments: vec!["--permission-mode".into(), "default".into()],
+        ..recipe.clone()
+    };
+    for (client, recipe) in [(FULL, recipe), (LIMITED, asking)] {
+        let ServerResponse::Spawned { terminal } = process_request(
+            &host,
+            USER,
+            ClientRequest::Spawn {
+                session: TerminalSession {
+                    owned_codex_listener: None,
+                    recovery_origin: None,
+                    predecessor: None,
+                    id: TerminalId::new(),
+                    launch: recipe.clone(),
+                    transcript_path: None,
+                    resume_hint: None,
+                    continuity: TerminalContinuity::RelaunchAvailable {
+                        recipe,
+                        last_exit: None,
+                    },
+                },
+                options: TerminalSpawnOptions::default(),
+            },
+        )
+        .unwrap()
+        .0
+        else {
+            panic!("expected the agent's terminal");
+        };
+        let authority = registry(&host)
+            .unwrap()
+            .lock()
+            .unwrap()
+            .retained_agent_authority(terminal.session.id)
+            .unwrap();
+        process_request(&host, client, ClientRequest::Authenticate { authority }).unwrap();
+    }
+    let token = host.lock().unwrap().peers.issue(
+        LINKED,
+        uuid::Uuid::new_v4(),
+        crate::agent_execution::Lineage(TerminalId::new()),
+        crate::agent_execution::permission::Ceiling::confirmed(
+            crate::agent::Provider::Claude,
+            Some("bypassPermissions"),
+        ),
+    );
+    process_request(
+        &host,
+        LINKED,
+        ClientRequest::Authenticate {
+            authority: Authority::session(token),
+        },
+    )
+    .unwrap();
+
+    let operate = |client: u64, command: crate::chat::Command| {
+        crate::host::agent_execution::interactive(
+            &host,
+            client,
+            ClientRequest::ChatCommand {
+                chat_id: chat,
+                command,
+            },
+            |_| Ok(ServerResponse::Accepted),
+        )
+        .map(|_| ())
+    };
+    let interactive = || {
+        registry(&host)
+            .unwrap()
+            .lock()
+            .unwrap()
+            .agent_is_interactive(agent)
+            .unwrap()
+    };
+    let owner = || {
+        registry(&host)
+            .unwrap()
+            .lock()
+            .unwrap()
+            .agent(agent)
+            .unwrap()
+            .origin
+    };
+    let commands = || {
+        [
+            crate::chat::Command::SetPermissionMode {
+                mode: "plan".into(),
+            },
+            crate::chat::Command::Interrupt,
+        ]
+    };
+    // Only what the connection is attached to, as for the person's window.
+    let error = operate(FULL, crate::chat::Command::Interrupt).unwrap_err();
+    assert_eq!(error.code, ProtocolErrorCode::TerminalUnavailable);
+    for client in [USER, FULL, LIMITED, LINKED] {
+        crate::host::chat::process(
+            &host,
+            client,
+            ClientRequest::ChatAttach {
+                session: session.clone(),
+            },
+        )
+        .unwrap();
+    }
+    for command in commands() {
+        let message = refusal(operate(LIMITED, command.clone()));
+        assert!(
+            message.contains("because its approvals are limited"),
+            "{message}"
+        );
+        let message = refusal(operate(LINKED, command.clone()));
+        assert!(message.contains("only read terminals"), "{message}");
+        operate(FULL, command).unwrap();
+        assert!(!interactive(), "the agent's connection took the agent over");
+        assert_eq!(owner(), Origin::User);
+    }
+    // Its owner's controls still work, and the person's stop takes it over.
+    process(
+        &host,
+        Authority::default(),
+        Operation::Control {
+            agent,
+            command: Control::Interrupt {
+                including_subagents: false,
+            },
+        },
+    )
+    .unwrap();
+    assert!(!interactive());
+    operate(USER, crate::chat::Command::Interrupt).unwrap();
+    assert!(interactive());
+}
+
+/// A Full agent that stops an agent whose provider still starts withdraws its
+/// prompt, as the owner's interrupt does, and leaves the agent usable to its
+/// owner.
+#[test]
+fn a_full_agents_interrupt_withdraws_a_prompt_its_provider_has_not_taken() {
+    if isolated("host::agent_execution::tests::full_access::a_full_agents_interrupt_withdraws_a_prompt_its_provider_has_not_taken").is_some() {
+        return;
+    }
+    let (host, request, path) = fixture();
+    let root = path.parent().unwrap().to_owned();
+    hold_provider_initialization(&root);
+    let accepted = submit(&host, &Authority::default(), request).unwrap();
+    await_undelivered(&host, &accepted);
+    let agent = accepted.agent.id;
+    let (status, _) = status(&host, &Authority::default(), agent).unwrap();
+    let Some(HostedSession::Chat(session)) = status.session else {
+        panic!("expected the agent's chat");
+    };
+    host.lock().unwrap().register_client(FULL);
+    let recipe = LaunchRecipe {
+        unset_environment: Default::default(),
+        program: root.join("bin/claude").to_string_lossy().into_owned(),
+        arguments: vec!["--dangerously-skip-permissions".into()],
+        working_directory: root.join("project"),
+        environment: Default::default(),
+    };
+    let lead = TerminalId::new();
+    process_request(
         &host,
         USER,
         ClientRequest::Spawn {
@@ -459,7 +663,7 @@ fn an_agents_connection_takes_no_cagents_agent_over() {
                 owned_codex_listener: None,
                 recovery_origin: None,
                 predecessor: None,
-                id: TerminalId::new(),
+                id: lead,
                 launch: recipe.clone(),
                 transcript_path: None,
                 resume_hint: None,
@@ -471,53 +675,42 @@ fn an_agents_connection_takes_no_cagents_agent_over() {
             options: TerminalSpawnOptions::default(),
         },
     )
-    .unwrap()
-    .0
-    else {
-        panic!("expected the lead's terminal");
-    };
+    .unwrap();
     let authority = registry(&host)
         .unwrap()
         .lock()
         .unwrap()
-        .retained_agent_authority(terminal.session.id)
+        .retained_agent_authority(lead)
         .unwrap();
     process_request(&host, FULL, ClientRequest::Authenticate { authority }).unwrap();
-
-    let interrupt = |client: u64| {
-        crate::host::chat::process(
-            &host,
-            client,
-            ClientRequest::ChatAttach {
-                session: session.clone(),
-            },
-        )
-        .unwrap();
-        crate::host::agent_execution::interactive(
-            &host,
-            client,
-            ClientRequest::ChatCommand {
-                chat_id: chat,
-                command: crate::chat::Command::Interrupt,
-            },
-            |_| Ok(ServerResponse::Accepted),
-        )
-    };
-    let interactive = || {
-        registry(&host)
+    crate::host::chat::process(
+        &host,
+        FULL,
+        ClientRequest::ChatAttach {
+            session: session.clone(),
+        },
+    )
+    .unwrap();
+    crate::host::agent_execution::interactive(
+        &host,
+        FULL,
+        ClientRequest::ChatCommand {
+            chat_id: session.id,
+            command: crate::chat::Command::Interrupt,
+        },
+        |_| -> Result<ServerResponse, ProtocolError> {
+            panic!("a withdrawn prompt has no turn to interrupt")
+        },
+    )
+    .unwrap();
+    assert_withdrawn(&host, accepted.run.id);
+    assert!(
+        !registry(&host)
             .unwrap()
             .lock()
             .unwrap()
             .agent_is_interactive(agent)
             .unwrap()
-    };
-    let message = refusal(interrupt(FULL).map(|_| ()));
-    assert!(message.contains("takes it over"), "{message}");
-    assert!(
-        message.contains("This is a consent guardrail, not a security boundary."),
-        "{message}"
     );
-    assert!(!interactive(), "the agent's connection took the agent over");
-    interrupt(USER).unwrap();
-    assert!(interactive());
+    std::fs::write(root.join("initialize-release"), "").unwrap();
 }

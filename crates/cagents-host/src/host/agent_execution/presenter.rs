@@ -19,9 +19,10 @@
 //! completely, or that changes while it is read, likewise counts for
 //! nothing. Only an interactive shell counts as the person's, since a program
 //! cagents doesn't recognise as an agent CLI, or one that adopts orphaned
-//! processes, may run as a terminal's first process. No agent types into the
-//! person's shell, even one running in it, since the shell would run what it
-//! typed as the person. Only agent CLIs cagents recognises, by the name they
+//! processes, may run as a terminal's first process. What an agent types into
+//! the person's shell runs as the person too, since nothing here tells its
+//! keys from theirs: only one with Full approvals may type there, and the
+//! daemon's log says that it did. Only agent CLIs cagents recognises, by the name they
 //! were started under, are seen: another program the person runs in their
 //! shell, including a known CLI started under another name, acts for them, as
 //! it would outside cagents. So does a process an agent detached from itself

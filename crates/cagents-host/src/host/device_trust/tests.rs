@@ -590,6 +590,15 @@ fn a_linked_session_with_full_approvals_still_changes_only_its_own() {
                 title: "Elsewhere".into(),
             },
         },
+        ClientRequest::ChatCommand {
+            chat_id: TerminalId::new(),
+            command: crate::chat::Command::SetPermissionMode {
+                mode: "bypassPermissions".into(),
+            },
+        },
+        ClientRequest::DeviceOperation {
+            operation: crate::device_service::Operation::AccountsRead,
+        },
         ClientRequest::ChatList,
         ClientRequest::Shutdown,
         ClientRequest::DeviceTrust {
