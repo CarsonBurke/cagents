@@ -998,17 +998,19 @@ pub(crate) fn compare_with_recovery(
     )
 }
 
-/// The daemon saw this terminal's process end. `RelaunchAvailable` without an
-/// exit can also be a terminal that was never carried over.
+/// The daemon saw this terminal's program exit with a status. An exit without
+/// one is a holder that was lost or a program a signal ended, either of which
+/// the update itself could have caused.
 fn exit_recorded(terminal: &TerminalSession) -> bool {
-    matches!(
-        terminal.continuity,
-        TerminalContinuity::Exited { .. }
-            | TerminalContinuity::RelaunchAvailable {
-                last_exit: Some(_),
-                ..
-            }
-    )
+    let (TerminalContinuity::Exited { last_exit }
+    | TerminalContinuity::RelaunchAvailable {
+        last_exit: Some(last_exit),
+        ..
+    }) = &terminal.continuity
+    else {
+        return false;
+    };
+    last_exit.code.is_some()
 }
 
 fn compare_with_retained_exits(
@@ -2387,13 +2389,16 @@ mod tests {
             ended
         };
         let recorded = ended(Some(last_exit.clone()));
-        let mut exited = original.clone();
-        exited.session.continuity = TerminalContinuity::Exited { last_exit };
+        let exited = |last_exit| {
+            let mut exited = original.clone();
+            exited.session.continuity = TerminalContinuity::Exited { last_exit };
+            exited
+        };
         for actual in [
             vec![original.clone(), terminal()],
             vec![recorded.clone()],
             vec![recorded.clone(), terminal()],
-            vec![exited],
+            vec![exited(last_exit.clone())],
         ] {
             let outcome = compare(&expected, &proof(), &actual, &[]);
             assert!(matches!(outcome, Outcome::Usable { .. }), "{outcome:?}");
@@ -2407,9 +2412,24 @@ mod tests {
             compare(&expected, &replacement, &[carried], &[]),
             Outcome::Usable { .. }
         ));
-        // Neither a terminal the new daemon was never given nor one without a
-        // recorded exit is known to have ended by itself.
-        for (serving, actual) in [(replacement, recorded), (proof(), ended(None))] {
+        let lost_holder = crate::model::TerminalExit {
+            code: None,
+            ..last_exit
+        };
+        let signalled = crate::model::TerminalExit {
+            signal: Some("Killed".into()),
+            ..lost_holder.clone()
+        };
+        // None of these is known to have ended by itself, nor is a terminal
+        // the new daemon was never given.
+        for (serving, actual) in [
+            (replacement, recorded),
+            (proof(), ended(None)),
+            (proof(), ended(Some(lost_holder.clone()))),
+            (proof(), exited(lost_holder)),
+            (proof(), ended(Some(signalled.clone()))),
+            (proof(), exited(signalled)),
+        ] {
             assert!(matches!(
                 compare(&expected, &serving, &[actual], &[]),
                 Outcome::Unverified { changed, .. } if changed == [original.session.id]
