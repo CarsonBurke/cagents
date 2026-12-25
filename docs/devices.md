@@ -620,7 +620,8 @@ agents here, and the device sends the mail down it as it arrives. The
 daemon reaches the device over SSH as cagents does for you, and never starts
 the daemon there. Mail sent while the device is out of reach waits there and
 arrives once the connection is made again: after a pause that grows while the
-device stays out of reach, and at once when you link or allow it again. Denying agents or unlinking the device ends
+device stays out of reach, at once when you link or allow it again, and within
+seconds of this computer waking from sleep. Denying agents or unlinking the device ends
 the connection; a computer the device forgets can no longer collect its mail
 there.
 

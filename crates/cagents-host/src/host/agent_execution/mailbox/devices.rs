@@ -14,7 +14,7 @@
 //!
 //! A connection that fails is made again after a pause that grows while the
 //! device stays out of reach, and at once when a session here reaches the
-//! device or its link changes.
+//! device, its link changes, or this computer wakes from sleep.
 
 use super::{AcceptanceError, Delivery, Message, Party, Sent, State};
 use crate::{
@@ -29,6 +29,7 @@ use crate::{
     },
     host::{SharedHost, agent_execution::SharedRegistry, device_trust as trust, state::HostLock},
     model::{MessageId, TerminalId},
+    process::clock::SleepWatch,
     terminal_ipc::{ProtocolError, ProtocolErrorCode},
 };
 use std::{
@@ -47,6 +48,16 @@ const LAST_RETRY: Duration = Duration::from_secs(5 * 60);
 /// The pause before asking again a device whose daemon predates the relay;
 /// a session reaching the device, as after it is updated, asks at once.
 const UNSUPPORTED_RETRY: Duration = Duration::from_secs(60 * 60);
+/// How much sleep of this computer ends a pause, since what was out of reach
+/// before may no longer be.
+const SLEPT: Duration = Duration::from_secs(20);
+/// How often a pause looks for that. The clock it waits by stops with the
+/// computer, so it would otherwise sit out the rest of its time after a wake.
+const WAKE_CHECK: Duration = if cfg!(test) {
+    Duration::from_millis(5)
+} else {
+    Duration::from_secs(10)
+};
 /// The most of a relayed sender's title kept.
 const TITLE_CHARS: usize = 256;
 /// The most of a relay failure reason kept for status reporting.
@@ -170,6 +181,16 @@ impl Default for ControlState {
     }
 }
 
+/// How a pause ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Paused {
+    /// It ran out, or something asked for the connection at once.
+    Over,
+    /// This computer slept, during it or during the attempt before it.
+    Woke,
+    Stopped,
+}
+
 impl Control {
     fn state(&self) -> MutexGuard<'_, ControlState> {
         self.state.lock().unwrap_or_else(|p| p.into_inner())
@@ -235,23 +256,73 @@ impl Control {
     }
 
     /// Records `next_state` unless stopped or already kicked, then waits
-    /// `pause` or until kicked; returns `false` once stopped.
-    fn pause_in_state(&self, pause: Duration, next_state: RelayState) -> bool {
+    /// `pause`, or until kicked, stopped, or `slept` says this computer did.
+    fn pause_in_state(
+        &self,
+        pause: Duration,
+        next_state: RelayState,
+        slept: &mut dyn FnMut() -> bool,
+    ) -> Paused {
+        let until = Instant::now() + pause;
         let mut state = self.state();
-        if state.stopped {
-            return false;
+        if !state.stopped && !state.kicked {
+            state.relay_state = next_state;
         }
-        if state.kicked {
-            state.kicked = false;
-            return true;
+        loop {
+            if state.stopped {
+                return Paused::Stopped;
+            }
+            if std::mem::take(&mut state.kicked) {
+                return Paused::Over;
+            }
+            if slept() {
+                return Paused::Woke;
+            }
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Paused::Over;
+            }
+            state = self
+                .changed
+                .wait_timeout_while(state, left.min(WAKE_CHECK), |state| {
+                    !state.stopped && !state.kicked
+                })
+                .unwrap_or_else(|p| p.into_inner())
+                .0;
         }
-        state.relay_state = next_state;
-        let (mut state, _) = self
-            .changed
-            .wait_timeout_while(state, pause, |state| !state.stopped && !state.kicked)
-            .unwrap_or_else(|p| p.into_inner());
-        state.kicked = false;
-        !state.stopped
+    }
+
+    /// Pauses after `failure`, which followed `failures` others in a row and
+    /// is said as `reason`. Returns `false` once stopped.
+    fn pause_after(
+        &self,
+        failure: &Failure,
+        reason: String,
+        failures: &mut u32,
+        slept: &mut dyn FnMut() -> bool,
+    ) -> bool {
+        let (pause, next_state) = match failure {
+            Failure::Unsupported => (UNSUPPORTED_RETRY, RelayState::NeedsUpdate),
+            Failure::Failed(_) | Failure::Refused(_) => (
+                FIRST_RETRY
+                    .saturating_mul(1 << (*failures).min(8))
+                    .min(LAST_RETRY),
+                RelayState::BackingOff { reason },
+            ),
+        };
+        *failures = failures.saturating_add(1);
+        // Natural retry wakeups keep `BackingOff` / `NeedsUpdate` until `prove`
+        // succeeds, preserving error context and avoiding hourly flicker.
+        match self.pause_in_state(pause, next_state, slept) {
+            Paused::Over => true,
+            // The network can take a while to return after a wake, so the
+            // pauses start short again too.
+            Paused::Woke => {
+                *failures = 0;
+                true
+            }
+            Paused::Stopped => false,
+        }
     }
 }
 
@@ -501,6 +572,7 @@ fn prove(
 fn watch(device: &str, control: &Control, host: &Weak<HostLock>, registry: &SharedRegistry) {
     let mut failures = 0u32;
     let mut said = None::<String>;
+    let mut asleep = SleepWatch::new(SLEPT);
     loop {
         let connected = connect(device, Instant::now() + REQUEST, |hangup| {
             let mut state = control.state();
@@ -555,19 +627,9 @@ fn watch(device: &str, control: &Control, host: &Weak<HostLock>, registry: &Shar
             tracing::warn!(%device, error = %reason, "cannot relay mail from the device");
             said = Some(reason.clone());
         }
-        let (pause, next_state) = match failure {
-            Failure::Unsupported => (UNSUPPORTED_RETRY, RelayState::NeedsUpdate),
-            Failure::Failed(_) | Failure::Refused(_) => (
-                FIRST_RETRY
-                    .saturating_mul(1 << failures.min(8))
-                    .min(LAST_RETRY),
-                RelayState::BackingOff { reason },
-            ),
-        };
-        failures = failures.saturating_add(1);
-        // Natural retry wakeups keep `BackingOff` / `NeedsUpdate` until `prove`
-        // succeeds, preserving error context and avoiding hourly flicker.
-        if !control.pause_in_state(pause, next_state) {
+        if !control.pause_after(&failure, reason, &mut failures, &mut || {
+            asleep.slept().is_some()
+        }) {
             return;
         }
     }
@@ -1468,16 +1530,71 @@ mod tests {
 
         // If a kick races in before `pause_in_state`, it must not overwrite
         // `Connecting` with the prior failure's state.
-        assert!(c_backoff.pause_in_state(
-            Duration::from_secs(60),
-            RelayState::BackingOff {
-                reason: "stale failure".into(),
-            },
-        ));
+        assert_eq!(
+            c_backoff.pause_in_state(
+                Duration::from_secs(60),
+                RelayState::BackingOff {
+                    reason: "stale failure".into(),
+                },
+                &mut || false,
+            ),
+            Paused::Over
+        );
         assert_eq!(c_backoff.state().relay_state, RelayState::Connecting);
 
         drop(tx);
         relays.stop();
+    }
+
+    /// A device out of reach for hours is tried again as soon as this
+    /// computer wakes, and soon again if the network isn't back by then.
+    #[test]
+    fn waking_ends_a_long_pause_and_starts_the_short_ones_again() {
+        let control = Control::default();
+        let failure = Failure::Failed("no route to host".into());
+        let mut failures = 12;
+        let mut looks = 0;
+        let paused = Instant::now();
+        assert!(control.pause_after(
+            &failure,
+            "no route to host".into(),
+            &mut failures,
+            &mut || {
+                looks += 1;
+                looks == 3
+            }
+        ));
+        assert!(paused.elapsed() < FIRST_RETRY);
+        assert_eq!(looks, 3, "it kept waiting while the computer was awake");
+        assert_eq!(failures, 0);
+        // It has yet to reach the device, and still says why.
+        assert_eq!(
+            control.state().relay_state,
+            RelayState::BackingOff {
+                reason: "no route to host".into(),
+            }
+        );
+
+        // Being asked for ends a pause too, but says nothing of the network.
+        control.kick();
+        let mut failures = 12;
+        assert!(control.pause_after(&failure, String::new(), &mut failures, &mut || false));
+        assert_eq!(failures, 13);
+
+        // A stop wins over a wake.
+        control.stop();
+        assert!(!control.pause_after(&failure, String::new(), &mut failures, &mut || true));
+    }
+
+    #[test]
+    fn a_pause_runs_its_time_while_the_computer_stays_awake() {
+        let control = Control::default();
+        let begun = Instant::now();
+        assert_eq!(
+            control.pause_in_state(WAKE_CHECK * 3, RelayState::NeedsUpdate, &mut || false),
+            Paused::Over
+        );
+        assert!(begun.elapsed() >= WAKE_CHECK * 3);
     }
 
     #[test]
