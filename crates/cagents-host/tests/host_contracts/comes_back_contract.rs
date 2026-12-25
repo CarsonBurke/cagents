@@ -158,7 +158,7 @@ impl Service {
     }
 
     /// Every process of this service, by its environment.
-    fn processes(&self) -> Vec<(u32, String)> {
+    pub fn processes(&self) -> Vec<(u32, String)> {
         let home = format!("HOME={}", self.fixture.root.path().join("home").display());
         processes::with_variable(&home)
     }
@@ -247,7 +247,7 @@ impl Drop for Service {
 }
 
 /// Signals a process of this test's own service.
-fn send(pid: u32, signal: libc::c_int) {
+pub(crate) fn send(pid: u32, signal: libc::c_int) {
     // SAFETY: kill takes scalar arguments, and the caller found the process by
     // this fixture's private home.
     unsafe { libc::kill(pid as libc::pid_t, signal) };

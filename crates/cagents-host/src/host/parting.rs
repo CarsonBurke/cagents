@@ -185,12 +185,14 @@ pub(super) fn let_go(host: &SharedHost) -> Option<Note> {
             .filter(|pid| is_window(*pid))
             .collect(),
         unrestored: matches!(host.startup_state(), StartupState::Retained { .. }),
+        without: goes_without(host),
     };
     tracing::info!(
         closed_ms = closed.as_millis() as u64,
         took_ms = started.elapsed().as_millis() as u64,
         sessions = note.sessions.len(),
         windows = note.windows.len(),
+        without = ?note.without,
         unwritten_terminals = typing.len(),
         unfinished_connections = unheard,
         remembered,
@@ -214,6 +216,24 @@ fn held_sessions(state: &super::state::HostState) -> Vec<TerminalId> {
         })
         .map(|(id, _)| *id);
     chats.chain(terminals).collect()
+}
+
+/// The saved projects and chats.
+const PROJECTS: &str = "projects";
+/// The schedules. Whoever can't open them tries again and again.
+const SCHEDULES: &str = "schedules";
+
+/// What is saved here that this daemon can't open. It serves without it.
+fn goes_without(host: &SharedHost) -> Vec<String> {
+    let services = host.services();
+    [
+        (PROJECTS, services.workspace_registry().is_none()),
+        (SCHEDULES, services.schedules().is_none()),
+    ]
+    .into_iter()
+    .filter(|(_, missing)| *missing)
+    .map(|(name, _)| name.to_owned())
+    .collect()
 }
 
 fn is_window(pid: u32) -> bool {
@@ -240,9 +260,6 @@ pub(super) fn watch_health(
         .name("cagents-trial".into())
         .spawn(move || {
             let in_doubt = matches!(expected, Expected::InDoubt(_));
-            // What failed for the one before it too is no worse here. One that
-            // came back looks for whether it fails here as well.
-            let tolerates = matches!(&expected, Expected::ByTrial(Some(note)) if note.unrestored);
             let mut waiting = Waiting::new(
                 match expected {
                     Expected::ByTrial(Some(note)) | Expected::InDoubt(note) => note,
@@ -251,7 +268,7 @@ pub(super) fn watch_health(
                         ..Note::default()
                     },
                 },
-                tolerates,
+                in_doubt,
             );
             let health = loop {
                 match waiting.look(&host) {
@@ -296,9 +313,12 @@ struct Waiting {
     sessions: BTreeSet<TerminalId>,
     /// All that still run. One that is refused later is missing again.
     windows: BTreeSet<u32>,
-    /// Whether this daemon may stay
-    /// [`Retained`](StartupState::Retained).
-    tolerates: bool,
+    /// What failed in the other daemon: its start, and opening these.
+    unrestored: bool,
+    without: Vec<String>,
+    /// Whether this one came back because of that, and looks for whether it
+    /// fails here too. One on trial fails only by what didn't fail before it.
+    in_doubt: bool,
     started: Instant,
 }
 
@@ -310,7 +330,7 @@ enum Health {
 }
 
 impl Waiting {
-    fn new(note: Note, tolerates: bool) -> Self {
+    fn new(note: Note, in_doubt: bool) -> Self {
         Self {
             sessions: note
                 .sessions
@@ -318,7 +338,9 @@ impl Waiting {
                 .map(TerminalId::from_uuid)
                 .collect(),
             windows: note.windows.into_iter().collect(),
-            tolerates,
+            unrestored: note.unrestored,
+            without: note.without,
+            in_doubt,
             started: Instant::now(),
         }
     }
@@ -334,16 +356,24 @@ impl Waiting {
         self.sessions.retain(|id| helper_lives(*id));
         self.windows.retain(|pid| is_window(*pid));
         let connected = host.client_standing().connected_pids();
-        self.judge(self.started.elapsed(), startup, &connected)
+        let without = goes_without(host);
+        self.judge(self.started.elapsed(), startup, &connected, without)
     }
 
-    fn judge(&self, elapsed: Duration, startup: StartupState, connected: &BTreeSet<u32>) -> Health {
+    fn judge(
+        &self,
+        elapsed: Duration,
+        startup: StartupState,
+        connected: &BTreeSet<u32>,
+        mut without: Vec<String>,
+    ) -> Health {
+        without.retain(|name| self.without.contains(name) == self.in_doubt);
         let windows: Vec<u32> = self.windows.difference(connected).copied().collect();
         let sessions: Vec<_> = self.sessions.iter().map(|id| id.as_uuid()).collect();
         let started = match startup {
             StartupState::Ready => true,
             StartupState::Restoring { .. } => false,
-            StartupState::Retained { .. } if self.tolerates => true,
+            StartupState::Retained { .. } if self.unrestored != self.in_doubt => true,
             StartupState::Retained { detail } => {
                 return Health::Unwell(Unwell {
                     why: detail,
@@ -354,10 +384,20 @@ impl Waiting {
                 });
             }
         };
-        if started && sessions.is_empty() && windows.is_empty() {
+        if !started {
+            // It may not have tried yet.
+            without.clear();
+        }
+        if started && sessions.is_empty() && windows.is_empty() && without.is_empty() {
             return Health::Well;
         }
-        let why = if elapsed >= TAKING_UP && !sessions.is_empty() {
+        let lacks = |name: &str| without.iter().any(|lacking| lacking == name);
+        let why = if lacks(PROJECTS) {
+            // Nothing tries that again.
+            "it can't open the saved projects".into()
+        } else if elapsed >= TAKING_UP && lacks(SCHEDULES) {
+            "it can't open the schedules".into()
+        } else if elapsed >= TAKING_UP && !sessions.is_empty() {
             match sessions.len() {
                 1 => "a running session wasn't taken up".into(),
                 count => format!("{count} running sessions weren't taken up"),
@@ -377,6 +417,7 @@ impl Waiting {
                 sessions,
                 windows,
                 unrestored: false,
+                without,
             },
         })
     }
@@ -480,13 +521,13 @@ mod tests {
             Note {
                 sessions: vec![id.as_uuid()],
                 windows: vec![1],
-                unrestored: false,
+                ..Note::default()
             },
             false,
         );
         let judge = |waiting: &Waiting, elapsed, connected: &[u32]| {
             let connected = connected.iter().copied().collect();
-            waiting.judge(elapsed, StartupState::Ready, &connected)
+            waiting.judge(elapsed, StartupState::Ready, &connected, Vec::new())
         };
         assert_eq!(judge(&waiting, Duration::ZERO, &[1]), Health::Coming);
         assert_eq!(
@@ -496,7 +537,7 @@ mod tests {
                 missing: Note {
                     sessions: vec![id.as_uuid()],
                     windows: vec![1],
-                    unrestored: false,
+                    ..Note::default()
                 },
             })
         );
@@ -515,32 +556,93 @@ mod tests {
         assert_eq!(judge(&waiting, Duration::ZERO, &[1, 2]), Health::Well);
         let restoring = StartupState::Restoring { awaiting: 1 };
         assert_eq!(
-            waiting.judge(Duration::ZERO, restoring, &BTreeSet::from([1])),
+            waiting.judge(Duration::ZERO, restoring, &BTreeSet::from([1]), Vec::new()),
             Health::Coming
         );
     }
 
     #[test]
     fn a_start_that_failed_counts_unless_it_failed_before_too() {
-        let judge = |tolerates| {
-            Waiting::new(Note::default(), tolerates).judge(
+        let judge = |unrestored, in_doubt| {
+            let note = Note {
+                unrestored,
+                ..Note::default()
+            };
+            Waiting::new(note, in_doubt).judge(
                 Duration::ZERO,
                 StartupState::Retained {
                     detail: "a chat's helper is out of reach".into(),
                 },
                 &BTreeSet::new(),
+                Vec::new(),
             )
         };
-        assert_eq!(judge(true), Health::Well);
-        assert_eq!(
-            judge(false),
+        let failed = Health::Unwell(Unwell {
+            why: "a chat's helper is out of reach".into(),
+            missing: Note {
+                unrestored: true,
+                ..Note::default()
+            },
+        });
+        assert_eq!(judge(false, false), failed);
+        assert_eq!(judge(true, false), Health::Well);
+        // One that came back has the same failure, so the other wasn't at
+        // fault for it. What was in the other's way is all that counts.
+        assert_eq!(judge(true, true), failed);
+        assert_eq!(judge(false, true), Health::Well);
+    }
+
+    #[test]
+    fn a_version_that_cannot_open_what_the_one_before_could_does_not_do() {
+        let judge = |theirs: &[&str], in_doubt, elapsed, startup, own: &[&str]| {
+            let names = |names: &[&str]| names.iter().map(|name| (*name).to_owned()).collect();
+            let note = Note {
+                without: names(theirs),
+                ..Note::default()
+            };
+            Waiting::new(note, in_doubt).judge(elapsed, startup, &BTreeSet::new(), names(own))
+        };
+        let lacks = |why: &str, name: &str| {
             Health::Unwell(Unwell {
-                why: "a chat's helper is out of reach".into(),
+                why: why.into(),
                 missing: Note {
-                    unrestored: true,
+                    without: vec![name.into()],
                     ..Note::default()
                 },
             })
+        };
+        let no_projects = lacks("it can't open the saved projects", PROJECTS);
+        let ready = StartupState::Ready;
+        let at_once = Duration::ZERO;
+        assert_eq!(
+            judge(&[], false, at_once, ready.clone(), &[PROJECTS]),
+            no_projects
+        );
+        assert_eq!(
+            judge(&[PROJECTS], false, at_once, ready.clone(), &[PROJECTS]),
+            Health::Well
+        );
+        assert_eq!(
+            judge(&[PROJECTS], true, at_once, ready.clone(), &[PROJECTS]),
+            no_projects
+        );
+        assert_eq!(
+            judge(&[PROJECTS], true, at_once, ready.clone(), &[SCHEDULES]),
+            Health::Well
+        );
+        // They are opened last, and tried again.
+        let restoring = StartupState::Restoring { awaiting: 1 };
+        assert_eq!(
+            judge(&[], false, at_once, restoring, &[SCHEDULES]),
+            Health::Coming
+        );
+        assert_eq!(
+            judge(&[], false, at_once, ready.clone(), &[SCHEDULES]),
+            Health::Coming
+        );
+        assert_eq!(
+            judge(&[], false, TAKING_UP, ready, &[SCHEDULES]),
+            lacks("it can't open the schedules", SCHEDULES)
         );
     }
 
