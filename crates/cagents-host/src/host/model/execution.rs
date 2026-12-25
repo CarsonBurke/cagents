@@ -6408,10 +6408,19 @@ fn apply_run_update(
 }
 
 /// Moving a pane changes presentation membership, not execution authority.
-/// Compare every other field, including the exact session, launch and owner.
+/// Neither does the first name a provider gives the conversation, which is
+/// saved a moment after the chat takes prompts (#11095). Compare every other
+/// field, including the exact session, launch and owner.
 pub(super) fn same_dispatch_agent(current: &Agent, accepted: &Agent) -> bool {
     let mut expected = accepted.clone();
     expected.placement = current.placement.clone();
+    if let (Some(HostedSession::Chat(named)), Some(HostedSession::Chat(unnamed))) =
+        (&current.session, &expected.session)
+        && unnamed.launch.session_id.is_none()
+        && confirmed_identity_update(unnamed, named)
+    {
+        expected.session = current.session.clone();
+    }
     current == &expected
 }
 

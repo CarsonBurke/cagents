@@ -4229,6 +4229,47 @@ fn acp_identity_update_learns_first_id_from_the_same_actor() {
     }
 }
 
+/// A chat takes prompts a moment before the name its provider gave it is saved
+/// (#11095). One accepted in between is still sent, but only to that process
+/// in its first conversation.
+#[test]
+fn a_prompt_accepted_before_its_chats_name_was_saved_is_still_sent() {
+    let (mut registry, _directory, mut request) = fixture();
+    let Destination::New(spec) = &mut request.destination else {
+        unreachable!()
+    };
+    spec.provider = Provider::Antigravity;
+    let mut accepted = registry.submit_agent(&Origin::User, &request, 1).unwrap();
+    let HostedSession::Chat(mut unnamed) = source() else {
+        unreachable!()
+    };
+    unnamed.launch.provider = Provider::Antigravity;
+    unnamed.launch.recipe.program = Provider::Antigravity.executable().into();
+    unnamed.launch.session_id = None;
+    let unnamed_source = HostedSession::Chat(unnamed.clone());
+    accepted.agent = registry
+        .bind_agent(accepted.agent.id, None, unnamed_source.clone())
+        .unwrap();
+    let named = HostedSession::Chat(with_thread(&unnamed, "opaque-session-id"));
+    registry
+        .bind_agent(accepted.agent.id, Some(&unnamed_source), named)
+        .unwrap();
+
+    let refused = |session: crate::chat::Session| {
+        let mut other = accepted.clone();
+        other.agent.session = Some(HostedSession::Chat(session));
+        registry.validate_agent_dispatch(&other).is_err()
+    };
+    assert!(refused(with_thread(&unnamed, "another-id")));
+    let mut replaced = unnamed.clone();
+    replaced.proof.as_mut().unwrap().host_incarnation =
+        crate::model::HostIncarnation::new("replaced");
+    assert!(refused(replaced));
+
+    registry.validate_agent_dispatch(&accepted).unwrap();
+    assert!(registry.claim_agent_dispatch(&accepted, 2).unwrap());
+}
+
 /// A daemon-hosted Codex thread on its own listener, before its provider
 /// names the thread.
 fn owned_codex() -> crate::chat::Session {
