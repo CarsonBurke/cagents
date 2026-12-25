@@ -713,7 +713,7 @@ pub(super) fn strip<'a, M: Clone + 'static>(
         (None, Some(blocked)) if need.sendable() => Some(blocked.to_owned()),
         (None, None) if when_idle.is_some() => detail.map(|detail| {
             format!(
-                "{detail} Updating now interrupts turns in progress, which then resume. Updating when idle lets them finish first."
+                "{detail} Updating now interrupts turns in progress, which then resume. Updating when idle waits up to 2 hours for them to finish and holds new messages until then; it can’t be cancelled from here."
             )
         }),
         _ => detail,
@@ -744,7 +744,7 @@ pub(super) fn strip<'a, M: Clone + 'static>(
             // What it says meanwhile names the chats.
             CancelStage::Waiting => text.push(
                 design::caption(format!(
-                    "{device} installs it once its chats finish their turns, even if this window closes. If they are still working after 2 hours, it stops without installing anything. It can’t be cancelled from here."
+                    "{device} installs it once its chats finish their turns. It waits up to 2 hours, even if this window closes, and then stops without installing anything. With this window closed, it also stops if a change there needs a new answer. It can’t be cancelled from here."
                 ))
                 .into(),
             ),
