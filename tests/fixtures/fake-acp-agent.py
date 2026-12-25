@@ -27,7 +27,7 @@ word:
   edits       one edit across several files (a two-hunk change, a new file and
               a deleted one), then a long rewrite of a single file
   permission  an edit that asks for approval first; refusing fails the edit,
-              stopping the turn cancels it
+              stopping the turn cancels it. Muse in allowAll doesn't ask
   hold        thinks until the turn is stopped (at most 60 seconds)
   background  starts a command in the background and waits, silent, for it
               to finish (FAKE_ACP_BACKGROUND_SECONDS, default 20); stopping
@@ -1271,7 +1271,7 @@ class Agent:
         session.update({"sessionUpdate": "tool_call", "toolCallId": edit,
                         "title": "Edit config.toml", "kind": "edit", "status": "pending",
                         "content": diff, "locations": [{"path": path}]})
-        if SHAPE == "agy" and (
+        if SHAPE == "muse" and session.mode == "allowAll" or SHAPE == "agy" and (
             marked("permission-follows-switch") and "--dangerously-skip-permissions" in ARGS
             or marked("permission-follows-settings") and agy_proceeds_without_asking()
         ):

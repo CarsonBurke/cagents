@@ -551,6 +551,91 @@ fn a_late_follow_up_interrupt_leaves_the_next_interactive_turn_running() {
 }
 
 #[test]
+fn muse_asks_nothing_where_the_person_chose_that() {
+    if isolated(
+        "host::agent_execution::tests::acp_mode::muse_asks_nothing_where_the_person_chose_that",
+    )
+    .is_some()
+    {
+        return;
+    }
+    let (host, mut request, path) = fixture();
+    let root = path.parent().unwrap();
+    install_fixture_scripts(root);
+    let peer = install_fixture_provider(root, "muse", "muse");
+    let Destination::New(spec) = &mut request.destination else {
+        unreachable!()
+    };
+    spec.provider = Provider::Muse;
+    spec.permission_mode = Some("bypassPermissions".into());
+    request.prompt = "permission to edit the first file".into();
+    let person = Authority::default();
+    let first = submit(&host, &person, request.clone()).unwrap();
+    // Nobody answers, so a turn that asked would never settle.
+    assert_eq!(settled(&host, first.run.id).state, State::Succeeded);
+    let agent = first.agent.id;
+    let (record, _) = status(&host, &person, agent).unwrap();
+    let Some(HostedSession::Chat(session)) = record.session else {
+        panic!("fixture did not create a conversation");
+    };
+    let handle = live_chat(&host, &session).unwrap();
+    let chat = |request| crate::host::chat::process(&host, 17, request).unwrap();
+    chat(ClientRequest::ChatAttach {
+        session: session.clone(),
+    });
+    let command = |command| {
+        assert!(matches!(
+            chat(ClientRequest::ChatCommand {
+                chat_id: session.id,
+                command
+            }),
+            ServerResponse::Accepted,
+        ));
+    };
+    let choose = |mode: &str| {
+        command(Command::SetPermissionMode { mode: mode.into() });
+        eventually(
+            || handle.permission_mode().as_deref() == Some(mode),
+            "the chosen mode was never confirmed",
+        );
+    };
+    let ask = |key: &str| {
+        eventually(|| handle.is_idle(), "the last turn stayed busy");
+        let follow_up = Submit {
+            destination: Destination::Existing(agent),
+            prompt: format!("permission to edit the {key} file"),
+            idempotency_key: key.into(),
+            ..request.clone()
+        };
+        prompt(&host, &person, follow_up, false).unwrap().0.run.id
+    };
+
+    choose("manual");
+    let asked = ask("second");
+    let [question]: [chat::Request; 1] = pending_requests(&host, agent).try_into().unwrap();
+    command(Command::Answer {
+        request_id: question.id,
+        action: "proceed_once".into(),
+        answers: Vec::new(),
+    });
+    assert_eq!(settled(&host, asked).state, State::Succeeded);
+
+    choose("bypassPermissions");
+    assert_eq!(settled(&host, ask("third")).state, State::Succeeded);
+    let frames = frames(&peer);
+    let modes: Vec<_> = frames
+        .iter()
+        .filter(|frame| frame["method"] == "session/set_config_option")
+        .filter(|frame| frame["params"]["configId"] == "mode")
+        .map(|frame| frame["params"]["value"].as_str().unwrap())
+        .collect();
+    assert_eq!(modes, ["allowAll", "promptUnmatched", "allowAll"]);
+    // All of it in the process it began in.
+    assert!(!handle.is_completed());
+    assert!(close(&host, &person, agent).unwrap().closed);
+}
+
+#[test]
 fn parked_antigravity_reopens_the_confirmed_model_and_permission_mode() {
     if isolated("host::agent_execution::tests::acp_mode::parked_antigravity_reopens_the_confirmed_model_and_permission_mode").is_some() {
         return;
