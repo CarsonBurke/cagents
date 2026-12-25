@@ -1591,6 +1591,12 @@ impl GitHubAvailability {
         !matches!(self, Self::Failed { .. } | Self::RateLimited { .. })
     }
 
+    /// Whether the read failed for want of a connection, before GitHub was
+    /// asked anything.
+    pub fn is_out_of_reach(&self) -> bool {
+        matches!(self, Self::Failed { detail } if is_connection_failure(detail))
+    }
+
     /// Whether nothing can be read from GitHub until gh is installed,
     /// upgraded or signed in.
     pub fn needs_setup(&self) -> bool {

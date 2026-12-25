@@ -286,12 +286,10 @@ impl Cagents {
         {
             self.refresh_ui.forget_project(project_id);
         } else {
-            self.refresh_ui.finished(
-                project_id,
-                result
-                    .as_ref()
-                    .is_ok_and(|loaded| loaded.github.refresh_succeeded()),
-            );
+            match &result {
+                Ok(loaded) => self.refresh_ui.finished_github(project_id, &loaded.github),
+                Err(_) => self.refresh_ui.finished(project_id, false),
+            }
         }
         let mut task = Task::none();
         match result {

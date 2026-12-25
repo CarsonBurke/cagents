@@ -440,6 +440,19 @@ impl State {
         self.schedule.finished(project, succeeded);
     }
 
+    /// A read of GitHub finished with what `availability` says. Without a
+    /// connection it cost GitHub nothing, so the next keeps its time: the rows
+    /// are then current again soon after the network is back.
+    pub(super) fn finished_github(
+        &mut self,
+        project: ProjectId,
+        availability: &GitHubAvailability,
+    ) {
+        if !availability.is_out_of_reach() {
+            self.finished(project, availability.refresh_succeeded());
+        }
+    }
+
     /// Records that a read answered with `project`'s pull requests at `at`
     /// (Unix milliseconds).
     pub(super) fn listed_at_time(&mut self, project: ProjectId, at: u64) {
@@ -2506,6 +2519,26 @@ mod tests {
             ),
             Some(selected)
         );
+    }
+
+    #[test]
+    fn a_project_read_without_a_connection_keeps_its_pace() {
+        let [project] = projects();
+        let mut state = State::default();
+        let offline = GitHubAvailability::Failed {
+            detail: "gh: error connecting to api.github.com".into(),
+        };
+        for _ in 0..40 {
+            state.finished_github(project, &offline);
+        }
+        assert!(state.schedule.failures.is_empty());
+        let refused = GitHubAvailability::Failed {
+            detail: "gh: Bad Gateway (HTTP 502)".into(),
+        };
+        state.finished_github(project, &refused);
+        assert_eq!(state.schedule.failures.get(&project), Some(&1));
+        state.finished_github(project, &GitHubAvailability::NotAssociated);
+        assert!(state.schedule.failures.is_empty());
     }
 
     #[test]

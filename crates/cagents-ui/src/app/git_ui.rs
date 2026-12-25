@@ -1134,8 +1134,7 @@ impl Cagents {
                     archived: ArchivedPrRefresh::default(),
                     binding: None,
                 });
-                self.refresh_ui
-                    .finished(project, availability.refresh_succeeded());
+                self.refresh_ui.finished_github(project, &availability);
                 if let GitHubAvailability::Ready { read, .. } = &availability {
                     self.refresh_ui
                         .listed_at_time(project, read.map_or_else(unix_ms, |read| read.at_unix_ms));
