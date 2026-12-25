@@ -1273,12 +1273,22 @@ The daemon looks every 10 minutes and deletes one worktree at a time, with a
 rest after each.
 Turning the setting off stops it before the next one.
 
-Everything is checked again right before the deletion. A program outside cagents
-that starts writing into the worktree in the moment Git deletes it can still
-lose what it writes. The daemon also can't see a container that has the folder
+Everything is checked again right before the deletion, and once more after the
+folder has been taken away: if anything was written in it meanwhile, the worktree
+is put back as it was. The daemon can't see a container that has the folder
 mounted, another user's programs, or another computer that shares the disk.
 Lock a worktree that any of these uses, with `git worktree lock`, or leave the
 setting off.
+
+### If a deletion is interrupted
+
+A worktree is deleted all at once. Its folder first gets a hidden name beside
+where it was (`.cagents-deleted-…`), so it is gone immediately and its files are
+deleted in the background, however many there are. If the daemon stops or the
+computer loses power before that begins, the worktree is put back whole. If it
+had begun, and what a snapshot keeps was already safely on the disk, the daemon
+deletes the rest. Either happens by itself the next time the daemon looks at the
+project.
 
 ### Restore what a removal kept
 
