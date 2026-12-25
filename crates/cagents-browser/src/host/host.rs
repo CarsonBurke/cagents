@@ -211,9 +211,18 @@ struct Opening {
     opener: PaneId,
     /// CEF's number for it among its opener's.
     popup: i32,
-    url: Option<String>,
-    window: bool,
-    background: bool,
+    asked: Asked,
+}
+
+/// What a page asked to open a window at, and how.
+pub struct Asked {
+    pub url: Option<String>,
+    /// A small window rather than a tab.
+    pub window: bool,
+    /// Behind the page.
+    pub background: bool,
+    /// A press or key of the person's led to it.
+    pub gesture: bool,
 }
 
 impl Pane {
@@ -2426,13 +2435,11 @@ fn configure(window: &mut WindowInfo, settings: &mut BrowserSettings, software: 
 /// Gives the window a page in the person's pane `opener` asks to open a pane
 /// of its own, so the two pages keep reaching each other: a sign-in's popup
 /// answers the page that opened it. It stays hidden until the UI shows it.
-/// `popup` is CEF's number for it, and `is_window` whether the page asked for
-/// a small window rather than a tab. `None` when none may open.
+/// `popup` is CEF's number for it. `None` when none may open.
 pub fn popup_opening(
     opener: PaneId,
     popup: i32,
-    url: Option<String>,
-    (is_window, background): (bool, bool),
+    asked: Asked,
     window: &mut WindowInfo,
     settings: &mut BrowserSettings,
 ) -> Option<Client> {
@@ -2452,9 +2459,7 @@ pub fn popup_opening(
                 opening: Some(Opening {
                     opener,
                     popup,
-                    url,
-                    window: is_window,
-                    background,
+                    asked,
                 }),
                 ..Pane::new(size, scale)
             },
@@ -3649,9 +3654,13 @@ pub fn created(pane: PaneId, created: Browser) {
     });
     if let Some(Opening {
         opener,
-        url,
-        window,
-        background,
+        asked:
+            Asked {
+                url,
+                window,
+                background,
+                gesture,
+            },
         ..
     }) = opening
     {
@@ -3660,6 +3669,7 @@ pub fn created(pane: PaneId, created: Browser) {
                 pane: opener,
                 url,
                 background,
+                gesture,
                 opened: Some(wire::Opened { pane, window }),
             },
             Vec::new(),

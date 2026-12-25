@@ -1601,12 +1601,365 @@ mod action_tests {
             opener: page,
             url: Url::parse("https://accounts.example.test/").unwrap(),
             background: false,
+            gesture: true,
+            asked: Instant::now(),
             window: Some(crate::browser::PageWindow::fixture()),
         }));
         let window = app.workspace.focused().unwrap();
         assert_ne!(window, page);
         assert_eq!(spawns.spawns().len(), 1);
         assert_eq!(app.page_opener(window), Some(page));
+    }
+
+    /// Runs `test`, of this module, in a process of its own whose window is
+    /// a device's: a process chooses its device once. Answers whether this is
+    /// that process, where the test goes on.
+    #[cfg(feature = "browser-protocol-fixture")]
+    fn in_device_window(test: &str) -> bool {
+        const CHILD: &str = "CAGENTS_TEST_DEVICE_BROWSER_LOCALHOST";
+        if std::env::var_os(CHILD).is_some() {
+            crate::device::save(crate::device::Device {
+                name: "links-test".into(),
+                host: "fixture.invalid".into(),
+                executable: "cagents".into(),
+            })
+            .unwrap();
+            crate::device::select(Some("links-test")).unwrap();
+            return true;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let test = format!("app::browser_backend::action_tests::{test}");
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &test, "--nocapture"])
+            .env(CHILD, "1")
+            .env("XDG_CONFIG_HOME", root.path().join("config"))
+            .env("XDG_DATA_HOME", root.path().join("data"))
+            .env("XDG_STATE_HOME", root.path().join("state"))
+            .env("XDG_CACHE_HOME", root.path().join("cache"))
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+        false
+    }
+
+    /// Runs `act` with no descriptor to spare, so it can open no port.
+    #[cfg(feature = "browser-protocol-fixture")]
+    fn without_descriptors(act: impl FnOnce()) {
+        let limit = |soft: libc::rlim_t, hard: libc::rlim_t| {
+            let limit = libc::rlimit {
+                rlim_cur: soft,
+                rlim_max: hard,
+            };
+            // SAFETY: setrlimit only reads the struct it is given.
+            assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) }, 0);
+        };
+        let mut before = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: getrlimit writes this valid struct.
+        assert_eq!(
+            unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut before) },
+            0
+        );
+        limit(0, before.rlim_max);
+        act();
+        limit(before.rlim_cur, before.rlim_max);
+    }
+
+    /// A browser pane saves the device's own address, not the port that
+    /// stands for it here until the window closes, and reaches the device
+    /// again when it is restored or duplicated. Only the page it starts on
+    /// opens a port; one in its history does once the pane goes there.
+    #[cfg(feature = "browser-protocol-fixture")]
+    #[test]
+    fn a_restored_panes_localhost_is_the_devices_in_its_window() {
+        if !in_device_window("a_restored_panes_localhost_is_the_devices_in_its_window") {
+            return;
+        }
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _entered = runtime.enter();
+        let spawns = BrowserHandle::record_spawns();
+        let (mut app, page, parent) = app();
+        app.browser_factory = Some(RawWaylandSubsurfaceFactory::prepared_registry_fixture());
+        app.browser_backend.parent = Some(parent);
+        app.browser_backend.phase = Phase::Available;
+        let opened = recording(&mut app);
+        let taken = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let there = taken.local_addr().unwrap().port();
+        let at =
+            |port: u16, path: &str| Url::parse(&format!("http://localhost:{port}/{path}")).unwrap();
+        let session = |app: &Cagents, card: CardId| {
+            let CardKind::Browser(session) = &app.card_state(card).unwrap().kind else {
+                panic!("{card:?} is no browser pane")
+            };
+            session.clone()
+        };
+        let last = || spawns.spawns().last().unwrap().0.clone();
+
+        // Two pages before it, each on another of the device's ports.
+        let taken_too = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let earlier = at(taken_too.local_addr().unwrap().port(), "a");
+        let taken_first = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let first = at(taken_first.local_addr().unwrap().port(), "first");
+        let device = crate::device::selected().unwrap();
+        let carried = |url: &Url| crate::device::loopback::carried(device, url);
+
+        // As the window that saved it left it.
+        let CardKind::Browser(saved) = &mut app.card_state_mut(page).unwrap().kind else {
+            unreachable!()
+        };
+        saved.current_url = at(there, "b");
+        saved.history = vec![first.clone(), earlier.clone(), at(there, "b")];
+        saved.history_index = 2;
+        let saved = saved.clone();
+        app.remember_persons_browser(saved.id);
+        // With no port to open here, its page can't start: the address would
+        // lead to this computer's own server.
+        without_descriptors(|| drop(app.retry_card(page)));
+        assert!(spawns.spawns().is_empty());
+        assert!(matches!(app.cards.get(&page), Some(CardRuntime::Failed(_))));
+        assert_eq!(session(&app, page), saved);
+        assert_eq!(carried(&at(there, "b")), None);
+
+        let _carrying = app.retry_card(page);
+        let here = last().url.port().unwrap();
+        assert_ne!(here, there, "that port is this computer's own server");
+        assert_eq!(last().url, at(here, "b"));
+        assert_eq!(
+            last().history,
+            [first.clone(), earlier.clone(), at(here, "b")]
+        );
+        assert_eq!(session(&app, page), saved);
+        assert_eq!(carried(&earlier), None, "one port is open");
+
+        // Back opens the other, or stays.
+        without_descriptors(|| assert!(app.carry_history_step(page, -1).is_none()));
+        assert_eq!(
+            app.status.as_ref().unwrap().message,
+            "Couldn't open links-test's port on this computer."
+        );
+        assert_eq!(carried(&earlier), None);
+        assert!(app.carry_history_step(page, 1).is_some(), "no such page");
+        let _carrying_back = app.update(Message::BrowserBack(page));
+        let back = carried(&earlier).expect("Back opens its page's port");
+        assert_ne!(back.port(), earlier.port());
+        assert_eq!(back.path(), "/a");
+
+        // Pressed again before the browser reports the first step, it opens
+        // the port of the page before that. The reports catch up one by one.
+        assert_eq!(carried(&first), None);
+        assert_eq!(session(&app, page).history_index, 2);
+        let _carrying_first = app.update(Message::BrowserBack(page));
+        let start = carried(&first).expect("the second Back opens its page's port");
+        assert_eq!(start.path(), "/first");
+        let stepping = |app: &Cagents| match app.cards.get(&page) {
+            Some(CardRuntime::Browser(browser)) => browser.stepping,
+            _ => panic!("the restored pane has no page"),
+        };
+        for (current, under_way) in [(1, Some(0)), (0, None)] {
+            drop(app.handle_browser_event(
+                page,
+                BrowserEvent::HistoryChanged {
+                    entries: vec![start.clone(), back.clone(), at(here, "b")],
+                    current,
+                },
+            ));
+            assert_eq!(session(&app, page).history_index, current);
+            assert_eq!(stepping(&app), under_way);
+        }
+
+        // Where its page goes is saved as the device writes it too, while the
+        // address bar shows where it is here.
+        drop(app.handle_browser_event(page, BrowserEvent::UrlChanged(at(here, "c"))));
+        drop(app.handle_browser_event(
+            page,
+            BrowserEvent::HistoryChanged {
+                entries: vec![back, at(here, "b"), at(here, "c")],
+                current: 2,
+            },
+        ));
+        let moved = session(&app, page);
+        assert_eq!(moved.current_url, at(there, "c"));
+        assert_eq!(moved.history, [earlier, at(there, "b"), at(there, "c")]);
+        assert_eq!(moved.history_index, 2);
+        let Some(CardRuntime::Browser(browser)) = app.cards.get(&page) else {
+            panic!("the restored pane has no page")
+        };
+        assert_eq!(browser.address.editable_str(true), at(here, "c").as_str());
+
+        let source = app.card_state(page).unwrap().clone();
+        drop(app.duplicate_pane_in_scope(source, None));
+        let copy = app.durable.focused.unwrap();
+        assert_ne!(copy, page);
+        assert_eq!(last().url, at(here, "c"));
+        assert_eq!(session(&app, copy).current_url, at(there, "c"));
+
+        // A new pane saves the same, and the system browser gets a port that
+        // reaches the device.
+        drop(app.update(Message::OpenBrowserFromPage(at(here, "d"))));
+        let new = app.durable.focused.unwrap();
+        assert_eq!(last().url, at(here, "d"));
+        assert_eq!(session(&app, new).current_url, at(there, "d"));
+        assert_eq!(session(&app, new).history, [at(there, "d")]);
+        let task = app.open_browser_in_system(new);
+        runtime.block_on(settle(&mut app, task));
+        assert_eq!(*opened.lock().unwrap(), [at(here, "d")]);
+    }
+
+    /// In a device's window, `localhost` typed in a browser pane or opened
+    /// from the page of one means the device, as in a chat's link. The port
+    /// that stands here for one of the device's is not taken for another.
+    #[cfg(feature = "browser-protocol-fixture")]
+    #[test]
+    fn a_browser_panes_localhost_is_the_devices_in_its_window() {
+        if !in_device_window("a_browser_panes_localhost_is_the_devices_in_its_window") {
+            return;
+        }
+        let spawns = BrowserHandle::record_spawns();
+        let (mut app, page, parent) = app();
+        app.browser_factory = Some(RawWaylandSubsurfaceFactory::prepared_registry_fixture());
+        app.browser_backend.parent = Some(parent);
+        app.browser_backend.phase = Phase::Available;
+        let opened = recording(&mut app);
+        let at = |port: u16| Url::parse(&format!("http://localhost:{port}/app")).unwrap();
+        let popup = |url: Url| Message::OpenPageWindow {
+            opener: page,
+            url,
+            background: false,
+            gesture: true,
+            asked: Instant::now(),
+            window: Some(crate::browser::PageWindow::fixture()),
+        };
+        let sent = |app: &Cagents| {
+            let card = app.workspace.focused().unwrap();
+            let Some(CardRuntime::Browser(browser)) = app.cards.get(&card) else {
+                panic!("no page in {card:?}")
+            };
+            browser.handle.sent_navigations()
+        };
+        let last = || spawns.spawns().last().unwrap().0.url.clone();
+
+        // This computer's own server has the port, so another stands for it.
+        // The page's window went to that server, and is sent on.
+        let taken = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let there = taken.local_addr().unwrap().port();
+        drop(app.update(Message::FocusCard(page)));
+        let _carried = app.update(popup(at(there)));
+        let here = last().port().unwrap();
+        assert_ne!(here, there);
+        assert_eq!(last(), at(here));
+        assert_eq!(sent(&app), [at(here)]);
+        assert_eq!(
+            app.notices.recent().next().unwrap().notice.message,
+            format!("Port {there} on links-test opens as port {here} on this computer.")
+        );
+
+        // A window that is at the device already keeps what it loaded.
+        drop(app.update(Message::FocusCard(page)));
+        drop(app.update(popup(at(here))));
+        assert_eq!(last(), at(here));
+        assert!(sent(&app).is_empty());
+
+        for port in [there, here] {
+            let card = app.workspace.focused().unwrap();
+            let Some(CardRuntime::Browser(browser)) = app.cards.get_mut(&card) else {
+                panic!("no page in {card:?}")
+            };
+            browser.address = BrowserAddress::user_input(format!("localhost:{port}/app"));
+            drop(app.update(Message::BrowserNavigate(card)));
+            assert_eq!(sent(&app), [at(here)], "typed {port}");
+        }
+
+        // Without a port to open, the page stays and so does what was typed.
+        let other = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = other.local_addr().unwrap().port();
+        let card = app.workspace.focused().unwrap();
+        let typed = BrowserAddress::user_input(format!("localhost:{port}/app"));
+        let Some(CardRuntime::Browser(browser)) = app.cards.get_mut(&card) else {
+            panic!("no page in {card:?}")
+        };
+        browser.address = typed.clone();
+        without_descriptors(|| drop(app.update(Message::BrowserNavigate(card))));
+        assert!(sent(&app).is_empty());
+        let Some(CardRuntime::Browser(browser)) = app.cards.get(&card) else {
+            panic!("no page in {card:?}")
+        };
+        assert_eq!(browser.address, typed);
+
+        // A window the page opened by itself opens no port, and neither does
+        // one whose page has closed.
+        let cards = app.durable.cards.len();
+        let window =
+            |opener: CardId, url: Url, gesture: bool, asked: Instant| Message::OpenPageWindow {
+                opener,
+                url,
+                background: false,
+                gesture,
+                asked,
+                window: Some(crate::browser::PageWindow::fixture()),
+            };
+        drop(app.update(Message::FocusCard(page)));
+        drop(app.update(window(page, at(port), false, Instant::now())));
+        assert_eq!(last(), at(port));
+        assert!(sent(&app).is_empty());
+        drop(app.update(window(CardId::new(), at(port), true, Instant::now())));
+        assert_eq!(app.durable.cards.len(), cards + 1);
+        let device = crate::device::selected().unwrap();
+        let opened_now = crate::device::loopback::open(device, &at(port)).unwrap();
+        assert!(opened_now.carry.is_some(), "neither opened the port");
+
+        // Two windows that were loading before their port opened both go
+        // again. One asked for since doesn't, though it names the address
+        // another way.
+        let free = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = free.local_addr().unwrap().port();
+        drop(free);
+        let any = Url::parse(&format!("http://0.0.0.0:{port}/app")).unwrap();
+        let asked = Instant::now();
+        drop(app.update(Message::FocusCard(page)));
+        let _carried_too = app.update(window(page, any.clone(), true, asked));
+        // Free a moment ago, so most likely the port itself. Where another
+        // program took it since, one stands for it, and no window that names
+        // the port is there already.
+        let shown = last();
+        assert_eq!(sent(&app), [shown.clone()]);
+        drop(app.update(Message::FocusCard(page)));
+        drop(app.update(window(page, any.clone(), true, asked)));
+        assert_eq!(sent(&app), [shown.clone()]);
+        drop(app.update(Message::FocusCard(page)));
+        drop(app.update(window(page, any, true, Instant::now())));
+        assert_eq!(last(), shown);
+        assert_eq!(sent(&app).is_empty(), shown == at(port));
+
+        // The page's menu, here and in the system browser.
+        drop(app.update(Message::OpenBrowserFromPage(at(there))));
+        assert_eq!(last(), at(here));
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        for port in [there, here] {
+            let task = app.open_page_link(at(port), LinkOpenDestination::SystemDefault);
+            runtime.block_on(settle(&mut app, task));
+        }
+        assert_eq!(*opened.lock().unwrap(), [at(here), at(here)]);
+
+        // Other addresses are left as they are.
+        let elsewhere = Url::parse("https://example.test/docs").unwrap();
+        drop(app.update(Message::FocusCard(page)));
+        drop(app.update(popup(elsewhere.clone())));
+        assert_eq!(last(), elsewhere);
+        assert!(sent(&app).is_empty());
     }
 
     #[cfg(feature = "browser-protocol-fixture")]

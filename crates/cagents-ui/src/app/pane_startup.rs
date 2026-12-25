@@ -11,6 +11,54 @@ pub(super) struct OpenedByPage {
     pub(super) background: bool,
     /// The window it has open already. Without one, its address opens afresh.
     pub(super) window: Option<crate::browser::PageWindow>,
+    /// The address didn't lead where it means when that window went there, so
+    /// the window goes again.
+    pub(super) again: bool,
+}
+
+/// An address made to lead to the computer it means.
+pub(super) struct Carried {
+    pub(super) url: Url,
+    /// The address as it was given doesn't lead there.
+    #[cfg(target_os = "linux")]
+    pub(super) moved: bool,
+    /// When the port here began to lead to the device's, if it does.
+    #[cfg(target_os = "linux")]
+    pub(super) since: Option<Instant>,
+    /// Carries the device's port, where it has one, while the window is open.
+    pub(super) task: Task<Message>,
+}
+
+/// `url`, which a browser pane shows, as the pane saves it. In a device's
+/// window a port here may stand for one of the device's, and only until the
+/// window closes, so what is saved is the device's own address.
+#[cfg(target_os = "linux")]
+pub(super) fn saved_address(url: Url) -> Url {
+    match crate::device::selected() {
+        Some(device) => crate::device::loopback::written(device, &url),
+        None => url,
+    }
+}
+
+impl Carried {
+    /// `url`, to be opened as it was given.
+    pub(super) fn as_given(url: Url) -> Self {
+        Self {
+            url,
+            #[cfg(target_os = "linux")]
+            moved: false,
+            #[cfg(target_os = "linux")]
+            since: None,
+            task: Task::none(),
+        }
+    }
+
+    /// Whether a window that was loading the address by `asked` went
+    /// somewhere else.
+    #[cfg(target_os = "linux")]
+    pub(super) fn missed_by(&self, asked: Instant) -> bool {
+        self.moved || self.since.is_some_and(|since| since > asked)
+    }
 }
 
 impl Cagents {
@@ -1098,17 +1146,21 @@ impl Cagents {
     ) -> Task<Message> {
         #[cfg(not(target_os = "linux"))]
         if let CardKind::Browser(session) = &source.kind {
-            return self.open_external_url(session.current_url.clone());
+            return self.open_saved_page(session.current_url.clone());
         }
         #[cfg(target_os = "linux")]
         if let CardKind::Browser(session) = &source.kind
             && let Some(reason) = self.browser_unavailable_reason()
             && matches!(session.current_url.scheme(), "http" | "https" | "file")
         {
-            let opened = self
-                .system_url_opener
-                .open_item(session.current_url.clone());
+            let Some(Carried { url, task, .. }) =
+                self.carry_device_port(session.current_url.clone(), crate::device::loopback::open)
+            else {
+                return Task::none();
+            };
+            let opened = self.system_url_opener.open_item(url);
             return Task::batch([
+                task,
                 cosmic::task::future(async move {
                     Message::BrowserFallbackOpened {
                         result: opened.await,
@@ -1575,7 +1627,14 @@ impl Cagents {
         if url.scheme() == "file" {
             return self.open_document_link(self.placement_anchor(), url.as_str());
         }
-        let Some((url, carried)) = self.carry_device_port(url) else {
+        if destination == LinkOpenDestination::IntegratedBrowser
+            && !self.browser_pane_admitted(None)
+        {
+            return Task::none();
+        }
+        let Some(Carried { url, task, .. }) =
+            self.carry_device_port(url, crate::device::loopback::open)
+        else {
             return Task::none();
         };
         let open = match destination {
@@ -1585,20 +1644,51 @@ impl Cagents {
                 cosmic::task::future(async move { Message::ExternalLinkOpened(opened.await) })
             }
         };
-        Task::batch([carried, open])
+        Task::batch([task, open])
     }
 
-    /// Makes a link to `localhost` in a device's window reach that device,
-    /// where it was written, rather than this computer. Answers what to open
-    /// and the task that carries it there while the window is open, or
-    /// `None` once it has said why that can't be.
-    fn carry_device_port(&mut self, url: Url) -> Option<(Url, Task<Message>)> {
+    /// Opens `url`, chosen on a page a browser pane shows.
+    pub(super) fn open_page_link(
+        &mut self,
+        url: Url,
+        destination: LinkOpenDestination,
+    ) -> Task<Message> {
+        if destination == LinkOpenDestination::IntegratedBrowser
+            && !self.browser_pane_admitted(None)
+        {
+            return Task::none();
+        }
+        let Some(Carried { url, task, .. }) =
+            self.carry_device_port(url, crate::device::loopback::open_shown)
+        else {
+            return Task::none();
+        };
+        let open = match destination {
+            LinkOpenDestination::IntegratedBrowser => self.add_browser(url),
+            LinkOpenDestination::SystemDefault => self.open_external_url(url),
+        };
+        Task::batch([task, open])
+    }
+
+    /// Makes a `localhost` address in a device's window reach that device
+    /// rather than this computer, with `open` for where the address comes
+    /// from: [`loopback::open`] for one written on the device, or
+    /// [`loopback::open_shown`] for one from a browser here. Answers `None`
+    /// once it has said why that can't be.
+    ///
+    /// [`loopback::open`]: crate::device::loopback::open
+    /// [`loopback::open_shown`]: crate::device::loopback::open_shown
+    pub(super) fn carry_device_port(
+        &mut self,
+        url: Url,
+        open: fn(&crate::device::Device, &Url) -> std::io::Result<crate::device::loopback::Opened>,
+    ) -> Option<Carried> {
         use crate::device::loopback;
 
         let Some(device) = crate::device::selected().filter(|_| loopback::is_loopback(&url)) else {
-            return Some((url, Task::none()));
+            return Some(Carried::as_given(url));
         };
-        let opened = match loopback::open(device, &url) {
+        let opened = match open(device, &url) {
             Ok(opened) => opened,
             Err(error) => {
                 self.status = Some(TransientNotice::failure(
@@ -1618,10 +1708,150 @@ impl Cagents {
                 ),
             ));
         }
-        let carry = opened.carry.map_or_else(Task::none, |carry| {
-            cosmic::iced::Task::future(carry).discard()
+        Some(Carried {
+            #[cfg(target_os = "linux")]
+            moved: !opened.led,
+            #[cfg(target_os = "linux")]
+            since: Some(opened.since),
+            url: opened.url,
+            task: opened.carry.map_or_else(Task::none, |carry| {
+                cosmic::iced::Task::future(carry).discard()
+            }),
+        })
+    }
+
+    /// Makes the page `session`, a browser pane's saved one, starts on reach
+    /// the device if it is its `localhost`, before the pane starts. Its other
+    /// pages wait until the pane goes to one: see
+    /// [`Self::carry_history_step`].
+    ///
+    /// The task carries the port, whether or not the pane starts, and must
+    /// run. A pane that gets an error must not start: the address leads to
+    /// this computer's own server, if anything.
+    #[cfg(target_os = "linux")]
+    pub(super) fn carry_saved_page(
+        session: &mut BrowserSession,
+    ) -> (Task<Message>, Result<(), String>) {
+        use crate::device::loopback;
+
+        let Some(device) = crate::device::selected() else {
+            return (Task::none(), Ok(()));
+        };
+        // The browser opens on the entry; the address is the same page's.
+        let index = session
+            .history_index
+            .min(session.history.len().saturating_sub(1));
+        let entry = session.history.get_mut(index);
+        let mut carried = Vec::new();
+        for url in std::iter::once(&mut session.current_url).chain(entry) {
+            if !loopback::is_loopback(url) {
+                continue;
+            }
+            match loopback::open(device, url) {
+                Ok(opened) => {
+                    *url = opened.url;
+                    carried.extend(
+                        opened
+                            .carry
+                            .map(|carry| cosmic::iced::Task::future(carry).discard()),
+                    );
+                }
+                Err(error) => {
+                    let failed = format!("{}'s port can't open here: {error}", device.name);
+                    return (Task::batch(carried), Err(failed));
+                }
+            }
+        }
+        (Task::batch(carried), Ok(()))
+    }
+
+    /// Carries the port of the page `delta` entries from the one browser
+    /// pane `card` shows, before it goes there, if that is the device's
+    /// `localhost`. The browser loads an entry it doesn't hold afresh, and
+    /// only once its port is carried. `None` once it has said why that can't
+    /// be.
+    ///
+    /// A step the browser has yet to report counts, so a second Back pressed
+    /// at once opens the port of the page after the first's.
+    #[cfg(target_os = "linux")]
+    pub(super) fn carry_history_step(
+        &mut self,
+        card: CardId,
+        delta: isize,
+    ) -> Option<Task<Message>> {
+        use crate::device::loopback;
+
+        let Some(device) = crate::device::selected() else {
+            return Some(Task::none());
+        };
+        let under_way = match self.cards.get(&card) {
+            Some(CardRuntime::Browser(browser)) => browser.stepping,
+            _ => None,
+        };
+        let target = self.browser_session(card).and_then(|session| {
+            let from = under_way.unwrap_or(session.history_index);
+            let index = from.checked_add_signed(delta)?;
+            Some((index, session.history.get(index)?.clone()))
         });
-        Some((opened.url, carry))
+        let Some((index, url)) = target else {
+            return Some(Task::none());
+        };
+        let task = if loopback::carried(device, &url).is_some() {
+            Task::none()
+        } else {
+            self.carry_device_port(url, loopback::open_shown)?.task
+        };
+        if let Some(CardRuntime::Browser(browser)) = self.cards.get_mut(&card) {
+            browser.stepping = Some(index);
+        }
+        Some(task)
+    }
+
+    /// Browser pane `card` reports its history, not saved yet. A step under
+    /// way stays so while the reports are of the same entries and still on
+    /// the way to its own.
+    #[cfg(target_os = "linux")]
+    pub(super) fn history_step_reported(&mut self, card: CardId, entries: &[Url], current: usize) {
+        let Some(CardRuntime::Browser(browser)) = self.cards.get(&card) else {
+            return;
+        };
+        let Some(to) = browser.stepping else {
+            return;
+        };
+        let on_the_way = self.browser_session(card).is_some_and(|session| {
+            let from = session.history_index;
+            let between = if to < from {
+                to + 1..from + 1
+            } else {
+                from..to
+            };
+            session.history == entries && between.contains(&current)
+        });
+        if !on_the_way && let Some(CardRuntime::Browser(browser)) = self.cards.get_mut(&card) {
+            browser.stepping = None;
+        }
+    }
+
+    /// The session browser pane `card` runs: its saved one, or the one that
+    /// stands in for it.
+    #[cfg(target_os = "linux")]
+    fn browser_session(&self, card: CardId) -> Option<&BrowserSession> {
+        self.browser_stand_in(card)
+            .or_else(|| match &self.card_state(card)?.kind {
+                CardKind::Browser(session) => Some(session),
+                _ => None,
+            })
+    }
+
+    /// Opens `url`, a browser pane's saved page, in the system browser.
+    #[cfg(not(target_os = "linux"))]
+    pub(super) fn open_saved_page(&mut self, url: Url) -> Task<Message> {
+        let Some(Carried { url, task, .. }) =
+            self.carry_device_port(url, crate::device::loopback::open)
+        else {
+            return Task::none();
+        };
+        Task::batch([task, self.open_external_url(url)])
     }
 
     pub(super) fn open_clicked_link(&mut self, url: Url) -> Task<Message> {
@@ -1667,6 +1897,30 @@ impl Cagents {
                 LinkOpenGesture::ControlShiftClick
             } else {
                 LinkOpenGesture::ControlClick
+            })
+    }
+
+    /// Whether a web page can open now, in a pane of its own or, without the
+    /// integrated browser, in the system's: asked before anything is opened
+    /// here for it. `opener` is the pane whose page asked.
+    #[cfg(target_os = "linux")]
+    pub(super) fn browser_pane_admitted(&mut self, opener: Option<CardId>) -> bool {
+        self.browser_unavailable_reason().is_some() || self.takes_browser_pane(opener)
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn browser_pane_admitted(&mut self, _opener: Option<CardId>) -> bool {
+        true
+    }
+
+    /// Whether the workspace takes a new browser pane, or else says why it
+    /// can't yet. One whose page's pane closed meanwhile goes with it.
+    #[cfg(target_os = "linux")]
+    fn takes_browser_pane(&mut self, opener: Option<CardId>) -> bool {
+        !self.refuse_workspace_write()
+            && opener.is_none_or(|opener| {
+                self.card_state(opener)
+                    .is_some_and(|state| state.existence.is_open())
             })
     }
 
@@ -1722,17 +1976,11 @@ impl Cagents {
                 self.recheck_browser(),
             ]);
         }
-        if self.refuse_workspace_write() {
-            return Task::none();
-        }
-        let (opener, background, window) = page.map_or((None, false, None), |page| {
-            (Some(page.opener), page.background, page.window)
+        let (opener, background, window, again) = page.map_or((None, false, None, false), |page| {
+            let again = page.again && page.window.is_some();
+            (Some(page.opener), page.background, page.window, again)
         });
-        // The page's pane closed meanwhile, and its window goes with it.
-        if opener.is_some_and(|opener| {
-            self.card_state(opener)
-                .is_none_or(|state| !state.existence.is_open())
-        }) {
+        if !self.takes_browser_pane(opener) {
             return Task::none();
         }
         let shown = opener.is_none_or(|opener| self.workspace.card(opener).is_some());
@@ -1756,7 +2004,7 @@ impl Cagents {
         };
         let card_id = CardId::new();
         let browser_id = BrowserId::new();
-        let session = BrowserSession {
+        let mut session = BrowserSession {
             id: browser_id,
             current_url: url.clone(),
             history: vec![url.clone()],
@@ -1785,6 +2033,9 @@ impl Cagents {
             ) {
                 Ok(mut runtime) => {
                     runtime.opener = opener;
+                    if again && let Err(error) = runtime.handle.navigate(url.clone()) {
+                        tracing::warn!(?card_id, %error, "a page's window can't go to the device's port");
+                    }
                     self.cards
                         .insert(card_id, CardRuntime::Browser(Box::new(runtime)));
                 }
@@ -1797,6 +2048,8 @@ impl Cagents {
         } else {
             self.cards.insert(card_id, CardRuntime::Loading);
         }
+        session.current_url = saved_address(url.clone());
+        session.history = vec![session.current_url.clone()];
         let width_fraction = self.new_pane_fraction(self.settings.default_column_fraction);
         let (index, durable_index) = opener.map_or_else(
             || self.pane_insertion_indices(),

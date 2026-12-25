@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 
 /// Bumped with every incompatible change. The UI and host are built together,
 /// so a mismatch means a stale executable, which the UI refuses.
-pub const PROTOCOL_VERSION: u32 = 27;
+pub const PROTOCOL_VERSION: u32 = 28;
 
 /// The environment variable naming the host's end of the socket pair, as a
 /// file descriptor number the host inherits.
@@ -1153,6 +1153,8 @@ pub enum Event {
         /// The person asked for it behind the page, as a middle click on a
         /// link does, and goes on reading there.
         background: bool,
+        /// A press or key of theirs led to it, rather than the page alone.
+        gesture: bool,
         opened: Option<Opened>,
     },
     /// The person asked an agent's pane to go to, or open a window at, an
@@ -1910,6 +1912,7 @@ mod tests {
                 pane: PaneId(1),
                 url: Some(huge.clone()),
                 background: false,
+                gesture: true,
                 opened: None,
             },
             Event::Failed {

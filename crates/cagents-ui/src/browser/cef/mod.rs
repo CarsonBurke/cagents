@@ -532,6 +532,16 @@ impl Card {
     }
 }
 
+/// Where `url`, an entry a pane saved, is reached from here: in a device's
+/// window, `localhost` is the device's. `None` while the window doesn't carry
+/// its port, where this computer's own server might answer instead.
+fn reached(url: &Url) -> Option<Url> {
+    match crate::device::selected() {
+        Some(device) => crate::device::loopback::carried(device, url),
+        None => Some(url.clone()),
+    }
+}
+
 /// An in-flight `"Try again"` download request awaiting host confirmation
 /// ([`Event::DownloadRetry`]) before the failed UI row is removed.
 struct PendingRetry {
@@ -1415,7 +1425,8 @@ impl Client {
     /// history, which its browser may not hold.
     fn traverse(&mut self, index: usize, delta: isize) {
         let card = &mut self.cards[index];
-        let Some(step) = card.with_history(|history, restore| history.traverse(restore, delta))
+        let Some(step) =
+            card.with_history(|history, restore| history.traverse(restore, delta, reached))
         else {
             return;
         };
@@ -2437,6 +2448,7 @@ impl Client {
             Event::Popup {
                 url,
                 background,
+                gesture,
                 opened,
                 ..
             } => {
@@ -2446,6 +2458,8 @@ impl Client {
                     .semantic(BrowserEvent::Delegate(DelegateRequest::NewWindow {
                         url,
                         background,
+                        gesture,
+                        asked: Instant::now(),
                         window,
                     }));
             }
@@ -4172,6 +4186,7 @@ mod tests {
                 pane: PaneId(99),
                 url: None,
                 background: false,
+                gesture: true,
                 opened: Some(wire::Opened {
                     pane: window,
                     window: true,

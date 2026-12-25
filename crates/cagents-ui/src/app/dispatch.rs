@@ -2265,20 +2265,40 @@ impl Cagents {
                 ])
             }
             Message::ActivateNotice { notice, token } => self.open_device_notice(notice, token),
-            Message::OpenBrowserFromPage(url) => self.add_browser(url),
+            Message::OpenBrowserFromPage(url) => {
+                self.open_page_link(url, LinkOpenDestination::IntegratedBrowser)
+            }
             #[cfg(target_os = "linux")]
             Message::OpenPageWindow {
                 opener,
                 url,
                 background,
+                gesture,
+                asked,
                 window,
             } => {
+                if !self.browser_pane_admitted(Some(opener)) {
+                    return Task::none();
+                }
+                // A page opens none of the device's ports here by itself.
+                let carried = if gesture {
+                    let open = crate::device::loopback::open_shown;
+                    self.carry_device_port(url, open)
+                } else {
+                    Some(super::pane_startup::Carried::as_given(url))
+                };
+                let Some(carried) = carried else {
+                    return Task::none();
+                };
+                let again = carried.missed_by(asked);
+                let super::pane_startup::Carried { url, task, .. } = carried;
                 let page = super::pane_startup::OpenedByPage {
                     opener,
                     background,
                     window,
+                    again,
                 };
-                self.add_browser_pane(url, Some(page))
+                Task::batch([task, self.add_browser_pane(url, Some(page))])
             }
             #[cfg(target_os = "linux")]
             Message::PageClosed(card) => self.page_closed(card),
@@ -2364,22 +2384,28 @@ impl Cagents {
                 if self.browser_input_waits_for_workspace(card) && self.refuse_workspace_write() {
                     return Task::none();
                 }
+                let Some(carried) = self.carry_history_step(card, -1) else {
+                    return Task::none();
+                };
                 let task =
                     browser_command(&self.cards, card, |handle| handle.back(), &mut self.status);
-                self.browser_toolbar_action(card, task)
+                Task::batch([carried, self.browser_toolbar_action(card, task)])
             }
             #[cfg(target_os = "linux")]
             Message::BrowserForward(card) => {
                 if self.browser_input_waits_for_workspace(card) && self.refuse_workspace_write() {
                     return Task::none();
                 }
+                let Some(carried) = self.carry_history_step(card, 1) else {
+                    return Task::none();
+                };
                 let task = browser_command(
                     &self.cards,
                     card,
                     |handle| handle.forward(),
                     &mut self.status,
                 );
-                self.browser_toolbar_action(card, task)
+                Task::batch([carried, self.browser_toolbar_action(card, task)])
             }
             #[cfg(target_os = "linux")]
             Message::BrowserReload(card) | Message::BrowserReloadPastCache(card) => {
@@ -2473,18 +2499,29 @@ impl Cagents {
                 if self.browser_input_waits_for_workspace(card) && self.refuse_workspace_write() {
                     return Task::none();
                 }
-                let url = match self.cards.get_mut(&card) {
+                let (url, typed) = match self.cards.get_mut(&card) {
                     Some(CardRuntime::Browser(browser)) => {
+                        let typed = browser.address.clone();
                         let result = browser
                             .address
                             .submit_with_search(&self.settings.browser_search_url);
                         browser.address_error = result.is_err();
-                        result
+                        (result, typed)
                     }
                     _ => return Task::none(),
                 };
                 match url {
                     Ok(url) => {
+                        let Some(super::pane_startup::Carried { url, task, .. }) =
+                            self.carry_device_port(url, crate::device::loopback::open_shown)
+                        else {
+                            // The page stays, so what was typed isn't its
+                            // address, and can be tried again.
+                            if let Some(CardRuntime::Browser(browser)) = self.cards.get_mut(&card) {
+                                browser.address = typed;
+                            }
+                            return Task::none();
+                        };
                         let fresh = url.clone();
                         let navigate = self.person_load(
                             card,
@@ -2500,6 +2537,7 @@ impl Cagents {
                             browser.typing = None;
                         }
                         Task::batch([
+                            task,
                             navigate,
                             iced::runtime::task::effect(iced::runtime::Action::widget(
                                 iced::advanced::widget::operation::focusable::unfocus(),

@@ -7,11 +7,13 @@
 //! connection to the device through SSH, which already lets this user reach
 //! any port of theirs there.
 //!
-//! Only a link the person opens starts one, for that port alone. It listens
-//! on loopback addresses only and lasts as long as the window. Each
-//! connection is an `ssh -W` of its own, through the master the window's
-//! sessions share, so nothing is left forwarding in a master that outlives
-//! the window, and nothing has to run on the device.
+//! Only an address the window opens starts one, for that port alone: a link
+//! or a typed address, the page a browser pane saved as the pane starts, or
+//! one it goes back or forward to. It listens on loopback addresses only and
+//! lasts as long as the window. Each connection is an `ssh -W` of its own,
+//! through the master the window's sessions share, so nothing is left
+//! forwarding in a master that outlives the window, and nothing has to run on
+//! the device.
 use super::*;
 use std::{
     collections::HashMap,
@@ -78,12 +80,21 @@ impl Destination {
     }
 }
 
+/// The port here for each of the devices' this process carries, and since
+/// when. No two of them share one.
+static CARRIED: LazyLock<Mutex<HashMap<(String, Destination), (u16, Instant)>>> =
+    LazyLock::new(Default::default);
+
 /// A link to the device's loopback, made to work here.
 pub struct Opened {
     /// What to open.
     pub url: Url,
     /// The port there and the one here, where they had to differ.
     pub moved: Option<(u16, u16)>,
+    /// Whether the address as it was given leads there too.
+    pub led: bool,
+    /// When the port here began to lead to the device's.
+    pub since: Instant,
     /// Carries the port's connections until it is dropped. `None` when the
     /// window does already.
     pub carry: Option<std::pin::Pin<Box<dyn Future<Output = ()> + Send>>>,
@@ -97,26 +108,98 @@ pub fn is_loopback(url: &Url) -> bool {
 /// Makes `url`, a link to `device`'s loopback, reachable from this computer.
 /// The port here is taken at once; connections wait for `carry` to run.
 pub fn open(device: &Device, url: &Url) -> io::Result<Opened> {
-    /// The port here for each of the device's this process carries.
-    static CARRIED: LazyLock<Mutex<HashMap<(String, Destination), u16>>> =
-        LazyLock::new(Default::default);
     let destination = Destination::of(url).ok_or(io::ErrorKind::InvalidInput)?;
     let there = destination.port;
     let key = (device.host.clone(), destination.clone());
     let mut carried = CARRIED.lock().unwrap_or_else(|p| p.into_inner());
-    let (here, carry) = match carried.get(&key) {
-        Some(&here) => (here, None),
+    // A browser takes `0.0.0.0` for an address listened on here. Another of
+    // the loopback's, such as `127.0.1.1`, is not.
+    let listened = destination.address == "localhost";
+    let (here, since, carry) = match carried.get(&key) {
+        Some(&(here, since)) => (here, since, None),
         None => {
             let (here, listeners) = listen(there)?;
-            carried.insert(key, here);
+            let since = Instant::now();
+            carried.insert(key, (here, since));
             let ends = Ends {
                 device: device.clone(),
                 destination,
                 plain: url.scheme() == "http",
             };
-            (here, Some(Box::pin(carry(listeners, ends)) as _))
+            (here, since, Some(Box::pin(carry(listeners, ends)) as _))
         }
     };
+    Ok(Opened {
+        url: reaching(url, here)?,
+        moved: (here != there).then_some((there, here)),
+        led: listened && here == there,
+        since,
+        carry,
+    })
+}
+
+/// [`open`], for an address a browser here shows or was given. Its port may
+/// already be the one here that stands for one of `device`'s, on which it
+/// leads there as it is.
+pub fn open_shown(device: &Device, url: &Url) -> io::Result<Opened> {
+    let shown = Destination::of(url).ok_or(io::ErrorKind::InvalidInput)?;
+    let Some((_, since)) = stood_for(device, &shown) else {
+        return open(device, url);
+    };
+    Ok(Opened {
+        url: reaching(url, shown.port)?,
+        moved: None,
+        led: true,
+        since,
+        carry: None,
+    })
+}
+
+/// `url` as it leads to `device` from here already, or `None` for an address
+/// on its loopback whose port isn't carried. Opens nothing.
+pub fn carried(device: &Device, url: &Url) -> Option<Url> {
+    let Some(shown) = Destination::of(url) else {
+        return Some(url.clone());
+    };
+    let here = if stood_for(device, &shown).is_some() {
+        shown.port
+    } else {
+        let carried = CARRIED.lock().unwrap_or_else(|p| p.into_inner());
+        carried.get(&(device.host.clone(), shown))?.0
+    };
+    reaching(url, here).ok()
+}
+
+/// Where on `device` the port here of `shown` leads, and since when, if it
+/// stands for one of the device's.
+fn stood_for(device: &Device, shown: &Destination) -> Option<(Destination, Instant)> {
+    if shown.address != "localhost" {
+        return None;
+    }
+    CARRIED
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .iter()
+        .find(|((host, _), (here, _))| *host == device.host && *here == shown.port)
+        .map(|((_, there), (_, since))| (there.clone(), *since))
+}
+
+/// `url`, which a browser here shows, as it is written on `device`: what
+/// [`open`] leads here from, now or in a window whose ports here differ.
+pub fn written(device: &Device, url: &Url) -> Url {
+    let mut written = url.clone();
+    if let Some((there, _)) = Destination::of(url).and_then(|shown| stood_for(device, &shown)) {
+        // Neither can fail: a web address takes any port, and any IP address.
+        let _ = written.set_port(Some(there.port));
+        if there.address != "localhost" {
+            let _ = written.set_host(Some(&there.address));
+        }
+    }
+    written
+}
+
+/// `url` as it leads to `port` of this computer's loopback.
+fn reaching(url: &Url, port: u16) -> io::Result<Url> {
     let mut url = url.clone();
     // A page's origin stays what the server expects where it can. Only these
     // listen here.
@@ -130,15 +213,11 @@ pub fn open(device: &Device, url: &Url) -> io::Result<Opened> {
         url.set_host(Some("localhost"))
             .map_err(|_| io::ErrorKind::InvalidInput)?;
     }
-    if here != there {
-        url.set_port(Some(here))
+    if url.port_or_known_default() != Some(port) {
+        url.set_port(Some(port))
             .map_err(|()| io::ErrorKind::InvalidInput)?;
     }
-    Ok(Opened {
-        url,
-        moved: (here != there).then_some((there, here)),
-        carry,
-    })
+    Ok(url)
 }
 
 /// Listens on this computer's loopback, on `wanted` where it is free. Both
@@ -494,6 +573,95 @@ mod tests {
         let named = open(&device, &url(&format!("http://localhost:{there}/"))).unwrap();
         assert_eq!(named.url.as_str(), format!("http://localhost:{here}/"));
         assert!(named.carry.is_none(), "by either name");
+    }
+
+    /// What a browser here shows is saved as the device writes it, so it
+    /// means the same in a window whose ports here differ.
+    #[test]
+    fn an_address_shown_here_is_written_as_the_devices() {
+        let device = ends().device;
+        let taken = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let there = taken.local_addr().unwrap().port();
+        let mut carried = Vec::new();
+        for link in [
+            format!("http://localhost:{there}/a?b=1#c"),
+            format!("http://127.0.1.1:{there}/a"),
+            format!("http://app.localhost:{there}/a"),
+        ] {
+            let link = url(&link);
+            let opened = open(&device, &link).unwrap();
+            assert_ne!(opened.url.port(), Some(there));
+            assert_eq!(written(&device, &opened.url), link);
+            carried.extend(opened.carry);
+        }
+        assert_eq!(carried.len(), 2, "one for each address there");
+        for other in ["https://example.test/a", "about:blank"] {
+            assert_eq!(written(&device, &url(other)), url(other));
+        }
+        let own = url(&format!("http://localhost:{there}/a"));
+        assert_eq!(written(&device, &own), own, "nothing here stands on it");
+    }
+
+    /// A browser that went to an address as it was given is sent on only
+    /// where that didn't lead to the device.
+    #[test]
+    fn an_address_leads_there_as_given_only_where_that_is_listened_on() {
+        let device = ends().device;
+        // Free a moment ago, so most likely still.
+        let free = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let there = free.local_addr().unwrap().port();
+        drop(free);
+        let before = Instant::now();
+        let any = url(&format!("http://0.0.0.0:{there}/"));
+        let first = open_shown(&device, &any).unwrap();
+        assert!(first.carry.is_some());
+        assert!(first.since >= before);
+        assert_eq!(first.led, first.moved.is_none());
+        let again = open_shown(&device, &any).unwrap();
+        assert_eq!((again.led, again.since), (first.led, first.since));
+        let other = open_shown(&device, &url(&format!("http://127.0.1.1:{there}/"))).unwrap();
+        assert!(!other.led, "nothing listens on that address here");
+    }
+
+    /// The address bar shows the port here. Opened from there again, it still
+    /// means the device's own port, not the one of that number.
+    #[test]
+    fn a_port_that_stands_for_the_devices_is_not_carried_again() {
+        let device = ends().device;
+        let taken = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let there = taken.local_addr().unwrap().port();
+        let link = url(&format!("http://localhost:{there}/a"));
+        assert_eq!(carried(&device, &link), None, "nothing is opened");
+        let first = open_shown(&device, &link).unwrap();
+        let here = first.url.port().unwrap();
+        assert_eq!(carried(&device, &link), Some(first.url.clone()));
+        assert_eq!(carried(&device, &first.url), Some(first.url.clone()));
+        let web = url("https://example.test/a");
+        assert_eq!(carried(&device, &web), Some(web));
+        assert_eq!(first.moved, Some((there, here)));
+        assert!(first.carry.is_some());
+
+        for shown in ["localhost", "127.0.0.1"] {
+            let shown = url(&format!("http://{shown}:{here}/b"));
+            let again = open_shown(&device, &shown).unwrap();
+            assert_eq!(again.url, shown);
+            assert_eq!(again.moved, None);
+            assert!(again.carry.is_none());
+        }
+        let typed = open_shown(&device, &link).unwrap();
+        assert_eq!(
+            typed.url, first.url,
+            "the device's own port still leads there"
+        );
+        assert!(typed.carry.is_none());
+
+        // On another device the number is its own port.
+        let other = Device {
+            host: "other-host".into(),
+            ..device
+        };
+        let elsewhere = open_shown(&other, &first.url).unwrap();
+        assert!(elsewhere.carry.is_some());
     }
 
     /// Development servers often listen on every address. Taking the loopback

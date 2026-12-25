@@ -341,12 +341,17 @@ impl Cagents {
         let session = self.browser_stand_in(card).unwrap_or(session);
         Some((session.id, session.current_url.clone()))
     }
-    pub(super) fn open_browser_in_system(&self, card: CardId) -> Task<Message> {
+    pub(super) fn open_browser_in_system(&mut self, card: CardId) -> Task<Message> {
         let Some((browser, url)) = self.browser_system_request(card) else {
             return Task::none();
         };
+        let Some(super::pane_startup::Carried { url, task, .. }) =
+            self.carry_device_port(url, crate::device::loopback::open)
+        else {
+            return Task::none();
+        };
         let opened = self.system_url_opener.open_item(url);
-        cosmic::task::future(async move {
+        let open = cosmic::task::future(async move {
             // The explicit action needs the complete navigation URL. Neither
             // the URL nor an opener's backend error enters a public property.
             Message::BrowserSystemOpened {
@@ -354,7 +359,8 @@ impl Cagents {
                 browser,
                 opened: opened.await.map_err(drop),
             }
-        })
+        });
+        Task::batch([task, open])
     }
     pub(super) fn browser_system_opened(
         &mut self,
