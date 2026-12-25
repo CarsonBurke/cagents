@@ -109,7 +109,7 @@ fun WorkScreen(
     val busy = remember(ofKind) { ofKind.map { it.project }.filter { it.isNotBlank() }.distinctBy(::projectKey).sortedBy(::projectKey) }
     val only = project?.takeIf { chosen -> busy.size > 1 && busy.any { projectKey(it) == projectKey(chosen) } }
     DestinationScaffold(
-        "Work", all, snackbar, onComputer,
+        Destination.Work, all, snackbar, onComputer,
         actions = { if (busy.size > 1) ProjectFilter(busy, only) { project = it } },
     ) { padding ->
         when {

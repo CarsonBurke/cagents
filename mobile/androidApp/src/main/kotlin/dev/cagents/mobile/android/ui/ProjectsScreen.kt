@@ -154,7 +154,7 @@ fun ProjectsScreen(
     val startOn = all.filter { it.link.canStartChat }.let { able -> able.firstOrNull { it.id == current?.id } ?: able.firstOrNull() }
     val newChat = startOn?.vm?.takeIf { !finding.open }?.let { vm -> { newWork = NewWorkTarget.of(vm.projectToStartIn(), computer = vm.id) } }
     DestinationScaffold(
-        "Projects", all, snackbar, onComputer,
+        Destination.Projects, all, snackbar, onComputer,
         onNewChat = newChat,
         newChatInFull = { inFull },
         actions = {
