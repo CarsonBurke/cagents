@@ -510,6 +510,7 @@ impl Server {
             // Read after the mode, which a restart changes only once the new
             // process's policy is in place.
             delegation_restrictions: Some(self.actor.delegation_restrictions()),
+            record_changes: self.actor.record_changes(),
             work_hold: Some(work_hold),
             account_reports,
             side_answers,
@@ -1218,6 +1219,10 @@ impl Server {
             "find" => {
                 let (request,) = decode!((chat::find::Request,));
                 value!(self.actor.find(&request)?)
+            }
+            "unread" => {
+                let (received, again) = decode!((u64, Vec<String>));
+                value!(self.actor.unread_after(received, &again)?)
             }
             chat::asked::METHOD => {
                 let (since,) = decode!((u64,));

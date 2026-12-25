@@ -9,6 +9,7 @@
 //! what it owns, is never left out; a reply that words that differently is
 //! refused whole. So is a request to a helper, which must do what it was
 //! asked or say that it can't.
+use super::super::Unread;
 use super::journal::OutboxEntry;
 use super::transport::Resident;
 use crate::{
@@ -53,12 +54,15 @@ impl Told for Resident {
 impl Told for Snapshot {
     fn read_known(mut told: Value) -> Result<Self, String> {
         read_requests(&mut told);
-        // Each by itself, so that a long conversation is read once and not
-        // again for every message in it that has a part left out.
-        if let Some(Value::Array(items)) = told.get_mut("items") {
-            items.retain_mut(|item| leave_out::<Item>(item, &["id"]).is_ok());
-        }
+        read_items(&mut told);
         leave_out(&mut told, &["session_id", "native_continuity"])
+    }
+}
+
+impl Told for Unread {
+    fn read_known(mut told: Value) -> Result<Self, String> {
+        read_items(&mut told);
+        leave_out(&mut told, &[])
     }
 }
 
@@ -81,6 +85,14 @@ impl Told for Vec<OutboxEntry> {
 /// [`Update::Presentation`](super::super::Update::Presentation) as written,
 /// which no helper has as an outcome.
 const UNREAD_OUTCOME: &str = "Presentation";
+
+/// Reads each message by itself, so that a long conversation is read once and
+/// not again for every message in it that has a part left out.
+fn read_items(told: &mut Value) {
+    if let Some(Value::Array(items)) = told.get_mut("items") {
+        items.retain_mut(|item| leave_out::<Item>(item, &["id"]).is_ok());
+    }
+}
 
 /// A request is shown and answered as its provider asked it, or not at all:
 /// nobody approves what they were shown only in part. Its subject alone may

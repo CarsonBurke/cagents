@@ -36,6 +36,30 @@ impl RetirementUnconfirmed {
     }
 }
 
+impl RecordReads {
+    /// Reads the snapshot a helper left when it ended, which holds whatever
+    /// changed since the read before.
+    fn after_the_end(&mut self, last: &Snapshot, again: &[String]) -> Unread {
+        let ended = std::mem::replace(&mut self.ended, true);
+        Unread {
+            items: last
+                .items
+                .iter()
+                .filter(|item| !ended || again.contains(&item.id))
+                .map(|item| item.as_ref().clone())
+                .collect(),
+            has_earlier: self.received == 0 && last.has_earlier,
+            newest: last.items.last().map(|item| item.id.clone()),
+            gone: again
+                .iter()
+                .filter(|id| !last.items.iter().any(|item| item.id == **id))
+                .cloned()
+                .collect(),
+            ..Unread::default()
+        }
+    }
+}
+
 impl From<String> for RetirementUnconfirmed {
     fn from(error: String) -> Self {
         Self {
@@ -1162,6 +1186,33 @@ impl RemoteActor {
             self.received(snapshot);
         }
         snapshot
+    }
+    /// The items changed since the last read this attachment received, whole,
+    /// and whether the conversation is working. The helper is told how many
+    /// that were, so nothing is missed by a new attachment, nor where the
+    /// answer to a read was lost.
+    pub(in crate::chat::runtime) fn unread(
+        &self,
+        again: &[String],
+    ) -> Result<(Unread, bool), String> {
+        let mut reads = self
+            .0
+            .record_reads
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let last = self
+            .0
+            .final_snapshot
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        if let Some(last) = last {
+            return Ok((reads.after_the_end(&last, again), false));
+        }
+        let (Reading(unread), busy): (Reading<Unread>, bool) =
+            self.call("unread", json!([reads.received, again]))?;
+        reads.received += 1;
+        Ok((unread, busy))
     }
     /// Notes a snapshot the helper gave, and shows the prompts in it that
     /// cagents or another agent sent as what they are.

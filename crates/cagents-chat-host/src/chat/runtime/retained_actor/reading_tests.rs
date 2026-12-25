@@ -121,6 +121,22 @@ fn every_message_of_a_long_conversation_is_read_for_itself() {
     );
 }
 
+/// The follower isn't served a read twice, so one message that this version
+/// cannot read must not cost it the others.
+#[test]
+fn an_unknown_message_costs_the_follower_only_that_one() {
+    let message = waiting_snapshot()["items"][0].clone();
+    let mut drawn = message.clone();
+    drawn["content"] = json!({"Hologram": {"depth": 3}});
+    let mut told = serde_json::to_value(Unread::default()).unwrap();
+    told["items"] = json!([drawn, message]);
+    told["more"] = json!(true);
+    let read: Unread = super::read(told).unwrap();
+    assert_eq!(read.items.len(), 1);
+    assert_eq!(json!(read.items[0].id), message["id"]);
+    assert!(read.more);
+}
+
 #[test]
 fn a_request_is_shown_whole_or_not_at_all() {
     let known = waiting_snapshot()["requests"][0].clone();

@@ -1,7 +1,7 @@
 //! Authenticated retained Claude helper and bounded attachment transport.
 use super::super::{
     ALREADY_TAKEN, IDLE_CLOSE_CHANGED, IDLE_CLOSE_UNREADY, IdleClose, IdleCloseOutcome,
-    LocalHandle, QueueRefusal, Rejection, RetainedObserver, Update,
+    LocalHandle, QueueRefusal, Rejection, RetainedObserver, Unread, Update,
 };
 pub use super::final_snapshot::{RetirementInspection, VerifiedRetirement};
 use super::journal::Journal;
@@ -447,6 +447,10 @@ pub struct Resident {
         skip_serializing_if = "Option::is_none"
     )]
     pub delegation_restrictions: Option<Vec<Restriction>>,
+    /// How often the conversation's record changed for a follower that had
+    /// read it. A helper that predates it reports none, and serves none.
+    #[serde(default)]
+    pub record_changes: u64,
     /// What holds the conversation, by name. A helper that predates it
     /// reports none; see [`Resident::work_hold`].
     #[serde(default)]
@@ -774,6 +778,7 @@ struct Remote {
     /// The newest generation a snapshot read from the helper carried, which
     /// can be ahead of the last published state.
     presented_generation: std::sync::atomic::AtomicU64,
+    record_reads: Mutex<RecordReads>,
     desired_observe: AtomicBool,
     notified_prompt_revision: std::sync::atomic::AtomicU64,
     input_sequence: Mutex<u64>,
@@ -798,6 +803,13 @@ struct Remote {
     /// When the reader is next asked to read the conversation again, after a
     /// read failed while the helper was alive.
     reread_at: Mutex<Option<Instant>>,
+}
+/// What this attachment's follower has read of the conversation's record.
+#[derive(Default)]
+struct RecordReads {
+    received: u64,
+    /// It was served what the helper left when it ended.
+    ended: bool,
 }
 struct StartupOwner {
     terminal: crate::model::TerminalId,
@@ -1107,6 +1119,7 @@ impl RemoteActor {
             takes_once: true,
             ended_turn: None,
             delegation_restrictions: Some(Vec::new()),
+            record_changes: 0,
             work_hold: None,
             account_reports: Vec::new(),
             side_answers: Vec::new(),
@@ -1184,6 +1197,7 @@ impl RemoteActor {
             reread_at: Mutex::new(None),
             receipt_presentation: Mutex::default(),
             presented_generation: Default::default(),
+            record_reads: Mutex::default(),
         }))
     }
     /// Complete the actual proxy's pending envelope without any external
@@ -2142,6 +2156,7 @@ impl RemoteActor {
             reread_at: Mutex::new(None),
             receipt_presentation: Mutex::default(),
             presented_generation: Default::default(),
+            record_reads: Mutex::default(),
         }));
         let watch = remote.watch()?;
         let wake = remote.0.wake.clone();
@@ -2447,6 +2462,9 @@ impl RemoteActor {
                     generation,
                     schedule: resident.schedule.clone(),
                 });
+            }
+            if resident.record_changes > state.record_changes {
+                updates.push(Update::RecordChanged);
             }
             if resident.background_commands != state.background_commands {
                 updates.push(Update::BackgroundCommands(

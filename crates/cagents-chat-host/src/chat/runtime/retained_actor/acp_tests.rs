@@ -1,9 +1,11 @@
 //! An Antigravity conversation in a real helper, served by the fake agent.
 use super::*;
 use std::{
+    collections::HashSet,
     fs,
     os::unix::fs::PermissionsExt as _,
     path::{Component, Path},
+    sync::mpsc,
 };
 
 /// Each wait is for a real event, so this only ends a test that hangs.
@@ -95,7 +97,11 @@ fn source(root: &Path) -> chat::Session {
 
 /// Starts `source` in a helper as the daemon does, which lets go of its own
 /// adapter first. `meanwhile` runs between the two.
-fn start(source: &chat::Session, meanwhile: impl FnOnce()) -> Owner {
+fn start(
+    source: &chat::Session,
+    meanwhile: impl FnOnce(),
+    notify: impl Fn(Update) + Send + Sync + 'static,
+) -> Owner {
     let (spec, adapter) = chat::protocol::create_for_start(&source.launch).unwrap();
     let prepared = chat::protocol::Prepared::of(&source.launch, adapter.as_ref()).unwrap();
     assert!(private_settings(&spec.arguments, &source.launch).is_none());
@@ -108,7 +114,7 @@ fn start(source: &chat::Session, meanwhile: impl FnOnce()) -> Owner {
             prepared,
             BTreeMap::new(),
             None,
-            |_| {},
+            notify,
         )
         .unwrap(),
     );
@@ -178,7 +184,7 @@ fn a_helper_writes_and_keeps_the_settings_its_antigravity_process_was_started_wi
     let _lease = crate::daemon::HostLease::acquire(&paths, source.proof.as_ref().unwrap()).unwrap();
     save_settings(&root, "strict");
     // The account approving everything from now on is for new conversations.
-    let owner = start(&source, || save_settings(&root, "always-proceed"));
+    let owner = start(&source, || save_settings(&root, "always-proceed"), |_| {});
     let started = launches(&root);
     assert_eq!(started.len(), 1, "{started:?}");
     let first = private_settings(&started[0], &source.launch).expect("the chat asks");
@@ -220,4 +226,87 @@ fn a_helper_writes_and_keeps_the_settings_its_antigravity_process_was_started_wi
     owner.0.close().unwrap();
     owner.0.finish_close().unwrap();
     assert!(!second.exists());
+}
+
+/// What the conversation's work is listed from reaches a daemon that doesn't
+/// hold the conversation: every item, soon after it changes, and all of them
+/// again for the daemon after it.
+#[test]
+fn a_helper_tells_whoever_lists_its_work_what_changed() {
+    const ANSWER: &str = "Listed the files and updated notes.md.";
+    if isolated() {
+        return;
+    }
+    let root = tempfile::tempdir_in("/var/tmp").unwrap();
+    let root = root.path().canonicalize().unwrap();
+    let source = source(&root);
+    let paths = crate::daemon::RuntimePaths::discover().unwrap();
+    let _lease = crate::daemon::HostLease::acquire(&paths, source.proof.as_ref().unwrap()).unwrap();
+    save_settings(&root, "strict");
+    let (tell, changed) = mpsc::channel();
+    let owner = start(
+        &source,
+        || {},
+        move |update| {
+            if matches!(update, Update::RecordChanged) {
+                let _ = tell.send(());
+            }
+        },
+    );
+    let read = |again: &[String]| owner.0.unread(again).unwrap().0.items;
+    let ids = |items: &[chat::Item]| -> HashSet<String> {
+        items.iter().map(|item| item.id.clone()).collect()
+    };
+
+    let mut seen = ids(&read(&[]));
+    let prompt = Command::Prompt {
+        text: "tools".into(),
+        attachments: Vec::new(),
+        mode: chat::PromptMode::Send,
+    };
+    owner.0.submit(None, prompt).unwrap();
+    // It reads again only when it is told of a change, as the daemon does.
+    let mut answered = false;
+    while !answered {
+        changed
+            .recv_timeout(HANG_GUARD)
+            .expect("nobody said that the conversation changed");
+        let items = read(&[]);
+        answered = items.iter().any(
+            |item| matches!(&item.content, chat::ItemContent::Text { text, .. } if text == ANSWER),
+        );
+        seen.extend(ids(&items));
+    }
+    eventually(&owner.0, |state| state.ready && state.idle);
+    seen.extend(ids(&read(&[])));
+    assert!(read(&[]).is_empty());
+
+    // The daemon after this one has read nothing yet.
+    let forget = || *owner.0.0.record_reads.lock().unwrap() = RecordReads::default();
+    forget();
+    let whole = read(&[]);
+    assert!(ids(&whole).is_subset(&seen), "{seen:?}");
+    let command = whole
+        .iter()
+        .find(|item| {
+            matches!(&item.content, chat::ItemContent::Command { output, .. }
+                if output.contains("notes.md"))
+        })
+        .expect("the command and what it printed");
+    assert!(read(&[]).is_empty());
+    assert_eq!(read(std::slice::from_ref(&command.id)), [command.clone()]);
+
+    // Once it is closed there is no helper to ask, only what it left.
+    owner.0.close().unwrap();
+    forget();
+    assert!(ids(&read(&[])).is_superset(&ids(&whole)));
+    assert!(read(&[]).is_empty());
+    let (asked, busy) = owner
+        .0
+        .unread(&[command.id.clone(), "never-was".into()])
+        .unwrap();
+    assert_eq!(ids(&asked.items), HashSet::from([command.id.clone()]));
+    assert_eq!(asked.gone, ["never-was"]);
+    assert!(!busy);
+    owner.0.finish_close().unwrap();
 }

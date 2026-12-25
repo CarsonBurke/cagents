@@ -300,7 +300,9 @@ impl LocalHandle {
         }));
         let visible = Arc::new(AtomicBool::new(false));
         let observe_next = Arc::new(AtomicBool::new(true));
-        let record_observer = spec.followed.then(|| Arc::new(AtomicBool::new(false)));
+        let record_observer = spec
+            .followed
+            .then(|| Arc::new(super::RecordObserver::default()));
         let stop = Arc::new(AtomicBool::new(false));
         let completed = Arc::new(AtomicBool::new(false));
         let exited_recovery_queue = Arc::new(Mutex::new(None));
@@ -1711,14 +1713,34 @@ impl LocalHandle {
     /// follows the conversation without presenting it; `again` names items
     /// to serve once more. See [`store::Unread`].
     pub fn unread(&self, again: &[String]) -> Result<(store::Unread, bool), String> {
+        self.follow(|store| store.unread(again))
+    }
+    /// [`Self::unread`], for a follower in another process that `received`
+    /// so many reads; see [`Store::unread_after`].
+    pub(super) fn unread_after(
+        &self,
+        received: u64,
+        again: &[String],
+    ) -> Result<(store::Unread, bool), String> {
+        self.follow(|store| store.unread_after(received, again))
+    }
+    fn follow(
+        &self,
+        read: impl FnOnce(&mut Store) -> Result<store::Unread, String>,
+    ) -> Result<(store::Unread, bool), String> {
         // Arm before reading, so a write racing this read still signals.
         if let Some(observer) = &self.0.record_observer {
-            observer.store(true, Ordering::Release);
+            observer.arm();
         }
         let mut store = self.0.store.lock().unwrap_or_else(|p| p.into_inner());
-        let unread = store.unread(again)?;
+        let unread = read(&mut store)?;
         let busy = self.0.state.lock().unwrap_or_else(|p| p.into_inner()).busy;
         Ok((unread, busy))
+    }
+    /// How often the record changed for a follower that had read it.
+    pub(super) fn record_changes(&self) -> u64 {
+        let observer = self.0.record_observer.as_ref();
+        observer.map_or(0, |observer| observer.changes())
     }
     /// What the leading pending request asks ([`crate::chat::leading_request`]),
     /// in a line, with one-tap answers as the provider reads each action,
