@@ -12056,6 +12056,110 @@ fn an_update_suspension_keeps_the_queue_for_whichever_daemon_serves_next() {
     drop(courier);
 }
 
+/// `stop` asks the agent to stop, which its provider leaves unanswered until an
+/// update stops it too. The turn stays stopped once the update is over, and the
+/// agent takes its next prompt, after what `stop` had sent as `QUEUE_ORDER_`
+/// of `sent`.
+fn a_stop_outlives_an_update(stop: impl FnOnce(&SharedHost, &Submit), sent: &[usize]) {
+    let (host, mut request, path) = fixture();
+    let root = path.parent().unwrap();
+    request.prompt = "HOLD_UNTIL_INTERRUPT".into();
+    let first = submit(&host, &Authority::default(), request.clone()).unwrap();
+    let agent = first.agent.id;
+    let store = registry(&host).unwrap();
+    eventually(
+        || {
+            root.join("turn-open").exists()
+                && store.lock().unwrap().agent_run(first.run.id).unwrap().state == State::Running
+        },
+        "the provider never began its open turn",
+    );
+    let chat = chat_of(&host, agent);
+    request.destination = Destination::Existing(agent);
+    std::fs::write(root.join("withhold-first-interrupt"), "").unwrap();
+    stop(&host, &request);
+    eventually(
+        || root.join("interrupts").exists(),
+        "the provider never got the stop",
+    );
+    assert_eq!(
+        store.lock().unwrap().agent_run(first.run.id).unwrap().state,
+        State::Running
+    );
+
+    let drain = crate::instance::UpdateDrain::acquire().unwrap();
+    process(
+        &host,
+        Authority::default(),
+        Operation::SuspendForUpdate { chat },
+    )
+    .unwrap();
+    let ended = settled(&host, first.run.id);
+    assert_eq!(ended.state, State::Cancelled, "{ended:?}");
+    let courier = mailbox::Courier::start_with_update_fence(&host).unwrap();
+    drop(drain);
+    courier.wake_and_wait_for_scan();
+    let next = submit(
+        &host,
+        &Authority::default(),
+        Submit {
+            prompt: "QUEUE_ORDER_1".into(),
+            idempotency_key: "after-the-stop".into(),
+            ..request
+        },
+    )
+    .unwrap();
+    assert_eq!(settled(&host, next.run.id).state, State::Succeeded);
+    assert_eq!(
+        provider_order(root),
+        [sent, &[1]].concat(),
+        "nothing carried the stopped turn on"
+    );
+    assert_eq!(prompts(root), 2 + sent.len());
+    drop(courier);
+}
+
+#[test]
+fn an_owners_interrupt_outlives_an_update() {
+    if isolated("an_owners_interrupt_outlives_an_update").is_some() {
+        return;
+    }
+    let stop = |host: &SharedHost, request: &Submit| {
+        let Destination::Existing(agent) = request.destination else {
+            unreachable!()
+        };
+        process(
+            host,
+            Authority::default(),
+            Operation::Control {
+                agent,
+                command: Control::Interrupt {
+                    including_subagents: false,
+                },
+            },
+        )
+        .unwrap();
+    };
+    a_stop_outlives_an_update(stop, &[]);
+}
+
+/// It goes in place of the turn it interrupts, not after that went on.
+#[test]
+fn a_prompt_that_interrupts_outlives_an_update() {
+    if isolated("a_prompt_that_interrupts_outlives_an_update").is_some() {
+        return;
+    }
+    let stop = |host: &SharedHost, request: &Submit| {
+        let next = Submit {
+            prompt: "QUEUE_ORDER_3".into(),
+            idempotency_key: "takes-over".into(),
+            ..request.clone()
+        };
+        super::prompt(host, &Authority::default(), next, true).unwrap();
+    };
+    a_stop_outlives_an_update(stop, &[3]);
+}
+
 /// A person takes the agent over while its run waits to carry on the turn
 /// an update stopped. Carrying it on is then theirs to decide, so the run
 /// ends as the update stopped it, saying why, and the turn stays stopped.

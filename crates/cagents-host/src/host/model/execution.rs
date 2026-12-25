@@ -592,14 +592,32 @@ pub(super) fn waits_to_go_on(db: &Connection, run: RunId) -> Result<bool, Execut
     Ok(awaits_continuation(db, run)? || limits::is_held(db, run)?)
 }
 
-/// Whether `run`'s owner interrupted it as an update stopped its turn, or as
-/// it waited to carry that turn on, so that turn stays stopped.
+/// Whether someone stopped `run` before an update stopped its turn too, as the
+/// update did, or as it waited to carry that turn on, so that turn stays
+/// stopped.
 fn continuation_forgone(db: &Connection, run: RunId) -> Result<bool, ExecutionError> {
     Ok(db.query_row(
         "SELECT EXISTS(SELECT 1 FROM agent_run_update_forgone WHERE run = ?1)",
         [run.to_string()],
         |row| row.get(0),
     )?)
+}
+
+/// Keeps a stop someone asked of `run` as an update is about to mark it as
+/// stopped by the update, so that the run doesn't go on after it.
+///
+/// One that already has the mark is left alone: a daemon before this one
+/// recorded the update's own stop as though someone had asked for it.
+fn keep_stop_over_update(db: &Connection, run: RunId) -> rusqlite::Result<()> {
+    db.execute(
+        "INSERT OR IGNORE INTO agent_run_update_forgone(run)
+         SELECT id FROM agent_runs r
+         WHERE id = ?1 AND state IN ('running', 'waiting') AND stop_asked = 1
+           AND NOT EXISTS(SELECT 1 FROM agent_run_update_suspensions s
+                          WHERE s.run = r.id AND s.stopped = 1)",
+        [run.to_string()],
+    )
+    .map(drop)
 }
 
 /// Whether `run` waits to carry on the turn an update stopped, or is doing so.
@@ -780,6 +798,7 @@ impl Registry {
         if run_is_unsent(&tx, run)? {
             return Ok(None);
         }
+        keep_stop_over_update(&tx, run).map_err(|error| error.to_string())?;
         tx.execute(
             "INSERT INTO agent_run_update_suspensions(run, marked_ms, stopped) VALUES (?1, ?2, 1)
              ON CONFLICT(run) DO UPDATE SET stopped = 1",
@@ -791,15 +810,22 @@ impl Registry {
     }
 
     /// Withdraws [`Self::mark_update_suspension`]'s mark when the provider
-    /// refused to stop the run's turn, which goes on as before.
+    /// refused to stop the run's turn, which goes on as before. A stop someone
+    /// asked of the run stays on record with the run itself.
     pub(in crate::host) fn clear_update_suspension(&mut self, run: RunId) -> Result<(), String> {
-        self.db
-            .execute(
-                "DELETE FROM agent_run_update_suspensions WHERE run = ?1",
-                [run.to_string()],
-            )
-            .map(drop)
-            .map_err(|error| error.to_string())
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|error| error.to_string())?;
+        for statement in [
+            "DELETE FROM agent_run_update_suspensions WHERE run = ?1",
+            "DELETE FROM agent_run_update_forgone
+             WHERE run = ?1 AND run IN (SELECT id FROM agent_runs WHERE stop_asked = 1)",
+        ] {
+            tx.execute(statement, [run.to_string()])
+                .map_err(|error| error.to_string())?;
+        }
+        tx.commit().map_err(|error| error.to_string())
     }
 
     /// Gives up, as `agent`'s owner interrupts it, the update's carrying on
@@ -898,6 +924,9 @@ impl Registry {
             .map_err(|error| error.to_string())?;
         let mut marked = Vec::new();
         for (run, suspension) in runs {
+            if *suspension == UpdateSuspension::Stopped {
+                keep_stop_over_update(&tx, *run).map_err(|error| error.to_string())?;
+            }
             let inserted = tx
                 .execute(
                     "INSERT OR IGNORE INTO agent_run_update_suspensions(run, marked_ms, stopped)

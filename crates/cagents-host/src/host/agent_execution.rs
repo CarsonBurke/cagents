@@ -4442,7 +4442,7 @@ fn suspend_for_update(
     if run.is_none() && handle.is_idle() {
         return Ok(());
     }
-    let interrupted = super::unfinished::stopping(host, Some(chat), &handle, || {
+    let interrupted = super::unfinished::stopping_for_update(host, Some(chat), &handle, || {
         handle.interrupt_for_daemon(run)
     });
     let Err(refusal) = interrupted.map_err(String::from) else {
