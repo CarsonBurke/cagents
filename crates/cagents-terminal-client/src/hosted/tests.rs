@@ -78,7 +78,7 @@ use std::os::unix::net::UnixListener;
 
 use cagents::{
     model::LaunchRecipe,
-    terminal::ipc::{TerminalDescriptor, read_frame},
+    terminal::ipc::{TerminalDescriptor, read_frame, write_frame},
     test_fixture::terminal::{accept_connection, proof},
 };
 
