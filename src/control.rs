@@ -189,6 +189,10 @@ pub enum ControlError {
     /// simply be asked: see [`ControlClient::outlasting`].
     #[error("The background service went away before it answered")]
     Unacknowledged(#[source] Box<ControlError>),
+    /// An automation request was approved or declined, and only the read of
+    /// its receipt failed.
+    #[error("Your decision was saved, but its receipt couldn't be read.")]
+    ReceiptUnread(#[source] Box<ControlError>),
     #[error("daemon protocol version {actual} is unsupported; expected {PROTOCOL_VERSION}")]
     UnsupportedVersion { actual: u16 },
     #[error("the daemon returned an incomplete session proof")]
