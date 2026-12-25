@@ -36,6 +36,8 @@ pub(in crate::app) enum UpdateWait {
 }
 
 pub(super) const RESTORING_TITLE: &str = "Reopening after the update";
+/// What a saved pane says of its draft while it waits.
+pub(super) const DRAFT_KEPT: &str = "Your unsent draft is kept here.";
 pub(super) const HELD_TITLE: &str = "Held after the update";
 const RESTORING: &str = "cagents is still reopening chats after the update.";
 /// The hold lasts as long as the daemon that holds it, so nothing here says
@@ -108,24 +110,32 @@ impl UpdateWait {
     /// What a saved pane still waiting for its workspace says about it: a
     /// title when the update is the reason, and the sentence under it.
     /// `held` says why the pane's view itself is not admitted yet, when the
-    /// update is not the reason.
-    pub(super) fn admission(self, held: Option<&str>) -> (Option<&'static str>, String) {
-        const DRAFT_KEPT: &str = "Your unsent draft is kept here.";
-        match (self, held) {
-            (Self::Unconfirmed, Some(held)) => (None, format!("{held} {DRAFT_KEPT}")),
+    /// update is not the reason. `unsent`: the pane keeps something unsent.
+    pub(super) fn admission(
+        self,
+        held: Option<&str>,
+        unsent: bool,
+    ) -> (Option<&'static str>, String) {
+        let (title, mut text) = match (self, held) {
+            (Self::Unconfirmed, Some(held)) => (None, held.to_owned()),
             (Self::Restoring, _) => (
                 Some(RESTORING_TITLE),
-                format!("{RESTORING} This pane reopens when that finishes. {DRAFT_KEPT}"),
+                format!("{RESTORING} This pane reopens when that finishes."),
             ),
             (Self::Held, _) => (
                 Some(HELD_TITLE),
-                format!("{HELD} {} {DRAFT_KEPT}", held_steps(shown_device())),
+                format!("{HELD} {}", held_steps(shown_device())),
             ),
             (Self::Unconfirmed, None) => (
                 None,
-                format!("This pane reopens when cagents reconnects. {DRAFT_KEPT}"),
+                "This pane reopens when cagents reconnects.".to_owned(),
             ),
+        };
+        if unsent {
+            text.push(' ');
+            text.push_str(DRAFT_KEPT);
         }
+        (title, text)
     }
 }
 
@@ -464,7 +474,7 @@ mod tests {
         for text in [
             UpdateWait::Held.guidance(false),
             UpdateWait::Held.guidance(true),
-            UpdateWait::Held.admission(None).1,
+            UpdateWait::Held.admission(None, true).1,
         ] {
             assert!(
                 text.contains(
