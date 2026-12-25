@@ -1453,7 +1453,7 @@ fn typing_ends_with_the_chat_it_was_for() {
             KeyPress::character("v").modifiers(control),
             KeyPress::character("c").modifiers(control),
             KeyPress::named(Named::Tab),
-            KeyPress::named(Named::Space),
+            KeyPress::character(" "),
         ] {
             let before = window.app.landing_ends().expect("a wait");
             window.press_key(key);

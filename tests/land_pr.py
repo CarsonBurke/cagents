@@ -1364,6 +1364,60 @@ unittest.main()
         self.pr(body="Repairs #9098")
         self.assertEqual(self.run_land(), 0, self.output)
 
+    def adds_a_method(self, main_adds, pr_adds, types="struct Chat;\n"):
+        """Main and the PR each add a file to a crate that defines TYPES."""
+        def add(name, text):
+            (self.repo / "crates/ui/src").mkdir(parents=True, exist_ok=True)
+            (self.repo / "crates/ui/src" / name).write_text(text)
+        self.git(self.repo, "switch", "-q", "main")
+        add("lib.rs", types)
+        self.commit("feat: add a crate")
+        self.git(self.repo, "push", "-q", "origin", "main")
+        self.git(self.repo, "switch", "-q", "feature")
+        self.git(self.repo, "reset", "-q", "--hard", "main")
+        add("ask.rs", pr_adds)
+        self.commit("feat: ask")
+        self.git(self.repo, "push", "-q", "--force", "origin", "feature")
+        self.git(self.repo, "switch", "-q", "main")
+        add("open.rs", main_adds)
+        self.commit("feat: open")
+        self.git(self.repo, "push", "-q", "origin", "main")
+        self.git(self.repo, "switch", "-q", "feature")
+
+    def test_a_method_that_main_gained_meanwhile_refuses_the_landing(self):
+        method = "impl Chat {\n    fn open_chat(&self) {}\n}\n"
+        self.adds_a_method(method, "// Asks.\n" + method)
+        self.assertEqual(self.run_land(), land.REFUSED, self.output)
+        self.assertIn("`Chat::open_chat` at crates/ui/src/ask.rs:3 and crates/ui/src/open.rs:2", self.output)
+        self.assertIsNone(self.merged())
+        self.assertEqual(self.run_land("--allow-same-name"), 0, self.output)
+
+    def test_a_method_of_another_type_of_that_name_lands(self):
+        chat = "struct Chat;\n\nimpl Chat {\n    fn open_chat(&self) {}\n}\n"
+        self.adds_a_method(chat, chat, types="mod ask;\nmod open;\n")
+        self.assertEqual(self.run_land(), 0, self.output)
+
+    def test_a_method_for_another_system_lands(self):
+        method = "impl Chat {\n    fn open_chat(&self) {}\n}\n"
+        self.adds_a_method(method, method, types="#[cfg(unix)]\nmod ask;\n#[cfg(windows)]\nmod open;\nstruct Chat;\n")
+        self.assertEqual(self.run_land(), 0, self.output)
+
+    def test_a_file_git_takes_for_binary_is_read_too(self):
+        method = "impl Chat {\n    fn open_chat(&self) {}\n}\n"
+        self.adds_a_method(method + 'const END: &str = "\0";\n', method)
+        self.assertEqual(self.run_land(), land.REFUSED, self.output)
+        self.assertIn("defines the same name twice", self.output)
+
+    def test_a_method_moved_to_another_file_lands(self):
+        method = "impl Chat {\n    fn open_chat(&self) {}\n}\n"
+        self.adds_a_method("fn unrelated() {}\n", method, types="struct Chat;\n\n" + method)
+        library = self.repo / "crates/ui/src/lib.rs"
+        self.assertEqual(self.run_land(), land.REFUSED, self.output)
+        library.write_text("struct Chat;\n")
+        self.commit("refactor: move it")
+        self.git(self.repo, "push", "-q", "origin", "feature")
+        self.assertEqual(self.run_land(), 0, self.output)
+
     def test_an_unread_run_of_github_stops_no_landing(self):
         self.cargo_feature("crates/host/src/lib.rs")
         self.sentinel(red=(), **self.github_run(snapshot=None, error="HTTP 502"))
