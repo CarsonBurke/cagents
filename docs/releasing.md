@@ -771,10 +771,10 @@ see [Trust generations](#trust-generations).
    again, so that nobody is offered it any more:
    `gh release edit vPREVIOUS -R CarsonBurke/cagents --latest`
 
-   Usually that is the one before it. But if the withdrawn release was the first
-   of its [trust generation](#trust-generations) to be offered, every release
-   since leads builds of older generations to it, also the good ones: then go
-   back to the last release before it. Newer builds are then offered nothing.
+   Usually that is the one before it. But if builds of an older
+   [trust generation](#trust-generations) are led to the withdrawn release, the
+   good ones since then lead there too: then go back to the last good release of
+   an older generation. Newer builds are then offered nothing.
 2. Then make the withdrawn one a prerelease, or later releases could still lead
    builds of an older trust generation to it:
    `gh release edit vVERSION -R CarsonBurke/cagents --prerelease`
