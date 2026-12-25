@@ -598,7 +598,7 @@ impl LocalHandle {
                 draining.store(true, Ordering::Release);
                 // Those it never took up certainly did nothing, so they are
                 // refused too: their senders may give them again.
-                actor.refuse_queued(if cancelled {
+                let mode_refused = actor.refuse_queued(if cancelled {
                     "Chat is closing"
                 } else {
                     PROCESS_ENDED
@@ -912,8 +912,10 @@ impl LocalHandle {
                 ) {
                     *stopped_continuity.lock().unwrap_or_else(|p| p.into_inner()) = continuity;
                 }
-                stopped_mode_settled
-                    .store(actor.adapter.permission_mode_settled(), Ordering::Release);
+                stopped_mode_settled.store(
+                    !mode_refused && actor.adapter.permission_mode_settled(),
+                    Ordering::Release,
+                );
                 *unanswered_mode.lock().unwrap_or_else(|p| p.into_inner()) =
                     actor.adapter.unanswered_permission_mode();
                 completed.store(native_closed && direct_closed, Ordering::Release);

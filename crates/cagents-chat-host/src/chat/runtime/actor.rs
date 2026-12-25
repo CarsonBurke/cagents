@@ -942,11 +942,23 @@ impl Actor {
     }
 
     /// Refuses every command the ended actor never took up, then closes the
-    /// queue, so that one sent from now on is refused as it is sent.
-    pub(super) fn refuse_queued(&mut self, reason: &str) {
+    /// queue, so that one sent from now on is refused as it is sent. Returns
+    /// whether a permission mode was among them.
+    pub(super) fn refuse_queued(&mut self, reason: &str) -> bool {
+        let mut mode_refused = false;
         while let Ok(request) = self.incoming.try_recv() {
             match request {
                 CommandRequest::Actor(command, reply) => {
+                    mode_refused |= matches!(
+                        &command,
+                        ActorCommand::Provider {
+                            command: Command::SetPermissionMode { .. },
+                            ..
+                        } | ActorCommand::RetainedProvider {
+                            command: Command::SetPermissionMode { .. },
+                            ..
+                        }
+                    );
                     let _effects = InputEffects(match &command {
                         ActorCommand::RetainedProvider { effects, .. } => Some(effects.clone()),
                         _ => None,
@@ -959,6 +971,7 @@ impl Actor {
             }
         }
         self.incoming = crossbeam_channel::never();
+        mode_refused
     }
 
     /// Returns whether this batch granted an idle close.

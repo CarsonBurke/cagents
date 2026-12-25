@@ -12551,6 +12551,37 @@ fn commands_still_queued_when_the_chat_ends_are_refused() {
     handle.close().unwrap();
 }
 
+/// The mode the provider had isn't the one the person chose last, though the
+/// provider never heard of that one.
+#[test]
+fn a_mode_refused_as_the_chat_ends_is_not_settled() {
+    for chosen in [
+        Command::Interrupt,
+        Command::SetPermissionMode {
+            mode: "plan".into(),
+        },
+    ] {
+        let settles = matches!(chosen, Command::Interrupt);
+        let (handle, release) = pause_idle_stdio_actor();
+        let answer = handle
+            .enqueue_actor_command(ActorCommand::Provider {
+                run: None,
+                command: chosen,
+                decline_only: false,
+            })
+            .unwrap();
+        handle.request_stop();
+        release.send(()).unwrap();
+        assert_eq!(
+            answer.recv_timeout(Duration::from_secs(5)).unwrap(),
+            Err(Rejection::Refused("Chat is closing".into()))
+        );
+        handle.close().unwrap();
+        assert!(handle.is_completed());
+        assert_eq!(handle.stopped_mode_settled(), settles);
+    }
+}
+
 #[test]
 fn idle_close_keeps_a_provider_that_has_work_scheduled() {
     let (handle, release) = pause_idle_stdio_actor();
