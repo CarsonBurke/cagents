@@ -2140,6 +2140,9 @@ trait SessionStore {
     fn stored_project_generation(&self, project: ProjectId) -> Result<Option<u64>, StoreError>;
     fn stored_worktree_generation(&self, worktree: WorktreeId) -> Result<Option<u64>, StoreError>;
     fn shutdown(&self) -> Result<(), StoreError>;
+    /// Makes what a flush committed survive a power loss as well as a crash,
+    /// before anyone is told that it was saved.
+    fn sync_log(&self) {}
     /// Housekeeping the writer lane runs after a flush lands. Storage with no
     /// write-ahead log of its own has nothing to do here.
     fn checkpoint_wal_if_large(&self) {}
@@ -2275,6 +2278,10 @@ impl SessionStore for StateStore {
         Self::shutdown(self)
     }
 
+    fn sync_log(&self) {
+        report_sync(Self::sync_log(self));
+    }
+
     fn checkpoint_wal_if_large(&self) {
         report_checkpoint(Self::checkpoint_wal_if_large(self));
     }
@@ -2399,8 +2406,18 @@ impl SessionStore for Arc<StateStore> {
     fn shutdown(&self) -> Result<(), StoreError> {
         StateStore::shutdown(self)
     }
+    fn sync_log(&self) {
+        report_sync(StateStore::sync_log(self));
+    }
     fn checkpoint_wal_if_large(&self) {
         report_checkpoint(StateStore::checkpoint_wal_if_large(self));
+    }
+}
+
+/// What was saved still survives everything but a power loss.
+fn report_sync(outcome: Result<(), StoreError>) {
+    if let Err(error) = outcome {
+        tracing::warn!(%error, "what a window saved may not survive a power loss");
     }
 }
 
@@ -3360,6 +3377,7 @@ fn persistence_loop(
             record_flush_errors(&last_error, &errors);
             health.quarantine(writes.quarantined());
             if writes.is_settled() {
+                store.sync_log();
                 health.flushed();
                 // Commits accumulate in the WAL, which SQLite never shrinks on
                 // its own; this costs one `stat` per flush and only does real

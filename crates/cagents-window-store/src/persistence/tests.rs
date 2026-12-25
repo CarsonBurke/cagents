@@ -8437,9 +8437,25 @@ fn wal_is_paired_with_normal_synchronous() {
         .pragma_query_value(None, "synchronous", |row| row.get(0))
         .unwrap();
     assert_eq!(journal_mode.to_ascii_lowercase(), "wal");
-    // 1 == NORMAL. FULL would fsync on every one of the writer lane's
-    // quarter-second flushes.
+    // 1 == NORMAL. FULL would fsync with the store locked; the writer lane
+    // syncs the log on its own after each flush.
     assert_eq!(synchronous, 1);
+}
+
+#[test]
+fn the_log_is_synced_with_and_without_anything_in_it() {
+    let directory = tempdir().unwrap();
+    let boot_id = boot("sync-log");
+    let store = StateStore::open(directory.path().join("state.sqlite3"), boot_id.clone()).unwrap();
+    SaveLane::default()
+        .save(&store, &workspace_with_terminal(&boot_id))
+        .unwrap();
+    // Whoever reads or writes meanwhile isn't kept waiting.
+    let reading = store.lock_inner().unwrap();
+    store.sync_log().unwrap();
+    drop(reading);
+    store.shutdown().unwrap();
+    store.sync_log().unwrap();
 }
 
 #[test]

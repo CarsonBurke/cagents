@@ -3126,6 +3126,35 @@ impl StateStore {
         Ok(())
     }
 
+    /// Waits until everything committed so far would survive a power loss.
+    ///
+    /// Holds neither this store's lock nor any of SQLite's, which are on the
+    /// database and its shared memory rather than on the log. So a slow disk
+    /// keeps only the caller waiting. A checkpoint that restarts the log
+    /// meanwhile has synced it, then the database, before it does.
+    pub fn sync_log(&self) -> Result<()> {
+        let log = match OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(sqlite_sidecar_path(&self.path, "-wal"))
+        {
+            // Folded into the database, which is synced as that is done.
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            log => log?,
+        };
+        log.sync_data().map_err(|error| {
+            // The kernel reports a failed write once and may take the lost
+            // pages for written, so syncing again would prove nothing. Folding
+            // the log into the database writes them anew.
+            if let Ok(inner) = self.lock_inner()
+                && !inner.closed
+            {
+                checkpoint_wal(&inner.connection);
+            }
+            StoreError::Io(error)
+        })
+    }
+
     /// Truncates the WAL once it has grown past
     /// [`WAL_CHECKPOINT_THRESHOLD_BYTES`], so a session that runs for days does
     /// not keep a multi-megabyte sidecar around between shutdowns.
@@ -3283,8 +3312,8 @@ const WAL_CHECKPOINT_THRESHOLD_BYTES: u64 = 8 * 1024 * 1024;
 /// Folds the WAL back into the database and resets it to zero length,
 /// reporting rather than propagating failure.
 ///
-/// Checkpointing is pure housekeeping: every commit is already durable in the
-/// WAL, so a checkpoint that loses a race with another connection's reader must
+/// Checkpointing is pure housekeeping: every commit is already in the WAL,
+/// where the next open finds it, so a checkpoint that loses a race with another connection's reader must
 /// not turn into a save or shutdown error. `PRAGMA wal_checkpoint` reports that
 /// race in its `busy` column instead of failing, which is why the row is read.
 fn checkpoint_wal(connection: &Connection) {
@@ -3396,11 +3425,11 @@ fn configure_connection(connection: &Connection, busy_timeout: Duration) -> Resu
     // `NORMAL` is the documented companion to WAL, and deliberately not `FULL`.
     // Under WAL a commit is durable across an application crash either way: the
     // committed frames are already in the WAL file and the next open replays
-    // them. `FULL` only additionally survives a kernel panic or power loss, and
-    // it buys that by forcing an fsync on every single commit — which this
-    // application performs as often as every 250 ms while the user is simply
-    // interacting with the UI. Losing the last quarter second of window layout
-    // to a power cut is the right trade; do not "fix" this back to FULL.
+    // them. `FULL` additionally survives a kernel panic or power loss, by
+    // forcing an fsync on every commit while this store and SQLite's write lock
+    // are held, so that a slow disk would keep everyone who reads waiting. The
+    // window's writer syncs the log itself after each save, holding neither:
+    // see `StateStore::sync_log`. Do not "fix" this back to FULL.
     //
     // The two pragmas are coupled: `NORMAL` is only this safe *because* the
     // journal is WAL, so both are verified below rather than assumed.
