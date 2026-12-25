@@ -1363,10 +1363,18 @@ thread_local! {
     /// What does nothing for now: see [`rest_answer_key`].
     static ANSWER_KEY_RESTS: std::cell::Cell<Option<AnswerKeyRest>> =
         const { std::cell::Cell::new(None) };
+    /// [`SECOND_PRESS`], which a test may lengthen.
+    #[cfg(any(test, feature = "test-support"))]
+    static MENU_SECOND_PRESS: std::cell::Cell<Duration> =
+        const { std::cell::Cell::new(SECOND_PRESS) };
     /// The keys held down whose presses a menu took: see [`follows_menu_key`].
     static MENU_KEYS: RefCell<Vec<cosmic::iced::keyboard::key::Physical>> =
         const { RefCell::new(Vec::new()) };
 }
+
+/// How long after a key did something a second press of it is taken for the
+/// same one.
+pub const SECOND_PRESS: Duration = Duration::from_millis(500);
 
 /// Which presses do nothing, and until when.
 #[derive(Clone, Copy)]
@@ -1495,6 +1503,12 @@ pub fn answer_key_rests(event: &cosmic::iced::keyboard::Event) -> bool {
             && (matches!(event, Event::KeyPressed { repeat: true, .. })
                 || Instant::now() < rest.until)
     })
+}
+
+/// Has a second press count as one for `second_press`, on a test's thread.
+#[cfg(any(test, feature = "test-support"))]
+pub fn set_second_press_for_test(second_press: Duration) {
+    MENU_SECOND_PRESS.set(second_press);
 }
 
 /// Forgets which press came last and what it has rest, as for someone new at

@@ -19,7 +19,7 @@ use crate::interaction::AnswerKey;
 /// for the same one. As long as a card stands before its answers take a
 /// press, which is the same mistake the other way round.
 #[cfg(not(test))]
-pub(in crate::app) const SECOND_PRESS: Duration = Duration::from_millis(500);
+pub(in crate::app) const SECOND_PRESS: Duration = crate::interaction::SECOND_PRESS;
 #[cfg(test)]
 pub(in crate::app) const SECOND_PRESS: Duration = Duration::from_secs(60);
 
@@ -1882,6 +1882,89 @@ mod tests {
                 "click {click}"
             );
         }
+    }
+
+    /// Opens the status bar's menu in `window`, whose chat keeps the keyboard
+    /// on `control`.
+    fn open_status_bar_menu(window: &mut Keyboard<'_>, card: CardId, control: &widget::Id) {
+        window.right_click_in(&card_control_id(card, "chat-footer"));
+        window.focus(control);
+    }
+
+    /// A key that closed a right-click menu or chose in it, pressed twice,
+    /// answers nothing behind the menu. Another key does, and so does the same
+    /// one later.
+    #[test]
+    fn a_key_a_menu_took_answers_nothing_pressed_again() {
+        let space = || KeyPress::character(" ").typing_event();
+        let named = |key| KeyPress::named(key).event();
+        for (key, chooses) in [
+            (named(Named::Escape), false),
+            (named(Named::Enter), true),
+            (space(), true),
+        ] {
+            let mut chat = Chat::asked(&[approval("one")]);
+            crate::interaction::set_second_press_for_test(SECOND_PRESS);
+            chat.runtime_mut().request_cards.read_to_end_for_test();
+            drop(chat.app.workspace.resize_viewport(1600.0));
+            let (card, allow) = (chat.card, chat.answer("one", "allow"));
+            let shown = chat.app.settings.composer_status_bar;
+            let mut window = Keyboard::new(&mut chat.app);
+            open_status_bar_menu(&mut window, card, &allow);
+            if chooses {
+                window.press(Named::Home);
+            }
+            window.press_event(key.clone());
+            let toggled = window.app.settings.composer_status_bar != shown;
+            assert_eq!(toggled, chooses, "{key:?}: the menu took it");
+            assert_eq!(answer_sent(&window, card), None, "{key:?}");
+
+            // The card may have moved with the status bar, which rests it too.
+            rested(&mut window, card);
+            window.focus(&allow);
+            window.press_event(key.clone());
+            assert_eq!(answer_sent(&window, card), None, "{key:?}, again");
+
+            crate::interaction::forget_presses_for_test();
+            rested(&mut window, card);
+            window.press(Named::Enter);
+            let later = answer_sent(&window, card);
+            assert_eq!(later.as_deref(), Some("allow"), "{key:?}, later");
+        }
+    }
+
+    /// Escape closes the menu, and the Enter right behind it answers.
+    #[test]
+    fn an_answer_counts_right_after_another_key_closed_a_menu() {
+        let mut chat = Chat::asked(&[approval("one")]);
+        crate::interaction::set_second_press_for_test(SECOND_PRESS);
+        chat.runtime_mut().request_cards.read_to_end_for_test();
+        drop(chat.app.workspace.resize_viewport(1600.0));
+        let (card, allow) = (chat.card, chat.answer("one", "allow"));
+        let mut window = Keyboard::new(&mut chat.app);
+        open_status_bar_menu(&mut window, card, &allow);
+        window.press(Named::Escape);
+        window.press(Named::Enter);
+        assert_eq!(answer_sent(&window, card).as_deref(), Some("allow"));
+    }
+
+    /// An Escape that closed a menu with the keyboard in the message box,
+    /// pressed twice, doesn't stop the turn.
+    #[test]
+    fn an_escape_that_closed_a_menu_stops_nothing_pressed_again() {
+        let mut chat = Chat::asked(&[]);
+        crate::interaction::set_second_press_for_test(SECOND_PRESS);
+        drop(chat.app.workspace.resize_viewport(1600.0));
+        let (card, composer) = (chat.card, chat.composer());
+        let mut window = Keyboard::new(&mut chat.app);
+        open_status_bar_menu(&mut window, card, &composer);
+        window.press(Named::Escape);
+        let again = asks_for(&mut window, Named::Escape);
+        assert!(!again.contains(&"Interrupt"), "{again:?}");
+
+        crate::interaction::forget_presses_for_test();
+        let later = asks_for(&mut window, Named::Escape);
+        assert!(later.contains(&"Interrupt"), "{later:?}");
     }
 
     /// Pressed again, the key that closed the palette allows nothing, whatever
