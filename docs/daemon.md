@@ -644,6 +644,21 @@ install it. If the schema cannot be read, the installation is not changed; if th
 conversion fails, the installer keeps the new installation, which reads the
 store, rather than restore a daemon that cannot.
 
+Before returning to 0.2.19 from a later release, send or copy any unsent text
+you want to keep. 0.2.19 opens the same windows, but erases text it has no
+place for:
+
+- Unsent text of closed chats, except the 32 most recent in each window.
+- Unsent text in the box beneath a pull request's description, once you open
+  that pull request again.
+- Unsent text in an extra window of another computer that has been closed for
+  an hour, the next time a window opens.
+
+Updating again doesn't bring it back. A Claude, OMP or Antigravity chat that
+was recently sent a message in the middle of a turn may also refuse to reopen
+in the older release, with an error naming `Steer`. The conversation is still
+saved: it opens after a restart of the computer, or after updating again.
+
 A retained native conversation that its provider refuses to reattach, for
 example because Codex no longer finds the thread's rollout in its account
 storage, does not fail the restore. The replacement daemon still starts and
@@ -860,7 +875,7 @@ Manual sidebar order is stored by the selected device daemon and shared across w
 
 ### Merged worktree notices
 
-Settings → Notifications → **Tell me when a merged worktree still has my files** is disabled by default. When enabled, sidebar PR refreshes look for GitHub worktrees whose exact branch and current commit were merged, one at a time, and show a notice naming what deleting each would discard, such as uncommitted changes or an ignored `.env`. The notice keeps the worktree, its catalog entry and its branch: an inventory cannot exclude files another program writes later, so a worktree goes only by a confirmed **Delete worktree**, by `cagents work rm`, or once a person has turned on [Delete finished worktrees](user-guide.md#delete-finished-worktrees-by-themselves). The daemon refuses automatic-removal requests from older clients. See [Merged worktree notices and ignored files](configuration.md#merged-worktree-notices-and-ignored-files).
+Settings → Notifications → **Tell me when a merged worktree still has my files** is disabled by default. When enabled, sidebar PR refreshes look for GitHub worktrees whose exact branch and current commit were merged, one at a time, and show a notice naming what deleting each would discard, such as uncommitted changes or an ignored `.env`. The notice keeps the worktree, its catalog entry and its branch: an inventory cannot exclude files another program writes later, so a worktree goes only by a confirmed **Delete worktree**, by `cagents work rm`, or once a person has turned on [Delete finished worktrees](user-guide.md#delete-finished-worktrees-by-themselves). Each one that goes by that setting is first written, with its path, branch and last commit, in `${XDG_STATE_HOME:-$HOME/.local/state}/cagents/deleted-worktrees.log`, and stays if that fails. The daemon refuses automatic-removal requests from older clients. See [Merged worktree notices and ignored files](configuration.md#merged-worktree-notices-and-ignored-files).
 
 Directory protection covers both the pathname and a held directory identity. Moving an open checkout with `git worktree move` preserves its protection, and replacing its old pathname does not bypass the original path lease.
 

@@ -42,10 +42,6 @@ mod unsent {
     pub(super) const REOPENED: &str = "This chat reopened before it was sent.";
 }
 
-/// Why a window can't go while only it holds attachments a device didn't
-/// receive.
-pub(super) const UNSENT_BLOCKER: &str = "A chat has attachments its computer hasn't received. Send them again, discard them, or close the chat.";
-
 /// Why a clipboard image was not attached.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ImageRefusal {
@@ -244,41 +240,23 @@ struct Arrived {
     attachment: PathBuf,
 }
 
+#[cfg(test)]
 impl Cagents {
-    /// Whether closing `card` would lose attachments its device didn't
-    /// receive. Only this window holds them, so nothing brings them back.
-    pub(in crate::app) fn close_loses_attachments(&self, card: CardId) -> bool {
-        let runtime = match self.cards.get(&card) {
-            Some(CardRuntime::Chat(runtime)) => Some(runtime.as_ref()),
-            _ => self.chat_ui.parked.get(&card).map(Box::as_ref),
-        };
-        runtime.is_some_and(|runtime| runtime.attachment_inserts.owes_device())
-            || self.chat_ui.unsent_attachments.contains_key(&card)
-    }
-
-    /// Why this window can't go while a chat without a pane to say so holds
-    /// attachments its device didn't receive.
-    pub(super) fn stashed_attachments_blocker(&self) -> Option<&'static str> {
-        self.chat_ui
-            .unsent_attachments
-            .keys()
-            .any(|card| {
-                self.card_state(*card)
-                    .is_some_and(|state| state.existence.is_open())
-            })
-            .then_some(UNSENT_BLOCKER)
-    }
-
-    #[cfg(test)]
+    /// Leaves `card`'s draft a file its device didn't receive, whether or not
+    /// its chat has a runtime.
     pub(in crate::app) fn leave_attachment_unsent(&mut self, card: CardId) {
-        let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&card) else {
-            panic!("the card holds a chat");
+        let unsent = Unsent {
+            sources: vec![Source::Files(vec![PathBuf::from("/fixture/first.txt")])],
+            reason: "Stopped.".into(),
+            send: None,
+            arrived: Vec::new(),
         };
-        runtime.attachment_inserts.keep_unsent(
-            vec![Source::Files(vec![PathBuf::from("/fixture/first.txt")])],
-            "Stopped.".into(),
-            None,
-        );
+        match self.cards.get_mut(&card) {
+            Some(CardRuntime::Chat(runtime)) => runtime.attachment_inserts.unsent = Some(unsent),
+            _ => {
+                self.chat_ui.unsent_attachments.insert(card, unsent);
+            }
+        }
     }
 }
 
@@ -318,6 +296,26 @@ pub(super) struct Unsent {
 }
 
 impl Unsent {
+    /// The memory its images take. Files are only named.
+    pub(super) fn byte_len(&self) -> usize {
+        self.sources
+            .iter()
+            .map(|source| match source {
+                Source::Image(image) => image.byte_len(),
+                Source::Files(_) => 0,
+            })
+            .sum()
+    }
+
+    /// Adds what a later draft of the same pane left. The two drafts are one
+    /// now, which was never asked to be sent.
+    pub(super) fn append(&mut self, mut later: Self) {
+        self.sources.append(&mut later.sources);
+        self.arrived.append(&mut later.arrived);
+        self.reason = later.reason;
+        self.send = None;
+    }
+
     /// What the composer says of them: why, and what didn't happen.
     pub(super) fn caption(&self) -> String {
         let count: usize = self.sources.iter().map(Source::count).sum();
@@ -476,6 +474,16 @@ impl Pending {
         unsent.sources.extend(sources);
         unsent.reason = reason;
         unsent.send = unsent.send.or(send);
+    }
+
+    /// Leaves an image and a file a device didn't receive.
+    #[cfg(test)]
+    pub(super) fn leave_unsent_for_test(&mut self, image: clipboard_image::Image, file: PathBuf) {
+        self.keep_unsent(
+            vec![Source::Image(image), Source::Files(vec![file])],
+            "The device stopped responding.".into(),
+            None,
+        );
     }
 
     pub(super) fn count(&self) -> usize {
@@ -3456,6 +3464,64 @@ pub(super) mod tests {
             pending.unsent.as_ref().unwrap().caption(),
             format!("{} The file wasn't attached.", unsent::MOVED)
         );
+    }
+
+    /// A channel whose deletion fails leaves its chats as they were. Once the
+    /// file a device didn't receive is discarded, or sent by a retry, nothing
+    /// of it keeps the window from closing.
+    #[test]
+    fn a_failed_channel_deletion_leaves_one_copy_of_what_was_not_sent() {
+        let _admission = attachment_draft::test_admission();
+        let executor = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("notes.txt");
+        std::fs::write(&file, "notes").unwrap();
+        for retry in [false, true] {
+            let (mut app, doomed, _survivor, card) =
+                crate::app::channel_ui::tests::channel_with_a_conversation();
+            let Some(CardKind::Chat(session)) = app.card_state(card).map(|state| &state.kind)
+            else {
+                panic!("the channel holds a chat");
+            };
+            let session = session.clone();
+            let target = app.chat_ui.next_target(card);
+            app.open_unconnected_chat(target, session);
+            let runtime = app.chat_runtime_mut(target).unwrap();
+            assert!(runtime.handle().is_none());
+            Arc::make_mut(&mut runtime.snapshot)
+                .capabilities
+                .attachments = true;
+            runtime.attachment_inserts.keep_unsent(
+                vec![Source::Files(vec![file.clone()])],
+                "Stopped.".into(),
+                None,
+            );
+
+            drop(app.delete_channel(doomed));
+            let operation = app.channel_ui.close_operation(doomed);
+            drop(app.update(Message::ChannelUi(
+                crate::app::channel_ui::Action::SessionsClosed(
+                    doomed,
+                    operation,
+                    Err("The daemon did not answer".into()),
+                ),
+            )));
+            assert!(app.window_close_transient_blocker().is_some());
+
+            if retry {
+                let sent = app.update(Message::ChatUi(Action::RetryUnsentAttachments(target)));
+                let answer = executor.block_on(file_answer(sent));
+                drop(app.update(answer));
+                assert_eq!(chat_runtime(&app, card).attachments.len(), 1);
+            } else {
+                drop(app.update(Message::ChatUi(Action::DiscardUnsentAttachments(target))));
+            }
+            assert!(!chat_runtime(&app, card).attachment_inserts.owes_device());
+            assert_eq!(app.window_close_transient_blocker(), None, "retry {retry}");
+        }
     }
 
     /// A pane replaced while a device was being sent a file leaves the file for

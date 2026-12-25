@@ -23,7 +23,46 @@ pub(super) struct Dialogs {
     pub(super) dirty_repository_close: Option<DirtyRepositoryClose>,
     pub(super) chat_close_confirm: Option<chat_close::ChatCloseConfirm>,
     pub(super) transient_work_close: Option<window::Id>,
+    /// Why the window that [`Self::transient_work_close`] asks about couldn't
+    /// be saved, once that alone keeps it open.
+    pub(super) close_save_error: Option<String>,
     pub(super) automation_close_generation: u64,
+}
+
+/// Asks what to do with `window`, which couldn't be saved for `error`. That
+/// may be so for good, and the person must still be able to close it.
+fn close_without_saving_dialog(window: window::Id, error: &str) -> Element<'static, Message> {
+    dialog_ui::overlay(
+        dialog_ui::confirmation_surface(
+            dialog_ui::Question::CloseWithUnsavedWork,
+            widget::column::with_children(vec![
+                design::title("This window couldn't be saved").into(),
+                notice_detail(crate::ui_controls::sentence(error)),
+                notice_detail(
+                    "If you close it without saving, what changed in it since the last save is lost. Agents and terminals keep running.",
+                ),
+            ])
+            .spacing(space::M),
+            widget::row::with_children(vec![
+                crate::ui_controls::button::secondary("Keep open")
+                    .id(widget::Id::new(TRANSIENT_CLOSE_CANCEL))
+                    .on_press(Message::CancelTransientWorkClose)
+                    .into(),
+                crate::ui_controls::button::destructive("Close without saving")
+                    .id(widget::Id::new(TRANSIENT_CLOSE_DISCARD))
+                    .on_press(Message::CloseWithoutSaving)
+                    .into(),
+                crate::ui_controls::button::primary("Try again")
+                    .on_press(Message::WindowCloseRequested(window))
+                    .into(),
+            ])
+            .spacing(space::S)
+            .wrap(),
+            480.0,
+        ),
+        Some(Message::CancelTransientWorkClose),
+        1.0,
+    )
 }
 
 #[cfg(test)]
@@ -710,7 +749,10 @@ impl Cagents {
     }
 
     fn transient_work_close_dialog_view(&self) -> Option<Element<'_, Message>> {
-        self.dialogs.transient_work_close.as_ref()?;
+        let window = self.dialogs.transient_work_close?;
+        if let Some(error) = &self.dialogs.close_save_error {
+            return Some(close_without_saving_dialog(window, error));
+        }
         let mut controls: Vec<Element<'_, Message>> = vec![
             crate::ui_controls::button::secondary("Cancel close")
                 .id(widget::Id::new(TRANSIENT_CLOSE_CANCEL))
@@ -784,14 +826,30 @@ impl Cagents {
                 );
             }
         }
+        let (title, detail) = if let Some(blocker) = self.window_close_transient_blocker() {
+            ("Keep unsaved work before closing", Cow::Borrowed(blocker))
+        } else if let Some(lost) = self.unsent_changes_at_close() {
+            controls.push(
+                crate::ui_controls::button::destructive("Close anyway")
+                    .id(widget::Id::new(TRANSIENT_CLOSE_DISCARD))
+                    .on_press(Message::DiscardUnsentChangesAndClose(
+                        self.dialogs.automation_close_generation,
+                    ))
+                    .into(),
+            );
+            ("Close before your changes are saved?", Cow::Owned(lost))
+        } else {
+            (
+                "Keep unsaved work before closing",
+                Cow::Borrowed("The pending work is complete. Cancel this dialog and close again."),
+            )
+        };
         Some(dialog_ui::overlay(
             dialog_ui::confirmation_surface(
                 dialog_ui::Question::CloseWithUnsavedWork,
                 widget::column::with_children(vec![
-                    design::title("Keep unsaved work before closing").into(),
-                    notice_detail(self.window_close_transient_blocker().unwrap_or(
-                        "The pending work is complete. Cancel this dialog and close again.",
-                    )),
+                    design::title(title).into(),
+                    notice_detail(detail),
                 ])
                 .spacing(space::M),
                 widget::row::with_children(controls)

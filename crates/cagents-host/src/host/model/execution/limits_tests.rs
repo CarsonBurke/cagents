@@ -710,6 +710,39 @@ fn a_run_cut_off_with_its_daemon_goes_on_as_the_same_run() {
     }
 }
 
+/// At a logout or a shutdown a provider can end a moment before the daemon has
+/// cut its run off, and says that the turn failed. The run goes on all the
+/// same, unless someone had asked it to stop.
+#[test]
+fn a_run_whose_provider_ends_before_its_daemon_goes_on() {
+    for (state, asked) in [
+        (State::Failed, false),
+        (State::Interrupted, false),
+        (State::Cancelled, false),
+        (State::Cancelled, true),
+    ] {
+        let (mut registry, _directory, spawn) = fixture();
+        let (run, queued) = at_work(&mut registry, &spawn);
+        if asked {
+            let chat = chat(&registry, run);
+            registry.ask_agent_to_stop(chat, true).unwrap();
+        }
+        TOLD_TO_END.set(true);
+        report(&mut registry, run, state, ResultSummary::default(), 5);
+        TOLD_TO_END.set(false);
+        if asked {
+            assert_eq!(registry.agent_run(run).unwrap().state, state);
+        } else {
+            assert_cut(&registry, run, queued);
+        }
+    }
+    // Its own failure, with nothing ending the daemon, stays one.
+    let (mut registry, _directory, spawn) = fixture();
+    let (run, _queued) = at_work(&mut registry, &spawn);
+    report(&mut registry, run, State::Failed, Default::default(), 5);
+    assert_eq!(registry.agent_run(run).unwrap().state, State::Failed);
+}
+
 /// Cuts `run` off, and adds `turn`, which its transcript has of the turn it
 /// was in, as the next daemon does before it asks the run to go on.
 fn cut_and_read(registry: &mut Registry, run: RunId, now_ms: u64, turn: Option<ResultSummary>) {
@@ -1111,6 +1144,58 @@ fn a_run_asked_to_stop_does_not_go_on_after_a_cut() {
         assert_eq!(registry.agent_run_was_cut_off(run).unwrap(), refused);
         let state = registry.agent_run(run).unwrap().state;
         assert_eq!(state == State::Interrupted, !refused);
+    }
+}
+
+fn stop_kept(registry: &Registry, run: RunId) -> u8 {
+    registry
+        .db
+        .query_row(
+            "SELECT stop_asked FROM agent_runs WHERE id = ?1",
+            [run.to_string()],
+            |row| row.get(0),
+        )
+        .unwrap()
+}
+
+/// An older daemon kept no stop and no permission mode, so what was under way
+/// there doesn't go on by itself. What starts afterwards does.
+#[test]
+fn a_run_from_before_stops_were_kept_does_not_go_on_after_a_cut() {
+    let (mut registry, directory, spawn) = fixture();
+    let (run, _queued) = at_work(&mut registry, &spawn);
+    drop(registry);
+    let path = directory.path().join("model.sqlite3");
+    crate::host::model::schema::downgrade(&path, 65).unwrap();
+    let mut registry = Registry::at(&path).unwrap();
+    assert_eq!(registry.agent_run(run).unwrap().state, State::Running);
+    let other = Submit {
+        idempotency_key: "another".into(),
+        ..spawn
+    };
+    let (later, _source) = agent_in_a_turn(&mut registry, &other);
+    assert_eq!(stop_kept(&registry, run), STOP_NOT_KNOWN);
+    assert_eq!(stop_kept(&registry, later.run.id), 0);
+    registry.interrupt_unproven_agent_runs(6).unwrap();
+    let ended = registry.agent_run(run).unwrap();
+    assert_eq!(ended.state, State::Interrupted);
+    assert!(!registry.agent_run_was_cut_off(run).unwrap());
+    assert!(registry.agent_run_was_cut_off(later.run.id).unwrap());
+}
+
+/// A Stop, or a provider that refuses one, settles what wasn't known.
+#[test]
+fn a_run_from_before_stops_were_kept_can_be_asked_to_stop() {
+    for asked in [true, false] {
+        let (mut registry, directory, spawn) = fixture();
+        let (run, _queued) = at_work(&mut registry, &spawn);
+        drop(registry);
+        let path = directory.path().join("model.sqlite3");
+        crate::host::model::schema::downgrade(&path, 65).unwrap();
+        let mut registry = Registry::at(&path).unwrap();
+        let chat = chat(&registry, run);
+        registry.ask_agent_to_stop(chat, asked).unwrap();
+        assert_eq!(stop_kept(&registry, run), u8::from(asked));
     }
 }
 

@@ -592,6 +592,21 @@ fn typing_after_a_dropped_connection_is_not_sent_without_its_beginning() {
         ClientRequest::Focus { focused: false, .. }
     ));
     mock.response(kept.request_id, ServerResponse::Accepted);
+    assert!(!mock.handle.take_typing_lost(), "part of what was told");
+    assert!(!mock.handle.take_paste_held(), "nothing was pasted");
+    // So does a paste, which is told as not sent.
+    mock.handle
+        .paste("make deploy", PasteOrigin::Clipboard)
+        .unwrap();
+    mock.handle.focus(true).unwrap();
+    let kept = mock.request();
+    assert!(matches!(
+        kept.request,
+        ClientRequest::Focus { focused: true, .. }
+    ));
+    mock.response(kept.request_id, ServerResponse::Accepted);
+    assert!(mock.handle.take_paste_held());
+    assert!(!mock.handle.take_paste_held(), "told once");
     thread::sleep(TYPING_PAUSE + Duration::from_millis(100));
     mock.handle.input(b"seen again".to_vec()).unwrap();
     let typed = mock.request();
