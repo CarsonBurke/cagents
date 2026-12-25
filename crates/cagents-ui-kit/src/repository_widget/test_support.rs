@@ -76,6 +76,54 @@ pub fn finish_comparison(runtime: &mut RepositoryRuntime, before: &str, after: &
     runtime.set_diff_state(runtime.diff_basis.clone(), DiffState::ready(comparison));
 }
 
+/// Puts `runtime` on the comparison of a commit it followed a change to, with
+/// `HEAD` at that commit.
+pub fn follow_commit(runtime: &mut RepositoryRuntime) {
+    let oid = |digit: &str| crate::repository::Oid::parse(digit.repeat(40)).unwrap();
+    let path = PathBuf::from("notes.md");
+    runtime.selected = Some(RepositoryFile {
+        path: path.clone(),
+        ..RepositoryFile::default()
+    });
+    runtime.source_surface = SourceSurface::Diff;
+    runtime.diff_basis = DiffBasis::CommitToParent {
+        oid: oid("1"),
+        parent: Some(oid("2")),
+    };
+    finish_comparison(runtime, "before\n", "after\n");
+    move_head(runtime, "1");
+    runtime.followed = Some(Followed {
+        path,
+        basis: runtime.diff_basis.clone(),
+        reviewed: DiffBasis::IndexToWorktree,
+        old_path: None,
+        commit: Some(oid("1")),
+        head: runtime.list_head.clone().flatten(),
+        failures: 0,
+        gone: false,
+    });
+}
+
+/// Has the last list name a `HEAD` whose every digit is `digit`.
+pub fn move_head(runtime: &mut RepositoryRuntime, digit: &str) {
+    runtime.list_head = Some(Some(digit.repeat(40)));
+}
+
+/// What a search for the commit on screen answers: that `HEAD` has it, or with
+/// `found` false that Git couldn't be asked.
+pub fn search_answer(runtime: &RepositoryRuntime, card: CardId, found: bool) -> RepositoryAction {
+    let previous = runtime.diff_basis.clone();
+    RepositoryAction::DiffBasisRefreshed {
+        identity: runtime.current_identity(card, runtime.selected_path().unwrap().to_path_buf()),
+        result: if found {
+            Ok(ResolvedBasis::Ready(previous.clone()))
+        } else {
+            Err("Git didn't answer".into())
+        },
+        previous,
+    }
+}
+
 /// Scrolls the comparison so that new-side `line` is the first row, as the
 /// reader would.
 pub fn read_line(runtime: &mut RepositoryRuntime, card: CardId, line: u32) {
@@ -172,6 +220,21 @@ pub fn load_state(runtime: &RepositoryRuntime) -> String {
 /// rebuild has taken 8 s, 3.4 s of it in a single wait for that lock; the
 /// whole test takes about 0.1 s on its own.
 pub const SETTLE_LIMIT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Runs `task` and all it leads to, as the save that follows other files,
+/// which [`finish`] leaves out.
+pub async fn finish_all(runtime: &mut RepositoryRuntime, task: Task<RepositoryAction>) {
+    let mut tasks = vec![task];
+    while let Some(task) = tasks.pop() {
+        if let Some(mut stream) = iced::runtime::task::into_stream(task) {
+            while let Some(action) = stream.next().await {
+                if let iced::runtime::Action::Output(action) = action {
+                    tasks.push(runtime.update(action));
+                }
+            }
+        }
+    }
+}
 
 pub async fn finish(runtime: &mut RepositoryRuntime, task: Task<RepositoryAction>) -> TaskTrace {
     let mut trace = TaskTrace::default();

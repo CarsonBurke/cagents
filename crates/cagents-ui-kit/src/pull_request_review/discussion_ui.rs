@@ -1143,13 +1143,24 @@ impl State {
                                 file.leading.push(index);
                             }
                         }
+                        // Most reads bring back the same comments, whose text
+                        // is parsed already.
+                        let read = (self.discussion.conversation.iter())
+                            .flat_map(|earlier| &earlier.threads)
+                            .flat_map(|thread| &thread.comments)
+                            .filter_map(|comment| Some((comment.id.as_ref()?, &comment.body)))
+                            .collect::<HashMap<_, _>>();
                         self.discussion.markdown = conversation
                             .threads
                             .iter()
                             .flat_map(|t| &t.comments)
                             .filter_map(|c| {
-                                c.id.as_ref()
-                                    .map(|id| (id.clone(), crate::code_fence::parse(&c.body)))
+                                let id = c.id.as_ref()?;
+                                let items = (self.discussion.markdown.get(id))
+                                    .filter(|_| read.get(id) == Some(&&c.body))
+                                    .cloned()
+                                    .unwrap_or_else(|| crate::code_fence::parse(&c.body));
+                                Some((id.clone(), items))
                             })
                             .collect();
                         self.discussion
@@ -1469,7 +1480,7 @@ impl State {
             Action::Forget => drop(self.discussion.cancelled.pop()),
             Action::OpenLink(raw) => {
                 if let Ok(url) = Url::parse(&raw)
-                    && matches!(url.scheme(), "https" | "http")
+                    && matches!(url.scheme(), "https" | "http" | "mailto")
                 {
                     self.effects.push(Effect::OpenUrl(url));
                 }
@@ -2827,6 +2838,15 @@ fn comment_count(count: u64) -> String {
         1 => "1 comment".into(),
         count => format!("{count} comments"),
     }
+}
+
+/// "3 comments, 1 unresolved thread": what a changed file's count stands for.
+pub(super) fn discussion_label(comments: usize, unresolved: usize) -> String {
+    let threads = match unresolved {
+        1 => "1 unresolved thread".to_owned(),
+        count => format!("{count} unresolved threads"),
+    };
+    format!("{}, {threads}", comment_count(comments as u64))
 }
 
 /// One review verdict: a radio mark, its name, and what it tells the author.

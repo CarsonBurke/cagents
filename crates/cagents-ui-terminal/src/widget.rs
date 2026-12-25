@@ -40,8 +40,8 @@ use cosmic::{
 
 use cagents::terminal::{
     CellSnapshot, CursorShape, KeyAction, KeyInput, KeyModifiers, KeypadKey, ModifierKey,
-    MouseAction, MouseButton, MouseInput, PasteOrigin, RenderSnapshot, Rgb, RowSnapshot,
-    ScrollSnapshot, SearchMatch, TerminalKey, TerminalSendError, TerminalSize, Underline,
+    MouseAction, MouseButton, MouseInput, RenderSnapshot, Rgb, RowSnapshot, ScrollSnapshot,
+    SearchMatch, TerminalKey, TerminalSendError, TerminalSize, Underline,
 };
 use cagents_terminal_client::TerminalSurface;
 
@@ -1253,7 +1253,6 @@ struct WidgetState {
     /// may still hold what an earlier view of it said.
     focused: Option<bool>,
     focus_requested: bool,
-    pending_paste: Option<PendingPaste>,
     /// The buttons whose presses went to the program, oldest first.
     held_buttons: Vec<MouseButton>,
     modifiers: KeyModifiers,
@@ -1317,23 +1316,16 @@ struct WidgetState {
     shaped: RefCell<ShapeCache>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct PasteTarget {
-    terminal: cagents::model::TerminalId,
-    execution: Option<[u8; 16]>,
-}
-
-struct PendingPaste {
-    target: PasteTarget,
-    reads: clipboard::PendingText,
-}
-
 /// A clipboard gesture and the place it holds in the terminal's input.
 #[derive(Clone, Debug)]
 pub enum ClipboardPaste {
     Requested {
         input: cagents_terminal_client::PendingInput,
         key: Option<KeyInput>,
+    },
+    /// Of the primary selection, which a middle click pastes.
+    Selection {
+        input: cagents_terminal_client::PendingInput,
     },
     Interrupted,
 }
@@ -1349,7 +1341,6 @@ impl operation::Focusable for WidgetState {
 
     fn unfocus(&mut self) {
         self.input_focused = false;
-        self.pending_paste = None;
     }
 }
 
@@ -1814,7 +1805,6 @@ pub struct TerminalWidget<Message> {
     on_context: Option<Box<dyn Fn(Point, Option<SearchMatch>, Option<url::Url>) -> Message>>,
     on_copy: Option<Box<dyn Fn(SearchMatch) -> Message>>,
     on_select: Option<Box<dyn Fn(Option<SearchMatch>) -> Message>>,
-    on_paste: Option<Box<dyn Fn(String) -> Message>>,
     on_clipboard_paste: Option<Box<dyn Fn(ClipboardPaste) -> Message>>,
     key_pastes_images: bool,
     on_command_error: Option<Arc<ErrorMapper<Message>>>,
@@ -1872,7 +1862,6 @@ impl<Message> TerminalWidget<Message> {
             on_context: None,
             on_copy: None,
             on_select: None,
-            on_paste: None,
             on_clipboard_paste: None,
             key_pastes_images: false,
             on_command_error: None,
@@ -1920,13 +1909,9 @@ impl<Message> TerminalWidget<Message> {
         self.on_context = Some(Box::new(callback));
         self
     }
-    pub fn on_paste(mut self, callback: impl Fn(String) -> Message + 'static) -> Self {
-        self.on_paste = Some(Box::new(callback));
-        self
-    }
-    /// Lets the owner handle standard clipboard pastes. With `key`, Ctrl+V
-    /// probes for a file or image in line editors that take bracketed pastes.
-    /// Alternate-screen programs still handle their own Ctrl+V.
+    /// Lets the owner read the clipboard and send what it holds. With `key`,
+    /// Ctrl+V probes for a file or image in line editors that take bracketed
+    /// pastes. Alternate-screen programs still handle their own Ctrl+V.
     pub fn on_clipboard_paste(
         mut self,
         key: bool,
@@ -2448,56 +2433,26 @@ impl<Message> TerminalWidget<Message> {
         range.start_row < top || range.end_row >= top + snapshot.lines.len() as u64
     }
 
-    fn paste_target(&self) -> PasteTarget {
-        PasteTarget {
-            terminal: self.terminal_identity,
-            execution: self.handle.execution_instance().map(|id| *id.as_bytes()),
-        }
-    }
-
+    /// Asks the owner for a paste, which holds its place in the input: what is
+    /// typed while the clipboard is read reaches the program after it.
+    /// Answers whether the owner was asked.
     fn request_paste(
         &self,
-        state: &mut WidgetState,
-        clipboard: &dyn Clipboard,
-        kind: clipboard::Kind,
-    ) {
-        if self.read_only {
-            return;
-        }
-        let target = self.paste_target();
-        let pending = state.pending_paste.get_or_insert_with(|| PendingPaste {
-            target,
-            reads: clipboard::PendingText::default(),
-        });
-        if pending.target != target {
-            pending.target = target;
-            pending.reads.clear();
-        }
-        tracing::debug!(target: "cagents::terminal_input", terminal_id = %self.terminal_identity,
-            stage = "clipboard_read", origin = ?kind, outcome = "started");
-        pending.reads.request(clipboard, kind);
-    }
-
-    /// Sends pasted text to the child. The terminal's owner encodes it, since
-    /// only the owner knows whether the child is expecting a bracketed paste
-    /// at the moment the text arrives.
-    fn paste(&self, text: String, shell: &mut Shell<'_, Message>) {
-        if self.read_only || text.is_empty() {
-            tracing::debug!(target: "cagents::terminal_input", terminal_id = %self.handle.terminal_id(),
-                stage = "widget_dispatch", bytes = text.len(),
-                outcome = if self.read_only { "read_only" } else { "empty" });
-            return;
-        }
-        if let Some(callback) = &self.on_paste {
-            tracing::debug!(target: "cagents::terminal_input", terminal_id = %self.handle.terminal_id(),
-                stage = "widget_dispatch", bytes = text.len(), outcome = "callback");
-            shell.publish(callback(text));
-            return;
-        }
-        tracing::debug!(target: "cagents::terminal_input", terminal_id = %self.handle.terminal_id(),
-            stage = "widget_dispatch", bytes = text.len(), outcome = "hosted");
-        if let Err(error) = self.handle.paste(text, PasteOrigin::Clipboard) {
-            self.publish_error(TerminalWidgetCommand::Paste, error, shell);
+        paste: impl FnOnce(cagents_terminal_client::PendingInput) -> ClipboardPaste,
+        shell: &mut Shell<'_, Message>,
+    ) -> bool {
+        let Some(callback) = self.on_clipboard_paste.as_ref().filter(|_| !self.read_only) else {
+            return false;
+        };
+        match self.handle.reserve_input() {
+            Ok(input) => {
+                shell.publish(callback(paste(input)));
+                true
+            }
+            Err(error) => {
+                self.publish_error(TerminalWidgetCommand::Paste, error, shell);
+                false
+            }
         }
     }
 
@@ -2726,13 +2681,6 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
         if self.on_review.is_some() {
             self.reconcile_review(state);
         }
-        if state.pending_paste.as_ref().is_some_and(|pending| {
-            pending.target.terminal != self.terminal_identity
-                || self.read_only
-                || state.a11y.borrow().review
-        }) {
-            state.pending_paste = None;
-        }
     }
 
     fn id(&self) -> Option<Id> {
@@ -2875,13 +2823,6 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
             shell.capture_event();
             shell.request_redraw();
             return;
-        }
-        if state.pending_paste.is_some()
-            && (matches!(event, Event::Window(window::Event::Unfocused))
-                || self.read_only
-                || state.a11y.borrow().review)
-        {
-            state.pending_paste = None;
         }
         // Rows keep their names while the history only grows and drops its
         // oldest. Anything else is another grid, whose rows the selection
@@ -3045,27 +2986,10 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
                             }
                         }
                         ClipboardChord::Paste => {
-                            if !self.read_only
-                                && let Some(callback) = &self.on_clipboard_paste
-                            {
-                                match self.handle.reserve_input() {
-                                    Ok(input) => {
-                                        shell.publish(callback(ClipboardPaste::Requested {
-                                            input,
-                                            key: None,
-                                        }))
-                                    }
-                                    Err(error) => {
-                                        self.publish_error(
-                                            TerminalWidgetCommand::Paste,
-                                            error,
-                                            shell,
-                                        );
-                                    }
-                                }
-                            } else {
-                                self.request_paste(state, clipboard, clipboard::Kind::Standard);
-                            }
+                            self.request_paste(
+                                |input| ClipboardPaste::Requested { input, key: None },
+                                shell,
+                            );
                         }
                     }
                     shell.capture_event();
@@ -3130,30 +3054,26 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
                 }
                 if self.key_pastes_images
                     && holds_for_an_image(key, *physical_key, *modifiers, *repeat, snapshot.scroll)
-                    && let Some(callback) = &self.on_clipboard_paste
+                    && self.on_clipboard_paste.is_some()
                 {
                     tracing::debug!(target: "cagents::terminal_input", terminal_id = %self.terminal_identity,
                         stage = "image_paste_key", outcome = "held");
                     if !state.image_keys.contains(physical_key) {
                         state.image_keys.push(*physical_key);
                     }
-                    match self.handle.reserve_input() {
-                        Ok(reservation) => {
-                            shell.publish(callback(ClipboardPaste::Requested {
-                                input: reservation,
-                                key: Some(KeyInput {
-                                    action: KeyAction::Tap,
-                                    ..input
-                                }),
-                            }));
-                            // Image or keystroke, it goes to the prompt.
-                            if self.scroll_on_input {
-                                self.return_to_prompt(state, snapshot.scroll, shell);
-                            }
-                        }
-                        Err(error) => {
-                            self.publish_error(TerminalWidgetCommand::Paste, error, shell);
-                        }
+                    let asked = self.request_paste(
+                        |place| ClipboardPaste::Requested {
+                            input: place,
+                            key: Some(KeyInput {
+                                action: KeyAction::Tap,
+                                ..input
+                            }),
+                        },
+                        shell,
+                    );
+                    // Image or keystroke, it goes to the prompt.
+                    if asked && self.scroll_on_input {
+                        self.return_to_prompt(state, snapshot.scroll, shell);
                     }
                     shell.capture_event();
                     return;
@@ -3341,7 +3261,7 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
                         IcedMouseButton::Middle if ours => {
                             // The primary selection is what a middle click
                             // pastes everywhere else on X11 and Wayland.
-                            self.request_paste(state, clipboard, clipboard::Kind::Primary);
+                            self.request_paste(|input| ClipboardPaste::Selection { input }, shell);
                         }
                         button => {
                             let button = map_iced_button(*button);
@@ -3603,17 +3523,6 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
                 }
             }
             Event::Window(window::Event::RedrawRequested(now)) => {
-                // A reply belongs to the live process that received the
-                // paste gesture, even if the card has since been reused.
-                if let Some(mut pending) = state.pending_paste.take()
-                    && pending.target == self.paste_target()
-                {
-                    for text in pending.reads.drain_ready() {
-                        self.paste(text, shell);
-                        state.restart_blink();
-                    }
-                    state.pending_paste = (!pending.reads.is_empty()).then_some(pending);
-                }
                 if let Some((position, next)) = state.edge_drag {
                     // The rows the last step uncovered are in this frame.
                     let cell = Self::cell_at(&snapshot, geometry, position);

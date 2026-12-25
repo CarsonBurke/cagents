@@ -1,5 +1,4 @@
-//! What a worktree's changes come to, in a line, and the step that ships
-//! them.
+//! What a worktree's changes come to, in a line.
 //!
 //! The inspector leads with this rather than the file list: the reader's
 //! questions are what the agent changed, whether it is right, and how it
@@ -35,24 +34,23 @@ pub(super) struct ChangedIndex(std::sync::OnceLock<HashMap<PathBuf, Changed>>);
 
 #[derive(Clone, Copy)]
 struct Changed {
-    /// The first row naming the path, as the groups list them: its group
-    /// and its place in it.
+    /// Where a review first comes to the path: its group, as
+    /// [`SourceControlModel::review_groups`] has them, and its place there.
     first: (usize, usize),
     added: u64,
     removed: u64,
 }
 
 impl ChangedIndex {
-    fn of(&self, groups: &[ChangeGroup]) -> &HashMap<PathBuf, Changed> {
+    fn of(&self, source: &SourceControlModel) -> &HashMap<PathBuf, Changed> {
         self.0.get_or_init(|| {
             let mut index = HashMap::<PathBuf, Changed>::new();
-            for (group_index, group) in groups.iter().enumerate() {
+            for (group_index, group) in source.review_groups().enumerate() {
                 // A change whose diff shows a link, or a link's own type
                 // unknown, isn't what an edit written through the link
                 // changed, so it isn't credited to one.
                 let credited = group
-                    .rows
-                    .iter()
+                    .listed()
                     .enumerate()
                     .filter(|(_, row)| row.entry.link == Some(false));
                 for (row_index, row) in credited {
@@ -136,34 +134,7 @@ pub struct ChatShare {
     pub removed: u64,
 }
 
-/// What ships the branch next, in the order a reader takes the steps.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum NextStep {
-    /// Git refuses to commit until these are resolved.
-    Resolve(usize),
-    /// Uncommitted changes wait to be committed.
-    Commit,
-    /// Commits wait to be pushed to `destination`.
-    Push {
-        ahead: u64,
-        behind: u64,
-        /// How many of those it is behind by the branch replaced, as amending
-        /// does.
-        replaces: u64,
-        destination: String,
-    },
-    /// The branch has no upstream yet.
-    Publish,
-    /// Nothing waits: the branch matches `destination`.
-    UpToDate { destination: String },
-    /// The branch has an upstream that Git could not compare it with, such
-    /// as one deleted from the remote.
-    Uncompared { destination: String },
-    /// A detached head, a folder, or a branch this cannot push.
-    Nothing,
-}
-
-/// A worktree's changes and its next step, for the inspector's summary.
+/// A worktree's changes, for the inspector's summary.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChangesDigest {
     pub key: ActiveWorktreeKey,
@@ -178,12 +149,8 @@ pub struct ChangesDigest {
     /// `None` when no conversation's edits were given to compare with.
     pub chat: Option<ChatShare>,
     /// The change a review opens on: the first this conversation made, else
-    /// the first the list shows.
+    /// the first of all, as [`SourceControlModel::review_groups`] has them.
     pub first: Option<(ChangeArea, RepoPath)>,
-    pub next: NextStep,
-    /// Where the branch stands whatever is uncommitted: push, publish, up
-    /// to date or nothing.
-    pub branch: NextStep,
 }
 
 impl ChangesDigest {
@@ -272,68 +239,6 @@ impl ChangesDigest {
         }
         spoken
     }
-
-    /// Where the branch stands after its changes: "1,797 commits not
-    /// pushed to origin/main".
-    pub fn branch_state(&self) -> Option<String> {
-        match &self.branch {
-            NextStep::Push {
-                ahead,
-                behind,
-                replaces,
-                destination,
-            } => Some(if *replaces > 0 {
-                format!(
-                    "{} to push · {}",
-                    commits(*ahead),
-                    replaced(*replaces, *behind, destination)
-                )
-            } else if *behind > 0 {
-                format!(
-                    "{} to push · {} to pull from {destination}",
-                    commits(*ahead),
-                    commits(*behind)
-                )
-            } else {
-                format!("{} not pushed to {destination}", commits(*ahead))
-            }),
-            NextStep::UpToDate { destination } => Some(format!("Up to date with {destination}")),
-            NextStep::Uncompared { destination } => {
-                Some(format!("Can't compare with {destination}"))
-            }
-            NextStep::Publish => Some("Not published".to_owned()),
-            NextStep::Resolve(_) | NextStep::Commit | NextStep::Nothing => None,
-        }
-    }
-
-    /// The branch state beside a control that already names the commits to
-    /// push, so the caption says only where they go and what to pull.
-    pub fn branch_caption(&self, beside_push: bool) -> Option<String> {
-        match &self.branch {
-            NextStep::Push {
-                behind,
-                replaces,
-                destination,
-                ..
-            } if beside_push => Some(if *replaces > 0 {
-                replaced(*replaces, *behind, destination)
-            } else if *behind > 0 {
-                format!("{} to pull from {destination}", commits(*behind))
-            } else {
-                format!("Not on {destination} yet")
-            }),
-            _ => self.branch_state(),
-        }
-    }
-}
-
-/// What `destination` has that the branch replaced, and beside it what is
-/// someone else's.
-fn replaced(count: u64, behind: u64, destination: &str) -> String {
-    match behind.saturating_sub(count) {
-        0 => format!("{} replaced on {destination}", commits(count)),
-        new => format!("{} replaced and {new} new on {destination}", commits(count)),
-    }
 }
 
 pub(super) fn commits(count: u64) -> String {
@@ -370,20 +275,9 @@ fn spoken_lines(added: u64, removed: u64) -> Option<String> {
     }
 }
 
-/// The bound worktree's digest. `edited_under` is handed the worktree's
-/// root and gives the paths within it, relative to it, that the
-/// conversation the inspector follows edited; without them, no share is
-/// counted.
-pub fn changes_digest<S: std::borrow::Borrow<HashSet<PathBuf>>>(
-    model: &SidebarModel,
-    state: &SidebarState,
-    edited_under: impl FnOnce(&Path) -> Option<S>,
-) -> Option<ChangesDigest> {
-    let source = bound_source_control(model, state)?;
-    changes_digest_for(source, edited_under)
-}
-
-/// A specific worktree's digest; see [`changes_digest`].
+/// A worktree's digest. `edited_under` is handed the worktree's root and
+/// gives the paths within it, relative to it, that the conversation the
+/// inspector follows edited; without them, no share is counted.
 pub fn changes_digest_for<S: std::borrow::Borrow<HashSet<PathBuf>>>(
     source: &SourceControlModel,
     edited_under: impl FnOnce(&Path) -> Option<S>,
@@ -402,36 +296,34 @@ fn digest_of(
         return None;
     }
     let totals = source.totals;
-    // A review starts at what this conversation changed, else at the
-    // first change listed.
-    let mut chat_first = None;
+    let mut chat_first: Option<((usize, usize), &PathBuf)> = None;
     let chat = edited.map(|edited| {
-        let changed = source.changed.of(&source.groups);
+        let changed = source.changed.of(source);
         let mut share = ChatShare::default();
         for path in edited {
             if let Some(change) = changed.get(path) {
                 share.files += 1;
                 share.added += change.added;
                 share.removed += change.removed;
-                chat_first = Some(chat_first.map_or(change.first, |first: (usize, usize)| {
-                    first.min(change.first)
-                }));
+                if chat_first.is_none_or(|(first, _)| change.first < first) {
+                    chat_first = Some((change.first, path));
+                }
             }
         }
         share
     });
-    let chat_first = chat_first.map(|(group, row)| {
-        let entry = &source.groups[group].rows[row].entry;
-        (entry.area, entry.path.clone())
-    });
-    let first = chat_first.or_else(|| {
-        source.groups.iter().find_map(|group| {
-            group
-                .rows
-                .first()
-                .map(|row| (row.entry.area, row.entry.path.clone()))
+    let first = chat_first
+        .and_then(|((group, _), path)| {
+            let area = source.review_groups().nth(group)?.area;
+            Some((area, RepoPath::parse(path).ok()?))
         })
-    });
+        .or_else(|| {
+            let entry = &source
+                .review_groups()
+                .find_map(|group| group.listed().next())?
+                .entry;
+            Some((entry.area, entry.path.clone()))
+        });
     Some(ChangesDigest {
         key: source.key.clone(),
         files: totals.files,
@@ -446,46 +338,7 @@ fn digest_of(
         },
         chat,
         first,
-        next: next_step(source, totals),
-        branch: branch_step(source),
     })
-}
-
-fn next_step(source: &SourceControlModel, totals: Totals) -> NextStep {
-    if totals.conflicts > 0 {
-        return NextStep::Resolve(totals.conflicts);
-    }
-    if totals.files > 0 {
-        return NextStep::Commit;
-    }
-    branch_step(source)
-}
-
-/// The branch's own next step, as if nothing were uncommitted.
-fn branch_step(source: &SourceControlModel) -> NextStep {
-    if source.branch.is_none() || source.unpushable_reason().is_some() {
-        return NextStep::Nothing;
-    }
-    match (&source.upstream, &source.tracking) {
-        (Some(target), TrackingState::Compared { ahead, behind, .. }) => {
-            let destination = destination(target);
-            if *ahead > 0 || *behind > 0 {
-                NextStep::Push {
-                    ahead: *ahead,
-                    behind: *behind,
-                    replaces: source.upstream_replaced,
-                    destination,
-                }
-            } else {
-                NextStep::UpToDate { destination }
-            }
-        }
-        (Some(target), _) => NextStep::Uncompared {
-            destination: destination(target),
-        },
-        (None, _) if source.remotes.is_empty() => NextStep::Nothing,
-        (None, _) => NextStep::Publish,
-    }
 }
 
 /// `origin/main` for a push target, as the reader names a remote branch.
@@ -646,13 +499,14 @@ mod tests {
         };
 
         let renderer = headless_renderer();
-        let mut digest = digest_of(&source_control(), None).unwrap();
-        digest.branch = NextStep::Push {
+        let mut snapshot = snapshot();
+        snapshot.status.tracking = TrackingState::Compared {
+            upstream: "refs/remotes/origin/main".into(),
             ahead: 5,
             behind: 401,
-            replaces: 0,
-            destination: "origin/fix/very-long-branch-name".into(),
         };
+        let source = SourceControlModel::ready(main_key(), &snapshot);
+        let digest = digest_of(&source, None).unwrap();
         for inspector_width in [design::INSPECTOR_MIN_WIDTH, design::INSPECTOR_DEFAULT_WIDTH] {
             let mut summary = changes_summary(
                 &digest,
@@ -734,12 +588,6 @@ mod tests {
         );
         assert_eq!(digest.untracked, 1);
         assert_eq!(digest.provenance(), None, "no conversation, no share");
-        assert_eq!(digest.next, NextStep::Resolve(1), "a conflict comes first");
-        assert_eq!(
-            digest.branch_state().as_deref(),
-            Some("2 commits not pushed to origin/main"),
-            "where the branch stands is said whatever is uncommitted"
-        );
     }
 
     /// An agent that commits its own work leaves nothing uncommitted, and the
@@ -831,6 +679,38 @@ mod tests {
         );
     }
 
+    /// A review starts where Next leads through the most: what isn't staged
+    /// yet comes before what is, and files in the order the panel lists them.
+    #[test]
+    fn a_review_opens_the_first_change_as_the_list_shows_it() {
+        let mut snapshot = snapshot();
+        let modified =
+            |path: &str, area| changed(repo_path(path), area, ChangeKind::Modified, Some((1, 0)));
+        snapshot.status.entries = vec![
+            modified("a.rs", ChangeArea::Staged),
+            modified("README.md", ChangeArea::Unstaged),
+            modified("app.rs", ChangeArea::Unstaged),
+            modified("src/step10.rs", ChangeArea::Unstaged),
+            modified("src/step2.rs", ChangeArea::Unstaged),
+        ];
+        let source = SourceControlModel::ready(main_key(), &snapshot);
+        for (edited, first) in [
+            (None, "src/step2.rs"),
+            (Some(vec!["a.rs", "README.md", "app.rs"]), "app.rs"),
+            (Some(vec!["src/step10.rs", "src/step2.rs"]), "src/step2.rs"),
+            (Some(vec!["elsewhere.rs"]), "src/step2.rs"),
+        ] {
+            let edited: Option<HashSet<_>> =
+                edited.map(|paths| paths.into_iter().map(PathBuf::from).collect());
+            let digest = digest_of(&source, edited.as_ref()).expect("digest");
+            assert_eq!(
+                digest.first,
+                Some((ChangeArea::Unstaged, repo_path(first))),
+                "{edited:?}"
+            );
+        }
+    }
+
     #[test]
     fn the_summary_says_which_changes_the_chat_made() {
         let source = source_control();
@@ -885,92 +765,6 @@ mod tests {
         let source = SourceControlModel::ready(main_key(), &snapshot);
         let digest = digest_of(&source, None).expect("digest");
         assert_eq!(digest.headline(), "No tracked changes");
-    }
-
-    /// An upstream that can't be compared, as one deleted on the remote, is
-    /// not said to be up to date.
-    #[test]
-    fn an_upstream_that_cannot_be_compared_is_not_up_to_date() {
-        let mut snapshot = snapshot();
-        snapshot.status.entries.clear();
-        snapshot.status.tracking = TrackingState::Unknown {
-            upstream: Some("refs/remotes/origin/main".into()),
-        };
-        let source = SourceControlModel::ready(main_key(), &snapshot);
-        let digest = digest_of(&source, None).expect("digest");
-        assert_eq!(
-            digest.branch_state().as_deref(),
-            Some("Can't compare with origin/main")
-        );
-    }
-
-    /// Once nothing is uncommitted, the next step is the branch's: pushing
-    /// what it has, said in commits and the remote branch.
-    #[test]
-    fn a_clean_branch_ahead_of_its_upstream_is_pushed_next() {
-        let mut snapshot = snapshot();
-        snapshot.status.entries.clear();
-        snapshot.status.tracking = TrackingState::Compared {
-            upstream: "refs/remotes/origin/main".into(),
-            ahead: 1797,
-            behind: 0,
-        };
-        let source = SourceControlModel::ready(main_key(), &snapshot);
-        let digest = digest_of(&source, None).expect("digest");
-        assert_eq!(digest.headline(), "No uncommitted changes");
-        assert_eq!(
-            digest.branch_state().as_deref(),
-            Some("1,797 commits not pushed to origin/main")
-        );
-        assert_eq!(
-            digest.branch_caption(true).as_deref(),
-            Some("Not on origin/main yet"),
-            "beside the push button, which counts the commits, the caption names only the destination"
-        );
-        snapshot.status.tracking = TrackingState::Compared {
-            upstream: "refs/remotes/origin/main".into(),
-            ahead: 0,
-            behind: 0,
-        };
-        let source = SourceControlModel::ready(main_key(), &snapshot);
-        assert_eq!(
-            digest_of(&source, None)
-                .and_then(|digest| digest.branch_state())
-                .as_deref(),
-            Some("Up to date with origin/main")
-        );
-    }
-
-    #[test]
-    fn a_branch_that_replaced_its_upstreams_commits_has_none_to_pull() {
-        let mut snapshot = snapshot();
-        snapshot.status.tracking = TrackingState::Compared {
-            upstream: "refs/remotes/origin/main".into(),
-            ahead: 1,
-            behind: 1,
-        };
-        snapshot.upstream_replaced = 1;
-        let source = SourceControlModel::ready(main_key(), &snapshot);
-        let digest = digest_of(&source, None).unwrap();
-        assert_eq!(
-            digest.branch_state().as_deref(),
-            Some("1 commit to push · 1 commit replaced on origin/main")
-        );
-        assert_eq!(
-            digest.branch_caption(true).as_deref(),
-            Some("1 commit replaced on origin/main")
-        );
-        // Someone has pushed on top of it since.
-        snapshot.status.tracking = TrackingState::Compared {
-            upstream: "refs/remotes/origin/main".into(),
-            ahead: 1,
-            behind: 3,
-        };
-        let source = SourceControlModel::ready(main_key(), &snapshot);
-        assert_eq!(
-            digest_of(&source, None).unwrap().branch_state().as_deref(),
-            Some("1 commit to push · 1 commit replaced and 2 new on origin/main")
-        );
     }
 
     #[test]

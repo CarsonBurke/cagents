@@ -98,18 +98,19 @@ impl SidebarState {
         source: &'a SourceControlModel,
         area: ChangeArea,
     ) -> Vec<(ChangeArea, &'a ChangeRow)> {
-        if !self.section_expanded(PanelSection::for_area(area)) {
+        if !self.section_expanded_for(&source.key, PanelSection::for_area(area)) {
             return Vec::new();
         }
         let Some(group) = source.group(area) else {
             return Vec::new();
         };
         let scope = ChangeTreeScope::Area(area);
+        let view = self.view_for(&source.key);
         change_row_page(
             &group.tree,
-            self.collapsed_change_directories.get(&scope),
+            view.collapsed_change_directories.get(&scope),
             self.change_list_mode() == FileListMode::Flat,
-            self.change_pages.get(&scope).copied().unwrap_or(0),
+            view.change_pages.get(&scope).copied().unwrap_or(0),
         )
         .0
         .into_iter()
@@ -130,8 +131,12 @@ impl SidebarState {
     }
 
     /// The file whose diff is on show, if that is of the same side as `area`.
-    pub(super) fn open_change(&self, area: ChangeArea) -> Option<&RepoPath> {
-        let selection = self.panel_selection.as_ref()?;
+    pub(super) fn open_change(
+        &self,
+        key: &ActiveWorktreeKey,
+        area: ChangeArea,
+    ) -> Option<&RepoPath> {
+        let selection = self.view_for(key).panel_selection.as_ref()?;
         let same_side = match selection.basis.as_ref()? {
             DiffBasis::HeadToIndex => area == ChangeArea::Staged,
             DiffBasis::IndexToWorktree => area != ChangeArea::Staged,

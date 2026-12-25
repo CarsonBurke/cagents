@@ -1002,7 +1002,13 @@ pub(super) fn read_file_line_previews(
             result.clear();
             return (canonical, result);
         }
-        let mut start = 0usize;
+        let mark = cagents_ui_kit::editor::BYTE_ORDER_MARK.as_bytes();
+        // Only the file's first bytes can be the mark.
+        let mut start = if scanned == read && chunk.starts_with(mark) {
+            mark.len()
+        } else {
+            0
+        };
         while start < chunk.len() && target_idx < sorted_lines.len() {
             let nl = chunk[start..].iter().position(|&b| b == b'\n');
             let end = nl.map_or(chunk.len(), |offset| start + offset);

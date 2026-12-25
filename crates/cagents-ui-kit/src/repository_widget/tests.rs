@@ -1441,6 +1441,39 @@ fn another_file_of_a_comparison_opens_on_its_own_place() {
     );
 }
 
+/// What was on screen is found again by its text: agents edit a file in several
+/// places while the reader is elsewhere, so no line keeps its number.
+#[test]
+fn a_file_that_changed_meanwhile_opens_on_the_line_it_was_left_at() {
+    let card = CardId::new();
+    let basis = |head| DiffBasis::MergeBaseToHead {
+        base_ref: ValidatedRefName::parse("refs/heads/main").unwrap(),
+        head: fixture_oid(head),
+        merge_base: fixture_oid(9),
+    };
+    let new = numbered(1..=200);
+    let old = [90, 120, 160].iter().fold(new.clone(), |old, line| {
+        old.replace(&format!("line {line}\n"), &format!("was {line}\n"))
+    });
+    let edited = format!("added\nadded\n{new}")
+        .replace("line 100\n", "line 100\nadded\n")
+        .replace("line 122\n", "")
+        .replace("line 180\n", "line 180\nadded\n");
+
+    let (mut runtime, _) = diff_runtime(card);
+    read_committed(&mut runtime, card, "one.txt", &basis(1), (&old, &new));
+    super::test_support::read_line(&mut runtime, card, 121);
+    read_committed(&mut runtime, card, "two.txt", &basis(1), (&old, &new));
+    read_committed(&mut runtime, card, "one.txt", &basis(2), (&old, &edited));
+    assert_eq!(top_text(&runtime), "line 121");
+    assert_eq!(runtime.diff_change, 3, "the change it is in");
+
+    // A file never scrolled opens at its first change, wherever that is now.
+    let first = runtime.first_change_offset().unwrap();
+    read_committed(&mut runtime, card, "two.txt", &basis(2), (&old, &edited));
+    assert_eq!(runtime.diff_viewport.offset, first);
+}
+
 /// Where a comparison that was refused would have started is forgotten.
 #[test]
 fn a_refused_comparison_leaves_the_next_one_at_its_first_change() {
@@ -2683,8 +2716,14 @@ fn scroll_rails_keep_content_clear_of_every_thumb_and_their_junction() {
         content.size().height > viewport.size().height,
         "the fixture has to overflow for a thumb to exist"
     );
-    let prose = occupied(content);
-    let right = content.size().width - (prose.x + prose.width);
+    // The page takes the pane's width, so that a drag can start beside the
+    // padded column it holds.
+    let column = content
+        .children()
+        .first()
+        .expect("the page holds the column");
+    let prose = occupied(column);
+    let right = content.size().width - (column.bounds().x + prose.x + prose.width);
     assert!(
         right >= rail - 0.5,
         "preview prose ends {right} from the right edge, inside the {rail} rail"
@@ -3280,6 +3319,32 @@ fn a_file_notice_offers_no_save_while_a_recovery_is_pending() {
         held.retry().unwrap();
         assert!(!disabled(&runtime, name), "{name}");
     }
+}
+
+#[test]
+fn the_toolbar_offers_no_save_while_a_recovery_is_pending() {
+    let card = CardId::new();
+    let mut runtime = RepositoryRuntime::post_persist_warning_fixture(card);
+    let DocumentState::Editable(document) = &mut runtime.document else {
+        panic!("document should remain editable");
+    };
+    document.dirty = true;
+    let disabled = |runtime: &RepositoryRuntime| {
+        let toolbar = selected_file_toolbar(card, runtime).expect("a selected file has a toolbar");
+        let controls = element_controls(toolbar);
+        let mut saves = controls
+            .iter()
+            .filter(|(label, _)| label.starts_with("Save unsaved changes"));
+        saves.next().expect("the toolbar has a Save button").1
+    };
+    assert!(!disabled(&runtime));
+    let held = crate::recovery_authority::RecoverySlot::reserve()
+        .unwrap()
+        .retain("a kept file".into(), || Ok(()));
+    runtime.editor_recovery = Some(held.clone());
+    assert!(disabled(&runtime));
+    held.retry().unwrap();
+    assert!(!disabled(&runtime));
 }
 
 #[test]
@@ -4868,6 +4933,7 @@ fn inspector_projection_tracks_loading_conflict_and_active_diff_facts() {
             line_counts: [0; 2],
             before: Arc::from(""),
             after: Arc::from(""),
+            rows_digest: 0,
             hunks: Vec::new(),
             absent: [false; 2],
             executable: [false; 2],
@@ -6581,6 +6647,7 @@ fn diff_viewport_height_and_horizontal_survive_apply_and_realize_change() {
             line_counts: [0; 2],
             before: Arc::from(""),
             after: Arc::from(""),
+            rows_digest: 0,
             hunks: Vec::new(),
             absent: [false; 2],
             executable: [false; 2],
@@ -6709,6 +6776,7 @@ fn actual_widget_trees_stay_bounded_at_top_middle_and_end_of_100k_rows() {
             line_counts: [100_000; 2],
             before: Arc::from(""),
             after: Arc::from(""),
+            rows_digest: 0,
             hunks: Vec::new(),
             absent: [false; 2],
             executable: [false; 2],
@@ -7783,6 +7851,7 @@ fn change_navigation_realizes_far_rows_before_programmatic_scroll() {
             line_counts: [0; 2],
             before: Arc::from(""),
             after: Arc::from(""),
+            rows_digest: 0,
             hunks: Vec::new(),
             absent: [false; 2],
             executable: [false; 2],
@@ -11087,6 +11156,7 @@ fn model_with(additions: u32) -> DiffModel {
         line_counts: [0; 2],
         before: Arc::from(""),
         after: Arc::from(""),
+        rows_digest: 0,
         hunks: Vec::new(),
         absent: [false; 2],
         executable: [false; 2],

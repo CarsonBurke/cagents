@@ -207,7 +207,7 @@ impl Runtime {
             if reopen.reopens() && !self.is_draft() {
                 return Stopped {
                     guidance,
-                    primary: Some((blocked_recovery::REOPEN_LABEL, Press::Reopen, enabled)),
+                    primary: Some((reopen.reopen_label(), Press::Reopen, enabled)),
                     secondary: Some(("Close", Press::Close, !transitioning)),
                     primary_labels: &[],
                 };

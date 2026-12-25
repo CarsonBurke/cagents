@@ -515,7 +515,7 @@ impl<Message: Clone + 'static> Widget<Message, Theme, Renderer> for TextEditor<'
                         .chips
                         .iter()
                         .zip(&tree.children[1..])
-                        .zip(layout.children().skip(1))
+                        .zip(chip_layouts(layout))
                         .filter(|(_, layout)| placed(layout))
                     {
                         chip.element
@@ -574,7 +574,7 @@ impl<Message: Clone + 'static> Widget<Message, Theme, Renderer> for TextEditor<'
             .chips
             .iter()
             .zip(&tree.children[1..])
-            .zip(layout.children().skip(1))
+            .zip(chip_layouts(layout))
             .filter(|(_, layout)| placed(layout))
         {
             let interaction = chip
@@ -632,7 +632,7 @@ impl<Message: Clone + 'static> Widget<Message, Theme, Renderer> for TextEditor<'
             .chips
             .iter_mut()
             .zip(&mut tree.children[1..])
-            .zip(layout.children().skip(1))
+            .zip(chip_layouts(layout))
             .filter(|(_, layout)| placed(layout))
         {
             chip.element
@@ -651,15 +651,19 @@ impl<Message: Clone + 'static> Widget<Message, Theme, Renderer> for TextEditor<'
         viewport: &Rectangle,
         translation: Vector,
     ) -> Option<overlay::Element<'b, Message, Theme, Renderer>> {
-        let mut layouts = layout.children();
-        let editor = layouts.next().expect("the editor's layout");
         let (own, chips) = tree.children.split_at_mut(1);
         let mut overlays: Vec<_> = self
             .inner
-            .overlay(&mut own[0], editor, renderer, viewport, translation)
+            .overlay(
+                &mut own[0],
+                editor_layout(layout),
+                renderer,
+                viewport,
+                translation,
+            )
             .into_iter()
             .collect();
-        for ((chip, tree), layout) in self.chips.iter_mut().zip(chips).zip(layouts) {
+        for ((chip, tree), layout) in self.chips.iter_mut().zip(chips).zip(chip_layouts(layout)) {
             if !placed(&layout) {
                 continue;
             }
@@ -749,7 +753,7 @@ impl<Message: Clone + 'static> Widget<Message, Theme, Renderer> for TextEditor<'
             .chips
             .iter()
             .zip(&tree.children[1..])
-            .zip(layout.children().skip(1))
+            .zip(chip_layouts(layout))
             .filter(|(_, layout)| placed(layout))
             .map(|((chip, tree), layout)| {
                 chip.element.as_widget().a11y_nodes(layout, tree, pointer)
@@ -842,6 +846,9 @@ impl<Message: Clone + 'static> Widget<Message, Theme, Renderer> for TextEditor<'
                 return;
             }
         }
+        if crate::input_trace::resizes_beside(event, layout.bounds(), cursor) {
+            return;
+        }
         // An editor that became disabled while focused, such as a message
         // box whose conversation stopped taking messages, lets the focus go:
         // the native editor would go on drawing a caret where typing does
@@ -882,7 +889,7 @@ impl<Message: Clone + 'static> Widget<Message, Theme, Renderer> for TextEditor<'
             .chips
             .iter_mut()
             .zip(&mut tree.children[1..])
-            .zip(layout.children().skip(1))
+            .zip(chip_layouts(layout))
             .filter(|(_, layout)| placed(layout))
         {
             chip.element.as_widget_mut().update(
@@ -950,7 +957,19 @@ impl<Message: Clone + 'static> Widget<Message, Theme, Renderer> for TextEditor<'
 
 /// The native editor's layout, the first of the wrapper's.
 fn editor_layout(layout: Layout<'_>) -> Layout<'_> {
-    layout.children().next().expect("the editor's layout")
+    layout
+        .children()
+        .next()
+        .expect("the editor's layout")
+        .with_virtual_offset(layout.virtual_offset())
+}
+
+/// The chips' layouts, which follow the native editor's.
+fn chip_layouts(layout: Layout<'_>) -> impl Iterator<Item = Layout<'_>> {
+    layout
+        .children()
+        .skip(1)
+        .map(move |chip| chip.with_virtual_offset(layout.virtual_offset()))
 }
 
 /// Whether a chip stands over a drawn box, rather than waiting, unplaced,

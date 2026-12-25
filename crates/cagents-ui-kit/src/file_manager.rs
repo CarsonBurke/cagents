@@ -364,6 +364,7 @@ impl SystemUrlOpener {
     ) -> impl Future<Output = Result<Opened, OpenFailure>> + Send + 'static {
         let opener = self.clone();
         async move {
+            let url = mail_link(url)?;
             match opener {
                 Self::Desktop => open_system_url_tracked(url).await,
                 #[cfg(any(test, feature = "test-support"))]
@@ -393,6 +394,68 @@ impl SystemUrlOpener {
             }
         }
     }
+}
+
+/// `url` as it is handed to the desktop. A mail link keeps its address,
+/// subject and text, as they were written, and any other link is left alone.
+fn mail_link(mut url: Url) -> Result<Url, OpenFailure> {
+    if url.scheme() != "mailto" {
+        return Ok(url);
+    }
+    // All that comes before the fields, whatever the parser takes it for.
+    let address = url[..url::Position::AfterPath]
+        .strip_prefix("mailto:")
+        .and_then(percent_decoded);
+    if address.is_none_or(|address| address.contains(char::is_control)) {
+        return Err(OpenFailure {
+            message: "This mail link's address can't be read, so it wasn't opened.".into(),
+            may_have_opened: false,
+        });
+    }
+    // Split here, since `query_pairs` reads a `+` as a space.
+    let fields = url
+        .query()
+        .unwrap_or_default()
+        .split('&')
+        .filter(|field| mail_field(field))
+        .collect::<Vec<_>>()
+        .join("&");
+    if url.query().is_some_and(|query| query != fields) {
+        url.set_query((!fields.is_empty()).then_some(fields.as_str()));
+    }
+    // A mail address has no fragment.
+    url.set_fragment(None);
+    Ok(url)
+}
+
+/// Whether a mail link's `field`, a name and its value, is handed on.
+fn mail_field(field: &str) -> bool {
+    let (name, value) = field.split_once('=').unwrap_or((field, ""));
+    let (Some(name), Some(value)) = (percent_decoded(name), percent_decoded(value)) else {
+        return false;
+    };
+    let name = name.to_ascii_lowercase();
+    let lines = name == "body";
+    matches!(name.as_str(), "to" | "cc" | "bcc" | "subject" | "body")
+        // Encoded words are for headers, not links.
+        && !value.contains("=?")
+        && !value.contains(|ch: char| ch.is_control() && !(lines && matches!(ch, '\r' | '\n')))
+}
+
+/// `text` with its percent escapes read, or `None` if one is malformed or
+/// they don't spell UTF-8.
+fn percent_decoded(text: &str) -> Option<String> {
+    let mut decoded = Vec::with_capacity(text.len());
+    let mut bytes = text.bytes();
+    while let Some(byte) = bytes.next() {
+        decoded.push(if byte == b'%' {
+            let mut digit = || char::from(bytes.next()?).to_digit(16);
+            u8::try_from(digit()? * 16 + digit()?).ok()?
+        } else {
+            byte
+        });
+    }
+    String::from_utf8(decoded).ok()
 }
 
 /// Opens `path` in the file manager, if it is a folder.
@@ -481,9 +544,7 @@ impl OpenFailure {
 }
 
 pub async fn open_system_url(url: Url) -> Result<Opened, String> {
-    open_system_url_tracked(url)
-        .await
-        .map_err(OpenFailure::into_message)
+    SystemUrlOpener::Desktop.open_item(url).await
 }
 
 /// Opens `url` through `open(1)` without running anything the person did
@@ -737,6 +798,80 @@ async fn run_opener(mut opener: tokio::process::Command) -> Result<(), OpenFailu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What reaches the desktop for `link`, or `None` when it is refused.
+    async fn handed_over(link: &str) -> Option<String> {
+        let opened = std::sync::Arc::<std::sync::Mutex<Vec<Url>>>::default();
+        let result = SystemUrlOpener::Recording(std::sync::Arc::clone(&opened))
+            .open(Url::parse(link).unwrap())
+            .await;
+        let url = opened.lock().unwrap().pop();
+        assert_eq!(result.is_ok(), url.is_some(), "{link}");
+        url.map(String::from)
+    }
+
+    #[tokio::test]
+    async fn a_mail_link_keeps_its_address_subject_and_text() {
+        for (link, expected) in [
+            ("mailto:a@example.com?attach=/x", "mailto:a@example.com"),
+            ("mailto:a@example.com?%61ttach=/x", "mailto:a@example.com"),
+            (
+                "mailto:a@example.com?Attachment=/x&subject=Hi&attach=/y",
+                "mailto:a@example.com?subject=Hi",
+            ),
+            (
+                "mailto:a@example.com?subject=Hi#&attach=/x",
+                "mailto:a@example.com?subject=Hi",
+            ),
+            (
+                "mailto:a@example.com?subject=Hi%0D%0ABcc:b@example.com&cc=c@example.com",
+                "mailto:a@example.com?cc=c@example.com",
+            ),
+            (
+                "mailto:a@example.com?subject=%zz&body=a%00b",
+                "mailto:a@example.com",
+            ),
+            (
+                "mailto:a@example.com?subject=%3D%3Futf-8?q?Hi?=&body=1%3D1?",
+                "mailto:a@example.com?body=1%3D1?",
+            ),
+        ] {
+            assert_eq!(handed_over(link).await.as_deref(), Some(expected), "{link}");
+        }
+        for link in [
+            "mailto:a@example.com",
+            "mailto:a+b@example.com,c%2Bd@example.com",
+            "mailto:?to=a@example.com&CC=b@example.com&bcc=c@example.com",
+            "mailto:a@example.com?%53ubject=1+1%20%26%20C%2B%2B&body=One%0D%0ATwo%0AThree",
+        ] {
+            assert_eq!(handed_over(link).await.as_deref(), Some(link));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_mail_link_needs_a_readable_address() {
+        for link in [
+            "mailto:a@example.com%0D%0ABcc:b@example.com",
+            "mailto:a%00@example.com?subject=Hi",
+            "mailto:a%zz@example.com",
+            "mailto:a%ff@example.com",
+            "mailto:a@example.com%0",
+            "mailto://a%0Ab@example.com/",
+        ] {
+            assert_eq!(handed_over(link).await, None, "{link}");
+        }
+    }
+
+    #[tokio::test]
+    async fn other_links_are_handed_over_as_written() {
+        for link in [
+            "https://example.com/a%0Ab?attach=%zz&subject=%0D%0A+x#attach",
+            "file:///tmp/a%20b?attach=1#x",
+            "tel:5550100?attach=1",
+        ] {
+            assert_eq!(handed_over(link).await.as_deref(), Some(link));
+        }
+    }
 
     /// Stands in for the desktop portal. It takes a folder and leaves its
     /// chooser open, saying which request that is.

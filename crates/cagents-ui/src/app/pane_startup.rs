@@ -1551,6 +1551,13 @@ impl Cagents {
         let Some((url, carried)) = self.carry_device_port(url) else {
             return Task::none();
         };
+        // No browser pane shows a mail address: the desktop's mail
+        // application takes it, whatever web links open in.
+        let destination = if url.scheme() == "mailto" {
+            LinkOpenDestination::SystemDefault
+        } else {
+            destination
+        };
         let open = match destination {
             LinkOpenDestination::IntegratedBrowser => self.add_browser(url),
             LinkOpenDestination::SystemDefault => {

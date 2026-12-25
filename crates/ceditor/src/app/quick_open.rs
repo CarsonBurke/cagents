@@ -782,13 +782,12 @@ impl Editor {
         Task::batch([resume, self.focus_active_editor()])
     }
 
-    /// Closes the palette for a choice made in it, which is newer than a
-    /// step to a folder still waiting for its save and supersedes it.
+    /// Closes the palette for a choice made in it. The choice supersedes what
+    /// was asked for before it and is still on its way: a file from the file
+    /// dialog, or a step to a folder that waits for a save.
     fn leave_quick_open_for_choice(&mut self) {
         self.quick_open = None;
-        for tab in &mut self.tabs {
-            tab.leaving_for_folder = None;
-        }
+        self.selection_epoch = self.selection_epoch.wrapping_add(1);
     }
 
     fn focus_quick_open(&self) -> Task<Message> {

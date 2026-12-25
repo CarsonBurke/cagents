@@ -1662,7 +1662,9 @@ impl<'a, Message: 'a> Body<'a, Message> {
                     if !repeat {
                         shell.publish(message);
                         if matches!(key, keyboard::Key::Named(Named::Enter)) {
-                            crate::interaction::note_enter_press();
+                            // What it opens takes the keyboard, and its
+                            // repeats would break lines there.
+                            crate::interaction::note_menu_key(event);
                         }
                     }
                     shell.capture_event();

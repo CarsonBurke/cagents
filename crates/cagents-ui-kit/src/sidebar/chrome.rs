@@ -277,9 +277,6 @@ pub(super) fn icon_action<'a>(
         .into()
 }
 
-/// A "new …" command that is a row of its own, on the grid of the rows it
-/// creates.
-///
 /// The rule between the pane and the workspace, doubling as the pane's resize
 /// handle.
 ///

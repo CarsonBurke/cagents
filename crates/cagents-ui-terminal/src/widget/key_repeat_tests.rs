@@ -2,7 +2,7 @@
 //! receives them.
 use super::accessibility_tests::{Peer, renderer};
 use super::*;
-use cagents::terminal::{KeyAction, TerminalKey, ipc::ClientRequest};
+use cagents::terminal::{KeyAction, PasteOrigin, TerminalKey, ipc::ClientRequest};
 
 /// A focused widget with no shortcuts, so every key is the child's.
 fn widget(peer: &Peer) -> TerminalWidget<()> {
@@ -294,6 +294,47 @@ fn typing_returns_a_scrolled_view_to_the_prompt() {
     }
 }
 
+/// Keys typed right after a middle click wait for what it pastes, however long
+/// the program holding the selection takes to give it.
+#[test]
+fn keys_typed_after_a_middle_click_follow_its_paste() {
+    use keyboard::key::{Code, Named};
+    let mut terminal = Mounted::new();
+    let asked = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let request = std::rc::Rc::clone(&asked);
+    terminal.widget.on_clipboard_paste = Some(Box::new(move |paste| {
+        *request.borrow_mut() = Some(paste);
+    }));
+    terminal.send(Event::Mouse(mouse::Event::ButtonPressed(
+        IcedMouseButton::Middle,
+    )));
+    let Some(ClipboardPaste::Selection { input }) = asked.take() else {
+        panic!("a middle click asks for the selection");
+    };
+    terminal.send(down(
+        keyboard::Key::Named(Named::Enter),
+        Code::Enter,
+        keyboard::Modifiers::empty(),
+        false,
+    ));
+    assert_eq!(keys(&terminal.peer), [], "Enter waits for the paste");
+
+    input
+        .paste("make deploy".into(), PasteOrigin::Clipboard)
+        .unwrap();
+    let sent: Vec<_> = terminal
+        .peer
+        .fence()
+        .into_iter()
+        .filter_map(|request| match request {
+            ClientRequest::Paste { .. } => Some("paste"),
+            ClientRequest::Key { .. } => Some("key"),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(sent, ["paste", "key"]);
+}
+
 /// The copy chord is the widget's. When its Shift (or Command) comes up first,
 /// the held key repeats as the program's own chord, which for Control+C is an
 /// interrupt: the program never had the press, so it gets no repeat either.
@@ -500,6 +541,7 @@ fn command_errors_name_the_gesture_and_suppress_self_retrying_backpressure() {
         .id(Id::new("errors"))
         .model_focused(true)
         .width_settled(true)
+        .on_clipboard_paste(false, |_| panic!("no place is left for a paste"))
         .on_command_error(|command, error| (command, error));
     let mut state = WidgetState::default();
     let bounds = Rectangle::with_size(Size::new(640.0, 320.0));
@@ -588,7 +630,9 @@ fn command_errors_name_the_gesture_and_suppress_self_retrying_backpressure() {
     // 5. Paste `Full` reports Paste, not Input.
     let mut messages = Vec::new();
     let mut shell = Shell::new(&mut messages);
-    widget.paste("hello".to_owned(), &mut shell);
+    let held: Vec<_> = std::iter::from_fn(|| widget.handle.reserve_input().ok()).collect();
+    assert!(!widget.request_paste(|input| ClipboardPaste::Selection { input }, &mut shell));
+    drop(held);
     assert_eq!(
         messages,
         vec![(TerminalWidgetCommand::Paste, TerminalSendError::Full)]

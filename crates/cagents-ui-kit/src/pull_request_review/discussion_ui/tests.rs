@@ -1470,6 +1470,30 @@ fn read_discussion(state: &mut State, conversation: PullRequestConversation) {
     }));
 }
 
+/// A read that brings back the comments of the last one parses only those whose
+/// text is new.
+#[test]
+fn a_comment_is_parsed_once_for_its_text() {
+    let mut state = ready();
+    let mut conversation = pending_comment();
+    let mut other = conversation.threads[0].comments[0].clone();
+    other.id = Some("other".into());
+    conversation.threads[0].comments.push(other);
+    read_discussion(&mut state, conversation.clone());
+    let first = state.discussion.markdown.clone();
+
+    conversation.threads[0].comments[1].body = "Rename that".into();
+    read_discussion(&mut state, conversation);
+    let second = &state.discussion.markdown;
+    assert!(Arc::ptr_eq(&first["comment"], &second["comment"]));
+    assert!(!Arc::ptr_eq(&first["other"], &second["other"]));
+    let [markdown::Item::Paragraph(text)] = &*second["other"] else {
+        panic!("one paragraph");
+    };
+    let text: String = text.runs().map(|run| run.text).collect();
+    assert_eq!(text, "Rename that");
+}
+
 fn write_draft(state: &mut State, text: &str) {
     drop(
         state.update_discussion(Action::Composer(text_editor::Action::Edit(
@@ -3249,6 +3273,27 @@ fn checking_github_clears_only_the_draft_that_was_sent() {
     assert_eq!(composer.content.text(), "Why here?");
 }
 
+/// A comment's web links and mail addresses open, and no other link does.
+#[test]
+fn a_comments_mail_address_opens_as_its_web_links_do() {
+    let mut state = ready();
+    drop(state.take_effects());
+    for (link, opens) in [
+        ("https://example.com/a", true),
+        ("mailto:someone@example.com", true),
+        ("tel:5550100", false),
+        ("file:///etc/hosts", false),
+    ] {
+        drop(state.update_discussion(Action::OpenLink(link.into())));
+        let effects = state.take_effects();
+        let opened = matches!(
+            effects.as_slice(),
+            [super::super::Effect::OpenUrl(url)] if url.as_str() == link
+        );
+        assert_eq!(opened, opens, "{link}: {effects:?}");
+    }
+}
+
 /// A checkout known to be the pull request's repository, and read no further.
 struct RemoteOnly;
 
@@ -3479,4 +3524,10 @@ async fn a_comment_shown_in_two_windows_goes_out_once() {
     drop(first.update_discussion(posted));
     assert_eq!(first.discussion.comment.text(), "");
     assert_eq!(api.comments.lock().unwrap().len(), 3);
+}
+
+#[test]
+fn a_files_discussion_is_counted_in_the_words_for_its_numbers() {
+    assert_eq!(discussion_label(1, 0), "1 comment, 0 unresolved threads");
+    assert_eq!(discussion_label(3, 1), "3 comments, 1 unresolved thread");
 }

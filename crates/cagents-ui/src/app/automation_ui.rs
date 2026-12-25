@@ -334,11 +334,11 @@ impl Cagents {
         Task::batch([open, read])
     }
 
-    /// Opens `link`, clicked in a run's result: a web page, or a file by its
-    /// URL or its full path.
+    /// Opens `link`, clicked in a run's result: a web page, a mail address, or
+    /// a file by its URL or its full path.
     fn open_result_link(&mut self, link: &str) -> Task<Message> {
         if let Ok(url) = url::Url::parse(link)
-            && matches!(url.scheme(), "https" | "http" | "file")
+            && matches!(url.scheme(), "https" | "http" | "file" | "mailto")
         {
             return self.open_clicked_link(url);
         }
@@ -347,7 +347,7 @@ impl Cagents {
             return self.open_clicked_document_link_from(None, None, link);
         }
         let refusal = if url::Url::parse(path).is_ok() {
-            "Only web links and files can be opened from here.".to_owned()
+            "Only web links, mail addresses and files can be opened from here.".to_owned()
         } else {
             // A run can work in a worktree of its own, so its path read
             // against the automation's folder could open another copy.

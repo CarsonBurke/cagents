@@ -640,6 +640,19 @@ fn enter_opens_the_carets_line_in_the_editor() {
         ),
         "{opened:?}"
     );
+    // Held on, it breaks no lines in the file it opened.
+    let held = Event::Keyboard(keyboard::Event::KeyPressed {
+        key: enter(),
+        modified_key: enter(),
+        physical_key: keyboard::key::Physical::Unidentified(
+            keyboard::key::NativeCode::Unidentified,
+        ),
+        location: keyboard::Location::Standard,
+        modifiers: none,
+        text: None,
+        repeat: true,
+    });
+    assert!(crate::interaction::follows_menu_key(&held));
 
     pane.runtime.document = DocumentState::None;
     assert!(matches!(

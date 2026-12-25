@@ -4905,28 +4905,3 @@ fn a_dialog_is_named_by_its_title() {
         assert_eq!(first, next);
     }
 }
-
-/// An Enter that opened a text to type in breaks no line there while it is
-/// held, and one typed there does.
-#[test]
-fn a_held_enter_that_opened_a_text_types_nothing_there() {
-    use cosmic::iced::keyboard::{self, Key, key};
-    let enter = |repeat| {
-        let key = Key::Named(key::Named::Enter);
-        Event::Keyboard(keyboard::Event::KeyPressed {
-            key: key.clone(),
-            modified_key: key,
-            physical_key: key::Physical::Code(key::Code::Enter),
-            location: keyboard::Location::Standard,
-            modifiers: keyboard::Modifiers::empty(),
-            text: None,
-            repeat,
-        })
-    };
-    assert!(!super::repeats_enter_press(&enter(false)));
-    super::note_enter_press();
-    assert!(super::repeats_enter_press(&enter(true)));
-    assert!(super::repeats_enter_press(&enter(true)));
-    assert!(!super::repeats_enter_press(&enter(false)));
-    assert!(!super::repeats_enter_press(&enter(true)));
-}
