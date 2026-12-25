@@ -4299,3 +4299,162 @@ fn resolve_cosmic_theme_borrows_passed_cosmic_theme_without_global_lookup() {
     let resolved = resolve_cosmic_theme(&dark);
     assert!(matches!(resolved, Cow::Borrowed(ptr) if std::ptr::eq(ptr, &dark)));
 }
+
+#[test]
+fn text_editor_and_text_input_ignore_extra_modifiers_on_select_all_copy_and_cut() {
+    use keyboard::{
+        Modifiers,
+        key::{Code, Physical},
+    };
+
+    let command = Modifiers::COMMAND;
+    let other = if cfg!(target_os = "macos") {
+        Modifiers::CTRL
+    } else {
+        Modifiers::LOGO
+    };
+
+    let editor_press = |letter: &'static str, code: Code, modifiers: Modifiers| KeyPress {
+        key: keyboard::Key::Character(letter.into()),
+        modified_key: keyboard::Key::Character(letter.into()),
+        physical_key: Physical::Code(code),
+        modifiers,
+        text: None,
+        status: Status::Focused { is_hovered: false },
+        repeat: false,
+        composing: false,
+    };
+
+    for (letter, code, expected) in [
+        ("a", Code::KeyA, Binding::<()>::SelectAll),
+        ("c", Code::KeyC, Binding::Copy),
+        ("x", Code::KeyX, Binding::Cut),
+    ] {
+        assert_eq!(
+            Binding::from_key_press(editor_press(letter, code, command)),
+            Some(expected.clone()),
+        );
+        assert_eq!(
+            Binding::from_key_press(editor_press(letter, code, command | Modifiers::CAPS_LOCK)),
+            Some(expected),
+        );
+        for extra in [Modifiers::SHIFT, Modifiers::ALT, other] {
+            assert_eq!(
+                Binding::<()>::from_key_press(editor_press(letter, code, command | extra)),
+                None,
+                "editor must leave {letter} with extra modifier {extra:?} alone",
+            );
+        }
+    }
+
+    assert_eq!(
+        Binding::<()>::from_key_press(editor_press("v", Code::KeyV, command)),
+        Some(Binding::Paste),
+    );
+    assert_eq!(
+        Binding::<()>::from_key_press(editor_press("v", Code::KeyV, command | Modifiers::SHIFT)),
+        Some(Binding::Paste),
+    );
+    assert_eq!(
+        Binding::<()>::from_key_press(editor_press("v", Code::KeyV, command | Modifiers::ALT)),
+        None,
+    );
+    assert_eq!(
+        Binding::<()>::from_key_press(editor_press("v", Code::KeyV, command | other)),
+        None,
+    );
+
+    let renderer = headless_renderer();
+    let viewport = Rectangle::with_size(Size::new(300.0, 48.0));
+    let limits = layout::Limits::new(Size::ZERO, viewport.size());
+    let mut element: cosmic::Element<'_, String> =
+        cosmic::iced::widget::text_input("Field", "hello world")
+            .on_input(|value| value)
+            .into();
+    let mut tree = widget::Tree::new(element.as_widget());
+    let node = element
+        .as_widget_mut()
+        .layout(&mut tree, &renderer, &limits);
+
+    let mut clipboard = cosmic::iced::advanced::clipboard::Null;
+    let mut messages = Vec::new();
+    let mut shell = Shell::new(&mut messages);
+    element.as_widget_mut().update(
+        &mut tree,
+        &Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+        Layout::new(&node),
+        mouse::Cursor::Available(node.bounds().center()),
+        &renderer,
+        &mut clipboard,
+        &mut shell,
+        &viewport,
+    );
+
+    let mut send_chord = |letter: &'static str, code: Code, modifiers: Modifiers| {
+        messages.clear();
+        let mut shell = Shell::new(&mut messages);
+        element.as_widget_mut().update(
+            &mut tree,
+            &Event::Keyboard(keyboard::Event::ModifiersChanged(modifiers)),
+            Layout::new(&node),
+            mouse::Cursor::Unavailable,
+            &renderer,
+            &mut clipboard,
+            &mut shell,
+            &viewport,
+        );
+        let mut shell = Shell::new(&mut messages);
+        element.as_widget_mut().update(
+            &mut tree,
+            &Event::Keyboard(keyboard::Event::KeyPressed {
+                key: keyboard::Key::Character(letter.into()),
+                modified_key: keyboard::Key::Character(letter.into()),
+                physical_key: Physical::Code(code),
+                location: keyboard::Location::Standard,
+                modifiers,
+                text: None,
+                repeat: false,
+            }),
+            Layout::new(&node),
+            mouse::Cursor::Unavailable,
+            &renderer,
+            &mut clipboard,
+            &mut shell,
+            &viewport,
+        );
+        let captured = shell.is_event_captured();
+        (captured, messages.clone())
+    };
+
+    for extra in [Modifiers::SHIFT, Modifiers::ALT, other] {
+        let (captured, emitted) = send_chord("a", Code::KeyA, command | extra);
+        assert!(
+            !captured && emitted.is_empty(),
+            "text_input must not capture a with extra modifier {extra:?}",
+        );
+    }
+
+    let (captured, emitted) = send_chord("a", Code::KeyA, command);
+    assert!(captured && emitted.is_empty(), "Cmd/Ctrl+A selects all");
+    for (letter, code) in [("c", Code::KeyC), ("x", Code::KeyX)] {
+        for extra in [Modifiers::SHIFT, Modifiers::ALT, other] {
+            let (captured, emitted) = send_chord(letter, code, command | extra);
+            assert!(
+                !captured && emitted.is_empty(),
+                "text_input must not capture {letter} with extra modifier {extra:?} while text is selected",
+            );
+        }
+    }
+    let (captured, emitted) = send_chord("c", Code::KeyC, command);
+    assert!(captured && emitted.is_empty(), "Cmd/Ctrl+C copies");
+    let (captured, emitted) = send_chord("a", Code::KeyA, command | Modifiers::CAPS_LOCK);
+    assert!(
+        captured && emitted.is_empty(),
+        "Caps Lock must not disable Cmd/Ctrl+A"
+    );
+    let (captured, emitted) = send_chord("x", Code::KeyX, command);
+    assert!(
+        captured && emitted == [String::new()],
+        "Cmd/Ctrl+X cuts the selected text: {emitted:?}",
+    );
+}
