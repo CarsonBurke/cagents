@@ -17,7 +17,7 @@
 
 use crate::{
     daemon::{
-        self, HostLease, RuntimePaths,
+        self, HostLease, RuntimePaths, SUPERVISOR_NAME,
         supervision::{SERVICE, SUPERVISOR_ENV},
     },
     descriptor_frame::{FrameByteOrder, receive_json_with_fds_until, send_json_with_fds_until},
@@ -51,8 +51,6 @@ const SUPERVISE: &str = "--supervise";
 pub const SUPERVISED: &str = "--supervised";
 
 const DAEMON_NAME: &CStr = c"cagentsd";
-/// Tools find the daemon by its process name, so this has another one.
-const SUPERVISOR_NAME: &CStr = c"cagents-keeper";
 
 const FRAME_LIMIT: usize = 64 * 1024;
 const DESCRIPTOR_LIMIT: usize = 8;
