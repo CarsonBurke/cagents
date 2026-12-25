@@ -181,6 +181,8 @@ pub use draft_permissions::DraftPermissionReading;
 use draft_permissions::*;
 #[cfg(test)]
 pub(super) use kept_draft::tests as kept_draft_tests;
+#[cfg(test)]
+pub(super) use new_chat_scope_tests::add_project;
 use pull_request_labels::LabelSources;
 #[cfg(test)]
 pub(super) use test_helpers::*;

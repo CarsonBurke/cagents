@@ -100,7 +100,11 @@ impl Picture {
         let file = self.file().ok_or_else(unreadable)?;
         let bytes = file.read().map_err(|error| {
             tracing::warn!(%error, "could not read a pasted picture again");
-            unreadable()
+            match error.kind() {
+                io::ErrorKind::NotFound | io::ErrorKind::InvalidData => unreadable(),
+                // It can still be sent from its file later.
+                _ => StagingError::Failed("Could not read the pasted image.".into()),
+            }
         })?;
         Image::try_from((bytes, self.0.mime.clone())).map_err(|_| unreadable())
     }

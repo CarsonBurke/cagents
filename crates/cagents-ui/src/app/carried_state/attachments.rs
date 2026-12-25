@@ -284,7 +284,8 @@ impl Cagents {
                         draft: true,
                         things,
                         reason: owed.reason,
-                        send: owed.send,
+                        // It doesn't go without what is lost with this process.
+                        send: owed.send.filter(|_| carried == owed.sources.len()),
                         closed_at_unix_ms: closed_at,
                     };
                     store.keep(key, ATTACHMENTS, &left);

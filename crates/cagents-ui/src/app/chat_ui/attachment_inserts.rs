@@ -1683,7 +1683,9 @@ impl Cagents {
 
     /// What each chat's device hasn't received: of those shown, parked, being
     /// replaced and closed, in this order where a pane has more than one. A
-    /// chat that is a terminal now is parked and closed, and says it once.
+    /// chat that is a terminal now is parked and closed, and says it once. Not
+    /// that of the quick chat, whose message the window's next process opens
+    /// as another card.
     pub(in crate::app) fn owed_to_devices(&self) -> impl Iterator<Item = (CardId, Owed<'_>)> {
         let shown = self
             .cards
@@ -1699,7 +1701,8 @@ impl Cagents {
         let without_runtime = (chats.unsent_attachments.iter())
             .chain(&chats.kept_attachments)
             .map(|(card, unsent)| (*card, unsent.owed()));
-        shown.chain(parked).chain(without_runtime)
+        (shown.chain(parked).chain(without_runtime))
+            .filter(|(card, _)| self.quick_chat.card(*card).is_none())
     }
 
     /// Whether `card` is a terminal and what its chat's device hasn't received
@@ -1721,7 +1724,10 @@ impl Cagents {
         runtime: &CardRuntime,
     ) -> Option<&'static str> {
         match runtime {
-            CardRuntime::Chat(chat) => chat.update_blocker(|owed| self.carried.keeps(owed)),
+            CardRuntime::Chat(chat) => chat.update_blocker(|owed| {
+                // See [`Self::owed_to_devices`].
+                self.quick_chat.card(chat.target.card).is_none() && self.carried.keeps(owed)
+            }),
             other => other.restart_blocker(),
         }
     }

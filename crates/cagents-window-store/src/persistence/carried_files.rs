@@ -88,7 +88,7 @@ impl CarriedFiles {
         let name = sha256_hex(bytes);
         let len = bytes.len() as u64;
         let mut held = self.0.held()?;
-        if !(self.0.read(&name, len)).is_ok_and(|there| there == bytes) {
+        if !self.0.read(&name).is_ok_and(|there| there == bytes) {
             prepare_private_directory(&self.0.directory)?;
             secure_file::replace_private_file(&self.0.directory.join(&name), bytes)?;
         }
@@ -153,9 +153,10 @@ impl CarriedFile {
         self.0.len == 0
     }
 
-    /// What it holds. Fails if that is no longer what was put in.
+    /// What it holds. If that is no longer what was put in, this fails with
+    /// [`io::ErrorKind::InvalidData`].
     pub fn read(&self) -> io::Result<Vec<u8>> {
-        self.0.files.read(&self.0.name, self.0.len)
+        self.0.files.read(&self.0.name)
     }
 }
 
@@ -172,14 +173,13 @@ impl Shared {
             .map_err(|_| io::Error::other("the window's files are in an unknown state"))
     }
 
-    fn read(&self, name: &str, len: u64) -> io::Result<Vec<u8>> {
+    fn read(&self, name: &str) -> io::Result<Vec<u8>> {
         use std::io::Read;
 
         let path = self.directory.join(name);
-        let (file, _) = secure_file::open_owned_regular_file_readonly(&path)?;
+        let (mut file, _) = secure_file::open_owned_regular_file_readonly(&path)?;
         let mut bytes = Vec::new();
-        // No more than was put in, whatever became of the file.
-        file.take(len + 1).read_to_end(&mut bytes)?;
+        file.read_to_end(&mut bytes)?;
         if sha256_hex(&bytes) == name {
             Ok(bytes)
         } else {
@@ -190,11 +190,14 @@ impl Shared {
         }
     }
 
+    /// How long the file `name` is, if there is one.
     fn len(&self, name: &str) -> Option<u64> {
-        fs::symlink_metadata(self.directory.join(name))
-            .ok()
-            .filter(fs::Metadata::is_file)
-            .map(|file| file.len())
+        match fs::symlink_metadata(self.directory.join(name)) {
+            Ok(file) => file.is_file().then(|| file.len()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            // It may well be there, and reading it says what is wrong.
+            Err(_) => Some(0),
+        }
     }
 
     fn clean_up(&self, carried: &CarriedBarrier) -> Result<()> {
@@ -329,6 +332,16 @@ mod tests {
         // A full disk or a person can leave something else under that name.
         fs::write(window.directory().join(&name), b"a pixture").unwrap();
         assert!(found.read().is_err());
+        next.keep(b"a picture").unwrap();
+        assert_eq!(found.read().unwrap(), b"a picture");
+        drop((found, next));
+
+        // It may have been cut short before this process saw it.
+        fs::write(window.directory().join(&name), b"a pi").unwrap();
+        let next = window.files();
+        let found = next.find(&name).unwrap();
+        let error = found.read().unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
         next.keep(b"a picture").unwrap();
         assert_eq!(found.read().unwrap(), b"a picture");
     }

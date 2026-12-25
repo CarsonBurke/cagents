@@ -1,9 +1,9 @@
 use super::*;
 use crate::agent::Provider;
 use chat_ui::{
-    Action,
+    Action, add_project,
     kept_draft_tests::{close, saved},
-    tests::{attach_start, chat_runtime, live_chat, live_chat_for_provider, write},
+    tests::{attach_start, chat_runtime, live_chat, live_chat_in, write},
 };
 use chats::tests::{Window, open_panes, replaced};
 use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
@@ -19,6 +19,12 @@ fn offered(app: &Cagents, card: CardId) -> Vec<String> {
             Source::Files(files) => files[0].display().to_string(),
         })
         .collect()
+}
+
+/// How the message that waits for what is offered goes with it.
+fn waits(app: &Cagents) -> Option<PromptMode> {
+    let (_, owed) = app.owed_to_devices().next().unwrap();
+    owed.send
 }
 
 fn files() -> Source {
@@ -92,10 +98,12 @@ fn what_a_device_has_not_received_is_offered_after_a_kill() {
 /// does.
 #[test]
 fn what_a_device_has_not_received_is_in_one_pane_as_it_moves() {
+    let project = tempfile::tempdir().unwrap();
     for reopened in [false, true] {
         let mut window = Window::new();
         let mut app = window.open();
-        let from = live_chat_for_provider(&mut app, Provider::Claude, Some("a thread"));
+        let thread = Some("a thread");
+        let from = live_chat_in(&mut app, Provider::Claude, project.path(), thread);
         let on_disk = picture(&app, "a picture");
         app.owe_device_for_test(from, vec![on_disk], false);
         window.save(&mut app);
@@ -161,10 +169,6 @@ fn what_was_on_its_way_to_a_device_is_offered_after_a_kill() {
     let target = chat_runtime(&app, card).target;
     drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Send))));
     window.save(&mut app);
-    let waits = |app: &Cagents| {
-        let (_, owed) = app.owed_to_devices().next().unwrap();
-        owed.send
-    };
     assert_eq!(waits(&app), Some(PromptMode::Send));
     window = window.killed(&mut app);
     let mut app = window.open();
@@ -179,6 +183,43 @@ fn what_was_on_its_way_to_a_device_is_offered_after_a_kill() {
     assert_eq!(app.unsent_in_pane(card).text, "Never mind");
     assert_eq!(offered(&app, card), ["a picture"]);
     assert_eq!(waits(&app), None);
+}
+
+#[test]
+fn a_message_does_not_go_without_a_picture_that_was_lost() {
+    let mut window = Window::new();
+    let mut app = window.open();
+    let card = live_chat(&mut app, Some("a thread"));
+    write(&mut app, card, "Compare these");
+    let on_disk = picture(&app, "a picture");
+    let in_memory = Source::Image(Picture::for_test(b"another", None));
+    app.owe_device_for_test(card, vec![on_disk, in_memory], true);
+    let target = chat_runtime(&app, card).target;
+    drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Send))));
+    window.save(&mut app);
+    assert_eq!(waits(&app), Some(PromptMode::Send));
+    let next = window.killed(&mut app);
+    let opened = next.open();
+    assert_eq!(offered(&opened, card), ["a picture"]);
+    assert_eq!(opened.unsent_in_pane(card).text, "Compare these");
+    assert_eq!(waits(&opened), None);
+}
+
+/// The window's next process opens its message as another card, which wouldn't
+/// be offered it.
+#[test]
+fn an_update_waits_for_what_a_device_has_not_received_from_the_quick_chat() {
+    let window = Window::new();
+    let mut app = window.open();
+    let _ = add_project(&mut app, "acme-api", "/workspace/acme-api");
+    drop(app.open_quick_chat());
+    let card = app.quick_chat.shown_card().expect("the box is open");
+    assert_eq!(app.pane_update_blocker(&app.cards[&card]), None);
+    let on_disk = picture(&app, "a picture");
+    app.owe_device_for_test(card, vec![on_disk], false);
+    let next = window.killed(&mut app);
+    assert!(next.carried_cards(ATTACHMENTS).is_empty());
+    assert!(app.pane_update_blocker(&app.cards[&card]).is_some());
 }
 
 /// Whether the window's store knows the chat, and that it was closed, or not.
