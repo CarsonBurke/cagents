@@ -4,6 +4,7 @@
 
 use std::{
     fs,
+    io::Read as _,
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
@@ -41,7 +42,12 @@ impl Computer {
 
     /// A service on what is in `directory`, whose standard input stays open.
     fn start_in(&self, directory: &Path) -> Service {
-        let child = Command::new(env!("CARGO_BIN_EXE_cagentsd"))
+        Service(self.starting_in(directory).spawn().unwrap())
+    }
+
+    fn starting_in(&self, directory: &Path) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_cagentsd"));
+        command
             .arg("--start-in")
             .arg(directory)
             .env_clear()
@@ -56,10 +62,8 @@ impl Computer {
             .env("XDG_RUNTIME_DIR", self.path("run"))
             .current_dir(self.root.path())
             .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .spawn()
-            .unwrap();
-        Service(child)
+            .stdout(Stdio::null());
+        command
     }
 
     fn assert_untouched(&self) {
@@ -145,4 +149,24 @@ fn a_start_on_copies_refuses_what_is_saved_here() {
     let mut service = computer.start_in(&computer.path("copies"));
     assert_eq!(service.ended().code(), Some(1));
     assert!(fs::read_dir(&saved).unwrap().next().is_none());
+}
+
+#[test]
+fn a_start_on_copies_names_what_it_cannot_open() {
+    let computer = Computer::new();
+    let copies = computer.path("copies");
+    // The ordinary start would put an empty store in its place.
+    let schedules = copies.join("data/schedules.sqlite3");
+    let garbage = "no database ".repeat(1000);
+    fs::write(&schedules, &garbage).unwrap();
+    fs::set_permissions(&schedules, fs::Permissions::from_mode(0o600)).unwrap();
+    let mut command = computer.starting_in(&copies);
+    let mut service = Service(command.stderr(Stdio::piped()).spawn().unwrap());
+    assert_eq!(service.ended().code(), Some(1));
+    let mut said = String::new();
+    let mut errors = service.0.stderr.take().unwrap();
+    errors.read_to_string(&mut said).unwrap();
+    assert!(said.contains("schedules.sqlite3 can't be opened"), "{said}");
+    assert_eq!(fs::read_to_string(&schedules).unwrap(), garbage);
+    computer.assert_untouched();
 }
