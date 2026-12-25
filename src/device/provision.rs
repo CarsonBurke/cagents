@@ -104,7 +104,7 @@ enum Daemon<Build> {
     Unknown(String),
 }
 
-/// Why this computer can't install cagents on a device.
+/// Why this computer can't install or update cagents on a device.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Blocked {
     pub reason: String,
@@ -125,6 +125,19 @@ impl std::fmt::Display for Blocked {
 
 impl std::error::Error for Blocked {}
 
+impl From<&io::Error> for Blocked {
+    fn from(error: &io::Error) -> Self {
+        error
+            .get_ref()
+            .and_then(|error| error.downcast_ref::<Self>())
+            .cloned()
+            .unwrap_or_else(|| Self {
+                reason: error.to_string(),
+                command: None,
+            })
+    }
+}
+
 /// What [`update`] would do, found the same way and without changing the
 /// device.
 #[derive(Debug, PartialEq, Eq)]
@@ -134,11 +147,14 @@ pub enum Check {
     /// from here replaces unless `blocked` says why it can't.
     Older {
         version: String,
-        blocked: Option<String>,
+        blocked: Option<Blocked>,
     },
     /// It has an older cagents; its daemon, if it answered, speaks `protocol`.
+    /// An update from here replaces it unless `blocked` says what to run there
+    /// instead.
     Update {
         protocol: Option<u16>,
+        blocked: Option<Blocked>,
     },
     /// Its live daemon must be stopped before updating.
     UpdateWhenStopped {
@@ -187,13 +203,19 @@ pub fn check(device: &Device) -> io::Result<(Check, Option<String>)> {
             Err(error) => (
                 Check::Older {
                     version: version.to_owned(),
-                    blocked: Some(error.to_string()),
+                    blocked: Some(Blocked::from(&error)),
                 },
                 None,
             ),
         });
     }
-    if let Some(refused) = install_refused(&remote, &planned) {
+    let protocol = match daemon {
+        Daemon::Speaks(protocol) => Some(protocol),
+        _ => remote.protocol,
+    };
+    if let Some(refused) = install_refused(&remote, &planned)
+        .or_else(|| update_needs_installer(&remote, protocol, &planned))
+    {
         return Ok((refused, None));
     }
     let plan = planned?;
@@ -202,10 +224,8 @@ pub fn check(device: &Device) -> io::Result<(Check, Option<String>)> {
         Action::Install { upgrade: false, .. } => Check::Install { blocked: None },
         Action::Install { .. } | Action::Upgrade { .. } | Action::MacRelease { .. } => {
             Check::Update {
-                protocol: match daemon {
-                    Daemon::Speaks(protocol) => Some(protocol),
-                    _ => remote.protocol,
-                },
+                protocol,
+                blocked: None,
             }
         }
         Action::MacInstaller => unreachable!("Installer requirement was reported by verification"),
@@ -225,15 +245,21 @@ fn install_refused(remote: &Remote, planned: &io::Result<Plan>) -> Option<Check>
     {
         return None;
     }
-    let blocked = error
-        .get_ref()
-        .and_then(|error| error.downcast_ref::<Blocked>())
-        .cloned()
-        .unwrap_or_else(|| Blocked {
-            reason: error.to_string(),
-            command: None,
-        });
     Some(Check::Install {
+        blocked: Some(error.into()),
+    })
+}
+
+/// What an older device needs instead of an update from here when there is a
+/// command to run on it, as on a Mac that needs its own installer first.
+fn update_needs_installer(
+    remote: &Remote,
+    protocol: Option<u16>,
+    planned: &io::Result<Plan>,
+) -> Option<Check> {
+    let blocked = Blocked::from(planned.as_ref().err()?);
+    (remote.resolved.is_some() && blocked.command.is_some()).then_some(Check::Update {
+        protocol,
         blocked: Some(blocked),
     })
 }
@@ -394,7 +420,7 @@ fn verify_mac_release(
             io::ErrorKind::Unsupported,
             Blocked {
                 reason: format!(
-                    "Install cagents {version} on {} with the macOS installer before reconnecting. Run this on the Mac:",
+                    "Install cagents {version} on {} with the macOS installer. Run this on the Mac:",
                     device.name
                 ),
                 command: Some(crate::update::installer_command(Some(&version))),
