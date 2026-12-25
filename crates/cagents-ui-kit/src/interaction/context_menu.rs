@@ -2517,6 +2517,7 @@ mod tests {
         for in_popover in [false, true] {
             let view = || -> Element<'_, Told> {
                 let menu = context_menu(
+                    (),
                     cosmic::iced::widget::Space::new().width(100).height(100),
                     widget::menu::items(
                         &std::collections::HashMap::new(),
