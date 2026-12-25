@@ -165,7 +165,7 @@ fn missing_registration_at(common_dir: &Path, destination: &Path) -> Option<Remo
 /// worktree had checked out; Git refuses checking a branch out twice, so its
 /// worktree cannot be live elsewhere on that branch. A worktree removed any
 /// other way is found gone once it is asked for again; see
-/// [`release_vanished_worktree_creations`].
+/// `release_vanished_worktree_creations`.
 ///
 /// Every matching creation is attempted; the failures are returned.
 pub fn release_deleted_worktree_creations<S: WorktreeOperationStore>(
