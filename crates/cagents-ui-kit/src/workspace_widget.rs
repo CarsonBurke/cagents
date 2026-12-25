@@ -1684,6 +1684,118 @@ pub fn focus_if_unheld_or<Message: Clone + Send + 'static>(
     })
 }
 
+/// What [`leave_focused_container`] does when keyboard focus is inside one of
+/// its closing containers.
+#[derive(Clone, Debug)]
+pub enum ContainerExit<Message> {
+    /// Focus `target` directly in the same frame, without changing which pane
+    /// is focused in the workspace.
+    Focus(widget::Id),
+    /// Emit `message` so the application can focus the pane and hand it the
+    /// keyboard.
+    Notify(Message),
+}
+
+/// Moves keyboard focus out of whichever closing container in `containers`
+/// currently holds it, leaving focus alone when another control in the window
+/// holds it.
+///
+/// Each entry pairs a container's [`widget::Id`] with what to do when a
+/// focusable descendant inside it holds the keyboard: either focus another
+/// control directly, or report a message to the application. When no widget in
+/// the window holds focus (for example, after clicking a toolbar button blurred
+/// a text field inside the closing container) and `unheld_fallback` is mounted,
+/// focus moves to `unheld_fallback`.
+pub fn leave_focused_container<Message: Clone + Send + 'static>(
+    containers: Vec<(widget::Id, ContainerExit<Message>)>,
+    unheld_fallback: Option<widget::Id>,
+) -> Task<Message> {
+    use cosmic::iced::advanced::widget::operation::{self, Outcome, focusable};
+    use cosmic::iced::core::id::IdEq;
+
+    if containers.is_empty() {
+        return Task::none();
+    }
+
+    struct Probe<Message> {
+        containers: Vec<(widget::Id, ContainerExit<Message>)>,
+        unheld_fallback: Option<widget::Id>,
+        entering: Option<usize>,
+        within: Option<usize>,
+        found: Option<usize>,
+        any_focused: bool,
+        fallback_mounted: bool,
+    }
+
+    impl<Message: Clone + Send + 'static> Operation<Message> for Probe<Message> {
+        fn container(&mut self, id: Option<&widget::Id>, _bounds: Rectangle) {
+            self.entering = id.filter(|_| self.within.is_none()).and_then(|id| {
+                self.containers
+                    .iter()
+                    .position(|(container, _)| IdEq::eq(&id.0, &container.0))
+            });
+        }
+
+        fn focusable(
+            &mut self,
+            id: Option<&widget::Id>,
+            _bounds: Rectangle,
+            state: &mut dyn operation::Focusable,
+        ) {
+            if let Some(fallback) = &self.unheld_fallback
+                && id.is_some_and(|id| IdEq::eq(&id.0, &fallback.0))
+            {
+                self.fallback_mounted = true;
+            }
+            if state.is_focused() {
+                self.any_focused = true;
+                if self.found.is_none()
+                    && let Some(index) = self.within
+                {
+                    self.found = Some(index);
+                }
+            }
+        }
+
+        fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation<Message>)) {
+            let entered = self.entering.take();
+            if entered.is_some() {
+                self.within = entered;
+            }
+            operate(self);
+            if entered.is_some() {
+                self.within = None;
+            }
+        }
+
+        fn finish(&self) -> Outcome<Message> {
+            match self.found.map(|index| &self.containers[index].1) {
+                Some(ContainerExit::Focus(target)) => {
+                    Outcome::Chain(Box::new(focusable::focus(target.clone())))
+                }
+                Some(ContainerExit::Notify(message)) => Outcome::Some(message.clone()),
+                None if !self.any_focused && self.fallback_mounted => self
+                    .unheld_fallback
+                    .as_ref()
+                    .map_or(Outcome::None, |target| {
+                        Outcome::Chain(Box::new(focusable::focus(target.clone())))
+                    }),
+                None => Outcome::None,
+            }
+        }
+    }
+
+    cosmic::iced::advanced::widget::operate(Probe {
+        containers,
+        unheld_fallback,
+        entering: None,
+        within: None,
+        found: None,
+        any_focused: false,
+        fallback_mounted: false,
+    })
+}
+
 pub fn focus_handoff<Message, F>(
     handoff: FocusHandoff,
     toolbar_focus_id: widget::Id,

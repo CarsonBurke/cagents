@@ -958,7 +958,7 @@ impl Cagents {
 
     /// The control of `card` that takes the keyboard when the pane is given it
     /// other than by the pointer.
-    fn pane_control_for_keys(&self, card: CardId) -> widget::Id {
+    pub(super) fn pane_control_for_keys(&self, card: CardId) -> widget::Id {
         self.candidates_row_for_keys(card)
             .unwrap_or_else(|| self.card_keyboard_focus(card))
     }
