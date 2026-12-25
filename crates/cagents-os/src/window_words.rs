@@ -378,6 +378,16 @@ impl Inherited {
             tried,
         }
     }
+
+    /// Lets the program this process becomes with `command` take it instead.
+    pub fn hand_on(self, command: &mut std::process::Command) {
+        if let Some(tried) = self.tried {
+            command.env(TRIED, tried.to_string());
+        }
+        if self.wayland.is_some() || self.words.is_some() {
+            pass(command, self.wayland, self.words.map(OwnedFd::from));
+        }
+    }
 }
 
 /// The two numbers of [`VARIABLE`], each of which may be missing.
@@ -427,19 +437,26 @@ unsafe fn owned(number: RawFd) -> OwnedFd {
 /// drop it then: as long as it lives the other end doesn't hear the program's
 /// end.
 pub fn inherit(command: &mut std::process::Command, words: UnixStream) {
-    use std::os::unix::process::CommandExt as _;
+    pass(command, None, Some(words.into()));
+}
 
-    let words = OwnedFd::from(words).into_raw_fd();
-    command.env(VARIABLE, format!(",{words}"));
-    // SAFETY: the hook only calls fcntl. The descriptor belongs to `command`
-    // from here on, which closes it when it is dropped.
-    let owned = unsafe { OwnedFd::from_raw_fd(words) };
+fn pass(command: &mut std::process::Command, wayland: Option<OwnedFd>, words: Option<OwnedFd>) {
+    use std::os::{fd::AsRawFd as _, unix::process::CommandExt as _};
+
+    let number = |fd: &Option<OwnedFd>| {
+        fd.as_ref()
+            .map_or_else(String::new, |fd| fd.as_raw_fd().to_string())
+    };
+    command.env(VARIABLE, format!("{},{}", number(&wayland), number(&words)));
+    let owned = [wayland, words];
+    // SAFETY: the hook only calls fcntl. The descriptors belong to `command`
+    // from here on, which closes them when it is dropped.
     unsafe {
         command.pre_exec(move || {
-            use std::os::fd::AsRawFd as _;
-
-            if libc::fcntl(owned.as_raw_fd(), libc::F_SETFD, 0) == -1 {
-                return Err(io::Error::last_os_error());
+            for fd in owned.iter().flatten() {
+                if libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, 0) == -1 {
+                    return Err(io::Error::last_os_error());
+                }
             }
             Ok(())
         });
@@ -695,6 +712,28 @@ mod tests {
         let file = std::fs::File::open("/dev/null").unwrap();
         assert!(!is_stream_socket(file.as_raw_fd()));
         assert!(!is_stream_socket(RawFd::MAX));
+    }
+
+    #[test]
+    fn a_program_hands_on_what_it_got() {
+        let (display, _compositor) = pair().unwrap();
+        let (words, _host) = pair().unwrap();
+        let mut command = std::process::Command::new("/bin/sh");
+        command.args([
+            "-c",
+            &format!(
+                "IFS=,; for fd in ${VARIABLE}; do test -e /dev/fd/$fd && printf 'open '; done; \
+                 printf %s \"${TRIED}\""
+            ),
+        ]);
+        Inherited {
+            wayland: Some(display.into()),
+            words: Some(words),
+            tried: Some(7),
+        }
+        .hand_on(&mut command);
+        let output = command.output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&output.stdout), "open open 7");
     }
 
     #[test]

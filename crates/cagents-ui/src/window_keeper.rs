@@ -26,7 +26,7 @@ static BEHIND: AtomicBool = AtomicBool::new(false);
 pub fn become_keeper(arguments: &[String]) {
     let is_set = |name| env::var_os(name).is_some_and(|value| !value.is_empty());
     let wanted = env::var_os(WANTED).is_some_and(|value| value == "1");
-    if !wanted || is_behind() || is_set(REFUSED) {
+    if !wanted || is_set(REFUSED) {
         return;
     }
     // Somebody else's connection can't be made again after a failure.

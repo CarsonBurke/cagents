@@ -7,6 +7,7 @@ use cagents::instance::{
     STARTUP_ERROR_MODE as STARTUP_ERROR, STARTUP_UPDATE_MODE as STARTUP_UPDATE,
     STARTUP_WAIT_MODE as STARTUP_WAIT,
 };
+use cagents::window_words::Inherited;
 use cagents_ui_kit::design::space;
 use cosmic::{Core, app::cosmic::Cosmic, iced};
 
@@ -183,6 +184,8 @@ pub(crate) fn main_with_before_start(
     before_start: impl FnOnce() -> Result<(), Box<dyn std::error::Error>>,
 ) -> std::process::ExitCode {
     // SAFETY: first statements of main, before any thread exists.
+    let inherited = unsafe { Inherited::take() };
+    // SAFETY: as above.
     unsafe {
         cagents::account::detach_inherited_selections();
         cagents::agent::detach_session_environment();
@@ -257,6 +260,10 @@ pub(crate) fn main_with_before_start(
         Ok(None) => return std::process::ExitCode::SUCCESS,
         Err(error) => return report(Err(error)),
     };
+    #[cfg(target_os = "linux")]
+    if inherited.wayland.is_none() && inherited.words.is_none() {
+        cagents_ui::window_keeper::become_keeper(&arguments);
+    }
     #[cfg(target_os = "macos")]
     if let Err(error) = cagents::instance::connect_ui_launcher() {
         return report(Err(error.into()));
@@ -312,7 +319,7 @@ pub(crate) fn main_with_before_start(
         std::thread::spawn(ask);
     }
     let caller_reports_startup_failure = options.caller_reports_startup_failure;
-    let result = run(options, false);
+    let result = run(options, inherited, false);
     drop(send_diagnostics);
     // Whatever ended startup explains itself from here; the wait is over.
     cagents::instance::dismiss_startup_wait_notice();
@@ -745,11 +752,15 @@ fn probe_first_frame() -> Result<(), Box<dyn std::error::Error>> {
         std::process::exit(i32::from(written.is_err()));
     });
     let options = parse(&[])?.expect("default window options");
-    run(options, true)?;
+    run(options, Inherited::default(), true)?;
     Err("UI exited before presenting its first frame".into())
 }
 
-fn run(options: Options<'_>, first_frame_probe: bool) -> Result<(), Box<dyn std::error::Error>> {
+fn run(
+    options: Options<'_>,
+    inherited: Inherited,
+    first_frame_probe: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
     let Options {
         new_window,
         slot,
@@ -791,7 +802,12 @@ fn run(options: Options<'_>, first_frame_probe: bool) -> Result<(), Box<dyn std:
         // Preserve the original window arguments and any inherited pipe.
         let mut command = std::process::Command::new(executable);
         command.args(std::env::args_os().skip(1));
+        inherited.hand_on(&mut command);
         return Err(command.exec().into());
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(display) = inherited.wayland {
+        cagents_ui::window_keeper::draw_behind(display);
     }
     // An application opened from the Dock may hold 256 descriptors, and a
     // process may watch only a twelfth as many directories, which is less than
