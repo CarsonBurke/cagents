@@ -7,7 +7,7 @@ use crate::chat::runtime::{
 };
 use crate::daemon::owned_children::DetachedWork;
 use crate::host::agent_execution::continuation::{self, Turn};
-use crate::host::model::{ActorCensus, NativeActorEvent};
+use crate::host::model::{ActorCensus, ActorMutationError, NativeActorEvent};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{Condvar, Mutex},

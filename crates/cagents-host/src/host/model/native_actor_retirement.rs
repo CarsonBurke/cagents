@@ -444,6 +444,22 @@ fn validate_actor_source(
     Ok(())
 }
 
+/// Separates an actor-local guard or validation refusal from a SQLite storage
+/// failure so reconciliation can isolate one bad row without swallowing
+/// database-wide write or I/O errors.
+pub(in crate::host) enum ActorMutationError {
+    ActorLocal(String),
+    Storage(String),
+}
+
+impl ActorMutationError {
+    pub(in crate::host) fn into_message(self) -> String {
+        match self {
+            Self::ActorLocal(error) | Self::Storage(error) => error,
+        }
+    }
+}
+
 impl Registry {
     /// Remove only the private census entry of a helper that the original
     /// waiter proved reaped without installation. Any installed, journaled,
@@ -453,11 +469,20 @@ impl Registry {
         identity: &chat::runtime::ActorIdentity,
         source: &chat::Session,
     ) -> Result<(), String> {
+        self.forget_uninstalled_native_actor_checked(identity, source)
+            .map_err(ActorMutationError::into_message)
+    }
+
+    pub(in crate::host) fn forget_uninstalled_native_actor_checked(
+        &mut self,
+        identity: &chat::runtime::ActorIdentity,
+        source: &chat::Session,
+    ) -> Result<(), ActorMutationError> {
         let actor = identity.instance.to_string();
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| ActorMutationError::Storage(error.to_string()))?;
         let encoded: Option<String> = tx
             .query_row(
                 "SELECT ownership FROM native_actor_ownerships WHERE actor=?1",
@@ -465,19 +490,23 @@ impl Registry {
                 |row| row.get(0),
             )
             .optional()
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| ActorMutationError::Storage(error.to_string()))?;
         if let Some(encoded) = encoded {
             if encoded.len() > MAX_RECEIPT_BYTES {
-                return Err("Stored actor census exceeds its metadata bound".into());
+                return Err(ActorMutationError::ActorLocal(
+                    "Stored actor census exceeds its metadata bound".into(),
+                ));
             }
-            let entry: NativeActorOwnership =
-                serde_json::from_str(&encoded).map_err(|error| error.to_string())?;
+            let entry: NativeActorOwnership = serde_json::from_str(&encoded)
+                .map_err(|error| ActorMutationError::ActorLocal(error.to_string()))?;
             if entry.actor != identity.instance
                 || !entry.owner.same_holder(&identity.record)
                 || !entry.source.names_same_chat(source)
                 || !entry.is_pending()
             {
-                return Err("A different or installed actor holds this census entry".into());
+                return Err(ActorMutationError::ActorLocal(
+                    "A different or installed actor holds this census entry".into(),
+                ));
             }
             let removed = tx
                 .execute(
@@ -487,12 +516,15 @@ impl Registry {
                  AND NOT EXISTS(SELECT 1 FROM console_relaunches WHERE actor=?1)",
                     [&actor],
                 )
-                .map_err(|error| error.to_string())?;
+                .map_err(|error| ActorMutationError::Storage(error.to_string()))?;
             if removed != 1 {
-                return Err("A durable outcome still needs its exact actor census entry".into());
+                return Err(ActorMutationError::ActorLocal(
+                    "A durable outcome still needs its exact actor census entry".into(),
+                ));
             }
         }
-        tx.commit().map_err(|error| error.to_string())
+        tx.commit()
+            .map_err(|error| ActorMutationError::Storage(error.to_string()))
     }
 
     /// Publish after authenticating installation/adoption and before exposing
@@ -866,6 +898,18 @@ impl Registry {
         scope: Result<&LaunchAccountScope, &str>,
         confirmed_session: Option<&str>,
     ) -> Result<(), String> {
+        self.commit_native_actor_retirement_checked(actor, owner, source, scope, confirmed_session)
+            .map_err(ActorMutationError::into_message)
+    }
+
+    pub(in crate::host) fn commit_native_actor_retirement_checked(
+        &mut self,
+        actor: Uuid,
+        owner: &Record,
+        source: &chat::Session,
+        scope: Result<&LaunchAccountScope, &str>,
+        confirmed_session: Option<&str>,
+    ) -> Result<(), ActorMutationError> {
         let scope = scope
             .cloned()
             .map_err(|reason| reason.chars().take(4096).collect::<String>());
@@ -884,7 +928,7 @@ impl Registry {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| ActorMutationError::Storage(e.to_string()))?;
         let known: Option<String> = tx
             .query_row(
                 "SELECT ownership FROM native_actor_ownerships WHERE actor=?1",
@@ -892,28 +936,36 @@ impl Registry {
                 |row| row.get(0),
             )
             .optional()
-            .map_err(|e| e.to_string())?;
-        let known =
-            known.ok_or("The retiring actor has no authenticated durable census registration")?;
+            .map_err(|e| ActorMutationError::Storage(e.to_string()))?;
+        let known = known.ok_or_else(|| {
+            ActorMutationError::ActorLocal(
+                "The retiring actor has no authenticated durable census registration".into(),
+            )
+        })?;
         if known.len() > MAX_RECEIPT_BYTES {
-            return Err("Stored actor census exceeds its metadata bound".into());
+            return Err(ActorMutationError::ActorLocal(
+                "Stored actor census exceeds its metadata bound".into(),
+            ));
         }
-        let known: NativeActorOwnership =
-            serde_json::from_str(&known).map_err(|e| e.to_string())?;
+        let known: NativeActorOwnership = serde_json::from_str(&known)
+            .map_err(|e| ActorMutationError::ActorLocal(e.to_string()))?;
         receipt.phase = known.phase;
-        receipt.validate()?;
-        let encoded = serde_json::to_string(&receipt).map_err(|e| e.to_string())?;
+        receipt.validate().map_err(ActorMutationError::ActorLocal)?;
+        let encoded = serde_json::to_string(&receipt)
+            .map_err(|e| ActorMutationError::ActorLocal(e.to_string()))?;
         if encoded.len() > MAX_RECEIPT_BYTES {
-            return Err("Retained actor retirement exceeds its metadata bound".into());
+            return Err(ActorMutationError::ActorLocal(
+                "Retained actor retirement exceeds its metadata bound".into(),
+            ));
         }
         if known.actor != actor
             || !known.owner.same_holder(owner)
             || !compatible_source(&known.source, source)
             || !same_scope(&known.scope, &receipt.scope)
         {
-            return Err(
+            return Err(ActorMutationError::ActorLocal(
                 "The retirement proof changed its registered helper or physical account".into(),
-            );
+            ));
         }
         let existing: Option<String> = tx
             .query_row(
@@ -922,19 +974,19 @@ impl Registry {
                 |row| row.get(0),
             )
             .optional()
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| ActorMutationError::Storage(e.to_string()))?;
         if let Some(existing) = existing {
             if existing != encoded {
-                return Err(
+                return Err(ActorMutationError::ActorLocal(
                     "Retained actor retirement changed an already committed exact proof".into(),
-                );
+                ));
             }
         } else {
             tx.execute(
                 "INSERT INTO native_actor_retirements(actor,receipt) VALUES (?1,?2)",
                 params![actor.to_string(), encoded],
             )
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| ActorMutationError::Storage(e.to_string()))?;
         }
         // Exact provider retirement also ends a pending view replacement.
         // Its console intent must never revive an explicitly closed agent.
@@ -942,8 +994,9 @@ impl Registry {
             "DELETE FROM console_relaunches WHERE actor=?1",
             [actor.to_string()],
         )
-        .map_err(|e| e.to_string())?;
-        tx.commit().map_err(|e| e.to_string())
+        .map_err(|e| ActorMutationError::Storage(e.to_string()))?;
+        tx.commit()
+            .map_err(|e| ActorMutationError::Storage(e.to_string()))
     }
 
     /// Evidence for this exact actor only. The caller still needs a mutation

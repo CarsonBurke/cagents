@@ -1741,33 +1741,52 @@ pub(super) fn start_execution(
 /// no launch authority. Recovery authenticates the complete issued descriptor
 /// with the holder before attaching, and never falls back to recipe execution.
 pub(super) fn has_native_owner(session: &Session) -> Result<bool, ProtocolError> {
-    if !matches!(session.launch.provider, Provider::Codex | Provider::Claude) {
+    let provider = session.launch.provider;
+    if provider != Provider::Codex && !chat::runtime::supports_retained_json_lines(provider) {
         return Ok(false);
     }
     use crate::daemon::holder_registry::{self as registry, Kind};
     let directory = registry::directory(Kind::Native).map_err(retryable_unavailable)?;
     let socket = registry::socket(&directory, session.id);
-    if session.launch.provider == Provider::Codex {
-        let record = registry::execution_record(&socket).map_err(|failure| {
-            retryable_unavailable(format!("Cannot read holder record: {failure}"))
+    let record = registry::execution_record(&socket).map_err(|failure| {
+        retryable_unavailable(format!("Cannot read holder record: {failure}"))
+    })?;
+    let Some(record) = record else {
+        return Ok(false);
+    };
+    if record.kind == Kind::Native
+        && (record.application == crate::instance::APPLICATION_ID
+            || registry::production_role_pair(
+                &record.application,
+                crate::instance::APPLICATION_ID,
+            ))
+    {
+        let boot = crate::daemon::read_boot_id().map_err(|error| {
+            retryable_unavailable(format!("Cannot read kernel boot: {error}"))
         })?;
-        if let Some(record) = record {
-            let boot = crate::daemon::read_boot_id().map_err(|error| {
-                retryable_unavailable(format!("Cannot read kernel boot: {error}"))
-            })?;
-            if !record.boot.as_str().is_empty() && record.boot != boot
-                || chat::runtime::codex_execution_abandoned(&record.holder, &record.root)
-                    .map_err(retryable_unavailable)?
-            {
-                return Ok(false);
-            }
+        let recorded = record.boot.as_str();
+        if !recorded.is_empty()
+            && recorded.len() <= 128
+            && recorded == recorded.trim()
+            && record.boot != boot
+        {
+            return Ok(false);
         }
     }
-    registry::recovery_candidate(&socket, Kind::Native)
+    let Some(record) = registry::recovery_candidate(&socket, Kind::Native)
         // Unsupported retained protocols still own this allocation. Discovery
         // fences launch; only authenticated recovery may interpret its version.
-        .map(|record| record.is_some())
-        .map_err(retryable_unavailable)
+        .map_err(retryable_unavailable)?
+    else {
+        return Ok(false);
+    };
+    let abandoned = if provider == Provider::Codex {
+        chat::runtime::codex_execution_abandoned(&record.holder, &record.root)
+    } else {
+        chat::runtime::retained_actor_abandoned(&record.holder, &record.root)
+    }
+    .map_err(retryable_unavailable)?;
+    Ok(!abandoned)
 }
 
 /// Whether `session`'s complete proof names a kernel boot other than this one,
