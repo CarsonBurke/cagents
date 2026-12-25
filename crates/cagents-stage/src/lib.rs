@@ -145,6 +145,10 @@ pub struct Stager<'a> {
     pub feed: &'a Feed,
     /// Without the window and its parts, for a computer without a screen.
     pub base_only: bool,
+    /// A version to get ready before others, also one that is not offered to
+    /// everybody yet. Nobody asked to run it, so one that did not work here
+    /// stays refused.
+    pub first: Option<&'a str>,
 }
 
 /// How often a request is made again without a byte of progress in between.
@@ -283,8 +287,12 @@ impl Stager<'_> {
         // Somebody may have asked for a version that is not offered to
         // everybody yet, or that their other computers run.
         let wanted = install.state().wanted.map(|wanted| wanted.version);
-        if let Some(wanted) = wanted.filter(|wanted| *wanted != latest) {
-            match self.ready(&wanted, &current, &mut patience, report) {
+        let first = self.first.map(str::to_owned);
+        for version in wanted.into_iter().chain(first) {
+            if version == latest {
+                break;
+            }
+            match self.ready(&version, &current, &mut patience, report) {
                 Ok(None) | Err(Error::Fetch(FetchError::Missing(_))) => {}
                 ready => return Ok((Some(latest), ready?)),
             }
