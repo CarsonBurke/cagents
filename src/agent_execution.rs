@@ -84,12 +84,6 @@ pub fn agent_label_parts(name: &str, task: Option<&str>) -> (String, Option<Stri
 pub const CLOSED_UNREPORTED: &str =
     "The agent was closed before its provider reported a final result";
 
-/// How the daemon begins refusing a follow-up run for an agent that a usage
-/// limit stops until a known reset; the CLI reports it as `agent_limited`.
-pub const LIMITED_REFUSAL: &str = "This agent is stopped by a usage limit";
-/// What the refusal advises doing with the prompt instead.
-pub const LIMITED_ADVICE: &str =
-    "Send it once the limit resets, or leave it with `cagents send`, which holds it until then.";
 /// How the daemon begins reporting a follow-up whose run ended before the
 /// agent received its prompt. Its key's acceptance is spent, so the prompt
 /// goes again only as a new send.
@@ -678,15 +672,14 @@ impl HostedSession {
     /// Equality alone also compares absent proofs. Explicit live activation
     /// requires a complete issued proof before comparing current descriptors.
     pub fn has_complete_proof(&self) -> bool {
+        self.proof().is_some_and(|proof| proof.is_complete())
+    }
+
+    /// Which daemon, on which start of the computer, issued this process.
+    pub fn proof(&self) -> Option<crate::model::HostSessionProof> {
         match self {
-            Self::Chat(session) => session
-                .proof
-                .as_ref()
-                .is_some_and(crate::model::HostSessionProof::is_complete),
-            Self::Terminal(session) => session
-                .continuity
-                .live_proof()
-                .is_some_and(|proof| proof.is_complete()),
+            Self::Chat(session) => session.proof.clone(),
+            Self::Terminal(session) => session.continuity.live_proof(),
         }
     }
 
@@ -1269,7 +1262,7 @@ impl Operation {
 }
 
 /// An open agent and its standing run: its unacknowledged interruption,
-/// when one blocks work and holds a slot, or its latest run.
+/// when one blocks work, or its latest run.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Summary {
     pub agent: Agent,

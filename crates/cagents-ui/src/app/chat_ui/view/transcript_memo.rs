@@ -150,6 +150,9 @@ struct SuffixKey {
     /// How the chat was cut off, and whether the composer leaves room to have
     /// the agent go on, and when the chat runs again by itself.
     cut_off: Option<(cut_off::CutOff, bool, bool, Option<String>)>,
+    /// Whether what the person pressed about one that waits to go on is yet to
+    /// be answered, and why it was refused.
+    cut_off_press: Option<(bool, Option<String>)>,
     closing_caption: Option<(TurnOutcome, String, String, Option<String>, Option<u64>)>,
     unloaded_after_bits: u32,
     queued_hash: Option<u64>,
@@ -872,20 +875,34 @@ impl Runtime {
         }
         let mut specs = Vec::new();
         let closing_caption_raw = self.closing();
-        let unanswered = self.unanswered().map(|unanswered| {
+        // It says how the last turn ended, and what comes of it.
+        let waits_after_cut = self.cut_off_waits();
+        let cut_off_press = waits_after_cut.then(|| {
             (
-                unanswered,
-                self.can_repeat_unanswered(),
-                self.signed_in_turn == Some(self.snapshot.turn_generation),
+                self.limit_wait.is_changing(),
+                self.limit_wait.refused().map(str::to_owned),
             )
         });
-        let unexplained_failure = self.unexplained_failure().map(|failed| {
-            (
-                failed,
-                self.composer_is_untouched(),
-                self.finished_stamp.as_ref().map(|stamp| stamp.when.clone()),
-            )
-        });
+        let unanswered = self
+            .unanswered()
+            .filter(|_| !waits_after_cut)
+            .map(|unanswered| {
+                (
+                    unanswered,
+                    self.can_repeat_unanswered(),
+                    self.signed_in_turn == Some(self.snapshot.turn_generation),
+                )
+            });
+        let unexplained_failure =
+            self.unexplained_failure()
+                .filter(|_| !waits_after_cut)
+                .map(|failed| {
+                    (
+                        failed,
+                        self.composer_is_untouched(),
+                        self.finished_stamp.as_ref().map(|stamp| stamp.when.clone()),
+                    )
+                });
         let cut_off = self.cut_off().map(|cut_off| {
             (
                 cut_off,
@@ -894,7 +911,8 @@ impl Runtime {
                 self.runs_again(),
             )
         });
-        let unknown_outcome = (self.finished_outcome() == TurnOutcome::Unknown
+        let unknown_outcome = (!waits_after_cut
+            && self.finished_outcome() == TurnOutcome::Unknown
             && closing_caption_raw.is_some()
             && self.finished_stamp.is_some())
         .then(|| {
@@ -1129,6 +1147,7 @@ impl Runtime {
             unanswered,
             unexplained_failure,
             cut_off,
+            cut_off_press,
             closing_caption,
             unloaded_after_bits: unloaded.after.to_bits(),
             queued_hash,
@@ -3411,6 +3430,7 @@ mod tests {
                 resets,
                 true,
                 None,
+                MissingCliAction::OpenAccounts,
                 false,
                 false,
                 None,

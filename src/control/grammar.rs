@@ -679,6 +679,24 @@ pub enum DaemonCommand {
         #[arg(long)]
         census: Option<PathBuf>,
     },
+    /// Ask in the terminal whether to set an interrupted update aside, for an
+    /// installer that hasn't changed anything yet.
+    #[command(hide = true)]
+    SettleInterruptedUpdate {
+        /// The installation to replace.
+        #[arg(long)]
+        prefix: PathBuf,
+        /// Set it aside without asking, also if this version would finish it
+        /// itself. Ending the background service that still holds it after a
+        /// restart of the computer is asked about all the same.
+        #[arg(long)]
+        yes: bool,
+        /// After a restart of this computer, go on past programs that may be
+        /// agents in a chat and past a check for them that failed, but never
+        /// past an agent known to be in one.
+        #[arg(long, requires = "yes")]
+        ignore_running_agents: bool,
+    },
     /// Recover retained owners from this candidate's exact Prepared checkpoint.
     RecoverUpdate {
         /// SHA256 of the checkpoint named by the failed update.
@@ -776,7 +794,8 @@ pub enum DaemonCommand {
     /// Set an interrupted update aside, so that cagents starts without it.
     ///
     /// Its checkpoint is archived, and opening a chat continues it. Changes nothing
-    /// while an agent left running in a chat is found, and names it.
+    /// while it finds an agent in a chat that the next service can't take over, and
+    /// names it.
     AbandonUpgrade {
         /// Confirm that the update's chats and terminals aren't reopened for you.
         #[arg(long)]
@@ -920,16 +939,16 @@ pub enum ProjectCommand {
         #[arg(long)]
         last: bool,
     },
-    /// Close a project and delete every channel in it. Close its chats and
-    /// terminals first: with no window open, they may keep running.
+    /// Close a project: stop its chats and terminals, and delete every channel
+    /// in it.
     Close {
         /// A folder or path inside a Git repository, or a key `project list`
         /// prints, which still names a project whose folder was removed
         /// (defaults to the current directory).
         path: Option<PathBuf>,
-        /// Confirm deleting the channels the project still holds. Closing a
-        /// project takes its channels with it in every window, and a shell has
-        /// no sidebar to see them in first.
+        /// Confirm deleting the channels the project still holds and stopping
+        /// what still runs in it. Closing a project takes its channels with it
+        /// in every window, and a shell has no sidebar to see them in first.
         #[arg(long)]
         yes: bool,
     },
@@ -986,11 +1005,16 @@ pub enum ChannelCommand {
         #[arg(long, value_name = "N", help = LIMIT_HELP)]
         limit: Option<usize>,
     },
-    /// Delete a channel in every window. Its chats and terminals keep running,
-    /// so close them first.
+    /// Stop a channel's chats and terminals, then delete it in every window.
+    /// A session shown in another channel too keeps running.
     Close {
         /// The channel's title, its ID or at least four characters of that.
         channel_id: Handle<ChannelId>,
+        /// Confirm stopping what still runs in the channel. Without this, the
+        /// close is refused and names it. Idle chats need no confirmation; a
+        /// terminal always does, since it can't be opened again.
+        #[arg(long)]
+        yes: bool,
     },
     /// Move a channel within its project's list in every window's sidebar:
     /// before or after another channel of the project, or to the top or

@@ -5,7 +5,8 @@ use crate::app::chat_ui::test_support::{
     click, coded_key, laid_out, mount_focused, mounted_chat, operated, said, texts,
 };
 use crate::app::chat_ui::tests::chat_runtime;
-use crate::app::dialog_ui::tests::key_press;
+use crate::app::dialog_ui::tests::{key_control, key_press};
+use crate::chat::waiting_work::{For, Sender};
 
 mod completion_choices;
 
@@ -670,6 +671,106 @@ fn the_antigravity_composer_note_offers_to_copy_the_draft_to_a_new_chat() {
             .as_widget()
             .a11y_nodes(Layout::new(&node), &tree, mouse::Cursor::Unavailable);
     assert!(button_bounds(&accessible, "Copy draft to new chat").is_none());
+}
+
+#[test]
+fn the_missing_provider_composer_note_offers_install_or_open_accounts() {
+    use iced::advanced::{Layout, mouse};
+
+    let (runtime, _handle) = frame_cost::live_runtime(&[]);
+    let renderer = crate::app::tests::headless_renderer();
+    let viewport = iced::Rectangle::with_size(iced::Size::new(520.0, 800.0));
+    let text = "Claude Code isn't installed on this computer. Install it to start this chat.";
+
+    let mut element = runtime
+        .composer_note_view(
+            Some(ProviderNote {
+                text: text.into(),
+                action: MissingCliAction::Install { installing: false },
+            }),
+            true,
+        )
+        .unwrap();
+    let (mut tree, node) = laid_out(&mut element, &renderer, viewport.size());
+    let accessible =
+        element
+            .as_widget()
+            .a11y_nodes(Layout::new(&node), &tree, mouse::Cursor::Unavailable);
+    let install = button_bounds(&accessible, "Install Claude Code")
+        .expect("local missing-CLI draft note offers Install");
+    let mut messages = vec![];
+    click(
+        &mut element,
+        &mut tree,
+        Layout::new(&node),
+        &renderer,
+        mouse::Cursor::Available(centre(install)),
+        &viewport,
+        &mut messages,
+    );
+    assert!(
+        matches!(
+            messages.as_slice(),
+            [Message::AccountUi(crate::app::account_ui::Action::Install(
+                Provider::Claude
+            ))]
+        ),
+        "install button triggers account install: {messages:?}"
+    );
+
+    let mut element = runtime
+        .composer_note_view(
+            Some(ProviderNote {
+                text: text.into(),
+                action: MissingCliAction::Install { installing: true },
+            }),
+            true,
+        )
+        .unwrap();
+    let (tree, node) = laid_out(&mut element, &renderer, viewport.size());
+    let accessible =
+        element
+            .as_widget()
+            .a11y_nodes(Layout::new(&node), &tree, mouse::Cursor::Unavailable);
+    assert!(
+        button_bounds(&accessible, "Installing…").is_some(),
+        "in-progress install labels the draft note button as Installing…"
+    );
+
+    let mut element = runtime
+        .composer_note_view(
+            Some(ProviderNote {
+                text: "Claude Code isn't installed on fw16. Install it there to start this chat."
+                    .into(),
+                action: MissingCliAction::OpenAccounts,
+            }),
+            true,
+        )
+        .unwrap();
+    let (mut tree, node) = laid_out(&mut element, &renderer, viewport.size());
+    let accessible =
+        element
+            .as_widget()
+            .a11y_nodes(Layout::new(&node), &tree, mouse::Cursor::Unavailable);
+    let accounts = button_bounds(&accessible, "Open Accounts")
+        .expect("remote missing-CLI draft note offers Open Accounts");
+    let mut messages = vec![];
+    click(
+        &mut element,
+        &mut tree,
+        Layout::new(&node),
+        &renderer,
+        mouse::Cursor::Available(centre(accounts)),
+        &viewport,
+        &mut messages,
+    );
+    assert!(
+        matches!(
+            messages.as_slice(),
+            [Message::AccountUi(crate::app::account_ui::Action::OpenPane)]
+        ),
+        "accounts button opens Accounts pane: {messages:?}"
+    );
 }
 
 type TextState = iced::advanced::widget::text::State<
@@ -7862,6 +7963,7 @@ fn lay_out_in_transition(
         None,
         true,
         None,
+        MissingCliAction::OpenAccounts,
         false,
         false,
         runtime.send_refusal(true).map(|(_, note)| note),
@@ -7944,7 +8046,7 @@ fn lay_out_in_transition(
 }
 
 /// A settled conversation with every footer control a provider offers.
-pub(super) fn furnished_runtime() -> (Runtime, Arc<ClientHandle>) {
+pub(in crate::app::chat_ui) fn furnished_runtime() -> (Runtime, Arc<ClientHandle>) {
     let (mut runtime, handle) = frame_cost::live_runtime(&frame_cost::transcript(1));
     let snapshot = Arc::make_mut(&mut runtime.snapshot);
     snapshot.capabilities.model_selection = true;
@@ -11596,14 +11698,14 @@ fn waiting_queue_is_bounded_and_independent_of_transcript_scroll() {
         true,
         crate::settings::SyntaxTheme::default(),
     );
-    assert!(runtime.queue_view(false, 900.0).is_none());
+    assert!(runtime.queue_view(false, true, 900.0).is_none());
     runtime.followups.push(super::super::Followup::new(
         0,
         "Local follow-up".into(),
         Vec::new(),
         None,
     ));
-    assert!(runtime.queue_view(false, 900.0).is_some());
+    assert!(runtime.queue_view(false, true, 900.0).is_some());
     runtime.selected_subagent = Some("child".into());
     let snapshot = Arc::make_mut(&mut runtime.snapshot);
     snapshot.capabilities.queue_remove = true;
@@ -11613,7 +11715,7 @@ fn waiting_queue_is_bounded_and_independent_of_transcript_scroll() {
         .collect();
     let renderer = crate::app::tests::headless_renderer();
     for width in [320.0, 400.0, 960.0] {
-        let mut element = runtime.queue_view(false, width).unwrap();
+        let mut element = runtime.queue_view(false, true, width).unwrap();
         let mut tree = iced::advanced::widget::Tree::new(&element);
         let node = element.as_widget_mut().layout(
             &mut tree,
@@ -13418,7 +13520,7 @@ fn the_queue_heading_counts_and_folds_its_messages() {
         chat::QueuedMessage::new("b".into(), "Then the docs".into()),
     ];
     let size = iced::Size::new(600.0, 400.0);
-    let open = texts(&mut runtime.queue_view(false, 900.0).unwrap(), size);
+    let open = texts(&mut runtime.queue_view(false, true, 900.0).unwrap(), size);
     for expected in [
         "2 queued",
         "Check the build",
@@ -13435,7 +13537,7 @@ fn the_queue_heading_counts_and_folds_its_messages() {
         "no keyboard hint in {open:?}"
     );
     let renderer = crate::app::tests::headless_renderer();
-    let mut element = runtime.queue_view(false, 900.0).unwrap();
+    let mut element = runtime.queue_view(false, true, 900.0).unwrap();
     let (tree, node) = laid_out(&mut element, &renderer, size);
     let accessible = element.as_widget().a11y_nodes(
         iced::advanced::Layout::new(&node),
@@ -13453,14 +13555,14 @@ fn the_queue_heading_counts_and_folds_its_messages() {
     drop(element);
 
     runtime.queue_collapsed = true;
-    let folded = texts(&mut runtime.queue_view(false, 900.0).unwrap(), size);
+    let folded = texts(&mut runtime.queue_view(false, true, 900.0).unwrap(), size);
     assert!(folded.iter().any(|text| text == "2 queued"));
     assert!(
         folded.iter().any(|text| text == "Check the build"),
         "folded, the queue shows what goes first: {folded:?}"
     );
     assert!(!folded.iter().any(|text| text.contains("Then the docs")));
-    let mut element = runtime.queue_view(false, 900.0).unwrap();
+    let mut element = runtime.queue_view(false, true, 900.0).unwrap();
     let (tree, node) = laid_out(&mut element, &renderer, size);
     assert!(node.size().height < open_height);
     let accessible = element.as_widget().a11y_nodes(
@@ -13500,6 +13602,8 @@ fn key(named: keyboard::key::Named, modifiers: keyboard::Modifiers) -> text_edit
         modifiers,
         text: None,
         status: text_editor::Status::Focused { is_hovered: false },
+        repeat: false,
+        composing: false,
     }
 }
 
@@ -16260,6 +16364,12 @@ fn stop_and_send_now_each_say_what_the_other_does() {
         send_now.1.contains("keep running") && send_now.1.contains("Stop ends the turn"),
         "{send_now:?}"
     );
+    assert!(
+        send_now
+            .1
+            .ends_with("With nothing typed, Enter does the same."),
+        "{send_now:?}"
+    );
 }
 
 /// An agent started, a step, a thought and a report are each a line of the
@@ -17216,7 +17326,7 @@ fn a_send_now_under_way_says_how_it_stands() {
     let renderer = crate::app::tests::headless_renderer();
     let size = iced::Size::new(900.0, 400.0);
     let labels = |runtime: &Runtime| -> Vec<String> {
-        let mut element = runtime.queue_view(false, 900.0).unwrap();
+        let mut element = runtime.queue_view(false, true, 900.0).unwrap();
         let (tree, node) = laid_out(&mut element, &renderer, size);
         let accessible =
             element
@@ -17286,7 +17396,7 @@ fn a_send_now_under_way_says_how_it_stands() {
 /// shows and offers.
 pub(in crate::app::chat_ui) fn queue_shown(runtime: &Runtime, width: f32) -> (f32, Vec<String>) {
     let renderer = crate::app::tests::headless_renderer();
-    let mut element = runtime.queue_view(false, width).unwrap();
+    let mut element = runtime.queue_view(false, true, width).unwrap();
     let (tree, node) = laid_out(&mut element, &renderer, iced::Size::new(width, 400.0));
     let accessible = element.as_widget().a11y_nodes(
         iced::advanced::Layout::new(&node),
@@ -17449,6 +17559,197 @@ fn a_queued_message_names_its_files_beside_its_controls() {
     says(&runtime, "Next turn. Sent when this turn ends");
 }
 
+fn waiting_on(
+    entries: impl IntoIterator<Item = (Option<Sender>, &'static str)>,
+) -> waiting_work::Waiting {
+    waiting_work::Waiting::of(
+        entries
+            .into_iter()
+            .map(|(from, text)| waiting_work::tests::entry(from, text))
+            .collect(),
+    )
+}
+
+fn lead() -> Option<Sender> {
+    Some(Sender::Chat {
+        title: Some("Lead".into()),
+    })
+}
+
+/// What another agent queued is a line of the queue which says whose it is
+/// and what it waits for. The person can drop it, not change it.
+#[test]
+fn what_others_sent_names_its_sender_and_can_only_be_removed() {
+    let (mut runtime, _handle) = frame_cost::live_runtime(&[]);
+    assert!(runtime.queue_is_empty());
+    runtime.waiting_work = waiting_on([(lead(), "Check the build")]);
+    assert!(!runtime.queue_is_empty());
+    let size = iced::Size::new(900.0, 400.0);
+    let says = |runtime: &Runtime, expected: &str| {
+        let shown = texts(&mut runtime.queue_view(false, true, 900.0).unwrap(), size);
+        assert!(
+            shown.iter().any(|text| text == "Lead: Check the build"),
+            "{shown:?}"
+        );
+        let (_, names) = queue_shown(runtime, 900.0);
+        assert!(
+            names.iter().any(|name| name.starts_with(expected)),
+            "{expected} in {names:?}"
+        );
+        for (control, there) in [
+            ("Remove from the queue", true),
+            ("Take back to edit", false),
+            ("Send now", false),
+        ] {
+            assert_eq!(names.iter().any(|name| name == control), there, "{names:?}");
+        }
+    };
+    says(&runtime, "Sending…");
+    Arc::make_mut(&mut runtime.snapshot).busy = true;
+    says(&runtime, "Next turn");
+    runtime.update_holds = true;
+    says(&runtime, "After the update");
+    runtime.update_holds = false;
+    Arc::make_mut(&mut runtime.snapshot).detail = chat::TURN_STOPPING.into();
+    says(&runtime, "Goes after the stop");
+    for (waits, expected) in [
+        (For::Usage, "Waiting for usage"),
+        (For::Access, "Waiting. The agent can't take work now"),
+        (For::Slot, "Waiting for an agent slot"),
+    ] {
+        runtime.waiting_work = waiting_work::Waiting::of(vec![crate::chat::waiting_work::Entry {
+            waits,
+            ..waiting_work::tests::entry(lead(), "Check the build")
+        }]);
+        says(&runtime, expected);
+    }
+}
+
+/// A message lets the reader's own waiting messages go first, for as long as
+/// they wait, and says so. A prompt goes by itself.
+#[test]
+fn what_others_sent_says_when_it_goes_after_the_readers() {
+    let (mut runtime, _handle) = frame_cost::live_runtime(&[]);
+    let snapshot = Arc::make_mut(&mut runtime.snapshot);
+    snapshot.capabilities.queue_holds = true;
+    let mut message = chat::QueuedMessage::new("a".into(), "Mine".into());
+    message.delivery = chat::QueueDelivery::NextTurn;
+    snapshot.queued_messages = vec![message];
+    let after = |after_person| {
+        waiting_work::Waiting::of(vec![crate::chat::waiting_work::Entry {
+            after_person,
+            ..waiting_work::tests::entry(lead(), "Check the build")
+        }])
+    };
+    let says = |runtime: &Runtime, expected: &str| {
+        let (_, names) = queue_shown(runtime, 900.0);
+        names.iter().any(|name| name.starts_with(expected))
+    };
+    runtime.waiting_work = after(true);
+    assert!(says(&runtime, "Waiting for you"));
+    assert!(says(&runtime, "After your messages"));
+    assert!(!says(&runtime, "Sending…"));
+    runtime.waiting_work = after(false);
+    assert!(says(&runtime, "Sending…"));
+    assert!(!says(&runtime, "After your messages"));
+    // Still true while a turn runs, or is stopped from elsewhere.
+    runtime.waiting_work = after(true);
+    Arc::make_mut(&mut runtime.snapshot).busy = true;
+    assert!(says(&runtime, "After your messages"));
+    Arc::make_mut(&mut runtime.snapshot).detail = chat::TURN_STOPPING.into();
+    assert!(says(&runtime, "After your messages"));
+    // With none of the reader's left, it goes.
+    let snapshot = Arc::make_mut(&mut runtime.snapshot);
+    snapshot.busy = false;
+    snapshot.detail.clear();
+    snapshot.queued_messages.clear();
+    assert!(says(&runtime, "Sending…"));
+}
+
+/// Taking everything back brings the person's own messages alone.
+#[test]
+fn what_others_sent_never_returns_to_the_composer() {
+    let (mut runtime, _handle) = frame_cost::live_runtime(&[]);
+    let snapshot = Arc::make_mut(&mut runtime.snapshot);
+    snapshot.busy = true;
+    snapshot.capabilities.queue_remove = true;
+    runtime.waiting_work = waiting_on([(lead(), "Check the build")]);
+    assert!(!runtime.can_take_back_all());
+    assert_eq!(runtime.send_now_count(), 0);
+}
+
+/// The heading counts every message, but what it says of when they go, and the
+/// numbers under it, are of the person's own. The others each say when.
+#[test]
+fn a_heading_over_mixed_senders_speaks_only_of_ones_own() {
+    let (mut runtime, _handle) = frame_cost::live_runtime(&[]);
+    let snapshot = Arc::make_mut(&mut runtime.snapshot);
+    snapshot.busy = true;
+    snapshot.capabilities.queue_remove = true;
+    snapshot.capabilities.send_queued_now = true;
+    snapshot.queued_messages = vec![chat::QueuedMessage::new("a".into(), "Mine".into())];
+    runtime.waiting_work = waiting_on([(lead(), "First"), (Some(Sender::Cagents), "Second")]);
+    let size = iced::Size::new(900.0, 400.0);
+    let shown =
+        |runtime: &Runtime| texts(&mut runtime.queue_view(false, true, 900.0).unwrap(), size);
+    let lines = shown(&runtime);
+    for expected in [
+        "3 queued",
+        "Mine",
+        "Lead: First",
+        "cagents: Second",
+        "Send 1 now",
+    ] {
+        assert!(
+            lines.iter().any(|text| text == expected),
+            "{expected} in {lines:?}"
+        );
+    }
+    assert!(!lines.iter().any(|text| text == "1"), "{lines:?}");
+    Arc::make_mut(&mut runtime.snapshot)
+        .queued_messages
+        .push(chat::QueuedMessage::new("b".into(), "Mine too".into()));
+    let lines = shown(&runtime);
+    for (place, there) in [("1", true), ("2", true), ("3", false)] {
+        assert_eq!(
+            lines.iter().any(|text| text == place),
+            there,
+            "{place} in {lines:?}"
+        );
+    }
+}
+
+#[test]
+fn stop_says_that_what_others_sent_stays() {
+    const STAYS: &str = "What others sent stays queued.";
+    let (mut runtime, _handle) = frame_cost::live_runtime(&[]);
+    let snapshot = Arc::make_mut(&mut runtime.snapshot);
+    snapshot.busy = true;
+    snapshot.capabilities.queue_remove = true;
+    let stop = |runtime: &Runtime| {
+        described(runtime)
+            .into_iter()
+            .find(|(label, _)| label.starts_with("Stop the turn"))
+            .expect("Stop")
+            .1
+    };
+    runtime.waiting_work = waiting_on([(lead(), "Check the build")]);
+    let says = stop(&runtime);
+    assert!(says.ends_with(STAYS), "{says}");
+    assert!(!says.contains("return to the composer"), "{says}");
+    Arc::make_mut(&mut runtime.snapshot).queued_messages =
+        vec![chat::QueuedMessage::new("a".into(), "Mine".into())];
+    let says = stop(&runtime);
+    assert!(
+        says.contains("Your queued messages return to the composer.") && says.ends_with(STAYS),
+        "{says}"
+    );
+    // A stop withdraws what cagents itself wrote.
+    runtime.waiting_work = waiting_on([(Some(Sender::Cagents), "Merged")]);
+    let says = stop(&runtime);
+    assert!(!says.contains(STAYS), "{says}");
+}
+
 /// Rows are numbered only while every message goes the same way, so a number
 /// is always a place in the order they go.
 #[test]
@@ -17466,7 +17767,7 @@ fn queued_messages_are_numbered_only_in_the_order_they_go() {
         .into();
     let size = iced::Size::new(900.0, 400.0);
     let numbered = |runtime: &Runtime| {
-        let shown = texts(&mut runtime.queue_view(false, 900.0).unwrap(), size);
+        let shown = texts(&mut runtime.queue_view(false, true, 900.0).unwrap(), size);
         ["1", "2"].map(|place| shown.iter().any(|text| text == place))
     };
     assert_eq!(numbered(&runtime), [true, true]);
@@ -17524,7 +17825,7 @@ fn a_queued_messages_menu_closes_when_the_message_goes() {
             let mut messages: Vec<Message> = Vec::new();
             let mut frame = |runtime: &Runtime, events: &[iced::Event], at: iced::Point| {
                 let mut ui = UserInterface::build(
-                    runtime.queue_view(false, 900.0).unwrap(),
+                    runtime.queue_view(false, true, 900.0).unwrap(),
                     iced::Size::new(900.0, 600.0),
                     std::mem::take(&mut cache),
                     &mut renderer,
@@ -17616,7 +17917,7 @@ fn a_sent_message_leaves_the_waiting_ones_their_order_and_timing() {
     // Folded, it shows the first that waits, not the one already gone.
     runtime.queue_collapsed = true;
     let size = iced::Size::new(900.0, 400.0);
-    let shown = texts(&mut runtime.queue_view(false, 900.0).unwrap(), size);
+    let shown = texts(&mut runtime.queue_view(false, true, 900.0).unwrap(), size);
     assert!(shown.iter().any(|text| text == "Message 1"), "{shown:?}");
 }
 
@@ -17674,7 +17975,7 @@ fn a_folded_queue_names_a_message_of_files_alone() {
         ));
     }
     let size = iced::Size::new(900.0, 400.0);
-    let shown = texts(&mut runtime.queue_view(false, 900.0).unwrap(), size);
+    let shown = texts(&mut runtime.queue_view(false, true, 900.0).unwrap(), size);
     assert!(shown.iter().any(|text| text == "notes.txt"), "{shown:?}");
 }
 
@@ -17784,7 +18085,7 @@ fn send_now_is_offered_only_while_the_running_turn_can_take_the_queue() {
     assert_eq!(runtime.send_now_count(), 2);
     assert!(runtime.can_send_now());
     assert_eq!(runtime.queue_title(2), "Queued · 2 · waiting for you");
-    assert!(runtime.queue_view(false, 900.0).is_some());
+    assert!(runtime.queue_view(false, true, 900.0).is_some());
     // Without a turn running Send now needs no say-so to steer.
     Arc::make_mut(&mut runtime.snapshot)
         .capabilities
@@ -17805,7 +18106,7 @@ fn send_now_is_offered_only_while_the_running_turn_can_take_the_queue() {
     assert_eq!(runtime.submit_modes()[0], PromptMode::Steer);
     Arc::make_mut(&mut runtime.snapshot).detail = chat::TURN_STOPPING.into();
     assert!(!runtime.can_send_now());
-    assert!(runtime.send_now_control(false, 2, 900.0).is_none());
+    assert!(runtime.send_now_control(false, true, 2, 900.0).is_none());
     assert_eq!(
         runtime.send_now_waits().as_deref(),
         Some(
@@ -17828,7 +18129,7 @@ fn send_now_is_offered_only_while_the_running_turn_can_take_the_queue() {
     // The control fits beside the heading at narrow and wide widths.
     let renderer = crate::app::tests::headless_renderer();
     for width in [320.0, 960.0] {
-        let mut element = runtime.queue_view(false, width).unwrap();
+        let mut element = runtime.queue_view(false, true, width).unwrap();
         let mut tree = iced::advanced::widget::Tree::new(&element);
         let node = element.as_widget_mut().layout(
             &mut tree,
@@ -18565,6 +18866,18 @@ fn the_new_activity_jump_floats_over_the_transcript_without_taking_a_row() {
     assert!(main.y - (jump.y + jump.height) < 2.0 * LATEST_JUMP_BAND);
     let centre = jump.x + jump.width / 2.0;
     assert!((centre - 300.0).abs() < 1.0, "{jump:?}");
+    let (pressed, _) = key_control(
+        runtime.latest_jump(false).unwrap(),
+        card_control_id(runtime.target.card, LATEST_JUMP),
+        key_press(keyboard::key::Named::Enter),
+    );
+    assert!(
+        matches!(
+            pressed.as_slice(),
+            [Message::ChatUi(Action::JumpToLatest(target))] if *target == runtime.target
+        ),
+        "{pressed:?}"
+    );
     // Disconnected, it stays, unable to act.
     runtime.disconnected = true;
     let (disconnected, _) = strip_scene(&runtime);

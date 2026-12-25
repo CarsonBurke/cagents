@@ -658,6 +658,24 @@ fn spawn_spec(
     let mut selected = spec.clone();
     let model = registry.lock().unwrap_or_else(|p| p.into_inner()).model()?;
     let project = crate::project_location::resolve(&spec.target.repository, Some(&model))?;
+    if matches!(destination, Destination::New(_))
+        && let Some(checkout) = spec
+            .target
+            .channel()
+            .and_then(|id| model.channel(id))
+            .filter(|channel| channel.repository == project.key)
+            .and_then(|channel| channel.checkout.as_deref())
+            .filter(|checkout| *checkout == spec.target.directory.as_path())
+        && !matches!(
+            crate::workspace_model::canonical_checkout(&project.key, checkout),
+            Ok(Some(_))
+        )
+    {
+        return Err(format!(
+            "The channel's worktree {} is no longer available; pass --directory to start elsewhere",
+            checkout.display()
+        ));
+    }
     selected.target.directory =
         std::fs::canonicalize(&spec.target.directory).map_err(|e| e.to_string())?;
     // A saved conversation goes on where it was, which its provider files it
@@ -986,7 +1004,10 @@ fn follow_up_key(session: Option<TerminalId>, login_retry: bool, key: String) ->
 }
 
 /// Accepts `request` and starts it. A follow-up that could not start is
-/// still accepted, and its run records why; the error says so too.
+/// still accepted, and its run records why; the error says so too. One from
+/// the agent's owner goes on from a run that was interrupted without proof of
+/// its outcome, as the person's next message in the conversation does.
+/// `acknowledge_interrupted` names that run when the caller knows it.
 fn accept_with_acknowledgment(
     host: &SharedHost,
     authority: &Authority,
@@ -1020,18 +1041,25 @@ fn accept_with_acknowledgment(
         return Err(AcceptanceError::UpdateInProgress);
     }
     let registry = registry(host)?;
-    let previous = {
+    // A sign-in retry repeats the agent's first task, which no interrupted run
+    // comes before.
+    let goes_on = acknowledge_interrupted.is_none() && login_retry.is_none();
+    let (previous, mut acknowledge_interrupted) = {
         let store = registry.lock().unwrap_or_else(|p| p.into_inner());
         let previous = match acknowledge_interrupted {
             Some(run) => store.previous_agent_continuation(&origin, &request, run)?,
             None => store.previous_agent_acceptance(&origin, &request)?,
         };
+        let acknowledge_interrupted = if goes_on && previous.is_none() {
+            store.unacknowledged_interruption(agent)?
+        } else {
+            acknowledge_interrupted
+        };
         if previous.is_none() {
-            // Report the interruption before examining the usage limit or
-            // handing pending messages to the provider.
+            // Refuse before handing pending messages to the provider.
             store.validate_agent_follow_up(&origin, agent, acknowledge_interrupted)?;
         }
-        previous
+        (previous, acknowledge_interrupted)
     };
     if let Some(previous) = previous {
         // A retry can start its waiting run, but the original request alone
@@ -1039,28 +1067,13 @@ fn accept_with_acknowledgment(
         let start = start_with_interrupt(host, &previous, false);
         return Ok((without_slot_taken(&registry, previous), start));
     }
-    // One reading of the agent's usage limit both refuses the follow-up and
-    // decides how the messages sent before it go.
-    //
-    // A run that may go on under another account takes the follow-up behind
-    // it, to be sent once it has.
-    let held = registry
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .agent_waits_at_limit(agent)?;
-    let limit = usage_limit(host, &registry, agent)?;
-    refuse_limited(limit.as_ref().filter(|_| !held))?;
-    // Earlier messages wait out a limit known to end, whether or not a run
-    // does: made a run now, one would be used up if that run can't go on. A
-    // limit of unknown end lets both through, in order, to test it.
-    let limited = limit.is_some_and(|limit| limit.resets_at.is_some());
     // Messages sent to the agent earlier become runs first, so its runs keep
     // the order they were accepted in, behind one that interrupts. One sent
     // meanwhile is handed over too.
     let mut attempts = 0;
     let accepted = loop {
         if acknowledge_interrupted.is_none() {
-            mailbox::hand_earlier(host, &registry, &origin, agent, limited)?;
+            mailbox::hand_earlier(host, &registry, &origin, agent)?;
         }
         // A conditional close holds the same gate from checking the
         // interruption through teardown. Release it before calling start.
@@ -1079,7 +1092,9 @@ fn accept_with_acknowledgment(
             {
                 retry.require_current(host, &store, &origin)?;
             }
-            if interrupt {
+            // Nothing waits ahead of a prompt that goes on from an
+            // interrupted run.
+            if interrupt && acknowledge_interrupted.is_none() {
                 store.submit_agent_next(&origin, &request, now())
             } else {
                 store.submit_agent_with_spec(
@@ -1095,9 +1110,23 @@ fn accept_with_acknowledgment(
             }
         };
         match accepted {
-            Err(crate::agent_execution::AcceptanceError::Invalid(error))
-                if error == crate::host::model::EARLIER_MESSAGES && attempts < 3 =>
-            {
+            Err(crate::agent_execution::AcceptanceError::Invalid(error)) if attempts < 3 => {
+                // Another prompt may have gone on from the interrupted run
+                // meanwhile, or a run been interrupted.
+                let standing = if goes_on {
+                    registry
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .unacknowledged_interruption(agent)?
+                } else {
+                    acknowledge_interrupted
+                };
+                if error != crate::host::model::EARLIER_MESSAGES
+                    && standing == acknowledge_interrupted
+                {
+                    return Err(error.into());
+                }
+                acknowledge_interrupted = standing;
                 attempts += 1;
             }
             accepted => break accepted?,
@@ -1429,6 +1458,20 @@ fn start_with_interrupt(
         return Ok((Start::Queued { behind: None }, None));
     }
     let provider = provider(host, &registry, &agent, interrupt)?;
+    // What carries on a stopped turn finds out for itself whether the limit
+    // holds, and goes before a prompt sent since. The courier looks again once
+    // the limit resets, and once that turn has gone on.
+    let new = goes_on_in.is_none() && !resumes && !cut_off;
+    if new
+        && matches!(provider, Some(Provider::Ready | Provider::Gone(_)))
+        && stopped_turn_goes_first(host, &registry, accepted, now())?.is_some()
+    {
+        return Ok((Start::Queued { behind: None }, None));
+    }
+    if new && matches!(provider, Some(Provider::Ready)) && waits_for_reset(host, &registry, &agent)?
+    {
+        return Ok((Start::Queued { behind: None }, None));
+    }
     // One accepted without an agent slot takes one here, before anything of it
     // starts or anything is stopped for it. The courier asks again whenever a
     // run ends, and every so often.
@@ -1474,21 +1517,15 @@ fn start_with_interrupt(
     match provider {
         Some(Provider::Busy(target)) => Ok((Start::Queued { behind: None }, target)),
         None | Some(Provider::Ready) => {
-            // One queued before the limit was reached is refused as one sent
-            // now is. What carries on a stopped turn finds out for itself, and
-            // so does an automation's, which its scheduler follows.
-            if goes_on_in.is_none()
-                && !resumes
-                && !matches!(agent.origin, Origin::Automation { .. })
-            {
-                refuse_limited(usage_limit(host, &registry, agent.id)?.as_ref()).map_err(&fail)?;
-            }
             if cut_off {
                 host.execution().cut_run_goes_on(now());
                 // It was opened again without this, as for a person to read.
                 if let Err(error) = continuation::owe_chosen_mode(host, &agent) {
                     return give_up(hosted_chat(&agent), error);
                 }
+            }
+            if new && let Some(chat) = hosted_chat(&agent) {
+                continuation::begins_anew(host, chat.id);
             }
             dispatch_accepted(host, current(agent))?;
             Ok((Start::Sent { resumed: false }, None))
@@ -1518,8 +1555,7 @@ fn start_with_interrupt(
             let unseen = !host
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
-                .chats
-                .contains_key(&source.id);
+                .hosts_chat(source.id);
             if let Err(error) = resume(host, &registry, &agent, &source) {
                 if resumes && reopens_later(host, agent.id, id, &error) {
                     return Ok((Start::Queued { behind: None }, None));
@@ -1944,28 +1980,54 @@ pub(super) fn current_chat_limit(
     )
 }
 
-/// Refuses a follow-up run for an agent whose conversation a usage limit stops
-/// until a known reset: its provider would refuse the prompt at once, and the
-/// caller is better told now. A limit of unknown end is let through, since a
-/// new turn is what shows whether it still holds, as after the conversation's
-/// account changed.
-fn refuse_limited(
-    limit: Option<&crate::agent_execution::directory::UsageLimit>,
-) -> Result<(), String> {
-    let Some(limit) = limit.filter(|limit| limit.resets_at.is_some()) else {
-        return Ok(());
+/// Until when at most `accepted`, a prompt sent to an agent, waits for a turn
+/// a usage limit stopped in its conversation to go on, such as one of a person
+/// who took it over: begun first, the prompt would come instead of that turn.
+/// `None` where nothing goes first, or it is `accepted` itself that goes on.
+pub(super) fn stopped_turn_goes_first(
+    host: &SharedHost,
+    registry: &SharedRegistry,
+    accepted: &Accepted,
+    now: u64,
+) -> Result<Option<u64>, String> {
+    let run = accepted.run.id;
+    let chat = {
+        let store = registry.lock().unwrap_or_else(|p| p.into_inner());
+        if store.agent_run_is_held(run)?
+            || store.held_run_goes_on_in(run)?.is_some()
+            || store.agent_run_resumes_after_update(run)?
+            || store.agent_run_was_cut_off(run)?
+        {
+            return Ok(None);
+        }
+        match store.agent(accepted.agent.id)?.session {
+            Some(HostedSession::Chat(session)) => session.id,
+            _ => return Ok(None),
+        }
     };
-    let reset = limit
-        .reset
-        .as_deref()
-        .map(|reset| format!(", resets {reset}"))
-        .unwrap_or_default();
-    Err(format!(
-        "{} ({}{reset}), so the prompt was not sent. {}",
-        crate::agent_execution::LIMITED_REFUSAL,
-        limit.summary,
-        crate::agent_execution::LIMITED_ADVICE,
-    ))
+    continuation::goes_on_first(host, chat, now)
+}
+
+/// Whether a prompt for `agent`, whose provider is idle, stays unsent because
+/// a usage limit stops its conversation until a known reset, and the refused
+/// prompt would be lost. Where the daemon carries on what a limit stops, under
+/// another account or once this one is back, the prompt goes at once, and an
+/// automation's run is its scheduler's to follow. A limit of unknown end holds
+/// nothing back, since a new turn is what shows whether it still holds.
+fn waits_for_reset(
+    host: &SharedHost,
+    registry: &SharedRegistry,
+    agent: &Agent,
+) -> Result<bool, String> {
+    if matches!(agent.origin, Origin::Automation { .. })
+        || registry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .carries_on_past_limits(agent)?
+    {
+        return Ok(false);
+    }
+    Ok(usage_limit(host, registry, agent.id)?.is_some_and(|limit| limit.resets_at.is_some()))
 }
 
 /// Accepts only an exact committed record. The once-only dispatch claim itself
@@ -2176,6 +2238,61 @@ fn withdraw_undelivered(
 
 const UNDELIVERED_CANCELLATION: &str = "Cancelled before the provider received the prompt";
 const WITHDRAWN: &str = "Withdrawn by an interrupt before it was sent";
+const REMOVED: &str = "The person removed it from the chat's queue before it was sent";
+pub(super) const LEFT_THE_QUEUE: &str = "That message has left the queue, so it can't be removed.";
+
+/// Drops `run`, which waits for `agent`, as the person asked from the chat's
+/// queue. It never goes to the provider, and whoever gave it can see why: the
+/// run says [`REMOVED`], and the sender of a message is told. An error says
+/// why it can't be dropped.
+pub(super) fn remove_waiting(
+    host: &SharedHost,
+    agent: &crate::agent_execution::Agent,
+    run: RunId,
+) -> Result<(), String> {
+    let registry = registry(host)?;
+    let gate = agent_gate(host, agent.id);
+    let mut dispatch = gate.lock().unwrap_or_else(|p| p.into_inner());
+    // Its dispatcher then finds the claim withdrawn, as after
+    // `withdraw_undelivered`.
+    let claim = dispatch
+        .as_mut()
+        .filter(|claim| claim.run == run && claim.admission.is_some());
+    let removed = {
+        let mut registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+        match registry.drop_waiting_run(agent.id, run, claim.is_some(), REMOVED, now())? {
+            Some(removed) => removed,
+            None => {
+                let sent = registry.agent_run(run).is_ok_and(|run| {
+                    run.agent == agent.id
+                        && (run.provider_key.is_some() || !run.state.is_terminal())
+                });
+                return Err(if sent {
+                    "That message was already sent to the agent, so it can't be removed."
+                } else {
+                    LEFT_THE_QUEUE
+                }
+                .into());
+            }
+        }
+    };
+    if let Some(claim) = claim {
+        claim.admission = None;
+    }
+    drop(dispatch);
+    announce(host, &registry);
+    if let Some(message) = removed
+        .key
+        .strip_prefix(crate::agent_execution::MESSAGE_RUN_KEY)
+        .and_then(|id| id.parse().ok())
+        && let Err(error) = mailbox::tell_removed(&registry, agent, message)
+    {
+        tracing::warn!(%error, %run, "the sender of a removed message could not be told");
+    }
+    // Something may have waited behind it.
+    mailbox::wake(host);
+    Ok(())
+}
 
 /// Waits, without the agent's gate, until a bound provider can take its
 /// first prompt.
@@ -4447,6 +4564,15 @@ fn close_as(
                     state
                         .chats
                         .get(&session.id)
+                        // A page of its saved history that a window opened in
+                        // a later daemon says nothing about its process.
+                        .filter(|record| {
+                            !record.handle().is_read_only_history()
+                                || crate::agent_execution::same_chat_process(
+                                    &record.session(),
+                                    session,
+                                )
+                        })
                         .map(|record| {
                             super::chat::CloseTarget::for_execution(&state, record, session)
                         })
@@ -4970,6 +5096,140 @@ fn offered<'a>(request: &'a chat::Request, action: &str) -> Result<&'a chat::Cho
     })
 }
 
+/// Resolves each answer's field name against `request.fields`, matching an
+/// exact `field.id` first and then an unambiguous `field.label` (exact case
+/// first, then ASCII case-insensitive). Answers that resolve to the same
+/// canonical `field.id` merge their values in order.
+fn resolve_answer_fields(
+    request: &chat::Request,
+    answers: Vec<chat::Answer>,
+) -> Result<Vec<chat::Answer>, String> {
+    let mut resolved: Vec<chat::Answer> = Vec::with_capacity(answers.len());
+    for answer in answers {
+        let field = resolve_answer_field(request, &answer.field)?;
+        match resolved
+            .iter_mut()
+            .find(|existing| existing.field == field.id)
+        {
+            Some(existing) => existing.values.extend(answer.values),
+            None => resolved.push(chat::Answer {
+                field: field.id.clone(),
+                values: answer.values,
+            }),
+        }
+    }
+    Ok(resolved)
+}
+
+fn resolve_answer_field<'a>(
+    request: &'a chat::Request,
+    name: &str,
+) -> Result<&'a chat::Field, String> {
+    if let Some(field) = request.fields.iter().find(|field| field.id == name) {
+        return Ok(field);
+    }
+    let exact_labels: Vec<&chat::Field> = request
+        .fields
+        .iter()
+        .filter(|field| {
+            let label = field.label.trim();
+            !label.is_empty() && label == name
+        })
+        .collect();
+    match exact_labels.as_slice() {
+        [only] => return Ok(*only),
+        [] => {}
+        many => return Err(ambiguous_field_error(request, name, many)),
+    }
+    let ci_labels: Vec<&chat::Field> = request
+        .fields
+        .iter()
+        .filter(|field| {
+            let label = field.label.trim();
+            !label.is_empty() && label.eq_ignore_ascii_case(name)
+        })
+        .collect();
+    match ci_labels.as_slice() {
+        [only] => Ok(*only),
+        [] => Err(unknown_field_error(request, name)),
+        many => Err(ambiguous_field_error(request, name, many)),
+    }
+}
+
+fn ambiguous_field_error(request: &chat::Request, name: &str, matches: &[&chat::Field]) -> String {
+    let keys: Vec<String> = matches
+        .iter()
+        .map(|field| format!("{:?}", field.id))
+        .collect();
+    format!(
+        "Request {} has multiple fields labeled {name}; use the full field key: {}",
+        request.id,
+        keys.join(", ")
+    )
+}
+
+fn unknown_field_error(request: &chat::Request, name: &str) -> String {
+    if request.fields.is_empty() {
+        return format!(
+            "Request {} has no field {name} (this request takes no fields)",
+            request.id
+        );
+    }
+    let accepted: Vec<String> = request
+        .fields
+        .iter()
+        .enumerate()
+        .map(|(index, field)| accepted_field_name(&request.fields, index, field))
+        .collect();
+    let noun = if accepted.len() == 1 {
+        "field"
+    } else {
+        "fields"
+    };
+    format!(
+        "Request {} has no field {name}; accepted {noun}: {}",
+        request.id,
+        accepted.join(", ")
+    )
+}
+
+fn accepted_field_name(fields: &[chat::Field], index: usize, field: &chat::Field) -> String {
+    let is_simple = |text: &str| {
+        !text.is_empty()
+            && text
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "-_./~:@%+=,".contains(c))
+    };
+    let label = field.label.trim();
+    let prefer_label =
+        field.id.contains('=') || (!is_simple(&field.id) && label.len() < field.id.len());
+    let unique_label =
+        !label.is_empty() && !label.contains('=') && !label.chars().any(char::is_control) && {
+            let mut matches = 0usize;
+            let mut collides = false;
+            for (other_index, other) in fields.iter().enumerate() {
+                if other_index != index && other.id.eq_ignore_ascii_case(label) {
+                    collides = true;
+                    break;
+                }
+                if other.label.trim().eq_ignore_ascii_case(label) {
+                    matches += 1;
+                }
+            }
+            !collides && matches == 1
+        };
+    let chosen = if prefer_label && unique_label {
+        label
+    } else {
+        field.id.as_str()
+    };
+    if is_simple(chosen) {
+        chosen.to_owned()
+    } else {
+        format!("{chosen:?}")
+    }
+}
+
 /// Whether answering `request` with `choice` lasts past that request, which
 /// an agent that is asked itself doesn't decide. A plan's modes aren't
 /// counted: an agent approves one only into a mode it could start its child
@@ -5404,6 +5664,7 @@ fn control(
                 .find(|request| request.id == request_id)
                 .ok_or(chat::PROMPT_GONE)?;
             let choice = offered(request, &action)?;
+            let answers = resolve_answer_fields(request, answers)?;
             let provider = target.provider();
             let caller = caller_ceiling(host, authority)?;
             // An agent that runs with nothing asking gives any answer the
@@ -5465,15 +5726,6 @@ fn control(
                 }
                 None => ceiling.approval_refusal(),
             };
-            if let Some(answer) = answers
-                .iter()
-                .find(|answer| !request.fields.iter().any(|field| field.id == answer.field))
-            {
-                return Err(format!(
-                    "Request {request_id} has no field {}",
-                    answer.field
-                ));
-            }
             let command = Command::Answer {
                 request_id: request_id.clone(),
                 action,
@@ -5914,19 +6166,30 @@ fn operate_console(
             let stops = super::unfinished::stops(host);
             let gate = agent_gate(host, id);
             let _dispatch = gate.lock().unwrap_or_else(|p| p.into_inner());
-            let accepted = registry
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .submit_agent_with_spec(
+            let accepted = {
+                let mut store = registry.lock().unwrap_or_else(|p| p.into_inner());
+                // The person sees what was cut off, and goes on from it. An
+                // agent here may not be the owner whose word that takes.
+                let goes_on = operator == Operator::Person
+                    && store
+                        .previous_agent_acceptance(&agent.origin, &request)?
+                        .is_none();
+                let interrupted = if goes_on {
+                    store.unacknowledged_interruption(id)?
+                } else {
+                    None
+                };
+                store.submit_agent_with_spec(
                     &agent.origin,
                     &request,
                     Selection {
                         waits_for_slot: true,
                         ..Default::default()
                     },
-                    None,
+                    interrupted,
                     now(),
-                )?;
+                )?
+            };
             claim(Some(accepted.run.id))?;
             let who = match operator {
                 Operator::Person => Who::Person,

@@ -304,6 +304,18 @@ impl ControlClient {
         self.request_named(request)
     }
 
+    /// Asks what others gave the agent of a chat that still waits, and may
+    /// drop one of it; see [`crate::chat::waiting_work`]. `Ok(None)` from a
+    /// daemon that predates the question.
+    pub fn chat_waiting_work(
+        &mut self,
+        request: crate::chat::waiting_work::Request,
+    ) -> Result<Option<Vec<crate::chat::waiting_work::Entry>>, ControlError> {
+        Ok(self
+            .request_named(crate::terminal_ipc::named::ChatWaitingWork(request))?
+            .map(|reply| reply.0))
+    }
+
     /// Asks the daemon to choose and reserve the account a native chat about
     /// to start runs on; see [`crate::terminal_ipc::named::ChatAccountRoute`].
     /// `Ok(None)` from a daemon that predates the route, whose caller starts

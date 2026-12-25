@@ -174,8 +174,11 @@ What the project forbids still holds where the provider has a way to be told, an
   closes it and keeps what you wrote.
 - Deleting a channel in the app stops and closes its chats and terminals. You can
   open the chats again from **Resume chat**, but the channel and its terminals
-  can't be brought back. `cagents channel close` removes the channel without
-  stopping them, so close them first.
+  can't be brought back. `cagents channel close` does the same, but leaves
+  an automation's unfinished run going. When a chat isn't idle, or a terminal is
+  open there, it names them and does nothing until you add `--yes`. If something
+  can't be stopped, it keeps the channel. `cagents project close` does this for
+  every channel in a project.
 
 ### Move and reorder panes
 
@@ -276,7 +279,7 @@ last column.
 | Show or hide every pane's inspector (also the inspectors button at the top right) | `Alt+Shift+I` | `Cmd+Option+Shift+I` |
 | Show projects needing attention / all projects | `Alt+A` | `Cmd+Option+A` |
 | Move from a chat's message box to the request or question waiting for you; `Escape` leaves a question unanswered | `Shift+Tab` | `Shift+Tab` |
-| Next / previous agent to look at: waiting for you, failed, then unread | `Alt+Shift+A` / `Alt+Shift+Z` | `Cmd+Option+Shift+A` / `Cmd+Option+Shift+Z` |
+| Next / previous agent to look at: waiting for you, failed, out of usage, unknown outcome, then unread | `Alt+Shift+A` / `Alt+Shift+Z` | `Cmd+Option+Shift+A` / `Cmd+Option+Shift+Z` |
 | Open worktrees | `Ctrl+Shift+E` | `Cmd+Shift+E` |
 | Open candidates (while **Show candidates** is on) | `Ctrl+Shift+K` | `Cmd+Shift+K` |
 | Open settings | `Ctrl+Comma` | `Cmd+Comma` |
@@ -2512,7 +2515,10 @@ ahead of the rest. Its context menu copies it, and hovering its text shows
 more of it. Two or more messages sit under a heading that folds them, numbered
 in the order they go; where some go at the next step and others the next turn,
 each says which instead. **Send now** hands what is waiting to the agent before
-the turn ends, where the provider can take it early.
+the turn ends, where the provider can take it early. While it is offered, the
+send key does the same when nothing is typed or attached and no request waits
+for your answer. If Claude Code doesn't answer within half a minute, the queue
+says **not taken yet, try again**; trying again never sends a message twice.
 
 Revising a waiting message means taking it back. The message leaves the queue
 and returns to the composer with its attachments, ahead of anything typed
@@ -2542,6 +2548,12 @@ after the stop** while it stops and **Waiting for you** once it has. **Send
 now** sends them then, and so does the next message you send, also one written
 while the turn is stopping. A command such as `/compact` leaves them waiting. A
 turn that ends by itself sends the queue as usual.
+What another agent or the command line queued for this chat's agent is listed
+there too, with who sent it and what it waits for, and stays queued after
+**Stop**. **Remove from the queue** drops it before the agent gets it, and
+whoever sent it can see that you did. Messages cagents has yet to hand to the
+agent aren't listed, nor is anything for agents in terminals or chats on another
+device.
 
 If Oh My Pi moves to another conversation before it has read a message, the chat
 says so and offers the message again. An empty message box takes it. If it isn't
@@ -3074,9 +3086,10 @@ dropped, a notice says how many. Closing the terminal deletes its output.
   and around again. While the pointer is over the list they hold still, so no
   row moves as you press it, and the bell counts what arrived meanwhile.
 - `Alt+Shift+A` goes through every agent to look at, in any project: those
-  waiting for you first, then the failed ones, then the finished ones you
-  haven't read, and around again. `Alt+Shift+Z` goes the other way. To return to
-  where you were, press `Alt+Tab`, or `Ctrl+Tab` for a tab of the same channel. The
+  waiting for you first, then the failed ones, then those out of usage, then
+  unread runs with an unknown outcome, then the finished ones you haven't read,
+  and around again. `Alt+Shift+Z` goes the other way. To return to where you
+  were, press `Alt+Tab`, or `Ctrl+Tab` for a tab of the same channel. The
   command palette has both, as **Next agent to look at** and **Previous agent to look
   at**.
 - **Mark as read** in a channel's or worktree's menu clears what is unread

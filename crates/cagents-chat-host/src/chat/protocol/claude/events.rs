@@ -379,6 +379,7 @@ impl Claude {
             forget: [
                 session_id,
                 history,
+                history_rest,
                 history_error,
                 restart_notice,
                 pending,
@@ -386,6 +387,7 @@ impl Claude {
                 permissions,
                 send_now,
                 send_now_request,
+                send_now_ask_again,
                 hand_over,
                 held_stop_notice,
                 refused_calls,

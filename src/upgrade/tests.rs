@@ -3172,6 +3172,28 @@ fn the_command_sets_an_update_aside_before_any_start_after_a_reboot() {
     );
 }
 
+#[test]
+fn the_command_says_when_there_is_no_update_to_set_aside() {
+    if !after_a_reboot("the_command_says_when_there_is_no_update_to_set_aside") {
+        return;
+    }
+    let nothing = || {
+        assert_eq!(
+            abandon_after(|| panic!("there is nothing to look for")).unwrap_err(),
+            "There is no interrupted update to set aside, so nothing was changed."
+        );
+    };
+    nothing();
+    // Nor once it was set aside, which stays noted for the next start.
+    let store = Store::discover().unwrap();
+    let (ended, evidence) = save_update(&store, &BootId::new("earlier"), Phase::Restoring);
+    let abandoned = abandon_after(|| Ok(())).unwrap();
+    nothing();
+    assert_eq!(fs::read(abandoned.archive).unwrap(), evidence);
+    assert_eq!(store.abandoned_checkpoints().unwrap().count(), 1);
+    assert_eq!(store.set_aside().sources, [ended]);
+}
+
 /// A chat's agent program, at work in this test's process list until its
 /// directory there is removed.
 #[cfg(target_os = "linux")]
@@ -3299,6 +3321,981 @@ fn an_update_is_left_alone_while_its_installation_is_updating() {
     drop(worker);
     abandon_from(Some(&executable), || Ok(())).unwrap();
     assert!(!store.path.exists());
+}
+
+/// A complete installation that serves `served`, and its command.
+fn installation(root: &Path, served: &str) -> std::path::PathBuf {
+    crate::secure_file::prepare_private_directory(root).unwrap();
+    fs::write(root.join(".cagents-install-root"), "cagents install root\n").unwrap();
+    let bin = root.join("versions").join(served).join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    for program in ["cagents", "cagentsd", "cagents-ui"] {
+        fs::write(bin.join(program), "fixture").unwrap();
+    }
+    std::os::unix::fs::symlink(root.join("versions").join(served), root.join("current")).unwrap();
+    bin.join("cagents")
+}
+
+/// Each refusal of an installer over an interrupted update names the way past
+/// it, and only for the checkpoint it is about and while nothing uses it.
+#[test]
+fn a_refusal_names_the_steps_past_an_update_that_nothing_uses() {
+    use crate::update::{Locks, explain_interrupted_update};
+    use std::os::unix::fs::OpenOptionsExt;
+    if !after_a_reboot("a_refusal_names_the_steps_past_an_update_that_nothing_uses") {
+        return;
+    }
+    let store = Store::discover().unwrap();
+    let prefix = store.path.with_file_name("installation");
+    let program = installation(&prefix, "0.2.20");
+    let explain = |phase, locks| explain_interrupted_update("the cause", phase, &program, locks);
+    assert_eq!(explain(Phase::Ready, Locks::Unknown), "the cause");
+
+    let (_, evidence) = save_update(&store, &BootId::new("earlier"), Phase::Restoring);
+    // It is about another checkpoint than the one there.
+    assert_eq!(explain(Phase::Prepared, Locks::Unknown), "the cause");
+    let steps = explain(Phase::Restoring, Locks::Unknown);
+    assert!(steps.contains("Your chats are kept"), "{steps}");
+    assert!(
+        steps.contains(SET_ASIDE_INTERRUPTED_UPDATE) && !steps.contains("abandon-upgrade"),
+        "{steps}"
+    );
+    assert!(steps.ends_with("(the cause)"), "{steps}");
+    assert!(!steps.contains("daemon start"), "{steps}");
+
+    let at_work = |locks| {
+        let refusal = explain(Phase::Restoring, locks);
+        assert!(refusal.contains("Wait until it has finished"), "{refusal}");
+        assert!(!refusal.contains(SET_ASIDE_INTERRUPTED_UPDATE), "{refusal}");
+    };
+    // A background service holds this, whoever holds the updater's locks.
+    let paths = crate::daemon::RuntimePaths::discover().unwrap();
+    let lease = crate::daemon::HostLease::acquire_for_maintenance(&paths).unwrap();
+    at_work(Locks::Unknown);
+    at_work(Locks::Held);
+    drop(lease);
+
+    let fence = crate::instance::UiUpdateGuard::acquire().unwrap();
+    at_work(Locks::Unknown);
+    let own = explain(Phase::Restoring, Locks::Held);
+    assert!(own.contains(SET_ASIDE_INTERRUPTED_UPDATE), "{own}");
+    drop(fence);
+
+    let updates = prefix.join(".update");
+    crate::secure_file::prepare_private_directory(&updates).unwrap();
+    let lock = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(updates.join("lock"))
+        .unwrap();
+    let job = crate::instance::owned_file_lock(lock, libc::LOCK_EX | libc::LOCK_NB).unwrap();
+    at_work(Locks::Unknown);
+    drop(job);
+    assert!(explain(Phase::Restoring, Locks::Unknown).contains(SET_ASIDE_INTERRUPTED_UPDATE));
+    assert_eq!(fs::read(&store.path).unwrap(), evidence);
+}
+
+/// Only a command that can set it aside is named, and only while nobody else
+/// could be using it.
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn an_unreadable_update_names_the_selected_command_that_can_set_it_aside() {
+    use crate::update::{Locks, explain_interrupted_update};
+    use std::os::unix::fs::PermissionsExt;
+    if !after_a_reboot("an_unreadable_update_names_the_selected_command_that_can_set_it_aside") {
+        return;
+    }
+    let store = Store::discover().unwrap();
+    let older = installation(&store.path.with_file_name("older"), "0.2.19");
+    let prefix = store.path.with_file_name("installation");
+    let program = installation(&prefix, "0.2.20");
+    fs::write(&store.path, b"not a checkpoint").unwrap();
+    let mode = |mode| {
+        fs::set_permissions(&store.path, fs::Permissions::from_mode(mode)).unwrap();
+    };
+    mode(0o600);
+    let explain = |program: &Path| {
+        explain_interrupted_update("the cause", Phase::Restoring, program, Locks::Unknown)
+    };
+    let command = prefix.join("current/bin/cagents");
+    let text = explain(&program);
+    assert!(
+        text.contains(&format!(
+            "{} daemon abandon-upgrade --yes` in a terminal",
+            crate::process::shell_quote(&command.to_string_lossy())
+        )),
+        "{text}"
+    );
+    assert!(text.ends_with("and try again. (the cause)"), "{text}");
+
+    // Its command needs the runtime files that a restart removed.
+    assert_eq!(explain(&older), "the cause");
+    // The command refuses a file that others could have written.
+    mode(0o644);
+    assert_eq!(explain(&program), "the cause");
+    mode(0o600);
+    let paths = crate::daemon::RuntimePaths::discover().unwrap();
+    let lease = crate::daemon::HostLease::acquire_for_maintenance(&paths).unwrap();
+    assert_eq!(explain(&program), "the cause");
+    drop(lease);
+
+    abandon_from(Some(&command), || Ok(())).unwrap();
+    assert!(!store.path.exists());
+}
+
+#[test]
+fn a_reservation_that_is_not_released_names_a_way_on_that_is_always_true() {
+    use crate::update::UpdateError;
+    assert_eq!(
+        reservation_refusal(UpdateError::Busy),
+        "Another update of Cagents hasn't finished, so nothing was changed. Wait until it has finished. If it doesn't finish, restart this computer, then try again."
+    );
+    assert_eq!(
+        reservation_refusal(UpdateError::UnsupportedInstallation),
+        UpdateError::UnsupportedInstallation.to_string()
+    );
+}
+
+/// A checkpoint that was there before an installation began, while nothing
+/// ran, is stuck. One that came later can be a newer update's.
+#[test]
+fn an_installer_names_the_steps_only_past_an_update_older_than_itself() {
+    use crate::update::recovery::Census;
+    if !after_a_reboot("an_installer_names_the_steps_only_past_an_update_older_than_itself") {
+        return;
+    }
+    let store = Store::discover().unwrap();
+    let program = installation(&store.path.with_file_name("installation"), "0.2.20");
+    let (mut other, evidence) = save_update(&store, &BootId::new("earlier"), Phase::Ready);
+    other.host_session_id = HostSessionId::new("other");
+    let census = |source: Option<&HostSessionProof>, before: Option<&str>| -> Census {
+        serde_json::from_value(serde_json::json!({
+            "version": 1,
+            "transaction": uuid::Uuid::new_v4(),
+            "source": source,
+            "terminals": [],
+            "chats": [],
+            "checkpoint_before": before,
+        }))
+        .unwrap()
+    };
+    let refusal = |census: &Census, installer| {
+        let refusal = census.inspect_restart(installer).unwrap_err().to_string();
+        assert!(refusal.contains("Your chats are kept"), "{refusal}");
+        assert!(
+            refusal.contains("a different source owns the checkpoint"),
+            "a window recognizes it: {refusal}"
+        );
+        refusal
+    };
+    let digest = crate::digest::sha256_hex(&evidence);
+    let stuck = census(None, Some(&digest));
+    assert!(refusal(&stuck, Some(&program)).contains(SET_ASIDE_INTERRUPTED_UPDATE));
+    // An update worker is still at work.
+    assert!(!refusal(&stuck, None).contains(SET_ASIDE_INTERRUPTED_UPDATE));
+    for newer in [census(None, None), census(Some(&other), Some(&digest))] {
+        assert!(!refusal(&newer, Some(&program)).contains(SET_ASIDE_INTERRUPTED_UPDATE));
+    }
+
+    // Its own checkpoint, left while its background service reopened chats.
+    let (own, _) = save_update(&store, &BootId::new("earlier"), Phase::Restoring);
+    let own = census(Some(&own), None);
+    let refusal = own.inspect_restart(Some(&program)).unwrap_err().to_string();
+    assert!(refusal.contains(SET_ASIDE_INTERRUPTED_UPDATE), "{refusal}");
+    let refusal = own.inspect_restart(None).unwrap_err().to_string();
+    assert!(!refusal.contains(SET_ASIDE_INTERRUPTED_UPDATE), "{refusal}");
+}
+
+/// An installer's own program isn't in the installation it replaces, and right
+/// after a restart nothing has created the runtime files yet.
+#[test]
+fn an_installer_sets_an_update_aside_only_after_a_yes() {
+    use crate::update::settle_for_installer_with as settle;
+    if !after_a_reboot("an_installer_sets_an_update_aside_only_after_a_yes") {
+        return;
+    }
+    let store = Store::discover().unwrap();
+    let prefix = store.path.with_file_name("installation");
+    installation(&prefix, "0.2.19");
+    let runtime = std::env::var_os("XDG_RUNTIME_DIR").unwrap();
+    let unasked = |_: &str| -> std::io::Result<Option<String>> { panic!("there is no question") };
+    assert_eq!(settle(&prefix, false, false, unasked), Ok(false));
+
+    let here = crate::daemon::read_boot_id().unwrap();
+    let earlier = BootId::new("earlier");
+    // The new version goes on with these itself.
+    for boot in [&here, &earlier] {
+        let (_, evidence) = save_update(&store, boot, Phase::Ready);
+        assert_eq!(settle(&prefix, false, false, unasked), Ok(false));
+        assert_eq!(fs::read(&store.path).unwrap(), evidence);
+    }
+
+    let mut archives = 0;
+    for (boot, phase) in [
+        (&here, Phase::Prepared),
+        (&here, Phase::Restoring),
+        (&earlier, Phase::Prepared),
+        (&earlier, Phase::Restoring),
+    ] {
+        let (_, evidence) = save_update(&store, boot, phase);
+        for (answer, said) in [
+            (Some("\n"), "Nothing was changed"),
+            (Some(""), "Nothing was changed"),
+            (Some("no\n"), "Nothing was changed"),
+            (Some("yes please\n"), "Nothing was changed"),
+            (None, "add --set-aside-interrupted-update"),
+        ] {
+            let refusal = settle(&prefix, false, false, |question| {
+                assert!(question.contains("Your chats are kept"), "{question}");
+                Ok(answer.map(str::to_owned))
+            })
+            .unwrap_err();
+            assert!(refusal.contains(said), "{refusal}");
+            assert_eq!(fs::read(&store.path).unwrap(), evidence);
+        }
+        if archives == 0 {
+            assert_eq!(
+                fs::read_dir(&runtime).unwrap().count(),
+                0,
+                "looking and asking create nothing"
+            );
+        }
+
+        assert_eq!(
+            settle(&prefix, false, false, |_| Ok(Some("Yes\n".into()))),
+            Ok(true)
+        );
+        assert!(!store.path.exists());
+        archives += 1;
+        // Each is kept beside the ones from before.
+        assert_eq!(store.abandoned_checkpoints().unwrap().count(), archives);
+    }
+
+    // The option that a refusal names answers the question.
+    save_update(&store, &here, Phase::Restoring);
+    assert_eq!(settle(&prefix, true, false, unasked), Ok(true));
+}
+
+/// A Ready checkpoint of `boot` that promised terminals.
+fn save_ready_with_terminals(store: &Store, boot: &BootId) -> Vec<u8> {
+    let (_, evidence) = save_update(store, boot, Phase::Ready);
+    let mut saved: serde_json::Value = serde_json::from_slice(&evidence).unwrap();
+    saved["preserve_carried"] = true.into();
+    saved["carried"] = serde_json::json!([{}]);
+    fs::write(&store.path, serde_json::to_vec(&saved).unwrap()).unwrap();
+    fs::read(&store.path).unwrap()
+}
+
+/// The new version may have failed to finish one. Its refusal then leads to
+/// the option, as running the installer the same way would end the same way.
+#[test]
+fn a_ready_update_is_set_aside_unasked_only_with_the_option() {
+    use crate::update::{Locks, explain_interrupted_update, settle_for_installer_with as settle};
+    if !after_a_reboot("a_ready_update_is_set_aside_unasked_only_with_the_option") {
+        return;
+    }
+    let store = Store::discover().unwrap();
+    let prefix = store.path.with_file_name("installation");
+    let program = installation(&prefix, "0.2.20");
+    let here = crate::daemon::read_boot_id().unwrap();
+    let earlier = BootId::new("earlier");
+    for (boot, terminals, asks) in [
+        (&here, false, false),
+        (&earlier, false, false),
+        (&here, true, false),
+        (&earlier, true, true),
+    ] {
+        let evidence = if terminals {
+            save_ready_with_terminals(&store, boot)
+        } else {
+            save_update(&store, boot, Phase::Ready).1
+        };
+        let steps = explain_interrupted_update("the cause", Phase::Ready, &program, Locks::Unknown);
+        assert_eq!(steps.contains("answer y"), asks, "{steps}");
+        assert_eq!(
+            steps.contains("sh -s -- --set-aside-interrupted-update"),
+            !asks,
+            "{steps}"
+        );
+
+        let mut questions = 0;
+        let settled = settle(&prefix, false, false, |_| {
+            questions += 1;
+            Ok(Some("no\n".into()))
+        });
+        assert_eq!((settled.is_err(), questions), (asks, usize::from(asks)));
+        assert_eq!(fs::read(&store.path).unwrap(), evidence);
+
+        let settled = settle(&prefix, true, false, |_| unreachable!());
+        assert_eq!(settled, Ok(true));
+        assert!(!store.path.exists());
+    }
+    assert_eq!(store.abandoned_checkpoints().unwrap().count(), 4);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn the_option_leaves_a_ready_update_whose_agent_still_runs() {
+    use crate::update::settle_for_installer_with as settle;
+    if !after_a_reboot("the_option_leaves_a_ready_update_whose_agent_still_runs") {
+        return;
+    }
+    let store = Store::discover().unwrap();
+    let prefix = store.path.with_file_name("installation");
+    let (pid, agent) = start_agent();
+    let here = crate::daemon::read_boot_id().unwrap();
+    for (boot, way_on) in [
+        (
+            &here,
+            "Restart this computer, then run the installer again.",
+        ),
+        (
+            &BootId::new("earlier"),
+            " to end it, then run the installer again.",
+        ),
+    ] {
+        let (_, evidence) = save_update(&store, boot, Phase::Ready);
+        for ignoring_agents in [false, true] {
+            let refusal = settle(&prefix, true, ignoring_agents, |_| unreachable!()).unwrap_err();
+            assert!(
+                refusal.contains(&format!("claude (PID {pid})")),
+                "{refusal}"
+            );
+            assert!(
+                refusal.ends_with(&format!(
+                    "{way_on} Add --set-aside-interrupted-update again when you do, as the installer may not ask."
+                )),
+                "{refusal}"
+            );
+            assert_eq!(fs::read(&store.path).unwrap(), evidence);
+        }
+    }
+    fs::remove_dir_all(agent).unwrap();
+    assert_eq!(settle(&prefix, true, false, |_| unreachable!()), Ok(true));
+}
+
+/// Terminals that an update promised to keep are gone after a restart, and a
+/// daemon refuses to start without them.
+#[test]
+fn an_installer_asks_about_a_ready_update_whose_terminals_a_restart_ended() {
+    use crate::update::settle_for_installer_with as settle;
+    if !after_a_reboot("an_installer_asks_about_a_ready_update_whose_terminals_a_restart_ended") {
+        return;
+    }
+    let store = Store::discover().unwrap();
+    let prefix = store.path.with_file_name("installation");
+    let here = crate::daemon::read_boot_id().unwrap();
+    for (boot, asked) in [(&BootId::new("earlier"), true), (&here, false)] {
+        save_ready_with_terminals(&store, boot);
+        let mut questions = 0;
+        let settled = settle(&prefix, false, false, |_| {
+            questions += 1;
+            Ok(Some("y\n".into()))
+        });
+        assert_eq!((settled, questions), (Ok(asked), usize::from(asked)));
+    }
+}
+
+#[test]
+fn an_installer_leaves_an_update_that_something_can_still_use() {
+    use crate::update::settle_for_installer_with as settle;
+    use std::os::unix::fs::OpenOptionsExt;
+    if !after_a_reboot("an_installer_leaves_an_update_that_something_can_still_use") {
+        return;
+    }
+    let store = Store::discover().unwrap();
+    let prefix = store.path.with_file_name("installation");
+    installation(&prefix, "0.2.19");
+    let (_, evidence) = save_update(&store, &BootId::new("earlier"), Phase::Restoring);
+    // Saying yes beforehand answers for none of these.
+    let refused = |said: &str| {
+        let refusal = settle(&prefix, true, false, |_| unreachable!()).unwrap_err();
+        assert!(refusal.contains(said), "{refusal}");
+        assert_eq!(fs::read(&store.path).unwrap(), evidence);
+    };
+
+    let fence = crate::instance::UiUpdateGuard::acquire().unwrap();
+    refused("Wait until it has finished");
+    drop(fence);
+
+    let updates = prefix.join(".update");
+    crate::secure_file::prepare_private_directory(&updates).unwrap();
+    let lock = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(updates.join("lock"))
+        .unwrap();
+    let job = crate::instance::owned_file_lock(lock, libc::LOCK_EX | libc::LOCK_NB).unwrap();
+    refused("Wait until it has finished");
+    drop(job);
+
+    let paths = crate::daemon::RuntimePaths::discover().unwrap();
+    let lease = crate::daemon::HostLease::acquire_for_maintenance(&paths).unwrap();
+    refused("Wait until it has finished");
+    drop(lease);
+
+    // A lock that can't be read rules nothing out.
+    fs::remove_file(&paths.lock).unwrap();
+    fs::create_dir(&paths.lock).unwrap();
+    // It is still so after the restart that this update is from before.
+    refused("Once that is resolved, run the installer again");
+    fs::remove_dir(&paths.lock).unwrap();
+
+    // A daemon starts, or the update moves on, while the person reads.
+    let refusal = settle(&prefix, false, false, |_| {
+        std::mem::forget(crate::daemon::HostLease::acquire_for_maintenance(&paths).unwrap());
+        Ok(Some("yes\n".into()))
+    });
+    assert!(refusal.is_err(), "{refusal:?}");
+    assert_eq!(fs::read(&store.path).unwrap(), evidence);
+}
+
+/// An update that a restart ended, and the recovery-only service of the version
+/// it stopped at, as this test's child processes.
+#[cfg(target_os = "linux")]
+struct OldUpdate {
+    store: Store,
+    prefix: std::path::PathBuf,
+    evidence: Vec<u8>,
+    chat: TerminalId,
+    service: std::process::Child,
+}
+
+#[cfg(target_os = "linux")]
+impl OldUpdate {
+    /// `name` tells it from others of the same test. The service ignores
+    /// SIGTERM if it is `deaf`.
+    fn start(name: &str, phase: Phase, deaf: bool) -> Self {
+        use crate::{
+            daemon::{HostLease, RuntimePaths},
+            update::recovery::{RecoveryOnly, fake},
+        };
+        use std::os::{fd::AsRawFd, unix::process::CommandExt};
+
+        let store = Store::discover().unwrap();
+        let prefix = store.path.with_file_name(name);
+        let cagentsd = installation(&prefix, "0.2.19").with_file_name("cagentsd");
+        fs::copy("/bin/sleep", &cagentsd).unwrap();
+
+        save_update(&store, &BootId::new("earlier"), phase);
+        let chat = TerminalId::new();
+        let mut saved: serde_json::Value =
+            serde_json::from_slice(&fs::read(&store.path).unwrap()).unwrap();
+        saved["chats"] = serde_json::json!([{ "source": { "id": chat } }]);
+        let evidence = serde_json::to_vec(&saved).unwrap();
+        fs::write(&store.path, &evidence).unwrap();
+
+        // The lock file as a daemon creates it, held by the service alone once
+        // this copy of its descriptor is closed.
+        let paths = RuntimePaths::discover().unwrap();
+        drop(HostLease::acquire_for_maintenance(&paths).unwrap());
+        let lock = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&paths.lock)
+            .unwrap();
+        let fd = lock.as_raw_fd();
+        // SAFETY: flock receives a live descriptor and no pointers.
+        assert_eq!(unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) }, 0);
+        let mut command = std::process::Command::new(&cagentsd);
+        command.arg0("sleep").arg("600");
+        // SAFETY: both calls are async-signal-safe.
+        unsafe {
+            command.pre_exec(move || {
+                if deaf {
+                    libc::signal(libc::SIGTERM, libc::SIG_IGN);
+                }
+                if libc::fcntl(fd, libc::F_SETFD, 0) == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let service = command.spawn().unwrap();
+        let old = Self {
+            store,
+            prefix,
+            evidence,
+            chat,
+            service,
+        };
+        old.hold_lock(old.service.id(), "recovering");
+        old.lists(1, old.service.id(), "/versions/bin/cagentsd", "cagentsd\0");
+        fake::answer(
+            crate::terminal_ipc::StartupState::Retained {
+                detail: "a terminal couldn't be authenticated".into(),
+            },
+            RecoveryOnly {
+                codex: vec![chat],
+                open_terminals: 0,
+            },
+        );
+        old
+    }
+
+    /// Names `pid` in the lock as the daemon `session`.
+    fn hold_lock(&self, pid: u32, session: &str) {
+        let owner = serde_json::json!({
+            "pid": pid,
+            "proof": HostSessionProof {
+                host_session_id: HostSessionId::new(session),
+                boot_id: crate::daemon::read_boot_id().unwrap(),
+                host_incarnation: HostIncarnation::new("incarnation"),
+            },
+        });
+        let paths = crate::daemon::RuntimePaths::discover().unwrap();
+        fs::write(paths.lock, serde_json::to_vec(&owner).unwrap()).unwrap();
+    }
+
+    /// Adds a child of `parent` to the process list. It runs no chat by its
+    /// environment, as the list keeps it after it ended.
+    fn lists(&self, parent: u32, pid: u32, executable: &str, command: &str) {
+        let processes = std::env::var_os(crate::test_fixture::PROCESS_LIST).unwrap();
+        left_running::tests::start_under(
+            parent,
+            Path::new(&processes),
+            pid,
+            executable,
+            command,
+            "PATH=/bin\0",
+        );
+    }
+
+    /// A Codex server for `chat` that `parent` started: its holder, its
+    /// program, and the holder's record.
+    fn serve(
+        &self,
+        parent: u32,
+        chat: TerminalId,
+    ) -> ([std::process::Child; 2], std::path::PathBuf) {
+        use crate::daemon::holder_registry::{self, Kind, Process, Record};
+        let children = [(); 2].map(|()| {
+            std::process::Command::new("/bin/sleep")
+                .arg("600")
+                .spawn()
+                .unwrap()
+        });
+        let [holder, codex] = children.each_ref().map(std::process::Child::id);
+        self.lists(parent, holder, "/versions/bin/cagentsd", "cagents-native\0");
+        self.lists(holder, codex, "/opt/codex", "codex\0app-server\0");
+        let directory = holder_registry::directory(Kind::Native).unwrap();
+        crate::secure_file::prepare_private_directory(&directory).unwrap();
+        Record {
+            version: 4,
+            build: None,
+            kind: Kind::Native,
+            application: crate::instance::APPLICATION_ID.into(),
+            boot: crate::daemon::read_boot_id().unwrap(),
+            terminal: chat,
+            holder: Process::read(holder as i32).unwrap(),
+            root: Process::read(codex as i32).unwrap(),
+        }
+        .create(&directory)
+        .unwrap();
+        (children, directory.join(format!("{chat}.json")))
+    }
+
+    /// Takes the server away again, so that the next case has none.
+    fn retire(&self, (children, record): ([std::process::Child; 2], std::path::PathBuf)) {
+        let processes = std::env::var_os(crate::test_fixture::PROCESS_LIST).unwrap();
+        for mut child in children {
+            assert_eq!(child.try_wait().unwrap(), None, "it was signalled");
+            fs::remove_dir_all(Path::new(&processes).join(child.id().to_string())).unwrap();
+            child.kill().unwrap();
+            child.wait().unwrap();
+        }
+        fs::remove_file(record).unwrap();
+    }
+
+    fn settle(
+        &self,
+        sure: bool,
+        ask: impl FnOnce(&str) -> std::io::Result<Option<String>>,
+    ) -> Result<bool, String> {
+        // The option answers for no service, so it asks all the same.
+        crate::update::settle_for_installer_with(&self.prefix, true, sure, ask)
+    }
+
+    /// Refuses with `said` without a question, and signals and changes nothing.
+    fn refuses(&mut self, said: &str) {
+        for sure in [false, true] {
+            let refusal = self
+                .settle(sure, |_| panic!("there is no question"))
+                .unwrap_err();
+            assert!(refusal.contains(said), "{refusal}");
+            self.is_untouched();
+        }
+    }
+
+    /// The same when `change` happens while the person reads the question.
+    fn refuses_after(&mut self, change: impl Fn(&Self), said: &str, restore: impl Fn(&Self)) {
+        for sure in [false, true] {
+            let old = &*self;
+            let refusal = old
+                .settle(sure, |_| {
+                    change(old);
+                    Ok(Some("y\n".into()))
+                })
+                .unwrap_err();
+            assert!(refusal.contains(said), "{refusal}");
+            assert!(!refusal.contains("was ended"), "{refusal}");
+            restore(old);
+            self.is_untouched();
+        }
+    }
+
+    fn is_untouched(&mut self) {
+        assert_eq!(self.service.try_wait().unwrap(), None, "it was signalled");
+        assert_eq!(fs::read(&self.store.path).unwrap(), self.evidence);
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for OldUpdate {
+    fn drop(&mut self) {
+        let _ = self.service.kill();
+        let _ = self.service.wait();
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn an_installer_ends_an_old_service_only_after_a_yes() {
+    use std::os::unix::process::ExitStatusExt;
+    if !after_a_reboot("an_installer_ends_an_old_service_only_after_a_yes") {
+        return;
+    }
+    // A new version can't finish even a ready update while it is held.
+    for (name, phase) in [("one", Phase::Restoring), ("two", Phase::Ready)] {
+        let mut old = OldUpdate::start(name, phase, true);
+        for (answer, said) in [
+            (Some("\n"), "Nothing was changed"),
+            (Some("no\n"), "Nothing was changed"),
+            (None, "in a terminal, and answer y"),
+        ] {
+            for agreed in [false, true] {
+                let refusal = crate::update::settle_for_installer_with(
+                    &old.prefix,
+                    agreed,
+                    false,
+                    |question| {
+                        assert!(question.contains("End that service"), "{question}");
+                        assert!(
+                            !question.contains("Codex may still be working"),
+                            "{question}"
+                        );
+                        Ok(answer.map(str::to_owned))
+                    },
+                )
+                .unwrap_err();
+                assert!(refusal.contains(said), "{refusal}");
+                assert!(!refusal.contains("--set-aside"), "{refusal}");
+                old.is_untouched();
+            }
+        }
+        assert_eq!(old.settle(false, |_| Ok(Some("y\n".into()))), Ok(true));
+        assert_eq!(
+            old.service.wait().unwrap().signal(),
+            Some(libc::SIGKILL),
+            "it ignores SIGTERM"
+        );
+        assert!(!old.store.path.exists());
+    }
+    assert_eq!(
+        Store::discover()
+            .unwrap()
+            .abandoned_checkpoints()
+            .unwrap()
+            .count(),
+        2
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_refusal_after_the_old_service_ended_says_so() {
+    if !after_a_reboot("a_refusal_after_the_old_service_ended_says_so") {
+        return;
+    }
+    let mut old = OldUpdate::start("installation", Phase::Restoring, false);
+    let mut newer = Vec::new();
+    let refusal = old
+        .settle(false, |_| {
+            newer = save_update(&old.store, &BootId::new("earlier"), Phase::Restoring).1;
+            Ok(Some("y\n".into()))
+        })
+        .unwrap_err();
+    assert!(refusal.contains("was ended"), "{refusal}");
+    assert!(!refusal.contains("nothing was changed"), "{refusal}");
+    assert!(old.service.wait().unwrap().code().is_none());
+    assert_eq!(fs::read(&old.store.path).unwrap(), newer);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn an_installer_ends_no_service_that_it_may_not() {
+    use crate::{
+        terminal_ipc::StartupState,
+        update::recovery::{RecoveryOnly, fake},
+    };
+    if !after_a_reboot("an_installer_ends_no_service_that_it_may_not") {
+        return;
+    }
+    // It would end at the first signal.
+    let mut old = OldUpdate::start("installation", Phase::Restoring, false);
+    let retained = |open_terminals| {
+        fake::answer(
+            StartupState::Retained {
+                detail: String::new(),
+            },
+            RecoveryOnly {
+                codex: Vec::new(),
+                open_terminals,
+            },
+        );
+    };
+
+    // The same version in another prefix is another installation.
+    let own = old.prefix.clone();
+    old.prefix = own.with_file_name("other");
+    installation(&old.prefix, "0.2.19");
+    old.refuses("isn't the one of the installation to replace");
+    old.prefix = own;
+
+    retained(1);
+    old.refuses("A terminal is still open");
+    retained(0);
+
+    let (pid, agent) = start_agent();
+    old.refuses(&format!("PID {pid}"));
+    fs::remove_dir_all(&agent).unwrap();
+
+    let holders =
+        crate::daemon::holder_registry::directory(crate::daemon::holder_registry::Kind::Native)
+            .unwrap();
+    crate::secure_file::prepare_private_directory(&holders).unwrap();
+    let unreadable = holders.join("unreadable.json");
+    fs::write(&unreadable, "{").unwrap();
+    old.refuses("couldn't check");
+    fs::remove_file(&unreadable).unwrap();
+
+    // An update begins while the person reads.
+    let update = std::cell::RefCell::new(None);
+    old.refuses_after(
+        |_| {
+            *update.borrow_mut() = Some(crate::instance::UiUpdateGuard::acquire().unwrap());
+        },
+        "while cagents is starting or updating",
+        |_| {
+            *update.borrow_mut() = None;
+        },
+    );
+    let updates = old.prefix.join(".update");
+    crate::secure_file::prepare_private_directory(&updates).unwrap();
+    let job = std::cell::RefCell::new(None);
+    old.refuses_after(
+        |_| {
+            use std::os::unix::fs::OpenOptionsExt;
+            let lock = fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .mode(0o600)
+                .open(updates.join("lock"))
+                .unwrap();
+            let held = crate::instance::owned_file_lock(lock, libc::LOCK_EX | libc::LOCK_NB);
+            *job.borrow_mut() = Some(held.unwrap());
+        },
+        "while cagents is updating",
+        |_| {
+            *job.borrow_mut() = None;
+        },
+    );
+
+    let service = old.service.id();
+    let restore = |old: &OldUpdate| old.hold_lock(service, "recovering");
+    old.refuses_after(
+        |old| old.hold_lock(std::process::id(), "recovering"),
+        "daemon ownership changed",
+        restore,
+    );
+    old.refuses_after(
+        |old| old.hold_lock(service, "another"),
+        "wasn't ended",
+        restore,
+    );
+    old.refuses_after(
+        |_| {
+            fake::answer(
+                StartupState::Ready,
+                RecoveryOnly {
+                    codex: Vec::new(),
+                    open_terminals: 0,
+                },
+            );
+        },
+        "any more",
+        |_| retained(0),
+    );
+    old.refuses_after(
+        |_| {
+            start_agent();
+        },
+        &format!("PID {pid}"),
+        |_| fs::remove_dir_all(&agent).unwrap(),
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn an_old_service_ends_with_the_codex_servers_it_started() {
+    use std::os::unix::process::ExitStatusExt;
+    if !after_a_reboot("an_old_service_ends_with_the_codex_servers_it_started") {
+        return;
+    }
+    // Which of the holder and its program end by themselves, as they do once
+    // the service has.
+    for (name, by_themselves) in [("both", 2), ("holder", 1), ("neither", 0)] {
+        let old = OldUpdate::start(name, Phase::Restoring, true);
+        let (mut server, record) = old.serve(old.service.id(), old.chat);
+        let service = crate::daemon::PinnedProcess::open(old.service.id()).unwrap();
+        let ending: Vec<_> = server[..by_themselves]
+            .iter()
+            .map(|child| crate::daemon::PinnedProcess::open(child.id()).unwrap())
+            .collect();
+        let service_ends = std::thread::spawn(move || {
+            assert!(
+                service
+                    .wait_for_exit(std::time::Duration::from_secs(60))
+                    .unwrap()
+            );
+            for process in ending {
+                process.signal(libc::SIGINT).unwrap();
+            }
+        });
+        let settled = old.settle(false, |question| {
+            assert!(
+                question.contains("Codex may still be working in 1 chat:"),
+                "{question}"
+            );
+            Ok(Some("y\n".into()))
+        });
+        assert_eq!(settled, Ok(true), "{name}");
+        service_ends.join().unwrap();
+        for (index, process) in server.iter_mut().enumerate() {
+            let expected = if index < by_themselves {
+                libc::SIGINT
+            } else {
+                libc::SIGTERM
+            };
+            assert_eq!(
+                process.wait().unwrap().signal(),
+                Some(expected),
+                "{name} {index}"
+            );
+        }
+        fs::remove_file(record).unwrap();
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn an_old_service_stays_while_another_codex_runs() {
+    if !after_a_reboot("an_old_service_stays_while_another_codex_runs") {
+        return;
+    }
+    let mut old = OldUpdate::start("installation", Phase::Restoring, false);
+    let service = old.service.id();
+
+    // A service before this one started it.
+    let foreign = old.serve(1, old.chat);
+    old.refuses(&format!("PID {}", foreign.0[0].id()));
+    old.retire(foreign);
+
+    // The person opened this chat since.
+    let since = old.serve(service, TerminalId::new());
+    old.refuses(&format!("PID {}", since.0[0].id()));
+    old.retire(since);
+
+    // Beside its own, one runs that it didn't start.
+    let own = old.serve(service, old.chat);
+    let (pid, agent) = start_agent();
+    old.refuses(&format!("PID {pid}"));
+    fs::remove_dir_all(agent).unwrap();
+    old.retire(own);
+}
+
+#[test]
+fn an_installer_leaves_an_update_that_changed_while_the_person_read() {
+    use crate::update::settle_for_installer_with as settle;
+    if !after_a_reboot("an_installer_leaves_an_update_that_changed_while_the_person_read") {
+        return;
+    }
+    let store = Store::discover().unwrap();
+    let prefix = store.path.with_file_name("installation");
+    let earlier = BootId::new("earlier");
+    save_update(&store, &earlier, Phase::Restoring);
+    let mut newer = Vec::new();
+    let refusal = settle(&prefix, false, false, |_| {
+        newer = save_update(&store, &earlier, Phase::Restoring).1;
+        Ok(Some("yes\n".into()))
+    })
+    .unwrap_err();
+    assert!(refusal.contains("nothing was set aside"), "{refusal}");
+    assert_eq!(fs::read(&store.path).unwrap(), newer);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn an_installer_asks_for_a_restart_while_an_agent_runs() {
+    use crate::update::settle_for_installer_with as settle;
+    if !after_a_reboot("an_installer_asks_for_a_restart_while_an_agent_runs") {
+        return;
+    }
+    let store = Store::discover().unwrap();
+    let prefix = store.path.with_file_name("installation");
+    let (_, evidence) = save_update(
+        &store,
+        &crate::daemon::read_boot_id().unwrap(),
+        Phase::Restoring,
+    );
+    let refused = |settled: Result<bool, String>| {
+        let refusal = settled.unwrap_err();
+        assert!(
+            refusal.ends_with("Restart this computer, then run the installer again."),
+            "{refusal}"
+        );
+        assert_eq!(fs::read(&store.path).unwrap(), evidence);
+    };
+    // It starts while the person reads.
+    let mut agent = None;
+    refused(settle(&prefix, false, false, |_| {
+        agent = Some(start_agent().1);
+        Ok(Some("yes\n".into()))
+    }));
+    // It is there before the question.
+    refused(settle(&prefix, false, false, |_| {
+        panic!("it can't be set aside")
+    }));
+    // Being sure is for after a restart.
+    refused(settle(&prefix, true, true, |_| unreachable!()));
+
+    // After a restart, only closing it helps, however sure the person is.
+    let (_, evidence) = save_update(&store, &BootId::new("earlier"), Phase::Restoring);
+    for ignoring_agents in [false, true] {
+        let refusal = settle(&prefix, true, ignoring_agents, |_| unreachable!()).unwrap_err();
+        assert!(refusal.contains("claude (PID "), "{refusal}");
+        assert!(
+            refusal.contains("Close it, or run `kill ")
+                && refusal.ends_with(" to end it, then run the installer again."),
+            "{refusal}"
+        );
+        assert_eq!(fs::read(&store.path).unwrap(), evidence);
+    }
+    fs::remove_dir_all(agent.unwrap()).unwrap();
+    assert_eq!(settle(&prefix, true, false, |_| unreachable!()), Ok(true));
 }
 
 /// Whoever uses the data can still finish the update or start a chat from it.

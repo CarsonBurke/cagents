@@ -348,7 +348,7 @@ ${head}
           <fieldset class="theme-picker">
             <legend class="visually-hidden">Preview an app theme</legend>${choices}
           </fieldset>
-          <div class="theme-frame" role="img" aria-label="cagents workspace in the selected theme">${windowHtml(SHOWCASE)}</div>
+          <div class="theme-frame" role="img" aria-label="cagents window in the selected theme">${windowHtml(SHOWCASE)}</div>
         </div>`;
 }
 

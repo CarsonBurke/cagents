@@ -2249,6 +2249,62 @@ pub(super) fn accessible_nodes<M>(
         .collect()
 }
 
+/// A screen reader, which hears what the frames of a view say by themselves.
+pub(super) struct Listener {
+    cache: cosmic::iced::runtime::user_interface::Cache,
+    renderer: cosmic::Renderer,
+    now: Instant,
+}
+
+impl Listener {
+    pub(super) fn new() -> Self {
+        Self {
+            cache: Default::default(),
+            renderer: headless_renderer(),
+            now: Instant::now(),
+        }
+    }
+
+    /// What it has been given to say once `element`, drawn over what came
+    /// before it, has stood for `time`.
+    pub(super) fn hears<M>(
+        &mut self,
+        element: cosmic::Element<'_, M>,
+        time: Duration,
+    ) -> Vec<String> {
+        use cosmic::iced::{advanced::clipboard, mouse};
+        let mut ui = cosmic::iced::runtime::UserInterface::build(
+            element,
+            CLICK_WINDOW,
+            std::mem::take(&mut self.cache),
+            &mut self.renderer,
+        );
+        let drawn = self.now;
+        self.now += time;
+        for frame in [drawn, self.now] {
+            let _ = ui.update(
+                &[iced::Event::Window(iced::window::Event::RedrawRequested(
+                    frame,
+                ))],
+                mouse::Cursor::Unavailable,
+                &mut self.renderer,
+                &mut clipboard::Null,
+                &mut Vec::new(),
+            );
+        }
+        let nodes = ui.a11y_nodes(mouse::Cursor::Unavailable);
+        self.cache = ui.into_cache();
+        nodes
+            .root()
+            .iter()
+            .chain(nodes.children())
+            .map(|node| node.node())
+            .filter(|node| node.live().is_some())
+            .filter_map(|node| node.label().map(str::to_owned))
+            .collect()
+    }
+}
+
 /// Each focusable widget's bounds, by id.
 struct FocusableBounds(HashMap<String, iced::Rectangle>);
 
@@ -6570,6 +6626,22 @@ fn new_tab_menu_keys_step_from_the_row_the_keyboard_is_on() {
     frames.press(&mut app, Named::ArrowDown);
     assert_eq!(frames.focused.as_ref(), Some(&rows[3]));
     assert_eq!(app.chrome_ui.open_popup(), Some(chrome_ui::Popup::NewTab));
+
+    // Editor is unavailable with no project: Enter does nothing and keys step past it.
+    frames.press(&mut app, Named::Enter);
+    assert_eq!(app.chrome_ui.open_popup(), Some(chrome_ui::Popup::NewTab));
+    assert_eq!(frames.focused.as_ref(), Some(&rows[3]));
+    assert!(
+        app.notices.is_empty(),
+        "pressing Enter on unavailable Editor must not flash a warning notice"
+    );
+    assert!(app.workspace.cards().is_empty());
+    frames.press(&mut app, Named::ArrowDown);
+    assert_eq!(frames.focused.as_ref(), Some(&rows[4]));
+    frames.press(&mut app, Named::ArrowUp);
+    assert_eq!(frames.focused.as_ref(), Some(&rows[3]));
+    frames.press(&mut app, Named::ArrowUp);
+    assert_eq!(frames.focused.as_ref(), Some(&rows[2]));
 }
 
 /// A project with its main checkout at `/repo` and a `feature` worktree.
@@ -7820,6 +7892,73 @@ fn modal_rejects_editor_input_but_accepts_async_repository_completions() {
             result: Err(crate::editor::FileIoError::Io("fixture".into())),
         })
     ));
+}
+
+/// A wrapped comparison asks for its lines to be measured on every frame until
+/// they are, so a question dropped under what is open over it would redraw the
+/// window without end.
+#[test]
+fn a_wrapped_diff_is_measured_whatever_is_open_over_it() {
+    let measured = |task: Task<Message>| {
+        let mut stream = iced::runtime::task::into_stream(task)?;
+        current_thread_runtime().block_on(async {
+            while let Some(action) = stream.next().await {
+                if let iced::runtime::Action::Output(cosmic::Action::App(
+                    message @ Message::Repository(RepositoryAction::DiffWrapMeasured { .. }),
+                )) = action
+                {
+                    return Some(message);
+                }
+            }
+            None
+        })
+    };
+    let open: [fn(&mut Cagents); 3] = [
+        |app| app.settings_ui.reset_confirm = true,
+        |app| {
+            let card = app.workspace.focused().unwrap();
+            drop(app.update_chrome(chrome_ui::Action::Rename(card)));
+        },
+        |app| app.window_exit.update_prepared = true,
+    ];
+    for open in open {
+        let mut app = context_inspector_test_app(true);
+        let card = CardId::new();
+        app.cards.insert(
+            card,
+            CardRuntime::Repository(Box::new(RepositoryRuntime::shown_diff_fixture(card))),
+        );
+        if !repository_runtime(&app, card).wraps_diff() {
+            let wrap = RepositoryAction::ToggleDiffWrap { card };
+            drop(app.update(Message::Repository(wrap)));
+        }
+        open(&mut app);
+        let ask = || {
+            Message::Repository(RepositoryAction::MeasureDiffWrap {
+                card,
+                available: 240.0,
+            })
+        };
+        let answer = measured(app.update(ask())).expect("the lines are measured");
+        drop(app.update(answer));
+        assert!(
+            measured(app.update(ask())).is_none(),
+            "what was measured is kept"
+        );
+    }
+}
+
+/// The strip reports its width on every frame until the app has it, so an
+/// update being prepared holds the person's own scrolling and not that.
+#[test]
+fn the_window_keeps_its_width_while_an_update_is_prepared() {
+    let mut app = context_inspector_test_app(true);
+    app.window_exit.update_prepared = true;
+    drop(app.update(Message::Viewport {
+        generation: app.workspace_view_generation,
+        event: WorkspaceViewportEvent::Resized(777.0),
+    }));
+    assert_eq!(app.workspace.viewport_width(), 777.0);
 }
 
 /// Where `task` asks the tab strip to scroll to, if it asks at all.
@@ -16727,7 +16866,31 @@ pub(super) struct Keyboard<'a> {
     pub(super) app: &'a mut Cagents,
     cache: cosmic::iced::runtime::user_interface::Cache,
     renderer: cosmic::Renderer,
-    executor: tokio::runtime::Runtime,
+    executor: Executor,
+}
+
+/// Runs what a [`Keyboard`]'s tasks do in the background. A command sent to a
+/// chat waits 40 seconds for a daemon that never answers a fixture, and a
+/// runtime waits for its threads when it is dropped, so this one leaves those
+/// behind. Work that ends by itself still ends before the test does.
+struct Executor(Option<tokio::runtime::Runtime>);
+
+impl Executor {
+    fn new() -> Self {
+        Self(Some(current_thread_runtime()))
+    }
+
+    fn handle(&self) -> &tokio::runtime::Handle {
+        self.0.as_ref().expect("the window is open").handle()
+    }
+}
+
+impl Drop for Executor {
+    fn drop(&mut self) {
+        if let Some(runtime) = self.0.take() {
+            runtime.shutdown_timeout(Duration::from_secs(1));
+        }
+    }
 }
 
 impl<'a> Keyboard<'a> {
@@ -16736,7 +16899,7 @@ impl<'a> Keyboard<'a> {
             app,
             cache: Default::default(),
             renderer: headless_renderer(),
-            executor: current_thread_runtime(),
+            executor: Executor::new(),
         }
     }
 

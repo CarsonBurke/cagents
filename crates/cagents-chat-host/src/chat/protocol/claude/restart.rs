@@ -263,7 +263,7 @@ impl Claude {
         if !self.restart_takes_queue()
             || !self.activity.is_busy()
             || !(self.held.is_empty() || self.held_for_restart)
-            || self.send_now.is_some_and(chat::SendNow::in_flight)
+            || self.send_now_may_act()
         {
             return Ok(());
         }
@@ -430,9 +430,11 @@ impl Claude {
     }
 
     /// Whether the answer to `request` would be missed. The next process is
-    /// asked for the context's use anew.
+    /// asked for the context's use anew, and a Send now has nothing left to
+    /// send once the queue is empty, which a restart waits for.
     fn owed_before_restart(&self, request: &Value, now: Instant) -> bool {
         request["subtype"] != "get_context_usage"
+            && request["send_now"] != true
             && self.given_up_at(request).is_none_or(|at| now < at)
     }
 
@@ -732,6 +734,8 @@ impl Claude {
                 context_result_window,
                 context_usage_stale,
                 history,
+                // The rest of the file is read on whichever process runs.
+                history_rest,
                 history_error,
                 history_only,
                 forced_history,
@@ -747,6 +751,7 @@ impl Claude {
                 activity,
                 send_now,
                 send_now_request,
+                send_now_ask_again,
                 hand_over,
                 submissions,
                 queued,

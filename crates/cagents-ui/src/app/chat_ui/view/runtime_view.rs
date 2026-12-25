@@ -715,7 +715,7 @@ impl Runtime {
                 .class(crate::ui_controls::floating_control_style())
                 .on_press_maybe(
                     self.reaches_history()
-                        .then(|| action(Action::Latest(target))),
+                        .then(|| action(Action::JumpToLatest(target))),
                 ),
             )
             .width(Length::Fill)
@@ -725,6 +725,29 @@ impl Runtime {
             .align_y(iced::alignment::Vertical::Bottom)
             .into(),
         )
+    }
+
+    /// What a screen reader is told of the transcript as it changes. It has a
+    /// place of its own: a row of the transcript would say it again each time
+    /// it came back in view.
+    fn said_of_transcript<'a>(
+        &self,
+        sign_in: Option<(auth_recovery::SignIn, String)>,
+    ) -> Element<'a, Message> {
+        let card = self.target.card;
+        let (endings, ending) = self.said_ending(sign_in);
+        let (arrivals, message) = &self.own_message_said;
+        let said = [
+            ("chat-find-said".to_owned(), self.find_said()),
+            // One of its own for each, as two can have the same words.
+            (format!("chat-ending-said-{endings}"), ending),
+            (format!("chat-own-message-said-{arrivals}"), message.clone()),
+        ];
+        widget::column::with_children(
+            said.into_iter()
+                .map(|(id, words)| crate::interaction::said(card_control_id(card, &id), words)),
+        )
+        .into()
     }
 
     /// The row that closes the transcript above the composer: what
@@ -1147,6 +1170,23 @@ impl Runtime {
         self.provider_compacting() && !self.snapshot.stopping()
     }
 
+    /// Whether `next` has given up waiting for the provider to say what became
+    /// of a Send now, or did before: the turn goes on, without a failure of its
+    /// own to report, and every message there was still waits.
+    pub(in crate::app::chat_ui) fn leaves_send_now_unanswered(&self, next: &Snapshot) -> bool {
+        let shown = &*self.snapshot;
+        (self.send_now_unanswered || shown.send_now == Some(chat::SendNow::Requested))
+            && next.send_now.is_none()
+            && next.busy
+            && next.turn_generation == shown.turn_generation
+            && next.error == shown.error
+            && shown.queued_messages.iter().all(|waiting| {
+                next.queued_messages
+                    .iter()
+                    .any(|queued| queued.id == waiting.id)
+            })
+    }
+
     /// How a Send now asked for stands, while something is left for it to
     /// send.
     pub(super) fn send_now_standing(&self) -> Option<chat::SendNow> {
@@ -1200,6 +1240,9 @@ impl Runtime {
             }
             Some(chat::SendNow::Stopped) if send_now > 0 => queued("reply cut short, sending now…"),
             Some(chat::SendNow::Declined) if send_now > 0 => queued("couldn't send early"),
+            None if self.send_now_unanswered && self.can_send_now() => {
+                queued("not taken yet, try again")
+            }
             _ if self.update_holds && !self.followups.is_empty() => queued("held for the update"),
             _ if self.queue_held() => queued("waiting for you"),
             // Restored after an update, they may have gone already.
@@ -1298,10 +1341,12 @@ impl Runtime {
     /// the `listed` messages. It names how many go where that is not all of
     /// them. It is quiet beside a turn that sends the queue anyway, and
     /// filled when the queue is held for the reader, whose next move it is.
-    /// A narrow queue, by its `width`, drops its words.
+    /// A narrow queue, by its `width`, drops its words. The tooltip names the
+    /// key that does the same, as `enter_sends` binds it, while it would.
     pub(super) fn send_now_control(
         &self,
         transitioning: bool,
+        enter_sends: bool,
         listed: usize,
         width: f32,
     ) -> Option<Element<'_, Message>> {
@@ -1357,6 +1402,12 @@ impl Runtime {
                  reply being written may be cut short.{stop}"
             )
             .into()
+        };
+        let tooltip: Cow<'_, str> = if !transitioning && self.send_key_sends_queue() {
+            let key = send_chord(enter_sends);
+            format!("{tooltip} With nothing typed, {key} does the same.").into()
+        } else {
+            tooltip
         };
         let press = (!transitioning).then(|| action(Action::SendQueuedNow(self.target)));
         let id = card_control_id(self.target.card, "chat-send-now");
@@ -1449,6 +1500,16 @@ impl Runtime {
 
     /// Whether the newest turn has ended with nothing sent since.
     pub(in crate::app::chat_ui) fn settled(&self) -> bool {
+        self.rested()
+            && self.snapshot.queued_messages.is_empty()
+            && self.queued.is_none()
+            && self.followups.is_empty()
+            && !self.sending()
+    }
+
+    /// Whether the newest turn has ended, also where a message that waited for
+    /// that is about to begin the next.
+    pub(in crate::app::chat_ui) fn rested(&self) -> bool {
         let snapshot = &self.snapshot;
         // What a finished agent left running is said beside this.
         let idle = snapshot.has_finished()
@@ -1457,12 +1518,7 @@ impl Runtime {
                 && !snapshot.waiting
                 && snapshot.requests.is_empty()
                 && !snapshot.is_working());
-        !snapshot.has_later
-            && idle
-            && snapshot.queued_messages.is_empty()
-            && self.queued.is_none()
-            && self.followups.is_empty()
-            && !self.sending()
+        !snapshot.has_later && idle
     }
 
     /// The answer the transcript ends on, when it is the agent's own text
@@ -1570,7 +1626,11 @@ impl Runtime {
         self.unknown_outcome_text_with_again(when, again.as_deref())
     }
 
-    fn unknown_outcome_text_with_again(&self, when: &str, again: Option<&str>) -> String {
+    pub(in crate::app::chat_ui) fn unknown_outcome_text_with_again(
+        &self,
+        when: &str,
+        again: Option<&str>,
+    ) -> String {
         let mut text = if self.snapshot.unknown_turn_stopped_by_reader {
             format!(
                 "Stopped {when}. Some of its work may have finished first, so check what it did before relying on it."
@@ -2361,6 +2421,7 @@ impl Runtime {
             None,
             fresh_available,
             None,
+            MissingCliAction::for_current_device(),
             false,
             false,
             self.send_refusal(fresh_available).map(|(_, note)| note),
@@ -2391,6 +2452,7 @@ impl Runtime {
         reset_controls: Option<crate::app::account_ui::resets::Controls>,
         fresh_available: bool,
         provider_note: Option<String>,
+        missing_cli_action: MissingCliAction,
         waiting_for_account_home: bool,
         waiting_for_workspace: bool,
         send_refusal: Option<String>,
@@ -3107,7 +3169,10 @@ impl Runtime {
         if self.closed_elsewhere {
             content.push(self.closed_draft_controls(transitioning));
         } else if waiting_for_workspace
-            && (self.view_refused.is_some() || self.capacity_refused() || self.identity_refused())
+            && (self.view_refused.is_some()
+                || self.capacity_refused()
+                || self.identity_refused()
+                || self.missing_cli_failed())
         {
             content.push(design::caption(WAITING_FOR_WORKSPACE).into());
         } else if self.view_refused.is_some() {
@@ -3146,6 +3211,11 @@ impl Runtime {
                     .on_press_maybe(enabled.then(|| action(Action::MoveDraftToNewChat(target))))
                     .into(),
             );
+        } else if let Some(provider) = self
+            .missing_cli_provider()
+            .filter(|_| !waiting_for_account_home)
+        {
+            content.push(self.missing_cli_controls(provider, transitioning, missing_cli_action));
         } else if !waiting_for_account_home
             && (self.start_blocked.is_some()
                 || ((self.disconnected || (self.provider_stopped() && !self.silently_parked()))
@@ -3161,7 +3231,7 @@ impl Runtime {
         if let Some((url, instructions)) = &snapshot.open_url {
             content.push(
                 widget::column::with_children(vec![
-                    body(crate::chat::subject::spelled_out(instructions)),
+                    copied_body(crate::chat::subject::spelled_out(instructions)),
                     widget::button::custom(design::body("Open authorization page"))
                         .class(crate::ui_controls::control_style(false, None))
                         .on_press(action(Action::OpenUrl(url.clone())))
@@ -3171,7 +3241,12 @@ impl Runtime {
                 .into(),
             );
         }
+        let mut sign_in = None;
         if !self.closed_elsewhere && !waiting_for_account_home && self.auth_error().is_some() {
+            sign_in = Some((
+                auth_recovery::sign_in(self, recovery.as_ref()),
+                auth_recovery::heading(self, recovery.as_ref()),
+            ));
             content.push(auth_recovery::view(
                 self,
                 recovery,
@@ -3427,7 +3502,8 @@ impl Runtime {
             widget::column![
                 above_slot,
                 widget::container(transcript_slot).id(transcript_slot_id.clone()),
-                below_slot
+                below_slot,
+                self.said_of_transcript(sign_in)
             ]
             .align_x(Alignment::Center)
             .height(body_height)
@@ -3543,6 +3619,21 @@ impl Runtime {
                 composer_editor_style,
             )))
             .inline_chips(self.inline_chips(target, transitioning));
+        // Held here, an Enter or Escape does no more than its press did: an
+        // Enter that was ignored or chose from a list sends nothing after it,
+        // and an Escape that closed something stops no turn and cancels no
+        // send. A held key still breaks lines.
+        let held_press = move |press: &text_editor::KeyPress| {
+            press.repeat
+                && (matches!(completion_key(press), Some(CompletionKey::Dismiss))
+                    || submit_chord(
+                        press,
+                        Some(PromptMode::Send),
+                        Some(PromptMode::Send),
+                        enter_sends,
+                    )
+                    .is_some())
+        };
         // A composer that takes no typing doesn't move the highlight either.
         let editor = match suggestions.filter(|_| !read_only) {
             Some(active) => editor.suggestions(completion_listbox_id(target.card), Some(active)),
@@ -3590,7 +3681,7 @@ impl Runtime {
                 .read_only()
                 .on_action(move |event| action(Action::ReadComposer(target, event)))
                 .key_binding(move |press| {
-                    if second_press(&press) {
+                    if second_press(&press) || held_press(&press) {
                         return Some(text_editor::Binding::Custom(action(
                             Action::RequestKeyIgnored,
                         )));
@@ -3645,7 +3736,7 @@ impl Runtime {
             let take_back_all = self.take_back_all_answers();
             let viewing = self.image_viewer.is_some();
             let side_question = self.side_question.is_some();
-            let answers_requests = available && self.waiting_for_keys().is_some();
+            let answers_requests = available && self.control_for_keys().is_some();
             let subagent_shown = self.selected_subagent.is_some();
             // Finishing counts too: an Escape pressed again while the last
             // words arrive must not fall through and interrupt the turn.
@@ -3702,6 +3793,11 @@ impl Runtime {
                         ))));
                     }
                     if second_press(&press) {
+                        return Some(text_editor::Binding::Custom(action(
+                            Action::RequestKeyIgnored,
+                        )));
+                    }
+                    if held_press(&press) {
                         return Some(text_editor::Binding::Custom(action(
                             Action::RequestKeyIgnored,
                         )));
@@ -3827,6 +3923,19 @@ impl Runtime {
                         return Some(text_editor::Binding::Custom(action(Action::Interrupt(
                             target,
                         ))));
+                    }
+                    // With nothing typed the key sends what waits, as Send
+                    // now does. Not one still held down from sending the
+                    // message, nor one that ends a composition.
+                    if available
+                        && !press.repeat
+                        && !press.composing
+                        && let Some(mode) = submit_chord(&press, key_submit.0, None, enter_sends)
+                        && self.send_key_sends_queue()
+                    {
+                        return Some(text_editor::Binding::Custom(action(
+                            Action::SendQueueByKey(target, mode),
+                        )));
                     }
                     if let Some(mode) =
                         submit_chord(&press, key_submit.0, key_submit.1, enter_sends)
@@ -3983,7 +4092,7 @@ impl Runtime {
                 widget::column::with_children(vec![
                     subagent_bar,
                     widget::column::with_children(
-                        self.queue_view(transitioning, content_width)
+                        self.queue_view(transitioning, enter_sends, content_width)
                             .map(|queue| self.with_keys_resting(queue))
                             .into_iter()
                             .chain(self.restored_waiting_notice())
@@ -3993,7 +4102,13 @@ impl Runtime {
                                 submission_waits
                                     .then(|| design::caption(WAITING_FOR_WORKSPACE).into()),
                             )
-                            .chain(self.composer_note_view(provider_note, can_copy_draft))
+                            .chain(self.composer_note_view(
+                                provider_note.map(|text| ProviderNote {
+                                    text,
+                                    action: missing_cli_action,
+                                }),
+                                can_copy_draft,
+                            ))
                             // Above the draft, so the row with Stop keeps
                             // its place for the second press.
                             .chain(self.stop_confirmation())

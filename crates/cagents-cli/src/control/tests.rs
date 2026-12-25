@@ -269,6 +269,13 @@ fn upgrade_is_never_handed_to_an_older_owner_cli() {
         .concat();
         assert!(!routed(&abandon));
     }
+    assert!(!routed(&[
+        "cagents",
+        "daemon",
+        "settle-interrupted-update",
+        "--prefix",
+        "/installation",
+    ]));
     assert!(routed(&["cagents", "daemon", "start"]));
     // The installer asks the replacement it names, never a staged owner.
     assert!(!routed(&["cagents", "daemon", "store-schema"]));
@@ -1334,8 +1341,9 @@ fn readable_channel_list_has_headers_and_a_plain_empty_state() {
     );
     assert!(human.ends_with("Build logs"));
     assert!(human.contains(&channel.id.to_string()));
-    // Channel repository identity is retained; it is not asserted to be a checkout path.
-    assert!(human.contains("/repo/.git"));
+    // Standard Git repositories display their checkout folder, matching `project list`.
+    assert!(human.contains("/repo"));
+    assert!(!human.contains("/repo/.git"), "{human}");
     let linked = ModelChannel {
         checkout: Some("/repo/worktrees/feature".into()),
         ..channel.clone()
@@ -1351,6 +1359,169 @@ fn readable_channel_list_has_headers_and_a_plain_empty_state() {
         ["CHANNEL", "REPOSITORY", "TITLE", "CHECKOUT"]
     );
     assert!(human.ends_with("/repo/worktrees/feature"));
+}
+
+#[test]
+fn channel_list_displays_project_paths_without_dot_git_and_preserves_json_keys() {
+    let (client_stream, mut server_stream) = UnixStream::pair().unwrap();
+    let peer_proof = proof("session", "boot", "incarnation");
+    let channel = |repository: &str, title: &str, ordinal| ModelChannel {
+        id: ChannelId::new(),
+        repository: PathBuf::from(repository),
+        title: title.into(),
+        title_source: Default::default(),
+        ordinal,
+        checkout: None,
+        internal: false,
+        agent_title: None,
+    };
+    let standard = channel("/tmp/atlas/.git", "Standard", 3);
+    let bare = channel("/tmp/atlas.git", "Bare", 2);
+    let nongit = channel("/tmp/nongit", "Folder", 1);
+    let served = vec![standard.clone(), bare.clone(), nongit.clone()];
+    let server = thread::spawn(move || {
+        let _: ClientEnvelope = read_frame(&mut server_stream).unwrap().unwrap();
+        write_frame(
+            &mut server_stream,
+            &connected_envelope(1, peer_proof.clone(), peer_proof.clone()),
+        )
+        .unwrap();
+        let listed: ClientEnvelope = read_frame(&mut server_stream).unwrap().unwrap();
+        assert_eq!(listed.request, ClientRequest::ReadWorkspaceModel);
+        let model = WorkspaceModel {
+            identity: uuid::Uuid::new_v4(),
+            sequence: 11,
+            channels: served,
+            ..WorkspaceModel::default()
+        };
+        write_frame(
+            &mut server_stream,
+            &model_envelope(listed.request_id, peer_proof, model),
+        )
+        .unwrap();
+    });
+    let mut client = ControlClient::from_stream(client_stream).unwrap();
+    let output = channel_output(
+        &mut client,
+        ChannelCommand::List {
+            repository: None,
+            limit: None,
+        }
+        .resolved()
+        .unwrap(),
+    )
+    .unwrap();
+    server.join().unwrap();
+
+    assert_eq!(output.command, "channel.list");
+    let rows: Vec<Vec<&str>> = output
+        .human
+        .lines()
+        .map(|line| line.split_whitespace().collect())
+        .collect();
+    let standard_id = standard.id.to_string();
+    let bare_id = bare.id.to_string();
+    let nongit_id = nongit.id.to_string();
+    assert_eq!(rows.len(), 4, "{}", output.human);
+    assert_eq!(rows[0], ["CHANNEL", "REPOSITORY", "TITLE"]);
+    assert_eq!(rows[1], [standard_id.as_str(), "/tmp/atlas", "Standard"]);
+    assert_eq!(rows[2], [bare_id.as_str(), "/tmp/atlas.git", "Bare"]);
+    assert_eq!(rows[3], [nongit_id.as_str(), "/tmp/nongit", "Folder"]);
+    assert!(
+        !output.human.contains("/tmp/atlas/.git"),
+        "{}",
+        output.human
+    );
+
+    // JSON keeps the canonical repository keys unchanged.
+    assert_eq!(output.data["channels"], json!([standard, bare, nongit]));
+    assert_eq!(
+        output.data["channels"][0]["repository"],
+        json!("/tmp/atlas/.git")
+    );
+    assert_eq!(
+        output.data["channels"][1]["repository"],
+        json!("/tmp/atlas.git")
+    );
+    assert_eq!(
+        output.data["channels"][2]["repository"],
+        json!("/tmp/nongit")
+    );
+
+    if !cagents::device::is_remote()
+        && let Some(home) = std::env::var_os("HOME").map(PathBuf::from)
+        && home.is_absolute()
+        && home.as_path() != Path::new("/")
+    {
+        let under_home = ModelChannel {
+            id: ChannelId::new(),
+            repository: home.join("atlas/.git"),
+            title: "Home".into(),
+            title_source: Default::default(),
+            ordinal: 4,
+            checkout: None,
+            internal: false,
+            agent_title: None,
+        };
+        let human = channel_list_human(&[&under_home], 120);
+        let row: Vec<&str> = human.lines().nth(1).unwrap().split_whitespace().collect();
+        let under_home_id = under_home.id.to_string();
+        assert_eq!(row, [under_home_id.as_str(), "~/atlas", "Home"]);
+        assert!(!human.contains(".git"), "{human}");
+    }
+}
+
+#[test]
+fn channel_list_repository_filter_hint_omits_dot_git() {
+    let (client_stream, mut server_stream) = UnixStream::pair().unwrap();
+    let peer_proof = proof("session", "boot", "incarnation");
+    let repository = PathBuf::from("/tmp/atlas/.git");
+    let first = ChannelId::new();
+    let second = ChannelId::new();
+    let model = model_with_channels(&repository, &[(first, "First", 2), (second, "Second", 1)]);
+    let server = thread::spawn(move || {
+        let _: ClientEnvelope = read_frame(&mut server_stream).unwrap().unwrap();
+        write_frame(
+            &mut server_stream,
+            &connected_envelope(1, peer_proof.clone(), peer_proof.clone()),
+        )
+        .unwrap();
+        let listed: ClientEnvelope = read_frame(&mut server_stream).unwrap().unwrap();
+        assert_eq!(listed.request, ClientRequest::ReadWorkspaceModel);
+        write_frame(
+            &mut server_stream,
+            &model_envelope(listed.request_id, peer_proof, model),
+        )
+        .unwrap();
+    });
+    let mut client = ControlClient::from_stream(client_stream).unwrap();
+    let output = channel_output(
+        &mut client,
+        ResolvedChannel::List {
+            repository: Some(repository),
+            limit: Some(1),
+        },
+    )
+    .unwrap();
+    server.join().unwrap();
+
+    assert!(
+        output
+            .human
+            .contains("channel list --repository /tmp/atlas --limit 0"),
+        "{}",
+        output.human
+    );
+    assert!(
+        !output.human.contains("/tmp/atlas/.git"),
+        "{}",
+        output.human
+    );
+    assert_eq!(output.data["omitted"], json!(1));
+    assert_eq!(
+        output.data["channels"][0]["repository"],
+        json!("/tmp/atlas/.git")
+    );
 }
 
 #[test]
@@ -1870,6 +2041,24 @@ fn channel_spawn_opens_the_project_then_creates_the_channel_it_minted() {
     );
 }
 
+/// Answers the reads a close makes of what runs in the channels it takes.
+fn answer_nothing_running(stream: &mut UnixStream, envelope_proof: &HostSessionProof) {
+    for _ in 0..3 {
+        let request: ClientEnvelope = read_frame(stream).unwrap().unwrap();
+        let response = closing::tests::nothing_running(&request.request);
+        write_frame(
+            stream,
+            &ServerEnvelope {
+                version: PROTOCOL_VERSION,
+                request_id: Some(request.request_id),
+                proof: envelope_proof.clone(),
+                message: ServerMessage::Response { response },
+            },
+        )
+        .unwrap();
+    }
+}
+
 fn model_envelope(
     request_id: u64,
     envelope_proof: HostSessionProof,
@@ -2266,9 +2455,10 @@ fn project_close_refuses_to_take_channels_with_it_unconfirmed() {
         assert_eq!(read.request, ClientRequest::ReadWorkspaceModel);
         write_frame(
             &mut server_stream,
-            &model_envelope(read.request_id, peer_proof, served),
+            &model_envelope(read.request_id, peer_proof.clone(), served),
         )
         .unwrap();
+        answer_nothing_running(&mut server_stream, &peer_proof);
         // Nothing else may arrive: the client drops the connection without
         // ever sending an edit.
         read_frame::<ClientEnvelope>(&mut server_stream).unwrap()
@@ -2324,6 +2514,7 @@ fn a_confirmed_project_close_reports_the_channels_it_took() {
             &model_envelope(read.request_id, peer_proof.clone(), served),
         )
         .unwrap();
+        answer_nothing_running(&mut server_stream, &peer_proof);
         let edit: ClientEnvelope = read_frame(&mut server_stream).unwrap().unwrap();
         assert_eq!(
             edit.request,
@@ -2447,6 +2638,7 @@ fn a_channel_created_during_project_close_is_never_taken_unreported() {
                 &model_envelope(read.request_id, peer_proof.clone(), raced),
             )
             .unwrap();
+            answer_nothing_running(&mut server_stream, &peer_proof);
             if confirmed {
                 let edit: ClientEnvelope = read_frame(&mut server_stream).unwrap().unwrap();
                 assert_eq!(
@@ -3026,6 +3218,10 @@ fn a_channel_is_named_by_its_title_or_the_start_of_its_id() {
     }
     let error = named(&model, "build").unwrap_err().message;
     assert!(error.contains(&build.to_string()) && error.contains(&twin.to_string()));
+    assert!(
+        error.contains("in /repo") && !error.contains("/repo/.git"),
+        "{error}"
+    );
     // Listings leave an automation's channel out, so its title names nothing.
     model.channels[0].internal = true;
     assert_eq!(named(&model, "review").unwrap_err().kind, "not_found");
@@ -3054,7 +3250,7 @@ fn a_channel_verb_resolves_every_channel_it_names() {
     assert!(channel_command_names_one(&close));
     assert!(matches!(
         close.resolved_with_model(Some(&model)).unwrap(),
-        ResolvedChannel::Close { channel_id } if channel_id == one
+        ResolvedChannel::Close { channel_id, .. } if channel_id == one
     ));
     assert!(!channel_command_names_one(&parse(&[
         "close",

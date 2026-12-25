@@ -56,7 +56,7 @@ use crate::{
         model::{ClaimOutcome, ConversationClaim, DeliveredFrames, MessageHandoff},
         unfinished::Who,
     },
-    model::{MessageId, RunId, TerminalId},
+    model::{MIN_ID_PREFIX, MessageId, RunId, TerminalId, id_prefix},
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -127,9 +127,6 @@ impl Waits {
 const PERSON_FIRST: Duration = Duration::from_secs(20);
 /// How often the courier forgets messages past their retention.
 const PRUNE_EVERY: Duration = Duration::from_secs(60 * 60);
-/// The shortest ID prefix a session can be named by, so a typo does not reach
-/// a stranger that happens to share one character.
-pub(super) const MIN_HANDLE: usize = 4;
 
 /// Resolve exact predecessors for a resumed conversation. A sibling or a
 /// separately opened transcript does not inherit delivery evidence.
@@ -591,6 +588,82 @@ fn withdraw_own(
     Ok(())
 }
 
+/// Tells the sender of the message `id` that the person removed it from the
+/// queue of `agent`'s chat. As a reply, that also ends a wait for an answer.
+/// The person already knows, so at a CLI hears of it only while one waits
+/// there.
+pub(super) fn tell_removed(
+    registry: &SharedRegistry,
+    agent: &crate::agent_execution::Agent,
+    id: MessageId,
+) -> Result<(), String> {
+    let (message, device) = {
+        let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+        (registry.message(id)?, registry.carried_from(id)?)
+    };
+    let Some(message) = message else {
+        return Ok(());
+    };
+    let now = super::now();
+    let awaited = message.wait_until_ms.is_some_and(|until| until > now);
+    if message.from.is_cagents() || (message.from.is_user() && !awaited) {
+        return Ok(());
+    }
+    // Named, since a reply passed on to another computer loses which message
+    // it answers.
+    let body = format!(
+        "The person removed your message {} from the queue of {}'s chat before it was sent, so the agent won't get it.",
+        crate::agent_execution::mailbox::short(id),
+        agent
+            .name
+            .clone()
+            .unwrap_or_else(|| crate::agent_execution::mailbox::short(agent.id)),
+    );
+    let Some(device) = device else {
+        return registry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .post_message(&Message {
+                id: MessageId::new(),
+                from: Party::cagents(),
+                to: message.from,
+                reply_to: Some(id),
+                body,
+                wait_until_ms: None,
+                state: State::Pending,
+                created_ms: now,
+            })
+            .map_err(|error| error.to_string());
+    };
+    // A device takes an answer only from the session it wrote to.
+    let Some(lineage) = message.to.lineage else {
+        return Ok(());
+    };
+    let reply = DeviceReply {
+        registry: registry.clone(),
+        device,
+        replier: devices::Replier {
+            lineage,
+            session: agent
+                .session
+                .as_ref()
+                .map(crate::agent_execution::HostedSession::id),
+            title: agent.name.clone(),
+        },
+        original: message,
+        body,
+        wait_ms: None,
+        id: MessageId::new(),
+    };
+    // Reaching the device can take a while, which the person doesn't wait for.
+    std::thread::spawn(move || {
+        if let Err(error) = reply.send() {
+            tracing::warn!(%error, %id, "the sender of a removed message could not be told");
+        }
+    });
+    Ok(())
+}
+
 /// Whether `message`, about to be handed to `session` of `recipient`, is
 /// cagents' own and stays unsaid, since the person stopped that conversation.
 /// Any other message may set it to work again, and what cagents wrote does not
@@ -734,7 +807,7 @@ fn to_agent(
         if store.agent_has_unverified_run(agent.id)? {
             return Ok(AgentDelivery::Managed(Some(Handoff::Held {
                 agent: agent.id,
-                reason: "A run was interrupted without proof of its outcome. Only the agent's owner can acknowledge it and continue".into(),
+                reason: "A run was interrupted without proof of its outcome. The message follows once the agent's owner goes on with it, as with `cagents agent send`".into(),
             })));
         }
         let request = message_run(agent.id, message, seal);
@@ -826,15 +899,11 @@ fn to_agent(
 /// Has every message to `agent` that waits to become one of its runs take
 /// its place, before a follow-up accepted after them. An error says why one
 /// cannot yet.
-///
-/// `limited` is whether a usage limit stops the agent's own conversation,
-/// as the caller judged it for the follow-up.
 pub(super) fn hand_earlier(
     host: &SharedHost,
     registry: &SharedRegistry,
     origin: &crate::agent_execution::Origin,
     agent: crate::model::AgentId,
-    limited: bool,
 ) -> Result<(), String> {
     let seal = host
         .services()
@@ -850,7 +919,7 @@ pub(super) fn hand_earlier(
         else {
             return Ok(());
         };
-        let why = match to_agent(host, registry, &seal, &message, limited, true)?.into_receipt() {
+        let why = match to_agent(host, registry, &seal, &message, false, true)?.into_receipt() {
             Some(Handoff::Run { .. } | Handoff::Ended { .. } | Handoff::Unknown { .. }) => continue,
             None => {
                 let store = registry.lock().unwrap_or_else(|p| p.into_inner());
@@ -1071,7 +1140,7 @@ fn relayed_original(
 /// What a message names a session by: the name its tab and every listing
 /// have. A chat with no name yet has none here either, as its ID says more
 /// than that it is new.
-fn session_title(
+pub(in crate::host) fn session_title(
     live: &[directory::Live],
     registry: &crate::host::model::Registry,
     id: TerminalId,
@@ -1199,7 +1268,7 @@ fn leave_as(
                     found.ok_or_else(|| {
                         first.as_deref().and_then(stopped).unwrap_or_else(|| {
                             format!(
-                                "No recipient matches {handle:?}. Use an agent name or at least {MIN_HANDLE} characters of an ID from `cagents sessions --all`"
+                                "No recipient matches {handle:?}. Use an agent name or at least {MIN_ID_PREFIX} characters of an ID from `cagents sessions --all`"
                             )
                         })
                     })?
@@ -1594,19 +1663,10 @@ const MIN_EARLIER: usize = 8;
 /// a script or a message may still hold the one it was given. Look here only
 /// when nothing current has the name.
 pub(super) fn earlier(registry: &super::Registry, handle: &str) -> Result<Option<Lineage>, String> {
-    let handle = handle.trim().to_ascii_lowercase();
-    if handle.len() < MIN_EARLIER || !is_id_prefix(&handle) {
+    let Some(handle) = id_prefix(handle.trim()).filter(|handle| handle.len() >= MIN_EARLIER) else {
         return Ok(None);
-    }
+    };
     registry.lineage_with_id_prefix(&handle)
-}
-
-/// Whether `handle` can be a session's ID or the start of one.
-fn is_id_prefix(handle: &str) -> bool {
-    (MIN_HANDLE..=36).contains(&handle.len())
-        && handle
-            .bytes()
-            .all(|byte| byte.is_ascii_hexdigit() || byte == b'-')
 }
 
 /// A whole ID or prefix can reach a live provider session or an open agent
@@ -1617,12 +1677,12 @@ fn resolve_id(
     lineage_of: &impl Fn(TerminalId) -> Lineage,
     handle: &str,
 ) -> Result<Option<Lineage>, String> {
-    if !is_id_prefix(handle) {
+    let Some(handle) = id_prefix(handle) else {
         return Ok(None);
-    }
-    let matches = |id: &dyn std::fmt::Display| id.to_string().starts_with(handle);
+    };
+    let matches = |id: &dyn std::fmt::Display| id.to_string().starts_with(&handle);
     let mut found: BTreeSet<Lineage> = registry
-        .open_agent_bindings_with_id_prefix(handle)?
+        .open_agent_bindings_with_id_prefix(&handle)?
         .into_iter()
         .map(|(_, lineage)| lineage)
         .collect();
@@ -2461,7 +2521,8 @@ impl Handle {
     }
 
     /// Starts the prompts agents hold behind work that has since ended,
-    /// except a message that would go before what the person wrote for its
+    /// except one that would go before a turn a usage limit stopped, and a
+    /// message that would go before what the person wrote for its
     /// conversation. Returns whether to try again soon, as when one failed to
     /// start, waits for an agent slot, or the queue could not be read, and when
     /// to look again for one that waits.
@@ -2469,7 +2530,15 @@ impl Handle {
         let now = super::now();
         let mut due: Option<u64> = None;
         let failed = super::start_queued(host, |accepted| {
-            match self.waits_for_person(host, accepted, now) {
+            let first = super::stopped_turn_goes_first(host, &self.0.registry, accepted, now)
+                .unwrap_or_else(|error| {
+                    tracing::warn!(%error, "cannot tell what goes before a queued agent prompt");
+                    None
+                });
+            match first
+                .map(Some)
+                .or_else(|| self.waits_for_person(host, accepted, now))
+            {
                 Some(until) => {
                     if let Some(until) = until {
                         due = Some(due.map_or(until, |due| due.min(until)));

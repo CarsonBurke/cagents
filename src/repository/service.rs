@@ -2334,7 +2334,14 @@ impl<E: ProcessExecutor> RepositoryService<E> {
                         conflict,
                     });
                 }
-                let staged = self.entry_side(worktree, stage(0), cancellation)?;
+                let mut staged = self.entry_side(worktree, stage(0), cancellation)?;
+                if let (DiffSide::Text { text: stored, .. }, DiffSide::Text { text: disk, .. }) =
+                    (&mut staged, &worktree_side)
+                    && let Some(converted) =
+                        self.stored_with_crlf(worktree, &request.path, stored, disk, cancellation)?
+                {
+                    *stored = converted;
+                }
                 if let (
                     DiffSide::Text {
                         executable: recorded,
@@ -2412,6 +2419,46 @@ impl<E: ProcessExecutor> RepositoryService<E> {
                 cancellation,
             ),
         }
+    }
+
+    /// `stored`, which the index has with LF, with the CRLF that `disk` has,
+    /// if Git leaves that difference out as `core.autocrlf` or an `eol`
+    /// attribute has it do. Every line would read as changed otherwise.
+    fn stored_with_crlf(
+        &self,
+        worktree: &Path,
+        path: &RepoPath,
+        stored: &str,
+        disk: &str,
+        cancellation: &CancellationToken,
+    ) -> Result<Option<String>, RepositoryError> {
+        let endings = disk.matches("\r\n").count();
+        // The few lines that end otherwise in a file with both do read as changed.
+        if endings * 2 <= disk.matches('\n').count()
+            || stored.contains('\r')
+            || stored.len() + stored.matches('\n').count() > MAX_DIFF_SIDE_BYTES as usize
+        {
+            return Ok(None);
+        }
+        let hash = |filter: OsString, text: &str| {
+            let arguments = [OsString::from("hash-object"), filter, "--stdin".into()];
+            let command = self
+                .git_literal_read(worktree, arguments)
+                .stdin(text.as_bytes());
+            match self.run(&command, cancellation) {
+                Ok(output) => Ok(output.success.then_some(output.stdout)),
+                Err(failure) if failure.kind == ProcessFailureKind::Cancelled => Err(failure),
+                // A clean filter that doesn't end keeps nobody from the diff.
+                Err(_) => Ok(None),
+            }
+        };
+        let mut filtered = OsString::from("--path=");
+        filtered.push(path.as_os_str());
+        let Some(recorded) = hash(filtered, disk)? else {
+            return Ok(None);
+        };
+        let unconverted = hash("--no-filters".into(), &disk.replace("\r\n", "\n"))?;
+        Ok((unconverted == Some(recorded)).then(|| stored.replace('\n', "\r\n")))
     }
 
     /// Whether Git takes a file's own mode for whether it can be run. Where
@@ -3989,6 +4036,11 @@ impl<E: ProcessExecutor> RepositoryService<E> {
             )?));
         }
         if name.starts_with("refs/heads/") {
+            if let Some(empty) =
+                self.no_commits_base_error(repository, refs, remotes, cancellation)?
+            {
+                return Err(empty.into());
+            }
             return Err(ValidationError::InvalidBase(format!(
                 "Local branch {local_name} does not exist; choose another base"
             ))
@@ -4035,10 +4087,29 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         if candidates.len() == 1 {
             return Ok(BaseRevision::remote_ref(candidates.remove(0))?);
         }
+        if let Some(empty) = self.no_commits_base_error(repository, refs, remotes, cancellation)? {
+            return Err(empty.into());
+        }
         Err(ValidationError::InvalidBase(format!(
             "Cannot uniquely resolve {name}; use a local branch, remote/branch, or full commit ID"
         ))
         .into())
+    }
+
+    fn no_commits_base_error(
+        &self,
+        repository: &Path,
+        refs: &RefListing,
+        remotes: &[RemoteRecord],
+        cancellation: &CancellationToken,
+    ) -> Result<Option<ValidationError>, RepositoryError> {
+        if !refs.local.is_empty() || !refs.remote.is_empty() {
+            return Ok(None);
+        }
+        if self.resolve_head(repository, cancellation)?.is_some() {
+            return Ok(None);
+        }
+        Ok(Some(empty_repository_base_error(remotes)))
     }
 
     pub(super) fn default_worktree_base(
@@ -4084,11 +4155,7 @@ impl<E: ProcessExecutor> RepositoryService<E> {
             return Ok(BaseRevision::object_id(head.to_string())?);
         }
         if refs.local.is_empty() && refs.remote.is_empty() {
-            return Err(match remote.or(remotes.first()) {
-                None => ValidationError::NoCommits,
-                Some(remote) => ValidationError::NothingFetched(remote.name.clone()),
-            }
-            .into());
+            return Err(empty_repository_base_error(remotes).into());
         }
         Err(ValidationError::InvalidBase(
             "No default branch was found; choose the branch to start from".into(),
@@ -4503,4 +4570,15 @@ fn here_and_brief(command: CommandSpec) -> CommandSpec {
     command
         .env("GIT_NO_LAZY_FETCH", "1")
         .timeout(Duration::from_secs(2))
+}
+
+fn empty_repository_base_error(remotes: &[RemoteRecord]) -> ValidationError {
+    let remote = remotes
+        .iter()
+        .find(|remote| remote.name == "origin")
+        .or_else(|| remotes.first());
+    match remote {
+        None => ValidationError::NoCommits,
+        Some(remote) => ValidationError::NothingFetched(remote.name.clone()),
+    }
 }

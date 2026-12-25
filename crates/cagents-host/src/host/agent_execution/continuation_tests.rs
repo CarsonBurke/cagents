@@ -3999,6 +3999,84 @@ fn an_agent_cut_off_by_a_reboot_goes_on_with_what_it_had() {
     assert_eq!(opened.permission_mode().as_deref(), Some("plan"));
 }
 
+/// The person stops a run that was cut off before it goes on, whoever started
+/// its agent. It stays stopped with the next courier, and its owner learns what
+/// it had done.
+#[test]
+fn a_run_cut_off_that_the_person_stops_does_not_go_on() {
+    if isolated("host::agent_execution::continuation::tests::a_run_cut_off_that_the_person_stops_does_not_go_on").is_some() {
+        return;
+    }
+    let mut agent = LimitedAgent::new(|_, _| {});
+    let accounts = &agent.chat.accounts;
+    accounts.keep(&accounts.default, UsageStatus::Ok, 0.1);
+    let run = agent.at_work();
+    agent.name_conversation();
+    agent.chat.courier = None;
+    cut_off_at_exit(&agent.chat.host);
+    crate::host::finish_chat_shutdown(&agent.chat.host).unwrap();
+    let (next, _, path) = fixture_after_a_reboot();
+    crate::host::model::Registry::at(&path)
+        .unwrap()
+        .interrupt_unproven_agent_runs(now())
+        .unwrap();
+    next.lock().unwrap().register_client(WINDOW);
+    agent.chat.host = next;
+    let host = &agent.chat.host;
+    let chat = session(host, agent.agent);
+    let waits = || {
+        agent.registry(|registry| {
+            let runs = registry.cut_off_runs_going_on().unwrap();
+            runs.iter().any(|cut| cut.run == run && cut.waits)
+        })
+    };
+    assert!(waits());
+
+    let stop = || super::super::ownership::stop_cut_run(host, chat);
+    assert_eq!(
+        super::super::ownership::stop_cut_run(host, TerminalId::new()),
+        Ok(false)
+    );
+    assert!(waits());
+    assert_eq!(stop(), Ok(true));
+    let ended = run_ended(host, run);
+    assert_eq!(ended.state, RunState::Cancelled, "{ended:?}");
+    assert_eq!(ended.result.text, "Read the code.");
+    assert!(!waits());
+    assert_eq!(stop(), Ok(false), "nothing waits any more");
+
+    agent.chat.courier = Some(Courier::start(host).unwrap());
+    for _ in 0..3 {
+        agent.chat.scan();
+    }
+    assert!(agent.chat.running().is_empty());
+    assert_eq!(agent.chat.prompts().len(), 2, "it is asked nothing more");
+}
+
+/// Stopped as its dispatcher waits for the provider, it is not sent.
+#[test]
+fn a_run_cut_off_that_the_person_stops_as_it_is_sent_does_not_go_on() {
+    if isolated("host::agent_execution::continuation::tests::a_run_cut_off_that_the_person_stops_as_it_is_sent_does_not_go_on").is_some() {
+        return;
+    }
+    let mut agent = LimitedAgent::new(|_, _| {});
+    let run = agent.at_work();
+    agent.name_conversation();
+    agent.chat.courier = None;
+    cut_off_at_exit(&agent.chat.host);
+    let host = &agent.chat.host;
+    let chat = session(host, agent.agent);
+    let control = host.lock().unwrap().control_gate.clone();
+    let gate = super::super::agent_gate(host, agent.agent);
+    *gate.lock().unwrap() = Some(super::super::Undelivered {
+        run,
+        admission: Some(control.shared().retain(std::sync::Arc::clone(&control))),
+    });
+    assert_eq!(super::super::ownership::stop_cut_run(host, chat), Ok(true));
+    *gate.lock().unwrap() = None;
+    assert_eq!(run_ended(host, run).state, RunState::Cancelled);
+}
+
 /// Its owner still learns what it had done where its conversation can't be
 /// opened again.
 #[test]
@@ -4566,6 +4644,119 @@ fn an_agents_run_goes_on_under_an_account_with_room_as_the_same_run() {
         "{on}"
     );
     assert!(then.contains("and then this"), "{then}");
+}
+
+/// A prompt for an agent whose last run ended at the limit goes on as any run
+/// the limit stops.
+#[test]
+fn a_prompt_for_a_limited_agent_goes_on_under_an_account_with_room() {
+    if isolated("host::agent_execution::continuation::tests::a_prompt_for_a_limited_agent_goes_on_under_an_account_with_room").is_some() {
+        return;
+    }
+    let agent = LimitedAgent::new(|_, _| {});
+    let stopped = agent.stopped_and_undecided();
+    agent.interrupt();
+    assert_eq!(
+        run_ended(&agent.chat.host, stopped).state,
+        RunState::Cancelled
+    );
+    // Its wait, where the courier had saved one, would go before the prompt.
+    eventually("the stopped run's wait ending", || {
+        agent.chat.scan();
+        agent.chat.wait().is_none()
+    });
+    let chat = agent.chat.chat.id;
+    let turn = Turn::of(&agent.chat.host, chat).unwrap();
+    let courier = agent.chat.continuations();
+    assert!(courier.continuations().has_ended(chat, &turn));
+    let run = agent.submit("USAGE_LIMIT again");
+    // The interrupt was of the earlier run. Codex can refuse this one before
+    // its turn counts as another.
+    assert!(!courier.continuations().has_ended(chat, &turn));
+    agent.chat.hold(false);
+    let ended = run_ended(&agent.chat.host, run);
+    assert_eq!(ended.state, RunState::Succeeded, "{ended:?}");
+    agent.chat.assert_moved();
+}
+
+/// A turn of the person who took the agent over goes on before a prompt its
+/// owner sent since, which would otherwise come instead of it.
+#[test]
+fn a_prompt_waits_for_a_persons_stopped_turn_to_go_on() {
+    if isolated("host::agent_execution::continuation::tests::a_prompt_waits_for_a_persons_stopped_turn_to_go_on").is_some() {
+        return;
+    }
+    let agent = LimitedAgent::new(|accounts, _| {
+        accounts.keep(&accounts.other, UsageStatus::Limited, 1.0);
+    });
+    agent.chat.prompt(agent.chat.chat.id, "USAGE_LIMIT");
+    eventually("the person's turn waiting", || {
+        agent.chat.scan();
+        agent
+            .chat
+            .wait()
+            .is_some_and(|wait| wait.run.is_none() && wait.waits_for.is_some())
+    });
+
+    let (waiting, start) = super::super::prompt(
+        &agent.chat.host,
+        &Authority::default(),
+        follow_up(agent.agent, "then this"),
+        false,
+    )
+    .unwrap();
+    assert_eq!(start, Start::Queued { behind: None });
+    agent.chat.scan();
+    assert_eq!(agent.chat.prompts().len(), 2);
+
+    agent.chat.account_is_back();
+    agent.chat.scan();
+    let ended = run_ended(&agent.chat.host, waiting.run.id);
+    assert_eq!(ended.state, RunState::Succeeded, "{ended:?}");
+    let prompts = agent.chat.prompts();
+    assert_eq!(prompts.len(), 4, "{prompts:?}");
+    assert!(
+        prompts[2].contains(chat::CONTINUE_PAST_LIMIT),
+        "{prompts:?}"
+    );
+    assert!(prompts[3].contains("then this"), "{prompts:?}");
+}
+
+/// The daemon doesn't carry on a run of an agent a person took over, so a
+/// prompt the limit refused would be lost. It waits for the reset instead.
+#[test]
+fn a_prompt_nothing_would_carry_on_waits_for_the_reset() {
+    if isolated("host::agent_execution::continuation::tests::a_prompt_nothing_would_carry_on_waits_for_the_reset").is_some() {
+        return;
+    }
+    let agent = LimitedAgent::new(|accounts, _| {
+        accounts.keep(&accounts.other, UsageStatus::Limited, 1.0);
+    });
+    with_registry(&agent.chat.host, |registry| {
+        registry.claim_agent_interaction(agent.agent, None)
+    })
+    .unwrap();
+    let stopped = agent.submit("USAGE_LIMIT");
+    assert_eq!(run_ended(&agent.chat.host, stopped).state, RunState::Failed);
+
+    let (waiting, start) = super::super::prompt(
+        &agent.chat.host,
+        &Authority::default(),
+        follow_up(agent.agent, "once it resets"),
+        false,
+    )
+    .unwrap();
+    assert_eq!(start, Start::Queued { behind: None });
+    agent.chat.scan();
+    let run = agent.registry(|registry| registry.agent_run(waiting.run.id).unwrap());
+    assert_eq!(run.state, RunState::Accepted, "{run:?}");
+    assert_eq!(agent.chat.prompts().len(), 2);
+
+    agent.chat.account_is_back();
+    agent.chat.scan();
+    let ended = run_ended(&agent.chat.host, run.id);
+    assert_eq!(ended.state, RunState::Succeeded, "{ended:?}");
+    assert!(agent.chat.prompts()[2].contains("once it resets"));
 }
 
 /// The accounts can't be read again, so what the other one showed long ago

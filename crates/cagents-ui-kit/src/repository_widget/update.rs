@@ -1672,6 +1672,7 @@ impl RepositoryRuntime {
                     selected.unstaged = true;
                     if !selected.has_basis(&self.diff_basis) && self.basis_resolution.is_none() {
                         self.diff_basis = DiffBasis::IndexToWorktree;
+                        self.viewports.retain_diff_for_basis(&self.diff_basis);
                     }
                     // A save changes the worktree, not its index baseline.
                     // Keep a live comparison and recompute from the buffer;
@@ -2261,9 +2262,12 @@ impl RepositoryRuntime {
                 // The comparison it replaces names commits that no longer
                 // describe the branch. Its rows stay until the new ones are
                 // read, and the reader on their line.
-                self.hand_over_rows(&basis);
+                let follows = self.hand_over_rows(&basis);
                 self.diffs.retain(|(candidate, _)| *candidate != previous);
                 self.diff_basis = basis;
+                if !follows {
+                    self.reset_diff_viewports();
+                }
                 let load = self.ensure_current_diff(identity.card);
                 self.restore_native_viewport();
                 load

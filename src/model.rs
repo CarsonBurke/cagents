@@ -11,8 +11,8 @@ use url::Url;
 use uuid::Uuid;
 
 pub use cagents_ids::{
-    AgentId, BootId, BrowserId, CardId, ChannelId, HostIncarnation, HostSessionId, MessageId,
-    OperationId, ProjectId, RunId, TerminalId, WorkspaceId, WorktreeId,
+    AgentId, BootId, BrowserId, CardId, ChannelId, HostIncarnation, HostSessionId, MIN_ID_PREFIX,
+    MessageId, OperationId, ProjectId, RunId, TerminalId, WorkspaceId, WorktreeId, id_prefix,
 };
 
 /// The kernel's identifier for the current boot, which changes on every boot.

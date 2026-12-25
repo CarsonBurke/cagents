@@ -110,6 +110,7 @@ impl Runtime {
         source_clock: Option<chat::client::SourceClock>,
     ) -> TranscriptPass {
         let snapshot = self.over_saved_view(snapshot);
+        self.send_now_unanswered = self.leaves_send_now_unanswered(&snapshot);
         if self.outlived_error(&snapshot) {
             self.error = None;
         }
@@ -204,6 +205,7 @@ impl Runtime {
             && self.connected()
             && self.start_blocked.is_none()
             && !self.capacity_refused()
+            && !self.missing_cli_failed()
             && !self.identity_refused()
     }
 
@@ -745,6 +747,9 @@ impl Runtime {
             let provider = self.session.launch.provider;
             self.signed_in_turn = Some(snapshot.turn_generation);
             self.signed_in_at = chat::now_ms();
+            if self.is_visible() {
+                self.ending.get_mut().watch();
+            }
             self.failures.retain(|note| {
                 !failure::same_prompt(provider, note.message.as_deref(), current_anchor)
                     || !chat::requires_sign_in(provider, &note.text)

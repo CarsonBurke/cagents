@@ -135,14 +135,21 @@ impl Runtime {
         } else {
             "without stopping the turn."
         };
+        let others = self.turn_running() && self.waiting_work.outlasts_stop();
+        let (queued, messages) = if others {
+            ("Your queued messages", "your queued messages")
+        } else {
+            ("Queued messages", "queued messages")
+        };
         let queued = match (returns, self.can_send_now()) {
             (true, true) => Some(format!(
-                "Queued messages return to the composer. Send now delivers them {spared}"
+                "{queued} return to the composer. Send now delivers them {spared}"
             )),
-            (true, false) => Some("Queued messages return to the composer.".to_owned()),
-            (false, true) => Some(format!("Send now delivers queued messages {spared}")),
+            (true, false) => Some(format!("{queued} return to the composer.")),
+            (false, true) => Some(format!("Send now delivers {messages} {spared}")),
             (false, false) => None,
         };
+        let others = others.then(|| "What others sent stays queued.".to_owned());
         // Stop leaves the turn's background subagents at work where the
         // provider spares them; each has its own Stop.
         let running_on = self
@@ -178,7 +185,7 @@ impl Runtime {
                 .note("Unsent messages return to the composer.")
         }
         .shortcut("Escape");
-        let notes = [running_on, queued].into_iter().flatten();
+        let notes = [running_on, queued, others].into_iter().flatten();
         let tooltip = notes
             .filter(|_| !stopping)
             .fold(tooltip, crate::interaction::RichTip::note);
@@ -990,7 +997,7 @@ impl Runtime {
             ))
             .id(card_control_id(target.card, COMPOSER_ROWS))
             .height(Length::Shrink),
-            design::component_base,
+            design::floating_fill,
         );
         let mut content: Vec<Element<'_, Message>> = Vec::new();
         if searchable {
@@ -1448,7 +1455,7 @@ impl Runtime {
                             design::scrollbar(),
                         ))
                         .height(Length::Shrink),
-                        design::component_base,
+                        design::floating_fill,
                     ))
                     .max_height(design::MODEL_POPUP_CEILING)
                     .into(),
@@ -1750,11 +1757,7 @@ pub(super) fn send_changes_control<'a>(
     enter_sends: bool,
     submit: Action,
 ) -> Element<'a, Message> {
-    let chord = if enter_sends {
-        "Enter".to_owned()
-    } else {
-        format!("{}+Enter", crate::settings::ModifierNames::CURRENT.primary)
-    };
+    let chord = send_chord(enter_sends);
     crate::interaction::tooltip_above(
         crate::ui_controls::button::primary("Send changes")
             .compact()

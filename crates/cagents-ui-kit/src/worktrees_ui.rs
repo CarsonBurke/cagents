@@ -2146,16 +2146,22 @@ impl<'a> View<'a> {
                 .into(),
             );
             if git {
+                let (detail, action) = match branch {
+                    None => ("Detached HEAD has no branch".to_owned(), None),
+                    Some(_) if worktree.unborn => ("Commit something first".to_owned(), None),
+                    Some(branch) => (
+                        format!("Starting at {branch}"),
+                        Some(command(ProjectCommand::NewWorktreeFromBranch)),
+                    ),
+                };
                 items.push(
                     popover_item(
                         Icon::WorktreeAdd.handle(),
                         "New worktree from this branch…",
-                        branch.map_or("Detached HEAD has no branch".into(), |branch| {
-                            format!("Starting at {branch}")
-                        }),
+                        detail,
                         command(ProjectCommand::NewWorktreeFromBranch),
                     )
-                    .on_press_maybe(branch.map(|_| command(ProjectCommand::NewWorktreeFromBranch)))
+                    .on_press_maybe(action)
                     .into(),
                 );
                 items.extend(self.pull_request_item(project, worktree));

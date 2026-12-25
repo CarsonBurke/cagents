@@ -958,7 +958,7 @@ impl Cagents {
 
     /// The control of `card` that takes the keyboard when the pane is given it
     /// other than by the pointer.
-    fn pane_control_for_keys(&self, card: CardId) -> widget::Id {
+    pub(super) fn pane_control_for_keys(&self, card: CardId) -> widget::Id {
         self.candidates_row_for_keys(card)
             .unwrap_or_else(|| self.card_keyboard_focus(card))
     }
@@ -1958,14 +1958,7 @@ impl Cagents {
                     keyboard::Event::KeyPressed { physical_key, .. } => Some(physical_key),
                     _ => None,
                 };
-                let task = if self.dialogs.pull_request.is_some() {
-                    self.pull_request_dictation_toggle(held)
-                } else if self.workspace_inputs_blocked() {
-                    Task::none()
-                } else {
-                    self.dictate_focused(held)
-                };
-                (task, Projection::Full)
+                (self.dictate_focused(held), Projection::Full)
             }
             Some(
                 command @ (workspace_widget::GlobalShortcut::CommandPalette
