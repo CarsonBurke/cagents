@@ -1592,6 +1592,7 @@ fn a_blocked_review_that_expires_records_its_reasons() {
 fn a_review_left_open_through_sleep_can_be_answered_for_the_time_it_has_left() {
     let left = Duration::from_secs(600);
     let slept = |deadline| Lifetime {
+        began: Instant::now(),
         deadline,
         expires_at_unix_ms: now_ms() - 1,
     };

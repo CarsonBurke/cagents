@@ -1002,7 +1002,11 @@ fn wait_for(
             _ => {}
         }
         // While the computer sleeps only the clock that answers are held to
-        // goes on, and a review nobody can answer is over.
+        // goes on. A review nobody can answer is over; a confirmed wait goes on
+        // and can still be told to interrupt.
+        if review.approval == Approval::Granted {
+            expiry.keep_answerable();
+        }
         if Instant::now() >= expiry.deadline
             || review.approval == Approval::Required && now_ms() >= expiry.expires_at_unix_ms
         {
