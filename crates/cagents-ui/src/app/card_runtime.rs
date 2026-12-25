@@ -366,25 +366,6 @@ impl CardRuntime {
             Self::Browser(_) => false,
         }
     }
-
-    /// Whether the user may discard unsaved changes on this pane to close it.
-    pub(super) fn can_abandon_unsaved_changes(&self) -> bool {
-        match self {
-            Self::Repository(runtime) => runtime.can_abandon_unsaved_changes(),
-            Self::Loading
-            | Self::Failed(_)
-            | Self::Completed
-            | Self::Terminal(_)
-            | Self::Chat(_)
-            | Self::PullRequests(_)
-            | Self::Settings
-            | Self::Accounts
-            | Self::Automations
-            | Self::Work => false,
-            #[cfg(target_os = "linux")]
-            Self::Browser(_) => false,
-        }
-    }
 }
 
 /// The pull request card: a review beside a standalone repository runtime
@@ -760,7 +741,6 @@ mod tests {
             assert_eq!(runtime.restart_blocker(), None);
             assert!(!runtime.blocks_navigation());
             assert!(!runtime.is_saving());
-            assert!(!runtime.can_abandon_unsaved_changes());
         }
     }
 }

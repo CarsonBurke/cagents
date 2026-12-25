@@ -127,6 +127,7 @@ pub use message::{Message, SourceControlRead};
 use notice_row::{Listed, NoticeAction, NoticeContent, actions_view};
 use notices::*;
 pub use opening::Opening;
+use overlay_stack::ModalLayer;
 use projection_state::*;
 use repository_load::*;
 use routing::*;

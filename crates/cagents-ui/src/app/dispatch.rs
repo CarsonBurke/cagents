@@ -26,17 +26,41 @@ impl Cagents {
         message: Message,
     ) -> ControlFlow<Task<Message>, (Message, Task<Message>)> {
         let mut settled = Vec::new();
+        // A question whose subject has gone is not drawn again, but a key or
+        // press that reached it while it was arrives here after it went.
+        let asked =
+            self.dialogs.chat_close_confirm.is_some() && !self.modal_covers(ModalLayer::ChatClose);
         if let Some(task) = self.settle_chat_close_confirm() {
             // The question has gone and the close queue has moved on, which
             // the chrome shows.
             self.owe_projection(OwedProjection::full());
             // An answer to the question that just ended must not answer the
-            // next one, which the reader has not seen.
+            // next one, which the reader has not seen, nor close the dialog
+            // that was beneath it.
             if matches!(
                 message,
                 Message::ConfirmChatClose | Message::CancelChatClose
-            ) {
+            ) || (asked && self.spent_dismissal(&message))
+            {
                 return ControlFlow::Break(task);
+            }
+            settled.push(task);
+        }
+        let asked = self.dialogs.dirty_repository_close.is_some()
+            && !self.modal_covers(ModalLayer::DirtyRepositoryClose);
+        if let Some(task) = self.settle_dirty_close() {
+            self.owe_projection(OwedProjection::full());
+            // As above, for the question about an editor's unsaved changes.
+            if matches!(
+                message,
+                Message::CancelRepositoryClose
+                    | Message::SaveAndCloseRepository(_)
+                    | Message::OverwriteAndCloseRepository(_)
+                    | Message::DiscardAndCloseRepository(_)
+            ) || (asked && self.spent_dismissal(&message))
+            {
+                settled.push(task);
+                return ControlFlow::Break(Task::batch(settled));
             }
             settled.push(task);
         }
@@ -63,6 +87,15 @@ impl Cagents {
                 ControlFlow::Break(Task::batch(settled))
             }
         }
+    }
+
+    /// Whether `message` dismisses the dialog on top, when that was a question
+    /// which has just gone. Its Escape is answered with that, so the window
+    /// does nothing more with the key.
+    fn spent_dismissal(&mut self, message: &Message) -> bool {
+        let escape = matches!(message, Message::EscapeDialog);
+        self.input_focus.escape_answered |= escape;
+        escape || matches!(message, Message::CancelDialog)
     }
 
     /// Holds `message` to the gates every message passes before its handler
@@ -1493,7 +1526,11 @@ impl Cagents {
                         return Task::none();
                     }
                     // The update restarts every window from what is on disk.
-                    self.update_ui.confirmation = None;
+                    let keyboard = if self.update_ui.confirmation.take().is_some() {
+                        self.focus_after_dialog()
+                    } else {
+                        Task::none()
+                    };
                     let drafts = self.flush_settings_drafts();
                     self.persist();
                     let save = self.capture_workspace_save();
@@ -1502,6 +1539,7 @@ impl Cagents {
                         self.status = Some(TransientNotice::warning(Raised::Background, "Saving windows for update…"));
                     }
                     Task::batch([
+                        keyboard,
                         drafts,
                         cosmic::task::future(async move {
                             let (saved, result) = flush_workspace(save).await;
@@ -1795,13 +1833,16 @@ impl Cagents {
                     self.give_up_unsent_changes(LeavingBy::Close);
                     return cosmic::task::message(Message::WindowCloseRequested(window));
                 };
+                // The window stays open while the update is fetched, and for
+                // good if that fails.
+                let keyboard = self.focus_after_dialog();
                 // Something may have begun since the question was asked.
                 if let Some(reason) = self.window_update_blocker() {
                     self.status = Some(TransientNotice::warning(Raised::Asked, reason));
-                    return Task::none();
+                    return keyboard;
                 }
                 self.give_up_unsent_changes(LeavingBy::Update);
-                self.update_update_ui(update)
+                keyboard.chain(self.update_update_ui(update))
             }
             Message::ReturnToDeviceBeforeClose => {
                 if self.dialogs.transient_work_close.is_none() || !self.device_ui.dirty() {
@@ -2898,7 +2939,11 @@ impl Cagents {
             Message::RestorePullRequestDialog { dialog, generation } => {
                 self.restore_pull_request_dialog(dialog, generation)
             }
-            Message::CancelDialog => self.cancel_form_dialog(),
+            Message::CancelDialog => self.dismiss_top_modal(),
+            Message::EscapeDialog => {
+                self.input_focus.escape_answered = true;
+                self.dismiss_top_modal()
+            }
             Message::KeyEvent { event, captured } => {
                 #[cfg(any(test, feature = "development"))]
                 let check = key_filter::take().map(|label| self.key_filter_check(label));
