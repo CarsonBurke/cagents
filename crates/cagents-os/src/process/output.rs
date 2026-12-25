@@ -10,8 +10,8 @@ const LINES: usize = 300;
 const FIRST_LINES: usize = 60;
 
 /// The lines of `bytes` that say something, without escape sequences,
-/// progress a later update overwrote, or credentials.
-pub(super) fn readable(bytes: &[u8]) -> impl Iterator<Item = String> + '_ {
+/// progress a later update overwrote, or credentials, each bounded.
+pub fn readable(bytes: &[u8]) -> impl Iterator<Item = String> + '_ {
     bytes
         .split(|byte| *byte == b'\n')
         .map(|line| {

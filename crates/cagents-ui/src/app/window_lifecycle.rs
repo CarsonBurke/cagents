@@ -423,7 +423,7 @@ impl Cagents {
     pub(super) fn resolve_terminal_notices(&mut self, card: CardId) {
         self.resolve_notice(NoticeKey::TerminalStart(card));
         self.resolve_close_kept_if(card, CloseKeptCondition::TerminalStarting);
-        for topic in TerminalTopic::ALL {
+        for topic in TerminalTopic::RECOVERABLE {
             self.resolve_notice(NoticeKey::Terminal(card, topic));
         }
         self.clear_refused_terminal_theme(card);
@@ -1429,7 +1429,7 @@ impl Cagents {
 
     pub(super) fn restore_pull_request_dialog(
         &mut self,
-        dialog: PullRequestDialog,
+        dialog: Box<PullRequestDialog>,
         generation: u64,
     ) -> Task<Message> {
         if generation != self.dialogs.pull_request_generation || self.dialogs.pull_request.is_some()
@@ -1445,7 +1445,7 @@ impl Cagents {
         }
         let covered = self.pull_request_restore_covered();
         let close_chrome = self.update_chrome(chrome_ui::Action::Close);
-        self.dialogs.pull_request = Some(dialog);
+        self.dialogs.pull_request = Some(*dialog);
         if covered {
             return close_chrome;
         }

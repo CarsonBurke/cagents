@@ -12,6 +12,10 @@ pub enum LineEnding {
     Cr,
     /// Use `\n\r` for line ending (some legacy systems)
     LfCr,
+    /// U+0085, which ends a paragraph of rich text
+    NextLine,
+    /// U+2029, which ends a paragraph of rich text
+    ParagraphSeparator,
     /// No line ending
     None,
 }
@@ -24,7 +28,22 @@ impl LineEnding {
             Self::CrLf => "\r\n",
             Self::Cr => "\r",
             Self::LfCr => "\n\r",
+            Self::NextLine => "\u{85}",
+            Self::ParagraphSeparator => "\u{2029}",
             Self::None => "",
+        }
+    }
+
+    /// The ending that `separator`, the text between two paragraphs of rich
+    /// text, is. The information separators (U+001C to U+001E) end one too and
+    /// are recorded as `Lf`, which is as long.
+    pub(crate) fn of_paragraph(separator: &str) -> Self {
+        match separator {
+            "\r\n" => Self::CrLf,
+            "\r" => Self::Cr,
+            "\u{85}" => Self::NextLine,
+            "\u{2029}" => Self::ParagraphSeparator,
+            _ => Self::Lf,
         }
     }
 }

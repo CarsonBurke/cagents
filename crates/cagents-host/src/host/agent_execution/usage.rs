@@ -220,7 +220,7 @@ fn count(path: PathBuf, watched: Arc<Mutex<Watched>>, stopping: Arc<AtomicBool>)
     let mut lowered = false;
     let mut pass = move |stopping: &AtomicBool| -> Result<Duration, String> {
         if !std::mem::replace(&mut lowered, true) {
-            give_way();
+            cagents_conversation_history::give_way();
         }
         if started.elapsed() < START {
             return Ok(Duration::from_secs(1));
@@ -366,24 +366,6 @@ fn find_roots(homes: Option<&Homes>) -> Option<Vec<Root>> {
 /// reached.
 fn canonical(path: PathBuf) -> PathBuf {
     path.canonicalize().unwrap_or(path)
-}
-
-/// Lets everything else on the computer go before this thread, on the
-/// processor and the disk.
-fn give_way() {
-    #[cfg(target_os = "linux")]
-    // SAFETY: both calls take only numbers, and 0 names the calling thread.
-    unsafe {
-        libc::setpriority(libc::PRIO_PROCESS, 0, 19);
-        // IOPRIO_WHO_PROCESS, and the idle class.
-        libc::syscall(libc::SYS_ioprio_set, 1, 0, 3 << 13);
-    }
-    #[cfg(target_os = "macos")]
-    // SAFETY: it takes only numbers and applies to the calling thread. The
-    // background class also gives way on the disk.
-    unsafe {
-        libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_BACKGROUND, 0);
-    }
 }
 
 /// Reports what was used, from the counts alone.

@@ -100,15 +100,31 @@ accounts.
 
 **Browse device files…** in the same menu browses remote directories, edits UTF-8 text files up to 512 KiB,
 and runs Git status, unstaged/staged diff, stage, unstage, and commit on the device.
-It can also list worktrees, create a branch and worktree under `.worktrees/`, and
-remove a clean worktree without forcing deletion. Creation adds a clone-local
-`/.worktrees/` rule to Git's common `info/exclude` when needed, matching local
-creation without editing tracked `.gitignore`.
-**Open repository** (the sidebar's Projects **+**, the empty window or the
-command palette) chooses a folder on the device: pick it, or type its path, and
-choose **Open**. The project is published to the remote daemon and the window
-enters its checkout, as a local open does. In the file browser, the folder
-button beside the path does the same for the folder being browsed.
+A file opened in this computer's app, whether text, an image, a document or
+anything larger, saves back to the device over the version it was opened from; a
+file changed there meanwhile asks which version to keep. A device on an older
+cagents takes back only UTF-8 text up to 512 KiB.
+It can also list worktrees and remove a clean one without forcing deletion.
+
+**New worktree** and **New worktree from this branch** open the same dialog as on
+this computer. The device checks the branch, base and destination, puts the
+worktree where its own `managed_worktree_directory` setting says, and runs the
+[worktree setup](worktree-setup.md) it trusts. The creation runs in the device's
+daemon and its journal, so it carries on when the window or the connection goes:
+its row says the connection was lost, follows it again once the device answers,
+and shows how it ended. A creation another window started on the device appears as
+a row here too, within a minute or so of the project next being read. If the window
+that started a creation closes first, the next one that sees it finish runs the
+worktree setup, once. **Check out pull request** in a device window's review makes or
+opens the pull request's worktree on the device the same way. A device too old for
+this opens its own simpler worktree tools instead, and says to run
+`cagents device update NAME`.
+**Open project folder** (the sidebar's Projects **+** or the command palette;
+**Open folder on NAME…** in an empty window) chooses a folder on the device:
+pick it, or type its path, and choose the **Open** button, which names the
+folder. The project is published to the remote daemon and the window enters its
+checkout, as a local open does. In the file browser, the folder button beside
+the path does the same for the folder being browsed.
 
 VS Code, VSCodium, Cursor and Zed on this computer open the device's files and
 folders over SSH, from the same menus and buttons as in a local window. The
@@ -116,13 +132,27 @@ editor makes its own SSH connection to the destination cagents uses, and sets
 up its own server on the device the first time. VS Code and Cursor need
 their Remote - SSH extension, and VSCodium needs Open Remote - SSH.
 
+An open file, **Changes** and **Files** follow the device: when an agent there
+edits a file, the window shows it as a window on that computer would, and an
+edit you have not saved stays yours to keep or give up. The window holds one
+request open for everything it shows and the device's daemon answers it when
+something happens, so nothing is asked over the link while nothing does. After
+a lost connection it asks what changed meanwhile. The filter of a folder
+project's **Files** is searched by the device's daemon, which honors the same
+ignore files as on this computer, stops when you change the filter, and says
+when it left something out. A device whose cagents predates this says so under
+an open file, has **Changes** and **Files** read again every few seconds
+instead, and has a filter search at most its first 500 folders.
+
 Saves compare the loaded content and serialize with other cagents saves; a changed file requires a
 reload. If the replacement is published but syncing its directory fails, the
 editor reports that the file was saved with unconfirmed durability. The new
 content becomes the saved baseline; the warning means crash durability could
 not be confirmed. File operations refuse symlink traversal outside their chosen
 directory.
-Git subprocesses have output bounds and a 30-second timeout.
+Git subprocesses have output bounds and time limits: 90 seconds for a push,
+because its hooks or its size can take a while, and 30 seconds for most others.
+A save waits only for another save of the same file, not for a commit or push.
 
 On Linux, an SSH login without `XDG_RUNTIME_DIR` uses the existing
 `/run/user/<uid>` directory when it belongs to the current user and has mode
@@ -269,6 +299,11 @@ cagents doesn't have; the dialog then gives the command to run on the device. Wh
 background service reopens its chats and terminals, the window says so rather
 than that panes failed to reconnect.
 
+### The device's notifications
+
+They appear on the computer you are at, starting with the device's name; see
+[Notifications from another computer](notifications.md#notifications-from-another-computer).
+
 ## Updating a device
 
 The desktop and the device's daemon speak an internal protocol that changes
@@ -307,13 +342,13 @@ The first device-window implementation uses Device files for remote filesystem
 and essential Git operations. The device's `gh` reads each project's GitHub
 repository and pull requests, so the sidebar shows a checkout's pull request
 and checks as a local window does, and **Open or create pull request…**
-creates one with the device's `gh`; pull requests and the repository open on
-GitHub, since reviewing one fetches it into a checkout on this computer. A
-device whose cagents predates this says to update it. The existing rich
-repository editor, language servers, local history resume picker, in-app
-pull-request review and advanced worktree management are not remote services yet; unsupported local operations are
-refused in device windows and tracked in [#688](https://github.com/CarsonBurke/cagents/issues/688). Run advanced Git/worktree tools
-in a remote terminal. Accounts, native provider sign-in, and managed account
+creates one with the device's `gh`. Reviewing one reads it with the device's
+`gh` and Git. A device whose cagents predates this says to update it. Every
+checkout's row shows its changes and its commits ahead and behind. They are
+read again with the project, less often when the device takes long to read them. Language
+servers and the local history resume picker are not remote services yet;
+unsupported local operations are refused in device windows and tracked in
+[#688](https://github.com/CarsonBurke/cagents/issues/688). Accounts, native provider sign-in, and managed account
 creation, linking, registration, and removal belong to the selected device.
 Codex uses device authentication so its callback need not be forwarded.
 Per-pane device switching is tracked separately in [#687](https://github.com/CarsonBurke/cagents/issues/687).

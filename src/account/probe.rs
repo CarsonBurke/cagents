@@ -880,7 +880,7 @@ pub async fn search_path() -> Option<OsString> {
 /// What [`search_path`] would answer now, without waiting for the shell:
 /// this process's own `PATH` until the shell has been asked.
 pub fn current_search_path() -> Option<OsString> {
-    shell_search_path().or_else(|| std::env::var_os("PATH"))
+    shell_search_path().or_else(|| std::env::var_os("PATH").map(with_own_programs))
 }
 
 /// Whether the shell has been asked for its `PATH`, so that
@@ -896,6 +896,31 @@ pub fn shell_search_path() -> Option<OsString> {
     REFRESHED_SHELL_PATH
         .path()
         .or_else(|| SHELL_PATH.get().cloned().flatten())
+}
+
+/// The `PATH` for what Git runs in the person's name, such as a hook: what
+/// only this process's own names, then the shell's, if it has been read.
+pub fn shell_tool_path() -> Option<OsString> {
+    login_path::added_to_own(std::env::var_os("PATH").as_deref(), &shell_search_path()?)
+}
+
+/// Reads the shell's `PATH` unless it has been, for [`shell_tool_path`].
+/// Waits seconds for a shell that hangs, and panics when called from async
+/// code, so call it only on a thread of its own or in `spawn_blocking`.
+pub fn ask_shell() {
+    // What a test's Git runs is found on the `PATH` the test was given.
+    if shell_asked() || crate::test_binary::is_test_binary() {
+        return;
+    }
+    match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => {
+            runtime.block_on(search_path());
+        }
+        Err(error) => tracing::warn!(%error, "could not ask the shell for its PATH"),
+    }
 }
 
 /// Re-read shell startup for setup discovery and fresh native launches.
@@ -924,8 +949,30 @@ async fn read_search_path() -> Option<OsString> {
     #[cfg(not(target_os = "linux"))]
     {
         let shell = crate::model::login_shell().ok()?;
-        shell_path(Path::new(&shell), SHELL_TIMEOUT).await
+        shell_path(Path::new(&shell), SHELL_TIMEOUT)
+            .await
+            .map(with_own_programs)
     }
+}
+
+/// `path`, then `~/.local/bin`, where every provider's installer puts its CLI.
+/// Some leave adding it to a shell's startup files to the person, whose agent
+/// would be installed and still not found.
+fn with_own_programs(path: OsString) -> OsString {
+    match std::env::var_os("HOME") {
+        Some(home) if Path::new(&home).is_absolute() => {
+            with_directory(path, &Path::new(&home).join(".local/bin"))
+        }
+        _ => path,
+    }
+}
+
+/// `path` with `directory` searched last, unless it already is somewhere.
+fn with_directory(path: OsString, directory: &Path) -> OsString {
+    if std::env::split_paths(&path).any(|listed| listed == directory) {
+        return path;
+    }
+    std::env::join_paths(std::env::split_paths(&path).chain([directory.to_owned()])).unwrap_or(path)
 }
 
 #[cfg(target_os = "linux")]
@@ -935,6 +982,7 @@ async fn read_linux_search_path(
 ) -> Option<OsString> {
     tokio::task::spawn_blocking(move || {
         login_path::discovery_path(inherited.as_deref(), config_home.as_deref())
+            .map(with_own_programs)
     })
     .await
     .ok()
@@ -964,8 +1012,10 @@ pub async fn launch_shell_search_path(
             daemon_config.as_deref()
         };
         if path != daemon_path.as_deref() || config != daemon_config.as_deref() {
-            return read_linux_search_path(path.map(OsStr::to_owned), config.map(OsStr::to_owned))
-                .await;
+            let path = path.map(OsStr::to_owned);
+            return read_linux_search_path(path.clone(), config.map(OsStr::to_owned))
+                .await
+                .or_else(|| path.map(with_own_programs));
         }
     }
     if refresh {
@@ -973,7 +1023,7 @@ pub async fn launch_shell_search_path(
     } else {
         search_path().await;
     }
-    shell_search_path()
+    current_search_path()
 }
 
 /// The `PATH` `shell` sets up when started interactively, as a terminal
@@ -2452,6 +2502,19 @@ fn finish_codex_probe(result: Result<CodexSession, String>) -> Result<Probed, Fa
         .and_then(|models| codex_catalog(models, config.as_ref()));
     let identity = match account_read.value {
         Ok(result) => match super::codex::parse_account(&result) {
+            // Asked for a plan's limits, Codex answers a key with an error,
+            // which would read as a check that failed.
+            Ok(identity) if !super::codex::on_a_plan(&result) => {
+                return Ok(Probed {
+                    identity: Some(identity),
+                    ..Probed::state(
+                        UsageStatus::Unavailable,
+                        "Codex isn't using a ChatGPT plan here, so there are no plan limits to show",
+                        account_read.observed_at,
+                        catalog,
+                    )
+                });
+            }
             Ok(identity) => Some(identity),
             Err(state) => {
                 let detail = match state {
@@ -2597,9 +2660,15 @@ async fn codex_exchange(
         // quota so a signed-out or unverifiable account cannot look usable.
         let value = codex_response(session, 2).await?;
         let observed_at = now_ms();
+        // A key or a cloud account names nobody, and has no limits to ask for.
+        let planless = value
+            .as_ref()
+            .is_ok_and(|read| !super::codex::on_a_plan(read));
         match value.as_ref().ok().map(super::codex::parse_account) {
             Some(Ok(identity)) if identity.email.is_some() => {}
-            Some(Ok(_)) => return Err("Codex did not identify the signed-in account".into()),
+            Some(Ok(_)) if !planless => {
+                return Err("Codex did not identify the signed-in account".into());
+            }
             _ => {
                 return Ok(CodexSession {
                     account: Observed { value, observed_at },

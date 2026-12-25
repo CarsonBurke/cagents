@@ -7,6 +7,11 @@ use std::{
 };
 
 use crate::{git_requirement, model::ProjectKind};
+#[cfg(any(feature = "ui", feature = "host"))]
+use crate::{
+    repository::{WorktreeRecord, stable_worktree_id, worktree_birth_time},
+    workspace_model::primary_checkout,
+};
 
 use cagents_repository::git_read;
 pub(crate) use cagents_repository::project_location::GIT_REPOSITORY_ENVIRONMENT;
@@ -375,37 +380,17 @@ pub fn primary_git_checkout(
     repository: &Path,
     cancellation: &crate::process::CancellationToken,
 ) -> Option<PathBuf> {
-    use crate::process::{CommandSpec, ProcessExecutor, SystemProcessExecutor};
     use std::os::unix::ffi::OsStrExt;
 
-    let is_primary = |directories: &GitDirectories| {
-        directories.private == repository && directories.common == repository
-    };
-    let mut command = CommandSpec::new("git").output_limits(64 * 1024, 64 * 1024);
-    for variable in GIT_REPOSITORY_ENVIRONMENT {
-        command = command.env_remove(variable);
-    }
     let verified_root = |from: &Path| {
-        let output = SystemProcessExecutor
-            .execute(
-                &command
-                    .clone()
-                    .cwd(from)
-                    .args(git_read::locating(from))
-                    .args(["rev-parse", "--path-format=absolute", "--show-toplevel"]),
-                cancellation,
-            )
-            .ok()?;
-        if !output.success {
-            return None;
-        }
+        let output = rev_parse(from, "--show-toplevel", cancellation).ok()?;
         let path = output.stdout.strip_suffix(b"\n").unwrap_or(&output.stdout);
         let path = Path::new(std::ffi::OsStr::from_bytes(path));
         if !path.is_absolute() {
             return None;
         }
         let root = path.canonicalize().ok()?;
-        git_directories(&root).filter(is_primary).map(|_| root)
+        is_primary_checkout(&root, repository).then_some(root)
     };
     verified_root(selected).or_else(|| {
         (selected != repository)
@@ -413,6 +398,130 @@ pub fn primary_git_checkout(
             .flatten()
     })
 }
+
+/// What Git answers `query` with from `from`, whichever repository the
+/// environment names.
+fn rev_parse(
+    from: &Path,
+    query: &str,
+    cancellation: &crate::process::CancellationToken,
+) -> Result<crate::process::ProcessOutput, crate::process::ProcessFailure> {
+    use crate::process::{CommandSpec, ProcessExecutor, SystemProcessExecutor};
+
+    let mut command = CommandSpec::new("git").output_limits(64 * 1024, 64 * 1024);
+    for variable in GIT_REPOSITORY_ENVIRONMENT {
+        command = command.env_remove(variable);
+    }
+    SystemProcessExecutor
+        .execute(
+            &command.cwd(from).args(git_read::locating(from)).args([
+                "rev-parse",
+                "--path-format=absolute",
+                query,
+            ]),
+            cancellation,
+        )?
+        .require_success(Path::new("git"))
+}
+
+/// Whether `root` is the main checkout of `repository` itself, rather than one
+/// of its linked worktrees or another repository's checkout. Reads only the
+/// marker files, not Git.
+pub fn is_primary_checkout(root: &Path, repository: &Path) -> bool {
+    git_directories(root).is_some_and(|directories| {
+        directories.private == repository && directories.common == repository
+    })
+}
+
+/// Names the main checkout in `records`, a listing of `repository`'s
+/// worktrees. Git lists a submodule's or a `--separate-git-dir` repository's
+/// main checkout as the Git directory, where nobody works, so that row takes
+/// the path, and with it the ID and birth time, of the checkout found from
+/// `selected`. A checkout found by an earlier listing (`known`) stands when
+/// Git can't find it now, so a passing failure doesn't bring the Git
+/// directory back, unless its folder holds another repository by now.
+///
+/// `None` for a repository inside its checkout, whose key names it, and for a
+/// bare one, which has none: neither asks Git anything. The key itself when
+/// the main checkout can't be found.
+#[cfg(any(feature = "ui", feature = "host"))]
+pub fn resolve_primary_row(
+    records: &mut [WorktreeRecord],
+    selected: &Path,
+    known: Option<&Path>,
+    repository: &Path,
+    cancellation: &crate::process::CancellationToken,
+) -> Option<PathBuf> {
+    if primary_checkout(repository) != repository {
+        return None;
+    }
+    // Git lists the main checkout first.
+    let main = records.first_mut().filter(|record| !record.bare)?;
+    if main.path != repository {
+        return Some(main.path.clone());
+    }
+    let known = known.filter(|known| *known != repository);
+    let Some(root) = primary_git_checkout(known.unwrap_or(selected), repository, cancellation)
+        .or_else(|| {
+            known
+                .filter(|known| {
+                    git_directories(known).is_none() || is_primary_checkout(known, repository)
+                })
+                .map(Path::to_path_buf)
+        })
+    else {
+        return Some(repository.to_path_buf());
+    };
+    main.id = stable_worktree_id(&root);
+    main.created_at_unix_ms = fs::metadata(&root)
+        .ok()
+        .and_then(|metadata| worktree_birth_time(&metadata));
+    main.path.clone_from(&root);
+    Some(root)
+}
+
+/// Where an agent asked to start in `directory` starts. A project whose Git
+/// directory is kept apart from its checkout is keyed by that directory, so
+/// naming the project alone names a place holding only Git's own data: its
+/// main checkout, found from `selected`, stands in, and without one nothing
+/// starts there. A bare repository, like a plain folder, is its own.
+#[cfg(any(feature = "ui", feature = "host"))]
+pub fn start_directory(
+    directory: PathBuf,
+    project: &ProjectLocation,
+    selected: &Path,
+) -> Result<PathBuf, String> {
+    let repository = project.key.as_path();
+    if project.kind != ProjectKind::Git
+        || directory != repository
+        || primary_checkout(repository) != repository
+        || !repository.join("HEAD").is_file()
+    {
+        return Ok(directory);
+    }
+    let cancellation = crate::process::CancellationToken::new();
+    let bare = rev_parse(repository, "--is-bare-repository", &cancellation);
+    if matches!(&bare, Ok(output) if output.stdout.trim_ascii() == b"true") {
+        return Ok(directory);
+    }
+    if let Some(checkout) = primary_git_checkout(selected, repository, &cancellation) {
+        return Ok(checkout);
+    }
+    Err(match bare {
+        Ok(_) => NO_MAIN_CHECKOUT.into(),
+        // Git also fails where the checkout it was told of is gone.
+        Err(failure) if failure.kind == crate::process::ProcessFailureKind::Exit => {
+            format!(
+                "{NO_MAIN_CHECKOUT}. Git says: {}",
+                failure.reported_detail()
+            )
+        }
+        Err(failure) => format!("Couldn't read this project with Git: {failure}"),
+    })
+}
+
+/// Why nothing starts in a project whose main checkout can't be found.
+pub const NO_MAIN_CHECKOUT: &str = "cagents can't find this project's main folder, only the one where Git keeps its data, so an agent can't start there";
 
 #[cfg(test)]
 mod tests {
@@ -869,6 +978,121 @@ mod tests {
         }
         assert_eq!(discover(&main).unwrap().key, main.join(".git"));
         assert_eq!(discover(&bare).unwrap().key, bare);
+    }
+
+    /// Git lists a submodule's main checkout, and a `--separate-git-dir` one,
+    /// as the Git directory that keys it.
+    #[cfg(any(feature = "ui", feature = "host"))]
+    #[test]
+    fn a_main_checkout_kept_apart_from_its_git_directory_is_found() {
+        if isolated_git_case(concat!(
+            module_path!(),
+            "::a_main_checkout_kept_apart_from_its_git_directory_is_found"
+        )) {
+            return;
+        }
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let run = |at: &Path, arguments: &[&str]| {
+            let arguments: Vec<&std::ffi::OsStr> = arguments.iter().map(|a| a.as_ref()).collect();
+            git(at, &arguments);
+        };
+        run(
+            &root,
+            &[
+                "init",
+                "--quiet",
+                "--template=",
+                "--separate-git-dir",
+                "meta",
+                "apart",
+            ],
+        );
+        run(
+            &root,
+            &["init", "--quiet", "--bare", "--template=", "bare.git"],
+        );
+        run(&root, &["init", "--quiet", "--template=", "plain"]);
+        let (key, apart) = (root.join("meta"), root.join("apart"));
+        let (bare, plain) = (root.join("bare.git"), root.join("plain"));
+        let cancellation = CancellationToken::new();
+        let list = |key: &Path| {
+            crate::repository::RepositoryService::system("git")
+                .list_worktrees(key, &cancellation)
+                .unwrap()
+        };
+        let resolve = |records: &mut [WorktreeRecord], selected: &Path, known: Option<&Path>| {
+            resolve_primary_row(records, selected, known, &key, &cancellation)
+        };
+
+        let project = |key: &Path| ProjectLocation {
+            key: key.to_path_buf(),
+            kind: ProjectKind::Git,
+        };
+
+        // Only its own checkout can name it until Git records where that is.
+        let raw = list(&key);
+        let mut records = raw.clone();
+        assert_eq!(resolve(&mut records, &key, None), Some(key.clone()));
+        assert_eq!(records, raw);
+        assert_eq!(
+            start_directory(key.clone(), &project(&key), &key),
+            Err(NO_MAIN_CHECKOUT.to_owned())
+        );
+        assert_eq!(
+            start_directory(key.clone(), &project(&key), &apart),
+            Ok(apart.clone())
+        );
+        let folder = ProjectLocation {
+            key: key.clone(),
+            kind: ProjectKind::Folder,
+        };
+        assert_eq!(start_directory(key.clone(), &folder, &key), Ok(key.clone()));
+        // One found before stands while its folder is missing, but not once
+        // another repository has taken the folder.
+        let gone = root.join("gone");
+        for (known, primary) in [(&gone, &gone), (&plain, &key)] {
+            let mut records = raw.clone();
+            assert_eq!(
+                resolve(&mut records, &key, Some(known.as_path())),
+                Some(primary.clone())
+            );
+            assert_eq!(records[0].path, *primary);
+        }
+        for (selected, known) in [(&apart, None), (&key, Some(apart.as_path()))] {
+            let mut records = raw.clone();
+            assert_eq!(resolve(&mut records, selected, known), Some(apart.clone()));
+            assert_eq!(records[0].path, apart);
+            assert_eq!(records[0].id, stable_worktree_id(&apart));
+            assert_eq!(
+                records[0].created_at_unix_ms,
+                worktree_birth_time(&fs::metadata(&apart).unwrap())
+            );
+        }
+        run(&apart, &["config", "core.worktree", "../apart"]);
+        let mut records = raw.clone();
+        assert_eq!(resolve(&mut records, &key, None), Some(apart.clone()));
+        assert_eq!(
+            start_directory(key.clone(), &project(&key), &key),
+            Ok(apart.clone())
+        );
+        assert!(is_primary_checkout(&apart, &key));
+        assert!(!is_primary_checkout(&plain, &key));
+
+        // A bare repository and one inside its checkout stay as Git lists them.
+        for (key, start) in [(bare.clone(), &bare), (plain.join(".git"), &plain)] {
+            let raw = list(&key);
+            let mut records = raw.clone();
+            assert_eq!(
+                resolve_primary_row(&mut records, &key, None, &key, &cancellation),
+                None
+            );
+            assert_eq!(records, raw);
+            assert_eq!(
+                start_directory(start.clone(), &project(&key), &key),
+                Ok(start.clone())
+            );
+        }
     }
 
     #[cfg(any(feature = "ui", feature = "host", target_os = "linux"))]

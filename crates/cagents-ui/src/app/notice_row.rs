@@ -374,7 +374,7 @@ impl Cagents {
                         NoticeKey::TerminalSave(..)
                             | NoticeKey::UpdateVerification(_)
                             | NoticeKey::MergedWorktree(_)
-                            | NoticeKey::DiskFull
+                            | NoticeKey::DiskNearlyFull
                     )
                 )
                 && self.logged_actions(entry).is_empty()
@@ -530,7 +530,7 @@ impl Cagents {
                 .worktree_restore_action(*offer, chrome_ui::notice_restore_id(entry.id))
                 .into_iter()
                 .collect(),
-            Some(NoticeKey::DiskFull) if self.offers_finished_worktrees() => {
+            Some(NoticeKey::DiskNearlyFull) if self.offers_finished_worktrees() => {
                 vec![NoticeAction::new(
                     "Open settings",
                     "Open the Projects settings, to have finished worktrees deleted",
@@ -598,7 +598,8 @@ impl Cagents {
     }
 
     /// The status bar's answer, in what room its other contents leave. Always
-    /// in place, so that a screen reader hears what comes to it.
+    /// in place, so that a screen reader hears what comes to it, and apart from
+    /// it what a popover that opened by itself over the status bar asks.
     pub(super) fn notice_row(&self) -> Element<'_, Message> {
         let answer = self.answer();
         let announcement = answer.as_ref().map(announcement);
@@ -621,10 +622,17 @@ impl Cagents {
             }
             None => iced::widget::Space::new().width(Length::Fill).into(),
         };
-        self.attended_answer(
-            widget::container(content).width(Length::Fill).into(),
-            announcement,
-        )
+        widget::row::with_children(vec![
+            self.attended_answer(
+                widget::container(content).width(Length::Fill).into(),
+                announcement,
+            ),
+            crate::interaction::said(
+                widget::Id::new("phone.question"),
+                self.phone_question_that_came(),
+            ),
+        ])
+        .into()
     }
 
     /// With the status bar hidden, the answer on a card over the foot of the

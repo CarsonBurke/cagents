@@ -284,6 +284,8 @@ pub struct State {
     /// The conversation of each chat pane whose inspector has been shown,
     /// while the pane stays in the workspace.
     conversations: HashMap<CardId, conversation::State>,
+    /// The chat of the run open in Automations, whose page lists its work.
+    run: conversation::State,
     /// What was chosen in each conversation's inspector, whichever pane
     /// chose it.
     choices: conversation::Choices,
@@ -311,6 +313,7 @@ impl State {
     pub(super) fn hold_pull_requests(&mut self, now: u64) -> Option<u64> {
         self.conversations
             .values_mut()
+            .chain([&mut self.run])
             .filter_map(|state| state.hold_pull_requests(now))
             .min()
     }
@@ -386,6 +389,7 @@ impl Cagents {
             .values_mut()
             .filter_map(|state| state.show_pull_requests(seen))
             .collect();
+        self.pull_request_inspector.run.show_pull_requests(seen);
         for runtime in self.cards.values_mut() {
             match runtime {
                 CardRuntime::Chat(runtime) if relisted.contains(&runtime.session.id) => {
@@ -440,6 +444,9 @@ impl Cagents {
                 for state in self.pull_request_inspector.conversations.values_mut() {
                     state.update(watch.clone(), &self.pull_request_observations);
                 }
+                self.pull_request_inspector
+                    .run
+                    .update(watch.clone(), &self.pull_request_observations);
                 // The conversation's chat labels its links from the same list
                 // rather than watching it a second time.
                 let mut remembered = Task::none();
@@ -922,11 +929,38 @@ impl Cagents {
         })
     }
 
-    /// The mounted inspectors' conversations' pull requests and edited
-    /// worktrees, pushed by the daemon. A closed inspector watches nothing,
-    /// and two panes showing one conversation share its watch.
+    /// The chat of the run whose page is in view.
+    fn viewed_run_chat(&self) -> Option<TerminalId> {
+        self.automation_ui
+            .run_chat()
+            .filter(|_| self.automations_visible())
+    }
+
+    /// Has the open run's page list its chat's work as it is now known, held
+    /// to what its reads still vouch for.
+    pub(super) fn show_run_work(&mut self) {
+        // A page out of view keeps what it listed.
+        if let Some(chat) = self.viewed_run_chat() {
+            let run = &mut self.pull_request_inspector.run;
+            run.retarget(Some(chat));
+            if let Some(work) = run.changed_run_work() {
+                self.automation_ui.set_run_work(work);
+            }
+        } else if self.automation_ui.run_chat().is_none() {
+            self.pull_request_inspector.run.retarget(None);
+            self.automation_ui.set_run_work(None);
+        }
+    }
+
+    /// The pull requests and edited worktrees of the mounted inspectors'
+    /// conversations and of the open run's, pushed by the daemon. A closed
+    /// inspector watches nothing, and two panes showing one conversation
+    /// share its watch.
     pub(super) fn conversation_pull_request_subscription(&self) -> Subscription<Message> {
-        let mut conversations: Vec<TerminalId> = self.watched_conversations().collect();
+        let mut conversations: Vec<TerminalId> = self
+            .watched_conversations()
+            .chain(self.viewed_run_chat())
+            .collect();
         conversations.sort_unstable();
         conversations.dedup();
         Subscription::batch(conversations.into_iter().map(conversation::subscription))
@@ -1057,13 +1091,56 @@ impl Cagents {
     pub(super) fn work_summary(&self, card: CardId) -> WorkSummary {
         let mut summary = self.conversation_work_summary(card);
         // A pane whose channel's worktree was removed runs in another
-        // checkout; it has no worktree of its own to show.
+        // checkout; it has no worktree of its own to show. An editor on a
+        // worktree that is still there does.
         if summary.scope == WorkScope::Focus
             && let Some(missing) = self.card_missing_checkout(card)
+            && !self.edits_listed_worktree(card, &missing.path)
         {
             summary.scope = WorkScope::Removed(Box::new(missing));
         }
         summary
+    }
+
+    /// Whether `card` is an editor on a file in a worktree Projects lists,
+    /// other than the one its channel is `missing`: a channel held in this
+    /// window is missing a worktree that may still be listed.
+    fn edits_listed_worktree(&self, card: CardId, missing: &Path) -> bool {
+        let Some(CardKind::Repository(view)) = self.card_state(card).map(|card| &card.kind) else {
+            return false;
+        };
+        let Some(checkout) = self.editor_checkout(view) else {
+            return false;
+        };
+        // The missing worktree may be nested in the listed one.
+        !view
+            .worktree
+            .ancestors()
+            .take_while(|ancestor| ancestor.starts_with(checkout))
+            .any(|ancestor| {
+                ancestor == missing || self.known_worktree_roots.is_alias(missing, ancestor)
+            })
+    }
+
+    /// The listed checkout holding an editor's file. An editor opened on one
+    /// file names the file's folder, which may be anywhere in its worktree.
+    fn editor_checkout(&self, view: &RepositoryView) -> Option<&Path> {
+        self.worktree_paths
+            .checkout_holding(&view.worktree, |path| {
+                self.channel_ui.retired_worktree_projects.contains_key(path)
+            })
+    }
+
+    /// The directory whose worktree `card`'s inspector shows and acts on: the
+    /// checkout holding an editor's file, and otherwise the pane's own.
+    pub(super) fn inspected_directory(&self, card: CardId) -> Option<&Path> {
+        let state = self.card_state(card)?;
+        if let CardKind::Repository(view) = &state.kind
+            && let Some(checkout) = self.editor_checkout(view)
+        {
+            return Some(checkout);
+        }
+        super::worktree_ui::card_directory(state)
     }
 
     fn conversation_work_summary(&self, card: CardId) -> WorkSummary {
@@ -1128,10 +1205,9 @@ impl Cagents {
         );
         match self.work_summary(owner).scope {
             WorkScope::Worktree { path, .. } => Some(path),
-            WorkScope::Focus if editor || self.workspace.focused() != Some(owner) => self
-                .card_state(owner)
-                .and_then(super::worktree_ui::card_directory)
-                .map(Path::to_path_buf),
+            WorkScope::Focus if editor || self.workspace.focused() != Some(owner) => {
+                self.inspected_directory(owner).map(Path::to_path_buf)
+            }
             WorkScope::Focus | WorkScope::Removed(_) => None,
         }
     }

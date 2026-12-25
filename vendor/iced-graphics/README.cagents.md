@@ -67,6 +67,18 @@ and caret. Its moving end is the caret's side: the end when the anchor is at
 or before the caret, the start otherwise. An empty span is no selection.
 Remove it when the pinned upstream editor reports a selection's bounds.
 
+# Extending a word or line selection
+
+A word or line selection covers more than the points it was made between, so
+`Action::Select` moved a caret hidden inside it: after a double click, the first
+Ctrl+Shift+Right only reached the word's end, and nothing changed on screen.
+`Action::Select` now turns such a selection into a normal one over its bounds
+first, and moves the caret's side of it, or the side ahead of the motion when
+the selection was made at one point. Covered by
+`a_double_clicked_word_extends_from_its_edge_in_the_file_editor` in
+cagents-ui-kit and `a_double_clicked_word_extends_from_its_edge_in_the_composer`
+in cagents-ui. Remove this patch when upstream moves the edge a selection shows.
+
 # Inline boxes
 
 `Editor::set_inline_boxes` implements `text::Editor::set_inline_boxes`
@@ -77,3 +89,18 @@ atomic box without changing the line's height. A change of tokens or font
 re-attributes every line; otherwise only unshaped lines around the viewport
 are, so typing costs one line. `inline_boxes` reads each box's first glyph
 from the drawn runs. Remove it with the core extension.
+
+# Whole-text hits
+
+`Paragraph::hit_test` adds the start of the line it hit
+(vendor/iced-core/README.cagents.md).
+
+# Highlighting lines that are not laid out
+
+`Editor::highlight` expected a layout of every row that the editor's height
+divided by the row height gives. Layout adds up row heights instead, and in
+`f32` that can come to a row fewer at a fractional row height; the window
+closed at such a height. It now stops at the first line without a layout, which
+nothing draws, and forgets the cached caret afterwards, since its last layout
+may scroll. Covered by `every_pane_height_draws_at_a_fractional_line_height`
+in cagents-ui-kit.

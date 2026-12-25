@@ -129,6 +129,7 @@ pub enum SettingsField {
     EditorWrapLines,
     EditorWrapProse,
     DiffHideUnchanged,
+    DiffIgnoreWhitespace,
     ChatEnterSends,
     ChatExpandToolGroups,
     ChatContentFraction,
@@ -395,6 +396,7 @@ impl SettingsField {
             Self::EditorWrapLines => "Wrap long lines",
             Self::EditorWrapProse => "Wrap Markdown and text",
             Self::DiffHideUnchanged => "Hide unchanged lines in diffs",
+            Self::DiffIgnoreWhitespace => "Ignore whitespace in diffs",
             Self::EditorFontFamily => "Font",
             Self::EditorFontSize => "Font size",
             Self::BrowserSearchUrl => "Search with",
@@ -511,8 +513,8 @@ impl SettingsField {
             Self::ShortcutReviewNextFile => "Next reviewed file",
             Self::ShortcutReviewPreviousFile => "Previous reviewed file",
             Self::ShortcutReviewNextUnviewed => "Next unviewed file",
-            Self::ShortcutReviewNextChange => "Next changed hunk",
-            Self::ShortcutReviewPreviousChange => "Previous changed hunk",
+            Self::ShortcutReviewNextChange => "Next change, then next file",
+            Self::ShortcutReviewPreviousChange => "Previous change, then previous file",
         }
     }
 
@@ -574,7 +576,8 @@ impl SettingsField {
             | Self::EditorSyntaxTheme
             | Self::EditorFontFamily
             | Self::EditorFontSize
-            | Self::DiffHideUnchanged => SettingsCategory::Editor,
+            | Self::DiffHideUnchanged
+            | Self::DiffIgnoreWhitespace => SettingsCategory::Editor,
             Self::CheckForUpdates | Self::RelaunchAgentsOnUpgrade => SettingsCategory::About,
             Self::Experiment(_) => SettingsCategory::Experimental,
             Self::LinkOpenDestination
@@ -857,6 +860,7 @@ pub struct SettingsDraft {
     pub(crate) editor_wrap_lines: bool,
     pub(crate) editor_wrap_prose: bool,
     pub(crate) diff_hide_unchanged: bool,
+    pub(crate) diff_ignore_whitespace: bool,
     pub(crate) editor_syntax_theme: settings::EditorSyntaxTheme,
     /// Whether each routine question is asked, as `AppSettings::asks` reads it.
     pub(crate) confirmations: BTreeMap<settings::Confirmation, bool>,
@@ -1032,6 +1036,7 @@ impl SettingsDraft {
             editor_wrap_lines: settings.editor_wrap_lines,
             editor_wrap_prose: settings.editor_wrap_prose,
             diff_hide_unchanged: settings.diff_hide_unchanged,
+            diff_ignore_whitespace: settings.diff_ignore_whitespace,
             confirmations: settings::Confirmation::ALL
                 .into_iter()
                 .map(|kind| (kind, settings.asks(kind)))
@@ -1130,6 +1135,7 @@ impl SettingsDraft {
             SettingsField::EditorWrapLines => self.editor_wrap_lines = value == "true",
             SettingsField::EditorWrapProse => self.editor_wrap_prose = value == "true",
             SettingsField::DiffHideUnchanged => self.diff_hide_unchanged = value == "true",
+            SettingsField::DiffIgnoreWhitespace => self.diff_ignore_whitespace = value == "true",
             SettingsField::Confirm(kind) => {
                 self.confirmations.insert(kind, value == "true");
             }
@@ -1797,6 +1803,10 @@ pub fn settings_update(
             .parse::<bool>()
             .map(|enabled| next.diff_hide_unchanged = enabled)
             .map_err(|_| "Choose whether unchanged diff lines are folded.".to_owned()),
+        SettingsField::DiffIgnoreWhitespace => value
+            .parse::<bool>()
+            .map(|enabled| next.diff_ignore_whitespace = enabled)
+            .map_err(|_| "Choose whether diffs ignore whitespace.".to_owned()),
         SettingsField::AppTheme => AppTheme::from_key(value)
             .map(|theme| next.app_theme = theme)
             .ok_or_else(|| "Choose one of the listed app themes.".to_owned()),
@@ -2059,6 +2069,14 @@ pub fn refusal(field: SettingsField, attempted: &AppSettings) -> Option<String> 
         }
         SettingsField::TerminalFontFamily => {
             format!("{label} must be the name of a font, or empty for the system monospace font.")
+        }
+        SettingsField::EditorFontSize => {
+            format!("{label} must be 8–40, or empty to follow the terminal.")
+        }
+        SettingsField::EditorFontFamily => format!("{label} must be at most 128 bytes."),
+        SettingsField::BrowserSearchUrl => {
+            "Enter an address that starts with https:// or http:// and has {query} where the search words go."
+                .to_owned()
         }
         SettingsField::ManagedWorktreeDirectory
             if attempted.managed_worktree_directory.trim().is_empty() =>

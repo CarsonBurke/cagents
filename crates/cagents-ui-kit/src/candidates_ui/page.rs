@@ -1219,13 +1219,19 @@ impl Page {
             }
             Action::OpenSession(session) => vec![Effect::OpenSession(session)],
             Action::OpenCreatingTurn => {
-                match self.candidate.as_ref().and_then(|c| c.author.as_ref()) {
-                    Some(author) => vec![Effect::RevealTurn {
-                        session: author.session,
-                        item: author.transcript_item.clone(),
-                    }],
-                    None => Vec::new(),
-                }
+                let Some((candidate, filed_by)) = self
+                    .candidate
+                    .as_ref()
+                    .and_then(|candidate| Some((candidate, candidate.author.as_ref()?)))
+                else {
+                    return Vec::new();
+                };
+                // An author started again since goes on in another session.
+                vec![Effect::RevealTurn {
+                    session: super::author(candidate, &self.sessions)
+                        .map_or(filed_by.session, |author| author.id),
+                    item: filed_by.transcript_item.clone(),
+                }]
             }
             Action::GoToChannel(channel) => vec![Effect::OpenChannel(channel)],
             Action::OpenUrl(url) => vec![Effect::OpenUrl(url)],

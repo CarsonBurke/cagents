@@ -143,6 +143,19 @@ impl Runtime {
             self.forget_local_presentations();
         }
         let changed = self.visible.swap(visible, Ordering::Relaxed) != visible;
+        if changed && !visible {
+            self.find_navigation.reader_moved();
+        }
+        if changed
+            && !visible
+            && let Some(last) = self.snapshot.items.last()
+        {
+            self.scroll_memory.look_away(Some(scroll::Seen {
+                last: last.id.clone(),
+                token: ChangeToken::of(&last.content),
+                later: view::later_history(&self.snapshot),
+            }));
+        }
         let rewarmed = visible && self.warm.take().is_some();
         if !visible && changed && self.warm.is_none() && self.keeps_warm() {
             self.warm = Some(warm::stamp());
@@ -460,12 +473,12 @@ impl Runtime {
     }
 
     /// Whether the person has a message here for the conversation's next
-    /// turn: one lined up, one whose Send still waits for an account to go
-    /// to, or one they sent that nothing could take.
+    /// turn: one lined up that goes by itself, one whose Send still waits for
+    /// an account to go to, or one they sent that nothing could take.
     /// The daemon asks a conversation it is moving to another account to go
     /// on by itself only where they have none.
     pub(in crate::app::chat_ui) fn holds_messages(&self) -> bool {
-        !self.followups.is_empty()
+        (!self.followups_stopped && self.going_followups().next().is_some())
             || self.send_waits
             || (self.send_refused && self.composer_has_draft() && self.takes_no_send())
     }
@@ -622,11 +635,34 @@ impl Runtime {
                 || (self.connected()
                     && self.snapshot.exited
                     && (self.snapshot.provider_parked
+                        || self.stopped_at_sign_in()
                         || self.session.native_continuity.is_retained_actor())))
+    }
+    /// Whether an ACP agent ended because its sign-in was refused. Its daemon
+    /// starts it again on the same conversation, or on an empty one where it
+    /// never got as far as naming it. A message it refused may be in neither;
+    /// see `keep_unanswered_over_restart`.
+    fn stopped_at_sign_in(&self) -> bool {
+        let provider = self.session.launch.provider;
+        provider.speaks_acp()
+            && self.session.terminal.is_none()
+            && self
+                .snapshot
+                .error
+                .as_deref()
+                .is_some_and(|error| chat::requires_sign_in(provider, error))
     }
     /// Whether this runtime still has a daemon connection to its own actor.
     pub(in crate::app) fn connected(&self) -> bool {
         self.handle().is_some() && !self.disconnected
+    }
+    /// Whether the daemon can hand this chat to its exact terminal: it is
+    /// connected, and the provider has named its session.
+    pub(in crate::app) fn connected_and_named(&self) -> bool {
+        self.connected()
+            && self
+                .handle()
+                .is_some_and(|handle| handle.snapshot().session_id.is_some())
     }
     /// Whether a message of this window's is on its way to the provider, so
     /// that ending the conversation now would lose it. One that waits here

@@ -685,7 +685,12 @@ fn initial_editor_protections(runtime: &Path, paths: &[PathBuf]) -> io::Result<V
                 .parent()
                 .ok_or_else(|| io::Error::other("editor path has no parent"))?
         };
-        directories.insert(directory.canonicalize()?);
+        match directory.canonicalize() {
+            Ok(directory) => directories.insert(directory),
+            // Cleanup has nothing to remove there; opening the path reports it.
+            Err(error) if names_nothing(&error) => continue,
+            Err(error) => return Err(unprotected(directory, &error)),
+        };
         if let Ok(target) = absolute.canonicalize()
             && target != absolute
             && !target.is_dir()
@@ -694,10 +699,30 @@ fn initial_editor_protections(runtime: &Path, paths: &[PathBuf]) -> io::Result<V
             directories.insert(parent.to_owned());
         }
     }
-    directories
-        .into_iter()
-        .map(|directory| acquire(runtime, &directory, false))
-        .collect()
+    let mut guards = Vec::with_capacity(directories.len());
+    for directory in directories {
+        match acquire(runtime, &directory, false) {
+            Ok(guard) => guards.push(guard),
+            // The runtime directory can be what is missing, so the folder has
+            // to be gone too.
+            Err(error) if names_nothing(&error) && !directory.is_dir() => {}
+            Err(error) => return Err(unprotected(&directory, &error)),
+        }
+    }
+    Ok(guards)
+}
+
+/// Whether `error` says a path leads to no folder, rather than that the
+/// folder can't be reached.
+fn names_nothing(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+    )
+}
+
+fn unprotected(directory: &Path, error: &io::Error) -> io::Error {
+    io::Error::new(error.kind(), format!("{}: {error}", directory.display()))
 }
 
 /// Selected scopes and restored editor descriptors remain protected even
@@ -1738,6 +1763,48 @@ mod tests {
         );
         drop(guards);
         acquire(runtime.path(), worktree.path(), true).unwrap();
+    }
+
+    #[test]
+    fn independent_editor_startup_skips_only_folders_that_are_gone() {
+        use std::os::unix::fs::symlink;
+        let runtime = fixture_directory();
+        let worktree = fixture_directory();
+        let file = worktree.path().join("notes.txt");
+        std::fs::write(&file, "preserve").unwrap();
+        let guards = initial_editor_protections(
+            runtime.path(),
+            &[
+                worktree.path().join("removed/lib.rs"),
+                // A folder replaced by a file.
+                file.join("lib.rs"),
+                file.join("nested/lib.rs"),
+                file,
+            ],
+        )
+        .unwrap();
+        assert_eq!(guards.len(), 1);
+        assert_eq!(
+            acquire(runtime.path(), worktree.path(), true)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::WouldBlock
+        );
+        drop(guards);
+
+        // A folder that may still be there is an error that names it.
+        let looped = worktree.path().join("looped");
+        symlink(&looped, &looped).unwrap();
+        let error =
+            initial_editor_protections(runtime.path(), &[looped.join("lib.rs")]).unwrap_err();
+        assert!(error.to_string().contains("/looped: "), "{error}");
+        let _removal = acquire(runtime.path(), worktree.path(), true).unwrap();
+        let error = initial_editor_protections(runtime.path(), &[worktree.path().join("new.txt")])
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+        // Nor is a lease that has nowhere to be kept a missing folder.
+        let no_runtime = worktree.path().join("notes.txt");
+        assert!(initial_editor_protections(&no_runtime, &[worktree.path().to_owned()]).is_err());
     }
 
     #[test]

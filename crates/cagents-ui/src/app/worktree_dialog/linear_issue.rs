@@ -6,8 +6,6 @@
 
 use super::*;
 use crate::linear::{self, IssuePreview};
-use crate::process::{ProcessFailure, ProcessFailureKind};
-use crate::repository::{WorktreeCreationOutcome, WorktreeOperationReport};
 
 /// Typing goes on this long after the last key before Linear is asked.
 const TYPING: Duration = Duration::from_millis(400);
@@ -96,7 +94,7 @@ impl WorktreeDraft {
 
     /// What the request asks for: Linear's name for the issue's branch, or
     /// what was typed.
-    pub(super) fn requested_branch(&self) -> &str {
+    pub(in crate::app) fn requested_branch(&self) -> &str {
         self.found_issue()
             .map_or(self.branch.as_str(), |issue| issue.branch_name.as_str())
     }
@@ -139,7 +137,7 @@ impl WorktreeDialog {
     }
 
     pub(in crate::app) fn edit_branch(&mut self, value: String) -> Task<Message> {
-        if self.resolving.is_some() {
+        if self.busy() {
             return Task::none();
         }
         self.edit(WorktreeField::Branch, value);
@@ -147,7 +145,7 @@ impl WorktreeDialog {
     }
 
     pub(in crate::app) fn ask_linear_again(&mut self) -> Task<Message> {
-        if self.resolving.is_some() {
+        if self.busy() {
             return Task::none();
         }
         self.draft.forget_unanswered();
@@ -231,7 +229,7 @@ impl WorktreeDialog {
 
     /// Keeps the name as typed, and returns to it.
     pub(in crate::app) fn decline_issue(&mut self) -> Task<Message> {
-        if self.resolving.is_some() {
+        if self.busy() {
             return Task::none();
         }
         self.draft.settle(IssueAnswer::Declined);
@@ -385,27 +383,6 @@ fn answer(named: &Named, result: Result<IssuePreview, linear::Error>) -> IssueAn
         }
     };
     IssueAnswer::Unknown(reason)
-}
-
-/// Links the worktree `report` says was created to `issue`, before anything
-/// starts in it. One that can't be linked exists all the same, so that is a
-/// warning beside it.
-pub(in crate::app) fn link_created(report: &mut WorktreeOperationReport, issue: &IssuePreview) {
-    let Some(WorktreeCreationOutcome::Created { worktree, warnings }) = &mut report.outcome else {
-        return;
-    };
-    if let Err(error) = linear::context::link_at(&worktree.path, &issue.id, None) {
-        warnings.push(ProcessFailure {
-            kind: ProcessFailureKind::Io,
-            program: "cagents".into(),
-            exit_code: None,
-            signal: None,
-            stdout: Vec::new(),
-            stderr: Vec::new(),
-            message: format!("It isn't linked to {}: {error}", issue.identifier),
-            started: false,
-        });
-    }
 }
 
 #[cfg(test)]

@@ -1068,6 +1068,39 @@ fn stepping_forward_onto_the_agents_entries_warns_again() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn a_page_that_replaced_the_reloaded_one_leaves_the_agents_entries_ahead() {
+    use crate::browser::DocumentArrival::{History, Other};
+    // The reloaded page sends the person on with `location.replace`.
+    for pages in [&["a", "b", "c"][..], &["a", "b", "c", "d"]] {
+        let (mut app, card, browser) = reloaded_agent_page(pages, 1);
+        let mut replaced = pages.to_vec();
+        replaced[1] = "b2";
+        app.browser_document_started(card, Other);
+        history(&mut app, card, &replaced, 1);
+        assert_eq!(app.agent_code_warning(card, browser), None);
+        // Forward from there is still the agent's page.
+        app.browser_document_started(card, History);
+        history(&mut app, card, &replaced, 2);
+        assert!(app.agent_code_warning(card, browser).is_some());
+        // So it is when the window hears of both at once.
+        let (mut app, card, browser) = reloaded_agent_page(pages, 1);
+        app.browser_document_started(card, Other);
+        history(&mut app, card, &replaced, 2);
+        assert!(app.agent_code_warning(card, browser).is_some());
+    }
+    // A link takes the place of the one entry ahead, and is the person's:
+    // also to the address that stood there, or from a page that rewrote its
+    // own while it loaded.
+    for after in [["a", "b", "d"], ["a", "b", "c"], ["a", "b2", "d"]] {
+        let (mut app, card, browser) = reloaded_agent_page(&["a", "b", "c"], 1);
+        app.browser_document_started(card, Other);
+        history(&mut app, card, &after, 2);
+        assert_eq!(app.agent_code_warning(card, browser), None, "{after:?}");
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn typing_an_address_with_optimistic_history_clears_and_keeps_clear_of_the_warning() {
     use crate::browser::DocumentArrival::Typed;
     // After takeover at [a], typing `b` publishes [a, b] at index 1 ahead of

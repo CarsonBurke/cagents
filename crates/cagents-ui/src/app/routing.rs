@@ -23,6 +23,19 @@ pub(super) fn is_enter_press(event: &keyboard::Event) -> bool {
     )
 }
 
+/// A Space with nothing held beside it, which presses the focused control
+/// where no field takes it as typing.
+pub(super) fn is_space_press(event: &keyboard::Event) -> bool {
+    matches!(
+        event,
+        keyboard::Event::KeyPressed {
+            key: keyboard::Key::Character(key),
+            modifiers,
+            ..
+        } if key.as_str() == " " && modifiers.is_empty()
+    )
+}
+
 pub(super) fn is_save_press(event: &keyboard::Event) -> bool {
     matches!(
         event,
@@ -386,6 +399,7 @@ pub(super) fn user_message_blocked_during_update(message: &Message) -> bool {
                 | Message::RetryWorktreeIssue
                 | Message::ToggleWorktreeSetupSkip
                 | Message::TrustWorktreeSetup
+                | Message::OpenExistingWorktree(_)
                 | Message::SubmitWorktree
                 | Message::PullRequestBaseChanged(_)
                 | Message::PullRequestHeadChanged(_)
@@ -581,6 +595,8 @@ pub(super) fn completion_navigates(message: &Message) -> bool {
         message,
         Message::PullRequestCheckoutReady { .. }
             | Message::AgentAsked { .. }
+            | Message::LinesAsked { .. }
+            | Message::DiffLinesAsked { .. }
             | Message::RepositoryLoaded {
                 open_cards: true,
                 result: Ok(_),

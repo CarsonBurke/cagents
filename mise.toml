@@ -279,6 +279,19 @@ run = ['if [ -n "${usage_unexpected-}" ]; then echo "this task takes no argument
 description = "Build one lane's library tests once and run the named ones (see scripts/test-lib --help)"
 run = "scripts/test-lib"
 
+# The names and budgets are in
+# crates/cagents-ui/src/app/channel_open_workload/budget.rs.
+[tasks."budget:ui"]
+description = "Fail when opening, switching, typing or streaming takes the window's thread more work than its budget"
+usage = 'arg "[unexpected]..." var=#true hide=#true'
+run = """
+if [ -n "${usage_unexpected-}" ]; then echo "this task takes no arguments" >&2; exit 2; fi
+exec scripts/cargo-gate test --locked --no-default-features -p cagents-ui --features measurements \
+  --profile dev-runtime --config 'profile.dev-runtime.opt-level=2' \
+  --config 'profile.dev-runtime.debug-assertions=false' --lib \
+  app::channel_open_workload::budget -- --ignored --nocapture --test-threads=1
+"""
+
 [tasks."test:scripts"]
 description = "Verify and run the script contract suites CI runs (optionally one GROUP, or a CI job's --units)"
 usage = '''
@@ -294,11 +307,11 @@ run = [
 # Formatting -----------------------------------------------------------------
 
 [tasks.fmt]
-description = "Format Cargo roots and the Rust sources behind include! in place"
+description = "Format the Rust files changed since origin/main in place (-- --all: the whole workspace)"
 run = "scripts/check-format --write"
 
 [tasks."fmt:check"]
-description = "Check formatting without rewriting anything"
+description = "Check the formatting of the Rust files changed since origin/main (-- --all: the whole workspace)"
 run = "scripts/check-format"
 
 # What GitHub CI runs, except the Rust lanes, which test:cli, test:editor, test:ui and
@@ -306,7 +319,7 @@ run = "scripts/check-format"
 [tasks.ci]
 description = "Run the checks GitHub CI runs, except its Rust lanes: formatting, protocol contracts, bundled asset hashes and script suites"
 usage = 'arg "[unexpected]..." var=#true hide=#true'
-run = ['if [ -n "${usage_unexpected-}" ]; then echo "this task takes no arguments; pass them to one of the tasks it runs" >&2; exit 2; fi', { tasks = ["fmt:check", "check:protocol", "check:bundled", "test:scripts"] }]
+run = ['if [ -n "${usage_unexpected-}" ]; then echo "this task takes no arguments; pass them to one of the tasks it runs" >&2; exit 2; fi', { tasks = ["fmt:check --all", "check:protocol", "check:bundled", "test:scripts"] }]
 
 # Mobile ---------------------------------------------------------------------
 # The Android app in mobile/ builds with Gradle on the build host, as Rust

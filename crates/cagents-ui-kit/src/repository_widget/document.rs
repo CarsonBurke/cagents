@@ -34,6 +34,9 @@ impl EditorDocument {
         // a while after, so joining it here takes no load.
         let markdown_grammar =
             (language != LanguageSource::Name).then(crate::diff_view::syntax_lease);
+        let file_basis = Basis::read(disk_hash);
+        let mut history = History::default();
+        history.set_basis(file_basis.clone());
         Self {
             path,
             source,
@@ -70,18 +73,16 @@ impl EditorDocument {
             conflict: false,
             disk_version: None,
             disk_problem: None,
-            superseded: None,
-            recovered_edits: None,
+            file_basis,
             unsaved_copy: Default::default(),
             left_link: false,
             write_protection: WriteProtection::default(),
             executable: 0,
-            reload_undo: None,
             error: None,
             error_from_document_watch: false,
             durability_warning: None,
             cleanup_recovery: None,
-            history: History::default(),
+            history,
             #[cfg(any(test, feature = "test-support"))]
             history_time: None,
             editorconfig: crate::editor_indent::EditorConfig::default(),
@@ -138,8 +139,8 @@ impl EditorDocument {
             self.disk_version = None;
         }
         // The file being back settles nothing about edits of an older one.
-        if self.superseded.is_some() {
-            self.ask_about_recovered();
+        if let Some(origin) = self.older_than_file() {
+            self.ask_about(origin);
         }
     }
 
@@ -651,38 +652,129 @@ impl EditorDocument {
     }
 
     pub(super) fn refresh_dirty(&mut self) {
-        self.dirty = self.history.revision() != self.saved_history_revision;
-        if self.dirty && self.content.text_snapshot().same_text(&self.saved_snapshot) {
-            // Signature inequality is constant-time on ordinary edits. Only
-            // a possible return to the saved bytes pays for exact equality.
-            self.history.adopt_revision(self.saved_history_revision);
-            self.dirty = false;
+        // Signature inequality is constant-time on ordinary edits. Only a
+        // possible return to the saved bytes pays for exact equality.
+        self.dirty = self.history.revision() != self.saved_history_revision
+            && !self.content.text_snapshot().same_text(&self.saved_snapshot);
+        if !self.dirty {
+            self.hold_saved_text();
         }
         self.settle_unsaved_copy();
+    }
+
+    /// The buffer holds the saved text, however it came to.
+    fn hold_saved_text(&mut self) {
+        // Adopting a revision ends the typing step, which a save landing
+        // under it must not.
+        if self.history.revision() != self.saved_history_revision {
+            self.history.adopt_revision(self.saved_history_revision);
+        }
+        self.dirty = false;
+        // Edits from here are made from the file, even if this text was
+        // arrived at by editing older text.
+        if self.made_from_older().is_some() {
+            self.history.set_basis(self.file_basis.clone());
+        }
+        self.settle_question();
+    }
+
+    /// Withdraws a question about the buffer's text and the file as last
+    /// read, once the one is no longer older than the other.
+    fn settle_question(&mut self) {
+        if self
+            .disk_version
+            .as_ref()
+            .is_some_and(|version| version.is_baseline() && version.disk_hash == self.disk_hash)
+        {
+            if self.disk_problem.is_some() {
+                // The file still can't be read, which is said on its own.
+                self.disk_version = None;
+            } else {
+                self.resolve_disk_state();
+            }
+        }
     }
 
     /// Gives up the copy of the unsaved text once there is none.
     fn settle_unsaved_copy(&mut self) {
         if !self.dirty {
-            self.superseded = None;
             self.unsaved_copy.clear();
         }
+    }
+
+    /// The version the buffer's text was made from, if the file has moved on
+    /// from it and the reader has not chosen the text.
+    fn made_from_older(&self) -> Option<&Basis> {
+        self.history
+            .basis()
+            .map(Arc::as_ref)
+            .filter(|basis| basis.is_older_than(&self.file_basis))
+    }
+
+    /// How the buffer came to hold unsaved text older than the file, which
+    /// is not saved over it before the reader chooses to.
+    pub(super) fn older_than_file(&self) -> Option<DiskVersionOrigin> {
+        let basis = self.made_from_older().filter(|_| self.dirty)?;
+        Some(if basis.is_recovered() {
+            DiskVersionOrigin::Recovered
+        } else {
+            DiskVersionOrigin::Undone
+        })
+    }
+
+    /// Whether the reader is only asked about text a window that is gone left
+    /// behind: the file is still the one that text was made from.
+    pub(super) fn recovered_over_its_own_file(&self) -> bool {
+        self.disk_version
+            .as_ref()
+            .is_some_and(|version| version.origin == DiskVersionOrigin::Recovered)
+            && self.older_than_file().is_none()
+            && !self.save_was_refused_for_newer()
+    }
+
+    /// Whether the last save found the file changed. What it holds now may
+    /// not have been read yet.
+    pub(super) fn save_was_refused_for_newer(&self) -> bool {
+        matches!(
+            self.error.as_deref(),
+            Some(SAVE_CONFLICT | DEVICE_SAVE_CONFLICT)
+        )
     }
 
     /// The version of the file the buffer's edits were made to, as far as
     /// the reader has not chosen them over a newer one.
     pub(super) fn edited_version(&self) -> blake3::Hash {
-        self.superseded.unwrap_or(self.disk_hash)
+        self.made_from_older().map_or(self.disk_hash, Basis::disk)
     }
 
-    /// Asks the reader to choose between the recovered edits and the file.
-    fn ask_about_recovered(&mut self) {
+    /// The file was read, or its last read is now taken account of, and has
+    /// the hash `disk_hash`.
+    fn file_read(&mut self, disk_hash: blake3::Hash) {
+        if self.disk_hash != disk_hash {
+            self.disk_hash = disk_hash;
+            self.file_basis = Basis::read(disk_hash);
+        }
+    }
+
+    /// Asks the reader to choose while the buffer is older than the file,
+    /// unless they are being asked already.
+    pub(super) fn ask_if_older(&mut self) {
+        if !self.conflict
+            && let Some(origin) = self.older_than_file()
+        {
+            self.ask_about(origin);
+        }
+    }
+
+    /// Asks the reader to choose between the buffer and the file as last
+    /// read, which differ because of `origin`.
+    fn ask_about(&mut self, origin: DiskVersionOrigin) {
         self.conflict = true;
         self.disk_version = Some(DiskVersion {
             text: self.saved_text.clone(),
             disk_hash: self.disk_hash,
             device_revision: self.device_revision,
-            origin: DiskVersionOrigin::Recovered,
+            origin,
         });
     }
 
@@ -693,21 +785,46 @@ impl EditorDocument {
         &mut self,
         recovered: crate::editor::unsaved::Recovered,
     ) -> Vec<Option<LspTextEdit>> {
-        let edits = self.carry_text(&recovered.text);
-        let superseded = Some(recovered.base).filter(|base| *base != self.disk_hash);
+        let edits = self.carry_text_made_from(&recovered.text, recovered.base, true);
         self.unsaved_copy = crate::editor::unsaved::UnsavedCopy::recovered(recovered);
         self.settle_unsaved_copy();
         if self.dirty {
-            // Typing that goes on is a step of its own, so undoing and
-            // redoing passes through the edits as they were recovered.
-            self.history.seal();
-            self.superseded = superseded;
-            self.recovered_edits = superseded.map(|base| RecoveredEdits {
-                revision: self.history.revision(),
-                base,
-                over: self.disk_hash,
-            });
-            self.ask_about_recovered();
+            self.ask_about(DiskVersionOrigin::Recovered);
+        }
+        edits
+    }
+
+    /// Puts text this file held unsaved before it was reopened over it,
+    /// asking about it if the file has changed since. Reported like
+    /// [`EditorDocument::step_history`].
+    pub(super) fn carry_unsaved(&mut self, unsaved: &UnsavedText) -> Vec<Option<LspTextEdit>> {
+        let edits = self.carry_text_made_from(&unsaved.text, unsaved.base, unsaved.recovered);
+        self.ask_if_older();
+        edits
+    }
+
+    /// Puts `text`, made from the version `base` of the file just read, over
+    /// a clean buffer.
+    fn carry_text_made_from(
+        &mut self,
+        text: &str,
+        base: blake3::Hash,
+        recovered: bool,
+    ) -> Vec<Option<LspTextEdit>> {
+        if base == self.disk_hash {
+            return self.carry_text(text);
+        }
+        let made_from = if recovered {
+            Basis::recovered(base)
+        } else {
+            Basis::read(base)
+        };
+        // The file was read after the version the text was made from.
+        self.file_basis = Basis::read(self.disk_hash);
+        self.history.set_basis(self.file_basis.clone());
+        let edits = self.carry_text(text);
+        if self.dirty {
+            self.history.set_basis(made_from);
         }
         edits
     }
@@ -737,6 +854,7 @@ impl EditorDocument {
     /// entry is `None` where the replacement had no protocol range.
     pub(super) fn step_history(&mut self, redo: bool) -> Option<Vec<Option<LspTextEdit>>> {
         self.closers = Default::default();
+        let was_older = self.older_than_file().is_some();
         let mut buffer = ProtocolTracked {
             content: &mut self.content,
             edits: Vec::new(),
@@ -757,38 +875,11 @@ impl EditorDocument {
         if !edits.is_empty() {
             self.text_changed();
         }
-        if !redo
-            && !self.conflict
-            && self.reload_undo == Some((self.history.revision(), self.disk_hash))
-        {
-            // The file still holds what the reload took; the buffer is back
-            // to what it replaced. Ask, as for a change under unsaved edits.
-            self.reload_undo = None;
-            self.conflict = true;
-            self.disk_version = Some(DiskVersion {
-                text: self.saved_text.clone(),
-                disk_hash: self.disk_hash,
-                device_revision: self.device_revision,
-                origin: DiskVersionOrigin::Undone,
-            });
-        } else if redo
-            && self.dirty
-            && !self.conflict
-            && let Some(recovered) = self.recovered_edits
-            && (recovered.revision, recovered.over) == (self.history.revision(), self.disk_hash)
-        {
-            // Undoing them took the file's text, so they are again edits of
-            // an older version than the one they would be saved over.
-            self.superseded = Some(recovered.base);
-            self.ask_about_recovered();
-        } else if !self.dirty
-            && self
-                .disk_version
-                .as_ref()
-                .is_some_and(|version| version.is_baseline() && version.disk_hash == self.disk_hash)
-        {
-            // Redone: the buffer holds the file's text again.
-            self.resolve_disk_state();
+        if self.older_than_file().is_some() {
+            self.ask_if_older();
+        } else if was_older {
+            // The buffer holds edits of the file again.
+            self.settle_question();
         }
         Some(edits)
     }
@@ -800,8 +891,7 @@ impl EditorDocument {
     /// cannot be addressed the way the history needs is rebuilt instead.
     pub(super) fn discard_edits(&mut self) -> Vec<Option<LspTextEdit>> {
         let edits = self.replace_with_saved_text();
-        self.history.adopt_revision(self.saved_history_revision);
-        self.dirty = false;
+        self.hold_saved_text();
         self.settle_unsaved_copy();
         debug_assert!(self.active_save.is_none());
         let problem = self.disk_problem.take();
@@ -827,8 +917,7 @@ impl EditorDocument {
     ) -> Vec<Option<LspTextEdit>> {
         self.closers = Default::default();
         self.saved_text = text;
-        self.disk_hash = disk_hash;
-        let replaced = self.history.revision();
+        self.file_read(disk_hash);
         let edits = self.replace_with_saved_text();
         // The file's own lines may now show another indentation.
         self.forget_indentation();
@@ -838,9 +927,7 @@ impl EditorDocument {
         self.settle_unsaved_copy();
         self.durability_warning = None;
         self.resolve_disk_state();
-        // Only a recorded step can be undone back to the replaced text; a
-        // buffer that already held the file's text recorded none.
-        self.reload_undo = (self.history.revision() != replaced).then_some((replaced, disk_hash));
+        self.history.set_basis(self.file_basis.clone());
         edits
     }
 
@@ -876,12 +963,13 @@ impl EditorDocument {
             && content_matches(&self.content, &text)
         {
             self.saved_text = text;
-            self.disk_hash = disk_hash;
+            self.file_read(disk_hash);
             self.device_revision = device_revision;
             self.settle_unconfirmed(device_revision);
             self.saved_snapshot = self.content.text_snapshot();
             self.saved_history_revision = self.history.revision();
             self.dirty = false;
+            self.history.set_basis(self.file_basis.clone());
             self.settle_unsaved_copy();
             self.resolve_disk_state();
             return;
@@ -921,10 +1009,12 @@ impl EditorDocument {
         self.saved_snapshot =
             text_editor::Content::<cosmic::Renderer>::with_text(&text).text_snapshot();
         self.saved_text = text;
-        self.disk_hash = disk_hash;
+        self.file_read(disk_hash);
         self.device_revision = device_revision;
         self.settle_unconfirmed(device_revision);
-        self.recovered_edits = None;
+        if let Some(basis) = self.history.basis() {
+            basis.choose_over(&self.file_basis);
+        }
         // No state in the history holds the disk's bytes, so none may claim
         // to be saved until it is shown to match.
         self.saved_history_revision = self.history.reserve_revision();
@@ -941,8 +1031,6 @@ impl EditorDocument {
         self.error_from_document_watch = false;
         self.disk_version = None;
         self.disk_problem = None;
-        self.superseded = None;
-        self.reload_undo = None;
     }
 
     /// Replaces the buffer with [`EditorDocument::saved_text`] as one undo
@@ -1291,7 +1379,7 @@ impl EditorDocument {
         self.content_invalidated();
         self.dirty = text != self.saved_text;
         if !self.dirty {
-            self.history.adopt_revision(self.saved_history_revision);
+            self.hold_saved_text();
         }
         self.revision = self.revision.wrapping_add(1).max(1);
     }

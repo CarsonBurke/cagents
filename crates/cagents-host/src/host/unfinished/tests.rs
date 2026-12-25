@@ -51,7 +51,7 @@ impl Daemon {
     }
 
     fn starts(&mut self, turn: u64) -> bool {
-        self.0.turn_started(self.1.id, turn)
+        self.0.turn_started(self.1.id, turn, NOW)
     }
 
     fn ends(&mut self, asked: bool) -> bool {
@@ -82,7 +82,7 @@ impl Daemon {
     }
 
     fn shown(&self) -> Option<(&'static str, Option<String>)> {
-        let fact = self.0.entries.get(&self.1.id)?.fact()?;
+        let fact = self.0.entries.get(&self.1.id)?.fact(self.0.booted_at)?;
         assert!(fact.unfinished);
         let words = match fact.kind.as_str() {
             CUT_OFF => "cut off",
@@ -103,6 +103,47 @@ fn a_daemon_lost_at_work_cuts_the_chat_off() {
     assert_eq!(chat.shown(), Some(("cut off", None)));
     // And so it stays until something settles it.
     assert_eq!(chat.restarts(&[]).shown(), Some(("cut off", None)));
+}
+
+/// Only a computer that started after the chat stopped ended all it had
+/// running there.
+#[test]
+fn a_chat_cut_off_says_when_the_computer_restarted_since() {
+    let mut chat = Daemon::new();
+    chat.works();
+    let mut chat = chat.restarts(&[]);
+    let restarted = |chat: &Daemon| {
+        let entry = &chat.0.entries[&chat.1.id];
+        entry.fact(chat.0.booted_at).unwrap().restarted_at_ms
+    };
+    let stopped = chat.0.entries[&chat.1.id].changed_at;
+    for (booted_at, expected) in [
+        (None, None),
+        (Some(stopped - 1), None),
+        (Some(stopped + 1), Some(stopped + 1)),
+    ] {
+        chat.0.booted_at = booted_at;
+        assert_eq!(restarted(&chat), expected);
+    }
+
+    // One that failed or was settled before the restart and worked again
+    // after it lost that later work, on a computer that was running.
+    for settled in [false, true] {
+        let mut chat = Daemon::new();
+        chat.works();
+        chat.fails();
+        chat.rests();
+        if settled {
+            assert!(chat.0.settle(&[chat.1.id]));
+        }
+        let mut chat = chat.restarts(&[]);
+        chat.0.observe(&chat.1, Some(true), None, NOW + 2);
+        chat.0.turn_started(chat.1.id, 1, NOW + 3);
+        let mut chat = chat.restarts(&[]);
+        chat.0.booted_at = Some(NOW + 1);
+        assert_eq!(chat.shown(), Some(("cut off", None)));
+        assert_eq!(restarted(&chat), None, "settled: {settled}");
+    }
 }
 
 #[test]
@@ -325,7 +366,7 @@ fn the_person_settles_what_was_left_but_not_what_is_at_work() {
 #[test]
 fn only_the_failure_the_person_saw_is_settled() {
     let seen = |chat: &Daemon| {
-        let fact = chat.0.entries[&chat.1.id].fact().unwrap();
+        let fact = chat.0.entries[&chat.1.id].fact(chat.0.booted_at).unwrap();
         [Seen {
             session: chat.1.id,
             kind: fact.kind,

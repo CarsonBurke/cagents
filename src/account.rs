@@ -38,6 +38,8 @@ pub mod history;
 pub mod home;
 pub mod info;
 #[cfg(any(feature = "ui", feature = "host"))]
+pub mod install;
+#[cfg(any(feature = "ui", feature = "host"))]
 pub mod login;
 pub mod login_activity;
 pub mod login_history;
@@ -704,6 +706,14 @@ impl Account {
         self.is_linked()
             || (self.provider == Provider::Antigravity
                 && matches!(self.home, AccountHome::Managed { .. }))
+    }
+
+    /// Whether the daemon can sign this account out and archive it, keeping
+    /// its files.
+    pub fn can_archive(&self) -> bool {
+        Self::PROVIDERS.contains(&self.provider)
+            && self.provider != Provider::Antigravity
+            && matches!(self.home, AccountHome::Managed { .. })
     }
 
     pub fn is_system(&self) -> bool {

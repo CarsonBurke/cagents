@@ -521,3 +521,121 @@ fn clipped_marks_visit_only_the_rows_in_view() {
     );
     assert!(none.is_empty(), "no marked line between them: {none:?}");
 }
+
+/// A paragraph is read whole, and a link in it can be followed.
+#[test]
+fn a_reader_hears_a_paragraph_and_can_follow_its_link() {
+    use iced_accessibility::accesskit::{Action, ActionRequest, Node, NodeId, Role, TreeId};
+
+    let mut preview = Preview::new("Read [the guide](https://example.com/guide) first.");
+    let ui = Preview::interface(
+        &preview.items,
+        &preview.fences,
+        &preview.theme,
+        &mut preview.cache,
+        &mut preview.renderer,
+    );
+    let nodes: Vec<(NodeId, Node)> = ui.a11y_nodes(mouse::Cursor::Unavailable).into();
+    preview.cache = Some(ui.into_cache());
+    assert!(nodes.iter().any(|(_, node)| {
+        node.role() == Role::Paragraph && node.label() == Some("Read the guide first.")
+    }));
+    let (target, _) = nodes
+        .iter()
+        .find(|(_, node)| node.role() == Role::Link && node.label() == Some("the guide"))
+        .expect("the link is in the tree");
+    preview.send(Event::A11y(
+        widget::Id::from(target.0),
+        ActionRequest {
+            action: Action::Click,
+            target_tree: TreeId::ROOT,
+            target_node: *target,
+            data: None,
+        },
+    ));
+    assert_eq!(preview.links, ["https://example.com/guide"]);
+}
+
+/// Error output and other plain text over several lines, selected in iced's
+/// own text widget: a place in a later line is a place in the whole text.
+#[test]
+fn plain_text_is_selected_on_the_line_that_was_pressed() {
+    use cosmic::iced::advanced::renderer::{Headless as _, Style};
+
+    let theme = cosmic::Theme::dark();
+    let mut renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+    let mut clipboard = Recorder::default();
+    let mut cache = Some(Cache::new());
+    // Sends `events` with the pointer at `at`, and returns the frame after.
+    let mut frame = |at: Point, events: &[Event]| {
+        let text = cosmic::widget::text("日本語\nplain\n日本")
+            .size(16)
+            .line_height(cosmic::iced::Pixels(20.0))
+            .selectable();
+        let mut ui: UserInterface<'_, (), _, _> = UserInterface::build(
+            text,
+            Size::new(480.0, 600.0),
+            cache.take().expect("a cache between frames"),
+            &mut renderer,
+        );
+        let _ = ui.update(
+            events,
+            mouse::Cursor::Available(at),
+            &mut renderer,
+            &mut clipboard,
+            &mut Vec::new(),
+        );
+        ui.draw(
+            &mut renderer,
+            &theme,
+            &Style::default(),
+            mouse::Cursor::Unavailable,
+        );
+        cache = Some(ui.into_cache());
+        renderer.screenshot(Size::new(480, 600), 1.0, cosmic::iced::Color::TRANSPARENT)
+    };
+    let press = Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left));
+    let release = Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left));
+
+    for x in (2_u8..40).step_by(4) {
+        let place = Point::new(x.into(), 30.0);
+        frame(place, &[press.clone(), release.clone()]);
+    }
+    // Presses this close together count as one gesture; a press elsewhere
+    // ends it.
+    let plain = frame(Point::new(470.0, 590.0), std::slice::from_ref(&press));
+
+    let end = Point::new(470.0, 50.0);
+    let c = keyboard::Key::Character("c".into());
+    frame(Point::new(0.5, 30.0), &[press]);
+    let selected = frame(
+        end,
+        &[
+            Event::Mouse(mouse::Event::CursorMoved { position: end }),
+            release,
+            Event::Keyboard(keyboard::Event::KeyPressed {
+                key: c.clone(),
+                modified_key: c,
+                physical_key: keyboard::key::Physical::Unidentified(
+                    keyboard::key::NativeCode::Unidentified,
+                ),
+                location: keyboard::Location::Standard,
+                modifiers: keyboard::Modifiers::CTRL,
+                text: None,
+                repeat: false,
+            }),
+        ],
+    );
+    let marked: std::collections::BTreeSet<usize> = plain
+        .chunks_exact(480 * 4)
+        .zip(selected.chunks_exact(480 * 4))
+        .enumerate()
+        .filter(|(_, (before, after))| before != after)
+        .map(|(row, _)| row / 20)
+        .collect();
+    assert_eq!(
+        clipboard.last(clipboard::Kind::Standard),
+        Some("plain\n日本")
+    );
+    assert_eq!(marked.into_iter().collect::<Vec<_>>(), [1, 2]);
+}

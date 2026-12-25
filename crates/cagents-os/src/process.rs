@@ -10,6 +10,8 @@ mod output;
 /// The line that stands for what a command run with
 /// [`CommandSpec::keep_output_ends`] printed and wasn't kept.
 pub use output::DROPPED as OUTPUT_DROPPED;
+/// The lines a program printed, made fit for a person to read.
+pub use output::readable as readable_lines;
 mod poll;
 pub mod stat;
 #[cfg(target_os = "macos")]
@@ -786,12 +788,6 @@ impl ProcessFailure {
     }
 }
 
-/// The lines of `printed` that say something, without escape sequences or
-/// credentials, each bounded.
-pub fn readable_lines(printed: &[u8]) -> impl Iterator<Item = String> + '_ {
-    output::readable(printed)
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProcessOutput {
     pub exit_code: Option<i32>,
@@ -868,6 +864,8 @@ enum CancellationNotifier {
     Process(mpsc::Sender<WaitEvent>),
     Signal(mpsc::SyncSender<()>),
     Descriptor(Arc<OwnedFd>),
+    #[cfg(feature = "ui")]
+    HangUp(std::os::unix::net::UnixStream),
 }
 
 impl CancellationNotifier {
@@ -879,6 +877,11 @@ impl CancellationNotifier {
             }
             Self::Signal(sender) => {
                 let _ = sender.try_send(());
+            }
+            // A blocked read of it returns, and its peer sees it close.
+            #[cfg(feature = "ui")]
+            Self::HangUp(connection) => {
+                let _ = connection.shutdown(std::net::Shutdown::Both);
             }
             Self::Descriptor(descriptor) => {
                 let one = 1_u64;
@@ -935,6 +938,23 @@ impl CancellationToken {
     /// A full channel already contains a wake, so cancelling never blocks.
     pub fn register_signal(&self, waker: mpsc::SyncSender<()>) -> CancellationWaker<'_> {
         self.register_notifier(CancellationNotifier::Signal(waker))
+    }
+
+    /// Closes `connection`, a handle to the one a caller is waiting on, when
+    /// this is cancelled: its blocked read ends, and whoever was answering it
+    /// can stop. Already cancelled, it closes at once.
+    #[cfg(feature = "ui")]
+    pub fn hang_up(&self, connection: std::os::unix::net::UnixStream) -> CancellationWaker<'_> {
+        let waker = self.register_notifier(CancellationNotifier::HangUp(connection));
+        if self.is_cancelled() {
+            // Cancelled before the registration, which it didn't see.
+            for (id, notifier) in lock_wakers(&self.0).iter() {
+                if *id == waker.id {
+                    notifier.notify();
+                }
+            }
+        }
+        waker
     }
 
     fn register_notifier(&self, notifier: CancellationNotifier) -> CancellationWaker<'_> {

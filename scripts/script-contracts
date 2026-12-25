@@ -5,8 +5,10 @@ CI checks out a single main commit, and every job runs this script from that rev
 the files it tests therefore always come from the same commit; there is no
 older-head applicability case to tolerate.
 
-  verify            refuse missing, symlinked or unlisted suites and bad shell
-                    syntax; every problem is reported at once
+  verify            refuse missing, symlinked or unlisted suites, bad shell
+                    syntax, and suites whose source shows them loading a
+                    script that they don't declare; every problem is reported
+                    at once
   plan [--base REV] [--job N]
                     print what each CI job runs: the selected suites, a long
                     one split into shards, packed into at most MAX_JOBS jobs
@@ -64,6 +66,10 @@ from dataclasses import dataclass
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+SCRIPTS = str(ROOT / "scripts")
+if SCRIPTS not in sys.path:
+    sys.path.insert(0, SCRIPTS)
+import script_imports
 
 
 @dataclass(frozen=True)
@@ -200,7 +206,8 @@ JOBS = (
                        "scripts/lane_manifest.py", "mise.toml", "scripts/build-disk-guard", "scripts/build-host",
                        "scripts/cargo-gate", "scripts/cargo-gate-command.py", "scripts/seed-build-dir")),
         Suite("lane isolation", "tests/check_lane_isolation.py",
-              sources=("scripts/check-lane-isolation", "scripts/lane_manifest.py", "mise.toml")),
+              sources=("scripts/check-lane-isolation", "scripts/lane_manifest.py", "scripts/script_loader.py",
+                       "mise.toml")),
         Suite("lane manifest", "tests/lane_manifest.py",
               sources=(*SENTINEL, "scripts/check-lane-isolation", "scripts/test-lib", "scripts/rust_modules.py",
                        "scripts/rust-ci", "scripts/script_reads.py", "scripts/warm_target.py"),
@@ -415,7 +422,7 @@ JOBS = (
                      "tests/fixtures/protocol-contract/*", "tests/fixtures/wire-formats/**")),
         Suite("Rust lanes in CI", "tests/rust_ci.py",
               sources=(*LANDING, "scripts/rust-ci", "scripts/warm_target.py", ".github/workflows/rust.yml",
-                       ".github/workflows/rust-compile.yml", "scripts/cargo-lane",
+                       ".github/workflows/rust-compile.yml", "scripts/cargo-lane", "scripts/cargo-incremental-retry.py",
                        "scripts/package-linux.sh")),
         Suite("merge train", "tests/merge_train.py",
               sources=(*LANDING, "scripts/merge-train", "scripts/rust-ci", ".github/workflows/rust.yml",
@@ -652,7 +659,7 @@ WORKERS = 5
 # workers busy, up to MAX_JOBS. A suite longer than SHARD_SECONDS is split into
 # shards so that it packs too. A suite with no recorded duration counts as
 # UNRECORDED_SECONDS until a run records one.
-MAX_JOBS = 4
+MAX_JOBS = 6
 JOB_SECONDS = 120
 SHARD_SECONDS = 75
 UNRECORDED_SECONDS = 15
@@ -723,6 +730,18 @@ def unittest_files(root):
     return found
 
 
+def undeclared_imports(root, suites):
+    """What running each suite would refuse for reading undeclared, as far as
+    the source of the suite and of what it loads shows.
+
+    A source that the suite declares and doesn't load isn't followed. The suite
+    may only read, copy or list it, and running the suite wouldn't refuse it."""
+    imports = script_imports.Imports(root)
+    return [f"{suite.name}: {loader} loads {path}, which the suite doesn't declare; add it to the suite's `sources`"
+            for suite in suites for path, loader in sorted(imports.reached(suite.fixture).items())
+            if not may_read(suite, path)]
+
+
 def files_and_syntax(root, suites, extra_paths=(), extra_syntax=()):
     """Problems with the suites' files and shell syntax; nothing is executed."""
     paths = sorted({path for suite in suites
@@ -757,6 +776,7 @@ def verify(root, jobs=JOBS, unscheduled=UNSCHEDULED, source_fixtures=SOURCE_FIXT
     suites = [suite for job in jobs for suite in job.suites]
     problems += [f"{suite.name}: reads {glob}, which matches no file" for suite in suites
                  for glob in (*suite.reads, *suite.scans, *suite.unaffected_by) if not any(glob_matches(root, glob))]
+    problems += undeclared_imports(root, suites)
     return problems + files_and_syntax(root, suites, source_fixtures, shell_syntax)
 
 
@@ -853,6 +873,11 @@ def declares(suite, path):
 
 def affects(suite, path):
     return declares(suite, path) or matches(path, suite.scans)
+
+
+def may_read(suite, path):
+    """Whether the suite's entry says that it reads PATH."""
+    return affects(suite, path) or matches(path, suite.unaffected_by)
 
 
 def merge_base(root, base, head="HEAD"):
@@ -1082,7 +1107,7 @@ class RunningUnit:
         opened = {os.path.relpath(path, self.root) for path in json.loads(recorded or "[]")
                   if path.startswith(f"{self.root}/")}
         return sorted(path for path in opened & self.tracked
-                      if not affects(self.suite, path) and not matches(path, self.suite.unaffected_by))
+                      if not may_read(self.suite, path))
 
     def finished(self, returncode, seconds):
         """Report the unit, which exited with RETURNCODE after SECONDS, and

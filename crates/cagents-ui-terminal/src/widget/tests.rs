@@ -616,6 +616,11 @@ fn drag_uses_translated_cursor_coordinates_and_clamps_outside_the_grid() {
         )),
         (0, 2)
     );
+    // A scrollable that the pointer has left still translates the cursor.
+    assert_eq!(
+        drag_position(mouse::Cursor::Levitating(translated), raw),
+        translated
+    );
     assert_eq!(drag_position(mouse::Cursor::Unavailable, raw), raw);
 }
 
@@ -1251,7 +1256,11 @@ fn startup_leaves_the_font_database_only_faces_that_can_be_shaped() {
         "checked {} faces, dropped {dropped}, in {elapsed:?}",
         faces + dropped
     );
-    assert_eq!(drop_faces_without_advances(), 0);
+    assert_eq!(
+        drop_faces_without_advances(),
+        dropped,
+        "startup's second call reports the first one's work"
+    );
 }
 
 /// Every installed family whose faces `fontdb` flags as `monospaced` or
@@ -1577,7 +1586,6 @@ fn faint_text_reaches_the_renderer_with_translucent_foreground_only() {
             blue: 60,
         };
         cell.style.faint = index != 0;
-        cell.selected = index == 2;
         cell
     });
     let mut content = String::new();
@@ -1603,7 +1611,7 @@ fn faint_text_reaches_the_renderer_with_translucent_foreground_only() {
         [
             cosmic_text::Color::rgba(200, 100, 50, 255),
             cosmic_text::Color::rgba(200, 100, 50, 128),
-            cosmic_text::Color::rgba(20, 40, 60, 128),
+            cosmic_text::Color::rgba(200, 100, 50, 128),
         ]
     );
 }
@@ -3039,4 +3047,66 @@ fn top_inset_clears_first_row_and_scrollbar_while_preserving_columns() {
     };
     let bar = TerminalScrollbar::new(bar_bounds, scroll).unwrap();
     assert!(bar.track.y >= bounds.y + inset);
+}
+
+/// Editors mark errors with a wavy underline and hints with a dotted one: each
+/// shape is drawn as itself, and carries on from one cell into the next.
+#[test]
+fn each_underline_shape_is_drawn_as_itself() {
+    for (width, scale) in [
+        (8, 1.0),
+        (10, 1.25),
+        (17, 2.0),
+        (24, 1.0),
+        (5, 1.0),
+        (3, 1.0),
+        (1, 1.0),
+    ] {
+        let marks = |shape| underline_marks(shape, width, scale);
+        for shape in [Underline::None, Underline::Single, Underline::Double] {
+            assert!(marks(shape).is_empty(), "{shape:?} is an unbroken line");
+        }
+        for shape in [Underline::Curly, Underline::Dotted, Underline::Dashed] {
+            for mark in marks(shape) {
+                assert!(mark.x + mark.width <= width, "{shape:?}: {mark:?}");
+                assert!(mark.height <= mark.up, "{shape:?}: {mark:?}");
+            }
+        }
+        // Dots stay apart, within a cell and between two.
+        let dots = marks(Underline::Dotted);
+        let next_cell = dots[0].x + width;
+        for (index, dot) in dots.iter().enumerate() {
+            let next = dots.get(index + 1).map_or(next_cell, |next| next.x);
+            assert!(width < 2 || dot.x + dot.width < next, "{width}: {dots:?}");
+        }
+        // A wave has no gap, within a cell or between two.
+        let wave = marks(Underline::Curly);
+        let mut end = 0;
+        for mark in &wave {
+            assert_eq!(mark.x, end);
+            end += mark.width;
+        }
+        assert_eq!(end, width);
+        let heights = wave.iter().map(|mark| mark.up).collect::<Vec<_>>();
+        assert!(
+            heights
+                .iter()
+                .zip(heights.iter().cycle().skip(1))
+                .all(|(here, next)| here.abs_diff(*next) <= 1),
+            "{heights:?}"
+        );
+    }
+    let covered = |shape| {
+        underline_marks(shape, 8, 1.0)
+            .iter()
+            .map(|mark| mark.width)
+            .sum::<u32>()
+    };
+    assert_eq!(covered(Underline::Curly), 8);
+    assert!(covered(Underline::Dotted) < 8);
+    assert!(covered(Underline::Dashed) < 8);
+    assert_ne!(
+        underline_marks(Underline::Dotted, 8, 1.0),
+        underline_marks(Underline::Dashed, 8, 1.0)
+    );
 }

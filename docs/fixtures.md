@@ -933,9 +933,8 @@ scripts/native-evidence cli --device fixture-device project open '{fixture}/devi
 ```
 
 Choose the device from the window's device menu, then open the pull request
-from the project as above. A device window can't check one out yet, so
-**Check out pull request** is disabled and the pane says to run
-`gh pr checkout` on the device instead.
+from the project as above. **Check out pull request** makes its worktree in
+the device's home.
 
 ## A delayed automation pane open
 
@@ -1369,7 +1368,7 @@ If `fixture-rate-limits-audit` exists, the peer appends one line at the start
 of each stdio usage read.
 `fixture-signed-out` in an account home revokes its login: reads of the account
 say that it is signed out, and a turn fails with Codex's own words for it.
-Remove the file to sign it in again.
+`codex logout` writes it. Remove the file to sign the account in again.
 
 To make that switch meet a busy daemon, create `.cagents-fixture-hold-switch`
 in the fixture `HOME`. In a debug daemon whose `HOME` is inside a

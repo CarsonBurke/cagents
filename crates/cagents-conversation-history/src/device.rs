@@ -64,9 +64,7 @@ pub fn execute<Admitted>(
 ) -> Result<String, String> {
     let request: Request = serde_json::from_str(request).map_err(|error| {
         tracing::warn!(%error, "a conversation history request could not be read");
-        "This computer asked for conversations in a way the device doesn't understand. Update \
-         cagents on both, then open Resume again."
-            .to_owned()
+        wire::UNKNOWN.to_owned()
     })?;
     let _admitted = admit(match &request {
         Request::Agent { account, .. } => Some(account),
@@ -125,8 +123,15 @@ pub fn execute<Admitted>(
                 None => Reply::DraftPermission(draft(&launch.recipe, launch.provider)),
             }
         }
+        Request::DraftModel { launch } => Reply::DraftModel(crate::chat::draft_model::configured(
+            &launch.recipe,
+            launch.provider,
+        )),
         Request::TranscriptMissing { path } => {
             Reply::TranscriptMissing(crate::transcript_missing(&path))
+        }
+        Request::Messages { query } => {
+            Reply::Messages(crate::messages::installation(&query, store.as_deref())?)
         }
         Request::Search(search) => Reply::Search(crate::search::installation(search, store)?),
     };

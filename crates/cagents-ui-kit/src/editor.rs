@@ -291,6 +291,10 @@ pub enum FileIoError {
     /// be asked, in words for the person who asked.
     #[error("{0}")]
     Device(String),
+    /// A device window's read that ended with the connection, so nothing is
+    /// known of the file.
+    #[error("{0}")]
+    DeviceLost(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -876,10 +880,12 @@ pub(crate) fn decode_svg_rgba(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), Strin
             return Err("This SVG uses embedded resources or effects that exceed the safe native preview contract. Open it externally to view the full image.".into());
         }
     }
-    let ids: std::collections::HashMap<_, _> = xml
-        .descendants()
-        .filter_map(|node| node.attribute("id").map(|id| (id, node)))
-        .collect();
+    let mut ids = std::collections::HashMap::new();
+    for node in xml.descendants() {
+        if let Some(id) = svg_attribute(node, None, "id") {
+            ids.entry(id).or_insert(node);
+        }
+    }
     check_svg_expansion(
         xml.root_element(),
         &ids,
@@ -887,6 +893,7 @@ pub(crate) fn decode_svg_rgba(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), Strin
         &mut 4096,
         &mut (MAX_EDITABLE_FILE_BYTES as usize),
     )?;
+    check_svg_clip_paths(&xml, &ids)?;
     let options = resvg::usvg::Options {
         image_href_resolver: resvg::usvg::ImageHrefResolver {
             resolve_data: Box::new(|_, _, _| None),
@@ -1058,6 +1065,29 @@ impl PdfZoom {
     }
 }
 
+/// The attribute called `name` in exactly that `namespace`. `Node::attribute`
+/// takes a bare name in any namespace, which isn't the one usvg reads.
+fn svg_attribute<'a>(
+    node: roxmltree::Node<'a, '_>,
+    namespace: Option<&str>,
+    name: &str,
+) -> Option<&'a str> {
+    node.attributes()
+        .find(|attribute| attribute.name() == name && attribute.namespace() == namespace)
+        .map(|attribute| attribute.value())
+}
+
+/// What `node` links to, as usvg resolves it: an `xlink:href` goes first.
+fn svg_link<'a>(node: roxmltree::Node<'a, '_>) -> Option<&'a str> {
+    svg_attribute(node, Some("http://www.w3.org/1999/xlink"), "href")
+        .or_else(|| svg_attribute(node, None, "href"))
+}
+
+/// The id a link within the file names, which ends at its first space.
+fn svg_target(link: &str) -> Option<&str> {
+    link.strip_prefix('#')?.split(' ').next()
+}
+
 fn check_svg_expansion<'a, 'input>(
     node: roxmltree::Node<'a, 'input>,
     ids: &std::collections::HashMap<&'a str, roxmltree::Node<'a, 'input>>,
@@ -1075,12 +1105,8 @@ fn check_svg_expansion<'a, 'input>(
         .checked_sub(node.range().len())
         .ok_or_else(|| "SVG references exceed the safe preview expansion limit.".to_string())?;
     if node.has_tag_name("use") {
-        let href = node
-            .attributes()
-            .find(|attribute| attribute.name() == "href")
-            .map(|attribute| attribute.value())
-            .unwrap_or("");
-        if let Some(id) = href.strip_prefix('#') {
+        let href = svg_link(node).unwrap_or("");
+        if let Some(id) = svg_target(href) {
             if let Some(target) = ids.get(id) {
                 check_svg_expansion(*target, ids, depth + 1, remaining, remaining_bytes)?;
             }
@@ -1090,6 +1116,50 @@ fn check_svg_expansion<'a, 'input>(
     }
     for child in node.children() {
         check_svg_expansion(child, ids, depth + 1, remaining, remaining_bytes)?;
+    }
+    Ok(())
+}
+
+/// How many clip paths of an SVG may be clipped by another.
+const MAX_LINKED_CLIP_PATHS: usize = 128;
+
+/// usvg recurses from a clip path into the one that clips it or a shape in
+/// it, so a long enough chain would overflow the stack.
+fn check_svg_clip_paths<'a, 'input>(
+    xml: &'a roxmltree::Document<'input>,
+    ids: &std::collections::HashMap<&'a str, roxmltree::Node<'a, 'input>>,
+) -> Result<(), String> {
+    let by_rule = xml
+        .descendants()
+        .any(|node| node.is_text() && node.text().is_some_and(|text| text.contains("clip-path")));
+    let clipped = |node: roxmltree::Node<'_, '_>| {
+        node.attributes().any(|attribute| {
+            attribute.name() == "clip-path"
+                || (attribute.name() == "style" && attribute.value().contains("clip-path"))
+        })
+    };
+    // A `use` can bring in a clipped shape from outside the clip path.
+    let brings_clipped = |node: roxmltree::Node<'_, '_>| {
+        svg_link(node)
+            .and_then(|link| ids.get(svg_target(link)?))
+            .is_some_and(|target| {
+                target
+                    .descendants()
+                    .any(|node| clipped(node) || node.has_tag_name("use"))
+            })
+    };
+    let linked = xml
+        .descendants()
+        .filter(|node| node.has_tag_name("clipPath"))
+        .filter(|clip| {
+            by_rule
+                || clip
+                    .descendants()
+                    .any(|node| clipped(node) || brings_clipped(node))
+        })
+        .count();
+    if linked > MAX_LINKED_CLIP_PATHS {
+        return Err("SVG exceeds the safe preview reference/complexity limit.".into());
     }
     Ok(())
 }
@@ -1436,67 +1506,123 @@ fn create_parents(root: &Root, path: &Path) -> Result<Root, FileIoError> {
 }
 
 /// Moves a file or a folder beneath the worktree to the desktop's trash,
-/// through the trash portal, where it can be restored from. A symlink is
-/// refused rather than handed over, since the portal trashes whatever a
-/// descriptor leads to, which for a link is its target.
+/// where it can be restored from: through the trash portal on Linux, and through
+/// Foundation's `NSFileManager` on macOS. A symlink is refused rather than
+/// handed over, since the portal trashes whatever a descriptor leads to,
+/// which for a link is its target.
 ///
 /// An error means nothing was trashed, including where the desktop offers no
 /// trash, which a caller can follow with [`delete_entry`] once asked.
 pub async fn trash_entry(worktree: &Path, path: &Path) -> Result<(), FileIoError> {
-    let _protection = crate::worktree_cleanup::protect(worktree).map_err(io_error)?;
-    let entry = trash_descriptor(worktree, path)?;
-    trash_descriptor_entry(entry).await
+    let protection = crate::worktree_cleanup::protect(worktree).map_err(io_error)?;
+    let entry = TrashEntry::find(worktree, path)?;
+    entry.trash(protection).await
 }
 
-/// A descriptor of the entry at `path`, checked to be the regular file or
-/// folder the name held when it was looked at without following it.
-fn trash_descriptor(worktree: &Path, path: &Path) -> Result<std::os::fd::OwnedFd, FileIoError> {
-    validate_repo_path(path)?;
-    let root = worktree_root(worktree)?;
-    let (parent, name) = fs_safety::open_parent_beneath(&root, path).map_err(resolve_error)?;
-    let listed = fs_safety::metadata_beneath(&parent, Path::new(&name)).map_err(resolve_error)?;
-    if !(listed.is_file() || listed.is_dir()) {
-        return Err(FileIoError::Io(
-            "only regular files and folders can be moved to the trash".into(),
-        ));
-    }
-    let raw = std::ffi::CString::new(name.as_encoded_bytes())
-        .map_err(|_| FileIoError::InvalidRepositoryPath)?;
-    // The portal refuses a descriptor opened without following links, so
-    // the entry is opened plainly and then checked to be the one listed: a
-    // link put in its place since would describe another inode.
-    #[cfg(target_os = "linux")]
-    let flags = libc::O_PATH | libc::O_CLOEXEC;
-    #[cfg(not(target_os = "linux"))]
-    let flags = libc::O_RDONLY | libc::O_CLOEXEC;
-    let entry = crate::descriptor::openat(parent.descriptor(), &raw, flags, 0).map_err(io_error)?;
-    let opened = File::from(entry);
-    let metadata = fs_safety::metadata_of(&opened).map_err(io_error)?;
-    {
-        use std::os::unix::fs::MetadataExt;
-        if (metadata.dev(), metadata.ino()) != (listed.dev(), listed.ino()) {
+/// A regular file or a folder to trash, as its name in the folder held open
+/// showed it without being followed.
+struct TrashEntry {
+    parent: Root,
+    name: std::ffi::OsString,
+    listed: fs::Metadata,
+}
+
+impl TrashEntry {
+    fn find(worktree: &Path, path: &Path) -> Result<Self, FileIoError> {
+        validate_repo_path(path)?;
+        let root = worktree_root(worktree)?;
+        let (parent, name) = fs_safety::open_parent_beneath(&root, path).map_err(resolve_error)?;
+        let listed =
+            fs_safety::metadata_beneath(&parent, Path::new(&name)).map_err(resolve_error)?;
+        if !(listed.is_file() || listed.is_dir()) {
             return Err(FileIoError::Io(
-                "the entry changed while it was being trashed".into(),
+                "only regular files and folders can be moved to the trash".into(),
             ));
         }
+        Ok(Self {
+            parent,
+            name,
+            listed,
+        })
     }
-    Ok(opened.into())
-}
 
-#[cfg(target_os = "linux")]
-async fn trash_descriptor_entry(entry: std::os::fd::OwnedFd) -> Result<(), FileIoError> {
-    let trash = ashpd::desktop::trash::TrashProxy::new()
-        .await
-        .map_err(|error| FileIoError::Io(format!("the desktop offers no trash ({error})")))?;
-    trash
-        .trash_file(&entry)
-        .await
-        .map_err(|error| FileIoError::Io(format!("the desktop couldn't trash it ({error})")))
-}
+    /// Refuses `found` unless it is the entry that was listed.
+    fn check(&self, found: &fs::Metadata) -> Result<(), FileIoError> {
+        use std::os::unix::fs::MetadataExt;
+        if (found.dev(), found.ino()) == (self.listed.dev(), self.listed.ino()) {
+            Ok(())
+        } else {
+            Err(FileIoError::Io(
+                "the entry changed while it was being trashed".into(),
+            ))
+        }
+    }
 
-#[cfg(not(target_os = "linux"))]
-async fn trash_descriptor_entry(_entry: std::os::fd::OwnedFd) -> Result<(), FileIoError> {
-    Err(FileIoError::Io("this desktop offers no trash".into()))
+    #[cfg(target_os = "linux")]
+    async fn trash(
+        self,
+        _protection: Option<crate::worktree_cleanup::Protection>,
+    ) -> Result<(), FileIoError> {
+        let entry = self.descriptor()?;
+        let trash = ashpd::desktop::trash::TrashProxy::new()
+            .await
+            .map_err(|error| FileIoError::Io(format!("the desktop offers no trash ({error})")))?;
+        trash
+            .trash_file(&entry)
+            .await
+            .map_err(|error| FileIoError::Io(format!("the desktop couldn't trash it ({error})")))
+    }
+
+    /// The portal refuses a descriptor opened without following links, so the
+    /// entry is opened plainly and then checked to be the one listed: a link
+    /// put in its place since would describe another inode.
+    #[cfg(target_os = "linux")]
+    fn descriptor(&self) -> Result<std::os::fd::OwnedFd, FileIoError> {
+        let raw = std::ffi::CString::new(self.name.as_encoded_bytes())
+            .map_err(|_| FileIoError::InvalidRepositoryPath)?;
+        let flags = libc::O_PATH | libc::O_CLOEXEC;
+        let opened = crate::descriptor::openat(self.parent.descriptor(), &raw, flags, 0)
+            .map(File::from)
+            .map_err(io_error)?;
+        self.check(&fs_safety::metadata_of(&opened).map_err(io_error)?)?;
+        Ok(opened.into())
+    }
+
+    /// The file manager moves the entry in this call, across volumes too, so
+    /// it runs off the caller's thread and keeps the worktree protected until
+    /// it is done, even when the caller stops waiting.
+    #[cfg(target_os = "macos")]
+    async fn trash(
+        self,
+        protection: Option<crate::worktree_cleanup::Protection>,
+    ) -> Result<(), FileIoError> {
+        tokio::task::spawn_blocking(move || {
+            let _protection = protection;
+            self.trash_by_name()
+        })
+        .await
+        .map_err(|error| FileIoError::Io(error.to_string()))?
+    }
+
+    /// The file manager takes only a path. It is the held folder's current
+    /// one with the entry's name: asking the system for the entry's own path
+    /// could answer with another hard link of the file.
+    #[cfg(target_os = "macos")]
+    fn trash_by_name(&self) -> Result<(), FileIoError> {
+        use objc2_foundation::{NSFileManager, NSURL};
+
+        let path = fs_safety::descriptor_path(self.parent.descriptor())
+            .map_err(io_error)?
+            .join(&self.name);
+        self.check(&fs::symlink_metadata(&path).map_err(io_error)?)?;
+        objc2::rc::autoreleasepool(|_| {
+            let url = NSURL::from_path(&path, self.listed.is_dir(), None)
+                .ok_or(FileIoError::InvalidRepositoryPath)?;
+            NSFileManager::defaultManager()
+                .trashItemAtURL_resultingItemURL_error(&url, None)
+                .map_err(|error| FileIoError::Io(error.to_string()))
+        })
+    }
 }
 
 /// How deep [`delete_entry`] follows folders before giving up, well short of

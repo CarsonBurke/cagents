@@ -1905,6 +1905,45 @@ impl Runtime {
         }
     }
 
+    /// [`Self::chosen_model`], or for a draft nobody chose one for, the
+    /// model its provider's settings start it on: what the composer shows.
+    /// What is sent still names only a choice.
+    pub(super) fn shown_model(&self) -> ChosenModel<'_> {
+        let chosen = self.chosen_model();
+        if chosen.id.is_some() || !self.is_draft() {
+            return chosen;
+        }
+        let configured = self.configured_model.of(self.session.launch.provider);
+        ChosenModel {
+            id: configured.map(|configured| {
+                chat::draft_model::listed(&self.snapshot.models, configured)
+                    .map_or(configured, |model| model.id.as_str())
+            }),
+            ..chosen
+        }
+    }
+
+    /// The model whose efforts the effort control offers: the one shown, or
+    /// where a draft's settings name one the list lacks, such as `opusplan`,
+    /// the default.
+    pub(super) fn effort_model(&self) -> Option<&chat::Model> {
+        self.shown_model()
+            .model(&self.snapshot)
+            .or_else(|| self.chosen_model().model(&self.snapshot))
+    }
+
+    /// Whether a draft's model is left to its provider's settings, which
+    /// spell it their way: `opus[1m]` is listed as `opus`, which would lose
+    /// its context size if chosen in its place. So is one whose settings are
+    /// still being read, or couldn't be.
+    pub(super) fn keeps_configured_model(&self) -> bool {
+        let provider = self.session.launch.provider;
+        self.is_draft()
+            && self.chosen_model().id.is_none()
+            && (self.configured_model.of(provider).is_some()
+                || self.configured_model.awaited(provider))
+    }
+
     /// The permission mode the reader last chose, as [`Self::chosen_model`].
     pub(super) fn chosen_permission_mode(&self) -> Option<&str> {
         self.commands
@@ -4634,6 +4673,7 @@ mod tests {
     fn a_turn_stopped_elsewhere_leaves_what_the_window_holds_to_the_reader() {
         for next in [None, Some("Now this")] {
             let (mut app, card, target) = holding_for_the_next_turn(&["Then fix them"]);
+            assert!(chat_runtime(&app, card).holds_messages());
             end_turn(&mut app, card, chat::TURN_INTERRUPTED);
             publish(&mut app, card, |snapshot| {
                 snapshot.detail = "Ready".into();
@@ -4643,6 +4683,10 @@ mod tests {
             assert_eq!(runtime.followups.len(), 1);
             assert_eq!(runtime.queue_title(1), "Queued · 1 · waiting for you");
             assert!(runtime.can_send_now());
+            assert!(
+                !runtime.holds_messages(),
+                "the daemon waits for nothing that stays here"
+            );
             let sent = match next {
                 None => {
                     drop(app.update(Message::ChatUi(Action::SendQueuedNow(target))));

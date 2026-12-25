@@ -1409,6 +1409,7 @@ fn session(
         title: None,
         state,
         background: None,
+        standing: None,
     }
 }
 
@@ -1470,6 +1471,72 @@ fn a_card_says_which_command_its_agent_left_running() {
         ActivityState::Approval,
     ));
     assert!(matches!(Leading::of(&card), Leading::Waiting(_)));
+}
+
+/// An agent that stopped is not idle on its card, and a shell is not an idle
+/// agent. The mark of the card's agents shows it, so that the card's own
+/// glyph still says who is at work, or how the pull request stands.
+#[test]
+fn a_card_says_that_its_agent_stopped() {
+    use crate::agent::{
+        Provider,
+        standing::{Failure, Standing},
+    };
+    let agent = |id, state, standing| crate::work::Session {
+        standing: Some(standing),
+        ..session(id, Some(Provider::Claude), state)
+    };
+    let failed = agent(1, ActivityState::Idle, Standing::Failed(Failure::Crashed));
+    let limited = agent(2, ActivityState::Working, Standing::Limited);
+    let working = agent(3, ActivityState::Working, Standing::Working);
+    for (session, words) in [
+        (&failed, "Crashed"),
+        (&limited, "Out of usage"),
+        (&working, "Working"),
+        (
+            &agent(4, ActivityState::Working, Standing::Stopping),
+            "Stopping",
+        ),
+        (
+            &agent(5, ActivityState::Idle, Standing::NotConnected),
+            "Not connected",
+        ),
+        (
+            &session(6, Some(Provider::Claude), ActivityState::Unknown),
+            "Running",
+        ),
+        (
+            &session(7, Some(Provider::Claude), ActivityState::Idle),
+            "Idle",
+        ),
+        (&session(8, None, ActivityState::Unknown), "No agent seen"),
+        // One this build has no name for still says what it does.
+        (&session(9, None, ActivityState::Working), "Working"),
+    ] {
+        assert_eq!(session_state(session, 0), words);
+    }
+
+    let mut state = State::default();
+    let mut card = item("feat/search", "atlas");
+    card.sessions = vec![limited.clone(), failed.clone()];
+    assert!(matches!(Leading::of(&card), Leading::Branch));
+    card.sessions.insert(0, working);
+    assert!(matches!(Leading::of(&card), Leading::Working));
+    assert_eq!(
+        urgent_sessions(&card)
+            .iter()
+            .map(|session| session.id)
+            .collect::<Vec<_>>(),
+        [terminal(1), terminal(2), terminal(3)]
+    );
+    connected(&mut state, 1, board(vec![card.clone()]));
+    let (_, names) = card_words(&state, &card);
+    assert!(
+        names
+            .iter()
+            .any(|name| name.starts_with("Focus Claude") && name.contains(", Crashed; ")),
+        "{names:?}"
+    );
 }
 
 /// A checkout whose HEAD is detached is called by its folder, which says

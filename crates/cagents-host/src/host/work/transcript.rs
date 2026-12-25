@@ -7,7 +7,11 @@
 
 use crate::pull_request_signals::{self, Reference, Relation, Signal, shell_quote};
 use serde_json::Value;
-use std::collections::{BTreeSet, HashMap};
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap},
+    ffi::OsStr,
+    path::Path,
+};
 
 #[cfg(test)]
 mod tests;
@@ -42,6 +46,25 @@ pub(super) struct Origin {
     pub at_unix_ms: Option<u64>,
     /// The working directory of the command or edit.
     pub directory: Option<String>,
+    /// The files an edit changed, by name in the directory its signal points
+    /// at. None for anything else, such as a commit.
+    pub files: Vec<String>,
+}
+
+/// What a call or line points at, and the files it edited there.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Pointer {
+    pub signal: Signal,
+    pub files: Vec<String>,
+}
+
+impl From<Signal> for Pointer {
+    fn from(signal: Signal) -> Self {
+        Self {
+            signal,
+            files: Vec::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -228,33 +251,35 @@ impl Reader {
         id: &str,
         output: &str,
         succeeded: Option<bool>,
-    ) -> (Vec<Signal>, Option<String>) {
+    ) -> (Vec<Pointer>, Option<String>) {
         let Some((call, directory)) = self.pending.remove(id) else {
             return (Vec::new(), None);
         };
         let signals = match call {
-            Call::Shell { script } => self.ran(&script, Some(output), succeeded),
-            Call::Background { script } => self.ran(&script, None, succeeded),
             Call::Edit { paths } => {
                 // Codex doesn't always say how its patch command exited.
-                if succeeded.unwrap_or_else(|| output.contains("Success. Updated")) {
+                let edited = succeeded.unwrap_or_else(|| output.contains("Success. Updated"));
+                let edits = if edited {
                     edits(paths.iter().map(String::as_str))
                 } else {
                     Vec::new()
-                }
+                };
+                return (edits, directory);
             }
+            Call::Shell { script } => self.ran(&script, Some(output), succeeded),
+            Call::Background { script } => self.ran(&script, None, succeeded),
             Call::Agent => pull_request_signals::prose(output),
             Call::Tool { name, input } => {
                 pull_request_signals::tool(&name, &input, output, succeeded)
             }
         };
-        (signals, directory)
+        (pointers(signals), directory)
     }
 
     /// The command `id` was let go on in the background, so its result only
     /// says that it started. One that may do work is waited for; what
     /// another points at is known already.
-    fn moved_to_background(&mut self, id: &str) -> (Vec<Signal>, Option<String>) {
+    fn moved_to_background(&mut self, id: &str) -> (Vec<Pointer>, Option<String>) {
         let Some((Call::Shell { script }, directory)) = self.pending.remove(id) else {
             return (Vec::new(), None);
         };
@@ -267,7 +292,7 @@ impl Reader {
                 .insert(id.to_owned(), (Call::Background { script }, directory));
             return (Vec::new(), None);
         }
-        (self.ran(&script, None, None), directory)
+        (pointers(self.ran(&script, None, None)), directory)
     }
 
     /// Background commands that ended, as the harness tells the model in
@@ -563,15 +588,23 @@ struct Line<'a> {
 }
 
 impl Line<'_> {
-    fn found(&mut self, signals: Vec<Signal>, directory: Option<&str>) {
-        self.out.extend(signals.into_iter().map(|signal| Found {
-            signal,
-            by_subagent: self.by_subagent,
-            origin: Origin {
-                at_unix_ms: self.at_unix_ms,
-                directory: directory.map(str::to_owned),
-            },
-        }));
+    fn found(
+        &mut self,
+        pointers: impl IntoIterator<Item = impl Into<Pointer>>,
+        directory: Option<&str>,
+    ) {
+        for pointer in pointers {
+            let Pointer { signal, files } = pointer.into();
+            self.out.push(Found {
+                signal,
+                by_subagent: self.by_subagent,
+                origin: Origin {
+                    at_unix_ms: self.at_unix_ms,
+                    directory: directory.map(str::to_owned),
+                    files,
+                },
+            });
+        }
     }
 }
 
@@ -627,25 +660,37 @@ fn block_text(content: &Value) -> String {
     }
 }
 
-/// A file edited at `path` points at whatever branch its directory has
-/// checked out.
-fn edited(path: &str) -> Option<Signal> {
-    let directory = std::path::Path::new(path).parent()?.to_str()?;
-    Some(Signal {
-        reference: Reference::CurrentBranch {
-            directory: (!directory.is_empty()).then(|| directory.to_owned()),
-        },
-        relation: Relation::Edited,
-        directory: None,
-    })
+/// `signals`, none of them an edit's.
+pub(super) fn pointers(signals: Vec<Signal>) -> Vec<Pointer> {
+    signals.into_iter().map(Pointer::from).collect()
 }
 
-/// The branches files edited at `paths` point at, each once.
-pub(super) fn edits<'a>(paths: impl IntoIterator<Item = &'a str>) -> Vec<Signal> {
-    let mut signals = paths.into_iter().filter_map(edited).collect::<Vec<_>>();
-    signals.sort_by(|a, b| a.reference.cmp(&b.reference));
-    signals.dedup();
-    signals
+/// Files edited at `paths` point at whatever branches their directories have
+/// checked out, each directory once.
+pub(super) fn edits<'a>(paths: impl IntoIterator<Item = &'a str>) -> Vec<Pointer> {
+    let mut directories = BTreeMap::<Option<String>, Vec<String>>::new();
+    for path in paths.into_iter().map(Path::new) {
+        let Some(directory) = path.parent().and_then(Path::to_str) else {
+            continue;
+        };
+        let directory = (!directory.is_empty()).then(|| directory.to_owned());
+        let name = path.file_name().and_then(OsStr::to_str);
+        directories
+            .entry(directory)
+            .or_default()
+            .extend(name.map(str::to_owned));
+    }
+    directories
+        .into_iter()
+        .map(|(directory, files)| Pointer {
+            signal: Signal {
+                reference: Reference::CurrentBranch { directory },
+                relation: Relation::Edited,
+                directory: None,
+            },
+            files,
+        })
+        .collect()
 }
 
 /// The files a Codex patch changes.

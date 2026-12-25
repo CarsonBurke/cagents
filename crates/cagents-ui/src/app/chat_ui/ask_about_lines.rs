@@ -1,12 +1,19 @@
 //! Asking an agent about lines selected in a comparison: they go in a chat's
 //! message box, for the person to write the question and send it.
 use super::*;
+use crate::work::show::Subject;
 
 impl Cagents {
     /// Puts `quote`, the lines selected in the comparison `card` shows, with
-    /// whatever is written in the chat [`Self::chat_beside`] it, or else in a
-    /// new chat, folded above the words. Nothing is sent.
+    /// whatever is written in the chat the comparison was opened from, folded
+    /// above the words. Without one, looks up off the UI thread whose work the
+    /// worktree is, for [`Self::put_diff_lines_in_agents_chat`]. A pull
+    /// request's go to whose work it is, see
+    /// [`Self::put_lines_in_agents_chat`]. Nothing is sent.
     pub(in crate::app) fn ask_about_lines(&mut self, card: CardId, quote: String) -> Task<Message> {
+        if matches!(self.cards.get(&card), Some(CardRuntime::PullRequests(_))) {
+            return self.ask_agent_about_lines(card, quote);
+        }
         let Some(directory) = self
             .card_state(card)
             .and_then(worktree_ui::card_directory)
@@ -14,7 +21,165 @@ impl Cagents {
         else {
             return Task::none();
         };
-        let Some(chat) = self.chat_beside(card, &directory) else {
+        if let Some((chat, session)) = self.chat_opened_from(card) {
+            return self.quote_in_open_chat(chat, &session, quote);
+        }
+        let beside = self.chat_beside(card, &directory);
+        // The daemon asked is the primary's, and a chat has to be open here
+        // for its work to matter.
+        let named = directory
+            .to_str()
+            .filter(|_| self.card_elsewhere_device(card).is_none())
+            .filter(|_| self.open_chats().any(|(chat, _)| Some(chat) != beside))
+            .map(|worktree| Subject::Card(worktree.to_owned()));
+        let Some(worktree) = named else {
+            return self.quote_beside(card, beside, directory, quote);
+        };
+        let focused = self.workspace.focused();
+        let Some(CardRuntime::Repository(runtime)) = self.cards.get_mut(&card) else {
+            return Task::none();
+        };
+        // Asked again before that is known, they still go there once.
+        if runtime.asking_about.contains(&quote) {
+            return Task::none();
+        }
+        runtime.asking_about.push(quote.clone());
+        let workers = ask_about_pull_request::workers_on(worktree);
+        cosmic::task::future(async move {
+            Message::DiffLinesAsked {
+                card,
+                focused,
+                quote,
+                worktree: directory,
+                workers: workers.await,
+            }
+        })
+    }
+
+    /// Puts `quote`, lines of a comparison in `worktree` selected on `card`,
+    /// in the first chat of `workers` that is open, wherever it was started,
+    /// or else in the one [`Self::chat_beside`] `card`, or else in a new one.
+    /// Whoever went on to something else since is not taken from it. Nothing
+    /// is sent.
+    pub(in crate::app) fn put_diff_lines_in_agents_chat(
+        &mut self,
+        card: CardId,
+        focused: Option<CardId>,
+        quote: String,
+        worktree: PathBuf,
+        workers: &[TerminalId],
+    ) -> Task<Message> {
+        let mut still_there = false;
+        if let Some(CardRuntime::Repository(runtime)) = self.cards.get_mut(&card) {
+            runtime.asking_about.retain(|asked| *asked != quote);
+            still_there = runtime.descriptor.worktree == worktree;
+        }
+        let working = self.open_chat_of(workers);
+        let to = working
+            .as_ref()
+            .map(|(chat, _)| *chat)
+            .or_else(|| self.chat_beside(card, &worktree));
+        if !still_there || self.went_on(focused, to) {
+            let folder = worktree.file_name().map_or_else(
+                || worktree.display().to_string(),
+                |name| name.to_string_lossy().into_owned(),
+            );
+            self.status = Some(TransientNotice::warning(
+                Raised::Asked,
+                format!(
+                    "You left the changes in {folder} before the lines were added to a chat. Select them there to ask again."
+                ),
+            ));
+            return Task::none();
+        }
+        match working {
+            Some((chat, session)) => self.quote_in_open_chat(chat, &session, quote),
+            None => self.quote_beside(card, to, worktree, quote),
+        }
+    }
+
+    /// Whether the person who asked about lines while the keyboard was in
+    /// `focused` has gone to another pane since, other than the chat `to`
+    /// that the lines go to.
+    pub(super) fn went_on(&self, focused: Option<CardId>, to: Option<CardId>) -> bool {
+        let now = self.workspace.focused();
+        now != focused && (now.is_none() || now != to)
+    }
+
+    /// The chat the comparison `card` shows was opened from, while it can
+    /// take a message.
+    fn chat_opened_from(&self, card: CardId) -> Option<(CardId, chat::Session)> {
+        let Some(CardRuntime::Repository(runtime)) = self.cards.get(&card) else {
+            return None;
+        };
+        let (file, from) = runtime.opened_from.as_ref()?;
+        if runtime.selected_path() != Some(file.as_path()) {
+            return None;
+        }
+        self.open_chats()
+            .find(|(chat, _)| chat == from)
+            .map(|(chat, session)| (chat, session.clone()))
+    }
+
+    /// The first chat of `workers` that is open in this window and can take a
+    /// message.
+    pub(super) fn open_chat_of(&self, workers: &[TerminalId]) -> Option<(CardId, chat::Session)> {
+        workers
+            .iter()
+            .find_map(|worker| self.open_chats().find(|(_, session)| session.id == *worker))
+            .map(|(chat, session)| (chat, session.clone()))
+    }
+
+    /// The chats open in this window that can take a message.
+    pub(super) fn open_chats(&self) -> impl Iterator<Item = (CardId, &chat::Session)> {
+        self.durable
+            .cards
+            .iter()
+            .filter_map(move |card| match &card.kind {
+                CardKind::Chat(session)
+                    if card.existence.is_open() && self.takes_messages(card.id) =>
+                {
+                    Some((card.id, session))
+                }
+                _ => None,
+            })
+    }
+
+    /// Puts `quote` in the open `chat`, going to where its pane is when that
+    /// is not among those on screen.
+    pub(super) fn quote_in_open_chat(
+        &mut self,
+        chat: CardId,
+        session: &chat::Session,
+        quote: String,
+    ) -> Task<Message> {
+        let mut shown = Task::none();
+        if self.workspace.card(chat).is_none() {
+            let (revealed, reveal) = self.reveal_conversation_card(chat, session);
+            if !revealed {
+                self.report_conversation_scope_refusal();
+                return reveal;
+            }
+            shown = reveal;
+        }
+        let Some(CardRuntime::Chat(runtime)) = self.cards.get(&chat) else {
+            return shown;
+        };
+        let target = runtime.target;
+        let quoted = self.quote_in_chat(target, quote);
+        Task::batch([shown, quoted])
+    }
+
+    /// Puts `quote` from `card` in `chat`, or else in a new one in
+    /// `directory`.
+    pub(super) fn quote_beside(
+        &mut self,
+        card: CardId,
+        chat: Option<CardId>,
+        directory: PathBuf,
+        quote: String,
+    ) -> Task<Message> {
+        let Some(chat) = chat else {
             // A new chat here wouldn't have that device's folder.
             if let Some(device) = self.card_elsewhere_device(card) {
                 self.refuse_elsewhere(device);
@@ -59,13 +224,8 @@ impl Cagents {
     }
 
     /// The chat used last among the panes beside `card` that works in
-    /// `directory` and can take a message. A pull request's lines are asked about in any of them:
-    /// they aren't those of the files in a chat's folder either way.
-    fn chat_beside(&self, card: CardId, directory: &Path) -> Option<CardId> {
-        let pull_request = matches!(
-            self.card_state(card).map(|state| &state.kind),
-            Some(CardKind::PullRequests(_))
-        );
+    /// `directory` and can take a message.
+    pub(super) fn chat_beside(&self, card: CardId, directory: &Path) -> Option<CardId> {
         let recent = &self.slots_ui.recent_panes;
         let device = self.card_elsewhere_device(card);
         self.workspace
@@ -75,18 +235,16 @@ impl Cagents {
             .filter(|pane| self.takes_messages(*pane))
             .filter(|pane| self.card_elsewhere_device(*pane) == device)
             .filter(|pane| {
-                pull_request
-                    || self
-                        .card_state(*pane)
-                        .and_then(worktree_ui::card_directory)
-                        .is_some_and(|folder| {
-                            // A worktree inside the repository has files of
-                            // its own.
-                            folder.starts_with(directory)
-                                && self
-                                    .worktree_scope_for(folder)
-                                    .is_none_or(|root| directory.starts_with(root))
-                        })
+                self.card_state(*pane)
+                    .and_then(worktree_ui::card_directory)
+                    .is_some_and(|folder| {
+                        // A worktree inside the repository has files of its
+                        // own.
+                        folder.starts_with(directory)
+                            && self
+                                .worktree_scope_for(folder)
+                                .is_none_or(|root| directory.starts_with(root))
+                    })
             })
             .min_by_key(|pane| {
                 recent
@@ -202,14 +360,140 @@ mod tests {
         assert_eq!(chat_runtime(&app, chat).composer.quotes().len(), 1);
     }
 
-    /// A chat in another folder has other files, so the lines begin a new one.
+    fn session(app: &Cagents, chat: CardId) -> TerminalId {
+        chat_runtime(app, chat).session.id
+    }
+
+    fn asking_about(app: &Cagents, diff: CardId) -> &[String] {
+        &crate::app::tests::repository_runtime(app, diff).asking_about
+    }
+
+    /// Whoever worked in the worktree has the lines, wherever it was started
+    /// and whichever chat beside the comparison was used last.
+    #[test]
+    fn lines_go_to_the_chat_that_worked_in_their_worktree() {
+        let (folder, runtime) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let nested = folder.path().join(".worktrees/x");
+        std::fs::create_dir_all(&nested).unwrap();
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        app.worktree_protections
+            .use_fixture_runtime(runtime.path().to_owned());
+        app.known_worktree_roots
+            .extend([folder.path().to_owned(), nested.clone()]);
+        let writer = live_chat_in(&mut app, Provider::Claude, folder.path(), Some("writer"));
+        write(&mut app, writer, "First this.");
+        let beside = live_chat_in(&mut app, Provider::Claude, &nested, Some("beside"));
+        let diff = diff_of(&mut app, &nested);
+        assert_eq!(app.chat_beside(diff, &nested), Some(beside));
+
+        // With no one known to have worked there, the folder decides.
+        let other = QUOTE.replace("retry", "other");
+        drop(app.put_diff_lines_in_agents_chat(
+            diff,
+            Some(diff),
+            other.clone(),
+            nested.clone(),
+            &[TerminalId::new()],
+        ));
+        assert_eq!(draft(&app, beside).trim_end(), other.trim_end());
+        assert_eq!(draft(&app, writer).trim_end(), "First this.");
+
+        let workers = [TerminalId::new(), session(&app, writer)];
+        drop(app.put_diff_lines_in_agents_chat(diff, Some(diff), QUOTE.into(), nested, &workers));
+        assert_eq!(
+            draft(&app, writer).trim_end(),
+            format!("{QUOTE}First this.")
+        );
+        assert!(
+            chat_runtime(&app, writer).commands.is_idle(),
+            "nothing is sent"
+        );
+        assert_eq!(draft(&app, beside).trim_end(), other.trim_end());
+    }
+
+    /// Until it is known whose work they are, the same lines are on their way
+    /// once and others wait beside them. Each answer takes only its own.
+    #[test]
+    fn lines_asked_about_together_stay_apart() {
+        let (folder, other) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let writer = live_chat_in(&mut app, Provider::Claude, other.path(), Some("writer"));
+        let diff = diff_of(&mut app, folder.path());
+        let second = QUOTE.replace("retry", "other");
+        for quote in [QUOTE, QUOTE, second.as_str()] {
+            drop(app.ask_about_lines(diff, quote.into()));
+        }
+        assert_eq!(asking_about(&app, diff), [QUOTE, second.as_str()]);
+        assert_eq!(draft(&app, writer).trim(), "");
+        assert_eq!(app.workspace.focused(), Some(diff));
+
+        let workers = [session(&app, writer)];
+        let worktree = folder.path().to_owned();
+        drop(app.put_diff_lines_in_agents_chat(
+            diff,
+            Some(diff),
+            QUOTE.into(),
+            worktree.clone(),
+            &workers,
+        ));
+        assert_eq!(asking_about(&app, diff), [second.as_str()]);
+        assert_eq!(draft(&app, writer).trim_end(), QUOTE.trim_end());
+
+        // The first answer took the person to the chat, where the second
+        // still follows.
+        app.workspace.focus(writer).unwrap();
+        drop(app.put_diff_lines_in_agents_chat(diff, Some(diff), second, worktree, &workers));
+        assert!(asking_about(&app, diff).is_empty());
+        assert_eq!(chat_runtime(&app, writer).composer.quotes().len(), 2);
+    }
+
+    #[test]
+    fn lines_go_nowhere_once_the_person_left_their_comparison() {
+        let (folder, other) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let writer = live_chat_in(&mut app, Provider::Claude, folder.path(), Some("writer"));
+        let elsewhere = live_chat_in(&mut app, Provider::Claude, other.path(), Some("other"));
+        let diff = diff_of(&mut app, folder.path());
+        drop(app.ask_about_lines(diff, QUOTE.into()));
+        assert_eq!(asking_about(&app, diff), [QUOTE]);
+        app.workspace.focus(elsewhere).unwrap();
+        let workers = [session(&app, writer)];
+        drop(app.put_diff_lines_in_agents_chat(
+            diff,
+            Some(diff),
+            QUOTE.into(),
+            folder.path().to_owned(),
+            &workers,
+        ));
+        assert_eq!(app.workspace.focused(), Some(elsewhere));
+        assert_eq!(draft(&app, writer).trim(), "");
+        assert_eq!(draft(&app, elsewhere).trim(), "");
+        assert!(
+            app.status
+                .as_ref()
+                .is_some_and(|notice| notice.message.contains("You left the changes in"))
+        );
+        assert!(
+            asking_about(&app, diff).is_empty(),
+            "they can be asked about again"
+        );
+    }
+
+    /// A chat in another folder has other files, so unless it is known to
+    /// have worked on these the lines begin a new one.
     #[test]
     fn lines_begin_a_new_chat_when_none_beside_them_has_their_files() {
         let (folder, other) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let mut app = crate::app::tests::context_inspector_test_app(false);
         let chat = live_chat_in(&mut app, Provider::Claude, other.path(), Some("other"));
         let diff = diff_of(&mut app, folder.path());
-        drop(app.ask_about_lines(diff, QUOTE.into()));
+        drop(app.put_diff_lines_in_agents_chat(
+            diff,
+            Some(diff),
+            QUOTE.into(),
+            folder.path().to_owned(),
+            &[],
+        ));
         assert_eq!(draft(&app, chat).trim(), "");
         let asked = app.workspace.focused().unwrap();
         assert!(asked != chat && asked != diff);

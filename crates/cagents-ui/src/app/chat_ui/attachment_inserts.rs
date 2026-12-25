@@ -208,6 +208,36 @@ pub(super) struct Pending {
     /// Attachments the device didn't receive, kept until they are sent again
     /// or discarded.
     pub(super) unsent: Option<Unsent>,
+    /// The files here that a device received, so that dropping them again
+    /// sends only what it is missing.
+    arrived: Vec<Arrived>,
+}
+
+/// A file on this computer as it was when a device was sent it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Sent {
+    file: PathBuf,
+    size: u64,
+    modified: std::time::SystemTime,
+}
+
+impl Sent {
+    /// `None` for a file that can't say whether it has changed since.
+    fn read(file: &Path) -> Option<Self> {
+        let metadata = std::fs::metadata(file).ok()?;
+        Some(Self {
+            file: file.to_owned(),
+            size: metadata.len(),
+            modified: metadata.modified().ok()?,
+        })
+    }
+}
+
+/// A file a device received, and the attachment it became there.
+#[derive(Clone, Debug)]
+struct Arrived {
+    sent: Sent,
+    attachment: PathBuf,
 }
 
 /// What an attachment sent to a device was made from.
@@ -241,6 +271,8 @@ pub(super) struct Unsent {
     /// How the message waiting for them was to be sent, if one was. Sending
     /// them again sends it too.
     pub(super) send: Option<PromptMode>,
+    /// What did arrive, for a pane this goes on in after its own is replaced.
+    arrived: Vec<Arrived>,
 }
 
 impl Unsent {
@@ -273,7 +305,51 @@ impl Pending {
             transfers: AttachmentTransfers::default(),
             sources: HashMap::new(),
             unsent: None,
+            arrived: Vec::new(),
         }
+    }
+
+    /// Files a device didn't receive go with a drop that has them, not a
+    /// second time. Answers whether a message was waiting for nothing else.
+    fn take_over_unsent(&mut self, items: &[file_drop::Item]) -> bool {
+        use file_drop::Item;
+
+        let Some(unsent) = &mut self.unsent else {
+            return false;
+        };
+        unsent.sources.retain_mut(|source| {
+            let Source::Files(files) = source else {
+                return true;
+            };
+            files.retain(|file| {
+                !items
+                    .iter()
+                    .any(|item| matches!(item, Item::File(path) if path == file))
+            });
+            !files.is_empty()
+        });
+        if !unsent.sources.is_empty() {
+            return false;
+        }
+        self.unsent
+            .take()
+            .is_some_and(|unsent| unsent.send.is_some())
+    }
+
+    /// The files a device received that are still among `attachments`.
+    fn arrived(&mut self, attachments: &[Attachment]) -> Vec<Sent> {
+        if let Some(unsent) = &mut self.unsent {
+            self.arrived.append(&mut unsent.arrived);
+        }
+        self.arrived.retain(|arrived| {
+            attachments
+                .iter()
+                .any(|attachment| attachment.path == arrived.attachment)
+        });
+        self.arrived
+            .iter()
+            .map(|arrived| arrived.sent.clone())
+            .collect()
     }
 
     /// Keeps what a device transfer is made from while it runs. A local
@@ -324,9 +400,13 @@ impl Pending {
                 sources: Vec::new(),
                 reason: String::new(),
                 send: None,
+                arrived: Vec::new(),
             });
             kept.sources.extend(self.sources.values().cloned());
             kept.reason = unsent::REOPENED.into();
+        }
+        if let Some(unsent) = &mut unsent {
+            unsent.arrived.extend(self.arrived.iter().cloned());
         }
         unsent
     }
@@ -340,6 +420,7 @@ impl Pending {
             sources: Vec::new(),
             reason: String::new(),
             send: None,
+            arrived: Vec::new(),
         });
         unsent.sources.extend(sources);
         unsent.reason = reason;
@@ -664,6 +745,8 @@ pub struct DropText {
     dropped: file_drop::Dropped,
     /// What sending the files to a device stopped at, and which it left out.
     stopped: Option<Stopped>,
+    /// The files a device received.
+    arrived: Vec<Arrived>,
 }
 
 /// The files of a batch a device didn't receive, and what stopped them.
@@ -712,6 +795,7 @@ impl From<file_drop::Insertion> for DropText {
             dropped: file_drop::Dropped::Text(insertion.text.clone()),
             here: insertion,
             stopped: None,
+            arrived: Vec::new(),
         }
     }
 }
@@ -828,6 +912,19 @@ fn stage_drop(
     }
     let files = paths.split_off(attachments.len());
     Ok((attachments, Some(Stopped { files, error })))
+}
+
+/// Which of the files `sent`, in the order they were, became `attachments`.
+fn arrivals(sent: Vec<Option<Sent>>, attachments: &[Attachment]) -> Vec<Arrived> {
+    sent.into_iter()
+        .zip(attachments)
+        .filter_map(|(sent, attachment)| {
+            Some(Arrived {
+                sent: sent?,
+                attachment: attachment.path.clone(),
+            })
+        })
+        .collect()
 }
 
 enum StagingLane {
@@ -1134,7 +1231,7 @@ impl Runtime {
         self.follow_caret_reference();
         self.revision = self.revision.wrapping_add(1);
         self.completion.restart(true);
-        self.end_history_walk();
+        self.adopt_recalled_prompt();
         match applied {
             Some(change) => draft_input::AppliedInput::Text(change),
             None if self.attachments.len() != attachment_count => {
@@ -1150,11 +1247,16 @@ impl Runtime {
         if self.attachment_inserts.count() == 0 {
             return None;
         }
+        let sends_after = self.attachment_inserts.admission.has_pending_send();
         let Some(percent) = self.attachment_inserts.transfers.percent() else {
-            return Some("Pasting…".into());
+            return Some(if sends_after {
+                "Pasting… Your message sends when it's done.".into()
+            } else {
+                "Pasting…".into()
+            });
         };
         let device = crate::device::selected().map_or("the device", |device| device.name.as_str());
-        Some(if self.attachment_inserts.admission.has_pending_send() {
+        Some(if sends_after {
             format!("Sending to {device}… {percent}%. Your message sends when it's done.")
         } else {
             format!("Sending to {device}… {percent}%")
@@ -1423,6 +1525,18 @@ impl Cagents {
 
         let remote = crate::device::is_remote();
         let id = job.input.id();
+        let mut arrived = Vec::new();
+        if remote
+            && permit.is_ok()
+            && let Dropped::Items(items) = &dropped
+            && let Some(runtime) = self.chat_runtime_mut(job.target())
+        {
+            arrived = runtime.attachment_inserts.arrived(&runtime.attachments);
+            if runtime.attachment_inserts.take_over_unsent(items) {
+                // Its row said that the message waited; it no longer does.
+                runtime.renew_standing(composer_note::Standing::SendAgain, SEND_AGAIN);
+            }
+        }
         let fallback = drop_insertion(&dropped, None, unsent::FAILED);
         // Should the pane leave the primary before the files are staged,
         // none of this computer's paths go in.
@@ -1465,6 +1579,12 @@ impl Cagents {
                                         continue;
                                     }
                                     activity.file(path);
+                                    if !arrived.is_empty()
+                                        && Sent::read(path)
+                                            .is_some_and(|file| arrived.contains(&file))
+                                    {
+                                        continue;
+                                    }
                                     if let Some(size) = attachable(path)
                                         && (!remote || sendable(path, size))
                                     {
@@ -1476,17 +1596,27 @@ impl Cagents {
                             }
                             let insertion =
                                 drop_insertion(&Dropped::Items(rest), None, unsent::NOT_FILES);
-                            stage_drop(files, remote, provider, progress, worker, &activity)
-                                .map(|(attachments, stopped)| (insertion, stopped, attachments))
+                            // As they are before they are read: one that
+                            // changes meanwhile is sent again.
+                            let sent: Vec<_> = files
+                                .iter()
+                                .map(|(path, _)| remote.then(|| Sent::read(path)).flatten())
+                                .collect();
+                            let (attachments, stopped) =
+                                stage_drop(files, remote, provider, progress, worker, &activity)?;
+                            let arrived = arrivals(sent, &attachments);
+                            Ok((insertion, stopped, arrived, attachments))
                         },
                     )
                     .await
                 }
                 Err(error) => Err(error),
             };
-            let (here, stopped, result) = match prepared {
-                Ok((insertion, stopped, attachments)) => (insertion, stopped, Ok(attachments)),
-                Err(error) => (fallback, None, Err(error)),
+            let (here, stopped, arrived, result) = match prepared {
+                Ok((insertion, stopped, arrived, attachments)) => {
+                    (insertion, stopped, arrived, Ok(attachments))
+                }
+                Err(error) => (fallback, None, Vec::new(), Err(error)),
             };
             Message::ChatUi(Action::DropPrepared(
                 job,
@@ -1495,6 +1625,7 @@ impl Cagents {
                     here,
                     dropped: away,
                     stopped,
+                    arrived,
                 }),
                 result,
             ))
@@ -1586,6 +1717,12 @@ impl Cagents {
                 (Vec::new(), Some(error))
             }
         };
+        if !attachments.is_empty() {
+            runtime
+                .attachment_inserts
+                .arrived
+                .extend(text.arrived.iter().cloned());
+        }
         let (again, refused): (Option<Stopped>, Option<Stopped>) = stopped
             .filter(|_| error.is_none())
             .map_or((None, None), |stopped| {
@@ -1856,6 +1993,7 @@ impl Cagents {
             return Task::none();
         };
         runtime.drop_attempt_note();
+        runtime.attachment_inserts.arrived.extend(unsent.arrived);
         let provider = runtime.session.launch.provider;
         // Attaching more stops a Send waiting for what is loading already;
         // it goes on waiting, for these too.
@@ -3161,6 +3299,7 @@ pub(super) mod tests {
                 files: vec![directory.path().join("later.txt")],
                 error: error.clone(),
             }),
+            arrived: Vec::new(),
         };
         drop(app.update(Message::ChatUi(Action::DropPrepared(
             job,
@@ -3189,6 +3328,58 @@ pub(super) mod tests {
                 Some(format!("Left out later.txt: {error} {SEND_AGAIN}").as_str())
             );
         }
+    }
+
+    /// Dropping a whole set again after part of it arrived sends the rest,
+    /// and a file that has changed since.
+    #[test]
+    fn a_set_dropped_again_sends_a_device_only_what_it_is_missing() {
+        let directory = tempfile::tempdir().unwrap();
+        let [first, second] = ["first.txt", "second.txt"].map(|name| {
+            let path = directory.path().join(name);
+            std::fs::write(&path, name).unwrap();
+            path
+        });
+        let on_device = [Attachment::file("/device/first.txt")];
+        let _admission = attachment_draft::test_admission();
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let card = live_chat_for_provider(&mut app, Provider::Claude, Some("dropped-again"));
+        let target = chat_runtime(&app, card).target;
+        let pending = &mut app.chat_runtime_mut(target).unwrap().attachment_inserts;
+        pending.arrived = arrivals(vec![Sent::read(&first), Sent::read(&second)], &on_device);
+        assert_eq!(pending.arrived.len(), 1, "the second file never arrived");
+        let missing = |pending: &mut Pending, send| {
+            pending.keep_unsent(
+                vec![Source::Files(vec![second.clone()])],
+                "Stopped.".into(),
+                send,
+            );
+        };
+        missing(pending, Some(PromptMode::Send));
+
+        // The pane is replaced, and its draft goes on in another.
+        let left = pending.left_unsent();
+        pending.arrived.clear();
+        pending.unsent = left;
+        let has_first =
+            |arrived: &[Sent]| Sent::read(&first).is_some_and(|file| arrived.contains(&file));
+        assert!(has_first(&pending.arrived(&on_device)));
+
+        let item = |path: &PathBuf| file_drop::Item::File(path.clone());
+        assert!(!pending.take_over_unsent(&[item(&first)]));
+        assert!(pending.unsent.is_some(), "the drop was without the second");
+        assert!(
+            pending.take_over_unsent(&[item(&first), item(&second)]),
+            "a message waited for it"
+        );
+        assert!(pending.unsent.is_none(), "the second goes with this drop");
+        missing(pending, None);
+        assert!(!pending.take_over_unsent(&[item(&second)]));
+
+        std::fs::write(&first, "changed since").unwrap();
+        assert!(!has_first(&pending.arrived(&on_device)));
+        assert!(pending.arrived(&[]).is_empty(), "taken off the message");
+        assert!(pending.arrived.is_empty());
     }
 
     /// Text edited where an attachment was going gives up its place, not

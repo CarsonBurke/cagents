@@ -298,11 +298,13 @@ the move would cancel it.
 Sending a message or closing the chat keeps it from being asked to finish, and
 once it works again Stop stops it as usual. The message goes to an account with
 usage left, and takes the chat there. With none left it stays in the composer,
-and the chat waits for you to send it. A message you lined up before the
-account ran out follows the finished turn. If the chat's process has already ended
-by then, the chat still arrives under the other account and waits for you
-there, or is closed there; a message sent in that moment is refused and stays
-in the composer. The chat does not return to an account before that account's usage
+and the chat waits for you to send it. A message you lined up before the account
+ran out comes instead of the stopped turn too. If the window holding that
+message hasn't sent it within five minutes, or no window is open, the chat is
+asked to finish the stopped turn first. If the chat's process has already ended
+by then, the chat still arrives under the other account and waits for you there,
+or is closed there; a message sent in that moment is refused and stays in the
+composer. The chat does not return to an account before that account's usage
 does.
 
 A chat whose sign-in ran out during a turn never moves by itself. Beside **Sign
@@ -333,7 +335,8 @@ come.
   The chat moves there, keeps that account from then on, and goes on.
 - **Try now** has it go on at once, on an account with room or else on the one
   it has, whatever cagents last read of that one's usage. If the account is
-  still out, the chat waits again.
+  still out, the chat waits again. What you have lined up goes after the turn
+  this finishes, as it does after **Continue on**.
 - **Don't continue** keeps it stopped, also after a restart, until you press
   **Continue by itself again** or, once usage is back, **Start now**. Stop does
   the same.
@@ -429,7 +432,7 @@ silently creating an account with different tool configuration.
 New Codex homes share `config.toml` by default. This includes model and MCP
 configuration, but also `forced_login_method` and `cli_auth_credentials_store`.
 Editing a shared file affects every account linked to it. In **Add account**, select
-**Give new Codex accounts their own config copy** before starting either Codex
+**Keep a separate Codex configuration** before starting either Codex
 sign-in flow to create an independent copy instead. This does not alter existing
 accounts. A copied file initially retains the same login settings; it can then be
 edited independently.
@@ -661,6 +664,12 @@ is uncertain, inspect the account list before retrying.
 
 ## Archiving a managed account
 
+In the app, open the account's menu in the Accounts pane and choose **Remove
+account…**. It counts the saved chats and asks whether to copy them to another
+account of the same provider. The account then appears under **Archived**, where
+**Restore** lists it again and **Sign out** finishes a sign-out that was
+interrupted. From a terminal:
+
 Use `account removal-plan` to count saved transcripts on the selected device.
 Then use one of the `account archive` commands from your own system terminal.
 Replace the example IDs with names or IDs from `account list`; `--move-to` is
@@ -687,7 +696,9 @@ sign-out. Codex transfers use the default SQLite location inside each account's
 home. Archive without `--move-to` to sign out while keeping that history
 in its original home.
 
-An identical copy can be reused, and a compatible shorter copy can be extended.
+Claude's subagent transcripts and saved tool output go with their chat. An
+identical copy can be reused, a compatible shorter copy can be extended, and a
+chat that went on at the target account stays as it is there.
 A divergent target stops the move while keeping the source history and login.
 If publishing copies fails partway through, the source transcripts remain
 available for a retry.
@@ -701,5 +712,5 @@ chat can use its account recovery action to pick that account. For a
 thread that Codex had archived, run `codex unarchive THREAD-ID` on the owning
 device with `CODEX_HOME` set to the target account's home, then resume it.
 
-To put an archived home back on the account list, sign in to that home with the
-provider's CLI on the owning device, then link the home again.
+To put an archived home back on the account list, choose **Restore** under
+**Archived** in the Accounts pane, then sign in to it again.
