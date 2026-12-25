@@ -2370,14 +2370,20 @@ impl<E: ProcessExecutor> RepositoryService<E> {
             let command = self
                 .git_literal_read(worktree, arguments)
                 .stdin(text.as_bytes());
-            self.run(&command, cancellation)
+            match self.run(&command, cancellation) {
+                Ok(output) => Ok(output.success.then_some(output.stdout)),
+                Err(failure) if failure.kind == ProcessFailureKind::Cancelled => Err(failure),
+                // A clean filter that doesn't end keeps nobody from the diff.
+                Err(_) => Ok(None),
+            }
         };
         let mut filtered = OsString::from("--path=");
         filtered.push(path.as_os_str());
-        let recorded = hash(filtered, disk)?;
-        Ok((recorded.success
-            && recorded.stdout == hash("--no-filters".into(), &disk.replace("\r\n", "\n"))?.stdout)
-            .then(|| stored.replace('\n', "\r\n")))
+        let Some(recorded) = hash(filtered, disk)? else {
+            return Ok(None);
+        };
+        let unconverted = hash("--no-filters".into(), &disk.replace("\r\n", "\n"))?;
+        Ok((unconverted == Some(recorded)).then(|| stored.replace('\n', "\r\n")))
     }
 
     /// Whether Git takes a file's own mode for whether it can be run. Where
