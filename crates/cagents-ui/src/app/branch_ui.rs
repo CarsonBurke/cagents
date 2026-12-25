@@ -50,8 +50,8 @@ fn comparison_state(
             DiffBasis::HeadToIndex => ("Staged", "This change is staged now"),
             DiffBasis::IndexToWorktree => ("Unstaged", "This change isn’t staged any more"),
             _ if runtime.followed_commit_is_gone() => (
-                "No longer committed",
-                "The commit this change was in isn’t on this branch any more",
+                "Not on this branch",
+                "The commit this change was in isn’t on the branch that’s checked out",
             ),
             _ => ("Committed", "This change is committed now"),
         });

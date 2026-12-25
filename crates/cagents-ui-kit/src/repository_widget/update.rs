@@ -1224,7 +1224,15 @@ impl RepositoryRuntime {
                         // its buffer and scroll stay where the reader has them.
                         if self.source_surface == SourceSurface::Diff {
                             self.restore_native_viewport();
-                            return self.restore_visible_scroll();
+                            let scroll = self.restore_visible_scroll();
+                            if self.followed().is_some() {
+                                // Gone back to, a commit may have been
+                                // rewritten since. Its rows tell what to look
+                                // for.
+                                let recheck = self.refresh_head_basis(identity.card);
+                                return Task::batch([scroll, recheck]);
+                            }
+                            return scroll;
                         }
                     }
                 }

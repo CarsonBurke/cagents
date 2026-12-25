@@ -11110,7 +11110,7 @@ mod repository_clone_navigation {
         git(&fixture, &["checkout", "-q", "--detach", "HEAD~1"]);
         read_again(&mut app, &fixture, &key, card).await;
         assert_shows(&app, card, "current.txt", &committed);
-        assert_eq!(position(&app, card), "No longer committed · 3 unstaged");
+        assert_eq!(position(&app, card), "Not on this branch · 3 unstaged");
         let task = app.step_review_file(card, true);
         settle(&mut app, task).await;
         assert_shows(&app, card, "other.txt", &DiffBasis::IndexToWorktree);

@@ -105,10 +105,10 @@ use crate::{
     model::{CardId, RepositoryView},
     repository::{
         CancellationToken, ChangeArea, ChangeKind, ChangedPath, CommitSummary, ConflictKind,
-        DiffBasis, DiffContent, DiffSide, FileInventoryDigest, FileInventoryRead, HistoryRequest,
-        HistoryRevision, MAX_DIFF_SIDE_BYTES, MAX_FILE_INVENTORY_OUTPUT_BYTES, Oid,
-        ProcessFailureKind, RepoPath, RepositoryError, RepositoryService, RepositorySnapshot,
-        StatusSnapshot, ValidatedRefName, WorkingFiles,
+        DiffBasis, DiffContent, DiffSide, FileInventoryDigest, FileInventoryRead,
+        HISTORY_PAGE_SIZE, HistoryRequest, HistoryRevision, MAX_DIFF_SIDE_BYTES,
+        MAX_FILE_INVENTORY_OUTPUT_BYTES, Oid, ProcessFailureKind, RepoPath, RepositoryError,
+        RepositoryService, RepositorySnapshot, StatusSnapshot, ValidatedRefName, WorkingFiles,
     },
     ui_controls::{Icon, icon_button},
 };
@@ -180,11 +180,20 @@ pub struct RepositoryFile {
     /// leave the status code as it was, and this is what then shows that the
     /// staged and unstaged comparisons are out of date.
     pub index_oid: Option<String>,
+    /// Git couldn't merge the file, and the index has no one version of it.
+    /// Both `staged` and `unstaged` are set then.
+    pub conflicted: bool,
 }
 
 impl RepositoryFile {
     fn changed(&self) -> bool {
         self.staged || self.unstaged
+    }
+
+    /// Whether a change that was committed can be back in the file's own. One
+    /// in conflict is still being merged.
+    fn holds_change(&self) -> bool {
+        self.changed() && !self.conflicted
     }
 
     /// Whether this comparison has anything to show for this file.
@@ -194,7 +203,7 @@ impl RepositoryFile {
     /// local change at all, so it is always offered.
     fn has_basis(&self, basis: &DiffBasis) -> bool {
         match basis {
-            DiffBasis::HeadToIndex => self.staged,
+            DiffBasis::HeadToIndex => self.staged && !self.conflicted,
             DiffBasis::IndexToWorktree => self.unstaged,
             // A pull request comparison is installed by a review surface with
             // a synthetic file, and it must survive every status refresh the
@@ -2786,6 +2795,9 @@ struct Followed {
     /// The comparison the file was opened as.
     reviewed: DiffBasis,
     old_path: Option<PathBuf>,
+    /// The commit the change was last seen in, also once it is out of it: an
+    /// agent may put it back, as a rebase does after a conflict.
+    commit: Option<Oid>,
     /// The `HEAD` whose history was last searched for the commit `basis`
     /// names. Another one may not have it, as after an amend.
     head: Option<String>,
@@ -4014,78 +4026,119 @@ fn last_commit(page: &[CommitSummary]) -> ResolvedBasis {
     })
 }
 
-/// The commit `oid`, which changed `path`, as `HEAD`'s history has it now:
-/// itself, or what an amend or a rebase made of it, which keeps its author and
-/// the time it was written. `None` when it has neither.
-fn standing_commit(
-    host: &FileHost,
-    worktree: &Path,
-    path: &Path,
-    oid: &Oid,
-) -> Result<Option<DiffBasis>, String> {
-    let commits = host.commits_of(worktree, HistoryRevision::Head, path)?;
-    if let Some(commit) = commits.iter().find(|commit| commit.oid == *oid) {
-        return Ok(Some(commit_basis(commit)));
-    }
-    let before = host.commits_of(worktree, HistoryRevision::Object { oid: oid.clone() }, path)?;
-    let Some(commit) = before.iter().find(|commit| commit.oid == *oid) else {
-        return Ok(None);
-    };
-    // Commits made within a second of each other are told apart by subject.
-    Ok(commits
-        .iter()
-        .filter(|candidate| candidate.author == commit.author && !before.contains(candidate))
-        .min_by_key(|candidate| candidate.subject != commit.subject)
-        .map(commit_basis))
+/// How many commits a followed one may have become are compared with it.
+const MAX_REWRITES: usize = 8;
+
+/// Looks in `HEAD`'s history for the change on screen.
+struct ChangeSearch {
+    host: FileHost,
+    git: Arc<dyn crate::repository::PullRequestGit>,
+    worktree: PathBuf,
+    path: PathBuf,
+    old_path: Option<PathBuf>,
+    shown: Arc<DiffModel>,
+    /// The text on disk, which the rows can be a moment behind.
+    current: Option<String>,
+    /// The commit the change was last seen in.
+    commit: Option<Oid>,
+    /// Whether the rows are of a change that wasn't committed yet.
+    uncommitted: bool,
 }
 
-/// The last commit that changed `path`, if it is where the change in `shown`
-/// went when it left the worktree: the commit left the file as shown, or took
-/// it from what `shown` starts from to its `current` text on disk, which the
-/// rows can be a moment behind. A discarded change is in no commit, and
-/// neither is one another branch doesn't have.
-fn committed_change(
-    host: &FileHost,
-    git: &dyn crate::repository::PullRequestGit,
-    worktree: &Path,
-    path: &Path,
-    old_path: Option<&Path>,
-    shown: &DiffModel,
-    current: Option<&str>,
-) -> Result<ResolvedBasis, String> {
-    let found = last_commit(&host.commits_of(worktree, HistoryRevision::Head, path)?);
-    let ResolvedBasis::Ready(basis) = &found else {
-        return Ok(found);
-    };
-    let content = host.diff(
-        git,
-        worktree,
-        path,
-        basis,
-        old_path,
-        &CancellationToken::new(),
-    )?;
-    // Git may store other line endings than the worktree has.
-    let is = |side: &DiffSide, text: Option<&str>| match (side, text) {
-        (DiffSide::Text { text: side, .. }, Some(text)) => side.lines().eq(text.lines()),
-        (DiffSide::Absent, None) => true,
-        _ => false,
-    };
-    let [before, after] = [
-        (!shown.absent[0]).then_some(&*shown.before),
-        (!shown.absent[1]).then_some(&*shown.after),
-    ];
-    let holds = matches!(
-        &content,
-        DiffContent::Comparison { old, new, .. }
-            if old != new
-                && (is(new, after) || current.is_some() && is(old, before) && is(new, current))
-    );
-    Ok(if holds {
-        found
-    } else {
-        ResolvedBasis::NoCommit
-    })
+impl ChangeSearch {
+    /// The commit the change was in, if `HEAD`'s history has it, or what an
+    /// amend or a rebase made of it, which keeps its author and the time it was
+    /// written. Otherwise the last commit that changed the file, if it holds
+    /// the change. A discarded change is in no commit, and neither is one
+    /// another branch doesn't have.
+    fn run(&self) -> Result<ResolvedBasis, String> {
+        let commits = self
+            .host
+            .commits_of(&self.worktree, HistoryRevision::Head, &self.path)?;
+        let mut rewrites = Vec::<&CommitSummary>::new();
+        if let Some(oid) = &self.commit {
+            if let Some(commit) = commits.iter().find(|commit| commit.oid == *oid) {
+                return Ok(ResolvedBasis::Ready(commit_basis(commit)));
+            }
+            // Git may have pruned a commit that no history has. Then only the
+            // text can tell where the change is.
+            let before = self
+                .host
+                .commits_of(
+                    &self.worktree,
+                    HistoryRevision::Object { oid: oid.clone() },
+                    &self.path,
+                )
+                .unwrap_or_default();
+            if let Some(commit) = before.iter().find(|commit| commit.oid == *oid) {
+                if may_be_past(&commits, commit) {
+                    return Ok(ResolvedBasis::Ready(commit_basis(commit)));
+                }
+                rewrites.extend(commits.iter().filter(|candidate| {
+                    candidate.author == commit.author && !before.contains(candidate)
+                }));
+                let mut namesakes = rewrites
+                    .iter()
+                    .filter(|candidate| candidate.subject == commit.subject);
+                if let (Some(rewrite), None) = (namesakes.next(), namesakes.next()) {
+                    return Ok(ResolvedBasis::Ready(commit_basis(rewrite)));
+                }
+            }
+        }
+        // Commits can share an author and a second without sharing a change.
+        for rewrite in rewrites.into_iter().take(MAX_REWRITES) {
+            if self.is_in(rewrite, self.current.as_deref())? {
+                return Ok(ResolvedBasis::Ready(commit_basis(rewrite)));
+            }
+        }
+        // What is on disk now says nothing of a change committed before.
+        let current = self.current.as_deref().filter(|_| self.uncommitted);
+        if let Some(last) = commits.first()
+            && self.is_in(last, current)?
+        {
+            return Ok(ResolvedBasis::Ready(commit_basis(last)));
+        }
+        Ok(ResolvedBasis::NoCommit)
+    }
+
+    /// Whether `commit` left the file as shown, or took it from what the rows
+    /// start from to its `current` text.
+    fn is_in(&self, commit: &CommitSummary, current: Option<&str>) -> Result<bool, String> {
+        let content = self.host.diff(
+            self.git.as_ref(),
+            &self.worktree,
+            &self.path,
+            &commit_basis(commit),
+            self.old_path.as_deref(),
+            &CancellationToken::new(),
+        )?;
+        // Git may store other line endings than the worktree has.
+        let is = |side: &DiffSide, text: Option<&str>| match (side, text) {
+            (DiffSide::Text { text: side, .. }, Some(text)) => side.lines().eq(text.lines()),
+            (DiffSide::Absent, None) => true,
+            _ => false,
+        };
+        let shown = &self.shown;
+        let [before, after] = [
+            (!shown.absent[0]).then_some(&*shown.before),
+            (!shown.absent[1]).then_some(&*shown.after),
+        ];
+        Ok(matches!(
+            &content,
+            DiffContent::Comparison { old, new, .. }
+                if old != new
+                    && (is(new, after) || current.is_some() && is(old, before) && is(new, current))
+        ))
+    }
+}
+
+/// Whether `commit`, which isn't in `page`, may be in the history after it: the
+/// page is full, and the commit is no newer than its last one.
+fn may_be_past(page: &[CommitSummary], commit: &CommitSummary) -> bool {
+    page.len() >= HISTORY_PAGE_SIZE as usize
+        && page
+            .last()
+            .is_some_and(|oldest| commit.committer.timestamp <= oldest.committer.timestamp)
 }
 
 fn resolved_branch_basis(
@@ -4511,6 +4564,7 @@ struct FileStatus {
     staged_old_path: Option<OldPath>,
     unstaged_old_path: Option<OldPath>,
     index_oid: Option<String>,
+    conflicted: bool,
 }
 
 impl FileStatus {
@@ -4549,6 +4603,7 @@ fn repository_files(files: &WorkingFiles, status: &StatusSnapshot) -> Vec<Reposi
                 let [staged, unstaged] = entry.conflict.map_or([b'U', b'U'], ConflictKind::code);
                 status.staged = Some(staged);
                 status.unstaged = Some(unstaged);
+                status.conflicted = true;
             }
         }
     }
@@ -4582,6 +4637,7 @@ fn repository_files(files: &WorkingFiles, status: &StatusSnapshot) -> Vec<Reposi
                 status: status.map(FileStatus::display_code),
                 directory: false,
                 index_oid: status.and_then(|status| status.index_oid.clone()),
+                conflicted: status.is_some_and(|status| status.conflicted),
             }
         })
         .collect()

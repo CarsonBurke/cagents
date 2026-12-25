@@ -555,6 +555,7 @@ impl RepositoryRuntime {
                     status: None,
                     directory: false,
                     index_oid: None,
+                    conflicted: false,
                 }
             }
             None => return Task::none(),

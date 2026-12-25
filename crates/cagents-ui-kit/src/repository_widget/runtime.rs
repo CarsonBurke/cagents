@@ -747,6 +747,7 @@ impl RepositoryRuntime {
             status: Some(" M".into()),
             directory: false,
             index_oid: None,
+            conflicted: false,
         }]);
         runtime.selected = runtime.file(&path).cloned();
         let identity = AsyncIdentity {
@@ -817,6 +818,7 @@ impl RepositoryRuntime {
                     status: Some(" M".into()),
                     directory: false,
                     index_oid: None,
+                    conflicted: false,
                 })
                 .collect(),
         );
@@ -893,6 +895,7 @@ impl RepositoryRuntime {
                     status: Some(" M".into()),
                     directory: false,
                     index_oid: None,
+                    conflicted: false,
                 })
                 .collect(),
         );
@@ -1355,7 +1358,7 @@ impl RepositoryRuntime {
         };
         let emptied = self.basis_resolution.is_none()
             && (!self.file_has_basis(&subject, &self.diff_basis)
-                || self.followed_commit_is_gone() && subject.changed());
+                || self.followed_commit_is_gone() && subject.holds_change());
         if !emptied {
             // The search for a commit doesn't depend on the file's status.
             if !self.diff_basis.is_immutable() {
@@ -1392,8 +1395,9 @@ impl RepositoryRuntime {
     /// other changes, on the line being read, or to the file without any.
     fn leave_emptied_comparison(&mut self, subject: &RepositoryFile) {
         self.departed = None;
-        // A commit that was undone may leave its change staged beside others.
-        let basis = if subject.unstaged && !subject.staged {
+        // A commit that was undone may leave its change staged beside others. The
+        // index has no version of a file in conflict to show.
+        let basis = if subject.conflicted || subject.unstaged && !subject.staged {
             DiffBasis::IndexToWorktree
         } else {
             DiffBasis::HeadToIndex
@@ -1421,6 +1425,7 @@ impl RepositoryRuntime {
             return;
         };
         let reviewed = self.reviewed_basis().clone();
+        let commit = self.commit_with_change(&basis);
         self.capture_native_viewport();
         self.diffs.retain(|(candidate, _)| *candidate != basis);
         let follows = self.hand_over_rows(&basis);
@@ -1433,6 +1438,7 @@ impl RepositoryRuntime {
             basis,
             reviewed,
             old_path,
+            commit,
             head: None,
             gone: false,
         });
@@ -1468,34 +1474,36 @@ impl RepositoryRuntime {
             search: Search::Running,
             head: self.list_head.clone().flatten(),
         });
-        let (host, git) = (self.host.clone(), Arc::clone(&self.git));
-        let shown_basis = previous.clone();
+        let search = ChangeSearch {
+            host: self.host.clone(),
+            git: Arc::clone(&self.git),
+            worktree: identity.worktree.clone(),
+            path: pathspec,
+            old_path,
+            shown,
+            current,
+            commit: self.commit_with_change(&previous),
+            uncommitted: !previous.is_immutable(),
+        };
         Some(cosmic::task::future(async move {
-            let worktree = identity.worktree.clone();
-            let result = tokio::task::spawn_blocking(move || -> Result<ResolvedBasis, String> {
-                if let DiffBasis::CommitToParent { oid, .. } = &shown_basis
-                    && let Some(basis) = standing_commit(&host, &worktree, &pathspec, oid)?
-                {
-                    return Ok(ResolvedBasis::Ready(basis));
-                }
-                committed_change(
-                    &host,
-                    git.as_ref(),
-                    &worktree,
-                    &pathspec,
-                    old_path.as_deref(),
-                    &shown,
-                    current.as_deref(),
-                )
-            })
-            .await
-            .unwrap_or_else(|error| Err(format!("basis worker failed: {error}")));
+            let result = tokio::task::spawn_blocking(move || search.run())
+                .await
+                .unwrap_or_else(|error| Err(format!("basis worker failed: {error}")));
             RepositoryAction::DiffBasisRefreshed {
                 identity,
                 previous,
                 result,
             }
         }))
+    }
+
+    /// The commit that `basis` is of, or that the change on screen was in
+    /// before it went to the comparison it is in now.
+    fn commit_with_change(&self, basis: &DiffBasis) -> Option<Oid> {
+        match basis {
+            DiffBasis::CommitToParent { oid, .. } => Some(oid.clone()),
+            _ => self.followed().and_then(|followed| followed.commit.clone()),
+        }
     }
 
     /// Takes the answer to [`Self::find_committed_change`].
@@ -1518,12 +1526,17 @@ impl RepositoryRuntime {
         // A followed commit is still what the pane compares while the file is
         // open to edit.
         let stays = self.shows_diff() || previous.is_immutable();
-        if result.is_err()
-            && stays
-            && let Some(departed) = &mut self.departed
-        {
+        if result.is_err() && stays {
             // That says nothing about the change, so its rows stay.
-            departed.search = Search::Failed;
+            if previous.is_immutable() {
+                // The next `HEAD` is searched, not this one with every list.
+                let head = self.departed.take().and_then(|departed| departed.head);
+                if let Some(followed) = &mut self.followed {
+                    followed.head = head;
+                }
+            } else if let Some(departed) = &mut self.departed {
+                departed.search = Search::Failed;
+            }
             return Task::none();
         }
         let Some(Departed { old_path, head, .. }) = self.departed.take() else {
@@ -1538,7 +1551,7 @@ impl RepositoryRuntime {
         };
         // Nothing holds the change now, but `HEAD` may only be passing by, as
         // in a rebase. The rows stay, and the next `HEAD` is searched too.
-        let gone = previous.is_immutable() && found.is_none() && !subject.changed();
+        let gone = previous.is_immutable() && found.is_none() && !subject.holds_change();
         if gone || found == Some(previous) {
             if let Some(followed) = &mut self.followed {
                 followed.head = head;
