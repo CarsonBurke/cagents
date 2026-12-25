@@ -106,6 +106,9 @@ raw-window-handle = "=0.6.2"
 wayland-client = { workspace = true, features = ["system"] }
 wayland-protocols = { version = "=0.32.13", features = ["client"] }
 wayland-server = { version = "=0.31.14", optional = true }
+# Asks systemd for the window's scope; the same zbus the Secret Service client
+# and libcosmic use.
+zbus = { workspace = true, features = ["blocking-api", "tokio"] }
 [target.'cfg(target_os = "macos")'.dependencies]
 # macOS has no XDG portal, so libcosmic's file dialogs use the native panels.
 libcosmic = { workspace = true, features = ["rfd"] }
