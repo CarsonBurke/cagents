@@ -267,8 +267,11 @@ impl Editor {
         if current {
             // The launch is what the reader asked for now; a palette or the
             // notices list left open would hide it.
-            self.quick_open = None;
+            let palette_closed = self.quick_open.take().is_some();
             tasks.push(self.close_notices());
+            if palette_closed {
+                tasks.push(self.resume_pending_files());
+            }
         }
         let focus = current && !self.modal_open();
         for (line, result) in opened {

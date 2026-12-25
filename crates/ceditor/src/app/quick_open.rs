@@ -774,10 +774,21 @@ impl Editor {
         palette.reveal()
     }
 
-    /// Dismisses the palette and gives the keyboard back to the file.
+    /// Dismisses the palette and gives the keyboard back to the file, once
+    /// anything that waited behind the palette has gone ahead.
     fn close_quick_open(&mut self) -> Task<Message> {
         self.quick_open = None;
-        self.focus_active_editor()
+        let resume = self.resume_pending_files();
+        Task::batch([resume, self.focus_active_editor()])
+    }
+
+    /// Closes the palette for a choice made in it, which is newer than a
+    /// step to a folder still waiting for its save and supersedes it.
+    fn leave_quick_open_for_choice(&mut self) {
+        self.quick_open = None;
+        for tab in &mut self.tabs {
+            tab.leaving_for_folder = None;
+        }
     }
 
     fn focus_quick_open(&self) -> Task<Message> {
@@ -908,23 +919,26 @@ impl Editor {
             let Some(line) = line.filter(|_| has_lines) else {
                 return Task::none();
             };
-            self.quick_open = None;
-            return self.go_to_line_here(card, line);
+            self.leave_quick_open_for_choice();
+            let go = self.go_to_line_here(card, line);
+            return Task::batch([go, self.resume_pending_files()]);
         }
         let Some(path) = path else {
             return Task::none();
         };
-        self.quick_open = None;
+        self.leave_quick_open_for_choice();
         let current = self
             .tab(card)
             .is_some_and(|tab| tab.runtime.selected_path() == Some(path.as_path()));
-        if current {
-            return match line {
+        let chosen = if current {
+            match line {
                 Some(line) => self.go_to_line_here(card, line),
                 None => self.focus_active_editor(),
-            };
-        }
-        self.request_file_at(card, path, line)
+            }
+        } else {
+            self.request_file_at(card, path, line)
+        };
+        Task::batch([chosen, self.resume_pending_files()])
     }
 
     /// Moves the caret in the file `card` shows to `target`, now or, while

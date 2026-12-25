@@ -10195,6 +10195,52 @@ fn back_to_the_folder_waits_for_the_file_to_be_saved() {
 }
 
 #[test]
+fn back_to_the_folder_goes_ahead_once_quick_open_closes() {
+    for close in [Message::CloseQuickOpen, Message::QuickOpen] {
+        let (_parent, _root, mut app, id) = edited_file_opened_from_its_folder();
+        let back = app.update(Message::Navigate(Direction::Back));
+        drop(app.update(Message::QuickOpen));
+        run_tasks(&mut app, back);
+        let tab = app.tab(id).unwrap();
+        assert!(!tab.runtime.blocks_navigation(), "the save landed");
+        assert_eq!(tab.runtime.selected_path(), Some(Path::new("a.txt")));
+        let closed = app.update(close);
+        run_tasks(&mut app, closed);
+        assert!(app.quick_open.is_none());
+        assert_eq!(app.tab(id).unwrap().runtime.selected_path(), None);
+    }
+}
+
+#[test]
+fn a_choice_in_quick_open_supersedes_a_step_back_to_the_folder() {
+    for (query, pick, shown) in [
+        (":1", None, "a.txt"),
+        ("", Some("a.txt"), "a.txt"),
+        ("", Some("b.txt"), "b.txt"),
+    ] {
+        let (_parent, _root, mut app, id) = edited_file_opened_from_its_folder();
+        let back = app.update(Message::Navigate(Direction::Back));
+        drop(app.update(Message::QuickOpen));
+        drop(app.update(Message::QuickOpenQueryChanged(query.into())));
+        run_tasks(&mut app, back);
+        let picked = app.update(Message::QuickOpenPick(pick.map(PathBuf::from)));
+        run_tasks(&mut app, picked);
+        assert!(app.quick_open.is_none());
+        let selected = |app: &Editor| {
+            let path = app.tab(id).unwrap().runtime.selected_path();
+            path.map(Path::to_path_buf)
+        };
+        assert_eq!(selected(&app), Some(shown.into()));
+        // Nor does a later save take the reader away.
+        paste(&mut app, id, "more ");
+        let save = app.save_now(id);
+        run_tasks(&mut app, save);
+        assert!(!app.tab(id).unwrap().runtime.is_dirty());
+        assert_eq!(selected(&app), Some(shown.into()));
+    }
+}
+
+#[test]
 fn back_to_the_folder_over_a_refused_save_keeps_the_file_and_the_step() {
     let (_parent, _root, mut app, id) = edited_file_opened_from_its_folder();
     refuse_saves(&mut app, id);
