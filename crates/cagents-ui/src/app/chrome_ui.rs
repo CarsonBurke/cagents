@@ -703,6 +703,12 @@ fn directory_label(path: &Path) -> Cow<'_, str> {
         .map_or_else(|| path.to_string_lossy(), std::ffi::OsStr::to_string_lossy)
 }
 
+/// Narrowest tab width that still shows a close control on hover for an
+/// unfocused tab: enough for the leading mark, a readable title prefix, and
+/// the compact close target without crowding out clicks to select the tab.
+/// The focused tab keeps its close control at every width.
+const COMPACT_HOVER_CLOSE_MIN_WIDTH: f32 = 84.0;
+
 fn command<'a>(
     icon: impl Into<widget::icon::Handle>,
     label: impl Into<crate::interaction::TipBody<'a>>,
@@ -3352,7 +3358,13 @@ impl Cagents {
             name
         })
         .class(crate::tab_strip::title_style())
-        .padding([0.0, space::XS])
+        // A compact tab relies on the outer container's horizontal inset so
+        // its title does not pay double padding beside the close target.
+        .padding(if compact {
+            [0.0, 0.0]
+        } else {
+            [0.0, space::XS]
+        })
         .width(Length::Fill)
         .height(Length::Fill)
         .on_press(Message::FocusCard(id));
@@ -3468,39 +3480,42 @@ impl Cagents {
                 None => switch.into(),
             });
         }
-        if (focused || self.chrome_ui.hovered_tab == Some(id))
-            && width >= crate::tab_strip::SHRUNK_TAB_WIDTH
+        if focused
+            || (self.chrome_ui.hovered_tab == Some(id) && width >= COMPACT_HOVER_CLOSE_MIN_WIDTH)
         {
-            children.push(command(
-                Icon::Close,
-                {
-                    let label = if self.is_workspace_slot(id) {
-                        Cow::Owned(format!("Remove {title} from workspace"))
-                    } else {
-                        chrome.map_or_else(
-                            || Cow::Owned(card_close_name(labels.type_label, title)),
-                            |chrome| Cow::Borrowed(chrome.close_name.as_str()),
+            let close_label: crate::interaction::TipBody<'_> = {
+                let label = if self.is_workspace_slot(id) {
+                    Cow::Owned(format!("Remove {title} from workspace"))
+                } else {
+                    chrome.map_or_else(
+                        || Cow::Owned(card_close_name(labels.type_label, title)),
+                        |chrome| Cow::Borrowed(chrome.close_name.as_str()),
+                    )
+                };
+                if focused {
+                    crate::interaction::RichTip::new(label.into_owned())
+                        .shortcut_maybe(
+                            self.shortcut_here(workspace_widget::GlobalShortcut::CloseFocusedCard),
                         )
-                    };
-                    if focused {
-                        crate::interaction::RichTip::new(label.into_owned())
-                            .shortcut_maybe(
-                                self.shortcut_here(
-                                    workspace_widget::GlobalShortcut::CloseFocusedCard,
-                                ),
-                            )
-                            .into()
-                    } else {
-                        crate::interaction::TipBody::from(label)
-                    }
-                },
-                chrome.map_or_else(
+                        .into()
+                } else {
+                    crate::interaction::TipBody::from(label)
+                }
+            };
+            let close = crate::ui_controls::icon_button(Icon::Close, close_label)
+                .on_press_maybe(
+                    self.close_control_enabled(id)
+                        .then(|| self.close_control_message(id)),
+                )
+                .id(chrome.map_or_else(
                     || card_control_id(id, "close"),
                     |chrome| chrome.close_id.clone(),
-                ),
-                self.close_control_enabled(id)
-                    .then(|| self.close_control_message(id)),
-            ));
+                ));
+            children.push(if compact {
+                close.compact().into()
+            } else {
+                close.into()
+            });
         }
         let tab = crate::tab_strip::middle_click_close(
             widget::container(

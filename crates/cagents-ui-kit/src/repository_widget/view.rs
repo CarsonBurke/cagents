@@ -993,6 +993,14 @@ pub(super) fn conflict_strip<'a>(
             ),
         ]);
     }
+    let mark_resolved_action = (!runtime.deleted_on_disk()
+        && runtime.selected_staging_selection(true).is_some())
+    .then_some(RepositoryAction::StageSelected { card, stage: true });
+    let mark_resolved_description = if runtime.is_dirty() {
+        "Save your edits before marking resolved"
+    } else {
+        "Stage the file as it is now"
+    };
     if conflicts.is_empty() {
         row.push(if runtime.is_dirty() {
             button::primary("Save")
@@ -1005,13 +1013,8 @@ pub(super) fn conflict_strip<'a>(
         } else {
             button::primary("Mark resolved")
                 .compact()
-                .description("Stage the file as it is now")
-                .on_press_maybe(
-                    // Staging a file that is gone would delete it.
-                    (!runtime.deleted_on_disk()
-                        && runtime.selected_staging_selection(true).is_some())
-                    .then_some(RepositoryAction::StageSelected { card, stage: true }),
-                )
+                .description(mark_resolved_description)
+                .on_press_maybe(mark_resolved_action)
                 .into()
         });
     } else {
@@ -1023,6 +1026,24 @@ pub(super) fn conflict_strip<'a>(
                 .on_press(RepositoryAction::NextChange { card })
                 .into(),
         ]));
+        if runtime.is_dirty() {
+            row.push(
+                button::secondary("Save")
+                    .compact()
+                    .on_press_maybe(runtime.can_save().then_some(RepositoryAction::Save {
+                        card,
+                        overwrite: false,
+                    }))
+                    .into(),
+            );
+        }
+        row.push(
+            button::secondary("Mark resolved")
+                .compact()
+                .description(mark_resolved_description)
+                .on_press_maybe(mark_resolved_action)
+                .into(),
+        );
     }
     Some(
         widget::container(

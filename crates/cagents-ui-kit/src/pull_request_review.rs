@@ -1157,7 +1157,7 @@ impl State {
         {
             return;
         }
-        let restores = !self.discussion.has_local_work();
+        let restores = self.discussion.can_restore_drafts();
         self.restore_drafts(snapshot.drafts.clone(), snapshot.drafts_version.clone());
         if restores {
             self.claim_drafts(&snapshot.viewer);
@@ -1211,6 +1211,13 @@ impl State {
         review.drafts = self.local_drafts();
         review.drafts_basis = self.draft_cache_basis();
         Some(review)
+    }
+
+    /// Whether enough of the review is loaded to write a cache snapshot.
+    fn has_cache_snapshot(&self) -> bool {
+        self.target.is_some()
+            && self.range.is_some()
+            && (self.context.is_some() || self.cached_viewer.is_some())
     }
 
     fn snapshot_without_drafts(&self) -> Option<cache::Snapshot> {
@@ -1281,15 +1288,29 @@ impl State {
         if self.discussion.has_receipt() || !(self.cache_dirty || self.drafts_dirty) {
             return ActionTask::none();
         }
-        let review_changed = std::mem::take(&mut self.cache_dirty);
-        self.drafts_dirty = false;
-        let saved = self.saved_review.take().filter(|_| !review_changed);
-        let (Some(store), Some(review)) = (
-            self.cache.clone(),
-            saved.or_else(|| self.snapshot_without_drafts().map(Arc::new)),
-        ) else {
+        let Some(store) = self.cache.clone() else {
+            self.cache_dirty = false;
+            self.drafts_dirty = false;
+            self.saved_review = None;
             return ActionTask::none();
         };
+        let review = self
+            .saved_review
+            .as_ref()
+            .filter(|_| !self.cache_dirty)
+            .cloned()
+            .or_else(|| self.snapshot_without_drafts().map(Arc::new));
+        let Some(review) = review else {
+            // Keep dirty flags until `Cached` or `Loaded` supplies the range
+            // and viewer needed to build a cache snapshot.
+            if !self.waits_for_draft() {
+                self.drop_unsaved_notice();
+            }
+            return ActionTask::none();
+        };
+        self.cache_dirty = false;
+        self.drafts_dirty = false;
+        self.saved_review = None;
         let write_order = cache::WriteOrder::capture();
         self.forget_discarded_draft();
         if let Some(version) = self.saves.withdraw().and_then(|save| save.drafts_version) {
@@ -2159,6 +2180,9 @@ impl State {
                 // The button leaves with what it answered.
                 self.effects
                     .push(Effect::ReturnKeyboard(self.open_composer()));
+                if !self.has_cache_snapshot() {
+                    return self.refresh();
+                }
                 ActionTask::none()
             }
             Action::BrowserFenced { generation, action } => {
@@ -2393,6 +2417,7 @@ impl State {
                         }
                         if self.load == LoadState::Loading {
                             self.load = LoadState::Failed(message);
+                            self.settle_unloaded_draft_notice();
                         } else {
                             self.read_error = Some(message);
                         }
@@ -3052,6 +3077,7 @@ impl State {
         }) {
             self.discussion = self.parked_discussions.swap_remove(index).1;
             self.discussion.restyle(self.syntax_theme);
+            self.cache_dirty |= self.discussion.has_unwritten_drafts();
         }
         self.target = Some(target);
         self.last_opened = Some(number);
@@ -3217,6 +3243,7 @@ impl State {
                 self.discussion_unread(TIMED_OUT);
                 if self.load == LoadState::Loading {
                     self.load = LoadState::Failed(TIMED_OUT.into());
+                    self.settle_unloaded_draft_notice();
                 } else {
                     self.read_error = Some(TIMED_OUT.into());
                 }
