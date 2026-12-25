@@ -2,7 +2,8 @@
 //! closing bracket produce with it.
 //!
 //! A document's indentation comes from its `.editorconfig` when that says,
-//! otherwise from its own lines, otherwise four spaces. The EditorConfig is
+//! otherwise from its own lines, otherwise four spaces; a Makefile's is tabs
+//! unless its `.editorconfig` says otherwise. The EditorConfig is
 //! read by the file worker alongside the file ([`read_editorconfig`]); the
 //! lines are read once, when an edit first needs them ([`Detector`]). Nothing
 //! here walks the whole buffer per keystroke.
@@ -261,6 +262,9 @@ pub struct Syntax {
     /// Whether the text is prose, whose brackets are no structure to
     /// indent by.
     pub prose: bool,
+    /// Whether the language gives a leading tab a meaning spaces don't have,
+    /// as Make does to the lines of a recipe.
+    pub needs_tabs: bool,
 }
 
 impl Syntax {
@@ -296,8 +300,12 @@ impl Syntax {
             },
             "sh" | "bash" | "zsh" | "fish" | "rb" | "ruby" | "yaml" | "yml" | "toml" | "r"
             | "pl" | "nim" | "ex" | "exs" | "cmake" | "nix" | "jl" | "dotenv" | "dockerfile"
-            | "makefile" | "mk" | "just" | "justfile" | "tf" | "hcl" | "ps1" | "graphql"
-            | "gitignore" | ".gitignore" | "conf" => hash,
+            | "just" | "justfile" | "tf" | "hcl" | "ps1" | "graphql" | "gitignore"
+            | ".gitignore" | "conf" => hash,
+            "makefile" | "gnumakefile" | "make" | "mak" | "mk" => Self {
+                needs_tabs: true,
+                ..hash
+            },
             "lua" | "sql" | "hs" | "elm" => Self {
                 line_comment: Some("--"),
                 single_quoted_strings: true,
