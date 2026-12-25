@@ -600,6 +600,113 @@ fn device_navigation_resolves_a_separate_primary_checkout() {
     assert_eq!(read(&linked), (expected, "checkout".into()));
 }
 
+/// Git calls a worktree prunable whenever it can't reach its `.git` file, so
+/// the device looks for the folder itself, and drops no record either way.
+#[test]
+fn device_navigation_says_a_worktree_folder_is_gone_only_when_it_is() {
+    let Some(_git_fixture) = crate::repository::isolated_git_test(concat!(
+        module_path!(),
+        "::device_navigation_says_a_worktree_folder_is_gone_only_when_it_is"
+    )) else {
+        return;
+    };
+    let fixture = crate::repository::retained_managed_fixture_directory();
+    let root = fixture.path().canonicalize().unwrap();
+    let main = root.join("main");
+    std::fs::create_dir(&main).unwrap();
+    git_output(&main, &["init", "-q", "-b", "main"]);
+    git_output(&main, &["config", "user.name", "Test"]);
+    git_output(&main, &["config", "user.email", "test@example.invalid"]);
+    git_output(&main, &["commit", "--allow-empty", "-m", "initial"]);
+    let add = |path: &str| {
+        let branch = path.replace(['/', '.'], "-");
+        let folder = root.join(path);
+        git_output(
+            &main,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                branch.trim_start_matches('-'),
+                folder.to_str().unwrap(),
+            ],
+        );
+        folder
+    };
+    let rows = || {
+        let Reply::ProjectNavigation(result) = execute(Operation::ProjectNavigation {
+            repository: main.clone(),
+            kind: crate::model::ProjectKind::Git,
+        })
+        .unwrap() else {
+            panic!("expected navigation reply");
+        };
+        result.worktrees
+    };
+    let gone = |path: &std::path::Path| {
+        let rows = rows();
+        let row = rows.iter().find(|row| row.path == path);
+        row.expect("Git's record is kept").folder_gone()
+    };
+
+    // Beside others, as the project's only one, and with `.worktrees` itself.
+    let report = add("main/.worktrees/report");
+    let notes = add("main/.worktrees/notes");
+    assert!(rows().iter().all(|row| row.prunable_reason.is_none()));
+    std::fs::remove_dir_all(&report).unwrap();
+    assert!(gone(&report));
+    assert!(!gone(&notes));
+    std::fs::remove_dir_all(&notes).unwrap();
+    assert!(gone(&notes));
+    std::fs::remove_dir(main.join(".worktrees")).unwrap();
+    assert!(gone(&report) && gone(&notes));
+    let branch = rows()
+        .into_iter()
+        .find(|row| row.path == report)
+        .and_then(|row| row.branch);
+    assert_eq!(branch.as_deref(), Some("refs/heads/main--worktrees-report"));
+
+    // Beside the project, where the folder above holds the project too.
+    let sibling = add("sibling");
+    std::fs::remove_dir_all(&sibling).unwrap();
+    assert!(gone(&sibling));
+
+    // A folder that is there without its `.git` file is Git's to explain.
+    let broken = add("main/.worktrees/broken");
+    std::fs::remove_file(broken.join(".git")).unwrap();
+    assert!(!gone(&broken));
+    assert!(
+        rows()
+            .iter()
+            .any(|row| { row.path == broken && row.prunable_reason.is_some() })
+    );
+
+    // A disk that isn't mounted: its folder is empty, then missing, then back.
+    let disk = root.join("disk");
+    let away = root.join("away");
+    std::fs::create_dir(&disk).unwrap();
+    let portable = add("disk/portable");
+    std::fs::rename(&disk, &away).unwrap();
+    std::fs::create_dir(&disk).unwrap();
+    assert!(!gone(&portable));
+    std::fs::remove_dir(&disk).unwrap();
+    assert!(!gone(&portable));
+    std::fs::rename(&away, &disk).unwrap();
+    assert!(!gone(&portable));
+    std::fs::write(disk.join("other"), "still mounted").unwrap();
+    std::fs::remove_dir_all(&portable).unwrap();
+    assert!(gone(&portable));
+
+    // A locked one may be on such a disk, whatever is beside it.
+    let locked = add("main/.worktrees/locked");
+    git_output(&main, &["worktree", "lock", locked.to_str().unwrap()]);
+    std::fs::remove_dir_all(&locked).unwrap();
+    assert!(!gone(&locked));
+
+    assert!(!rows()[0].folder_gone());
+}
+
 #[test]
 fn remote_editor_never_saves_a_truncated_prefix_of_an_oversized_file() {
     let directory = tempfile::tempdir().unwrap();

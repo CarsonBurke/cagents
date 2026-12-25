@@ -1589,6 +1589,132 @@ fn picking_a_linked_checkout_does_not_replace_a_known_primary() {
 }
 
 #[test]
+fn a_worktree_whose_folder_the_device_found_gone_offers_recreate() {
+    const CHILD: &str = "CAGENTS_TEST_DEVICE_FOLDER_GONE";
+    const TEST: &str =
+        "app::device_ui::tests::a_worktree_whose_folder_the_device_found_gone_offers_recreate";
+    if std::env::var_os(CHILD).is_none() {
+        let root = tempfile::tempdir().unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", TEST, "--nocapture"])
+            .env(CHILD, "1")
+            .env("XDG_CONFIG_HOME", root.path().join("config"))
+            .env("XDG_DATA_HOME", root.path().join("data"))
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+        return;
+    }
+    crate::device::save(crate::device::Device {
+        name: "folder-gone-test".into(),
+        host: "build-host".into(),
+        executable: "cagents".into(),
+    })
+    .unwrap();
+    crate::device::select(Some("folder-gone-test")).unwrap();
+    let mut app = super::super::tests::context_inspector_test_app(false);
+    let main = PathBuf::from("/srv/device-only/demo");
+    let linked = main.join(".worktrees/reporting");
+    let project_id = ProjectId::new();
+    *app.sidebar_model.projects = vec![SidebarProject::new(
+        project_id,
+        RepositoryId(project_id.as_uuid()),
+        "demo".into(),
+        main.join(".git"),
+        Vec::new(),
+        Vec::new(),
+    )];
+    let channel = crate::model::ChannelId::new();
+    Arc::make_mut(&mut app.durable)
+        .channels
+        .push(crate::model::ProjectChannel {
+            title_source: crate::model::ChannelTitleSource::Manual,
+            id: channel,
+            project_id,
+            title: "Reporting".into(),
+            ordinal: 1,
+            shared: true,
+            cards: Vec::new(),
+            focused: None,
+            checkout: Some(linked.clone()),
+        });
+    let row = |path: &Path, branch: &str| crate::device_service::NavigationWorktree {
+        path: path.to_path_buf(),
+        branch: Some(format!("refs/heads/{branch}")),
+        ..Default::default()
+    };
+    let load = |app: &mut Cagents, generation, reporting| {
+        app.repository_load
+            .generations
+            .insert(project_id, generation);
+        drop(app.device_project_loaded(
+            project_id,
+            generation,
+            Ok(crate::device_service::Navigation {
+                repository: main.join(".git"),
+                worktrees: vec![row(&main, "main"), reporting],
+            }),
+        ));
+    };
+    let shown = |app: &Cagents| {
+        app.sidebar_model
+            .project(project_id)
+            .unwrap()
+            .worktrees
+            .iter()
+            .map(|worktree| worktree.path.clone())
+            .collect::<Vec<_>>()
+    };
+
+    // Git's word alone, all an older device has, doesn't say that the folder
+    // is gone.
+    let mut unsure = row(&linked, "feat/reporting");
+    unsure.prunable_reason = Some("gitdir file points to non-existent location".into());
+    load(&mut app, 1, unsure);
+    assert_eq!(shown(&app), [main.clone(), linked.clone()]);
+    assert_eq!(app.missing_checkout(channel), None);
+
+    // The device looked. This window never saw the branch the worktree was
+    // on last, which Git's record names.
+    let mut gone = row(&linked, "feat/charts");
+    gone.mark_folder_gone();
+    load(&mut app, 2, gone);
+    assert_eq!(shown(&app), [main.clone()]);
+    let missing = app.missing_checkout(channel).expect("missing");
+    assert!(missing.recreatable());
+    assert_eq!(missing.branch.as_deref(), Some("feat/charts"));
+    assert!(
+        app.durable.channels.iter().any(|kept| kept.id == channel),
+        "the channel stays"
+    );
+    drop(app.update(Message::MissingCheckout(
+        channel_ui::missing_checkout::Action::Recreate(channel),
+    )));
+    assert_eq!(
+        app.device_ui.pending,
+        Some(Operation::Git {
+            root: main.clone(),
+            operation: GitOperation::RecreateWorktree {
+                repository: main.join(".git"),
+                path: linked.clone(),
+                branch: Some("feat/charts".into()),
+            },
+        })
+    );
+
+    // Its folder is back, by whatever means.
+    load(&mut app, 3, row(&linked, "feat/charts"));
+    assert_eq!(shown(&app), [main, linked]);
+    assert_eq!(app.missing_checkout(channel), None);
+}
+
+#[test]
 fn opening_a_project_replaces_the_previous_directory_listing_even_on_failure() {
     for succeeds in [true, false] {
         let mut app = loaded_file();

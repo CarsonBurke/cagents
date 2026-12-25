@@ -1169,8 +1169,14 @@ impl Cagents {
                 crate::workspace_model::repository_display_name(&project.repository, Some(primary))
             })
             .filter(|name| name != &project.name);
-        let records = navigation
+        // A worktree whose folder the device found gone is as removed as one
+        // Git no longer lists, and its channel offers to recreate it. The
+        // record Git keeps says which branch it was on.
+        let (gone, listed) = navigation
             .worktrees
+            .into_iter()
+            .partition::<Vec<_>, _>(crate::device_service::NavigationWorktree::folder_gone);
+        let records = listed
             .into_iter()
             // A non-bare main row still naming the common directory means
             // Git had no checkout location to report. Keep its place in
@@ -1259,6 +1265,14 @@ impl Cagents {
         // The branch each worktree is on, for its channel's Recreate once it
         // is removed: the device's Git records, not this computer's, say.
         self.remember_worktree_branches(project_id);
+        for row in gone {
+            if let Some(branch) = row.branch {
+                let branch = branch.strip_prefix("refs/heads/").unwrap_or(&branch);
+                self.channel_ui
+                    .known_branches
+                    .insert(row.path, branch.to_owned());
+            }
+        }
         let github = self.device_checkouts_listed(project_id, records, asked);
         if unread {
             self.device_ui.statuses.wake(project_id);
