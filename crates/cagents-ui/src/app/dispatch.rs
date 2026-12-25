@@ -2710,6 +2710,7 @@ impl Cagents {
                             .push(SidebarWorktree::from_repository(&worktree, None));
                     }
                 }
+                self.sync_worktree_operation_rows();
                 // The new row, its channel and that channel's first pane
                 // are projected after this update.
                 let terminal = if self.workspace_write_held() {

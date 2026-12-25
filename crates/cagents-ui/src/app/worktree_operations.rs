@@ -27,6 +27,9 @@ pub(super) struct ActiveWorktreeOperation {
     finished: bool,
     detail: String,
     created_worktree: Option<(PathBuf, i64)>,
+    /// The checkout has listed the worktree. Missing from a later listing, it
+    /// was removed, which isn't the same as not being listed yet.
+    listed: bool,
     /// The name the worktree's sidebar row will have, known from the request.
     label: String,
     /// The journal's verdict once the operation has finished.
@@ -154,10 +157,7 @@ impl ActiveWorktreeOperation {
     /// rolled back. Everything else - a creation still running, one that
     /// failed in this session, or a journal entry that could not be settled
     /// - is shown until it resolves or is dismissed.
-    fn row(
-        &self,
-        worktrees: &[crate::sidebar::SidebarWorktree],
-    ) -> Option<(WorktreeOperationPhase, String)> {
+    fn row(&self) -> Option<(WorktreeOperationPhase, String)> {
         if !self.finished {
             let detail = if self.lost {
                 self.detail.clone()
@@ -169,17 +169,12 @@ impl ActiveWorktreeOperation {
             return Some((WorktreeOperationPhase::Working, detail));
         }
         match self.state {
-            Some(WorktreeOperationState::Created) => {
-                let listed = self.created_worktree.as_ref().is_some_and(|(path, _)| {
-                    worktrees.iter().any(|worktree| worktree.path == *path)
-                });
-                (!self.restored && !listed).then(|| {
-                    (
-                        WorktreeOperationPhase::Working,
-                        "Created; waiting for the checkout to list it".to_owned(),
-                    )
-                })
-            }
+            Some(WorktreeOperationState::Created) => (!self.restored && !self.listed).then(|| {
+                (
+                    WorktreeOperationPhase::Working,
+                    "Created; waiting for the checkout to list it".to_owned(),
+                )
+            }),
             Some(WorktreeOperationState::NotCreated) if self.restored => None,
             _ => Some((WorktreeOperationPhase::Failed, self.detail.clone())),
         }
@@ -323,6 +318,7 @@ impl Cagents {
                 detail: "Starting".into(),
                 completed_elapsed: None,
                 restored: false,
+                listed: false,
                 created_worktree: None,
                 state: None,
                 draft,
@@ -674,6 +670,7 @@ impl Cagents {
                             finished: true,
                             completed_elapsed: None,
                             restored: true,
+                            listed: false,
                             detail: report.detail,
                             state: Some(report.state),
                             draft: None,
@@ -720,12 +717,27 @@ impl Cagents {
     }
     pub(super) fn sync_worktree_operation_rows(&mut self) {
         for project in &mut self.sidebar_model.projects {
+            for operation in self
+                .worktree_operations
+                .values_mut()
+                .filter(|operation| operation.project == project.id)
+            {
+                operation.listed |= operation
+                    .created_worktree
+                    .as_ref()
+                    .is_some_and(|(path, _)| {
+                        project
+                            .worktrees
+                            .iter()
+                            .any(|worktree| worktree.path == *path)
+                    });
+            }
             let mut rows: Vec<_> = self
                 .worktree_operations
                 .iter()
                 .filter(|(_, operation)| operation.project == project.id)
                 .filter_map(|(&id, operation)| {
-                    let (phase, detail) = operation.row(&project.worktrees)?;
+                    let (phase, detail) = operation.row()?;
                     Some(WorktreeOperationRow {
                         id,
                         label: operation.label.clone(),
@@ -820,6 +832,49 @@ fn unowned_operation_notice(report: &WorktreeOperationReport) -> String {
 mod tests {
     use super::*;
 
+    fn app_with_repo() -> (Cagents, ProjectId) {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let project = ProjectId::new();
+        app.sidebar_model
+            .projects
+            .push(crate::sidebar::SidebarProject::new(
+                project,
+                RepositoryId::new(),
+                "repo".into(),
+                "/repo".into(),
+                Vec::new(),
+                Vec::new(),
+            ));
+        (app, project)
+    }
+
+    /// A creation this session finished, which made the worktree at `path`.
+    fn created(project: ProjectId, path: &str) -> ActiveWorktreeOperation {
+        ActiveWorktreeOperation {
+            project,
+            created_worktree: Some((PathBuf::from(path), 1)),
+            generation: 1,
+            request: None,
+            token: None,
+            receiver: None,
+            stage: Some(WorktreeProgressStage::Finished),
+            started: Instant::now(),
+            termination_requested: false,
+            finished: true,
+            detail: "created".into(),
+            completed_elapsed: None,
+            restored: false,
+            listed: false,
+            label: path.into(),
+            state: Some(WorktreeOperationState::Created),
+            draft: None,
+            lost: false,
+            losses: 0,
+            taken_on: false,
+            elsewhere: false,
+        }
+    }
+
     /// A leftover creation whose project has gone is reported in words, not
     /// by its journal ID and Debug-printed state.
     #[test]
@@ -904,6 +959,7 @@ mod tests {
                     detail: "accepted".into(),
                     completed_elapsed: None,
                     restored: false,
+                    listed: false,
                     label: "review".into(),
                     state: None,
                     draft: None,
@@ -951,46 +1007,13 @@ mod tests {
     /// must not be left waiting for it (#245).
     #[test]
     fn deleting_a_created_worktree_forgets_its_creation() {
-        let mut app = crate::app::tests::context_inspector_test_app(false);
-        let project = ProjectId::new();
-        app.sidebar_model
-            .projects
-            .push(crate::sidebar::SidebarProject::new(
-                project,
-                RepositoryId::new(),
-                "repo".into(),
-                "/repo".into(),
-                Vec::new(),
-                Vec::new(),
-            ));
-        let created = |path: &str| ActiveWorktreeOperation {
-            project,
-            created_worktree: Some((PathBuf::from(path), 1)),
-            generation: 1,
-            request: None,
-            token: None,
-            receiver: None,
-            stage: Some(WorktreeProgressStage::Finished),
-            started: Instant::now(),
-            termination_requested: false,
-            finished: true,
-            detail: "created".into(),
-            completed_elapsed: None,
-            restored: false,
-            label: path.into(),
-            state: Some(WorktreeOperationState::Created),
-            draft: None,
-            lost: false,
-            losses: 0,
-            taken_on: false,
-            elsewhere: false,
-        };
+        let (mut app, project) = app_with_repo();
         let deleted = OperationId::new();
         let other = OperationId::new();
         app.worktree_operations
-            .insert(deleted, created("/repo/worktrees/deleted"));
+            .insert(deleted, created(project, "/repo/worktrees/deleted"));
         app.worktree_operations
-            .insert(other, created("/repo/worktrees/other"));
+            .insert(other, created(project, "/repo/worktrees/other"));
         app.sync_worktree_operation_rows();
         assert_eq!(app.sidebar_model.projects[0].operations.len(), 2);
 
@@ -1005,6 +1028,42 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![other]
         );
+    }
+
+    /// The checkout listed it once, so its absence later says it was removed
+    /// elsewhere: nothing would ever list it again.
+    #[test]
+    fn a_created_worktree_removed_elsewhere_leaves_no_waiting_row() {
+        let (mut app, project) = app_with_repo();
+        let worktree = crate::repository::WorktreeRecord {
+            id: crate::model::WorktreeId::new(),
+            path: "/repo/worktrees/topic".into(),
+            created_at_unix_ms: None,
+            head_oid: None,
+            branch: Some("refs/heads/topic".into()),
+            detached: false,
+            bare: false,
+            lock: crate::repository::WorktreeLock::default(),
+            prunable_reason: None,
+        };
+        let id = OperationId::new();
+        app.worktree_operations
+            .insert(id, created(project, "/repo/worktrees/topic"));
+        app.sync_worktree_operation_rows();
+        assert_eq!(app.sidebar_model.projects[0].operations.len(), 1);
+
+        // The window shows what it created without waiting for a listing.
+        drop(app.update(Message::WorktreeCreated {
+            project_id: project,
+            repository: "/repo".into(),
+            worktree,
+            warnings: Vec::new(),
+        }));
+        assert!(app.sidebar_model.projects[0].operations.is_empty());
+
+        app.sidebar_model.projects[0].worktrees.clear();
+        app.sync_worktree_operation_rows();
+        assert!(app.sidebar_model.projects[0].operations.is_empty());
     }
 
     #[test]
