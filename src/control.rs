@@ -46,7 +46,7 @@ pub(crate) mod invocation;
 mod launch;
 mod named_client;
 mod takeover;
-pub use takeover::{Pauses, Redial, TAKEOVER, Unserved, daemon_returns, takeover_time};
+pub use takeover::{Pauses, Redial, TAKEOVER, daemon_returns, takeover_time};
 pub mod transcript_output;
 
 #[cfg(test)]

@@ -16,7 +16,7 @@
 use crate::{
     agent_execution::{AUTHORITY_ENV, Authority},
     chat::{Schedule, ScheduledJob, Wakeup, local_time},
-    control::{ControlClient, ControlError, Unserved},
+    control::{ControlClient, ControlError},
     terminal_ipc::named::{AgentSchedule, Operation as _},
 };
 use serde::{Deserialize, Serialize};
@@ -459,8 +459,7 @@ fn call(request: Request) -> Result<Outcome, String> {
         .map_err(|error| format!("cagents could not be reached: {error}"))?;
     // The daemon may be replaced under the chat, which goes on.
     let mut client =
-        ControlClient::connect_through_takeover(&socket, Unserved::MayReturn, Some(deadline))
-            .map_err(unreachable)?;
+        ControlClient::connect_through_takeover(&socket, Some(deadline)).map_err(unreachable)?;
     if !client.supports(AgentSchedule::CAPABILITY) {
         return Err("The cagents serving this chat can't schedule; update cagents.".into());
     }

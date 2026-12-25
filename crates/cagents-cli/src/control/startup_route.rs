@@ -67,6 +67,16 @@ pub(super) fn run_absent(arguments: Vec<OsString>) {
     );
 }
 
+/// Runs the public command `arguments`, which may start no daemon, where there
+/// is none and nobody is bringing one: it says so at once.
+pub(super) fn run_unserved(arguments: Vec<OsString>) {
+    let began = Instant::now();
+    let result = run_from_with_staged_lookup(arguments, |_, _| Ok(None));
+    assert_eq!(result, ExitCode::FAILURE);
+    let took = began.elapsed();
+    assert!(took < Duration::from_secs(1), "waited {took:?} for nobody");
+}
+
 /// Asserts the JSON errors in `stderr` that report an absent daemon name
 /// `expected`, in order. A readiness route's must be the update's refusal:
 /// it tried to start the daemon rather than failing some other way.
