@@ -60,6 +60,18 @@ impl Drop for Entry {
     }
 }
 
+/// The forge of a checkout on the window's device, and the name of that
+/// device's GitHub budget here.
+pub type DeviceForge = (Arc<dyn GitHubReviewApi>, String);
+
+/// Where a device window reads.
+struct OnDevice {
+    /// The checkout there whose gh reads each repository.
+    checkouts: HashMap<GitHubRepoKey, PathBuf>,
+    /// Asks the gh in a checkout there.
+    forge: fn(PathBuf) -> DeviceForge,
+}
+
 #[derive(Default)]
 pub struct Monitor {
     entries: HashMap<GitHubRepoKey, Entry>,
@@ -77,26 +89,31 @@ pub struct Monitor {
     /// Advances whenever [`Monitor::snapshots`] would yield something else.
     revision: u64,
     watched: HashMap<GitHubRepoKey, Instant>,
-    /// In a device window, the checkout there whose gh reads each repository.
-    /// `None` reads with this computer's gh.
-    checkouts: Option<HashMap<GitHubRepoKey, PathBuf>>,
+    /// In a device window, where that device reads. `None` reads with this
+    /// computer's gh.
+    on_device: Option<OnDevice>,
 }
 
 impl Monitor {
-    /// Reads each repository with the gh of the window's device, in its
-    /// checkout there. One with no checkout isn't read, and keeps what was
-    /// last found.
-    pub fn read_on_device(&mut self, checkouts: HashMap<GitHubRepoKey, PathBuf>) {
-        self.checkouts = Some(checkouts);
+    /// Reads each repository with the gh of the window's device, which `forge`
+    /// asks in its checkout there. One with no checkout isn't read, and keeps
+    /// what was last found.
+    pub fn read_on_device(
+        &mut self,
+        checkouts: HashMap<GitHubRepoKey, PathBuf>,
+        forge: fn(PathBuf) -> DeviceForge,
+    ) {
+        self.on_device = Some(OnDevice { checkouts, forge });
     }
 
     /// Where `repository` is read: `Some(None)` is this computer's gh, and
     /// `None` nowhere for now.
     fn reader(&self, repository: &GitHubRepoKey) -> Option<Option<&Path>> {
-        let Some(checkouts) = &self.checkouts else {
+        let Some(device) = &self.on_device else {
             return Some(None);
         };
-        checkouts
+        device
+            .checkouts
             .iter()
             .find(|(key, _)| key.same_repository(repository))
             .map(|(_, checkout)| Some(checkout.as_path()))
@@ -445,7 +462,10 @@ impl Monitor {
         if !state.admit(now) {
             return iced::Task::none();
         }
-        let checkout = state.reader(&repository).flatten().map(Path::to_path_buf);
+        let device = state.on_device.as_ref().and_then(|device| {
+            let checkout = state.reader(&repository).flatten()?;
+            Some((device.forge, checkout.to_path_buf()))
+        });
         let entry = state.entries.get_mut(&repository).expect("selected entry");
         let generation = entry.generation;
         let cancellation = entry.cancellation.clone();
@@ -459,17 +479,11 @@ impl Monitor {
                             crate::notifications::review::report_monitor(application, update)
                         })
                     };
-                    let Some(checkout) = checkout else {
+                    let Some((forge, checkout)) = device else {
                         return shared::poll_observing(&target, &cancellation, report);
                     };
-                    let device = cagents_source_control::DeviceReview::new(checkout);
-                    shared::poll_through_observing(
-                        &device,
-                        device.scope(),
-                        &target,
-                        &cancellation,
-                        report,
-                    )
+                    let (api, scope) = forge(checkout);
+                    shared::poll_through_observing(&*api, &scope, &target, &cancellation, report)
                 })
                 .await
                 .map_err(|error| error.to_string())
@@ -592,19 +606,22 @@ mod tests {
     /// that can't be asked is neither asked nor forgotten.
     #[test]
     fn a_device_window_reads_only_where_the_device_has_a_checkout() {
+        fn forge(_: PathBuf) -> DeviceForge {
+            unreachable!("no read runs here")
+        }
         let mut monitor = Monitor::default();
         assert_eq!(monitor.reader(&repository()), Some(None));
 
         let named = GitHubRepoKey::new("github.com", None, "O", "R").unwrap();
         let checkouts = HashMap::from([(named, PathBuf::from("/srv/demo"))]);
-        monitor.read_on_device(checkouts.clone());
+        monitor.read_on_device(checkouts.clone(), forge);
         assert_eq!(
             monitor.reader(&repository()),
             Some(Some(Path::new("/srv/demo")))
         );
         load(&mut monitor, Ok(result("viewer", &[51], 1)));
 
-        monitor.read_on_device(HashMap::new());
+        monitor.read_on_device(HashMap::new(), forge);
         monitor.make_due_for_test();
         drop(monitor.update(Action::Tick, [repository()]));
         assert!(monitor.busy.is_none(), "nothing is asked");
@@ -612,7 +629,7 @@ mod tests {
         assert!(snapshot.requested.contains_key(&51));
         assert!(snapshot.error.is_none());
 
-        monitor.read_on_device(checkouts);
+        monitor.read_on_device(checkouts, forge);
         drop(monitor.update(Action::Tick, [repository()]));
         assert!(monitor.busy.is_some(), "asked again once it can be");
     }

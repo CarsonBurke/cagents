@@ -453,7 +453,13 @@ impl Cagents {
             } else {
                 self.device_review_checkouts()
             };
-            self.refresh_ui.review_requests.read_on_device(checkouts);
+            self.refresh_ui
+                .review_requests
+                .read_on_device(checkouts, |checkout| {
+                    let review = cagents_source_control::DeviceReview::new(checkout);
+                    let scope = review.scope().to_owned();
+                    (Arc::new(review), scope)
+                });
         }
         let revision = self.refresh_ui.review_requests.revision();
         let task = self
