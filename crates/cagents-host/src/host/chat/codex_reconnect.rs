@@ -170,6 +170,7 @@ pub(in crate::host) fn reopen_parked(
             registry,
             agent.id,
             Some((parked, pane.cloned())),
+            false,
             OPENING_SAVED,
         )?;
         return super::resolve_upgrade(host, source).map(Some);
@@ -237,7 +238,49 @@ pub(in crate::host) fn restore(
     };
     let starts = agent_execution::start_gate(host, agent.id);
     let _starting = starts.lock().unwrap_or_else(|p| p.into_inner());
-    restore_managed(host, source, registry, agent.id, None, patience)
+    restore_managed(host, source, registry, agent.id, None, false, patience)
+}
+
+/// Resume a finished run's conversation for a start from its saved transcript,
+/// under the agent that still holds it. The daemon that ran it is gone, so the
+/// agent moves to the new provider only once that has opened the thread.
+/// `None` leaves the start to the ordinary path.
+pub(super) fn resume_finished_run(
+    host: &SharedHost,
+    client: ClientId,
+    reader: &Session,
+) -> Result<Option<Session>, ProtocolError> {
+    if !reader.owns_codex_listener() {
+        return Ok(None);
+    }
+    let Some((registry, agent)) = binding(host, reader.id)? else {
+        return Ok(None);
+    };
+    // A managed prompt or resume already holds this gate.
+    let gate = (client != agent_execution::EXECUTION_CLIENT)
+        .then(|| agent_execution::start_gate(host, agent.id));
+    let _start = gate
+        .as_ref()
+        .map(|gate| gate.lock().unwrap_or_else(|p| p.into_inner()));
+    let finished = registry
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .finished_run_source(reader)
+        .map_err(retryable_unavailable)?;
+    let Some(finished) = finished.filter(|finished| finished.proof != reader.proof) else {
+        return Ok(None);
+    };
+    validate_proof(reader.proof.as_ref(), host.proof())?;
+    restore_managed(
+        host,
+        &finished,
+        registry,
+        agent.id,
+        None,
+        true,
+        OPENING_SAVED,
+    )?;
+    super::resolve_upgrade(host, &finished).map(Some)
 }
 
 /// [`restore`] for a prompt or a resume that waits for the conversation and
@@ -248,15 +291,18 @@ pub(in crate::host) fn restore_under_start_gate(
     registry: SharedRegistry,
     agent: AgentId,
 ) -> Result<bool, ProtocolError> {
-    restore_managed(host, source, registry, agent, None, OPENING_SAVED)
+    restore_managed(host, source, registry, agent, None, false, OPENING_SAVED)
 }
 
+/// `over_transcript` has the provider replace the saved transcript this daemon
+/// may show of the conversation. Anything else leaves that standing.
 fn restore_managed(
     host: &SharedHost,
     source: &Session,
     registry: SharedRegistry,
     agent: AgentId,
     parked: Option<(CodexParkedProof, Option<PaneResumeOrigin>)>,
+    over_transcript: bool,
     patience: Duration,
 ) -> Result<bool, ProtocolError> {
     let gate = agent_execution::agent_gate(host, agent);
@@ -270,7 +316,11 @@ fn restore_managed(
     // waited. Its exact alias is checked by resolve_upgrade.
     let proof = {
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
-        if state.chats.contains_key(&source.id) {
+        if state
+            .chats
+            .get(&source.id)
+            .is_some_and(|record| !(over_transcript && record.handle().is_read_only_history()))
+        {
             return Ok(true);
         }
         state.proof().clone()

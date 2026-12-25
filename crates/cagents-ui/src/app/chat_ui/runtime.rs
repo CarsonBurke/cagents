@@ -2783,7 +2783,6 @@ impl Runtime {
             self.session.native_continuity,
             chat::NativeContinuity::ReconnectOnly
         ) && self.session.terminal.is_none()
-            && self.session.owned_codex_listener.is_none()
             && self
                 .session
                 .proof
