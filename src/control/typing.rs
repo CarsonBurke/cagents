@@ -10,7 +10,7 @@ use uuid::Uuid;
 
 use super::{ControlClient, ControlError, RequestDeadline, unexpected_response};
 use crate::{
-    model::TerminalId,
+    model::{HostIncarnation, TerminalId},
     terminal::typing::{Known, NumberedInput, TypedInput, Typing, TypingReply},
     terminal_ipc::{ClientRequest, ServerResponse, capabilities::Capability},
 };
@@ -21,7 +21,8 @@ use crate::{
 const NUMBER: u64 = 2;
 
 /// How long a command waits until the program has its text. One that reads
-/// nothing for now can take any time, and gets it later.
+/// nothing for now can take any time, and gets it later if the daemon that
+/// has it is still there.
 const ARRIVAL: Duration = Duration::from_secs(2);
 const LOOK_AGAIN: Duration = Duration::from_millis(10);
 
@@ -33,8 +34,8 @@ pub struct TypedOnce {
     bytes: Vec<u8>,
     /// What the terminal ran when this met it, for which alone it is meant.
     execution: Option<Uuid>,
-    /// The program may have it.
-    sent: bool,
+    /// The last daemon that may have typed it, or has it on its way.
+    sent: Option<HostIncarnation>,
 }
 
 /// What a daemon's record says of it.
@@ -53,14 +54,14 @@ impl TypedOnce {
             writer: Uuid::new_v4(),
             bytes,
             execution: None,
-            sent: false,
+            sent: None,
         }
     }
 
     /// What `error` means once nothing is sent again after it: whoever typed
     /// this has to know if it may have arrived.
     pub fn given_up(&self, error: ControlError) -> ControlError {
-        if self.sent && !matches!(error, ControlError::Unacknowledged(_)) {
+        if self.sent.is_some() && !matches!(error, ControlError::Unacknowledged(_)) {
             return ControlError::Unacknowledged(Box::new(error));
         }
         error
@@ -115,13 +116,16 @@ impl ControlClient {
 
     fn type_recorded(&mut self, typed: &mut TypedOnce) -> Result<(), ControlError> {
         let met = self.meet(typed)?;
-        if typed.sent {
+        if let Some(daemon) = &typed.sent {
             match Fate::by(met.known) {
                 Fate::Settled => return Ok(()),
                 Fate::Unknown => return Err(unknown()),
-                Fate::Open => {}
+                // It is still on its way there.
+                Fate::Open if *daemon == self.run.proof.host_incarnation => {}
+                Fate::Open => typed.sent = None,
             }
         }
+        let before = typed.sent.clone();
         let input = NumberedInput {
             number: NUMBER,
             after: 0,
@@ -135,7 +139,7 @@ impl ControlClient {
                 .and_then(answered)
         })?;
         if !reply.taken {
-            typed.sent = false;
+            typed.sent = before;
             return Err(ControlError::NotSent(Box::new(
                 ControlError::UnexpectedResponse {
                     expected: "the terminal to take what was typed",
@@ -170,7 +174,11 @@ impl ControlClient {
     /// each connection before it takes anything.
     fn meet(&mut self, typed: &TypedOnce) -> Result<TypingReply, ControlError> {
         // Only what was not sent yet makes the note that `Fate` looks for.
-        let first = if typed.sent { NUMBER - 1 } else { NUMBER };
+        let first = if typed.sent.is_some() {
+            NUMBER - 1
+        } else {
+            NUMBER
+        };
         self.request_named(typed.message(first, None))
             .and_then(answered)
     }
@@ -178,7 +186,7 @@ impl ControlClient {
     /// Types it for a daemon that keeps no record. Another one can't tell what
     /// became of it.
     fn type_unrecorded(&mut self, typed: &mut TypedOnce) -> Result<(), ControlError> {
-        if typed.sent {
+        if typed.sent.is_some() {
             return Err(unknown());
         }
         let request = ClientRequest::Input {
@@ -195,7 +203,7 @@ impl ControlClient {
         }
     }
 
-    /// Sends it by `send`, and notes whether the program may have it.
+    /// Sends it by `send`, and notes this daemon if it may have it now.
     fn sending<T>(
         &mut self,
         typed: &mut TypedOnce,
@@ -204,7 +212,9 @@ impl ControlClient {
         let written = self.requests_written;
         let answer = send(self);
         let refused = matches!(answer, Err(ControlError::Remote { .. }));
-        typed.sent = self.requests_written != written && !refused;
+        if self.requests_written != written && !refused {
+            typed.sent = Some(self.run.proof.host_incarnation.clone());
+        }
         answer
     }
 }
@@ -237,7 +247,7 @@ mod tests {
     const TEXT: &[u8] = b"yes\r";
 
     /// What a daemon does with the text once it has read it.
-    #[derive(Clone, Copy, Debug, PartialEq)]
+    #[derive(Clone, Copy, Debug)]
     enum Then {
         Type,
         /// The text ends the program and its terminal.
@@ -250,6 +260,10 @@ mod tests {
         Tear,
         /// It turns the text away, as it leaves.
         TurnAway,
+        /// It can't read what the daemon before it recorded. It types.
+        LostRecord,
+        /// The terminal runs another program since. It types.
+        AnotherProgram,
     }
 
     /// What the program has, and what the daemons of its terminal leave each
@@ -264,10 +278,10 @@ mod tests {
     }
 
     impl Terminal {
-        fn reply(&self, taken: bool) -> TypingReply {
+        fn reply(&self) -> TypingReply {
             TypingReply {
                 execution: self.execution,
-                taken,
+                taken: true,
                 known: Known {
                     before: self.through >= NUMBER || self.uncertain > 0,
                     through: self.through,
@@ -277,173 +291,177 @@ mod tests {
         }
     }
 
-    fn proof() -> HostSessionProof {
-        HostSessionProof {
-            host_session_id: "session".into(),
-            boot_id: "boot".into(),
-            host_incarnation: "incarnation".into(),
-        }
+    struct Daemon {
+        stream: UnixStream,
+        proof: HostSessionProof,
     }
 
-    fn say(daemon: &mut UnixStream, request_id: Option<u64>, message: ServerMessage) {
-        write_frame(
-            daemon,
-            &ServerEnvelope {
+    impl Daemon {
+        fn envelope(&self, request_id: Option<u64>, message: ServerMessage) -> ServerEnvelope {
+            ServerEnvelope {
                 version: PROTOCOL_VERSION,
                 request_id,
-                proof: proof(),
+                proof: self.proof.clone(),
                 message,
-            },
-        )
-        .unwrap();
-    }
+            }
+        }
 
-    fn respond(daemon: &mut UnixStream, request_id: u64, response: ServerResponse) {
-        say(
-            daemon,
-            Some(request_id),
-            ServerMessage::Response { response },
-        );
-    }
+        fn respond(&mut self, request_id: u64, response: ServerResponse) {
+            let message = ServerMessage::Response { response };
+            let envelope = self.envelope(Some(request_id), message);
+            write_frame(&mut self.stream, &envelope).unwrap();
+        }
 
-    fn refuse(daemon: &mut UnixStream, request_id: u64, message: &str) {
-        let error = ProtocolError::new(ProtocolErrorCode::TerminalUnavailable, message, true);
-        say(daemon, Some(request_id), ServerMessage::Error(error));
-    }
+        fn refuse(&mut self, request_id: u64, message: &str) {
+            let error = ProtocolError::new(ProtocolErrorCode::TerminalUnavailable, message, true);
+            let envelope = self.envelope(Some(request_id), ServerMessage::Error(error));
+            write_frame(&mut self.stream, &envelope).unwrap();
+        }
 
-    /// Serves one client until either goes away.
-    fn serve(
-        mut daemon: UnixStream,
-        then: Then,
-        capabilities: Capabilities,
-        state: &Mutex<Terminal>,
-    ) {
-        let connect: ClientEnvelope = read_frame(&mut daemon).unwrap().unwrap();
-        let welcome = ServerEnvelope {
-            version: PROTOCOL_VERSION,
-            request_id: Some(connect.request_id),
-            proof: proof(),
-            message: ServerMessage::Response {
-                response: ServerResponse::Connected {
-                    proof: proof(),
-                    resumed: Vec::new(),
-                },
-            },
-        };
-        write_frame(&mut daemon, &capabilities.with_frame(welcome)).unwrap();
-        let mut codec = FrameCodec::new(MAX_FRAME_BYTES);
-        let mut closed = false;
-        while let Ok(Some(frame)) =
-            codec.read_decoding(&mut daemon, Frame::<ClientEnvelope>::decode)
-        {
-            let mut terminal = state.lock().unwrap();
-            let (request_id, text) = match &frame {
-                Frame::Named(frame) => {
-                    let typing: Typing = frame.decode_payload().unwrap();
-                    if closed {
-                        refuse(&mut daemon, frame.request_id, "The terminal has ended");
-                        continue;
-                    }
-                    if !std::mem::replace(&mut terminal.met, true) {
-                        terminal.through = typing.first - 1;
-                    }
-                    let Some(input) = typing.input else {
-                        answer(&mut daemon, frame.request_id, terminal.reply(true));
-                        continue;
-                    };
-                    assert_eq!(input.execution, Some(terminal.execution));
-                    assert_eq!((input.number, input.after), (NUMBER, 0));
-                    let TypedInput::Bytes(bytes) = input.input else {
-                        panic!("a command types bytes");
-                    };
-                    (frame.request_id, bytes)
-                }
-                Frame::Baseline(envelope) => match &envelope.request {
-                    ClientRequest::Attach { terminal_id, .. } => {
-                        attach(&mut daemon, envelope.request_id, *terminal_id);
-                        continue;
-                    }
-                    ClientRequest::Detach { .. } => {
-                        respond(&mut daemon, envelope.request_id, ServerResponse::Detached);
-                        continue;
-                    }
-                    ClientRequest::Input { bytes, .. } => (envelope.request_id, bytes.clone()),
-                    request => panic!("unexpected {request:?}"),
-                },
+        fn answer(&mut self, request_id: u64, reply: TypingReply) {
+            let reply = NamedEnvelope::new(
+                PROTOCOL_VERSION,
+                request_id,
+                self.proof.clone(),
+                Typing::CAPABILITY,
+                reply,
+            )
+            .unwrap();
+            write_frame(&mut self.stream, &reply.wire()).unwrap();
+        }
+
+        fn greet(&mut self, capabilities: Capabilities) {
+            let connect: ClientEnvelope = read_frame(&mut self.stream).unwrap().unwrap();
+            let response = ServerResponse::Connected {
+                proof: self.proof.clone(),
+                resumed: Vec::new(),
             };
-            match then {
-                Then::TurnAway => {
-                    refuse(&mut daemon, request_id, DAEMON_TAKING_OVER);
-                    continue;
+            let welcome = self.envelope(
+                Some(connect.request_id),
+                ServerMessage::Response { response },
+            );
+            write_frame(&mut self.stream, &capabilities.with_frame(welcome)).unwrap();
+        }
+
+        fn attach(&mut self, request_id: u64, terminal_id: TerminalId) {
+            let recipe = LaunchRecipe {
+                program: "/bin/sh".into(),
+                arguments: Vec::new(),
+                working_directory: "/".into(),
+                environment: Default::default(),
+                unset_environment: Default::default(),
+            };
+            let terminal = TerminalDescriptor::relaunchable(terminal_id, recipe, None);
+            self.respond(request_id, ServerResponse::Attached { terminal });
+            let synchronized = ServerMessage::Synchronized {
+                terminal_id,
+                generation: 0,
+                event_sequence: 0,
+            };
+            let envelope = self.envelope(None, synchronized);
+            write_frame(&mut self.stream, &envelope).unwrap();
+        }
+
+        /// Serves one client until either goes away.
+        fn serve(mut self, then: Then, capabilities: Capabilities, state: &Mutex<Terminal>) {
+            {
+                let mut terminal = state.lock().unwrap();
+                terminal.met &= !matches!(then, Then::LostRecord | Then::AnotherProgram);
+                if matches!(then, Then::AnotherProgram) {
+                    terminal.execution = Uuid::from_u128(1);
                 }
-                Then::Leave => return,
-                Then::TakeAndLeave => {
-                    answer(&mut daemon, request_id, terminal.reply(true));
+            }
+            self.greet(capabilities);
+            let mut codec = FrameCodec::new(MAX_FRAME_BYTES);
+            let mut closed = false;
+            while let Ok(Some(frame)) =
+                codec.read_decoding(&mut self.stream, Frame::<ClientEnvelope>::decode)
+            {
+                let mut terminal = state.lock().unwrap();
+                let (request_id, text) = match &frame {
+                    Frame::Named(frame) => {
+                        let typing: Typing = frame.decode_payload().unwrap();
+                        if closed {
+                            self.refuse(frame.request_id, "The terminal has ended");
+                            continue;
+                        }
+                        if !std::mem::replace(&mut terminal.met, true) {
+                            terminal.through = typing.first - 1;
+                        }
+                        let Some(input) = typing.input else {
+                            self.answer(frame.request_id, terminal.reply());
+                            continue;
+                        };
+                        assert_eq!(input.execution, Some(terminal.execution));
+                        assert_eq!((input.number, input.after), (NUMBER, 0));
+                        let TypedInput::Bytes(bytes) = input.input else {
+                            panic!("a command types bytes");
+                        };
+                        (frame.request_id, bytes)
+                    }
+                    Frame::Baseline(envelope) => match &envelope.request {
+                        ClientRequest::Attach { terminal_id, .. } => {
+                            self.attach(envelope.request_id, *terminal_id);
+                            continue;
+                        }
+                        ClientRequest::Detach { .. } => {
+                            self.respond(envelope.request_id, ServerResponse::Detached);
+                            continue;
+                        }
+                        ClientRequest::Input { bytes, .. } => (envelope.request_id, bytes.clone()),
+                        request => panic!("unexpected {request:?}"),
+                    },
+                };
+                match then {
+                    Then::TurnAway => {
+                        self.refuse(request_id, DAEMON_TAKING_OVER);
+                        continue;
+                    }
+                    Then::Leave => return,
+                    Then::TakeAndLeave => {
+                        self.answer(request_id, terminal.reply());
+                        return;
+                    }
+                    Then::Tear => terminal.uncertain = NUMBER,
+                    Then::TypeAndClose => closed = true,
+                    Then::Type | Then::TypeAndLeave | Then::LostRecord | Then::AnotherProgram => {
+                        terminal.through = NUMBER;
+                    }
+                }
+                terminal.program.push(text);
+                if matches!(then, Then::Tear | Then::TypeAndLeave) {
                     return;
                 }
-                Then::Tear => terminal.uncertain = NUMBER,
-                Then::Type | Then::TypeAndLeave => terminal.through = NUMBER,
-                Then::TypeAndClose => closed = true,
-            }
-            terminal.program.push(text);
-            if matches!(then, Then::Tear | Then::TypeAndLeave) {
-                return;
-            }
-            match frame {
-                Frame::Named(_) => answer(&mut daemon, request_id, terminal.reply(true)),
-                Frame::Baseline(_) => respond(&mut daemon, request_id, ServerResponse::Accepted),
+                match frame {
+                    Frame::Named(_) => self.answer(request_id, terminal.reply()),
+                    Frame::Baseline(_) => self.respond(request_id, ServerResponse::Accepted),
+                }
             }
         }
     }
 
-    fn answer(daemon: &mut UnixStream, request_id: u64, reply: TypingReply) {
-        let reply = NamedEnvelope::new(
-            PROTOCOL_VERSION,
-            request_id,
-            proof(),
-            Typing::CAPABILITY,
-            reply,
-        )
-        .unwrap();
-        write_frame(daemon, &reply.wire()).unwrap();
-    }
-
-    fn attach(daemon: &mut UnixStream, request_id: u64, terminal_id: TerminalId) {
-        let recipe = LaunchRecipe {
-            program: "/bin/sh".into(),
-            arguments: Vec::new(),
-            working_directory: "/".into(),
-            environment: Default::default(),
-            unset_environment: Default::default(),
-        };
-        let terminal = TerminalDescriptor::relaunchable(terminal_id, recipe, None);
-        respond(daemon, request_id, ServerResponse::Attached { terminal });
-        let synchronized = ServerMessage::Synchronized {
-            terminal_id,
-            generation: 0,
-            event_sequence: 0,
-        };
-        say(daemon, None, synchronized);
-    }
-
-    /// Types [`TEXT`] through one daemon after another, and returns what came
-    /// of it and what the program got.
-    fn through(
-        daemons: &[Then],
+    /// Types [`TEXT`] over one connection after another, each to the daemon it
+    /// names, and returns what came of it and what the program got.
+    fn over(
+        connections: &[(&str, Then)],
         capabilities: Capabilities,
-        between: impl Fn(&mut Terminal),
     ) -> (Result<(), ControlError>, Vec<Vec<u8>>) {
         let terminal = Arc::new(Mutex::new(Terminal::default()));
         let mut typed = TypedOnce::new(TerminalId::new(), TEXT.to_vec());
         let mut outcome = Err(ControlError::ConnectionClosed);
-        for (index, then) in daemons.iter().enumerate() {
-            if index > 0 {
-                between(&mut terminal.lock().unwrap());
-            }
-            let (client, daemon) = UnixStream::pair().unwrap();
+        for (name, then) in connections {
+            let (client, stream) = UnixStream::pair().unwrap();
+            let daemon = Daemon {
+                stream,
+                proof: HostSessionProof {
+                    host_session_id: "session".into(),
+                    boot_id: "boot".into(),
+                    host_incarnation: (*name).into(),
+                },
+            };
             let served = thread::spawn({
                 let (then, terminal) = (*then, Arc::clone(&terminal));
-                move || serve(daemon, then, capabilities, &terminal)
+                move || daemon.serve(then, capabilities, &terminal)
             });
             let mut client = ControlClient::from_stream(client).unwrap();
             outcome = client.type_awaiting_approval(&mut typed);
@@ -460,23 +478,30 @@ mod tests {
         (outcome.map_err(|error| typed.given_up(error)), program)
     }
 
-    /// Whether the caller hears that it may have arrived.
+    /// Whether the caller hears that it may have arrived, and that no other
+    /// daemon can tell.
     fn is_unknown(outcome: &Result<(), ControlError>) -> bool {
         matches!(outcome, Err(error @ ControlError::Unacknowledged(_)) if !error.is_daemon_changing())
     }
 
     #[test]
     fn a_text_arrives_once_whenever_its_daemon_goes_away() {
+        let all = Capabilities::supported();
         for first in [
             Then::TypeAndLeave,
             Then::TakeAndLeave,
             Then::Leave,
             Then::TurnAway,
         ] {
-            for daemons in [vec![first, Then::Type], vec![first, first, Then::Type]] {
-                let (outcome, program) = through(&daemons, Capabilities::supported(), |_| {});
-                assert!(outcome.is_ok(), "{daemons:?}: {outcome:?}");
-                assert_eq!(program, [TEXT], "{daemons:?}");
+            for connections in [
+                vec![("a", first), ("b", Then::Type)],
+                vec![("a", first), ("b", first), ("c", Then::Type)],
+                // Only the connection went away.
+                vec![("a", first), ("a", Then::Type)],
+            ] {
+                let (outcome, program) = over(&connections, all);
+                assert!(outcome.is_ok(), "{connections:?}: {outcome:?}");
+                assert_eq!(program, [TEXT], "{connections:?}");
             }
         }
     }
@@ -484,43 +509,51 @@ mod tests {
     #[test]
     fn a_text_that_may_have_arrived_is_said_to_be_and_not_sent_again() {
         let all = Capabilities::supported();
-        let (outcome, program) = through(&[Then::Tear, Then::Type], all, |_| {});
+        let (outcome, program) = over(&[("a", Then::Tear), ("b", Then::Type)], all);
         assert!(is_unknown(&outcome), "{outcome:?}");
         assert_eq!(program, [TEXT]);
 
-        // The next daemon can't read the record, or the terminal runs another
-        // program since.
-        let lost: fn(&mut Terminal) = |terminal| terminal.met = false;
-        let another: fn(&mut Terminal) = |terminal| {
-            terminal.met = false;
-            terminal.execution = Uuid::from_u128(1);
-        };
-        for lose in [lost, another] {
-            let (outcome, program) = through(&[Then::Leave, Then::Type], all, lose);
-            assert!(is_unknown(&outcome), "{outcome:?}");
-            assert!(program.is_empty());
+        for next in [Then::LostRecord, Then::AnotherProgram] {
+            let (outcome, program) = over(&[("a", Then::Leave), ("b", next)], all);
+            assert!(is_unknown(&outcome), "{next:?}: {outcome:?}");
+            assert!(program.is_empty(), "{next:?}");
         }
 
-        let (outcome, program) = through(&[Then::TypeAndLeave], all, |_| {});
+        let (outcome, program) = over(&[("a", Then::TypeAndLeave)], all);
         assert!(matches!(outcome, Err(ControlError::Unacknowledged(_))));
         assert_eq!(program, [TEXT]);
+    }
+
+    /// The first one is still on its way there when the second is turned away.
+    #[test]
+    fn a_text_its_daemon_turns_away_the_second_time_may_have_arrived() {
+        let all = Capabilities::supported();
+        let taken = [("a", Then::TakeAndLeave), ("a", Then::TurnAway)];
+        let (outcome, _) = over(&taken, all);
+        assert!(matches!(outcome, Err(ControlError::Unacknowledged(_))));
+
+        let connections = [taken[0], taken[1], ("b", Then::LostRecord)];
+        let (outcome, program) = over(&connections, all);
+        assert!(is_unknown(&outcome), "{outcome:?}");
+        assert!(program.is_empty());
     }
 
     #[test]
     fn a_daemon_without_a_record_is_sent_a_text_again_only_if_it_turned_it_away() {
         let older = Capabilities::supported().without(Capability::TerminalTyping);
-        let (outcome, program) = through(&[Then::TurnAway, Then::Type], older, |_| {});
+        let (outcome, program) = over(&[("a", Then::TurnAway), ("b", Then::Type)], older);
         assert!(outcome.is_ok(), "{outcome:?}");
         assert_eq!(program, [TEXT]);
 
-        let (outcome, program) = through(&[Then::TypeAndLeave, Then::Type], older, |_| {});
+        let (outcome, program) = over(&[("a", Then::TypeAndLeave), ("b", Then::Type)], older);
         assert!(is_unknown(&outcome), "{outcome:?}");
         assert_eq!(program, [TEXT]);
     }
 
     #[test]
     fn a_text_that_ends_its_program_was_typed() {
-        let (outcome, program) = through(&[Then::TypeAndClose], Capabilities::supported(), |_| {});
+        let all = Capabilities::supported();
+        let (outcome, program) = over(&[("a", Then::TypeAndClose)], all);
         assert!(outcome.is_ok(), "{outcome:?}");
         assert_eq!(program, [TEXT]);
     }
