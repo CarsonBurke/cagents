@@ -31,6 +31,7 @@ pub(super) use terminals::KeptTerminalFind;
 /// marked as missed when this version opens the window.
 const FACETS: &[&str] = &[
     attachments::ATTACHMENTS,
+    attachments::QUICK_CHAT,
     chats::DRAFT,
     chats::DRAFT_ASIDE,
     chats::PANE,

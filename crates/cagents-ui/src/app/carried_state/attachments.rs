@@ -12,6 +12,15 @@ use chat_ui::{
 };
 
 pub(super) const ATTACHMENTS: &str = "chat.attachments";
+pub(super) const QUICK_CHAT: &str = "quick-chat.attachments";
+
+/// What the process before this one left of open panes, closed ones and the
+/// quick chat.
+pub(in crate::app) struct FoundAttachments {
+    pub(in crate::app) open: HashMap<CardId, Unsent>,
+    pub(in crate::app) closed: HashMap<CardId, Unsent>,
+    pub(in crate::app) quick_chat: Option<Unsent>,
+}
 
 #[derive(Default)]
 pub(in crate::app) struct Attachments {
@@ -19,9 +28,35 @@ pub(in crate::app) struct Attachments {
     files: Option<CarriedFiles>,
     /// What was handed over last for each pane.
     known: HashMap<CardId, Known>,
-    /// What the process before this one left, of open panes and of closed ones.
+    /// What was handed over last for the quick chat.
+    quick_chat_known: Option<Known>,
+    /// Items in `things` from a newer version that this one couldn't read,
+    /// kept per pane so editing what this version can read doesn't drop them.
+    unread: HashMap<CardId, Unread>,
+    /// Items in `things` from a newer version that this one couldn't read,
+    /// for the quick chat.
+    quick_chat_unread: Option<Unread>,
+    /// What the process before this one left, of open panes, closed ones and
+    /// the quick chat.
     open: HashMap<CardId, Unsent>,
     closed: HashMap<CardId, Unsent>,
+    quick_chat: Option<Unsent>,
+}
+
+/// Items in `things` that a newer version wrote and this one doesn't know.
+struct Unread {
+    things: Vec<serde_json::Value>,
+    reason: String,
+    closed_at_unix_ms: Option<i64>,
+}
+
+impl Unread {
+    fn extend(&mut self, mut other: Self) {
+        self.things.append(&mut other.things);
+        if self.reason.is_empty() {
+            self.reason = other.reason;
+        }
+    }
 }
 
 impl Attachments {
@@ -68,12 +103,21 @@ impl Known {
 struct Left<'a> {
     /// See [`cagents_window_store::Carried`].
     draft: bool,
-    things: Vec<Thing<'a>>,
+    things: Vec<CarriedThing<'a>>,
     /// Why they weren't sent.
     reason: &'a str,
     /// How the message that waits for them was to be sent.
     send: Option<PromptMode>,
     closed_at_unix_ms: Option<i64>,
+}
+
+/// One entry in `things`: something this version knows, or a foreign entry
+/// left by a newer version.
+#[derive(Serialize)]
+#[serde(untagged)]
+enum CarriedThing<'a> {
+    Known(Thing<'a>),
+    Unread(&'a serde_json::Value),
 }
 
 /// A picture, or the files of one drop or choice.
@@ -104,6 +148,56 @@ fn things<'a>(owed: &Owed<'a>) -> impl Iterator<Item = Thing<'a>> {
     })
 }
 
+fn keep_owed(
+    store: &Carried,
+    key: CarriedKey,
+    facet: &'static str,
+    owed: &Owed<'_>,
+    closed_at: Option<i64>,
+    unread: Option<&Unread>,
+) -> Known {
+    let mut carried_things: Vec<CarriedThing<'_>> = things(owed).map(CarriedThing::Known).collect();
+    // Counted once: a picture can reach the disk at any time.
+    let carried = carried_things.len();
+    if let Some(unread) = unread {
+        carried_things.extend(unread.things.iter().map(CarriedThing::Unread));
+    }
+    if carried_things.is_empty() {
+        store.forget(key, facet);
+    } else {
+        let left = Left {
+            draft: true,
+            things: carried_things,
+            reason: owed.reason,
+            // It doesn't go without what is lost with this process or what
+            // this version doesn't know.
+            send: owed
+                .send
+                .filter(|_| carried == owed.sources.len() && unread.is_none()),
+            closed_at_unix_ms: closed_at,
+        };
+        store.keep(key, facet, &left);
+    }
+    Known::new(owed, carried, closed_at)
+}
+
+fn keep_unread(
+    store: &Carried,
+    key: CarriedKey,
+    facet: &'static str,
+    unread: &Unread,
+    closed_at: Option<i64>,
+) {
+    let left = Left {
+        draft: true,
+        things: unread.things.iter().map(CarriedThing::Unread).collect(),
+        reason: &unread.reason,
+        send: None,
+        closed_at_unix_ms: closed_at,
+    };
+    store.keep(key, facet, &left);
+}
+
 #[derive(Default, Deserialize)]
 #[serde(default)]
 struct Found {
@@ -127,30 +221,37 @@ struct FoundThing {
 }
 
 impl Found {
-    /// What it has, as far as this version can read it, and whether that is
-    /// all.
-    fn things(&mut self) -> (Vec<FoundThing>, bool) {
+    /// What it has, as far as this version can read it, the entries it can't
+    /// read, and whether nothing was left unreadable.
+    fn things(&mut self) -> (Vec<FoundThing>, Vec<serde_json::Value>, bool) {
         let Some(values) = self.things.take() else {
-            return (Vec::new(), false);
+            return (Vec::new(), Vec::new(), false);
         };
-        let count = values.len();
-        let things: Vec<FoundThing> = (values.into_iter())
-            .filter_map(|value| serde_json::from_value(value).ok())
-            .filter(|thing: &FoundThing| thing.picture.is_some() || !thing.files.is_empty())
-            .collect();
-        let all = things.len() == count;
-        (things, all)
+        let mut readable = Vec::new();
+        let mut unread = Vec::new();
+        for value in values {
+            match serde_json::from_value::<FoundThing>(value.clone()) {
+                Ok(thing) if thing.picture.is_some() || !thing.files.is_empty() => {
+                    readable.push(thing);
+                }
+                _ => unread.push(value),
+            }
+        }
+        let all = unread.is_empty();
+        (readable, unread, all)
     }
 
-    /// What there still is of its `things`. The message that waited goes with
-    /// all of them, if they are the `whole`, or waits for the person.
+    /// What there still is of its `things`, and whether every picture it named
+    /// was still on disk. The message that waited goes with all of them, if
+    /// they are the `whole`, or waits for the person.
     fn unsent(
         self,
         things: Vec<FoundThing>,
         mut whole: bool,
         files: &CarriedFiles,
-    ) -> Option<Unsent> {
+    ) -> (Option<Unsent>, bool) {
         let mut sources = Vec::new();
+        let mut all_pictures = true;
         for thing in things {
             if let Some(name) = thing.picture {
                 match files.find(&name) {
@@ -160,6 +261,7 @@ impl Found {
                     None => {
                         tracing::warn!("a pasted picture is gone from beside the window's store");
                         whole = false;
+                        all_pictures = false;
                     }
                 }
             }
@@ -169,7 +271,8 @@ impl Found {
         }
         let send = self.send.flatten().filter(|_| whole);
         let reason = self.reason.unwrap_or_default();
-        (!sources.is_empty()).then(|| Unsent::left_by_window(sources, reason, send))
+        let unsent = (!sources.is_empty()).then(|| Unsent::left_by_window(sources, reason, send));
+        (unsent, all_pictures)
     }
 }
 
@@ -183,12 +286,16 @@ impl State {
     /// Whether the window's next process has all that is `owed` too.
     pub(in crate::app) fn keeps(&self, owed: &Owed<'_>) -> bool {
         let on_disk = (self.store.as_ref())
-            .is_some_and(|store| store.has_written(store.last_change(&[ATTACHMENTS])));
+            .is_some_and(|store| store.has_written(store.last_change(&[ATTACHMENTS, QUICK_CHAT])));
         on_disk
             && owed.sources.iter().all(|source| {
-                (self.attachments.known.values()).any(|known| {
-                    known.carried == known.sources.len() && known.sources.contains(source)
-                })
+                self.attachments
+                    .known
+                    .values()
+                    .chain(&self.attachments.quick_chat_known)
+                    .any(|known| {
+                        known.carried == known.sources.len() && known.sources.contains(source)
+                    })
             })
     }
 
@@ -217,7 +324,7 @@ impl State {
             let Ok(mut found) = serde_json::from_value::<Found>(raw.clone()) else {
                 continue;
             };
-            let (things, all) = found.things();
+            let (things, unread_things, all) = found.things();
             let recorded_closed_at = found.closed_at_unix_ms.flatten();
             let closed_at = recorded_closed_at
                 .or_else(|| {
@@ -227,16 +334,34 @@ impl State {
                         .map(|draft| draft.closed_at_unix_ms)
                 })
                 .unwrap_or(now);
+            let reason = found.reason.clone().unwrap_or_default();
             // The person may also have changed the message where this was
             // missed.
-            let unsent = found.unsent(things, all && !missed, &files);
+            let (unsent, all_pictures) = found.unsent(things, all && !missed, &files);
             let known = workspace.cards.iter().find(|known| known.id == card);
             let open = known.is_some_and(|known| known.existence.is_open());
             let has_place = known.is_some() || workspace.kept_chat_drafts.contains_key(&card);
             let over = now.saturating_sub(closed_at) > KeptChatDraft::RETENTION_MS;
             let has_unsent = unsent.is_some();
+            if !unread_things.is_empty() && (open || !over) {
+                self.attachments.unread.insert(
+                    card,
+                    Unread {
+                        things: unread_things,
+                        reason,
+                        closed_at_unix_ms: (!open).then_some(closed_at),
+                    },
+                );
+            }
             match unsent {
                 Some(unsent) if open => {
+                    if !missed && all_pictures && recorded_closed_at.is_none() {
+                        let owed = unsent.owed();
+                        let carried = self::things(&owed).count();
+                        self.attachments
+                            .known
+                            .insert(card, Known::new(&owed, carried, None));
+                    }
                     self.attachments.open.insert(card, unsent);
                 }
                 Some(unsent) if has_place && !over => {
@@ -246,6 +371,17 @@ impl State {
                         ..KeptChatDraft::default()
                     });
                     draft.unsent_attachments = true;
+                    if !missed
+                        && all_pictures
+                        && recorded_closed_at == Some(draft.closed_at_unix_ms)
+                    {
+                        let owed = unsent.owed();
+                        let carried = self::things(&owed).count();
+                        self.attachments.known.insert(
+                            card,
+                            Known::new(&owed, carried, Some(draft.closed_at_unix_ms)),
+                        );
+                    }
                     self.attachments.closed.insert(card, unsent);
                 }
                 _ if (!all || (has_unsent && !has_place)) && !over => {
@@ -263,18 +399,132 @@ impl State {
                 _ => self.set::<()>(key, ATTACHMENTS, None),
             }
         }
+        self.put_back_quick_chat_attachments(&files);
     }
 
-    /// Takes what the process before this one left, of open panes and of closed
-    /// ones.
-    pub(in crate::app) fn found_attachments(
-        &mut self,
-    ) -> (HashMap<CardId, Unsent>, HashMap<CardId, Unsent>) {
+    fn put_back_quick_chat_attachments(&mut self, files: &CarriedFiles) {
+        let key = CarriedKey::Window;
+        let Some((raw, missed)) = self.found.take::<serde_json::Value>(key, QUICK_CHAT) else {
+            return;
+        };
+        let Ok(mut found) = serde_json::from_value::<Found>(raw) else {
+            return;
+        };
+        let (things, unread_things, all) = found.things();
+        let reason = found.reason.clone().unwrap_or_default();
+        let (unsent, all_pictures) = found.unsent(things, all && !missed, files);
+        if !unread_things.is_empty() {
+            self.attachments.quick_chat_unread = Some(Unread {
+                things: unread_things,
+                reason,
+                closed_at_unix_ms: None,
+            });
+        }
+        match unsent {
+            Some(unsent) => {
+                if !missed && all_pictures {
+                    let owed = unsent.owed();
+                    let carried = self::things(&owed).count();
+                    self.attachments.quick_chat_known = Some(Known::new(&owed, carried, None));
+                }
+                self.attachments.quick_chat = Some(unsent);
+            }
+            None if !all => {}
+            None => self.set::<()>(key, QUICK_CHAT, None),
+        }
+    }
+
+    /// Moves unreadable foreign attachment entries from `from` to `to` when a
+    /// chat's draft moves to another card.
+    pub(in crate::app) fn move_unread_attachments(&mut self, from: CardId, to: CardId) {
+        if from == to {
+            return;
+        }
+        let Some(moved) = self.attachments.unread.remove(&from) else {
+            return;
+        };
+        self.attachments.known.remove(&from);
+        self.attachments.known.remove(&to);
+        match self.attachments.unread.entry(to) {
+            std::collections::hash_map::Entry::Occupied(mut existing) => {
+                existing.get_mut().extend(moved);
+            }
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                slot.insert(Unread {
+                    closed_at_unix_ms: None,
+                    ..moved
+                });
+            }
+        }
+        if let Some(store) = &self.store
+            && let Some(unread) = self.attachments.unread.get(&to)
+        {
+            keep_unread(store, CarriedKey::Card(to), ATTACHMENTS, unread, None);
+        }
+        self.set::<()>(CarriedKey::Card(from), ATTACHMENTS, None);
+    }
+
+    /// Moves unreadable foreign attachment entries from a refused chat card
+    /// into the quick chat.
+    pub(in crate::app) fn move_unread_attachments_to_quick_chat(&mut self, from: CardId) {
+        let Some(moved) = self.attachments.unread.remove(&from) else {
+            return;
+        };
+        self.attachments.known.remove(&from);
+        self.attachments.quick_chat_known = None;
+        match &mut self.attachments.quick_chat_unread {
+            Some(existing) => existing.extend(moved),
+            slot @ None => {
+                *slot = Some(Unread {
+                    closed_at_unix_ms: None,
+                    ..moved
+                });
+            }
+        }
+        if let Some(store) = &self.store
+            && let Some(unread) = self.attachments.quick_chat_unread.as_ref()
+        {
+            keep_unread(store, CarriedKey::Window, QUICK_CHAT, unread, None);
+        }
+        self.set::<()>(CarriedKey::Card(from), ATTACHMENTS, None);
+    }
+
+    /// Moves unreadable foreign attachment entries from the quick chat onto
+    /// the card created when its message is sent.
+    pub(in crate::app) fn move_quick_chat_unread_attachments(&mut self, to: CardId) {
+        let Some(moved) = self.attachments.quick_chat_unread.take() else {
+            return;
+        };
+        self.attachments.quick_chat_known = None;
+        self.attachments.known.remove(&to);
+        match self.attachments.unread.entry(to) {
+            std::collections::hash_map::Entry::Occupied(mut existing) => {
+                existing.get_mut().extend(moved);
+            }
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                slot.insert(Unread {
+                    closed_at_unix_ms: None,
+                    ..moved
+                });
+            }
+        }
+        if let Some(store) = &self.store
+            && let Some(unread) = self.attachments.unread.get(&to)
+        {
+            keep_unread(store, CarriedKey::Card(to), ATTACHMENTS, unread, None);
+        }
+        self.set::<()>(CarriedKey::Window, QUICK_CHAT, None);
+    }
+
+    /// Takes what the process before this one left, of open panes, closed ones
+    /// and the quick chat.
+    pub(in crate::app) fn found_attachments(&mut self) -> FoundAttachments {
         let found = &mut self.attachments;
-        (
-            std::mem::take(&mut found.open),
-            std::mem::take(&mut found.closed),
-        )
+        FoundAttachments {
+            open: std::mem::take(&mut found.open),
+            closed: std::mem::take(&mut found.closed),
+            quick_chat: found.quick_chat.take(),
+        }
     }
 }
 
@@ -297,31 +547,72 @@ impl Cagents {
                 .remove(&card)
                 .filter(|known| known.is(&owed, closed_at));
             let now = same.unwrap_or_else(|| {
-                let things: Vec<_> = things(&owed).collect();
-                // Counted once: a picture can reach the disk at any time.
-                let carried = things.len();
-                let key = CarriedKey::Card(card);
-                if things.is_empty() {
-                    store.forget(key, ATTACHMENTS);
-                } else {
-                    let left = Left {
-                        draft: true,
-                        things,
-                        reason: owed.reason,
-                        // It doesn't go without what is lost with this process.
-                        send: owed.send.filter(|_| carried == owed.sources.len()),
-                        closed_at_unix_ms: closed_at,
-                    };
-                    store.keep(key, ATTACHMENTS, &left);
-                }
-                Known::new(&owed, carried, closed_at)
+                let unread = self.carried.attachments.unread.get(&card);
+                keep_owed(
+                    &store,
+                    CarriedKey::Card(card),
+                    ATTACHMENTS,
+                    &owed,
+                    closed_at,
+                    unread,
+                )
             });
             known.insert(card, now);
         }
         for card in before.into_keys() {
-            store.forget(CarriedKey::Card(card), ATTACHMENTS);
+            if let Some(unread) = self.carried.attachments.unread.get_mut(&card) {
+                let closed_at = (self.durable.kept_chat_drafts.get(&card))
+                    .map(|draft| draft.closed_at_unix_ms)
+                    .or_else(|| {
+                        let open = self
+                            .durable
+                            .cards
+                            .iter()
+                            .any(|known| known.id == card && known.existence.is_open());
+                        (!open).then(|| *unread.closed_at_unix_ms.get_or_insert_with(unix_millis))
+                    });
+                keep_unread(
+                    &store,
+                    CarriedKey::Card(card),
+                    ATTACHMENTS,
+                    unread,
+                    closed_at,
+                );
+            } else {
+                store.forget(CarriedKey::Card(card), ATTACHMENTS);
+            }
         }
         self.carried.attachments.known = known;
+
+        let quick_before = self.carried.attachments.quick_chat_known.take();
+        let quick_known = match self.quick_chat_owed_to_device() {
+            Some(owed) => Some(
+                quick_before
+                    .filter(|known| known.is(&owed, None))
+                    .unwrap_or_else(|| {
+                        keep_owed(
+                            &store,
+                            CarriedKey::Window,
+                            QUICK_CHAT,
+                            &owed,
+                            None,
+                            self.carried.attachments.quick_chat_unread.as_ref(),
+                        )
+                    }),
+            ),
+            None => {
+                if quick_before.is_some() {
+                    if let Some(unread) = self.carried.attachments.quick_chat_unread.as_ref() {
+                        keep_unread(&store, CarriedKey::Window, QUICK_CHAT, unread, None);
+                    } else {
+                        store.forget(CarriedKey::Window, QUICK_CHAT);
+                    }
+                }
+                None
+            }
+        };
+        self.carried.attachments.quick_chat_known = quick_known;
+
         if let Some(files) = &self.carried.attachments.files {
             files.clean_up(|| store.barrier());
         }

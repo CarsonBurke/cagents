@@ -16,7 +16,19 @@ fn offered(app: &Cagents, card: CardId) -> Vec<String> {
     let mut chats = app.owed_to_devices().filter(|(chat, _)| *chat == card);
     let sources = chats.next().map(|(_, owed)| owed.sources);
     assert!(chats.next().is_none(), "one place has it");
-    (sources.into_iter().flatten())
+    describe_sources(sources.into_iter().flatten())
+}
+
+/// What is offered to be sent again in the quick chat, pictures by what they
+/// hold.
+fn quick_chat_offered(app: &Cagents) -> Vec<String> {
+    let sources = app.quick_chat_owed_to_device().map(|owed| owed.sources);
+    describe_sources(sources.into_iter().flatten())
+}
+
+fn describe_sources<'a>(sources: impl IntoIterator<Item = &'a Source>) -> Vec<String> {
+    sources
+        .into_iter()
         .map(|source| match source {
             Source::Image(picture) => String::from_utf8(picture.bytes_for_test()).unwrap(),
             Source::Files(files) => files[0].display().to_string(),
@@ -28,6 +40,23 @@ fn offered(app: &Cagents, card: CardId) -> Vec<String> {
 fn waits(app: &Cagents) -> Option<PromptMode> {
     let (_, owed) = app.owed_to_devices().next().unwrap();
     owed.send
+}
+
+fn quick_chat_waits(app: &Cagents) -> Option<PromptMode> {
+    app.quick_chat_owed_to_device().unwrap().send
+}
+
+/// Opens `window` as its next process does, restoring unsent quick-chat text
+/// and (when `reopen` is true) open overlays such as the quick chat box.
+fn open_with_quick_chat(window: &Window, reopen: bool) -> Cagents {
+    let mut app = window.open();
+    let _ = add_project(&mut app, "acme-api", "/workspace/acme-api");
+    app.restore_unsent_text(app.durable.unsent_text.clone());
+    if reopen {
+        drop(app.reopen_carried());
+    }
+    app.carry_changes();
+    app
 }
 
 fn files() -> Source {
@@ -210,21 +239,318 @@ fn a_message_does_not_go_without_a_picture_that_was_lost() {
     assert_eq!(waits(&opened), None);
 }
 
-/// The window's next process opens its message as another card, which wouldn't
-/// be offered it.
+/// A pending picture in the quick chat is carried under its own window facet,
+/// survives kills (open or closed, even through untouched restarts), opens on
+/// the next process's new card, and cleans up once discarded.
 #[test]
-fn an_update_waits_for_what_a_device_has_not_received_from_the_quick_chat() {
-    let window = Window::new();
+fn what_the_quick_chat_owes_a_device_is_offered_after_a_kill() {
+    let mut window = Window::new();
     let mut app = window.open();
     let _ = add_project(&mut app, "acme-api", "/workspace/acme-api");
     drop(app.open_quick_chat());
-    let card = app.quick_chat.shown_card().expect("the box is open");
-    assert_eq!(app.pane_update_blocker(&app.cards[&card]), None);
+    let first_card = app.quick_chat.shown_card().expect("the box is open");
+    assert_eq!(app.pane_update_blocker(&app.cards[&first_card]), None);
+    let on_disk = picture(&app, "a picture");
+    app.owe_device_for_test(first_card, vec![on_disk, files()], false);
+    assert!(
+        app.pane_update_blocker(&app.cards[&first_card]).is_some(),
+        "nothing carries it yet"
+    );
+    let shown = ["a picture", "/fixture/notes.txt"];
+
+    // Once carried, an update need not wait for it, and the next process
+    // reopens the box on a new card with the picture offered.
+    let first_killed = window.killed(&mut app);
+    assert!(first_killed.carried_cards(ATTACHMENTS).is_empty());
+    assert!(
+        first_killed
+            .carried_json(CarriedKey::Window, QUICK_CHAT)
+            .is_some()
+    );
+    assert_eq!(
+        app.pane_update_blocker(&app.cards[&first_card]),
+        None,
+        "an update need not wait for a carried quick-chat picture"
+    );
+    assert!(app.window_close_transient_blocker().is_some());
+    assert_eq!(first_killed.pictures().len(), 1);
+
+    // An in-memory-only picture in the quick chat still blocks an update.
+    let in_memory = Source::Image(Picture::for_test(b"another", None));
+    app.owe_device_for_test(first_card, vec![in_memory], false);
+    let with_memory = window.killed(&mut app);
+    assert!(app.pane_update_blocker(&app.cards[&first_card]).is_some());
+    assert_eq!(
+        quick_chat_offered(&open_with_quick_chat(&with_memory, true)),
+        shown
+    );
+
+    // Through processes where the box reopens on a new card each time.
+    window = first_killed;
+    let mut previous = first_card;
+    for _ in 0..2 {
+        app = open_with_quick_chat(&window, true);
+        let reopened = app.quick_chat.shown_card().expect("the box reopens");
+        assert_ne!(reopened, previous);
+        assert_eq!(quick_chat_offered(&app), shown);
+        assert_eq!(window.pictures().len(), 1);
+        previous = reopened;
+        window = window.killed(&mut app);
+    }
+
+    // Closing the box (Escape) and getting killed—even across an untouched
+    // process where the box stays closed—still offers the picture when opened.
+    app = open_with_quick_chat(&window, true);
+    drop(app.close_quick_chat());
+    assert!(!app.quick_chat.is_shown());
+    window = window.killed(&mut app);
+    app = open_with_quick_chat(&window, true);
+    assert!(!app.quick_chat.is_shown());
+    assert_eq!(quick_chat_offered(&app), shown);
+    window = window.killed(&mut app);
+
+    app = open_with_quick_chat(&window, true);
+    assert!(!app.quick_chat.is_shown());
+    drop(app.open_quick_chat());
+    let opened = app.quick_chat.shown_card().expect("the box opens");
+    assert_eq!(quick_chat_offered(&app), shown);
+
+    // Discarding removes both the window facet and the picture file on disk.
+    let target = chat_runtime(&app, opened).target;
+    drop(app.update(Message::ChatUi(Action::DiscardUnsentAttachments(target))));
+    app.carry_changes();
+    has_pictures(&window, 0);
+    window = window.killed(&mut app);
+    assert!(
+        window
+            .carried_json(CarriedKey::Window, QUICK_CHAT)
+            .is_none()
+    );
+    let mut after = open_with_quick_chat(&window, false);
+    drop(after.open_quick_chat());
+    assert!(quick_chat_offered(&after).is_empty());
+}
+
+/// A new chat sent from the quick chat whose start or transfer is refused
+/// moves its message and pictures back into the quick chat; from then on they
+/// are carried with the quick chat and survive a kill.
+#[test]
+fn what_a_refused_chat_returns_to_the_quick_chat_survives_a_kill() {
+    let mut window = Window::new();
+    let mut app = window.open();
+    let _ = add_project(&mut app, "acme-api", "/workspace/acme-api");
+    drop(app.open_quick_chat());
+    drop(app.update(Message::QuickChat(
+        chat_ui::composer_box::BoxAction::Clipboard(1, None),
+    )));
+    let initial = app.quick_chat.shown_card().expect("the box is open");
+    write(&mut app, initial, "Fix the checkout");
+    let on_disk = picture(&app, "a picture");
+    app.owe_device_for_test(initial, vec![on_disk], true);
+    let target = chat_runtime(&app, initial).target;
+    drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Send))));
+    assert!(!app.quick_chat.is_shown());
+
+    // While it is a regular off-screen card, it is carried under its CardId.
+    let while_sent = window.killed(&mut app);
+    assert_eq!(while_sent.carried_cards(ATTACHMENTS), [initial]);
+    assert!(
+        while_sent
+            .carried_json(CarriedKey::Window, QUICK_CHAT)
+            .is_none()
+    );
+
+    // The device transfer fails / is refused; opening the quick chat takes the
+    // message and its picture back into the box as a new card.
+    let sent_target = chat_runtime(&app, initial).target;
+    drop(
+        app.update(Message::ChatUi(Action::CancelAttachmentTransfers(
+            sent_target,
+        ))),
+    );
+    assert!(app.refused_start_reason(initial).is_some());
+    drop(app.open_quick_chat());
+    let boxed = app.quick_chat.shown_card().expect("the box takes it back");
+    assert_ne!(boxed, initial);
+    assert_eq!(quick_chat_offered(&app), ["a picture"]);
+    assert_eq!(quick_chat_waits(&app), Some(PromptMode::Send));
+    assert_eq!(app.unsent_in_pane(boxed).text, "Fix the checkout");
+    assert!(app.owed_to_devices().next().is_none());
+
+    // A kill after moving back to the quick chat preserves the picture under
+    // the window facet and forgets the retired card's record.
+    window = window.killed(&mut app);
+    assert!(window.carried_cards(ATTACHMENTS).is_empty());
+    assert!(
+        window
+            .carried_json(CarriedKey::Window, QUICK_CHAT)
+            .is_some()
+    );
+    assert_eq!(app.pane_update_blocker(&app.cards[&boxed]), None);
+    assert_eq!(window.pictures().len(), 1);
+
+    let mut reopened_app = open_with_quick_chat(&window, true);
+    let reopened = reopened_app
+        .quick_chat
+        .shown_card()
+        .expect("the box reopens with the returned message");
+    assert_ne!(reopened, boxed);
+    assert_ne!(reopened, initial);
+    assert_eq!(quick_chat_offered(&reopened_app), ["a picture"]);
+    assert_eq!(quick_chat_waits(&reopened_app), Some(PromptMode::Send));
+    assert_eq!(
+        reopened_app.unsent_in_pane(reopened).text,
+        "Fix the checkout"
+    );
+
+    // Closing the box and killing again still brings both message and picture
+    // back when the box is next opened.
+    drop(reopened_app.close_quick_chat());
+    window = window.killed(&mut reopened_app);
+    let mut later = open_with_quick_chat(&window, true);
+    assert!(!later.quick_chat.is_shown());
+    drop(later.open_quick_chat());
+    let again = later.quick_chat.shown_card().expect("the box opens");
+    assert_eq!(quick_chat_offered(&later), ["a picture"]);
+    assert_eq!(quick_chat_waits(&later), Some(PromptMode::Send));
+    assert_eq!(later.unsent_in_pane(again).text, "Fix the checkout");
+}
+
+/// If a newer version leaves things this one can only partly read, changing
+/// attachments in the open chat (or discarding all readable ones) preserves
+/// the unreadable foreign entries.
+#[test]
+fn editing_an_open_chat_keeps_unreadable_entries_from_a_newer_version() {
+    let mut window = Window::new();
+    let mut app = window.open();
+    let card = live_chat(&mut app, Some("a thread"));
+    window.save(&mut app);
+    let mixed = serde_json::json!({
+        "draft": true,
+        "things": [
+            { "files": ["/fixture/notes.txt"] },
+            { "recording": "a.ogg" }
+        ],
+        "reason": "Stopped.",
+        "send": "Send"
+    });
+    app.carried
+        .store
+        .as_ref()
+        .unwrap()
+        .keep(CarriedKey::Card(card), ATTACHMENTS, &mixed);
+    window = window.killed(&mut app);
+
+    // Untouched: readable file is offered (without auto-send because of the
+    // unreadable entry), and the carried record stays intact.
+    let mut app = window.open();
+    assert_eq!(offered(&app, card), ["/fixture/notes.txt"]);
+    assert_eq!(waits(&app), None);
+    window = window.killed(&mut app);
+    let untouched = window
+        .carried_json(CarriedKey::Card(card), ATTACHMENTS)
+        .unwrap();
+    assert_eq!(untouched["things"][1]["recording"], "a.ogg");
+
+    // Adding a picture in the open chat keeps the unreadable entry alongside
+    // the readable ones.
+    let mut app = window.open();
     let on_disk = picture(&app, "a picture");
     app.owe_device_for_test(card, vec![on_disk], false);
-    let next = window.killed(&mut app);
-    assert!(next.carried_cards(ATTACHMENTS).is_empty());
-    assert!(app.pane_update_blocker(&app.cards[&card]).is_some());
+    window = window.killed(&mut app);
+    let updated = window
+        .carried_json(CarriedKey::Card(card), ATTACHMENTS)
+        .unwrap();
+    let things = updated["things"].as_array().unwrap();
+    assert_eq!(things.len(), 3);
+    assert!(
+        things.iter().any(|entry| entry["recording"] == "a.ogg"),
+        "foreign entry survives adding an attachment: {things:?}"
+    );
+    assert!(updated["send"].is_null());
+
+    // Discarding all readable attachments cleans up the readable picture file
+    // while keeping the unreadable foreign entry for a newer version.
+    let mut app = window.open();
+    assert_eq!(offered(&app, card), ["/fixture/notes.txt", "a picture"]);
+    let target = chat_runtime(&app, card).target;
+    drop(app.update(Message::ChatUi(Action::DiscardUnsentAttachments(target))));
+    app.carry_changes();
+    has_pictures(&window, 0);
+    window = window.killed(&mut app);
+    let after_discard = window
+        .carried_json(CarriedKey::Card(card), ATTACHMENTS)
+        .unwrap();
+    let remaining = after_discard["things"].as_array().unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0]["recording"], "a.ogg");
+
+    // Adding a new picture to a chat that only had an unreadable foreign entry
+    // merges the new picture with the foreign entry instead of dropping it.
+    let mut app = window.open();
+    assert!(offered(&app, card).is_empty());
+    let second = picture(&app, "second picture");
+    app.owe_device_for_test(card, vec![second], false);
+    window = window.killed(&mut app);
+    let merged = window
+        .carried_json(CarriedKey::Card(card), ATTACHMENTS)
+        .unwrap();
+    let merged_things = merged["things"].as_array().unwrap();
+    assert_eq!(merged_things.len(), 2);
+    assert!(
+        merged_things
+            .iter()
+            .any(|entry| entry["recording"] == "a.ogg"),
+        "foreign entry survives later attachment on foreign-only record: {merged_things:?}"
+    );
+    let opened = window.open();
+    assert_eq!(offered(&opened, card), ["second picture"]);
+
+    // The same holds for partial unreadable entries in the quick chat facet.
+    let mut app = window.open();
+    let _ = add_project(&mut app, "acme-api", "/workspace/acme-api");
+    let quick_mixed = serde_json::json!({
+        "draft": true,
+        "things": [
+            { "files": ["/fixture/notes.txt"] },
+            { "recording": "voice.ogg" }
+        ],
+        "reason": "Stopped."
+    });
+    app.carried
+        .store
+        .as_ref()
+        .unwrap()
+        .keep(CarriedKey::Window, QUICK_CHAT, &quick_mixed);
+    window = window.killed(&mut app);
+
+    let mut app = open_with_quick_chat(&window, false);
+    drop(app.open_quick_chat());
+    let qcard = app.quick_chat.shown_card().expect("the box opens");
+    assert_eq!(quick_chat_offered(&app), ["/fixture/notes.txt"]);
+    let qpic = picture(&app, "quick pic");
+    app.owe_device_for_test(qcard, vec![qpic], false);
+    window = window.killed(&mut app);
+    let quick_updated = window.carried_json(CarriedKey::Window, QUICK_CHAT).unwrap();
+    let quick_things = quick_updated["things"].as_array().unwrap();
+    assert_eq!(quick_things.len(), 3);
+    assert!(
+        quick_things
+            .iter()
+            .any(|entry| entry["recording"] == "voice.ogg"),
+        "quick-chat foreign entry survives edit: {quick_things:?}"
+    );
+
+    let mut app = open_with_quick_chat(&window, true);
+    let qcard = app.quick_chat.shown_card().expect("the box reopens");
+    let qtarget = chat_runtime(&app, qcard).target;
+    drop(app.update(Message::ChatUi(Action::DiscardUnsentAttachments(qtarget))));
+    app.carry_changes();
+    window = window.killed(&mut app);
+    let quick_after = window.carried_json(CarriedKey::Window, QUICK_CHAT).unwrap();
+    let quick_remaining = quick_after["things"].as_array().unwrap();
+    assert_eq!(quick_remaining.len(), 1);
+    assert_eq!(quick_remaining[0]["recording"], "voice.ogg");
 }
 
 /// Whether the window's store knows the chat, and that it was closed, or not.

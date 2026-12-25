@@ -2199,6 +2199,7 @@ impl Cagents {
         if let Some(unsent) = self.chat_ui.unsent_attachments.remove(&alias) {
             self.chat_ui.unsent_attachments.insert(canonical, unsent);
         }
+        self.carried.move_unread_attachments(alias, canonical);
         if let Some(draft) = self.chat_ui.drafts.remove(&alias) {
             self.chat_ui.drafts.insert(canonical, draft);
         }
@@ -2294,6 +2295,7 @@ impl Cagents {
         let text = self.chat_ui.drafts.remove(&from);
         let attachments = self.chat_ui.draft_attachments.remove(&from);
         let unsent = self.chat_ui.unsent_attachments.remove(&from);
+        self.carried.move_unread_attachments(from, to);
         if let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&to) {
             if let Some(text) = text {
                 runtime.replace_draft(text_editor::Content::with_text(&text));
