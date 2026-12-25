@@ -599,18 +599,30 @@ impl DaemonAdmissionGuard {
             passed,
             #[cfg(target_os = "macos")]
             false,
+            #[cfg(target_os = "macos")]
+            false,
         )
+    }
+
+    /// Goes on with the fence and runtime lease handed over by the supervisor
+    /// for a trial update or rollback, exempting the replacement from Darwin's
+    /// selected-`current` check while still serializing with offline
+    /// publication.
+    #[cfg(all(target_os = "macos", feature = "host"))]
+    pub fn acquire_supervised(passed: Option<PassedFence>) -> io::Result<Self> {
+        Self::acquire_with_publication(passed, false, true)
     }
 
     #[doc(hidden)]
     #[cfg(all(target_os = "macos", feature = "host"))]
     pub fn acquire_for_standby(standby: &crate::daemon::standby::Activated) -> io::Result<Self> {
-        Self::acquire_with_publication(None, standby.holds_darwin_publication())
+        Self::acquire_with_publication(None, standby.holds_darwin_publication(), false)
     }
 
     fn acquire_with_publication(
         passed: Option<PassedFence>,
         #[cfg(target_os = "macos")] authenticated_publication: bool,
+        #[cfg(target_os = "macos")] supervised: bool,
     ) -> io::Result<Self> {
         let runtime = runtime_directory()?;
         let inherited = inherited_fence()?;
@@ -623,7 +635,7 @@ impl DaemonAdmissionGuard {
             }
             // Activated retains the same exclusive account description.
             None
-        } else if inherited.is_none() {
+        } else if inherited.is_none() && !supervised {
             crate::install_guard::admit_darwin_state_access()?
         } else {
             Some(crate::install_guard::admit_darwin_inherited_state_access()?)

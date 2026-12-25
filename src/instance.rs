@@ -606,6 +606,12 @@ impl WindowLease {
         Self::acquire_waiting(new_window, requested, &mut |_| {})
     }
 
+    /// Take this window's lease during an authenticated window takeover or
+    /// rollback while a trial version is running ahead of `current`.
+    pub fn acquire_for_takeover(slot: &str) -> io::Result<Self> {
+        Self::acquire_waiting_with(false, Some(slot), &mut |_| {}, true)
+    }
+
     /// Take this window's lease. While a starting daemon holds the launch
     /// fence for its admission, wait for it: `waiting` hears each check that
     /// finds it still starting, with the time waited so far. An update fails
@@ -616,8 +622,23 @@ impl WindowLease {
         requested: Option<&str>,
         waiting: &mut dyn FnMut(Duration),
     ) -> io::Result<Self> {
+        Self::acquire_waiting_with(new_window, requested, waiting, false)
+    }
+
+    fn acquire_waiting_with(
+        new_window: bool,
+        requested: Option<&str>,
+        waiting: &mut dyn FnMut(Duration),
+        takeover: bool,
+    ) -> io::Result<Self> {
         #[cfg(target_os = "macos")]
-        let publication = crate::install_guard::admit_darwin_state_access()?;
+        let publication = if takeover {
+            Some(crate::install_guard::admit_darwin_inherited_state_access()?)
+        } else {
+            crate::install_guard::admit_darwin_state_access()?
+        };
+        #[cfg(not(target_os = "macos"))]
+        let _ = takeover;
         #[cfg(target_os = "macos")]
         let require_state = publication.is_some();
         #[cfg(not(target_os = "macos"))]

@@ -138,7 +138,7 @@ fn serves(service: &Hello, own: &Path) -> bool {
 pub fn lease(slot: &str, within: Duration) -> std::io::Result<WindowLease> {
     let until = Instant::now() + within;
     loop {
-        match WindowLease::acquire(false, Some(slot)) {
+        match WindowLease::acquire_for_takeover(slot) {
             Err(_) if Instant::now() < until => std::thread::sleep(LOOK),
             taken => return taken,
         }

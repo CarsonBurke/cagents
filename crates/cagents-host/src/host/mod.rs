@@ -655,10 +655,16 @@ pub unsafe fn prepare_daemon_admission(
 ) -> Result<DaemonAdmission, HostError> {
     use crate::instance::DaemonAdmissionGuard;
     let mut passed = supervision.take_fence();
+    #[cfg(target_os = "macos")]
+    let supervised = supervision.successor().is_some();
     let acquire = || {
         #[cfg(target_os = "macos")]
         if let Some(standby) = standby {
             return DaemonAdmissionGuard::acquire_for_standby(standby);
+        }
+        #[cfg(target_os = "macos")]
+        if supervised {
+            return DaemonAdmissionGuard::acquire_supervised(passed.take());
         }
         DaemonAdmissionGuard::acquire_after(passed.take())
     };
