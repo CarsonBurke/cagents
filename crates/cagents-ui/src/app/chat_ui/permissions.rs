@@ -283,7 +283,9 @@ impl Runtime {
                             widget::container(view::copied_body(
                                 self.denial_input(&denial.tool_use_id, input).to_string(),
                             ))
-                            .padding(design::with_vertical_rail(iced::Padding::ZERO)),
+                            .padding(design::with_vertical_rail(
+                                iced::Padding::new(view::FOCUS_RING_ROOM),
+                            )),
                         )
                         .direction(iced::widget::scrollable::Direction::Vertical(
                             design::scrollbar(),
@@ -480,6 +482,7 @@ impl Runtime {
                             .class(cosmic::theme::Text::Custom(design::muted_text))
                             .into(),
                     ])
+                    .padding([0.0, view::FOCUS_RING_ROOM])
                     .width(Length::Fill)
                     .into(),
                 ];
@@ -548,6 +551,7 @@ impl Runtime {
                             .class(cosmic::theme::Text::Custom(design::muted_text))
                             .into(),
                     ])
+                    .padding([0.0, view::FOCUS_RING_ROOM])
                     .width(Length::Fill)
                     .into(),
                 ];
@@ -645,6 +649,41 @@ fn permissions_surface(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The scroll area around each text cuts off what is drawn outside its
+    /// content, and a focus ring stands off the text.
+    #[test]
+    fn the_focus_ring_around_what_is_copied_by_key_is_whole() {
+        use super::super::test_support::text_rings;
+
+        let (mut runtime, _handle) = view::tests::furnished_runtime();
+        let snapshot = Arc::make_mut(&mut runtime.snapshot);
+        snapshot.permission_denials.push(denial());
+        snapshot.permissions = Some(chat::PermissionSettings {
+            rules: vec![chat::PermissionRule {
+                behavior: chat::PermissionBehavior::Allow,
+                rule: "Bash(npm test)".into(),
+                source: "userSettings".into(),
+            }],
+            environment: vec![chat::PermissionEnvironment {
+                text: "Source control: github.com/my-org".into(),
+                source: "userSettings".into(),
+            }],
+        });
+        // A block's reason and input, a rule and a fact about the setup.
+        for (page, texts) in [(Page::Blocked, 2), (Page::Rules, 1), (Page::Environment, 1)] {
+            runtime.permissions_form.page = page;
+            let mut element = runtime.permissions_view(true, 520.0, None, None);
+            let rings = text_rings(&mut element, iced::Size::new(520.0, 2000.0));
+            assert_eq!(rings.len(), texts, "{page:?}: {rings:?}");
+            for (ring, content) in rings {
+                assert!(
+                    ring.is_within(&content),
+                    "{page:?}: {ring:?} in {content:?}"
+                );
+            }
+        }
+    }
 
     fn denial() -> chat::PermissionDenial {
         chat::PermissionDenial {

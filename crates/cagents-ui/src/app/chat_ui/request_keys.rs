@@ -1089,6 +1089,58 @@ mod tests {
             .find(|node| IdEq::eq(node.id(), &A11yId::from(words.clone())))
             .and_then(|node| node.node().label());
         assert_eq!(named, Some("Which shape?"));
+        chat.cache = ui.into_cache();
+
+        // The palette opens by key and closes again. Words can't be typed
+        // into, so it gives the keyboard to the message box and not to them.
+        let opened = chat.app.enter_window_overlay(widget::Id::new("palette"));
+        let (_, focused) = chat.plays(opened, [drawn()]);
+        assert_ne!(focused, Some(Some(words)), "the palette has it");
+        let closed = chat.app.leave_window_overlay();
+        let (_, focused) = chat.plays(closed, [drawn()]);
+        assert_eq!(focused, Some(Some(chat.composer())));
+    }
+
+    /// A screen reader hears the question on the way to its answers: the
+    /// question itself is no stop for Tab, and "round" says nothing alone.
+    #[test]
+    fn a_questions_answers_are_grouped_under_its_words() {
+        use iced_accessibility::accesskit::{NodeId, Role};
+
+        for (multiple, group) in [(false, Role::RadioGroup), (true, Role::Group)] {
+            let mut asked = question("one");
+            asked.fields[0].multiple = multiple;
+            let chat = Chat::asked(&[asked]);
+            let mut renderer = crate::app::tests::headless_renderer();
+            let ui = UserInterface::build(
+                chat.app.card_view(chat.card, true, false),
+                WINDOW,
+                Cache::new(),
+                &mut renderer,
+            );
+            let tree = ui.a11y_nodes(iced::mouse::Cursor::Unavailable);
+            let nodes: Vec<_> = super::super::test_support::a11y_nodes(&tree).collect();
+            let groups: Vec<_> = nodes
+                .iter()
+                .filter(|node| node.node().role() == group)
+                .filter(|node| node.node().label() == Some("Which shape?"))
+                .collect();
+            let [found] = groups.as_slice() else {
+                panic!("one group for the question: {groups:?}");
+            };
+            let answers: Vec<_> = found
+                .node()
+                .children()
+                .iter()
+                .filter_map(|child| {
+                    nodes
+                        .iter()
+                        .find(|node| NodeId::from(node.id().clone()) == *child)
+                })
+                .filter_map(|node| node.node().label())
+                .collect();
+            assert_eq!(answers, ["round", "square"]);
+        }
     }
 
     /// An agent writes a question's answers, and may write one twice or leave

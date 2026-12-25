@@ -7504,7 +7504,7 @@ fn lay_out_with_status_bar(
 }
 
 /// A settled conversation with every footer control a provider offers.
-pub(super) fn furnished_runtime() -> (Runtime, Arc<ClientHandle>) {
+pub(in crate::app::chat_ui) fn furnished_runtime() -> (Runtime, Arc<ClientHandle>) {
     let (mut runtime, handle) = frame_cost::live_runtime(&frame_cost::transcript(1));
     let snapshot = Arc::make_mut(&mut runtime.snapshot);
     snapshot.capabilities.model_selection = true;

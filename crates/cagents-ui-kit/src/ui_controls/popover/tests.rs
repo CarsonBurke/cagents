@@ -255,6 +255,94 @@ fn focus_within_walks_the_scope_alone() {
     assert_eq!(focused(&mut run), [second], "no stops leave the focus");
 }
 
+/// A surface that opens over the window returns the keyboard to the control
+/// that had it. Text a click left the keyboard on is none: nothing typed there
+/// goes anywhere, so the surface answers as if nothing had the keyboard.
+#[test]
+fn text_with_the_keyboard_is_no_place_to_return_it_to() {
+    use cosmic::iced::advanced::widget::{Tree, operation, operation::Outcome};
+    use cosmic::iced::advanced::{Layout, layout, widget::Operation};
+    use cosmic::iced::futures::{FutureExt, StreamExt};
+    use cosmic::iced::runtime::{Action, task::into_stream};
+
+    /// The ID of the one text in the row.
+    #[derive(Default)]
+    struct Words(Option<widget::Id>);
+    impl Operation for Words {
+        fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
+            visit(self);
+        }
+        fn focusable(
+            &mut self,
+            id: Option<&widget::Id>,
+            _bounds: iced::Rectangle,
+            state: &mut dyn operation::Focusable,
+        ) {
+            if !state.is_control() {
+                self.0 = id.cloned();
+            }
+        }
+    }
+
+    let renderer = headless_renderer();
+    let [answer, field] = ["answer", "field"].map(widget::Id::new);
+    let button = |id: &widget::Id| -> Element<'static, ()> {
+        widget::button::custom(design::caption("Action"))
+            .id(id.clone())
+            .on_press(())
+            .into()
+    };
+    let mut element: Element<'static, ()> = widget::row::with_children(vec![
+        widget::selectable_text("Which shape?").into(),
+        button(&answer),
+        button(&field),
+    ])
+    .into();
+    let mut tree = Tree::new(&element);
+    let node = element.as_widget_mut().layout(
+        &mut tree,
+        &renderer,
+        &layout::Limits::new(iced::Size::ZERO, iced::Size::new(600.0, 100.0)),
+    );
+    let mut words = Words::default();
+    element
+        .as_widget_mut()
+        .operate(&mut tree, Layout::new(&node), &renderer, &mut words);
+    let words = words.0.expect("the text is told of, by its ID");
+    // Runs what `task` does to the row, and answers what it gives back.
+    let mut run = |task: iced::Task<Option<widget::Id>>| {
+        let mut given = None;
+        let mut steps = into_stream(task).expect("an operation");
+        while let Some(Some(step)) = steps.next().now_or_never() {
+            match step {
+                Action::Widget(mut walk) => loop {
+                    element.as_widget_mut().operate(
+                        &mut tree,
+                        Layout::new(&node),
+                        &renderer,
+                        walk.as_mut(),
+                    );
+                    match walk.finish() {
+                        Outcome::Chain(next) => walk = next,
+                        _ => break,
+                    }
+                },
+                Action::Output(output) => given = output,
+                _ => {}
+            }
+        }
+        given
+    };
+
+    for (held, control) in [(words, None), (answer.clone(), Some(answer))] {
+        run(iced::widget::operation::focus(held));
+        assert_eq!(run(focused_control()), control);
+        run(focus_from(field.clone()));
+        assert_eq!(take_left(), control);
+        assert_eq!(run(focused_control()), Some(field.clone()));
+    }
+}
+
 /// A line that has just listed more beneath it is brought near the top of
 /// its list, with some of what precedes it still in view, and no further
 /// than the list scrolls.

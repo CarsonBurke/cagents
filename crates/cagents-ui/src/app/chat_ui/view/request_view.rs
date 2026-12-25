@@ -334,7 +334,9 @@ impl<'a> RequestCard<'a> {
                 widget::scrollable(
                     widget::column::with_children(rows)
                         .spacing(step::GAP_M)
-                        .padding(design::with_vertical_rail(iced::Padding::ZERO))
+                        .padding(design::with_vertical_rail(iced::Padding::new(
+                            FOCUS_RING_ROOM,
+                        )))
                         .width(Length::Fill),
                 )
                 .direction(iced::widget::scrollable::Direction::Vertical(
@@ -1149,8 +1151,9 @@ impl Runtime {
     }
 }
 
+/// A sentence of an approval, which is copied by key as its values are.
 fn prose(text: &str) -> Element<'_, Message> {
-    widget::container(body(text))
+    widget::container(copied_body(text))
         .max_width(design::READABLE_MEASURE)
         .into()
 }
@@ -1247,7 +1250,7 @@ mod tests {
     use super::*;
     use crate::app::chat_ui::request_card::Cards;
     use crate::app::chat_ui::test_support::{
-        TextsAndProse, a11y_nodes, button_bounds, centre, click, laid_out, operated,
+        TextsAndProse, a11y_nodes, button_bounds, centre, click, laid_out, operated, text_rings,
     };
     use crate::settings::SyntaxTheme;
     use iced::advanced::{Layout, layout, mouse, widget::Tree};
@@ -1415,6 +1418,27 @@ mod tests {
             "{said:?}"
         );
         assert_eq!(buttons, ["Allow once", "Deny"], "nowhere else shows it");
+    }
+
+    /// An approval's reason, notes and values are copied by key, and the ring
+    /// that shows which one has the keyboard is whole: the scroll area around
+    /// them cuts off what is drawn outside its content.
+    #[test]
+    fn an_approvals_words_are_copied_by_key_inside_a_whole_ring() {
+        let mut request = asks(Vec::new());
+        let subject = request.subject.as_mut().unwrap();
+        subject.reason = "The build needs a package.".into();
+        subject.notes = vec!["This replaces the whole file.".into()];
+        subject.details = vec![chat::Detail {
+            label: "Folder".into(),
+            value: "/project".into(),
+        }];
+        let (cards, answers) = (cards(&request), Answers::new());
+        let rings = text_rings(&mut on(&cards, &answers).view(), PANE);
+        assert_eq!(rings.len(), 3, "{rings:?}");
+        for (ring, content) in rings {
+            assert!(ring.is_within(&content), "{ring:?} in {content:?}");
+        }
     }
 
     /// What the card tells the app when a frame shows `request` in a window
