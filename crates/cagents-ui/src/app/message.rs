@@ -726,6 +726,8 @@ pub enum Message {
     TrustWorktreeSetup,
     /// Opens the worktree that has the dialog's branch already.
     OpenExistingWorktree(PathBuf),
+    /// Starts the chat's branch, which no longer exists, again.
+    RestartWorktreeBranch,
     /// Clears Git's record of the worktree that has the dialog's branch and
     /// whose folder is gone.
     RemoveDeadWorktree,
@@ -768,6 +770,8 @@ pub enum Message {
         repository: PathBuf,
         worktree: WorktreeRecord,
         warnings: Vec<crate::process::ProcessFailure>,
+        /// The chat it was made again for, to go on there.
+        resumes: Option<Box<resume_ui::ReturningChat>>,
     },
     PullRequestBaseChanged(String),
     PullRequestHeadChanged(String),

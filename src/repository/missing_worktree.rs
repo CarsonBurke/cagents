@@ -348,9 +348,9 @@ pub fn may_be_disconnected(path: &Path, common: &Path, admin: &Path) -> bool {
 /// on a disk that isn't connected: that ends inside the folder that holds the
 /// repository `common`, which is there.
 ///
-/// A disk leaves its mount point behind, which [`changed_since`] tells from the
-/// folder that held a worktree.
-fn left_of(folder: &Path, common: &Path) -> Option<PathBuf> {
+/// A disk leaves its mount point behind, which [`may_be_disconnected`] tells
+/// from the folder that held a worktree.
+pub fn left_of(folder: &Path, common: &Path) -> Option<PathBuf> {
     if folder.is_dir() {
         return Some(folder.to_owned());
     }

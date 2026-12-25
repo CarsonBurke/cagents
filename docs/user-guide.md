@@ -2099,9 +2099,30 @@ agent has ended in a terminal pane continues in chat in that pane's place, as
 **Switch to chat** on the pane does. Claude's own
 resume list in a terminal leaves out chats you had here, so use this one for them.
 
-If the folder a Claude chat ran in is gone, the chat opens to
-read and names the folder. Put the folder back, then press **Resume
-chat**.
+If the folder a Claude chat ran in is gone, the chat opens to read and names the
+folder. Press **Resume chat**: if the folder was a worktree of an open project,
+you can make it again there. A Codex chat asks as soon as you choose it. Any other
+folder is yours to put back.
+
+**Recreate and resume** checks out the branch it shows in the folder the chat ran
+in, runs the project's worktree setup if it has one, and resumes the chat.
+Deleting a worktree keeps its branch, so its commits are there. Changes that
+weren't committed aren't, unless
+[a snapshot kept them](#restore-what-a-removal-kept). The dialog says when it can
+only guess the branch from the chat, and asks for it when nothing recorded it or
+the worktree was on none. It also says when the branch has changed since the chat
+last ran, no longer exists or is checked out in another worktree. On another
+device it can't tell whether the branch has changed. If you cancel, the chat isn't
+resumed.
+
+When the branch no longer exists, as after its pull request was merged, press
+**Start again and resume** to start it from the default branch, which may not have
+the chat's commits.
+
+A worktree isn't made again while it may be on a disk that isn't connected: when
+the folder that held it is missing too, unless that was inside the project, or
+hasn't changed since the worktree was made. Nor is it while Git's record of it
+still holds work, such as staged changes. The message says what to do.
 
 If cagents can't tell whether a Codex chat is still running somewhere, it keeps the
 chat, says so and doesn't start it a second time.

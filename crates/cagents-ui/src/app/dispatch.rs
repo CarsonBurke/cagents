@@ -2641,6 +2641,7 @@ impl Cagents {
             }
             Message::TrustWorktreeSetup => self.trust_worktree_setup(),
             Message::OpenExistingWorktree(path) => self.open_existing_worktree(path),
+            Message::RestartWorktreeBranch => self.restart_worktree_branch(),
             Message::RemoveDeadWorktree => self.remove_dead_worktree(),
             Message::DeadWorktreeRemoved {
                 dialog,
@@ -2695,6 +2696,7 @@ impl Cagents {
                     repository,
                     worktree,
                     warnings,
+                    resumes: None,
                 })
             }
             Message::WorktreeCreated {
@@ -2702,12 +2704,14 @@ impl Cagents {
                 repository,
                 worktree,
                 warnings,
+                resumes,
             } => {
                 if crate::device::is_remote() {
                     return self.enter_created_device_worktree(
                         project_id,
                         worktree.path,
                         &warnings,
+                        resumes,
                     );
                 }
                 if let Some(session) = &self.session {
@@ -2748,7 +2752,7 @@ impl Cagents {
                     self.notices.record(TransientNotice::warning(Raised::Asked, chat_ui::WAITING_FOR_WORKSPACE));
                     Task::none()
                 } else {
-                    self.open_checkout(worktree.path, true, DurableChange::Content).1
+                    self.enter_created_worktree(worktree.path, resumes)
                 };
                 Task::batch([
                     terminal,

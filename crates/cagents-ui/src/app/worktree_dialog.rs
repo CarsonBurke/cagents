@@ -12,7 +12,8 @@ use crate::{
     device_service::Unanswered,
     model::OperationId,
     repository::{
-        LocalCopy, ValidationError, WorktreeInput, WorktreeOutcome, WorktreeRefs, WorktreeStart,
+        BaseRevision, LocalCopy, ValidationError, WorktreeInput, WorktreeOutcome, WorktreeRefs,
+        WorktreeStart,
     },
     worktree_creation::{self, Refusal},
 };
@@ -33,6 +34,11 @@ pub struct WorktreeDraft {
     /// The removed worktree this draft makes again, by its name, in the
     /// folder `destination` names.
     pub(super) recreates: Option<String>,
+    /// The chat that ran in the worktree this makes again, to go on there.
+    pub(super) resumes: Option<super::resume_ui::ReturningChat>,
+    /// The chat's branch the person agreed to start again. Editing the Branch
+    /// field takes that back.
+    pub(super) restarts: Option<String>,
     /// What Linear said about the issue `branch` names.
     pub(super) issue: Option<linear_issue::IssueLookup>,
     /// Whether the project's setup is left out. Kept while there is no setup
@@ -49,6 +55,13 @@ impl WorktreeDraft {
             branch: branch.into(),
             ..Self::default()
         }
+    }
+
+    /// Whether the person agreed that `request` starts its branch again. A
+    /// remote that couldn't be asked may still have it.
+    fn restarts(&self, request: &CreateWorktreeRequest) -> bool {
+        self.restarts.as_deref() == Some(request.branch.as_str())
+            && request.resolution_warnings.is_empty()
     }
 
     /// Whether an optional field is set, so the options holding it must show.
@@ -92,6 +105,8 @@ pub struct WorktreeInputError {
     detail: Option<String>,
     /// The worktree that has the branch already, where it can be opened.
     pub existing: Option<PathBuf>,
+    /// The chat's own branch, gone, where it can be started again.
+    pub restarts: Option<String>,
     /// The one that has it and whose folder is gone, where cagents can be
     /// asked to clear Git's record of it.
     dead: Option<PathBuf>,
@@ -106,6 +121,7 @@ impl WorktreeInputError {
             message: message.into(),
             detail: None,
             existing: None,
+            restarts: None,
             dead: None,
             branch_exists: false,
         }
@@ -117,6 +133,7 @@ impl WorktreeInputError {
             message: sentence(message.as_ref()),
             detail: None,
             existing: None,
+            restarts: None,
             dead: None,
             branch_exists: false,
         }
@@ -129,6 +146,7 @@ impl WorktreeInputError {
             message: punctuated(detail),
             detail: None,
             existing: None,
+            restarts: None,
             dead: None,
             branch_exists: false,
         }
@@ -137,7 +155,12 @@ impl WorktreeInputError {
     /// Reads a resolution failure as something the form can show.
     pub fn from_resolution(error: &Refusal, draft: &WorktreeDraft) -> Self {
         let Refusal::Invalid(validation) = error else {
-            return Self::general(error.to_string());
+            let message = error.to_string();
+            return Self::general(if draft.resumes.is_some() {
+                without_elsewhere(&message)
+            } else {
+                message
+            });
         };
         let custom_destination = !draft.destination.trim().is_empty();
         match validation {
@@ -175,6 +198,9 @@ impl WorktreeInputError {
             ValidationError::TrackingRequiresBranch => {
                 Self::at(WorktreeField::Base, "Tracking needs a branch as the base.")
             }
+            ValidationError::DestinationOccupied if draft.resumes.is_some() => Self::general(
+                "Something else is now where this chat's worktree was. Move it away, then try again.",
+            ),
             ValidationError::DestinationOccupied if custom_destination => Self::at(
                 WorktreeField::Destination,
                 "Something already exists at this destination. Choose a new folder.",
@@ -217,6 +243,18 @@ fn invalid_value(detail: &str, typed: &str, noun: &str) -> String {
         // significant: it is punctuated, never capitalized.
         punctuated(detail)
     }
+}
+
+/// `refusal` to replace a missing worktree's record without its advice to
+/// make the worktree elsewhere: a chat goes on only in the folder it ran in.
+fn without_elsewhere(refusal: &str) -> String {
+    let Some((before, rest)) = refusal
+        .split_once("To leave it as it is, ")
+        .and_then(|(before, advice)| Some((before, advice.split_once(". ")?.1)))
+    else {
+        return refusal.to_owned();
+    };
+    format!("{before}{rest}")
 }
 
 /// A message ending as a sentence does.
@@ -351,7 +389,12 @@ impl WorktreeDialog {
 
     /// Shows `error` beside its field, opening the options when the field is
     /// one of theirs, and moves the cursor there.
-    fn show_error(&mut self, error: WorktreeInputError) -> Task<Message> {
+    fn show_error(&mut self, mut error: WorktreeInputError) -> Task<Message> {
+        // A chat only goes on in the folder it ran in, on its own branch, so
+        // there is no option to open for another.
+        if self.draft.resumes.is_some() {
+            error.field = error.field.filter(|field| !field.optional());
+        }
         let field = error.field.unwrap_or(WorktreeField::Branch);
         self.advanced |= field.optional();
         self.error = Some(error);
@@ -383,6 +426,9 @@ impl WorktreeDialog {
         };
         // What was asked for is being changed.
         self.create_when_answered = false;
+        if field == WorktreeField::Branch {
+            self.draft.restarts = None;
+        }
         *match field {
             WorktreeField::Branch => &mut self.draft.branch,
             WorktreeField::Base => &mut self.draft.base,
@@ -1090,10 +1136,22 @@ impl Cagents {
         };
         dialog.resolving = None;
         match result {
-            Ok(request) if dialog.names_existing() && !request.checks_out_existing() => {
+            // A returning chat's branch is answered for below.
+            Ok(request)
+                if dialog.draft.resumes.is_none()
+                    && dialog.names_existing()
+                    && !request.checks_out_existing() =>
+            {
                 dialog.refuse_missing(request.branch.as_str())
             }
             Ok(mut request) => {
+                if let Some(chat) = &dialog.draft.resumes
+                    && !request.checks_out_existing()
+                    && !dialog.draft.restarts(&request)
+                {
+                    let missing = no_branch(chat, &request);
+                    return dialog.show_error(missing);
+                }
                 let draft = dialog.submitted_draft();
                 let replaces = dialog.replaces;
                 request.setup_intent = dialog.setup_intent();
@@ -1122,6 +1180,27 @@ impl Cagents {
         };
         dialog.cancel();
         self.open_project_worktree(Some(dialog.project_id), path)
+    }
+
+    /// Starts the chat's branch again, as the dialog's error offers.
+    pub(super) fn restart_worktree_branch(&mut self) -> Task<Message> {
+        let Some(dialog) = self
+            .dialogs
+            .worktree
+            .as_mut()
+            .filter(|dialog| !dialog.busy())
+        else {
+            return Task::none();
+        };
+        let Some(branch) = dialog
+            .error
+            .as_ref()
+            .and_then(|error| error.restarts.clone())
+        else {
+            return Task::none();
+        };
+        dialog.draft.restarts = Some(branch);
+        self.submit_worktree_dialog()
     }
 
     /// Frees the dialog's branch from a worktree whose folder is gone. The
@@ -1304,25 +1383,32 @@ impl Cagents {
             .error
             .as_ref()
             .filter(|error| error.field == Some(WorktreeField::Branch));
-        let existing = branch_error.and_then(|error| error.existing.as_ref());
-        let dead = branch_error.is_some_and(|error| error.dead.is_some());
-        let branch_note = field_error(WorktreeField::Branch)
-            .map(|message| {
-                let note = error_note(message);
-                match existing {
-                    Some(path) => note_with_button(
+        let branch_note = branch_error
+            .map(|error| {
+                let note = error_note(&error.message);
+                if let Some(path) = &error.existing {
+                    note_with_button(
                         note,
                         "Open worktree",
                         "dialog.worktree.open-existing",
                         editable.then(|| Message::OpenExistingWorktree(path.clone())),
-                    ),
-                    None if dead => note_with_button(
+                    )
+                } else if error.dead.is_some() {
+                    note_with_button(
                         note,
                         "Remove its record",
                         "dialog.worktree.remove-dead",
                         editable.then_some(Message::RemoveDeadWorktree),
-                    ),
-                    None => note,
+                    )
+                } else if error.restarts.is_some() {
+                    note_with_button(
+                        note,
+                        "Start again and resume",
+                        "dialog.worktree.restart-branch",
+                        editable.then_some(Message::RestartWorktreeBranch),
+                    )
+                } else {
+                    note
                 }
             })
             .map(|error| match dialog.issue_note(editable) {
@@ -1341,9 +1427,15 @@ impl Cagents {
         let heading: Vec<Element<'_, Message>> = match &dialog.draft.recreates {
             Some(name) => vec![
                 design::title(format!("Recreate worktree {name}")).into(),
-                design::caption(format!(
-                    "It was removed from {project}. This checks out its branch again in the folder it was in."
-                ))
+                design::caption(if dialog.draft.resumes.is_some() {
+                    format!(
+                        "This chat's worktree was removed from {project}. This checks out the branch below in the folder it was in, then resumes the chat."
+                    )
+                } else {
+                    format!(
+                        "It was removed from {project}. This checks out its branch again in the folder it was in."
+                    )
+                })
                 .into(),
                 // The label stays whole and the path gives way at its start,
                 // so the folder's own name, at its end, stays in view.
@@ -1395,6 +1487,15 @@ impl Cagents {
         }
         if let Some(detail) = branch_error.and_then(|error| error.detail.as_deref()) {
             rows.insert(2, error_block(detail, "dialog.worktree.error-detail"));
+        }
+        if let Some(chat) = &dialog.draft.resumes {
+            // The options name another base or folder, which it can't go on in.
+            rows.pop();
+            rows.extend(
+                chat.caveats(&dialog.draft.branch)
+                    .into_iter()
+                    .map(|caveat| design::caption(caveat).into()),
+            );
         }
         if let Some(notice) = &dialog.checkout_notice {
             rows.insert(1, design::caption(notice).into());
@@ -1514,7 +1615,9 @@ impl Cagents {
                 .id(widget::Id::new("dialog.worktree.cancel"))
                 .on_press(Message::CancelDialog)
                 .into(),
-            crate::ui_controls::button::primary(if dialog.draft.recreates.is_some() {
+            crate::ui_controls::button::primary(if dialog.draft.resumes.is_some() {
+                "Recreate and resume"
+            } else if dialog.draft.recreates.is_some() {
                 "Recreate worktree"
             } else {
                 "Create worktree"
@@ -1538,6 +1641,42 @@ impl Cagents {
             editable.then_some(Message::CancelDialog),
         ))
     }
+}
+
+/// Why a chat can't go on with the branch `request` names, which isn't there:
+/// it went, as after a merge, the name is another, or not every remote could
+/// say. One that went can be started again, as `request` would.
+fn no_branch(
+    chat: &super::resume_ui::ReturningChat,
+    request: &CreateWorktreeRequest,
+) -> WorktreeInputError {
+    let branch = request.branch.as_str();
+    let message = if !request.resolution_warnings.is_empty() {
+        format!(
+            "There is no branch {branch} here, and not every remote could be asked for it. Try again once they can be reached, or enter another branch."
+        )
+    } else if chat.was_on(branch) {
+        let base = match &request.base {
+            BaseRevision::LocalBranch(base) => base.as_str().to_owned(),
+            BaseRevision::RemoteRef(base) => base
+                .strip_prefix("refs/remotes/")
+                .unwrap_or(base)
+                .to_owned(),
+            BaseRevision::ObjectId(base) => format!("commit {}", base.get(..8).unwrap_or(base)),
+        };
+        return WorktreeInputError {
+            restarts: Some(branch.to_owned()),
+            ..WorktreeInputError::at(
+                WorktreeField::Branch,
+                format!(
+                    "The branch {branch} no longer exists. Start it again from {base}, which may not have this chat's commits, or enter another branch."
+                ),
+            )
+        };
+    } else {
+        format!("There is no branch {branch}. Check its name.")
+    };
+    WorktreeInputError::at(WorktreeField::Branch, message)
 }
 
 /// Empties the Base branch field.
@@ -2437,6 +2576,7 @@ mod tests {
             message: long_message(),
             detail: None,
             existing: None,
+            restarts: None,
             dead: None,
             branch_exists: false,
         });
@@ -2465,6 +2605,7 @@ mod tests {
             message: long_message(),
             detail: None,
             existing: None,
+            restarts: None,
             dead: None,
             branch_exists: false,
         });
@@ -2586,6 +2727,330 @@ mod tests {
                 created_at_unix_ms: 0,
             }),
         );
+    }
+
+    /// A chat's worktree is made again only on a branch there is: a name Git
+    /// doesn't know would start a new branch without the chat's commits.
+    #[test]
+    fn a_returning_chat_takes_only_a_branch_there_is() {
+        use crate::repository::{BaseRevision, ValidatedBranchName};
+        let Fixture {
+            mut app,
+            project,
+            _state,
+        } = fixture();
+        let chat = super::super::resume_ui::ReturningChat::for_test(Some("feature/one"));
+        drop(app.open_worktree_dialog(
+            project,
+            "/repo".into(),
+            WorktreeDraft {
+                destination: "/one".into(),
+                recreates: Some("one".into()),
+                resumes: Some(chat),
+                ..WorktreeDraft::branch("feature/one")
+            },
+            None,
+        ));
+        assert!(app.worktree_dialog_view().is_some());
+        setup_read(&mut app, None);
+        let answer = |app: &mut Cagents, base| {
+            drop(app.update(Message::SubmitWorktree));
+            let id = resolution(app);
+            drop(app.update(Message::WorktreeInputResolved {
+                project_id: project,
+                operation_id: id,
+                result: Ok(Box::new(CreateWorktreeRequest {
+                    base,
+                    ..request(id)
+                })),
+            }));
+            id
+        };
+        let id = answer(&mut app, BaseRevision::object_id("a".repeat(40)).unwrap());
+        let error = dialog(&app).error.as_ref().expect("it is refused");
+        assert_eq!(error.field, Some(WorktreeField::Branch));
+        assert!(
+            error.message.contains("feature/one no longer exists"),
+            "{}",
+            error.message
+        );
+        assert!(!app.worktree_operations.contains_key(&id));
+
+        let branch = ValidatedBranchName::parse("feature/one").unwrap();
+        let id = answer(&mut app, BaseRevision::LocalBranch(branch));
+        assert!(app.dialogs.worktree.is_none());
+        assert!(app.worktree_operations.contains_key(&id));
+    }
+
+    /// A merged pull request often took the chat's branch along. It is started
+    /// again only once the person says so, and no remote may still have it.
+    #[test]
+    fn a_chats_gone_branch_starts_again_only_when_asked() {
+        let Fixture {
+            mut app,
+            project,
+            _state,
+        } = fixture();
+        let chat = super::super::resume_ui::ReturningChat::for_test(Some("feature/one"));
+        drop(app.open_worktree_dialog(
+            project,
+            "/repo".into(),
+            WorktreeDraft {
+                destination: "/one".into(),
+                recreates: Some("one".into()),
+                resumes: Some(chat),
+                ..WorktreeDraft::branch("feature/one")
+            },
+            None,
+        ));
+        setup_read(&mut app, None);
+        // The form took it for one there is, until the request looked.
+        app.dialogs.worktree.as_mut().unwrap().existing = Some("feature/one".into());
+        let answer = |app: &mut Cagents, asked: Message, unreachable: bool| {
+            drop(app.update(asked));
+            let id = resolution(app);
+            let mut new = request(id);
+            new.resolution_warnings
+                .extend(unreachable.then(unreachable_remote));
+            drop(app.update(Message::WorktreeInputResolved {
+                project_id: project,
+                operation_id: id,
+                result: Ok(Box::new(new)),
+            }));
+            app.worktree_operations.contains_key(&id)
+        };
+        for _ in 0..2 {
+            assert!(!answer(&mut app, Message::SubmitWorktree, false));
+            let error = dialog(&app).error.as_ref().expect("it is refused");
+            assert_eq!(error.restarts.as_deref(), Some("feature/one"));
+            assert!(
+                error
+                    .message
+                    .contains("from commit aaaaaaaa, which may not have"),
+                "{}",
+                error.message
+            );
+            assert!(app.worktree_dialog_view().is_some());
+        }
+        assert!(!answer(&mut app, Message::RestartWorktreeBranch, true));
+        let error = dialog(&app).error.as_ref().expect("it is refused");
+        assert_eq!(error.restarts, None, "a remote may still have it");
+
+        // Another name takes the agreement back, though it is changed back.
+        for typed in ["feature/on", "feature/one"] {
+            drop(app.update(Message::WorktreeBranchChanged(typed.into())));
+        }
+        assert!(!answer(&mut app, Message::SubmitWorktree, false));
+        assert!(answer(&mut app, Message::RestartWorktreeBranch, false));
+        assert!(app.dialogs.worktree.is_none());
+    }
+
+    /// What Git says of a remote it couldn't ask.
+    fn unreachable_remote() -> crate::process::ProcessFailure {
+        crate::process::ProcessFailure {
+            kind: crate::process::ProcessFailureKind::TimedOut,
+            program: "git".into(),
+            exit_code: None,
+            signal: None,
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            message: "Could not check origin".into(),
+            started: true,
+        }
+    }
+
+    /// What the dialog says of a name that no branch has.
+    #[test]
+    fn a_branch_that_isnt_there_is_told_from_a_mistyped_or_unchecked_one() {
+        let chat = super::super::resume_ui::ReturningChat::for_test(Some("feature/one"));
+        let mut asked = request(OperationId::new());
+        let said = |asked: &CreateWorktreeRequest| no_branch(&chat, asked).message;
+        assert!(said(&asked).contains("no longer exists"));
+        asked.resolution_warnings.push(unreachable_remote());
+        assert!(said(&asked).contains("not every remote could be asked"));
+        asked.resolution_warnings.clear();
+        asked.branch = crate::repository::ValidatedBranchName::parse("feature/onne").unwrap();
+        assert_eq!(
+            said(&asked),
+            "There is no branch feature/onne. Check its name."
+        );
+    }
+
+    /// The creation of a worktree a chat waits for, as started by its dialog.
+    fn returning_creation(app: &mut Cagents, project: ProjectId) -> OperationId {
+        let id = OperationId::new();
+        drop(app.start_worktree_operation(
+            project,
+            request(id),
+            Some(WorktreeDraft {
+                resumes: Some(super::super::resume_ui::ReturningChat::for_test(Some(
+                    "feature/one",
+                ))),
+                ..WorktreeDraft::branch("feature/one")
+            }),
+        ));
+        id
+    }
+
+    /// The chat goes on in the worktree made for it, unless the person
+    /// cancelled, even when Git had finished before that reached it.
+    #[tokio::test]
+    async fn a_cancelled_creation_resumes_no_chat_though_git_finished_first() {
+        use cosmic::iced::futures::StreamExt;
+        for cancelled in [false, true] {
+            let Fixture {
+                mut app,
+                project,
+                _state,
+            } = fixture();
+            app.dialogs.worktree = None;
+            let id = returning_creation(&mut app, project);
+            if cancelled {
+                drop(app.cancel_worktree_operation(id));
+            }
+            let done = app.finish_worktree_operation(
+                id,
+                1,
+                Ok(crate::repository::WorktreeOperationReport {
+                    operation_id: id,
+                    generation: 1,
+                    request: Some(request(id)),
+                    state: WorktreeOperationState::Created,
+                    outcome: Some(WorktreeCreationOutcome::Created {
+                        worktree: crate::repository::WorktreeRecord {
+                            id: crate::repository::stable_worktree_id(Path::new("/one")),
+                            path: "/one".into(),
+                            branch: Some("refs/heads/feature/one".into()),
+                            head_oid: None,
+                            detached: false,
+                            bare: false,
+                            lock: Default::default(),
+                            prunable_reason: None,
+                            created_at_unix_ms: None,
+                        },
+                        warnings: Vec::new(),
+                    }),
+                    detail: String::new(),
+                    created_at_unix_ms: 0,
+                }),
+            );
+            let mut replies = iced::runtime::task::into_stream(done).unwrap();
+            let resumes = loop {
+                let reply = replies.next().await.expect("the worktree is entered");
+                if let iced::runtime::Action::Output(cosmic::Action::App(
+                    Message::WorktreeCreated { resumes, .. },
+                )) = reply
+                {
+                    break resumes;
+                }
+            };
+            assert_eq!(resumes.is_some(), !cancelled);
+            let told = app
+                .notices
+                .entries
+                .iter()
+                .any(|entry| entry.notice.message.contains("the chat wasn't resumed"));
+            assert_eq!(told, cancelled);
+        }
+    }
+
+    /// A creation that failed says what became of the chat waiting for it.
+    #[test]
+    fn a_failed_creation_says_its_chat_was_not_resumed() {
+        let Fixture {
+            mut app,
+            project,
+            _state,
+        } = fixture();
+        app.dialogs.worktree = None;
+        let id = returning_creation(&mut app, project);
+        not_created(&mut app, id, "The disk is full");
+        assert_eq!(
+            app.worktree_operations[&id].failure(),
+            Some("The disk is full. The chat wasn't resumed.")
+        );
+    }
+
+    /// A folder deleted without Git leaves a record that can hold work. The
+    /// dialog says so, without advice it has no field for.
+    #[test]
+    fn a_returning_chat_replaces_no_record_that_holds_work() {
+        use crate::repository::test_fixture::git::git;
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let (repository, worktree) = (root.join("repo"), root.join("topic"));
+        std::fs::create_dir(&repository).unwrap();
+        git(&repository, &["init", "-q", "-b", "main"]);
+        git(
+            &repository,
+            &["commit", "-q", "--allow-empty", "-m", "Start"],
+        );
+        let path = worktree.to_str().unwrap();
+        git(&repository, &["worktree", "add", "-q", "-b", "topic", path]);
+        std::fs::write(worktree.join("new.txt"), "only staged").unwrap();
+        git(&worktree, &["add", "new.txt"]);
+        std::fs::remove_dir_all(&worktree).unwrap();
+
+        // One on no branch, whose commit only its record names.
+        let detached = root.join("detached");
+        let loose = detached.to_str().unwrap();
+        git(&repository, &["branch", "other"]);
+        git(
+            &repository,
+            &["worktree", "add", "-q", "--detach", loose, "main"],
+        );
+        git(
+            &detached,
+            &["commit", "-q", "--allow-empty", "-m", "On no branch"],
+        );
+        std::fs::remove_dir_all(&detached).unwrap();
+
+        let said = |branch: &str, path: &str, resumes| {
+            let refusal = Refusal::from(
+                RepositoryService::system("git")
+                    .resolve_worktree_request(
+                        &WorktreeInput {
+                            repository: repository.clone(),
+                            input: branch.into(),
+                            base: String::new(),
+                            managed_directory: ".worktrees".into(),
+                            destination: path.into(),
+                            operation_id: OperationId::new(),
+                        },
+                        &CancellationToken::new(),
+                    )
+                    .unwrap_err(),
+            );
+            let draft = WorktreeDraft {
+                destination: path.into(),
+                resumes,
+                ..WorktreeDraft::branch(branch)
+            };
+            WorktreeInputError::from_resolution(&refusal, &draft).message
+        };
+        for (branch, path, holds, way_on) in [
+            (
+                "topic",
+                path,
+                "still keeps staged changes",
+                "git worktree repair",
+            ),
+            (
+                "other",
+                loose,
+                "has 1 commit on no branch",
+                "git branch NAME",
+            ),
+        ] {
+            let plain = said(branch, path, None);
+            assert!(plain.contains("another destination"), "{plain}");
+            let chat = super::super::resume_ui::ReturningChat::for_test(Some(branch));
+            let said = said(branch, path, Some(chat));
+            assert!(said.contains(holds), "{said}");
+            assert!(said.contains(way_on), "{said}");
+            assert!(!said.contains("To leave it as it is"), "{said}");
+            assert!(!said.contains("another destination"), "{said}");
+        }
     }
 
     /// A resolved request closes the dialog and becomes a creation row; if the

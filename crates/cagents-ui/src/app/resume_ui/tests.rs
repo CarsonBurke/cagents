@@ -4677,3 +4677,160 @@ fn pointing_at_a_row_selects_it_and_leaving_keeps_preview_and_highlight_together
         projections
     );
 }
+
+/// A window with one project at `repository`, whose folder is made.
+fn app_with_project(root: &Path, repository: &Path) -> (Cagents, ProjectId) {
+    std::fs::create_dir_all(repository).unwrap();
+    std::fs::create_dir(root.join("runtime")).unwrap();
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    app.worktree_protections
+        .use_fixture_runtime(root.join("runtime"));
+    let project = ProjectId::new();
+    let mut listed = SidebarProject::new(
+        project,
+        RepositoryId::new(),
+        "project".into(),
+        repository.to_path_buf(),
+        Vec::new(),
+        Vec::new(),
+    );
+    listed.primary = Some(repository.to_path_buf());
+    app.sidebar_model.projects.push(listed);
+    (app, project)
+}
+
+/// A closed Codex chat that ran in `directory`, with an account at `home`.
+fn closed_codex_chat(directory: &Path, home: &Path) -> SavedConversation {
+    let mut entry = saved(directory);
+    entry.session = chat::fresh_session(
+        Provider::Codex,
+        TerminalId::new(),
+        directory.into(),
+        &crate::account::Account::system(Provider::Codex),
+    )
+    .unwrap();
+    entry.session.launch.session_id = Some("0199a2b4-5c6d-7e8f-9a0b-1c2d3e4f5a6b".into());
+    let environment = &mut entry.session.launch.recipe.environment;
+    environment.insert("HOME".into(), home.display().to_string());
+    environment.remove("CODEX_HOME");
+    entry
+}
+
+/// Its worktree was deleted, as one that finished is: choosing the chat
+/// offers to make it again on its branch, and the chat, not an empty
+/// terminal, is what then opens there.
+#[tokio::test]
+async fn a_chat_whose_worktree_was_deleted_makes_it_again_and_goes_on_there() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let repository = root.join("repo");
+    let worktree = repository.join(".worktrees/topic");
+    let (mut app, project_id) = app_with_project(&root, &repository);
+    app.channel_ui
+        .known_branches
+        .insert(worktree.clone(), "feat/topic".into());
+    let entry = closed_codex_chat(&worktree, &root);
+
+    // With what held it gone too, it may be on a disk that isn't connected.
+    drop(app.resume_saved_conversation(entry.clone()));
+    let refused = app.resume_ui.error.clone().expect("it says so");
+    assert!(refused.contains("a disk that isn't connected"), "{refused}");
+    std::fs::create_dir(worktree.parent().unwrap()).unwrap();
+
+    let offer = app.resume_saved_conversation(entry.clone());
+    assert_eq!(app.resume_ui.error, None);
+    let mut replies = iced::runtime::task::into_stream(offer).unwrap();
+    let Some(iced::runtime::Action::Output(cosmic::Action::App(Message::ResumeConversation(
+        gone @ Action::WorktreeGone(_),
+    )))) = replies.next().await
+    else {
+        panic!("a deleted worktree is offered again");
+    };
+    // Nothing opens over a dialog that came up meanwhile.
+    app.settings_ui.reset_confirm = true;
+    drop(app.update_resume(gone.clone()));
+    assert!(app.dialogs.worktree.is_none());
+    app.settings_ui.reset_confirm = false;
+    drop(app.update_resume(gone));
+    let draft = app.dialogs.worktree.take().expect("the dialog").draft;
+    assert_eq!(draft.branch, "feat/topic");
+    assert_eq!(draft.destination, worktree.display().to_string());
+    assert_eq!(draft.recreates.as_deref(), Some("topic"));
+    assert!(app.durable.cards.is_empty(), "nothing starts before it");
+
+    std::fs::create_dir(&worktree).unwrap();
+    drop(app.update(Message::WorktreeCreated {
+        project_id,
+        repository,
+        worktree: crate::repository::WorktreeRecord {
+            id: crate::repository::stable_worktree_id(&worktree),
+            path: worktree.clone(),
+            branch: Some("refs/heads/feat/topic".into()),
+            head_oid: None,
+            detached: false,
+            bare: false,
+            lock: Default::default(),
+            prunable_reason: None,
+            created_at_unix_ms: None,
+        },
+        warnings: Vec::new(),
+        resumes: draft.resumes.map(Box::new),
+    }));
+    let opened: Vec<_> = app.durable.cards.iter().map(|card| &card.kind).collect();
+    let [CardKind::Chat(session)] = opened[..] else {
+        panic!("only the chat opens: {opened:?}");
+    };
+    assert_eq!(session.launch.session_id, entry.session.launch.session_id);
+    assert_eq!(session.launch.recipe.working_directory, worktree);
+}
+
+/// A folder nothing says was a worktree isn't guessed to be one.
+#[test]
+fn a_chat_whose_plain_folder_is_gone_still_names_it() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let repository = root.join("repo");
+    let (mut app, _) = app_with_project(&root, &repository);
+    for gone in ["notes", ".worktrees/group/topic"] {
+        let gone = repository.join(gone);
+        drop(app.resume_saved_conversation(closed_codex_chat(&gone, &root)));
+        assert!(
+            app.resume_ui
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains(&gone.display().to_string())),
+            "{:?}",
+            app.resume_ui.error
+        );
+    }
+}
+
+/// The picker says a worktree is gone only of one its project no longer lists,
+/// or whose own folder is missing: a folder within one that is there is just
+/// gone.
+#[test]
+fn a_folder_gone_within_a_listed_worktree_is_no_removed_worktree() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let repository = root.join("repo");
+    let (mut app, _) = app_with_project(&root, &repository);
+    let worktree = repository.join(".worktrees/topic");
+    app.channel_ui
+        .known_branches
+        .insert(worktree.clone(), "feat/topic".into());
+    assert!(app.worktree_was_removed(&worktree.join("src")));
+    app.sidebar_model.projects[0]
+        .worktrees
+        .push(crate::sidebar::SidebarWorktree::new(
+            crate::model::WorktreeId::new(),
+            worktree.clone(),
+            Some("feat/topic".into()),
+            false,
+            false,
+            None,
+            None,
+            None,
+        ));
+    assert!(!app.worktree_was_removed(&worktree.join("src")));
+    assert!(app.worktree_was_removed(&worktree));
+}

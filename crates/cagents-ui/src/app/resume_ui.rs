@@ -14,8 +14,11 @@ use cagents_conversation_history::{
 use cosmic::iced::futures::StreamExt;
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
+mod gone_worktree;
 mod heard;
 mod view;
+
+pub(super) use gone_worktree::ReturningChat;
 
 /// Conversations read before the first found ones are listed, so the newest
 /// appear at once, and between later listings.
@@ -550,6 +553,8 @@ pub enum Action {
     ),
     QueuedDraftChecked(u64, Box<SavedConversation>, Option<ExitedQueueKey>, bool),
     KeptDraftDirectory(u64, Result<PathBuf, String>),
+    /// What is known of the removed worktree a chat is to go on in.
+    WorktreeGone(Box<gone_worktree::GoneWorktree>),
     QueueRecipientScope(
         CardId,
         u64,
@@ -1661,6 +1666,7 @@ impl Cagents {
             Action::KeptDraftDirectory(attempt, result) => {
                 self.finish_kept_draft_recovery(attempt, result)
             }
+            Action::WorktreeGone(gone) => self.open_gone_worktree(*gone),
             Action::Prepared(card, attempt, result, queue) => {
                 self.complete_resume(ResumeCompletion::Prepared(card, attempt, result, queue))
             }
@@ -2971,6 +2977,14 @@ impl Cagents {
         if self.directory_gone(&session.launch.recipe.working_directory) {
             if self.kept_chat_entry(entry.card).is_some() {
                 return self.recover_kept_chat_in_active_workspace(entry);
+            }
+            if let Some(offer) =
+                self.offer_gone_worktree(entry.card, entry.title.clone(), session, false)
+            {
+                return offer.unwrap_or_else(|refusal| {
+                    self.resume_error(&refusal);
+                    Task::none()
+                });
             }
             self.resume_error(&missing_directory(session));
             return Task::none();

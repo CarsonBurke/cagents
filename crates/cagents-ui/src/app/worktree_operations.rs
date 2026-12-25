@@ -525,6 +525,11 @@ impl Cagents {
             .outdated_origin
             .take()
             .or_else(|| operation.pr_origin().cloned());
+        let resumes = operation
+            .draft
+            .as_ref()
+            .and_then(|draft| draft.resumes.clone());
+        let withdrawn = operation.termination_requested;
         let repository = operation
             .request
             .as_ref()
@@ -555,6 +560,19 @@ impl Cagents {
                 None
             }
         };
+        if resumes.is_some() {
+            if operation.created_worktree.is_none() {
+                operation.detail = format!(
+                    "{} The chat wasn't resumed.",
+                    worktree_dialog::punctuated(&operation.detail)
+                );
+            } else if withdrawn {
+                self.notices.record(TransientNotice::warning(
+                    Raised::Asked,
+                    "You cancelled, so the chat wasn't resumed.",
+                ));
+            }
+        }
         let failure = operation.failure_notice(id);
         self.sync_worktree_operation_rows();
         if let Some(failure) = failure {
@@ -617,6 +635,9 @@ impl Cagents {
                     repository,
                     worktree,
                     warnings,
+                    // Git can finish before a cancellation reaches it, which
+                    // called the chat off all the same.
+                    resumes: resumes.filter(|_| !withdrawn).map(Box::new),
                 }),
                 setup,
             ]);
