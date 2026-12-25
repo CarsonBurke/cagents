@@ -734,6 +734,9 @@ fn run(options: Options<'_>, first_frame_probe: bool) -> Result<(), Box<dyn std:
     let slot = scoped_slot.as_deref();
     if let (Some(device), Some(slot)) = (cagents::device::selected(), slot) {
         let _ = DEVICE_WINDOW.set((device.name.clone(), slot.to_owned()));
+        if let Err(error) = cagents::instance::mark_window_opening(slot) {
+            tracing::warn!(%error, slot, "could not mark this window's saved state as in use");
+        }
     }
     prepare_device(caller_reports_startup_failure)?;
     if !first_frame_probe
