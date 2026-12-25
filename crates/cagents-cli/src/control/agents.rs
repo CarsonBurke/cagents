@@ -655,6 +655,22 @@ impl WaitTarget {
     }
 }
 
+/// Whether `status`, the latest sample of `target`, ends its wait. Codex working
+/// on a goal is idle for a moment between two turns, so a Codex agent whose run
+/// succeeded has to be idle in two samples in a row. `idle` says whether the
+/// sample before was.
+fn wait_settled(target: WaitTarget, status: &ObservedStatus, idle: &mut bool) -> bool {
+    if !status.state.wait_ready() {
+        *idle = false;
+        return false;
+    }
+    let may_go_on = matches!(target, WaitTarget::Agent { .. })
+        && status.agent.spec.provider == cagents::agent::Provider::Codex
+        && !status.agent.closed
+        && status.state == State::Succeeded;
+    std::mem::replace(idle, true) || !may_go_on
+}
+
 /// The caller's agents a wait on all of them is for: those working, queued or
 /// asking for input.
 fn unfinished(summaries: &[Summary]) -> Vec<WaitTarget> {
@@ -667,7 +683,6 @@ fn unfinished(summaries: &[Summary]) -> Vec<WaitTarget> {
         })
         .collect()
 }
-
 /// Reuse one owned-agent listing for all live observations in a wait pass.
 /// The run record is read separately and can stay cached once it finishes.
 fn observe_wait_turn(
@@ -815,8 +830,10 @@ impl WaitAgents for ControlClient {
                 messages,
             })
         };
+        let mut idle = vec![false; targets.len()];
+        let mut settled = vec![false; targets.len()];
         let mut initial_summaries = None;
-        for &target in targets {
+        for (index, &target) in targets.iter().enumerate() {
             let mut status = match read_wait_run(self, &authority, target, deadline) {
                 Ok(reply) => status_reply(reply)?,
                 Err(error) if is_timeout_error(&error) => {
@@ -839,24 +856,31 @@ impl WaitAgents for ControlClient {
                 }
                 Err(error) => return Err(wait_error(error, &statuses)),
             }
-            let done = any && status.state.wait_ready();
+            settled[index] = wait_settled(target, &status, &mut idle[index]);
             statuses.push(status);
-            if done {
+            if any && settled[index] {
                 return waited(statuses, false, Vec::new());
             }
         }
         loop {
-            let ready = |status: &ObservedStatus| status.state.wait_ready();
             let done = if any {
-                statuses.iter().any(ready)
+                settled.contains(&true)
             } else {
-                statuses.iter().all(ready)
+                !settled.contains(&false)
             };
             if done {
                 return waited(statuses, false, Vec::new());
             }
+            // At the deadline one idle sample has to do.
+            let timed_out = |idle: &[bool]| {
+                if any {
+                    !idle.contains(&true)
+                } else {
+                    idle.contains(&false)
+                }
+            };
             if Instant::now() >= deadline {
-                return waited(statuses, true, Vec::new());
+                return waited(statuses, timed_out(&idle), Vec::new());
             }
             if messages {
                 match read_wait_mail(self, &authority, deadline) {
@@ -879,7 +903,7 @@ impl WaitAgents for ControlClient {
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
-                return waited(statuses, true, Vec::new());
+                return waited(statuses, timed_out(&idle), Vec::new());
             }
             // A settled run needs only an activity sample, which comes from
             // a listing of all of this caller's agents.
@@ -891,12 +915,12 @@ impl WaitAgents for ControlClient {
                 };
             thread::sleep(interval.min(remaining));
             if Instant::now() >= deadline {
-                return waited(statuses, true, Vec::new());
+                return waited(statuses, timed_out(&idle), Vec::new());
             }
             let mut summaries = None;
-            for (&target, status) in targets.iter().zip(statuses.iter_mut()) {
+            for (index, (&target, status)) in targets.iter().zip(statuses.iter_mut()).enumerate() {
                 if Instant::now() >= deadline {
-                    return waited(statuses, true, Vec::new());
+                    return waited(statuses, timed_out(&idle), Vec::new());
                 }
                 let mut next = None;
                 if !status.run.state.is_terminal() {
@@ -922,7 +946,8 @@ impl WaitAgents for ControlClient {
                 if let Some(next) = next {
                     *status = next;
                 }
-                if any && ready(status) {
+                settled[index] = wait_settled(target, status, &mut idle[index]);
+                if any && settled[index] {
                     break;
                 }
             }
