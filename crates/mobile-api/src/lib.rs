@@ -191,7 +191,15 @@ pub enum Call {
     /// Send a [`Event::Conversation`] with `reset` now, then one for each
     /// change. Only sessions with `watchable` set can be watched.
     #[serde(rename = "conversation.watch")]
-    WatchConversation { session: String },
+    WatchConversation {
+        session: String,
+        /// Whether the person comes back to the conversation they had open,
+        /// whose loaded items and place in it are kept for as long as the
+        /// connection lasts, rather than opening it. Without it, the loaded
+        /// items are kept if they go up to the newest one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        returning: Option<bool>,
+    },
     #[serde(rename = "conversation.unwatch")]
     UnwatchConversation { session: String },
     /// Follow one listed terminal agent's read-only screen.
@@ -220,6 +228,10 @@ pub enum Call {
     /// state says `has_earlier`.
     #[serde(rename = "conversation.load_earlier")]
     LoadEarlier { session: String },
+    /// Show a watched conversation's newest items again, when its state says
+    /// `has_later`.
+    #[serde(rename = "conversation.latest")]
+    ShowLatest { session: String },
     /// Read the saved output of an item in the watched transcript.
     #[serde(rename = "conversation.output")]
     ReadOutput {
@@ -711,6 +723,7 @@ impl Call {
         "conversation.read_checkpoint",
         "conversation.read",
         "conversation.load_earlier",
+        "conversation.latest",
         "conversation.output",
         "conversation.diff",
         "conversation.image",
@@ -774,6 +787,7 @@ impl Call {
             | Self::UnwatchTerminal { .. }
             | Self::RefreshReadCheckpoint { .. }
             | Self::LoadEarlier { .. }
+            | Self::ShowLatest { .. }
             | Self::ReadOutput { .. }
             | Self::ReadDiff { .. }
             | Self::ReadImage { .. }
@@ -2014,6 +2028,10 @@ pub struct ConversationState {
     /// Older items exist beyond the window; `conversation.load_earlier`
     /// fetches them.
     pub has_earlier: bool,
+    /// Newer items exist beyond the window, whose last item says so. A
+    /// computer that sends this takes `conversation.latest`, which shows them.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub has_later: bool,
     pub loading_earlier: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,

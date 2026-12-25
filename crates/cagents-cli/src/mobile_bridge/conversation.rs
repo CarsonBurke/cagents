@@ -31,20 +31,21 @@ use std::{
         mpsc::{self, Receiver, RecvTimeoutError, Sender},
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use cagents_mobile_api as api;
 
 use super::{
     Failure, Outbox, WatchSocket, daemon_lost, details, files,
-    own_window::OwnWindow,
+    own_window::{self, OwnWindow, Place},
     translate::{self, Mirror},
 };
 use cagents::{
     agent::Provider,
     chat::{
         self,
+        find::Earlier,
         own_window::{Ask, Reply, Scope},
     },
     control::{ControlClient, ControlError},
@@ -89,6 +90,10 @@ pub enum Command {
         id: u64,
         checkpoint: uuid::Uuid,
     },
+    /// Show the newest messages again.
+    Latest {
+        id: u64,
+    },
     /// End the watch.
     Stop,
 }
@@ -100,6 +105,24 @@ const ATTACH_TIMEOUT: Duration = Duration::from_secs(70);
 /// How often a watch holding back for a slow phone checks whether it caught
 /// up.
 const CONGESTION_RECHECK: Duration = Duration::from_millis(100);
+
+/// How often a watch looks whether the provider gave the earlier messages it
+/// was asked for. Only their arrival is announced.
+const LOADING_RECHECK: Duration = Duration::from_secs(2);
+
+/// How long the phone's request for them stays open. They show when they come
+/// after that too.
+const LOADING_LIMIT: Duration = Duration::from_secs(30);
+
+/// Where a watch starts.
+#[derive(Default)]
+pub struct Start {
+    /// Where the phone was in the conversation, and is from now on.
+    pub place: Place,
+    /// Whether the person is returning to the conversation they had open,
+    /// where the app says so.
+    pub returning: Option<bool>,
+}
 
 /// A running watch. Dropping it ends the watch, and nothing about the
 /// conversation reaches the phone from it afterwards.
@@ -184,6 +207,7 @@ impl Watch {
         proof: HostSessionProof,
         outbox: Outbox,
         detail: Arc<details::Shared>,
+        from: Start,
         ended: impl FnOnce(TerminalId, Option<String>) + Send + 'static,
     ) -> std::io::Result<Self> {
         Self::start(
@@ -191,6 +215,7 @@ impl Watch {
             chat_id,
             outbox,
             detail,
+            from,
             move |stop, chat_id, resume| {
                 let mut control = ControlClient::connect_observing_socket(&socket, |stream| {
                     stop.register(stream)
@@ -239,6 +264,7 @@ impl Watch {
         chat_id: TerminalId,
         outbox: Outbox,
         detail: Arc<details::Shared>,
+        from: Start,
         mut open: impl FnMut(&WatchSocket, TerminalId, bool) -> Result<Opening, Failure>
         + Send
         + 'static,
@@ -301,9 +327,12 @@ impl Watch {
                     pending: HashMap::new(),
                     read_checkpoint_ready: None,
                     window: own_window.then(OwnWindow::new),
-                    earlier: Vec::new(),
+                    wanted: Vec::new(),
+                    loading: None,
+                    early: None,
+                    place: from.place,
                 };
-                let end = connection.run(id, session, notice);
+                let end = connection.run(id, session, notice, from.returning);
                 worker_stop.stop();
                 // Only a live watch can report an unexpected daemon loss.
                 // An unwatch also shuts down this stream to interrupt setup.
@@ -396,8 +425,8 @@ enum Pending {
     Read {
         final_read: bool,
         refresh: Option<ReadCheckpoint>,
-        /// How many of [`Connection::earlier`] this answers.
-        earlier: usize,
+        /// How many of [`Connection::wanted`] this answers.
+        wanted: usize,
     },
     ReadCheckpoint {
         id: u64,
@@ -436,6 +465,13 @@ struct ReadCheckpoint {
     notice: Option<uuid::Uuid>,
 }
 
+/// What the phone asked its window to show.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Wanted {
+    Earlier,
+    Latest,
+}
+
 struct Connection {
     stream: UnixStream,
     proof: HostSessionProof,
@@ -459,9 +495,17 @@ struct Connection {
     /// The part of the conversation the phone has, unless the daemon only
     /// has the window every reader shares.
     window: Option<OwnWindow>,
-    /// The phone's requests for earlier messages, until a read of its window
-    /// answers them.
-    earlier: Vec<u64>,
+    /// The phone's requests to show another part of the conversation, until
+    /// a read of its window answers them.
+    wanted: Vec<(u64, Wanted)>,
+    /// When the phone stops waiting for earlier messages the provider was
+    /// asked for.
+    loading: Option<Instant>,
+    /// What the daemon said about the chat while the phone's window was read
+    /// for the first time.
+    early: Option<Arrived>,
+    /// Where the phone is, for when it comes back to the conversation.
+    place: Place,
 }
 
 /// What a watch holds of its conversation between daemon messages.
@@ -487,10 +531,17 @@ struct Followed {
 impl Connection {
     /// Follow the chat until the phone, the conversation or the daemon ends
     /// the watch.
-    fn run(&mut self, id: u64, session: chat::Session, notice: Option<uuid::Uuid>) -> End {
+    fn run(
+        &mut self,
+        id: u64,
+        session: chat::Session,
+        notice: Option<uuid::Uuid>,
+        returning: Option<bool>,
+    ) -> End {
         let provider = session.launch.provider;
         let place = translate::Place::local(session.launch.recipe.working_directory.clone());
-        let snapshot = match self.attach(session) {
+        let held = self.returned(returning);
+        let snapshot = match self.attach(session, held.as_ref()) {
             Ok(snapshot) => snapshot,
             Err(error) => {
                 let error = if self.current.active() {
@@ -556,7 +607,7 @@ impl Connection {
                             Pending::Read {
                                 final_read: followed.ending,
                                 refresh: self.read_checkpoint_ready.take(),
-                                earlier: self.earlier.len(),
+                                wanted: self.wanted.len(),
                             },
                         );
                         followed.reading = true;
@@ -565,10 +616,18 @@ impl Connection {
                     Err(error) => return End::Daemon(lost(&error)),
                 }
             }
-            let input = if let Some(wait) = held_back {
+            // A failure to give earlier messages is announced by nothing.
+            let recheck = self
+                .loading
+                .filter(|_| !followed.changed && !followed.reading);
+            let wait = held_back.or(recheck.map(|_| LOADING_RECHECK));
+            let input = if let Some(wait) = wait {
                 match self.inputs.recv_timeout(wait) {
                     Ok(input) => Ok(input),
-                    Err(RecvTimeoutError::Timeout) => continue,
+                    Err(RecvTimeoutError::Timeout) => {
+                        followed.changed = true;
+                        continue;
+                    }
                     Err(RecvTimeoutError::Disconnected) => Err(()),
                 }
             } else {
@@ -615,6 +674,7 @@ impl Connection {
                 Ok(Input::Command(Command::Read { id, checkpoint })) => {
                     self.acknowledge_view(&mut followed, id, checkpoint)
                 }
+                Ok(Input::Command(Command::Latest { id })) => self.latest(&mut followed, id),
                 Ok(Input::Frame(link, _)) if link != self.link => Ok(()),
                 Ok(Input::Frame(_, frame)) => match *frame {
                     Ok(Some(arrived)) => self.arrived(&mut followed, arrived),
@@ -635,8 +695,9 @@ impl Connection {
         if self.outbox.congested() {
             return Some(CONGESTION_RECHECK);
         }
-        let awaited =
-            followed.ending || !self.earlier.is_empty() || self.read_checkpoint_ready.is_some();
+        let awaited = followed.ending
+            || (!self.wanted.is_empty() && self.loading.is_none())
+            || self.read_checkpoint_ready.is_some();
         self.window
             .as_ref()
             .filter(|_| !awaited)
@@ -668,6 +729,9 @@ impl Connection {
         let mut reader = self.stream.try_clone()?;
         let feed = self.feed.clone();
         let link = self.link + 1;
+        if let Some(early) = self.early.take() {
+            let _ = feed.send(Input::Frame(link, Box::new(Ok(Some(early)))));
+        }
         thread::Builder::new()
             .name("mobile-conversation-read".into())
             .spawn(move || {
@@ -702,10 +766,12 @@ impl Connection {
                 );
                 // Numbered on, so no answer is taken for an earlier one's.
                 self.next_request_id = self.next_request_id.max(opening.next_request_id);
-                let attached = self.attach(opening.session).and_then(|snapshot| {
-                    self.read_frames().map_err(|error| unavailable(&error))?;
-                    Ok(snapshot)
-                });
+                let attached = self
+                    .attach(opening.session, Some(&followed.snapshot))
+                    .and_then(|snapshot| {
+                        self.read_frames().map_err(|error| unavailable(&error))?;
+                        Ok(snapshot)
+                    });
                 match attached {
                     Ok(snapshot) => {
                         let _ = previous.0.shutdown(Shutdown::Both);
@@ -780,8 +846,8 @@ impl Connection {
                     self.outbox.error(Some(id), outcome_unknown());
                     Ok(())
                 }
-                // The next read answers the phone's requests for earlier
-                // messages too.
+                // The next read answers what the phone asked its window to
+                // show too.
                 Pending::Read { refresh, .. } => {
                     if let Some(refresh) = refresh {
                         if self.read_checkpoint_ready.is_none() {
@@ -824,7 +890,14 @@ impl Connection {
                 .mirror
                 .update(&followed.session, &followed.snapshot, refresh.is_some())
         });
+        let place = self
+            .window
+            .as_ref()
+            .filter(|window| !window.opening())
+            .map(|window| (window.clone(), followed.snapshot.clone()));
         let publication = self.current.send(|| {
+            // Not after a watch that replaced this one took it.
+            *self.place.lock().unwrap_or_else(|p| p.into_inner()) = place;
             if let Some(refresh) = &refresh {
                 followed.read_checkpoint = uuid::Uuid::new_v4();
                 followed.read_notice = refresh.notice;
@@ -874,7 +947,11 @@ impl Connection {
                 Pending::Read { refresh, .. } => refresh.map(|refresh| refresh.id),
             })
             .chain(self.read_checkpoint_ready.take().map(|refresh| refresh.id))
-            .chain(std::mem::take(&mut self.earlier))
+            .chain(
+                std::mem::take(&mut self.wanted)
+                    .into_iter()
+                    .map(|(id, _)| id),
+            )
             .chain(waiting_requests(&self.inputs));
         fail_requests(requests, &self.outbox, message);
     }
@@ -946,7 +1023,8 @@ impl Connection {
             && let Some(window) = self.window.as_mut().filter(|window| window.goes_back())
         {
             window.earlier(&followed.snapshot);
-            self.earlier.push(id);
+            self.loading = None;
+            self.wanted.push((id, Wanted::Earlier));
             followed.changed = true;
             return Ok(());
         }
@@ -982,11 +1060,17 @@ impl Connection {
         if matches!(
             command,
             chat::Command::Prompt { .. } | chat::Command::Slash { .. } | chat::Command::Compact
-        ) && self.window.as_mut().is_some_and(OwnWindow::latest)
+        ) && self
+            .window
+            .as_mut()
+            .is_some_and(|window| window.latest(&followed.snapshot))
         {
             followed.changed = true;
         }
-        let changes = !matches!(command, chat::Command::LoadEarlier);
+        let changes = !matches!(
+            command,
+            chat::Command::LoadEarlier | chat::Command::Seek { .. }
+        );
         let chat_id = self.chat_id;
         let request = match key {
             Some(delivery) => ClientRequest::ChatDeliver {
@@ -1015,6 +1099,43 @@ impl Connection {
                 Err(End::Daemon(lost(&error)))
             }
         }
+    }
+
+    /// Show the newest messages again, where they are left out.
+    fn latest(&mut self, followed: &mut Followed, id: u64) -> Result<(), End> {
+        match self.window.as_mut().filter(|window| window.goes_back()) {
+            Some(window) => {
+                if window.latest(&followed.snapshot) {
+                    self.loading = None;
+                    self.wanted.push((id, Wanted::Latest));
+                    followed.changed = true;
+                } else {
+                    self.outbox.ok(id);
+                }
+                Ok(())
+            }
+            None => self.shared_latest(followed, id),
+        }
+    }
+
+    /// Have the window that all its readers share show the newest messages.
+    fn shared_latest(&mut self, followed: &mut Followed, id: u64) -> Result<(), End> {
+        let snapshot = &followed.snapshot;
+        if !snapshot.has_later {
+            self.outbox.ok(id);
+            return Ok(());
+        }
+        let last = snapshot
+            .history
+            .total(snapshot.items.len())
+            .saturating_sub(1);
+        self.command(
+            followed,
+            id,
+            chat::Command::Seek { index: last },
+            None,
+            None,
+        )
     }
 
     fn detail(
@@ -1125,7 +1246,7 @@ impl Connection {
             Some(Pending::Read {
                 final_read,
                 refresh,
-                earlier,
+                wanted,
             }) => {
                 followed.reading = false;
                 let first = followed.snapshot.items.first().map(|item| item.id.clone());
@@ -1178,15 +1299,21 @@ impl Connection {
                     ServerMessage::Response {
                         response: ServerResponse::ChatSnapshot { chat_id, snapshot },
                     } if chat_id == self.chat_id => {
-                        if let Some(snapshot) = snapshot
-                            && snapshot.generation >= followed.snapshot.generation
-                        {
-                            followed.snapshot = match (&mut self.window, scope) {
-                                (Some(window), Some(scope)) => {
-                                    window.adopt(&followed.snapshot, snapshot, scope)
-                                }
-                                _ => snapshot,
-                            };
+                        let window = self.window.as_mut().zip(scope);
+                        match (snapshot, window) {
+                            (Some(snapshot), window)
+                                if snapshot.generation >= followed.snapshot.generation =>
+                            {
+                                followed.snapshot = match window {
+                                    Some((window, scope)) => {
+                                        window.adopt(&followed.snapshot, snapshot, scope)
+                                    }
+                                    None => snapshot,
+                                };
+                            }
+                            (Some(_), Some((window, scope))) => window.outdated(scope),
+                            (None, Some((window, scope))) => window.changed(scope),
+                            (_, None) => {}
                         }
                     }
                     ServerMessage::Response {
@@ -1236,8 +1363,8 @@ impl Connection {
                     }
                 }
                 self.publish(followed, refresh);
-                if earlier > 0 {
-                    self.went_back(followed, earlier, first.as_deref(), failed)?;
+                if wanted > 0 {
+                    self.shown(followed, wanted, first.as_deref(), failed)?;
                 }
                 if final_read && !followed.changed {
                     return Err(End::Conversation("The chat ended.".into()));
@@ -1377,10 +1504,10 @@ impl Connection {
         Ok(())
     }
 
-    /// Answer the first `count` requests for earlier messages, now that a read
-    /// was answered that asked for them. Before it the phone's window began at
-    /// `first`.
-    fn went_back(
+    /// Answer the first `count` requests to show another part of the
+    /// conversation, now that a read was answered that asked for it. Before
+    /// it the phone's window began at `first`.
+    fn shown(
         &mut self,
         followed: &mut Followed,
         count: usize,
@@ -1390,40 +1517,85 @@ impl Connection {
         let Some(window) = &mut self.window else {
             return Ok(());
         };
-        if failed.is_none() && window.stuck(first, &followed.snapshot) {
-            // It filled up without coming any further, so it moves.
-            window.earlier(&followed.snapshot);
-            followed.changed = true;
-            return Ok(());
-        }
-        let shared = !window.goes_back();
+        let goes_back = self
+            .wanted
+            .iter()
+            .take(count)
+            .any(|(_, it)| *it == Wanted::Earlier);
         let gained = followed.snapshot.items.first().map(|item| item.id.as_str()) != first;
-        let failed = failed.or_else(|| {
-            (window.needs_resume() && !gained).then(|| {
+        if failed.is_none() && goes_back && !gained {
+            if window.stuck(first, &followed.snapshot) {
+                // It filled up without coming any further, so it moves.
+                window.earlier(&followed.snapshot);
+                followed.changed = true;
+                return Ok(());
+            }
+            let limit = Instant::now() + LOADING_LIMIT;
+            if window.loading() && *self.loading.get_or_insert(limit) > Instant::now() {
+                return Ok(());
+            }
+        }
+        self.loading = None;
+        let shared = !window.goes_back();
+        let no_earlier = failed.clone().or_else(|| {
+            (!gained)
+                .then(|| nothing_earlier(window, &followed.snapshot))
+                .flatten()
+        });
+        let no_later = failed.or_else(|| {
+            (window.ended() && followed.snapshot.has_later).then(|| {
                 api_error(
                     api::ErrorCode::NotAllowed,
-                    "Send a message to resume this chat, then load earlier messages.",
+                    if translate::parked(&followed.snapshot) {
+                        "Send a message to resume this chat at its newest messages."
+                    } else {
+                        "This chat ended while its newest messages weren't shown."
+                    },
                 )
             })
         });
         for _ in 0..count {
-            let id = self.earlier.remove(0);
-            match &failed {
-                Some(error) => self.outbox.error(Some(id), error.clone()),
-                // What keeps the chat has one window, which goes back for
-                // all its readers.
-                None if shared => {
+            let (id, wanted) = self.wanted.remove(0);
+            let failed = match wanted {
+                Wanted::Earlier => &no_earlier,
+                Wanted::Latest => &no_later,
+            };
+            match (failed, wanted) {
+                (Some(error), _) => self.outbox.error(Some(id), error.clone()),
+                // What keeps the chat has one window, which moves for all its
+                // readers.
+                (None, Wanted::Earlier) if shared => {
                     self.command(followed, id, chat::Command::LoadEarlier, None, None)?;
                 }
-                None => self.outbox.ok(id),
+                (None, Wanted::Latest) if shared => self.shared_latest(followed, id)?,
+                (None, _) => self.outbox.ok(id),
             }
         }
         Ok(())
     }
 
+    /// Where the phone left off in the conversation, with the rows it had,
+    /// if that is where it goes on.
+    fn returned(&mut self, returning: Option<bool>) -> Option<chat::Snapshot> {
+        let place = self.place.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        let (window, held) = place?;
+        // An app that doesn't say has no way back to the newest messages but
+        // to open the chat again.
+        if self.window.is_none() || !returning.unwrap_or(!held.has_later) {
+            return None;
+        }
+        self.window = Some(window);
+        Some(held)
+    }
+
     /// Attach and make the chat visible, so the daemon publishes its full
-    /// presentation to this connection.
-    fn attach(&mut self, session: chat::Session) -> Result<chat::Snapshot, api::Error> {
+    /// presentation to this connection. `held` is what the phone has of it.
+    fn attach(
+        &mut self,
+        session: chat::Session,
+        held: Option<&chat::Snapshot>,
+    ) -> Result<chat::Snapshot, api::Error> {
+        self.early = None;
         self.stream
             .set_read_timeout(Some(ATTACH_TIMEOUT))
             .map_err(|error| unavailable(&error))?;
@@ -1448,7 +1620,7 @@ impl Connection {
         }
         let topic = MobileWatch::Conversation(self.chat_id);
         match self.call(ClientRequest::WatchMobile { topic })? {
-            ServerResponse::Accepted => Ok(self.own_place(snapshot)),
+            ServerResponse::Accepted => Ok(self.own_place(snapshot, held)),
             _ => Err(internal(
                 "The background service answered the watch unexpectedly.",
             )),
@@ -1457,8 +1629,13 @@ impl Connection {
 
     /// The phone's own window in place of `attached`, the one readers share,
     /// where they differ. Only before the reader starts. When it can't be read
-    /// the phone gets `attached` until the next read.
-    fn own_place(&mut self, attached: chat::Snapshot) -> chat::Snapshot {
+    /// the phone keeps the rows `held`, or gets `attached`, until the next
+    /// read.
+    fn own_place(
+        &mut self,
+        attached: chat::Snapshot,
+        held: Option<&chat::Snapshot>,
+    ) -> chat::Snapshot {
         let Some(window) = &mut self.window else {
             return attached;
         };
@@ -1481,8 +1658,11 @@ impl Connection {
                     },
                     Some(scope),
                 )),
-            ) => window.adopt(&attached, own, scope),
-            _ => attached,
+            ) => window.adopt(held.unwrap_or(&attached), own, scope),
+            _ => match held {
+                Some(held) => own_window::with_rows_of(held, attached),
+                None => attached,
+            },
         }
     }
 
@@ -1497,7 +1677,7 @@ impl Connection {
     /// Wait for the answer to a request made before the reader starts.
     fn answer(&mut self, request_id: u64) -> Result<(ServerResponse, Option<Scope>), api::Error> {
         loop {
-            let Arrived { envelope, scope } = Arrived::read(&mut self.stream)
+            let arrived = Arrived::read(&mut self.stream)
                 .map_err(|error| unavailable(&error))?
                 .ok_or_else(|| {
                     api_error(
@@ -1505,21 +1685,24 @@ impl Connection {
                         "The computer's cagents background service stopped.",
                     )
                 })?;
-            if envelope.proof != self.proof {
+            if arrived.envelope.proof != self.proof {
                 return Err(api_error(
                     api::ErrorCode::Unavailable,
                     "The computer's cagents background service was replaced.",
                 ));
             }
-            if envelope.request_id != Some(request_id) {
-                if matches!(envelope.message,
+            if arrived.envelope.request_id != Some(request_id) {
+                if matches!(arrived.envelope.message,
                     ServerMessage::MobileChanged { topic: MobileWatch::Conversation(chat_id) }
                     if chat_id == self.chat_id
                 ) {
+                    // A watch that goes on without the answer acts on it.
+                    self.early = Some(arrived);
                     return Err(api_error(api::ErrorCode::NotFound, "The chat was closed."));
                 }
                 continue;
             }
+            let Arrived { envelope, scope } = arrived;
             return match envelope.message {
                 ServerMessage::Response { response } => Ok((response, scope)),
                 ServerMessage::Error(error) => Err(refused(&error)),
@@ -1622,7 +1805,8 @@ fn waiting_requests(inputs: &Receiver<Input>) -> impl Iterator<Item = u64> + '_ 
             | Command::Detail { id, .. }
             | Command::AttachedPrompt { id, .. }
             | Command::RefreshReadCheckpoint { id }
-            | Command::Read { id, .. },
+            | Command::Read { id, .. }
+            | Command::Latest { id },
         ) => Some(id),
         _ => None,
     })
@@ -1632,6 +1816,28 @@ fn fail_requests(requests: impl Iterator<Item = u64>, outbox: &Outbox, message: 
     for id in requests {
         outbox.error(Some(id), api_error(api::ErrorCode::Unavailable, message));
     }
+}
+
+/// Why the phone gained nothing by going back, unless it is at the start.
+fn nothing_earlier(window: &OwnWindow, snapshot: &chat::Snapshot) -> Option<api::Error> {
+    let resume = "Send a message to resume this chat, then load earlier messages.";
+    let (code, message) = match window.earlier_messages() {
+        Some(Earlier::NeedsResume) => (api::ErrorCode::NotAllowed, resume),
+        Some(Earlier::Failed) => (
+            api::ErrorCode::Unavailable,
+            "The earlier messages couldn't be loaded. Try again.",
+        ),
+        None if window.ended() && snapshot.has_earlier => (
+            api::ErrorCode::NotAllowed,
+            if translate::parked(snapshot) {
+                resume
+            } else {
+                "This chat ended. Its earlier messages can't be loaded here."
+            },
+        ),
+        Some(Earlier::None | Earlier::Loading) | None => return None,
+    };
+    Some(api_error(code, message))
 }
 
 fn stopped_during_attach() -> api::Error {

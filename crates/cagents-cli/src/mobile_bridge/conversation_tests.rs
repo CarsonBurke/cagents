@@ -11,7 +11,7 @@ use super::*;
 use crate::mobile_bridge::{Lines, Outgoing};
 use cagents::{
     agent::Provider,
-    chat::find::Earlier,
+    chat::{find::Earlier, own_window::Held},
     model::{BootId, HostIncarnation, HostSessionId},
     terminal::ipc::{ClientEnvelope, read_frame},
 };
@@ -184,6 +184,7 @@ fn start_scripted(
         session.id,
         outbox,
         Arc::default(),
+        Start::default(),
         move |stop, _, _| {
             let (session, stream, proof) = first.take().expect("the watch is opened once");
             stop.register(&stream)
@@ -215,20 +216,6 @@ fn follow(
     snapshot: chat::Snapshot,
     reopenings: Vec<Reopening>,
 ) -> (Watch, Daemon, Lines, api::ConversationUpdate) {
-    let (watch, mut daemon, lines, shown) = open(session, snapshot, reopenings, false);
-    let read = daemon.receive();
-    assert!(matches!(read.request, ClientRequest::ChatRead { .. }));
-    (watch, daemon, lines, shown)
-}
-
-/// As [`follow`], before the watch's first read. `own_window` is whether the
-/// daemon lets a reader have a window of its own.
-fn open(
-    session: &chat::Session,
-    snapshot: chat::Snapshot,
-    reopenings: Vec<Reopening>,
-    own_window: bool,
-) -> (Watch, Daemon, Lines, api::ConversationUpdate) {
     let (bridge, daemon) = UnixStream::pair().unwrap();
     daemon.set_read_timeout(Some(WAIT)).unwrap();
     let mut daemon = Daemon(daemon);
@@ -240,6 +227,7 @@ fn open(
         session.id,
         outbox,
         Arc::default(),
+        Start::default(),
         move |stop, chat_id, resume| {
             let (asked, opened) = openings.next().expect("no further opening");
             assert_eq!((chat_id, resume), asked);
@@ -252,7 +240,7 @@ fn open(
                 stream,
                 proof: proof(),
                 next_request_id: 2,
-                own_window,
+                own_window: false,
             })
         },
         |_, _| {},
@@ -266,6 +254,8 @@ fn open(
     let api::ServerLine::Event(api::Event::Conversation(update)) = next_line(&lines) else {
         panic!("the watch did not publish its first reset");
     };
+    let read = daemon.receive();
+    assert!(matches!(read.request, ClientRequest::ChatRead { .. }));
     (watch, daemon, lines, *update)
 }
 
@@ -892,6 +882,7 @@ fn a_stopped_conversation_lookup_closes_its_socket_and_answers_pending_commands(
         proof(),
         outbox,
         shared.clone(),
+        Start::default(),
         move |chat, why| ended.send((chat, why)).unwrap(),
     )
     .unwrap();
@@ -1054,14 +1045,16 @@ fn row(n: usize) -> String {
     format!("message-{n}")
 }
 
-const OWN: Scope = Scope::Own {
-    full: false,
-    earlier: Earlier::None,
-};
-const FULL: Scope = Scope::Own {
-    full: true,
-    earlier: Earlier::None,
-};
+const OWN: Scope = own(false, Earlier::None);
+const FULL: Scope = own(true, Earlier::None);
+
+const fn own(full: bool, earlier: Earlier) -> Scope {
+    Scope::Own {
+        full,
+        earlier,
+        rows: 1,
+    }
+}
 
 fn load_earlier(id: u64) -> Command {
     Command::Chat {
@@ -1086,12 +1079,59 @@ fn answered(lines: &Lines, id: u64) {
     ));
 }
 
+/// A phone opens `session` from `from`, before the daemon lets it attach.
+fn own_watch(
+    session: &chat::Session,
+    from: Start,
+    ended: impl FnOnce(TerminalId, Option<String>) + Send + 'static,
+) -> (Watch, Daemon, Lines) {
+    let (bridge, daemon) = link();
+    let (outbox, lines) = Outbox::new();
+    let mut first = Some((session.clone(), bridge));
+    let watch = Watch::start(
+        1,
+        session.id,
+        outbox,
+        Arc::default(),
+        from,
+        move |stop, _, _| {
+            let (session, stream) = first.take().expect("the watch is opened once");
+            stop.register(&stream)
+                .map_err(|error| Failure::DaemonLost(error.to_string()))?;
+            Ok(Opening {
+                session,
+                notice: None,
+                stream,
+                proof: proof(),
+                next_request_id: 2,
+                own_window: true,
+            })
+        },
+        ended,
+    )
+    .unwrap();
+    (watch, daemon, lines)
+}
+
+/// What the phone is shown first.
+fn opened(lines: &Lines) -> Vec<String> {
+    answered(lines, 1);
+    let update = change(lines);
+    assert!(update.reset);
+    update.order.unwrap()
+}
+
+fn rows(range: std::ops::Range<usize>) -> Vec<String> {
+    range.map(row).collect()
+}
+
 /// A phone that follows messages 172 to 299 of `session` as every reader does,
 /// with the read its first answer led to.
-fn follow_own(session: &chat::Session) -> (Watch, Daemon, Lines) {
+fn follow_own(session: &chat::Session, from: Start) -> (Watch, Daemon, Lines) {
     let shown = Shown::new(5, 172, 300);
-    let (watch, mut daemon, lines, first) = open(session, shown.snapshot(), Vec::new(), true);
-    assert_eq!(first.order.unwrap().len(), 128);
+    let (watch, mut daemon, lines) = own_watch(session, from, |_, _| {});
+    daemon.attach(session, shown.snapshot());
+    assert_eq!(opened(&lines), rows(172..300));
     let (request, ask) = daemon.asked();
     assert!(ask.opening());
     assert_eq!(ask.after, None, "nothing was read yet that a change fits");
@@ -1100,8 +1140,8 @@ fn follow_own(session: &chat::Session) -> (Watch, Daemon, Lines) {
 }
 
 /// Loads the messages before those [`follow_own`] shows.
-fn went_back(session: &chat::Session) -> (Watch, Daemon, Lines, Shown) {
-    let (watch, mut daemon, lines) = follow_own(session);
+fn went_back(session: &chat::Session, from: Start) -> (Watch, Daemon, Lines, Shown) {
+    let (watch, mut daemon, lines) = follow_own(session, from);
     assert!(watch.send(load_earlier(2)));
     let (request, ask) = daemon.asked();
     assert_eq!((ask.rows, ask.from, ask.before), (256, None, None));
@@ -1123,7 +1163,7 @@ fn went_back(session: &chat::Session) -> (Watch, Daemon, Lines, Shown) {
 #[test]
 fn a_reply_after_loading_earlier_messages_sends_the_phone_only_its_new_words() {
     let session = session();
-    let (_watch, mut daemon, lines, mut shown) = went_back(&session);
+    let (_watch, mut daemon, lines, mut shown) = went_back(&session, Start::default());
     for (generation, words) in [(6, " that"), (7, " goes on")] {
         shown.generation = generation;
         shown.newest.push_str(words);
@@ -1154,7 +1194,7 @@ fn a_reply_after_loading_earlier_messages_sends_the_phone_only_its_new_words() {
 #[test]
 fn rows_keep_their_identity_and_order_from_changes_to_whole_windows_and_back() {
     let session = session();
-    let (_watch, mut daemon, lines) = follow_own(&session);
+    let (_watch, mut daemon, lines) = follow_own(&session, Start::default());
     let changed = |daemon: &mut Daemon| {
         daemon.notify(ServerMessage::ChatChanged {
             chat_id: session.id,
@@ -1231,10 +1271,9 @@ fn rows_keep_their_identity_and_order_from_changes_to_whole_windows_and_back() {
     assert_eq!(ask.after, Some(8));
 }
 
-#[test]
-fn a_full_window_moves_back_until_the_phone_sends_a_message() {
-    let session = session();
-    let (watch, mut daemon, lines, _) = went_back(&session);
+/// Goes on from [`went_back`] until the newest messages are left out.
+fn moved_back(session: &chat::Session, from: Start) -> (Watch, Daemon, Lines, Shown) {
+    let (watch, mut daemon, lines, _) = went_back(session, from);
     assert!(watch.send(load_earlier(3)));
     let (request, ask) = daemon.asked();
     assert_eq!((ask.rows, ask.from), (384, Some(row(44))));
@@ -1247,45 +1286,296 @@ fn a_full_window_moves_back_until_the_phone_sends_a_message() {
     moved.has_later = true;
     daemon.show_whole(request, session.id, OWN, &moved);
     let update = change(&lines);
-    assert!(!update.reset);
+    assert!(!update.reset && update.state.has_later);
     let order = update.order.unwrap();
-    assert_eq!(order[..172], (0..172).map(row).collect::<Vec<_>>());
+    assert_eq!(order[..172], rows(0..172));
     let [notice] = &order[172..] else {
         panic!("one row says that newer messages are left out: {order:?}");
     };
-    let notice = notice.clone();
-    assert!(update.items.iter().any(|item| item.id == notice));
+    assert!(update.items.iter().any(|item| item.id == *notice));
     answered(&lines, 3);
+    (watch, daemon, lines, moved)
+}
 
-    // What arrives at the end leaves it where it is.
+/// What arrives at the end leaves a place that moved as it is, and its rows
+/// are not sent again for that. A message brings back the newest.
+#[test]
+fn a_full_window_moves_back_until_the_phone_sends_a_message() {
+    let session = session();
+    let (watch, mut daemon, lines, mut moved) = moved_back(&session, Start::default());
     daemon.notify(ServerMessage::ChatChanged {
         chat_id: session.id,
     });
     let (request, ask) = daemon.asked();
     assert_eq!(ask.before, Some(row(172)));
+    assert_eq!(
+        ask.held,
+        Some(Held {
+            last: row(171),
+            rows: 1
+        })
+    );
     moved.generation = 6;
-    daemon.show_whole(request, session.id, OWN, &moved);
+    let mut state = moved.snapshot();
+    state.items.clear();
+    state.has_later = false;
+    state.selected_model = Some("haiku".into());
+    daemon.show(
+        request,
+        Scope::Kept,
+        &ServerResponse::ChatSnapshot {
+            chat_id: session.id,
+            snapshot: Some(state),
+        },
+    );
+    let update = change(&lines);
+    assert!(!update.reset && update.state.has_later);
+    assert_eq!(update.state.model.as_deref(), Some("haiku"));
+    assert_eq!((update.order, update.items), (None, Vec::new()));
 
     assert!(watch.send(message(4, "Go on", uuid::Uuid::new_v4())));
     let sent = daemon.receive();
     assert!(matches!(sent.request, ClientRequest::ChatDeliver { .. }));
     let (request, ask) = daemon.asked();
     assert!(ask.opening());
+    assert_eq!(ask.held, None);
     daemon.show_whole(request, session.id, Scope::Shared, &Shown::new(7, 172, 300));
     let update = change(&lines);
-    assert!(!update.reset);
-    assert_eq!(
-        update.order.unwrap(),
-        (172..300).map(row).collect::<Vec<_>>()
-    );
+    assert!(!update.reset && !update.state.has_later);
+    assert_eq!(update.order.unwrap(), rows(172..300));
     daemon.respond(&sent, ServerResponse::Accepted);
     answered(&lines, 4);
+}
+
+/// The person can also ask for the newest messages by themselves.
+#[test]
+fn a_place_that_moved_back_returns_to_the_newest_messages_when_asked() {
+    let session = session();
+    let (watch, mut daemon, lines, _) = moved_back(&session, Start::default());
+    assert!(watch.send(Command::Latest { id: 4 }));
+    let (request, ask) = daemon.asked();
+    assert!(ask.opening());
+    daemon.show_whole(request, session.id, Scope::Shared, &Shown::new(5, 172, 300));
+    let update = change(&lines);
+    assert!(!update.reset && !update.state.has_later);
+    assert_eq!(update.order.unwrap(), rows(172..300));
+    answered(&lines, 4);
+    // They are shown already.
+    assert!(watch.send(Command::Latest { id: 5 }));
+    answered(&lines, 5);
+}
+
+/// A full place whose first row the phone holds leaves out the newest without
+/// having moved, and returns to them the same way.
+#[test]
+fn a_full_place_keeps_its_first_row_and_can_return_to_the_newest() {
+    let session = session();
+    let (watch, mut daemon, lines, mut shown) = went_back(&session, Start::default());
+    let changed = |daemon: &mut Daemon| {
+        daemon.notify(ServerMessage::ChatChanged {
+            chat_id: session.id,
+        });
+        daemon.asked()
+    };
+    let (request, _) = changed(&mut daemon);
+    shown.generation = 6;
+    shown.has_later = true;
+    daemon.show_whole(request, session.id, FULL, &shown);
+    let update = change(&lines);
+    assert!(update.state.has_later);
+    assert_eq!(update.order.unwrap()[..256], rows(44..300));
+    let (request, ask) = changed(&mut daemon);
+    assert_eq!((ask.from, ask.before), (Some(row(44)), None));
+    assert!(ask.held.is_some());
+    daemon.show_whole(request, session.id, FULL, &shown);
+    assert!(watch.send(Command::Latest { id: 4 }));
+    let (request, ask) = daemon.asked();
+    assert!(ask.opening());
+    daemon.show_whole(request, session.id, Scope::Shared, &Shown::new(7, 200, 328));
+    assert_eq!(change(&lines).order.unwrap(), rows(200..328));
+    answered(&lines, 4);
+}
+
+/// What a conversation left when it ended can be another page of it. The
+/// phone's rows stay, with the newest ones added where they join.
+#[test]
+fn a_conversation_that_ended_keeps_the_rows_the_phone_loaded() {
+    let session = session();
+    let (watch, mut daemon, lines, _) = went_back(&session, Start::default());
+    let changed = |daemon: &mut Daemon| {
+        daemon.notify(ServerMessage::ChatChanged {
+            chat_id: session.id,
+        });
+        daemon.asked()
+    };
+    // A page that a desktop went to, which has no row of the phone's.
+    let (request, _) = changed(&mut daemon);
+    let mut page = Shown::new(6, 0, 20);
+    page.has_later = true;
+    daemon.show_whole(request, session.id, Scope::Ended, &page);
+
+    let (request, ask) = changed(&mut daemon);
+    assert_eq!(ask.after, None);
+    daemon.show_whole(request, session.id, Scope::Ended, &Shown::new(7, 180, 308));
+    let update = change(&lines);
+    assert!(!update.reset && update.state.has_earlier && !update.state.has_later);
+    assert_eq!(update.order.unwrap(), rows(44..308));
+    let sent: Vec<_> = update.items.into_iter().map(|item| item.id).collect();
+    assert_eq!(sent, rows(300..308));
+
+    // Nothing gives the messages before them any more, and the phone says so.
+    assert!(watch.send(load_earlier(3)));
+    let (request, _) = daemon.asked();
+    daemon.show_whole(request, session.id, Scope::Ended, &Shown::new(7, 180, 308));
+    assert_eq!(
+        answer(&lines, 3).unwrap_err().code,
+        api::ErrorCode::NotAllowed
+    );
+}
+
+/// The person who comes back to a chat finds the rows they loaded, and one who
+/// opens it finds the newest. An app that doesn't say which has no other way
+/// back to the newest where they are left out.
+#[test]
+fn a_phone_that_comes_back_to_a_conversation_finds_its_place() {
+    for (moved, returning, keeps) in [
+        (false, Some(true), true),
+        (true, Some(true), true),
+        (false, Some(false), false),
+        (true, Some(false), false),
+        (false, None, true),
+        (true, None, false),
+    ] {
+        let session = session();
+        let place = Place::default();
+        let from = |returning| Start {
+            place: place.clone(),
+            returning,
+        };
+        let (watch, daemon, lines, shown) = if moved {
+            moved_back(&session, from(None))
+        } else {
+            went_back(&session, from(None))
+        };
+        drop((watch, daemon, lines));
+
+        let (_watch, mut daemon, lines) = own_watch(&session, from(returning), |_, _| {});
+        daemon.attach(&session, Shown::new(5, 172, 300).snapshot());
+        if !keeps {
+            assert_eq!(opened(&lines), rows(172..300));
+            assert!(daemon.asked().1.opening());
+            continue;
+        }
+        let (request, ask) = daemon.asked();
+        if moved {
+            assert_eq!((ask.rows, ask.before), (172, Some(row(172))));
+        } else {
+            assert_eq!((ask.rows, ask.from), (256, Some(row(44))));
+        }
+        assert_eq!(ask.held, None, "the daemon sends them all again");
+        daemon.show_whole(request, session.id, OWN, &shown);
+        assert_eq!(
+            opened(&lines)[..shown.to - shown.from],
+            rows(shown.from..shown.to)
+        );
+    }
+}
+
+/// The provider can be asked for earlier messages and not give them.
+#[test]
+fn earlier_messages_the_provider_does_not_give_are_said_to_have_failed() {
+    let session = session();
+    let (watch, mut daemon, lines) = follow_own(&session, Start::default());
+    let shown = Shown::new(5, 172, 300);
+    assert!(watch.send(load_earlier(2)));
+    let (request, ask) = daemon.asked();
+    assert!(ask.more);
+    daemon.show_whole(request, session.id, own(false, Earlier::Loading), &shown);
+    // Nothing announces the failure.
+    let (request, ask) = daemon.asked();
+    assert!(!ask.more && ask.rows == 256);
+    assert!(lines.outgoing.try_recv().is_err(), "the phone waits");
+    daemon.show_whole(request, session.id, own(false, Earlier::Failed), &shown);
+    assert_eq!(
+        answer(&lines, 2).unwrap_err().code,
+        api::ErrorCode::Unavailable
+    );
+}
+
+/// The daemon can say that a conversation ended while the phone's window is
+/// read for the first time.
+#[test]
+fn a_conversation_that_ends_while_it_opens_ends_its_watch() {
+    let session = session();
+    let (ended, ending) = mpsc::channel();
+    let (_watch, mut daemon, lines) = own_watch(&session, Start::default(), move |_, why| {
+        ended.send(why).unwrap();
+    });
+    let mut elsewhere = Shown::new(5, 0, 128);
+    elsewhere.has_later = true;
+    daemon.attach(&session, elsewhere.snapshot());
+    daemon.asked();
+    daemon.notify(ServerMessage::MobileChanged {
+        topic: MobileWatch::Conversation(session.id),
+    });
+    opened(&lines);
+    for _ in 0..2 {
+        let (request, _) = daemon.asked();
+        daemon.show_whole(request, session.id, OWN, &Shown::new(5, 172, 300));
+    }
+    assert!(ending.recv_timeout(WAIT).unwrap().is_some());
+}
+
+/// An answer that has nothing new still says which window the phone is given.
+#[test]
+fn an_answer_with_nothing_new_still_says_whose_window_it_is() {
+    let session = session();
+    let (watch, mut daemon, lines) = follow_own(&session, Start::default());
+    let changed = |daemon: &mut Daemon| {
+        daemon.notify(ServerMessage::ChatChanged {
+            chat_id: session.id,
+        });
+        daemon.asked()
+    };
+    let (request, ask) = changed(&mut daemon);
+    assert_eq!(ask.after, Some(5));
+    let nothing = ServerResponse::ChatSnapshot {
+        chat_id: session.id,
+        snapshot: None,
+    };
+    daemon.show(request, Scope::SharedOnly, &nothing);
+    // Asked again, so that answer was taken.
+    let (request, _) = changed(&mut daemon);
+    let moves = |daemon: &mut Daemon, asked: Command, id, moves: chat::Command| {
+        assert!(watch.send(asked));
+        let sent = daemon.receive();
+        assert_eq!(
+            sent.request,
+            ClientRequest::ChatCommand {
+                chat_id: session.id,
+                command: moves,
+            }
+        );
+        daemon.respond(&sent, ServerResponse::Accepted);
+        answered(&lines, id);
+    };
+    moves(&mut daemon, load_earlier(2), 2, chat::Command::LoadEarlier);
+    let mut page = Shown::new(6, 0, 128);
+    page.has_later = true;
+    daemon.show_whole(request, session.id, Scope::SharedOnly, &page);
+    assert!(change(&lines).state.has_later);
+    moves(
+        &mut daemon,
+        Command::Latest { id: 3 },
+        3,
+        chat::Command::Seek { index: 127 },
+    );
 }
 
 #[test]
 fn whole_windows_are_read_one_at_a_time_and_not_for_every_word() {
     let session = session();
-    let (watch, mut daemon, lines, shown) = went_back(&session);
+    let (watch, mut daemon, lines, shown) = went_back(&session, Start::default());
     let changed = |daemon: &mut Daemon| {
         daemon.notify(ServerMessage::ChatChanged {
             chat_id: session.id,
@@ -1332,32 +1622,7 @@ fn whole_windows_are_read_one_at_a_time_and_not_for_every_word() {
 #[test]
 fn a_conversation_opened_while_a_desktop_is_elsewhere_shows_its_newest_messages_first() {
     let session = session();
-    let (bridge, daemon) = UnixStream::pair().unwrap();
-    daemon.set_read_timeout(Some(WAIT)).unwrap();
-    let mut daemon = Daemon(daemon);
-    let (outbox, lines) = Outbox::new();
-    let mut first = Some((session.clone(), bridge));
-    let _watch = Watch::start(
-        1,
-        session.id,
-        outbox,
-        Arc::default(),
-        move |stop, _, _| {
-            let (session, stream) = first.take().expect("the watch is opened once");
-            stop.register(&stream)
-                .map_err(|error| Failure::DaemonLost(error.to_string()))?;
-            Ok(Opening {
-                session,
-                notice: None,
-                stream,
-                proof: proof(),
-                next_request_id: 2,
-                own_window: true,
-            })
-        },
-        |_, _| {},
-    )
-    .unwrap();
+    let (_watch, mut daemon, lines) = own_watch(&session, Start::default(), |_, _| {});
     let mut elsewhere = Shown::new(5, 0, 128);
     elsewhere.has_later = true;
     daemon.attach(&session, elsewhere.snapshot());
@@ -1373,11 +1638,11 @@ fn a_conversation_opened_while_a_desktop_is_elsewhere_shows_its_newest_messages_
     );
 }
 
-/// As between two processes that keep it, and from an older one.
+/// As one has that an older process keeps.
 #[test]
 fn a_conversation_with_one_window_goes_back_with_all_its_readers() {
     let session = session();
-    let (watch, mut daemon, lines) = follow_own(&session);
+    let (watch, mut daemon, lines) = follow_own(&session, Start::default());
     assert!(watch.send(load_earlier(2)));
     let (request, _) = daemon.asked();
     daemon.show_whole(
@@ -1426,13 +1691,10 @@ fn a_daemon_without_windows_of_ones_own_is_asked_as_before() {
 #[test]
 fn messages_only_an_exited_provider_has_are_refused_with_what_brings_them() {
     let session = session();
-    let (watch, mut daemon, lines) = follow_own(&session);
+    let (watch, mut daemon, lines) = follow_own(&session, Start::default());
     assert!(watch.send(load_earlier(2)));
     let (request, _) = daemon.asked();
-    let resume = Scope::Own {
-        full: false,
-        earlier: Earlier::NeedsResume,
-    };
+    let resume = own(false, Earlier::NeedsResume);
     daemon.show_whole(request, session.id, resume, &Shown::new(5, 172, 300));
     assert_eq!(
         answer(&lines, 2).unwrap_err().code,
