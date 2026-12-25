@@ -357,6 +357,26 @@ impl ControlError {
         }
     }
 
+    /// Whether the connection to the daemon or remote device was lost, timed
+    /// out, or reached a daemon that is stopping or updating before answering.
+    pub fn is_transport_loss(&self) -> bool {
+        match self {
+            Self::Connect(_)
+            | Self::Configure(_)
+            | Self::ConnectionClosed
+            | Self::ConnectionRejected { .. }
+            | Self::Frame(FrameError::Io(_))
+            | Self::Remote {
+                code: ProtocolErrorCode::StartupRecoveryHeld,
+                ..
+            } => true,
+            Self::NotSent(inner) | Self::Unacknowledged(inner) => inner.is_transport_loss(),
+            #[cfg(feature = "ui")]
+            Self::DeviceReadTimeout => true,
+            _ => self.is_daemon_changing() || is_timeout_error(self),
+        }
+    }
+
     /// Whether this is proof that a daemon that leaves, or one that has yet to
     /// finish taking over, did nothing of the request. Only then can a change
     /// be asked for again.

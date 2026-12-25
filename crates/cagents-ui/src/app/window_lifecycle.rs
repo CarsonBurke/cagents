@@ -1966,9 +1966,11 @@ impl Cagents {
             // A read that failed says nothing against the repository known
             // before it. The request names that one, and gh answers for
             // whether it can be created there.
-            Some(GitHubAvailability::Failed { .. } | GitHubAvailability::RateLimited { .. }) => {
-                self.repository_load.read_repository(project)
-            }
+            Some(
+                GitHubAvailability::Failed { .. }
+                | GitHubAvailability::DeviceDisconnected { .. }
+                | GitHubAvailability::RateLimited { .. },
+            ) => self.repository_load.read_repository(project),
             Some(availability) => availability.repository_key(),
             None => None,
         };

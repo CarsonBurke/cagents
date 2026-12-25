@@ -216,7 +216,7 @@ pub enum Message {
     /// What a device's gh read of a project's GitHub came to.
     DeviceGitHubRead {
         project_id: ProjectId,
-        result: Result<crate::repository::GitHubRead, String>,
+        result: Result<crate::repository::GitHubRead, crate::device_service::ReaderError>,
     },
     /// The changes and commits a device's checkouts of a project hold.
     DeviceStatusesRead {
