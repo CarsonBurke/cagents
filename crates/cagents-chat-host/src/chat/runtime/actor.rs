@@ -878,29 +878,47 @@ impl Actor {
         }
     }
 
+    /// Returns the last non-expendable write staged since `pending_before`,
+    /// falling back to the last staged write if all of them are expendable.
+    pub(super) fn staged_flush_target(
+        pending: &mut VecDeque<QueuedWrite>,
+        pending_before: usize,
+    ) -> Option<&mut QueuedWrite> {
+        let target = (pending_before..pending.len())
+            .rev()
+            .find(|&index| !pending[index].expendable);
+        if let Some(index) = target {
+            pending.get_mut(index)
+        } else if pending.len() > pending_before {
+            pending.back_mut()
+        } else {
+            None
+        }
+    }
+
     /// Records any deferred review notes and acknowledges callers whose staged
     /// writes have now been flushed to the provider transport.
     pub(super) fn complete_flushed(&mut self, flushed: impl IntoIterator<Item = FlushedCommand>) {
-        for FlushedCommand {
-            reply,
-            review_note,
-            notify_written,
-            hold_written,
-        } in flushed
-        {
-            // The note says who answered only once the answer went.
-            if let Some(note) = review_note
-                && let Err(error) = self.record_note(note)
-            {
-                tracing::warn!(%error, "cannot note who answered a prompt");
+        for command in flushed {
+            match command {
+                FlushedCommand::Acknowledge {
+                    reply,
+                    review_note,
+                    hold_written,
+                } => {
+                    // The note says who answered only once the answer went.
+                    if let Some(note) = review_note
+                        && let Err(error) = self.record_note(*note)
+                    {
+                        tracing::warn!(%error, "cannot note who answered a prompt");
+                    }
+                    let _ = reply.send(Ok(()));
+                    drop(hold_written);
+                }
+                FlushedCommand::NotifyWritten(written) => {
+                    let _ = written.send(());
+                }
             }
-            if let Some(reply) = reply {
-                let _ = reply.send(Ok(()));
-            }
-            if let Some(written) = notify_written {
-                let _ = written.send(());
-            }
-            drop(hold_written);
         }
     }
 
@@ -1803,30 +1821,24 @@ impl Actor {
                         self.courier_reply = Some(reply);
                         self.publish_activity();
                         if let Some(written) = written.take() {
-                            if self.pending.len() > pending_before
-                                && let Some(write) = self.pending.back_mut()
+                            if let Some(write) =
+                                Self::staged_flush_target(&mut self.pending, pending_before)
                             {
-                                write.on_flush.push(FlushedCommand {
-                                    reply: None,
-                                    review_note: None,
-                                    notify_written: Some(written),
-                                    hold_written: None,
-                                });
+                                write.on_flush.push(FlushedCommand::NotifyWritten(written));
                             } else {
                                 let _ = written.send(());
                             }
                         }
                     } else if result.is_ok()
-                        && self.pending.len() > pending_before
-                        && let Some(write) = self.pending.back_mut()
+                        && let Some(write) =
+                            Self::staged_flush_target(&mut self.pending, pending_before)
                     {
-                        // Wait until the last frame staged by this command has
-                        // been flushed to the provider before recording any
-                        // review note or acknowledging the caller.
-                        write.on_flush.push(FlushedCommand {
-                            reply: Some(reply),
-                            review_note: review_note.take(),
-                            notify_written: None,
+                        // Wait until the command's last non-expendable staged
+                        // frame has flushed to the provider before recording
+                        // any review note or acknowledging the caller.
+                        write.on_flush.push(FlushedCommand::Acknowledge {
+                            reply,
+                            review_note: review_note.take().map(Box::new),
                             hold_written: written.take(),
                         });
                     } else {

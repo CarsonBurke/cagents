@@ -14840,3 +14840,142 @@ fn stdio_answer_and_interrupt_fail_fast_without_false_ack_on_broken_pipe() {
     );
     handle.close().unwrap();
 }
+
+/// When a deferred courier steer fails before flushing on a broken pipe while
+/// the provider will drop an unstarted steer at clean exit, `begin_courier_prompt`
+/// must not mark it admitted or prematurely turn it into `Unacknowledged`: it
+/// stays pending for the actor's clean-exit `Refused` settlement.
+#[test]
+fn deferred_courier_steer_broken_pipe_keeps_clean_exit_refusal_without_admitting() {
+    struct DeferredSteer {
+        steer_pending: bool,
+    }
+    impl Adapter for DeferredSteer {
+        fn initialize(&mut self) -> Result<Step, String> {
+            Ok(Step::default())
+        }
+        fn command(&mut self, _: Command) -> Result<Step, String> {
+            Err("fixture only accepts deferred courier steers".into())
+        }
+        fn courier_steers(&self) -> bool {
+            !self.steer_pending
+        }
+        fn courier_steer(&mut self, command: Command) -> Result<Step, String> {
+            let Command::Prompt { text, .. } = command else {
+                return Err("fixture only accepts courier steer prompts".into());
+            };
+            self.steer_pending = true;
+            Ok(Step {
+                writes: vec![json!({"steer": text})],
+                ..Step::default()
+            })
+        }
+        fn courier_steer_pending(&self) -> bool {
+            self.steer_pending
+        }
+        fn courier_steer_unrun_at_close(&self) -> bool {
+            self.steer_pending
+        }
+        fn receive(&mut self, frame: Value) -> Result<Step, String> {
+            if frame["ready"] == true {
+                return Ok(Step {
+                    events: vec![
+                        Event::Ready(true),
+                        Event::Capabilities(super::super::Capabilities {
+                            steer: true,
+                            ..Default::default()
+                        }),
+                        Event::Status {
+                            busy: true,
+                            detail: "Fixture turn running".into(),
+                        },
+                    ],
+                    ..Step::default()
+                });
+            }
+            Ok(Step::default())
+        }
+    }
+
+    let directory = tempfile::tempdir().unwrap();
+    let release = directory.path().join("release");
+    let mut adapter = DeferredSteer {
+        steer_pending: false,
+    };
+    let spec = ProcessSpec {
+        working_directory: directory.path().into(),
+        ..json_lines_spec(
+            vec![
+                "-c".into(),
+                format!(
+                    "exec 0<&-; printf '%s\\n' '{{\"ready\":true}}'; \
+                     until [ -e '{}' ]; do sleep 0.01; done",
+                    release.display()
+                ),
+            ],
+            "/bin/sh",
+        )
+    };
+    let mut initial = adapter.initialize().unwrap();
+    let store = preflight(&spec, &mut initial).unwrap();
+    let handle = LocalHandle::start(spec, Box::new(adapter), initial, store, None, |_| {}).unwrap();
+    until(&handle, |snapshot| {
+        snapshot.ready && snapshot.busy && snapshot.capabilities.steer
+    });
+
+    let started = Instant::now();
+    let answer = handle
+        .begin_courier_prompt(
+            "into the turn".into(),
+            CourierEntry::Steer,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "broken pipe must wake begin_courier_prompt before its wait expires"
+    );
+    assert!(
+        !answer.admitted(),
+        "unflushed deferred steer must not be admitted"
+    );
+    assert_eq!(
+        answer.within(Duration::ZERO),
+        None,
+        "broken pipe must not prematurely settle a deferred steer as Unacknowledged"
+    );
+
+    std::fs::write(&release, b"").unwrap();
+    let outcome = answer
+        .within(Duration::from_secs(5))
+        .expect("clean provider exit must settle the deferred courier steer");
+    assert!(
+        matches!(&outcome, Err(Rejection::Refused(error)) if error.contains("before it started")),
+        "clean exit with unrun deferred steer must refuse, got {outcome:?}"
+    );
+    until(&handle, |snapshot| snapshot.exited);
+    handle.close().unwrap();
+}
+
+#[test]
+fn staged_flush_target_prefers_last_non_expendable_write() {
+    let write = |tag: &[u8], expendable| QueuedWrite {
+        bytes: tag.to_vec(),
+        expendable,
+        queued_turn: None,
+        on_flush: Vec::new(),
+    };
+    let mut pending = VecDeque::from([write(b"prior", false)]);
+    assert!(Actor::staged_flush_target(&mut pending, 1).is_none());
+
+    pending.push_back(write(b"only-expendable", true));
+    let target = Actor::staged_flush_target(&mut pending, 1).unwrap();
+    assert_eq!(target.bytes, b"only-expendable");
+
+    let pending_before = pending.len();
+    pending.push_back(write(b"first", false));
+    pending.push_back(write(b"second", false));
+    pending.push_back(write(b"metadata", true));
+    let target = Actor::staged_flush_target(&mut pending, pending_before).unwrap();
+    assert_eq!(target.bytes, b"second");
+}

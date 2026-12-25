@@ -528,14 +528,18 @@ pub(super) fn next_newline(bytes: &[u8], scanned: &mut usize) -> Option<usize> {
 
 /// A command whose acknowledgement waits until its staged write reaches the
 /// provider transport.
-pub(super) struct FlushedCommand {
-    pub(super) reply: Option<super::CommandReply>,
-    pub(super) review_note: Option<super::Item>,
-    /// Notified once a deferred courier steer's write has flushed.
-    pub(super) notify_written: Option<crossbeam_channel::Sender<()>>,
-    /// Keeps a courier caller's `written` signal open until `reply` is sent or
-    /// dropped, preserving the ordering expected by `begin_courier_prompt`.
-    pub(super) hold_written: Option<crossbeam_channel::Sender<()>>,
+pub(super) enum FlushedCommand {
+    Acknowledge {
+        /// Declared before `hold_written` so dropping an unflushed command
+        /// disconnects `reply` before releasing the courier caller's `written`
+        /// signal, preserving the ordering expected by `begin_courier_prompt`.
+        reply: super::CommandReply,
+        /// Boxed so `FlushedCommand` stays compact for ordinary writes.
+        review_note: Option<Box<super::Item>>,
+        hold_written: Option<crossbeam_channel::Sender<()>>,
+    },
+    /// Notifies a deferred courier steer caller once its write has flushed.
+    NotifyWritten(crossbeam_channel::Sender<()>),
 }
 
 /// One serialized frame waiting for the provider's stdin or WebSocket.
