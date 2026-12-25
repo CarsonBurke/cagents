@@ -2990,6 +2990,8 @@ pub(super) fn adapter() -> Codex {
         idle_retirement: IdleRetirement::default(),
         goals: Default::default(),
         permission_mode: None,
+        confirmed_policy: Default::default(),
+        restore: None,
         cache_reading_total: 0,
         context_config: ContextConfig::default(),
         usage: None,

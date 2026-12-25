@@ -921,6 +921,7 @@ pub enum StoppedContinuity {
     None,
     Claude(claude::ResumeSettings),
     Antigravity(acp::antigravity::StartupPermissionPolicy),
+    Codex(codex::ThreadPolicy),
 }
 
 impl StoppedContinuity {
@@ -934,6 +935,13 @@ impl StoppedContinuity {
     pub fn antigravity_policy(&self) -> Option<acp::antigravity::StartupPermissionPolicy> {
         match self {
             Self::Antigravity(policy) => Some(policy.clone()),
+            _ => None,
+        }
+    }
+
+    pub fn codex_policy(&self) -> Option<codex::ThreadPolicy> {
+        match self {
+            Self::Codex(policy) => Some(policy.clone()),
             _ => None,
         }
     }

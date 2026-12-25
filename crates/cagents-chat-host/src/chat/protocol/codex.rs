@@ -26,6 +26,7 @@ use std::{
 
 mod adapter;
 mod auto_review;
+mod confirmed;
 mod errors;
 mod events;
 mod goal;
@@ -39,6 +40,8 @@ pub mod rollout;
 mod session;
 mod terminals;
 mod terms;
+
+pub use confirmed::ThreadPolicy;
 
 /// The Codex configuration key for a thread's reasoning effort. A launch
 /// recipe names it as `--config model_reasoning_effort=<effort>`, the way the
@@ -480,7 +483,7 @@ pub fn create(launch: &Launch) -> Result<(ProcessSpec, Box<dyn Adapter>), String
 pub fn create_for_start(
     launch: &Launch,
 ) -> Result<(ProcessSpec, Box<dyn Adapter>), super::SetupError> {
-    create_inner(launch, None, None)
+    create_inner(launch, None, None, None)
 }
 
 #[cfg(test)]
@@ -509,12 +512,35 @@ pub fn create_with_listener_for_start(
     launch: &Launch,
     socket: PathBuf,
 ) -> Result<(ProcessSpec, Box<dyn Adapter>), super::SetupError> {
-    if !owned_listener_path_fits(&socket) {
-        return Err(super::SetupError::Invalid(format!(
-            "Owned Codex listener requires a nonempty, UTF-8, NUL-free Unix socket path shorter than {OWNED_LISTENER_PATH_CAPACITY} bytes; use a shorter UTF-8 temporary directory"
-        )));
+    require_owned_listener_path(&socket)?;
+    create_inner(launch, Some(socket), None, None)
+}
+
+/// Take up the thread of a server that crashed, with the policy and model it
+/// last had. The thread closes before any input if the server gives another.
+pub fn create_with_listener_after_crash(
+    launch: &Launch,
+    socket: PathBuf,
+    policy: ThreadPolicy,
+    model: Option<String>,
+    reasoning: Option<String>,
+) -> Result<(ProcessSpec, Box<dyn Adapter>), super::SetupError> {
+    require_owned_listener_path(&socket)?;
+    if launch.session_id.is_none() {
+        return Err("Reopening a Codex conversation requires its exact thread ID".into());
     }
-    create_inner(launch, Some(socket), None)
+    let restore = confirmed::Restore::new(policy, model, reasoning)
+        .ok_or("The permissions this Codex conversation had cannot be restored")?;
+    create_inner(launch, Some(socket), None, Some(restore))
+}
+
+fn require_owned_listener_path(socket: &std::path::Path) -> Result<(), super::SetupError> {
+    if owned_listener_path_fits(socket) {
+        return Ok(());
+    }
+    Err(super::SetupError::Invalid(format!(
+        "Owned Codex listener requires a nonempty, UTF-8, NUL-free Unix socket path shorter than {OWNED_LISTENER_PATH_CAPACITY} bytes; use a shorter UTF-8 temporary directory"
+    )))
 }
 
 /// Only authenticated holder recovery supplies this identity. The runtime
@@ -529,13 +555,14 @@ pub fn create_restored_for_start(
     if recovery.server_process.is_none() {
         return Err("Missing retained app-server process identity".into());
     }
-    create_inner(&recovery.source.launch, None, Some(confirmed))
+    create_inner(&recovery.source.launch, None, Some(confirmed), None)
 }
 
 fn create_inner(
     launch: &Launch,
     owned_socket: Option<PathBuf>,
     retained_identity: Option<ServerIdentity>,
+    restore: Option<confirmed::Restore>,
 ) -> Result<(ProcessSpec, Box<dyn Adapter>), super::SetupError> {
     if launch
         .session_id
@@ -737,6 +764,8 @@ fn create_inner(
         spec,
         Box::new(Codex {
             permission_mode: None,
+            confirmed_policy: confirmed::ConfirmedPolicy::default(),
+            restore,
             cache_reading_total: 0,
             context_config: ContextConfig::default(),
             usage: None,
@@ -1259,6 +1288,9 @@ struct Codex {
     goals: goal::Goals,
     /// The thread's permission mode, as [`permission_mode`] names it.
     permission_mode: Option<String>,
+    confirmed_policy: confirmed::ConfirmedPolicy,
+    /// What to take the thread up with after a crash, until it is.
+    restore: Option<confirmed::Restore>,
     /// The total input of the latest usage reading, which tells a new
     /// request's reading from a repeated one.
     cache_reading_total: u64,

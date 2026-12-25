@@ -487,6 +487,9 @@ impl Codex {
                     } else {
                         ("thread/start", self.start.clone())
                     };
+                    if let Some(restore) = &self.restore {
+                        restore.request(&mut params);
+                    }
                     if let Some(projects) = &self.projects {
                         params["config"]["projects"] = projects.clone();
                     }
@@ -519,6 +522,10 @@ impl Codex {
                                 .into(),
                         );
                     }
+                    if let Some(restore) = self.restore.take() {
+                        restore.check(result)?;
+                    }
+                    self.confirmed_policy.attached(result);
                     let fresh = self.thread.is_none();
                     if fresh {
                         self.cursor = None;
@@ -1299,7 +1306,16 @@ impl Codex {
                         )?;
                     }
                 }
-                Pending::Other | Pending::PermissionMode => {
+                kind @ (Pending::Other | Pending::PermissionMode) => {
+                    // An earlier change's reply says nothing of a later one.
+                    if matches!(kind, Pending::PermissionMode)
+                        && !self
+                            .pending
+                            .values()
+                            .any(|pending| matches!(pending, Pending::PermissionMode))
+                    {
+                        self.confirmed_policy.accepted();
+                    }
                     if result["thread"].is_object() {
                         // This reply was not a fenced read of thread activity.
                         self.thread_state(&result["thread"], true, false, &mut step)?;
@@ -1515,6 +1531,7 @@ impl Codex {
             }
             "thread/settings/updated" => {
                 let settings = &params["threadSettings"];
+                self.confirmed_policy.updated(settings);
                 if self.idle_retirement.policy_confirmed() {
                     self.idle_retirement.observe_settings(settings);
                 }

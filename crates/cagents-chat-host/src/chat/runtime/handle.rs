@@ -1137,6 +1137,17 @@ impl Handle {
             Owner::Remote(remote) => remote.state().finished_at,
         }
     }
+    /// Whether a local provider has ended a turn it started since it opened.
+    /// Unlike [`Self::finished_at`], a later turn doesn't take that back.
+    pub fn ended_a_turn(&self) -> bool {
+        match &self.0 {
+            Owner::Local(local) => {
+                let state = local.0.state.lock().unwrap_or_else(|p| p.into_inner());
+                state.ended_turn.is_some() || state.finished_at.is_some()
+            }
+            Owner::Remote(_) => false,
+        }
+    }
     /// The conversation's prompt cache activity, and the context its next
     /// request reads, as of the latest observation.
     pub fn prompt_cache(&self) -> (chat::prompt_cache::Activity, u64) {
@@ -1365,6 +1376,20 @@ impl Handle {
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .antigravity_policy(),
+            _ => None,
+        }
+    }
+
+    /// What a stopped Codex thread last confirmed it may do. `None` when a
+    /// change was still unanswered, or can't be asked for again.
+    pub fn stopped_codex_policy(&self) -> Option<super::super::protocol::codex::ThreadPolicy> {
+        match &self.0 {
+            Owner::Local(local) if local.is_completed() => local
+                .0
+                .stopped_continuity
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .codex_policy(),
             _ => None,
         }
     }

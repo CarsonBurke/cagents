@@ -1,0 +1,375 @@
+//! What a thread last confirmed it may do, so a chat whose server crashed can
+//! ask its next server for exactly that.
+//!
+//! Codex saves a thread's settings with it, but a new server doesn't restore
+//! all of them: 0.177.1 brings a thread changed to `workspaceWrite` back as
+//! `readOnly`, and drops its fast tier. So they are asked for by name, and what
+//! the server took up is checked before the thread gets any input.
+use super::{SANDBOXES, Value, json};
+
+/// What the next server must answer with, or the conversation stays closed.
+#[derive(Clone)]
+pub struct ThreadPolicy {
+    approval: Value,
+    sandbox: Value,
+    /// Who answers an approval; absent before Codex could name one.
+    reviewer: Value,
+    tier: Value,
+    /// The permission profile in use. One a person defined can deny more than
+    /// `sandbox` tells, and asking for the sandbox would replace it.
+    profile: Value,
+}
+
+impl ThreadPolicy {
+    /// The policy an attach reply reports.
+    fn attached(reply: &Value) -> Self {
+        Self {
+            approval: reply["approvalPolicy"].clone(),
+            sandbox: reply["sandbox"].clone(),
+            reviewer: reply["approvalsReviewer"].clone(),
+            tier: reply["serviceTier"].clone(),
+            profile: reply["activePermissionProfile"].clone(),
+        }
+    }
+
+    /// The sandbox as a request spells it, when asking for this policy again
+    /// can restore all of it.
+    fn requested_sandbox(&self) -> Option<&'static str> {
+        let built_in = self.profile.is_null()
+            || self.profile["id"]
+                .as_str()
+                .is_some_and(|id| id.starts_with(':'));
+        if !built_in || self.approval.is_null() {
+            return None;
+        }
+        let kind = self.sandbox["type"].as_str()?;
+        SANDBOXES
+            .iter()
+            .find_map(|(spelled, name)| (*name == kind).then_some(*spelled))
+    }
+
+    fn fast(&self) -> bool {
+        // Asked for as `fast`, and reported as `priority` by later versions.
+        matches!(self.tier.as_str(), Some("fast" | "priority"))
+    }
+
+    /// Whether a server that was asked for this policy took it up.
+    fn restored(&self, reply: &Self) -> bool {
+        let reviewer = self.reviewer == reply.reviewer
+            || (self.reviewer.is_null() && reply.reviewer == "user");
+        self.approval == reply.approval
+            && self.sandbox == reply.sandbox
+            && reviewer
+            && (self.fast() || !reply.fast())
+    }
+}
+
+/// The policy of the running thread, kept as Codex confirms it.
+#[derive(Default)]
+pub(super) struct ConfirmedPolicy {
+    policy: Option<ThreadPolicy>,
+    /// An approval policy and sandbox asked for and not confirmed. Codex may
+    /// or may not have taken it up, so until then the policy is unknown.
+    asked: Option<(String, &'static str)>,
+}
+
+impl ConfirmedPolicy {
+    pub(super) fn attached(&mut self, reply: &Value) {
+        *self = Self {
+            policy: Some(ThreadPolicy::attached(reply)),
+            asked: None,
+        };
+    }
+
+    pub(super) fn ask(&mut self, approval: &str, sandbox: &'static str) {
+        self.asked = Some((approval.to_owned(), sandbox));
+    }
+
+    /// Take `thread/settings/updated`, which names only what it reports.
+    pub(super) fn updated(&mut self, settings: &Value) {
+        let Some(policy) = &mut self.policy else {
+            return;
+        };
+        for (key, held) in [
+            ("approvalPolicy", &mut policy.approval),
+            ("sandboxPolicy", &mut policy.sandbox),
+            ("approvalsReviewer", &mut policy.reviewer),
+            ("serviceTier", &mut policy.tier),
+            ("activePermissionProfile", &mut policy.profile),
+        ] {
+            if let Some(value) = settings.get(key) {
+                held.clone_from(value);
+            }
+        }
+        if self.asked.as_ref().is_some_and(|(approval, sandbox)| {
+            policy.approval == approval.as_str() && policy.sandbox["type"] == *sandbox
+        }) {
+            self.asked = None;
+        }
+    }
+
+    /// Codex accepted the latest change asked for. It sends no update when the
+    /// thread was already there, so that alone also confirms it. A sandbox
+    /// with more than its name gives is still to be reset by an update.
+    pub(super) fn accepted(&mut self) {
+        let Some(policy) = &self.policy else {
+            return;
+        };
+        let bare = policy.sandbox["networkAccess"] != true
+            && policy.sandbox["writableRoots"]
+                .as_array()
+                .is_none_or(Vec::is_empty);
+        if bare
+            && self.asked.as_ref().is_some_and(|(approval, sandbox)| {
+                policy.approval == approval.as_str() && policy.sandbox["type"] == *sandbox
+            })
+        {
+            self.asked = None;
+        }
+    }
+
+    /// The policy to ask the next server for, when it is known and asking can
+    /// restore it.
+    pub(super) fn stopped(&self) -> Option<ThreadPolicy> {
+        self.policy
+            .as_ref()
+            .filter(|policy| self.asked.is_none() && policy.requested_sandbox().is_some())
+            .cloned()
+    }
+}
+
+/// How a chat whose server crashed takes up its thread again.
+pub(super) struct Restore {
+    policy: ThreadPolicy,
+    sandbox: &'static str,
+    model: Option<String>,
+    reasoning: Option<String>,
+}
+
+impl Restore {
+    pub(super) fn new(
+        policy: ThreadPolicy,
+        model: Option<String>,
+        reasoning: Option<String>,
+    ) -> Option<Self> {
+        Some(Self {
+            sandbox: policy.requested_sandbox()?,
+            policy,
+            model,
+            reasoning,
+        })
+    }
+
+    pub(super) fn request(&self, params: &mut Value) {
+        params["approvalPolicy"] = self.policy.approval.clone();
+        params["sandbox"] = json!(self.sandbox);
+        params["serviceTier"] = json!(self.policy.fast().then_some("fast"));
+        if self.policy.reviewer.is_string() {
+            params["approvalsReviewer"] = self.policy.reviewer.clone();
+        }
+        if let Some(model) = &self.model {
+            params["model"] = json!(model);
+        }
+        if let Some(reasoning) = &self.reasoning {
+            params["config"][super::REASONING_EFFORT_KEY] = json!(reasoning);
+        }
+    }
+
+    pub(super) fn check(&self, reply: &Value) -> Result<(), String> {
+        if self.policy.restored(&ThreadPolicy::attached(reply)) {
+            Ok(())
+        } else {
+            Err("Codex reopened this conversation with different permissions or speed, so it was closed again. No message was sent to it.".into())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{tests::adapter, *};
+    use super::Restore;
+
+    fn attach_reply(approval: &str, sandbox: &str) -> Value {
+        json!({
+            "thread": {"id":"thread-exact","canAcceptDirectInput":true,"status":{"type":"idle"}},
+            "approvalPolicy": approval,
+            "sandbox": {"type":sandbox,"networkAccess":false},
+            "approvalsReviewer": "user",
+            "model": "model",
+            "reasoningEffort": "future-effort",
+        })
+    }
+
+    /// Connect `adapter` to its thread, answering with `reply`. Gives the
+    /// attach request's params and how the reply was taken.
+    fn attach(adapter: &mut Codex, reply: Value) -> (Value, Result<Step, String>) {
+        let initialize = adapter.initialize().unwrap();
+        let step = adapter
+            .receive(json!({"id":initialize.writes[0]["id"],"result":{
+                "userAgent":"codex","codexHome":adapter.expected_home.clone()
+            }}))
+            .unwrap();
+        let request = step
+            .writes
+            .iter()
+            .find(|frame| frame["method"] == "thread/resume")
+            .unwrap()
+            .clone();
+        let taken = adapter.receive(json!({"id":request["id"],"result":reply}));
+        (request["params"].clone(), taken)
+    }
+
+    fn attached(approval: &str, sandbox: &str) -> Codex {
+        let mut adapter = adapter();
+        attach(&mut adapter, attach_reply(approval, sandbox))
+            .1
+            .unwrap();
+        adapter
+    }
+
+    fn change(adapter: &mut Codex, mode: &str) -> Value {
+        let step = adapter
+            .command(Command::SetPermissionMode { mode: mode.into() })
+            .unwrap();
+        step.writes[0]["id"].clone()
+    }
+
+    fn updated(adapter: &mut Codex, settings: Value) {
+        adapter
+            .receive(json!({"method":"thread/settings/updated","params":{
+                "threadId":"thread-exact","threadSettings":settings
+            }}))
+            .unwrap();
+    }
+
+    #[test]
+    fn a_mode_changed_in_the_chat_is_the_one_asked_for_after_a_crash() {
+        let mut adapter = attached("on-request", "readOnly");
+        let request = change(&mut adapter, "workspaceWrite");
+        assert!(adapter.stopped_continuity().codex_policy().is_none());
+        adapter.receive(json!({"id":request,"result":{}})).unwrap();
+        // Accepted, but still reported as it was.
+        assert!(adapter.stopped_continuity().codex_policy().is_none());
+        updated(
+            &mut adapter,
+            json!({"approvalPolicy":"on-request",
+                "sandboxPolicy":{"type":"workspaceWrite","networkAccess":false}}),
+        );
+        updated(&mut adapter, json!({"serviceTier":"priority"}));
+        let policy = adapter.stopped_continuity().codex_policy().unwrap();
+
+        let mut next = super::super::tests::adapter();
+        next.projects = Some(json!({"/tmp":{"trust_level":"trusted"}}));
+        next.restore = Restore::new(policy, Some("model".into()), Some("future-effort".into()));
+        let mut reply = attach_reply("on-request", "workspaceWrite");
+        reply["serviceTier"] = json!("priority");
+        let (params, taken) = attach(&mut next, reply);
+        taken.unwrap();
+        assert_eq!(params["threadId"], "thread-exact");
+        assert_eq!(params["approvalPolicy"], "on-request");
+        assert_eq!(params["sandbox"], "workspace-write");
+        assert_eq!(params["approvalsReviewer"], "user");
+        assert_eq!(params["serviceTier"], "fast");
+        assert_eq!(params["model"], "model");
+        assert_eq!(params["config"][REASONING_EFFORT_KEY], "future-effort");
+        assert_eq!(
+            params["config"]["projects"]["/tmp"]["trust_level"],
+            "trusted"
+        );
+        assert!(next.stopped_continuity().codex_policy().is_some());
+    }
+
+    #[test]
+    fn an_ordinary_resume_still_leaves_the_thread_its_own_settings() {
+        let mut adapter = adapter();
+        let (params, taken) = attach(&mut adapter, attach_reply("never", "dangerFullAccess"));
+        taken.unwrap();
+        for setting in ["approvalPolicy", "sandbox", "serviceTier", "model"] {
+            assert!(params.get(setting).is_none(), "{setting}");
+        }
+    }
+
+    #[test]
+    fn a_thread_reopened_with_other_permissions_closes_before_any_input() {
+        let policy = || {
+            attached("on-request", "readOnly")
+                .stopped_continuity()
+                .codex_policy()
+                .unwrap()
+        };
+        let mut auto_reviewed = attach_reply("on-request", "readOnly");
+        auto_reviewed["approvalsReviewer"] = json!("auto_review");
+        let mut networked = attach_reply("on-request", "readOnly");
+        networked["sandbox"]["networkAccess"] = json!(true);
+        let mut fast = attach_reply("on-request", "readOnly");
+        fast["serviceTier"] = json!("priority");
+        for reply in [
+            attach_reply("never", "readOnly"),
+            attach_reply("on-request", "workspaceWrite"),
+            attach_reply("never", "dangerFullAccess"),
+            auto_reviewed,
+            networked,
+            fast,
+        ] {
+            let mut next = adapter();
+            next.restore = Restore::new(policy(), None, None);
+            let (_, taken) = attach(&mut next, reply.clone());
+            assert!(taken.is_err(), "{reply}");
+            assert!(!next.attached);
+        }
+        // A tier Codex now names, and which isn't fast, is the same speed.
+        let mut standard = attach_reply("on-request", "readOnly");
+        standard["serviceTier"] = json!("default");
+        let mut next = adapter();
+        next.restore = Restore::new(policy(), None, None);
+        attach(&mut next, standard).1.unwrap();
+    }
+
+    #[test]
+    fn a_mode_change_codex_never_settled_leaves_the_policy_unknown() {
+        // Chosen away and back: the first reply says nothing of the second.
+        let mut adapter = attached("on-request", "readOnly");
+        let away = change(&mut adapter, "yolo");
+        let back = change(&mut adapter, "readOnly");
+        adapter.receive(json!({"id":away,"result":{}})).unwrap();
+        assert!(adapter.stopped_continuity().codex_policy().is_none());
+        updated(
+            &mut adapter,
+            json!({"approvalPolicy":"never","sandboxPolicy":{"type":"dangerFullAccess"}}),
+        );
+        assert!(adapter.stopped_continuity().codex_policy().is_none());
+        updated(
+            &mut adapter,
+            json!({"approvalPolicy":"on-request","sandboxPolicy":{"type":"readOnly"}}),
+        );
+        adapter.receive(json!({"id":back,"result":{}})).unwrap();
+        assert!(adapter.stopped_continuity().codex_policy().is_some());
+        // Refused by Codex, or by a server that crashed as it answered.
+        let refused = change(&mut adapter, "yolo");
+        adapter
+            .receive(json!({"id":refused,"error":{"code":-32600,"message":"no"}}))
+            .unwrap();
+        assert!(adapter.stopped_continuity().codex_policy().is_none());
+    }
+
+    #[test]
+    fn a_policy_a_request_cannot_spell_is_not_restored() {
+        assert!(
+            attached("never", "externalSandbox")
+                .stopped_continuity()
+                .codex_policy()
+                .is_none()
+        );
+        for (profile, known) in [(":workspace", true), ("mine", false)] {
+            let mut reply = attach_reply("on-request", "readOnly");
+            reply["activePermissionProfile"] = json!({"id":profile,"extends":null});
+            let mut adapter = adapter();
+            attach(&mut adapter, reply).1.unwrap();
+            assert_eq!(
+                adapter.stopped_continuity().codex_policy().is_some(),
+                known,
+                "{profile}"
+            );
+        }
+    }
+}

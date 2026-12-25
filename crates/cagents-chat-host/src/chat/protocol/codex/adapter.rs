@@ -23,6 +23,13 @@ impl Adapter for Codex {
         super::super::ProviderMetadata::Codex { idle_policy }
     }
 
+    fn stopped_continuity(&self) -> super::super::StoppedContinuity {
+        self.confirmed_policy.stopped().map_or(
+            super::super::StoppedContinuity::None,
+            super::super::StoppedContinuity::Codex,
+        )
+    }
+
     fn can_reopen_after_idle_retirement(&self) -> bool {
         self.idle_retirement.goal_finished
             && !self.idle_retirement.changed_settings
@@ -493,6 +500,7 @@ impl Adapter for Codex {
                     "approvalPolicy": approval,
                     "sandboxPolicy": {"type": sandbox},
                 }), Pending::PermissionMode)?;
+                self.confirmed_policy.ask(approval, sandbox);
                 self.idle_retirement.changed_settings = true;
             }
             Command::Compact => {
