@@ -114,12 +114,11 @@ fn listen(mut listener: Listener, say: Sender<Said>, attempt: Option<u64>) -> io
                 let last = matches!(word, None | Some(Word::Show));
                 // Its watcher hears what is still in the socket, but not what
                 // was read along with its last word.
-                if word.is_some()
-                    && last
-                    && let Heard::Word(Word::Closing, _) = listener.hear(Some(Instant::now()))
-                {
-                    let word = Some(Word::Closing);
-                    let _ = say.send(Said { attempt, word });
+                if last && word.is_some() {
+                    while let Heard::Word(word, _) = listener.hear(Some(Instant::now())) {
+                        let word = Some(word);
+                        let _ = say.send(Said { attempt, word });
+                    }
                 }
                 if say.send(Said { attempt, word }).is_err() || last {
                     return;

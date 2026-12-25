@@ -653,9 +653,10 @@ impl WindowLease {
             }
         }
         crate::worktree_cleanup::register_display_protection();
-        WINDOW_SLOT
-            .set(slot)
-            .map_err(|_| io::Error::other("window slot already initialized"))?;
+        // A window that let go of its slot may take the same one back.
+        if WINDOW_SLOT.get_or_init(|| slot.clone()) != &slot {
+            return Err(io::Error::other("window slot already initialized"));
+        }
         Ok(lease)
     }
 

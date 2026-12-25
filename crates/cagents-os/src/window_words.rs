@@ -34,7 +34,8 @@ pub const VARIABLE: &str = "CAGENTS_WINDOW_KEEPER";
 /// follow once more.
 pub const TRIED: &str = "CAGENTS_WINDOW_TRIED";
 
-/// More than any window has to say at once. An end that hears more hangs up.
+/// More than any window has to say at once. Hearing more ends the
+/// conversation.
 pub const MOST_BYTES: usize = 64 << 20;
 /// How long the other end may take to read what it is told.
 const PATIENCE: Duration = Duration::from_secs(5);
@@ -161,7 +162,11 @@ impl Word {
 
 /// Says words, whole ones from any thread.
 #[derive(Clone)]
-pub struct Speaker(Arc<Mutex<UnixStream>>);
+pub struct Speaker {
+    socket: Arc<UnixStream>,
+    /// Held for as long as one word takes.
+    turn: Arc<Mutex<()>>,
+}
 
 impl fmt::Debug for Speaker {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -187,27 +192,32 @@ impl Speaker {
                 "a window has too much to say",
             ));
         }
-        let socket = self.0.lock().unwrap_or_else(|poison| poison.into_inner());
-        send_with_fds_until(&socket, &bytes, descriptors, Instant::now() + PATIENCE).map_err(
-            |error| {
-                let _ = socket.shutdown(std::net::Shutdown::Both);
-                io::Error::other(error)
-            },
+        let _turn = self
+            .turn
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        send_with_fds_until(
+            &self.socket,
+            &bytes,
+            descriptors,
+            Instant::now() + PATIENCE,
         )
+        .map_err(|error| {
+            self.hang_up();
+            io::Error::other(error)
+        })
     }
 
     /// This end of the conversation, for another process to go on with. What a
     /// [`Listener`] has read by then, heard or not, stays with it.
     pub fn share(&self) -> io::Result<UnixStream> {
-        let socket = self.0.lock().unwrap_or_else(|poison| poison.into_inner());
-        socket.try_clone()
+        self.socket.try_clone()
     }
 
     /// Ends the conversation: the other end hears nothing more, and
-    /// [`Listener::hear`] here ends too.
+    /// [`Listener::hear`] here ends too, as does a word that is being said.
     pub fn hang_up(&self) {
-        let socket = self.0.lock().unwrap_or_else(|poison| poison.into_inner());
-        let _ = socket.shutdown(std::net::Shutdown::Both);
+        let _ = self.socket.shutdown(std::net::Shutdown::Both);
     }
 }
 
@@ -238,7 +248,10 @@ pub fn pair() -> io::Result<(UnixStream, UnixStream)> {
 
 /// Both halves of one end.
 pub fn on(socket: UnixStream) -> io::Result<(Speaker, Listener)> {
-    let speaker = Speaker(Arc::new(Mutex::new(socket.try_clone()?)));
+    let speaker = Speaker {
+        socket: Arc::new(socket.try_clone()?),
+        turn: Arc::default(),
+    };
     Ok((
         speaker,
         Listener {
@@ -612,6 +625,9 @@ mod tests {
         let (speaker, _) = on(here).unwrap();
         let (_, mut listener) = on(there).unwrap();
         let (mut first, first_end) = pair().unwrap();
+        first
+            .set_read_timeout(Some(crate::test_timing::EVENTUALLY))
+            .unwrap();
         let (mut second, second_end) = pair().unwrap();
         speaker.say(Word::Ready).unwrap();
         speaker
@@ -657,6 +673,24 @@ mod tests {
         drop(of_show);
         // Nobody holds what came with the unknown words.
         assert_eq!(first.read(&mut byte).unwrap(), 0);
+    }
+
+    /// Half of a word would swallow the next one.
+    #[test]
+    fn a_word_that_nobody_reads_ends_the_conversation() {
+        let (here, there) = pair().unwrap();
+        let (speaker, _) = on(here).unwrap();
+        let (_, mut listener) = on(there).unwrap();
+        let facts = Facts::from_iter([("undo".to_owned(), "x".repeat(4 << 20).into())]);
+        let says = speaker.clone();
+        let saying = std::thread::spawn(move || says.say(Word::Gone(facts)));
+        // It has begun once something is there to read.
+        crate::descriptor::wait_for_activity(listener.socket.as_fd(), libc::POLLIN, soon())
+            .unwrap();
+        speaker.hang_up();
+        assert!(saying.join().unwrap().is_err());
+        assert!(speaker.say(Word::Closing).is_err());
+        assert!(matches!(listener.hear(soon()), Heard::End));
     }
 
     #[test]

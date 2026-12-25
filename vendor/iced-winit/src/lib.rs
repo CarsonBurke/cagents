@@ -1705,6 +1705,7 @@ async fn run_instance<P>(
                         if window.visibility.presented() {
                             window.raw.set_visible(true);
                         }
+                        runtime::frame::presented();
                         if let Some(clock) = &frame_clock {
                             clock.presented();
                         }
