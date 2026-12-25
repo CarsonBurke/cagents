@@ -41682,6 +41682,39 @@ fn a_chat_that_does_not_reconnect_after_an_upgrade_is_still_saved_as_its_view_li
     }
 }
 
+/// The service can refuse the unnamed chat before the window reads its name,
+/// as it already knows the name itself. The window's store may still hold the
+/// chat as it was before the update then.
+#[test]
+fn a_chat_refused_before_its_name_is_listed_attaches_once_it_is() {
+    let mut f = live_shared_recovery_fixture_for_identity(None);
+    let target = project_live_shared_recovery(&mut f);
+    answer_start(
+        &mut f.app,
+        target,
+        Err("The background service did not confirm the chat.".into()),
+    );
+    assert!(matches!(
+        f.app.cards.get(&f.card),
+        Some(CardRuntime::Failed(_))
+    ));
+
+    let named = republish_live_shared_recovery(&mut f, |session| {
+        session.launch.session_id = Some(KNOWN_THREAD.into());
+    });
+    assert!(
+        !matches!(f.app.cards.get(&f.card), Some(CardRuntime::Failed(_))),
+        "nobody has to press Retry"
+    );
+    let attempt = f.app.chat_ui.attempt(f.card).expect("the chat attaches");
+    assert_eq!(attempt.session, named);
+    assert_eq!(attempt.intent, chat::Intent::Restore);
+    assert_draft_kept_without_copy(&mut f, &named);
+    f.app.persist();
+    assert_eq!(stored_recovery_chat(&f), CardKind::Chat(named));
+    assert_eq!(f.app.session.as_ref().unwrap().last_error(), None);
+}
+
 #[test]
 fn retained_live_model_upgrade_cannot_activate_unproved_refused_or_superseded_handles() {
     for case in [
