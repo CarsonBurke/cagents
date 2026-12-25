@@ -270,7 +270,7 @@ class LandTests(unittest.TestCase):
         self.git(self.repo, "switch", "-q", "-c", "follow-up")
         follow_up = self.commit("feat: build on the feature")
         self.git(self.repo, "switch", "-q", "feature")
-        script = self.repo / "scripts/native-evidence-remote"
+        script = self.root / "native-evidence-remote"
         script.write_text('#!/bin/sh\nprintf "%s\\n" "$*" >> "$FIXTURE_ROOT/evidence-calls"\n'
                           'case $4 in */busy) echo "task busy has a session running" >&2; exit 75 ;; esac\n')
         script.chmod(0o755)
@@ -284,7 +284,8 @@ class LandTests(unittest.TestCase):
         # Built from uncommitted changes on the PR's head, which never land.
         snapshot = self.git(self.repo, "commit-tree", f"{head}^{{tree}}", "-p", head, "-m", "snapshot")
         self.evidence_task("dirty", {"before": base, "after": head}, built={"after": snapshot})
-        self.assertEqual(self.run_land(), 0, self.output)
+        with patch.object(land, "EVIDENCE_REMOTE", script):
+            self.assertEqual(self.run_land(), 0, self.output)
         calls = (self.root / "evidence-calls").read_text().splitlines()
         self.assertEqual(calls, [f"--remote buildhost --task {busy} clean --if-idle",
                                  f"--remote buildhost --task {landed} clean --if-idle"])
@@ -1421,6 +1422,50 @@ unittest.main()
         self.adds_a_method(chat, chat, types="mod ask;\nmod open;\n")
         self.assertEqual(self.run_land(), 0, self.output)
 
+    LIMITS = "{}struct Limits;\n\nimpl Limits {{\n    fn new() {{}}\n}}\n"
+
+    def test_a_method_of_a_type_imported_under_that_name_lands(self):
+        for line in ("use crate::RunLimits as Limits;\n", "use crate::{\n    Other,\n    RunLimits as Limits,\n};\n"):
+            with self.subTest(line=line):
+                self.adds_a_method(self.LIMITS.format(""), line + "\nimpl Limits {\n    fn new() {}\n}\n",
+                                   types="mod ask;\nmod open;\npub struct RunLimits;\n")
+                self.assertEqual(self.run_land(), 0, self.output)
+
+    def test_a_method_is_for_the_type_its_file_imports_rather_than_the_nearest(self):
+        near, method = "pub struct Limits;\n\n", "impl Limits {\n    fn new() {}\n}\n"
+        self.adds_a_method(near + method, "use super::open::Limits;\n\n" + method,
+                           types="mod ask;\nmod open;\npub struct Limits;\n\n" + method)
+        self.assertEqual(self.run_land(), land.REFUSED, self.output)
+        self.assertIn("`Limits::new` at crates/ui/src/ask.rs:4 and crates/ui/src/open.rs:4", self.output)
+        self.assertNotIn("lib.rs", self.output)
+
+    def test_an_impl_written_with_a_path_is_not_for_the_type_the_file_imports(self):
+        method = "impl {}Limits {{\n    fn new() {{}}\n}}\n"
+        for imported in ("RunLimits as Limits", "more::Limits"):
+            with self.subTest(imported=imported):
+                self.adds_a_method(method.format("super::"), f"use crate::{imported};\n\n" + method.format("super::"),
+                                   types="mod ask;\nmod open;\npub struct Limits;\npub struct RunLimits;\n\n"
+                                         "mod more {\n    pub struct Limits;\n}\n")
+                self.assertEqual(self.run_land(), land.REFUSED, self.output)
+                self.assertIn("`Limits::new` at crates/ui/src/ask.rs:4 and crates/ui/src/open.rs:2", self.output)
+
+    def test_a_method_added_under_another_name_of_the_type_refuses_the_landing(self):
+        method = "impl {0} {{\n    fn new() {{}}\n}}\n"
+        renamed = "use crate::RunLimits as {0};\n\n" + method
+        for main_adds, line in ((method.format("super::RunLimits"), 2), (renamed.format("Most"), 4)):
+            with self.subTest(main_adds=main_adds):
+                self.adds_a_method(main_adds, renamed.format("Limits"), types="mod ask;\nmod open;\nstruct RunLimits;\n")
+                self.assertEqual(self.run_land(), land.REFUSED, self.output)
+                self.assertIn(f"`RunLimits::new` at crates/ui/src/ask.rs:4 and crates/ui/src/open.rs:{line}", self.output)
+
+    def test_a_type_of_the_library_and_one_of_its_program_land(self):
+        self.adds_a_method("// Main's.\n", "// The PR's.\n", types=self.LIMITS.format(""))
+        program = self.repo / "crates/ui/src/main.rs"
+        program.write_text(self.LIMITS.format(""))
+        self.commit("feat: a program")
+        self.git(self.repo, "push", "-q", "origin", "feature")
+        self.assertEqual(self.run_land(), 0, self.output)
+
     def test_a_method_for_another_system_lands(self):
         method = "impl Chat {\n    fn open_chat(&self) {}\n}\n"
         self.adds_a_method(method, method, types="#[cfg(unix)]\nmod ask;\n#[cfg(windows)]\nmod open;\nstruct Chat;\n")
@@ -1859,7 +1904,7 @@ unittest.main()
     def test_a_line_without_an_outcome_or_anything_after_it_is_named(self):
         def problem(*lines, heading="### #12"):
             body = "\n".join((heading, *lines))
-            return land.landing_checks.missing_account(body, 12, "Two things", "- one\n- two")
+            return land.landing_checks.missing_account(body, "o/r", 12, "Two things", "- one\n- two")
         for line in ("- One: done, `tests/x.py`", "* One — done: see the screenshot", "1. One - not done; #13 has it",
                      "- One: **Done** (tests/x.py)", "- One: not done, because nobody needs it",
                      "- One: done, ![after](https://x/y.webp)", "- One: not done, **#13**", "- One — **Done.** tests/x",
@@ -1874,9 +1919,28 @@ unittest.main()
         self.assertIn("has a list", problem("- One: done, x", heading="```\n## #12"))
         self.assertIn("has a list", problem("- One", "## Else", "- One: done, x"))
         self.assertIn("No line under its heading", problem("- One (done, x)", "- Two: done"))
-        boxes = land.landing_checks.missing_account("", 12, "Two", "- a cause\n- b\n\n- [ ] One.\n- [x] Two")
+        boxes = land.landing_checks.missing_account("", "o/r", 12, "Two", "- a cause\n- b\n\n- [ ] One.\n- [x] Two")
         self.assertTrue(boxes.endswith("asked for\n\n- a cause:\n- b:\n- One:\n- Two:\n"), boxes)
-        self.assertIsNone(land.landing_checks.missing_account(boxes.replace(":\n", ": done, x\n"), 12, "Two", "- a\n- b"))
+        self.assertIsNone(land.landing_checks.missing_account(boxes.replace(":\n", ": done, x\n"), "o/r", 12, "Two", "- a\n- b"))
+        # What a command printed is something to see, but not in a block that isn't the item's.
+        printed = "```\n3 passed\n```"
+        self.assertIsNone(problem("- One: done:", *("  " + line for line in printed.splitlines()), "- Two: done, x"))
+        self.assertIn("- One: done:", problem("- Two: done, x", "- One: done:", printed))
+        for item, block in (("- One: done:", "  ```\n  ```"), ("- One: done:", "  ~~~text\n\n  ~~~"),
+                            ("- One: done:", "    ```\n    ```"), ("- One: done:", " ```\n 3 passed\n ```"),
+                            ("- One: done:", "  ```\n3 passed\n  ```"), ("- One: done:", "  ```\n  3 passed\n  4 passed"),
+                            ("1. One: done:", "  ```\n  3 passed\n  ```")):
+            with self.subTest(item=item, block=block):
+                self.assertIn(item[item.index("One"):], problem("- Two: done, x", item, block))
+        for item, block in (("1. One: done:", "   ```\n   3 passed\n   ```"), ("- One: done:", "    ```\n    3 passed\n    ```")):
+            with self.subTest(item=item, block=block):
+                self.assertIsNone(problem("- Two: done, x", item, block))
+        for heading in ("## [The issue](https://github.com/o/r/issues/12)", "## What GH-12 asked for", "## O/R#12", "## (#12)"):
+            with self.subTest(heading=heading):
+                self.assertIsNone(problem("- One: done, x", heading=heading))
+        for heading in ("https://github.com/o/r/issues/123", "https://github.com/other/r/issues/12", "other/repo#12", "mo/r#12"):
+            with self.subTest(heading=heading):
+                self.assertIn("has a list", problem("- One: done, x", heading=f"## {heading}"))
         # The lines it gives have to be completed.
         self.assertIn("No line under its heading", problem("- one:", "- two:"))
         self.assertNotIn("No line under", problem("- One: done, x", heading="## Tests"))
@@ -1885,7 +1949,7 @@ unittest.main()
         account = "## What #12 asked for\n### Tools\n- One: done, x\n### Docs\n- Two: {}\n## Else\n- a"
         def problem(outcome):
             body = f"## Paging (#12)\n- reads a page\n- keeps it\n{account.format(outcome)}"
-            return land.landing_checks.missing_account(body, 12, "Two things", "- one\n- " + "x" * 200)
+            return land.landing_checks.missing_account(body, "o/r", 12, "Two things", "- one\n- " + "x" * 200)
         self.assertIsNone(problem("not done, y"))
         self.assertIn("    - Two: maybe\n", problem("maybe"))
         self.assertNotIn("reads a page", problem("maybe"))
@@ -2089,6 +2153,27 @@ unittest.main()
         self.assertEqual(self.run_script("7", "-R", "o/r", "--dry-run"), (0, []), self.output)
         self.assertIn("using main's version", self.output)
         self.assertIn("dry run: would merge", self.output)
+
+    def test_mains_version_cleans_evidence_with_mains_scripts(self):
+        self.mains_version()
+        script = self.repo / "scripts/land-pr"
+        script.write_text(script.read_text() + "# Newer.\n")
+        self.commit("fix: a newer version")
+        self.git(self.repo, "push", "-q", "-f", "origin", "HEAD:main")
+        base = self.git(self.repo, "rev-parse", "HEAD")
+        self.git(self.repo, "switch", "-q", "-C", "feature", "HEAD~")
+        (self.repo / "scripts/native-evidence-remote").write_text("#!/bin/sh\necho 'the older one ran' >&2\nexit 1\n")
+        head = self.commit("feat: add more")
+        self.git(self.repo, "push", "-q", "-f", "origin", "feature")
+        ssh = self.root / "bin/ssh"
+        ssh.write_text('#!/bin/sh\ncat > "$FIXTURE_ROOT/ssh-input"\n')
+        ssh.chmod(0o755)
+        self.evidence_task("landed", {"before": base, "after": head})
+        self.assertEqual(self.run_script("7", "-R", "o/r"), (0, []), self.output)
+        self.assertIn("using main's version", self.output)
+        self.assertIn("cleaned native-evidence task landed from buildhost", self.output)
+        # The host has its repository where this checkout's is.
+        self.assertIn(f"\nrepository={self.repo}\n", (self.root / "ssh-input").read_text())
 
 
 if __name__ == "__main__":

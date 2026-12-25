@@ -2414,7 +2414,12 @@ fn format_unconfirmed_exited_detail(
         return "This terminal's shell exited, but Cagents couldn't confirm that its background processes ended, so it won't stop them. Try closing again, or close the pane anyway to leave them running.".to_owned();
     }
     let mut lines = vec![
-        "This terminal's shell exited, but Cagents can't prove these processes belong to it, so it won't stop them:".to_owned(),
+        if processes.iter().all(|process| process.proved) {
+            "This terminal's shell ended, but these processes run as another user, so Cagents can't stop them:"
+        } else {
+            "This terminal's shell exited, but Cagents can't prove these processes belong to it, so it won't stop them:"
+        }
+        .to_owned(),
     ];
     for process in processes.iter().take(LISTED_PROCESSES) {
         let name = if process.name.is_empty() {

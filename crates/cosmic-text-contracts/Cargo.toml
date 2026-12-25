@@ -10,7 +10,8 @@ publish = false
 workspace = true
 
 [dev-dependencies]
-cosmic-text = { version = "0.19.0", default-features = false, features = ["std"] }
+cosmic-text = { version = "0.19.0", default-features = false, features = ["std", "swash"] }
+unicode-script = "0.5.8"
 
 [[test]]
 name = "wrapped_ellipsis"
@@ -27,3 +28,7 @@ path = "../../vendor/cosmic-text/tests/physical_glyph.rs"
 [[test]]
 name = "projection_line_origin"
 path = "../../vendor/cosmic-text/tests/projection_line_origin.rs"
+
+[[test]]
+name = "contained_panics"
+path = "../../vendor/cosmic-text/tests/contained_panics.rs"

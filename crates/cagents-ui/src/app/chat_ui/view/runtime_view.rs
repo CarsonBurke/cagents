@@ -4358,9 +4358,13 @@ impl Runtime {
             // The key that took the control away, pressed twice, sends no
             // draft. Here rather than in what each control does, so that
             // none that goes is left out.
+            move || self.rest_composer_keys(),
+            // By now another key may have been pressed, such as the Escape
+            // after an Enter: that one isn't to rest, and counts.
             move || {
-                self.rest_composer_keys();
-                self.composer_keys_rest()
+                self.composer_rests
+                    .get()
+                    .is_some()
                     .then(|| action(Action::ComposerRests))
             },
         );

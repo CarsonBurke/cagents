@@ -1658,12 +1658,13 @@ mod tests {
         chat.plays(Task::none(), [keys([escape(false)])]);
         chat.does(Action::LinkCardClosed(chat.target));
         assert!(chat.runtime().composer_keys_rest());
-        chat.plays(focus(deny.clone()), [keys([escape(false)])]);
+        let (asked, _) = chat.plays(focus(deny.clone()), [keys([escape(false)])]);
+        assert_eq!(asked, ["RequestKeyIgnored"]);
         assert!(chat.sent().is_none());
 
         chat.rests_no_more();
-        chat.plays(focus(deny), [keys([escape(false)])]);
-        assert!(chat.sent().is_some());
+        let (asked, _) = chat.plays(focus(deny), [keys([escape(false)])]);
+        assert!(chat.sent().is_some(), "{asked:?}");
     }
 
     #[test]
@@ -1681,7 +1682,8 @@ mod tests {
 
         // From an answer, with a note half written: it is put away, and
         // refusing would then leave it out. The Enter that opened the note
-        // is another key, so the first Escape counts.
+        // is another key, so the first Escape counts, though no frame was
+        // drawn since the button that Enter pressed went away.
         chat.rests_no_more();
         let opener = view::note_opener_id(chat.target, chat.serial("one"));
         let (asked, _) = chat.plays(focus(opener), [keys([enter(false)])]);
@@ -1694,18 +1696,20 @@ mod tests {
             "Use the".into(),
         ));
         let deny = chat.answer("one", chat::DENY);
-        chat.plays(focus(deny), twice());
-        assert!(chat.runtime().denial_notes.is_empty());
-        chat.rests_no_more();
-        chat.plays(Task::none(), twice());
+        let (asked, _) = chat.plays(focus(deny), twice());
+        assert!(chat.runtime().denial_notes.is_empty(), "{asked:?}");
+        assert_eq!(asked, ["RefuseRequest", "RequestKeyIgnored"]);
         assert!(chat.runtime().commands.is_idle());
+        chat.rests_no_more();
+        let (asked, _) = chat.plays(Task::none(), twice());
+        assert!(chat.runtime().commands.is_idle(), "{asked:?}");
 
         // Without a note it refuses again.
         chat.does(Action::DenialNote(chat.target, "one".into(), false));
         chat.rests_no_more();
         let deny = chat.answer("one", chat::DENY);
-        chat.plays(focus(deny), [keys([escape(false)])]);
-        assert!(chat.sent().is_some());
+        let (asked, _) = chat.plays(focus(deny), [keys([escape(false)])]);
+        assert!(chat.sent().is_some(), "{asked:?}");
     }
 
     #[test]
@@ -1741,8 +1745,8 @@ mod tests {
             let mut chat = Chat::asked(&[approval("one")]);
             open(chat.runtime_mut());
             let deny = chat.answer("one", chat::DENY);
-            chat.plays(focus(deny), [keys([escape(false)])]);
-            assert!(chat.runtime().commands.is_idle());
+            let (asked, _) = chat.plays(focus(deny), [keys([escape(false)])]);
+            assert!(chat.runtime().commands.is_idle(), "{asked:?}");
 
             open(chat.runtime_mut());
             chat.does(Action::RefuseRequest(chat.target, chat.serial("one")));
@@ -1911,15 +1915,19 @@ mod tests {
         let selected = select_lines(&mut chat, "one");
         let (_, focused) = chat.plays(selected, [drawn()]);
         assert!(focused.is_some(), "the lines have the keyboard");
-        chat.plays(Task::none(), [keys([escape(false)]), keys([escape(false)])]);
-        assert!(chat.sent().is_none());
+        let twice = [keys([escape(false)]), keys([escape(false)])];
+        let (asked, _) = chat.plays(Task::none(), twice);
+        assert!(chat.sent().is_none(), "{asked:?}");
 
         chat.rests_no_more();
-        chat.plays(Task::none(), [keys([escape(false)])]);
-        assert!(matches!(
-            chat.sent(),
-            Some(Command::Answer { action, .. }) if action == chat::DENY
-        ));
+        let (asked, _) = chat.plays(Task::none(), [keys([escape(false)])]);
+        assert!(
+            matches!(
+                chat.sent(),
+                Some(Command::Answer { action, .. }) if action == chat::DENY
+            ),
+            "{asked:?}"
+        );
     }
 
     /// Only the key that clears a selection rests: an answer chosen while the
@@ -1931,11 +1939,14 @@ mod tests {
         let selected = select_lines(&mut chat, "one");
         chat.plays(selected, [drawn()]);
         let allow = chat.answer("one", "allow");
-        chat.plays(focus(allow), [keys([enter(false)])]);
-        assert!(matches!(
-            chat.sent(),
-            Some(Command::Answer { action, .. }) if action == "allow"
-        ));
+        let (asked, _) = chat.plays(focus(allow), [keys([enter(false)])]);
+        assert!(
+            matches!(
+                chat.sent(),
+                Some(Command::Answer { action, .. }) if action == "allow"
+            ),
+            "{asked:?}"
+        );
     }
 
     /// Closes the palette opened over `window` with `key`, which leaves the

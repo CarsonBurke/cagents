@@ -43,7 +43,7 @@ pub fn region_focus_fallback<'a, Message: 'a>(
         pairs: Vec::new(),
         region: Some((watch, fallback)),
         aside: None,
-        on_handover: None,
+        owner: None,
     })
 }
 
@@ -51,21 +51,27 @@ pub fn region_focus_fallback<'a, Message: 'a>(
 /// such as a long list that keeps its own focus. It isn't searched for the
 /// control with focus.
 ///
-/// `on_handover` is called as `fallback` is given focus, before it can take a
-/// key, and once more for what it then has to tell the application.
+/// `on_handover` is called once, as `fallback` is given focus and before it can
+/// take a key. The next event asks `tells` what the application has to hear of
+/// it. That event may be another key, so `tells` mustn't take the key pressed
+/// last for the one that took the control away.
 pub fn region_focus_fallback_beside<'a, Message: 'a>(
     content: impl Into<Element<'a, Message>>,
     watch: Watch,
     fallback: Id,
     aside: Id,
-    on_handover: impl Fn() -> Option<Message> + 'a,
+    on_handover: impl Fn() + 'a,
+    tells: impl Fn() -> Option<Message> + 'a,
 ) -> Element<'a, Message> {
     Element::new(FocusFallback {
         content: content.into(),
         pairs: Vec::new(),
         region: Some((watch, fallback)),
         aside: Some(aside),
-        on_handover: Some(Box::new(on_handover)),
+        owner: Some(Owner {
+            on_handover: Box::new(on_handover),
+            tells: Box::new(tells),
+        }),
     })
 }
 
@@ -86,7 +92,7 @@ pub fn focus_fallbacks<'a, Message: 'a>(
         pairs,
         region: None,
         aside: None,
-        on_handover: None,
+        owner: None,
     })
 }
 
@@ -97,8 +103,15 @@ struct FocusFallback<'a, Message> {
     region: Option<(Watch, Id)>,
     /// The container inside that isn't watched.
     aside: Option<Id>,
-    /// Called when the region's fallback is given focus.
-    on_handover: Option<Box<dyn Fn() -> Option<Message> + 'a>>,
+    owner: Option<Owner<'a, Message>>,
+}
+
+/// Who hears that a region's fallback is given focus.
+struct Owner<'a, Message> {
+    /// Called as it is given focus.
+    on_handover: Box<dyn Fn() + 'a>,
+    /// Asked by the next event for what the application is told of it.
+    tells: Box<dyn Fn() -> Option<Message> + 'a>,
 }
 
 struct Watched {
@@ -314,10 +327,10 @@ impl<Message> FocusFallback<'_, Message> {
         else {
             return false;
         };
-        if hands_over && let Some(on_handover) = &self.on_handover {
-            // An operation has no way to publish what it answers, so the
-            // next event asks again.
-            on_handover();
+        if hands_over && let Some(owner) = &self.owner {
+            // An operation has no way to publish a message, so the next event
+            // asks for it.
+            (owner.on_handover)();
             state.handed_over = true;
         }
         let mut focus = operation::focusable::focus::<()>(target);
@@ -552,7 +565,7 @@ impl<Message> Widget<Message, Theme, Renderer> for FocusFallback<'_, Message> {
         }
         let state = tree.state.downcast_mut::<FocusFallbackState>();
         if std::mem::take(&mut state.handed_over)
-            && let Some(message) = self.on_handover.as_ref().and_then(|told| told())
+            && let Some(message) = self.owner.as_ref().and_then(|owner| (owner.tells)())
         {
             shell.publish(message);
         }
@@ -876,7 +889,8 @@ mod tests {
     }
 
     /// The owner hears that the fallback was given focus before a key can
-    /// reach it, and is asked for its message once an event can carry one.
+    /// reach it, and only then: the event that carries its message may be a key
+    /// that had nothing to do with it.
     #[test]
     fn a_region_tells_its_owner_when_the_fallback_is_given_focus() {
         let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
@@ -891,7 +905,7 @@ mod tests {
                 .on_press(press)
                 .into()
         };
-        let given = &std::cell::Cell::new(false);
+        let given = &std::cell::Cell::new(0);
         for (held, goes) in [(&grip, true), (&other, false)] {
             let region = |show_grip: bool| {
                 let mut row = vec![button(&other, Msg::Title), button(&chevron, Msg::Chevron)];
@@ -901,13 +915,11 @@ mod tests {
                     Watch::Leaving,
                     chevron.clone(),
                     Id::new("aside"),
-                    move || {
-                        given.set(true);
-                        Some(Msg::HandedOver)
-                    },
+                    move || given.set(given.get() + 1),
+                    || Some(Msg::HandedOver),
                 )
             };
-            given.set(false);
+            given.set(0);
             let mut before = region(true);
             let mut tree = Tree::new(before.as_widget());
             let node = before.as_widget_mut().layout(&mut tree, &renderer, &limits);
@@ -926,7 +938,8 @@ mod tests {
                 &renderer,
                 &mut operation::black_box(&mut count),
             );
-            assert_eq!(given.get(), goes, "with the operation that moved it");
+            let times = usize::from(goes);
+            assert_eq!(given.get(), times, "with the operation that moved it");
             let mut messages = Vec::new();
             for _ in 0..2 {
                 after.as_widget_mut().update(
@@ -942,6 +955,7 @@ mod tests {
             }
             assert_eq!(messages.contains(&Msg::HandedOver), goes);
             assert!(messages.len() <= 1, "told once: {messages:?}");
+            assert_eq!(given.get(), times, "not again with the next event");
         }
     }
 
