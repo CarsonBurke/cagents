@@ -708,13 +708,14 @@ changes, and whether commits came since, and checks that failed or are still
 running. When GitHub hasn't said whether it can be merged, the page says that.
 
 Merging asks first. The question names the branch, the commit and everything
-that stands against it, and shows the commit message, which you can edit. Lines
-crediting an AI are left out; **Put back** adds them again. When something
-stands against it, choose **Merge anyway** as well. Commits that came after the
-page or row was read count as that too. So does a change in the last ten minutes
-while GitHub lists no checks, because some may still start. After that, the
-question says "No checks". The merge uses the way your repository offers first: a
-squash, a merge commit or a rebase.
+that stands against it, and shows the commit message, which you can edit. An
+edited message is kept until the pull request merges; clear it to start again
+from GitHub's. Lines crediting an AI are left out; **Put back** adds them again.
+When something stands against it, choose **Merge anyway** as well. Commits that
+came after the page or row was read count as that too. So does a change in the
+last ten minutes while GitHub lists no checks, because some may still start.
+After that, the question says "No checks". The merge uses the way your repository
+offers first: a squash, a merge commit or a rebase.
 
 The question reads the checks and reviews from GitHub as it opens, and again
 right before it merges. If they can't be read, it says so and merges nothing.

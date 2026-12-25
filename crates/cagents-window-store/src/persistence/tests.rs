@@ -2140,6 +2140,18 @@ fn unsent_feedback_and_command_text_survive_a_restart() {
             directory: "/remote/kernel".into(),
             message: "Tune the kernel".into(),
         }],
+        merge_messages: vec![crate::model::UnsentMergeMessage {
+            pull_request: crate::github::PullRequestKey::from_url(
+                "https://github.com/owner/repo/pull/7",
+            )
+            .unwrap(),
+            method: crate::github::merging::MergeMethod::Squash,
+            message: crate::github::merging::MergeMessage {
+                title: "Fix startup (#7)".into(),
+                body: "The daemon answers first.".into(),
+            },
+            left_out: vec!["Co-authored-by: Claude <noreply@example.com>".into()],
+        }],
         pull_requests: vec![crate::model::UnsentPullRequest {
             project: crate::model::ProjectId::new(),
             worktree: Some("/work/app".into()),

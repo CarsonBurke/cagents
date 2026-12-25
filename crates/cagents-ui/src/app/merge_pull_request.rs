@@ -5,9 +5,11 @@ use super::*;
 use crate::github::{
     PullRequest, PullRequestKey,
     merging::{
-        Asked, Confirmed, Held, MergeMessage, Question, Reply, Request, put_back, said, unseen,
+        Asked, Confirmed, Held, MergeMessage, MergeMethod, Question, Reply, Request, put_back,
+        said, unseen,
     },
 };
+use crate::model::UnsentMergeMessage;
 use iced::widget::text_editor;
 use request_failure::{Activity, Failure};
 
@@ -18,6 +20,9 @@ pub(super) struct State {
     /// of a merge whose answer was lost. Asked about again, one comes back as
     /// it was, so that no second merge is sent before the first is answered.
     under_way: Vec<Dialog>,
+    /// Messages that were edited, each until its pull request has merged,
+    /// however its question or the window went.
+    pub(super) unsent: Vec<UnsentMergeMessage>,
     /// Counts what was asked, so a late answer finds its question or none.
     ticket: u64,
 }
@@ -25,6 +30,22 @@ pub(super) struct State {
 impl State {
     pub(super) fn is_open(&self) -> bool {
         self.dialog.is_some()
+    }
+
+    /// Keeps the open question's message as it is now, once it was edited.
+    fn keep_message(&mut self) {
+        let Some(dialog) = self.dialog.as_ref().filter(|dialog| dialog.edited) else {
+            return;
+        };
+        let (key, unsent) = (dialog.key.clone(), dialog.unsent());
+        self.forget_message(&key);
+        self.unsent.extend(unsent);
+    }
+
+    fn forget_message(&mut self, key: &PullRequestKey) {
+        let key = key.canonical();
+        self.unsent
+            .retain(|unsent| unsent.pull_request.canonical() != key);
     }
 
     /// Notes that the person presses keys while the question waits for its
@@ -66,6 +87,8 @@ struct Dialog {
     title: String,
     body: text_editor::Content<cosmic::Renderer>,
     edited: bool,
+    /// The kind of commit the edited message is for.
+    written_for: Option<MergeMethod>,
     /// The lines crediting an AI that `body` goes without.
     left_out: Vec<String>,
     /// Merge despite what stands against it.
@@ -141,12 +164,39 @@ impl Dialog {
             title: String::new(),
             body: text_editor::Content::new(),
             edited: false,
+            written_for: None,
             left_out: Vec::new(),
             anyway: false,
             failure: None,
             second_look: false,
             unclear: false,
         }
+    }
+
+    /// Puts back the message as it was edited before.
+    fn put_back(&mut self, unsent: UnsentMergeMessage) {
+        self.title = unsent.message.title;
+        self.body = text_editor::Content::with_text(&unsent.message.body);
+        self.left_out = unsent.left_out;
+        self.written_for = Some(unsent.method);
+        self.edited = true;
+    }
+
+    /// What to keep of the edited message: nothing of one that was cleared.
+    fn unsent(&self) -> Option<UnsentMergeMessage> {
+        let message = MergeMessage {
+            title: self.title.clone(),
+            body: self.body.text(),
+        };
+        if message.title.trim().is_empty() && message.body.trim().is_empty() {
+            return None;
+        }
+        Some(UnsentMergeMessage {
+            pull_request: self.key.clone(),
+            method: self.written_for?,
+            message,
+            left_out: self.left_out.clone(),
+        })
     }
 
     /// Whether what it waits for has to be told even once it is closed.
@@ -159,8 +209,7 @@ impl Dialog {
     /// anyway, unless something else stands against it by now.
     fn take(&mut self, question: Question) {
         let earlier = self.question.as_ref().map(|earlier| &earlier.standing);
-        let method = question.standing.methods.first();
-        let keeps = self.edited && earlier.is_none_or(|earlier| earlier.methods.first() == method);
+        let keeps = self.edited && self.written_for.as_ref() == question.standing.methods.first();
         if !keeps && let Some(message) = &question.message {
             self.title.clone_from(&message.title);
             self.body = text_editor::Content::with_text(&message.body);
@@ -342,7 +391,15 @@ impl Cagents {
     }
 
     fn open_merge_question(&mut self, asked: Asked) -> Task<Message> {
-        self.merge_pull_request.dialog = Some(Dialog::new(asked, self.merge_pull_request.ticket));
+        let state = &mut self.merge_pull_request;
+        let key = asked.pull_request.canonical();
+        let mut dialog = Dialog::new(asked, state.ticket);
+        if let Some(unsent) =
+            (state.unsent.iter()).find(|unsent| unsent.pull_request.canonical() == key)
+        {
+            dialog.put_back(unsent.clone());
+        }
+        state.dialog = Some(dialog);
         self.focus_merge_question()
     }
 
@@ -409,8 +466,9 @@ impl Cagents {
                     && dialog.doing != Doing::Merging
                 {
                     dialog.edit(action);
+                    self.merge_pull_request.keep_message();
                 }
-                Task::none()
+                self.save_unsent_text_soon()
             }
         }
     }
@@ -620,6 +678,8 @@ impl Cagents {
         let Ok(key) = PullRequestKey::from_url(merged.url.as_str()) else {
             return Task::none();
         };
+        self.merge_pull_request.forget_message(&key);
+        let forgotten = self.save_unsent_text_soon();
         let read_again: Vec<_> = self
             .cards
             .iter_mut()
@@ -634,7 +694,7 @@ impl Cagents {
                     .map(cosmic::Action::App)
             })
             .collect();
-        Task::batch(read_again)
+        Task::batch(read_again.into_iter().chain([forgotten]))
     }
 
     /// Where the open question takes the keyboard: its merge once that is
@@ -655,20 +715,30 @@ impl Cagents {
 }
 
 impl Dialog {
+    fn mark_edited(&mut self) {
+        if !self.edited {
+            self.edited = true;
+            self.written_for = (self.question.as_ref())
+                .and_then(|question| question.standing.methods.first().copied());
+        }
+    }
+
     fn edit(&mut self, action: Action) {
         match action {
             Action::Title(title) => {
                 self.title = title;
-                self.edited = true;
+                self.mark_edited();
             }
             Action::Body(action) => {
-                self.edited |= action.is_edit();
+                if action.is_edit() {
+                    self.mark_edited();
+                }
                 self.body.perform(action);
             }
             Action::PutBack => {
                 let lines = std::mem::take(&mut self.left_out);
                 self.body = text_editor::Content::with_text(&put_back(&self.body.text(), &lines));
-                self.edited = true;
+                self.mark_edited();
             }
             Action::Anyway(anyway) => self.anyway = anyway,
             _ => {}

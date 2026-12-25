@@ -569,6 +569,95 @@ fn a_merge_that_failed_says_why_and_asks_again_with_the_edited_message() {
     );
 }
 
+/// What was written for the commit comes back however its question went, for
+/// that pull request and that kind of commit, and goes once it has merged.
+#[test]
+fn an_edited_message_is_kept_until_it_merges() {
+    let write = |app: &mut Cagents| {
+        send(app, Action::Title("Mine".into()));
+        send(app, Action::PutBack);
+    };
+    let reopened = |app: &mut Cagents| {
+        drop(app.open_merge_question(asking()));
+        answer_with(app, question(Vec::new(), None));
+        let dialog = dialog(app);
+        (dialog.title.clone(), dialog.body.text())
+    };
+    let mut app = asked(question(Vec::new(), None));
+    assert!(app.unsent_text().is_empty(), "nothing is written yet");
+    let (unedited, _) = reopened(&mut app);
+    assert_eq!(unedited, "Keep the cache warm (#1)");
+    app.navigation_save = None;
+    write(&mut app);
+    assert!(app.navigation_save.is_some(), "typing alone saves it");
+    let written = (dialog(&mut app).title.clone(), dialog(&mut app).body.text());
+
+    // Escape, Cancel and a press outside.
+    send(&mut app, Action::Dismiss);
+    assert_eq!(reopened(&mut app), written);
+
+    // Refused after its question was closed.
+    send(&mut app, Action::Confirm);
+    let ticket = dialog(&mut app).ticket;
+    send(&mut app, Action::Dismiss);
+    merge_answer(&mut app, ticket, Ok(Reply::Failed("No.".into())));
+    assert_eq!(reopened(&mut app), written);
+
+    // The window went.
+    let saved = app.persistent_workspace().unsent_text.clone();
+    let mut restarted = crate::app::tests::context_inspector_test_app(true);
+    restarted.restore_unsent_text(saved.clone());
+    assert_eq!(restarted.unsent_text(), saved);
+    assert_eq!(reopened(&mut restarted), written);
+    let confirmed = dialog(&mut restarted).confirmed().unwrap();
+    assert_eq!(confirmed.message.unwrap().title, "Mine");
+
+    // Another pull request, and another kind of commit, have their own.
+    drop(restarted.open_merge_question(Asked {
+        pull_request: PullRequestKey::new(key().repository, 2).unwrap(),
+        shown: None,
+    }));
+    assert_eq!(dialog(&mut restarted).title, "");
+    let mut merges = question(Vec::new(), None);
+    merges.standing.methods = vec![MergeMethod::Merge];
+    drop(restarted.open_merge_question(asking()));
+    answer_with(&mut restarted, merges);
+    assert_eq!(dialog(&mut restarted).title, "Keep the cache warm (#1)");
+
+    // Cleared by hand, GitHub's own is back the next time.
+    reopened(&mut restarted);
+    send(&mut restarted, Action::Title(String::new()));
+    send(&mut restarted, Action::Body(text_editor::Action::SelectAll));
+    send(
+        &mut restarted,
+        Action::Body(text_editor::Action::Edit(text_editor::Edit::Delete)),
+    );
+    assert!(restarted.unsent_text().is_empty());
+
+    // Merged, here or by someone else.
+    let merged = question(Vec::new(), Some(Held::Merged));
+    for elsewhere in [false, true] {
+        let mut app = crate::app::tests::context_inspector_test_app(true);
+        app.restore_unsent_text(saved.clone());
+        assert_eq!(reopened(&mut app), written);
+        if elsewhere {
+            answer_with(&mut app, merged.clone());
+        } else {
+            send(&mut app, Action::Confirm);
+            let ticket = dialog(&mut app).ticket;
+            merge_answer(
+                &mut app,
+                ticket,
+                Ok(Reply::Merged {
+                    pull_request: Box::new(merged.pull_request.clone()),
+                    read: None,
+                }),
+            );
+        }
+        assert!(app.persistent_workspace().unsent_text.is_empty());
+    }
+}
+
 #[test]
 fn a_late_answer_finds_no_question_that_is_not_its_own() {
     let mut app = asked(question(Vec::new(), None));

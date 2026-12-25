@@ -2162,6 +2162,9 @@ pub struct UnsentText {
     /// Commit messages typed in a device's files.
     #[serde(default)]
     pub device_commits: Vec<UnsentDeviceCommit>,
+    /// What the commits that merge pull requests are to say.
+    #[serde(default)]
+    pub merge_messages: Vec<UnsentMergeMessage>,
     /// Pull requests, one for each checkout and branch.
     #[serde(default)]
     pub pull_requests: Vec<UnsentPullRequest>,
@@ -2184,6 +2187,7 @@ impl UnsentText {
             && self.runs.is_empty()
             && self.commits.is_empty()
             && self.device_commits.is_empty()
+            && self.merge_messages.is_empty()
             && self.pull_requests.is_empty()
             && self.answers.is_empty()
             && self.chat.is_none()
@@ -2225,6 +2229,19 @@ pub struct UnsentDeviceCommit {
     /// The folder that was open there, the only one it is put back in.
     pub directory: PathBuf,
     pub message: String,
+}
+
+/// A message a person edited for the commit that merges a pull request, which
+/// hasn't merged.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnsentMergeMessage {
+    pub pull_request: cagents_repository::github::PullRequestKey,
+    /// The kind of commit it was written for, the only one it is put back for.
+    pub method: cagents_repository::github::merging::MergeMethod,
+    pub message: cagents_repository::github::merging::MergeMessage,
+    /// The lines crediting an AI that it goes without.
+    #[serde(default)]
+    pub left_out: Vec<String>,
 }
 
 /// An answer a person began to one field of an agent's question and has not
