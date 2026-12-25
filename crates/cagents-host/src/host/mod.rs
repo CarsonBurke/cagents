@@ -2115,7 +2115,10 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
                     let host = Arc::clone(&host);
                     move || parting::let_go(&host)
                 }),
-                kept: Box::new(kept::stays),
+                kept: Box::new({
+                    let line = Arc::clone(&line);
+                    move || kept::stays(&line)
+                }),
             },
         );
         if let Some(expected) = expected

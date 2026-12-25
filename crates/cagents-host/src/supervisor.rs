@@ -125,6 +125,9 @@ struct Word {
     /// having said this couldn't start.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     started: bool,
+    /// Its version is what starts from now on, or another was chosen instead.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    selected: bool,
     /// While on trial: everything the one before it had in hand goes on.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     healthy: bool,
@@ -176,6 +179,9 @@ struct Serving {
     trial: Option<Before>,
     #[serde(skip_serializing_if = "Option::is_none")]
     instead: Option<Instead>,
+    /// Its version stays, but another one is still what starts.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    unselected: bool,
 }
 
 /// The daemon's version didn't do in its trial, but goes on: the one from
@@ -278,6 +284,10 @@ struct Go {
     /// before anybody asked it.
     back: Option<Back>,
     instead: Option<Instead>,
+    /// The one before it ended before its version was selected, as in
+    /// [`Serving`]. That is left to this one.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    unselected: bool,
 }
 
 /// How another version came to nothing in a daemon's place.
@@ -564,6 +574,7 @@ fn supervise() -> io::Result<()> {
         arguments: serving.arguments,
         back: None,
         instead: serving.instead,
+        unselected: serving.unselected,
     };
     let mut deaths = Deaths::default();
     let mut service = Service::parent(channel)?;
@@ -577,6 +588,7 @@ fn supervise() -> io::Result<()> {
         None => service.follow(&mut place)?,
     };
     loop {
+        place.unselected &= !service.has_selected;
         let (mut lived, mut served, ended) = match outcome {
             Outcome::Settled => return Ok(()),
             Outcome::Died(Some(status)) if needs_newer(status) => {
@@ -623,6 +635,7 @@ fn supervise() -> io::Result<()> {
                         ended: ended.map(|status| status.to_string()),
                         back: place.back.clone(),
                         instead: place.instead.clone(),
+                        unselected: place.unselected,
                         ..Go::default()
                     };
                     service.go(go, &place.kept);
@@ -646,6 +659,8 @@ struct Place {
     /// while.
     back: Option<Back>,
     instead: Option<Instead>,
+    /// As in [`Serving`].
+    unselected: bool,
 }
 
 impl Place {
@@ -671,6 +686,7 @@ impl Place {
             return false;
         };
         self.arguments = serving.arguments;
+        self.unselected = serving.unselected;
         true
     }
 
@@ -691,6 +707,7 @@ impl Place {
         );
         self.program = Some(program);
         self.instead = Some(Instead { reason, for_good });
+        self.unselected = false;
         true
     }
 
@@ -746,6 +763,8 @@ struct Service {
     served: Option<Instant>,
     /// Its start is finished.
     has_started: bool,
+    /// Its version was still to be selected, and that is done.
+    has_selected: bool,
 }
 
 /// What reaches the supervisor from a daemon.
@@ -819,6 +838,7 @@ fn hear(
                 match channel.receive() {
                     Ok((word, kept)) => {
                         service.has_started |= word.started;
+                        service.has_selected |= word.selected;
                         return Ok(Some((index, Heard::Said(Box::new(word), kept))));
                     }
                     Err(_) => {
@@ -855,6 +875,7 @@ impl Service {
             started: Instant::now(),
             served: Some(Instant::now()),
             has_started: false,
+            has_selected: false,
         })
     }
 
@@ -879,6 +900,7 @@ impl Service {
             started,
             served: None,
             has_started: false,
+            has_selected: false,
         })
     }
 
@@ -1518,6 +1540,10 @@ struct LineState {
     alone: bool,
     /// This daemon's start is finished.
     started: bool,
+    /// This version stays, but another one is still what starts.
+    unselected: bool,
+    /// Somebody sees to that, or has done so.
+    selecting: bool,
 }
 
 /// Several daemons in a row ended soon after their start.
@@ -1710,6 +1736,7 @@ impl Line {
             *place = Some(back.unfit.clone());
         }
         state.instead = go.instead.clone();
+        state.unselected = go.unselected;
         state.trial = go.trial.clone().map(|before| Trial {
             before,
             found: None,
@@ -1765,6 +1792,27 @@ impl Line {
         let mut state = self.lock();
         state.instead = None;
         state.trial = None;
+        state.unselected = true;
+    }
+
+    /// Whether this version is still to be selected and nobody sees to it yet.
+    /// Whoever hears so does, and says when it is [`selected`](Self::selected).
+    fn select(&self) -> bool {
+        let mut state = self.lock();
+        state.unselected && !std::mem::replace(&mut state.selecting, true)
+    }
+
+    /// This version is what starts from now on, or somebody chose another one
+    /// meanwhile. Should this daemon end before that, the next one sees to it.
+    pub(crate) fn selected(&self) {
+        let mut state = self.lock();
+        state.unselected = false;
+        if let Some(channel) = &state.channel {
+            let _ = channel.say(&Word {
+                selected: true,
+                ..Word::default()
+            });
+        }
     }
 
     /// Whether this version stays once it has served for as long as a trial
@@ -1805,15 +1853,19 @@ impl Line {
             arguments: arguments.to_vec(),
             trial: state.trial.as_ref().map(|trial| trial.before.clone()),
             instead: state.instead.clone(),
+            unselected: state.unselected,
         }
     }
 
     fn begin(&self, channel: &Channel) -> io::Result<()> {
         let mut state = self.lock();
         let own = Channel(channel.0.try_clone()?);
-        if state.started {
+        // It may have been selected since the supervisor heard that it wasn't.
+        let selected = state.selecting && !state.unselected;
+        if state.started || selected {
             own.say(&Word {
-                started: true,
+                started: state.started,
+                selected,
                 ..Word::default()
             })?;
         }
@@ -1869,11 +1921,10 @@ impl Drop for Supervised {
 /// is none, until the daemon is leaving.
 fn keep_supervised(duties: &Duties, kept: &Kept, mut channel: Option<Channel>) {
     let mut ended_soon = 0;
-    let mut stays = false;
     let served = Instant::now();
     loop {
         let started = Instant::now();
-        let ended = stay_supervised(duties, kept, channel.take(), &mut stays);
+        let ended = stay_supervised(duties, kept, channel.take());
         duties.line.end();
         if SERVICE.leaving() {
             return;
@@ -1906,9 +1957,8 @@ fn keep_supervised(duties: &Duties, kept: &Kept, mut channel: Option<Channel>) {
             }
             if duties.line.stays() {
                 duties.line.kept();
-                stays = true;
             }
-            if stays {
+            if duties.line.select() {
                 (duties.kept)();
             }
             return;
@@ -1928,14 +1978,8 @@ enum Ended {
     Unasked,
 }
 
-/// Returns once the supervisor has ended. `stays` says that this version has
-/// passed its trial and is still to be selected.
-fn stay_supervised(
-    duties: &Duties,
-    kept: &Kept,
-    channel: Option<Channel>,
-    stays: &mut bool,
-) -> io::Result<Ended> {
+/// Returns once the supervisor has ended.
+fn stay_supervised(duties: &Duties, kept: &Kept, channel: Option<Channel>) -> io::Result<Ended> {
     let (channel, child) = match channel {
         Some(channel) => (channel, None),
         None => {
@@ -1955,7 +1999,7 @@ fn stay_supervised(
         duties.line.begin(&channel)?;
         // That can take a while, so it waits until somebody would start this
         // daemon again. It still comes before the next version's turn.
-        if std::mem::take(stays) {
+        if duties.line.select() {
             (duties.kept)();
         }
         while let Ok((word, _)) = channel.receive() {
@@ -1971,7 +2015,6 @@ fn stay_supervised(
             if word.kept {
                 ended = Ended::Kept;
                 duties.line.kept();
-                *stays = true;
             }
         }
     }
@@ -2072,6 +2115,7 @@ mod tests {
             started: Instant::now(),
             served: None,
             has_started: false,
+            has_selected: false,
         };
         let line = Line::default();
         let serving = Word {
@@ -2120,6 +2164,31 @@ mod tests {
             }),
             ..Go::default()
         }
+    }
+
+    #[test]
+    fn whoever_serves_sees_to_it_that_a_version_that_stays_is_selected() {
+        let line = Line::default();
+        assert!(!line.select());
+        line.follow(&on_trial());
+        line.healthy();
+        line.kept();
+        assert!(line.serving(&[]).unselected);
+        assert!(line.select());
+        assert!(!line.select());
+
+        // That one ended before it had worked.
+        let next = Line::default();
+        next.follow(&Go {
+            unselected: true,
+            ..Go::default()
+        });
+        assert!(heard_first(&next).is_none());
+        assert!(next.select());
+        next.selected();
+        assert!(heard_first(&next).unwrap().selected);
+        assert!(!next.serving(&[]).unselected);
+        assert!(!next.select());
     }
 
     #[test]

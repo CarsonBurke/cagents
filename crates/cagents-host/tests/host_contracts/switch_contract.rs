@@ -470,6 +470,32 @@ fn a_version_goes_on_but_is_not_selected_when_the_one_before_it_does_not_start()
 }
 
 #[test]
+fn a_version_that_ends_before_it_is_selected_leaves_that_to_the_next_one() {
+    let service = Service::start_with(|daemon| {
+        daemon.env(TRIAL_ENV, "5");
+    });
+    let version = Version::that_works();
+    let root = version.installation.path();
+    let writable = |mode| fs::set_permissions(root, fs::Permissions::from_mode(mode)).unwrap();
+    writable(0o500);
+    service.update(version.tree());
+    let second = service.served_by_another_than(service.first.id());
+    service.eventually("selection that failed", || {
+        let log = service.log();
+        log.contains("another is still what starts").then_some(())
+    });
+    writable(0o700);
+    assert_eq!(version.linked("current"), Some("versions/one".into()));
+
+    kill_and_see_it_gone(second);
+    service.eventually("selected version", || {
+        (version.linked("current") == Some("versions/two".into())).then_some(())
+    });
+    assert_eq!(service.hello().tree.as_deref(), Some(version.tree()));
+    assert_eq!(version.linked("previous"), Some("versions/one".into()));
+}
+
+#[test]
 fn a_version_that_cannot_open_the_saved_projects_leaves_the_one_before() {
     let service = Service::start();
     let version = Version::that_cannot_read_projects(&service);
