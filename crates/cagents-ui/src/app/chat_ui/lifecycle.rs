@@ -2067,6 +2067,27 @@ impl Cagents {
         }
         // Last, as they may join the draft.
         self.chat_ui.restore_unsent_answers(runtime);
+        // Older drafts that gave way to a later save wait in composer history
+        // without changing what is in the composer.
+        let mut offered = self.chat_ui.aside_drafts.remove(&card).unwrap_or_default();
+        offered.extend(
+            self.carried
+                .aside_prompts_for_session(&runtime.session, &self.durable.cards),
+        );
+        if !offered.is_empty() {
+            let current_text = runtime.composer.text();
+            let current_trimmed = current_text.trim_end_matches('\n');
+            for prompt in offered {
+                if prompt.text.trim_end_matches('\n') == current_trimmed
+                    && prompt.attachments == runtime.attachments
+                {
+                    continue;
+                }
+                runtime
+                    .history
+                    .remember_aside(prompt.text, prompt.attachments);
+            }
+        }
     }
 
     pub(in crate::app) fn shared_chat_has_local_work(&self, card: CardId) -> bool {
@@ -2297,6 +2318,10 @@ impl Cagents {
         let attachments = self.chat_ui.draft_attachments.remove(&from);
         let unsent = self.chat_ui.unsent_attachments.remove(&from);
         self.carried.move_unread_attachments(from, to);
+        let aside = self.chat_ui.aside_drafts.remove(&from);
+        if aside.is_some() {
+            self.carried.note_reopened_aside_origin(from, to);
+        }
         if let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&to) {
             if let Some(text) = text {
                 runtime.replace_draft(text_editor::Content::with_text(&text));
@@ -2320,6 +2345,20 @@ impl Cagents {
             }
             // Last, as they may join the draft.
             self.chat_ui.restore_unsent_answers(runtime);
+            if let Some(aside) = aside {
+                let current_text = runtime.composer.text();
+                let current_trimmed = current_text.trim_end_matches('\n');
+                for prompt in aside {
+                    if prompt.text.trim_end_matches('\n') == current_trimmed
+                        && prompt.attachments == runtime.attachments
+                    {
+                        continue;
+                    }
+                    runtime
+                        .history
+                        .remember_aside(prompt.text, prompt.attachments);
+                }
+            }
             return;
         }
         if let Some(text) = text {
@@ -2338,6 +2377,11 @@ impl Cagents {
         }
         if let Some(sending) = sending {
             self.chat_ui.sending_on_close.insert(to, sending);
+        }
+        if let Some(aside) = aside {
+            for prompt in aside {
+                self.chat_ui.restore_aside(to, prompt);
+            }
         }
     }
 
@@ -2537,6 +2581,13 @@ impl Cagents {
                 self.chat_ui.drafts.remove(&card);
             } else {
                 self.chat_ui.drafts.insert(card, draft);
+            }
+            if runtime.history.aside().is_empty() {
+                self.chat_ui.aside_drafts.remove(&card);
+            } else {
+                self.chat_ui
+                    .aside_drafts
+                    .insert(card, runtime.history.aside().to_vec());
             }
         }
     }

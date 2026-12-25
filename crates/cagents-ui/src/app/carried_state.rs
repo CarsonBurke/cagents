@@ -12,7 +12,7 @@
 
 use super::*;
 use cagents_window_store::{Carried, CarriedBarrier, CarriedKey, CarriedState, StateStore};
-use serde::{Deserialize, Serialize, de::IgnoredAny};
+use serde::{Deserialize, Serialize};
 use std::{rc::Rc, sync::Weak};
 
 mod attachments;
@@ -25,6 +25,7 @@ mod terminals;
 mod typed;
 mod window;
 
+pub(super) use chats::kept_draft_prompt;
 pub(super) use terminals::KeptTerminalFind;
 
 /// Every facet this version keeps up to date. A facet that isn't listed is
@@ -67,8 +68,8 @@ const VIEW_FACETS: &[&str] = &[window::VIEW, window::STRIP];
 const ASIDE_BYTES: usize = 1 << 20;
 
 /// What a person typed and never sent, and that gave way to something written
-/// later although nothing else has it. Nothing shows it, but it isn't gone
-/// before it is as old as a closed chat's draft may get.
+/// later although nothing else has it. It stays offered where they typed it
+/// until it is used, replaced, or is as old as a closed chat's draft may get.
 #[derive(Serialize, Deserialize)]
 struct Aside<T> {
     /// See [`cagents_window_store::Carried`].
@@ -151,11 +152,18 @@ impl State {
     }
 
     /// Keeps `text` under `facet` in place of what gave way there before. The
-    /// log gets to know that it did, but not what it says.
-    fn set_aside<T: Serialize>(&mut self, key: CarriedKey, facet: &'static str, text: &T) {
+    /// log gets to know that it did, but not what it says. Returns when it
+    /// gave way if it fits within [`ASIDE_BYTES`].
+    fn set_aside<T: Serialize>(
+        &mut self,
+        key: CarriedKey,
+        facet: &'static str,
+        text: &T,
+    ) -> Option<i64> {
+        let gave_way_at_unix_ms = unix_millis();
         let aside = Aside {
             draft: true,
-            gave_way_at_unix_ms: unix_millis(),
+            gave_way_at_unix_ms,
             text,
         };
         let bytes = serde_json::to_vec(&aside).map_or(0, |json| json.len());
@@ -165,17 +173,63 @@ impl State {
         if short {
             self.set(key, facet, Some(&aside));
             self.aside = (self.store.as_ref()).map_or(u64::MAX, |store| store.changes());
+            Some(gave_way_at_unix_ms)
+        } else {
+            None
         }
     }
 
-    /// Drops what gave way under `facet` too long ago.
-    fn forget_old_aside(&mut self, key: CarriedKey, facet: &'static str) {
-        if let Some((aside, _)) = self.found.take::<Aside<IgnoredAny>>(key, facet)
-            && unix_millis().saturating_sub(aside.gave_way_at_unix_ms)
-                > crate::model::KeptChatDraft::RETENTION_MS
+    /// Rewrites an existing aside facet with its remaining items, keeping when
+    /// it originally gave way.
+    fn rewrite_aside<T: Serialize>(
+        &self,
+        key: CarriedKey,
+        facet: &'static str,
+        gave_way_at_unix_ms: i64,
+        text: &T,
+    ) {
+        let aside = Aside {
+            draft: true,
+            gave_way_at_unix_ms,
+            text,
+        };
+        if serde_json::to_vec(&aside).is_ok_and(|json| json.len() <= ASIDE_BYTES) {
+            self.set(key, facet, Some(&aside));
+        }
+    }
+
+    /// Takes what gave way under `facet`, dropping it if it is too old. A
+    /// valid entry stays in the file until it is recovered, replaced, or
+    /// expires.
+    fn take_aside<T: serde::de::DeserializeOwned>(
+        &mut self,
+        key: CarriedKey,
+        facet: &'static str,
+    ) -> Option<Aside<T>> {
+        let (aside, _) = self.found.take::<Aside<serde_json::Value>>(key, facet)?;
+        if unix_millis().saturating_sub(aside.gave_way_at_unix_ms)
+            > crate::model::KeptChatDraft::RETENTION_MS
         {
             self.set::<()>(key, facet, None);
+            return None;
         }
+        let text = match serde_json::from_value(aside.text) {
+            Ok(text) => text,
+            Err(error) => {
+                let (line, column) = (error.line(), error.column());
+                tracing::warn!(facet, line, column, "could not read an aside value");
+                return None;
+            }
+        };
+        Some(Aside {
+            draft: aside.draft,
+            gave_way_at_unix_ms: aside.gave_way_at_unix_ms,
+            text,
+        })
+    }
+
+    fn has_any_aside(&self) -> bool {
+        self.has_chat_asides() || self.has_typed_aside()
     }
 
     /// Has `snapshot`, about to be saved, say which changes it has: all that
@@ -248,13 +302,63 @@ impl Cagents {
         (!tasks.is_empty()).then(|| Task::batch(tasks))
     }
 
+    /// Offers older unsent text that gave way to a later save in the places
+    /// where the person typed it, without a notice or a question at start.
+    pub(in crate::app) fn restore_aside_drafts(&mut self) {
+        for (card, prompt) in self.carried.open_draft_asides(&self.durable.cards) {
+            self.chat_ui.restore_aside(card, prompt);
+        }
+        if let Some(aside) = self.carried.unsent_aside() {
+            self.quick_chat.restore_aside(aside.chat.clone());
+            self.merge_pull_request
+                .restore_aside_messages(aside.merges.clone());
+        }
+    }
+
+    /// Forgets aside entries that the reader has edited or sent from composer
+    /// history.
+    fn forget_consumed_asides(&mut self) {
+        if !self.carried.has_any_aside() {
+            return;
+        }
+        let quick_card = self.quick_chat.draft_card();
+        let quick_sent = self.quick_chat.sent_card();
+        let mut consumed = Vec::new();
+        for (&card, runtime) in &mut self.cards {
+            if let CardRuntime::Chat(runtime) = runtime {
+                let prompts = runtime.take_consumed_aside();
+                if !prompts.is_empty() {
+                    consumed.push((card, runtime.session.clone(), prompts));
+                }
+            }
+        }
+        consumed.extend(self.chat_ui.take_parked_consumed_aside());
+        for (card, session, prompts) in consumed {
+            for prompt in prompts {
+                self.carried.forget_consumed_chat_aside(
+                    card,
+                    &session,
+                    &self.durable.cards,
+                    &prompt,
+                );
+                if (quick_card == Some(card) || quick_sent == Some(card))
+                    && self.carried.forget_consumed_quick_chat_aside(&prompt)
+                {
+                    self.quick_chat.clear_aside();
+                }
+            }
+        }
+    }
+
     /// Hands over what the update just made may have changed. Runs after every
     /// update, so it must cost nothing when nothing of it moved.
     pub(super) fn carry_changes(&mut self) {
         let Some(store) = self.carried.store.clone() else {
+            self.forget_consumed_asides();
             return;
         };
         store.hold();
+        self.forget_consumed_asides();
         self.carry_chats();
         self.carry_attachments();
         self.carry_typed();

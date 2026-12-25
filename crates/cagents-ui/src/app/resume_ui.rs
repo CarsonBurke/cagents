@@ -1594,7 +1594,7 @@ impl Cagents {
         let cancel = state.cancel.clone();
         let store = self.session.as_ref().map(SessionRuntime::operation_store);
         let current = self.durable.cards.clone();
-        let recovery_rows: Vec<_> = self
+        let mut recovery_rows: Vec<_> = self
             .durable
             .kept_chat_drafts
             .iter()
@@ -1624,6 +1624,16 @@ impl Cagents {
                 self.offers_unsent_work(&entry).then_some((entry, None))
             })
             .collect();
+        for id in self.carried.aside_kept_draft_cards() {
+            if self.durable.kept_chat_drafts.contains_key(&id) {
+                continue;
+            }
+            if let Some(entry) = self.kept_chat_entry(id)
+                && self.offers_unsent_work(&entry)
+            {
+                recovery_rows.push((entry, None));
+            }
+        }
         // One conversation can have closed more than once. The row with its
         // unsent work stands for it, while a queue is offered beside it.
         let kept: Vec<_> = recovery_rows
@@ -3029,7 +3039,11 @@ impl Cagents {
     }
 
     pub(super) fn kept_chat_entry(&self, card: CardId) -> Option<SavedConversation> {
-        let draft = self.durable.kept_chat_drafts.get(&card)?;
+        let draft = self
+            .durable
+            .kept_chat_drafts
+            .get(&card)
+            .or_else(|| self.carried.aside_kept_draft(card))?;
         if draft.is_empty()
             || unix_millis().saturating_sub(draft.closed_at_unix_ms)
                 > crate::model::KeptChatDraft::RETENTION_MS
@@ -3038,6 +3052,7 @@ impl Cagents {
         }
         let state = self
             .card_state(card)
+            .or_else(|| self.carried.aside_kept_card(card))
             .filter(|state| !state.existence.is_open())?;
         let CardKind::Chat(session) = &state.kind else {
             return None;

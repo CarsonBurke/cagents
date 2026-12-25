@@ -11,6 +11,13 @@ pub use cagents::{chat::unanswered::message_key, model::RecoveredChatPrompt as P
 /// Sent prompts, recoverable submissions, and the draft set aside during recall.
 pub struct History<Editor> {
     entries: Vec<Prompt>,
+    /// Older drafts that gave way to a later save, oldest first. A walk meets
+    /// them right after sent prompts (and immediately on Up when no live draft
+    /// is parked or refused), without making them part of the live draft.
+    aside: Vec<Prompt>,
+    /// Offered older drafts the reader edited or sent since they were last
+    /// taken, so storage can forget them.
+    consumed_aside: Vec<Prompt>,
     recoverable: BTreeMap<RecoverySource, Vec<Prompt>>,
     checkpointed: BTreeMap<RecoveredChatPromptScope, Vec<Prompt>>,
     recovery_source: RecoverySource,
@@ -18,6 +25,11 @@ pub struct History<Editor> {
     /// Drafts that edited prompts took the place of, oldest first. A walk
     /// meets them between the sent prompts and the recoverable submissions.
     set_aside: Vec<Prompt>,
+}
+
+fn same_prompt(one: &Prompt, other: &Prompt) -> bool {
+    one.text.trim_end_matches('\n') == other.text.trim_end_matches('\n')
+        && one.attachments == other.attachments
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -65,6 +77,8 @@ impl<Editor> Default for History<Editor> {
     fn default() -> Self {
         Self {
             entries: Vec::new(),
+            aside: Vec::new(),
+            consumed_aside: Vec::new(),
             recoverable: BTreeMap::new(),
             checkpointed: BTreeMap::new(),
             recovery_source: RecoverySource::Unscoped(None),
@@ -89,6 +103,7 @@ impl<Editor> History<Editor> {
         let browsing = self.is_browsing();
         (
             (!self.entries.is_empty()
+                || !self.aside.is_empty()
                 || !self.set_aside.is_empty()
                 || !self.current_recoverable().is_empty())
                 && (browsing || on_first_line),
@@ -109,8 +124,9 @@ impl<Editor> History<Editor> {
     }
 
     /// Makes the recalled prompt the draft, as editing it does. The draft it
-    /// replaces joins those that wait. One recalled from among them, or from
-    /// the recoverable submissions, waits no longer.
+    /// replaces joins those that wait. One recalled from among them, from an
+    /// offered older draft, or from the recoverable submissions, waits no
+    /// longer.
     pub fn adopt_recalled(&mut self, text: impl FnOnce(&Editor) -> String) {
         let Some(Browse { index, draft }) = self.browse.take() else {
             return;
@@ -121,8 +137,11 @@ impl<Editor> History<Editor> {
             if let Some(prompts) = self.recoverable.get_mut(&self.recovery_source) {
                 prompts.remove(recovered);
             }
-        } else if let Some(waiting) = index.checked_sub(self.entries.len()) {
+        } else if let Some(waiting) = index.checked_sub(self.first_set_aside()) {
             self.set_aside.remove(waiting);
+        } else if let Some(older) = index.checked_sub(self.first_aside()) {
+            let adopted = self.aside.remove(older);
+            self.consumed_aside.push(adopted);
         }
         let prompt = Prompt {
             text: text(&draft.editor),
@@ -136,6 +155,41 @@ impl<Editor> History<Editor> {
         {
             self.set_aside.push(prompt);
         }
+    }
+
+    /// Offers an older draft that gave way to a later save in prompt history,
+    /// without making it part of the live draft or duplicating an identical
+    /// entry.
+    pub fn remember_aside(&mut self, text: String, attachments: Vec<Attachment>) {
+        if text.trim().is_empty() && attachments.is_empty() {
+            return;
+        }
+        let prompt = Prompt { text, attachments };
+        if self.aside.iter().any(|held| same_prompt(held, &prompt))
+            || self
+                .entries
+                .last()
+                .is_some_and(|last| same_prompt(last, &prompt))
+        {
+            return;
+        }
+        let first_set_aside = self.first_set_aside();
+        if let Some(browse) = &mut self.browse
+            && browse.index >= first_set_aside
+        {
+            browse.index += 1;
+        }
+        self.aside.push(prompt);
+    }
+
+    /// Older drafts offered in prompt history.
+    pub fn aside(&self) -> &[Prompt] {
+        &self.aside
+    }
+
+    /// Offered older drafts the reader has edited or sent since the last call.
+    pub fn take_consumed_aside(&mut self) -> Vec<Prompt> {
+        std::mem::take(&mut self.consumed_aside)
     }
 
     /// Drafts that wait for the prompts edited in their place to be sent,
@@ -158,10 +212,19 @@ impl<Editor> History<Editor> {
     /// Consecutive sends of the same text and files form one history entry.
     pub fn remember(&mut self, text: String, attachments: Vec<Attachment>) {
         let prompt = Prompt { text, attachments };
-        if !self.is_browsing()
-            && let Some(recoverable) = self.recoverable.get_mut(&self.recovery_source)
-        {
-            recoverable.retain(|recovered| recovered != &prompt);
+        if !self.is_browsing() {
+            let mut index = 0;
+            while index < self.aside.len() {
+                if same_prompt(&self.aside[index], &prompt) {
+                    let removed = self.aside.remove(index);
+                    self.consumed_aside.push(removed);
+                } else {
+                    index += 1;
+                }
+            }
+            if let Some(recoverable) = self.recoverable.get_mut(&self.recovery_source) {
+                recoverable.retain(|recovered| recovered != &prompt);
+            }
         }
         if self.entries.last() != Some(&prompt) {
             if let Some(browse) = &mut self.browse
@@ -328,9 +391,19 @@ impl<Editor> History<Editor> {
         self.current_recoverable().last()
     }
 
+    /// Where a walk meets the offered older drafts.
+    fn first_aside(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Where a walk meets the drafts parked during recall.
+    fn first_set_aside(&self) -> usize {
+        self.entries.len() + self.aside.len()
+    }
+
     /// Where a walk meets the recoverable submissions.
     fn first_recoverable(&self) -> usize {
-        self.entries.len() + self.set_aside.len()
+        self.first_set_aside() + self.set_aside.len()
     }
 
     pub fn recalling_recoverable(&self) -> bool {
@@ -360,6 +433,8 @@ impl<Editor> History<Editor> {
     /// the drafts that wait. Their inline images still belong to their text.
     pub fn finish_send(&mut self, sent: &[Attachment]) -> Option<Draft<Editor>> {
         let first_recoverable = self.first_recoverable();
+        let first_set_aside = self.first_set_aside();
+        let first_aside = self.first_aside();
         let mut draft = None;
         if let Some(browse) = self.browse.take() {
             if let Some(recovered) = browse.index.checked_sub(first_recoverable) {
@@ -370,8 +445,12 @@ impl<Editor> History<Editor> {
                 }
                 return Some(browse.draft);
             }
-            if let Some(waiting) = browse.index.checked_sub(self.entries.len()) {
+            if let Some(waiting) = browse.index.checked_sub(first_set_aside) {
                 self.set_aside.remove(waiting);
+            } else if let Some(older) = browse.index.checked_sub(first_aside) {
+                let removed = self.aside.remove(older);
+                self.consumed_aside.push(removed);
+                return Some(browse.draft);
             }
             draft = Some(browse.draft);
         }
@@ -418,27 +497,31 @@ impl<Editor> History<Editor> {
             }
         }
         let browse = self.browse.as_ref().expect("active history walk");
-        let Some(prompt) = self.entries.get(browse.index) else {
-            let unsent = browse.index - self.entries.len();
-            let held = self
-                .set_aside
-                .get(unsent)
-                .unwrap_or_else(|| &self.current_recoverable()[unsent - self.set_aside.len()]);
+        if let Some(prompt) = self.entries.get(browse.index) {
             return Step::Recall {
-                text: &held.text,
-                attachments: held.attachments.clone(),
+                text: prompt.text.trim_end_matches('\n'),
+                attachments: browse
+                    .draft
+                    .attachments
+                    .iter()
+                    .filter(|attachment| attachment.reference.is_none())
+                    .chain(&prompt.attachments)
+                    .cloned()
+                    .collect(),
             };
+        }
+        let unsent = browse.index - self.entries.len();
+        let held = if let Some(older) = self.aside.get(unsent) {
+            older
+        } else {
+            let unsent = unsent - self.aside.len();
+            self.set_aside
+                .get(unsent)
+                .unwrap_or_else(|| &self.current_recoverable()[unsent - self.set_aside.len()])
         };
         Step::Recall {
-            text: prompt.text.trim_end_matches('\n'),
-            attachments: browse
-                .draft
-                .attachments
-                .iter()
-                .filter(|attachment| attachment.reference.is_none())
-                .chain(&prompt.attachments)
-                .cloned()
-                .collect(),
+            text: &held.text,
+            attachments: held.attachments.clone(),
         }
     }
 
@@ -867,6 +950,96 @@ mod tests {
         assert!(matches!(step, Step::Recall { attachments, .. } if attachments.is_empty()));
         history.adopt_recalled(String::clone);
         assert_eq!(history.set_aside()[0].attachments, [notes]);
+    }
+
+    #[test]
+    fn offered_aside_drafts_recall_without_joining_the_live_draft() {
+        let notes = Attachment::file("/fixture/notes.txt");
+        let aside_file = Attachment::file("/fixture/aside.txt");
+        let mut history = History::<String>::default();
+
+        // Blank entries are ignored, and identical entries are never duplicated.
+        history.remember_aside("   ".into(), Vec::new());
+        assert!(history.aside().is_empty());
+        assert_eq!(history.navigation(true), (false, false));
+
+        history.remember_aside("older draft".into(), vec![aside_file.clone()]);
+        history.remember_aside("older draft\n".into(), vec![aside_file.clone()]);
+        assert_eq!(history.aside().len(), 1);
+        assert_eq!(history.navigation(true), (true, false));
+
+        // Transcript refresh keeps offered aside entries intact.
+        history.refresh(Provider::Codex, &[]);
+        assert_eq!(history.aside().len(), 1);
+
+        // Peeking with Up and returning with Down leaves the aside unconsumed
+        // and restores the live draft and its attachments intact.
+        let Step::Recall { text, attachments } = history.step(true, || Draft {
+            editor: "newer".into(),
+            attachments: vec![notes.clone()],
+        }) else {
+            panic!("aside entry should be recalled on first Up");
+        };
+        assert_eq!(text, "older draft");
+        assert_eq!(attachments, [aside_file.clone()]);
+        let Step::Restore(draft) = history.step(false, || unreachable!()) else {
+            panic!("Down returns to live draft");
+        };
+        assert_eq!(draft.editor, "newer");
+        assert_eq!(draft.attachments, [notes.clone()]);
+        assert!(history.take_consumed_aside().is_empty());
+
+        // Sending a recalled aside consumes it and restores the parked draft
+        // with its own attachments untouched.
+        assert!(matches!(
+            history.step(true, || Draft {
+                editor: "newer".into(),
+                attachments: vec![notes.clone()],
+            }),
+            Step::Recall {
+                text: "older draft",
+                ..
+            }
+        ));
+        let restored = history
+            .finish_send(std::slice::from_ref(&aside_file))
+            .unwrap();
+        assert_eq!(restored.editor, "newer");
+        assert_eq!(restored.attachments, [notes.clone()]);
+        assert!(history.aside().is_empty());
+        assert_eq!(
+            history.take_consumed_aside(),
+            [Prompt {
+                text: "older draft".into(),
+                attachments: vec![aside_file.clone()],
+            }]
+        );
+
+        // Editing a recalled aside adopts it, parks the live draft in set_aside,
+        // and marks the aside consumed.
+        history.remember("sent".into(), Vec::new());
+        history.remember_aside("second aside".into(), Vec::new());
+        assert!(matches!(
+            history.step(true, || Draft {
+                editor: "live".into(),
+                attachments: Vec::new(),
+            }),
+            Step::Recall {
+                text: "second aside",
+                ..
+            }
+        ));
+        history.adopt_recalled(String::clone);
+        assert!(history.aside().is_empty());
+        assert_eq!(history.set_aside().len(), 1);
+        assert_eq!(history.set_aside()[0].text, "live");
+        assert_eq!(history.take_consumed_aside().len(), 1);
+
+        // Sending identical text directly consumes any matching aside.
+        history.remember_aside("manual".into(), Vec::new());
+        history.remember("manual".into(), Vec::new());
+        assert!(history.aside().is_empty());
+        assert_eq!(history.take_consumed_aside().len(), 1);
     }
 
     #[test]
