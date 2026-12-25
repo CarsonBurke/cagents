@@ -89,16 +89,18 @@ impl Editor {
     }
 
     /// Leaves the closing state and resumes any deferred targets belonging to
-    /// this window.
+    /// this window, and autosave of the edits it would have discarded.
     pub(super) fn cancel_exit(&mut self) -> Task<Message> {
+        let mut tasks = Vec::new();
         for tab in &mut self.tabs {
-            tab.discard_on_exit = false;
+            if std::mem::take(&mut tab.discard_on_exit) {
+                tasks.push(repository_task(tab.runtime.auto_save_task(tab.id)));
+            }
         }
         if std::mem::replace(&mut self.exiting, false) {
-            self.open_deferred_launches()
-        } else {
-            Task::none()
+            tasks.push(self.open_deferred_launches());
         }
+        Task::batch(tasks)
     }
 
     /// Brings the window forward: with the desktop's token on Wayland,

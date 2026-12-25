@@ -6268,6 +6268,36 @@ fn cancelling_window_close_keeps_a_note_already_discarded() {
 }
 
 #[test]
+fn a_discarded_note_is_not_autosaved_while_the_next_prompt_waits() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = configured(&directory);
+    app.owns_session = false;
+    let mut notes = Vec::new();
+    for _ in 0..2 {
+        let task = app.update(Message::NewTab);
+        run_tasks(&mut app, task);
+        let note = app.active.unwrap();
+        paste(&mut app, note, "draft");
+        notes.push((note, app.untitled_scratch_path(note).unwrap()));
+    }
+    let (first, scratch) = &notes[0];
+    drop(app.update(Message::CloseWindow));
+    assert_eq!(app.closing, Some(*first));
+    drop(app.update(Message::DiscardClose));
+    assert_eq!(app.closing, Some(notes[1].0));
+    let due = app.save_now(*first);
+    run_tasks(&mut app, due);
+    assert_eq!(std::fs::read_to_string(scratch).unwrap(), "");
+    assert!(app.tab(*first).unwrap().runtime.is_dirty());
+
+    // Staying keeps the text, and saves it as any other.
+    let cancel = app.update(Message::CancelClose);
+    run_tasks(&mut app, cancel);
+    assert_eq!(std::fs::read_to_string(scratch).unwrap(), "draft");
+    assert!(!app.tab(*first).unwrap().runtime.is_dirty());
+}
+
+#[test]
 fn an_editor_that_does_not_keep_the_saved_tabs_never_writes_them() {
     let directory = tempfile::tempdir().unwrap();
     let mut app = editor();

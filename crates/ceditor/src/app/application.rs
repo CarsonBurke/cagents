@@ -915,15 +915,21 @@ impl Application for Editor {
                     // A deleted file's edits are saved only where the reader
                     // chooses, never by recreating the file they deleted, and
                     // a file being renamed or deleted isn't written meanwhile.
+                    // Edits the reader chose to discard aren't written while
+                    // the window's other tabs still ask about theirs.
+                    let discarding = self
+                        .tab(action.card())
+                        .is_some_and(|tab| tab.discard_on_exit);
                     let held = self.saves_held(action.card());
                     let deleted = self.tab(action.card()).is_some_and(|tab| tab.deleted);
-                    if (held
-                        && match &action {
-                            RepositoryAction::AutoSaveDue { .. } => true,
-                            // Asks where, below.
-                            RepositoryAction::Save { .. } => !deleted,
-                            _ => false,
-                        })
+                    if (discarding && matches!(&action, RepositoryAction::AutoSaveDue { .. }))
+                        || (held
+                            && match &action {
+                                RepositoryAction::AutoSaveDue { .. } => true,
+                                // Asks where, below.
+                                RepositoryAction::Save { .. } => !deleted,
+                                _ => false,
+                            })
                         || (!held
                             && matches!(
                                 &action,
@@ -941,6 +947,9 @@ impl Application for Editor {
                         {
                             tab.runtime
                                 .retire_auto_save_due(identity, *revision, *ticket);
+                        }
+                        if discarding {
+                            return Task::none();
                         }
                         return self.settle_awaited_save(action.card(), true);
                     }
