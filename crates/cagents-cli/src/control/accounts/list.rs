@@ -453,6 +453,30 @@ mod tests {
         assert!(output.data["accounts"][0].get("environment").is_none());
     }
 
+    /// A command looks a name up among the accounts in use, so an archived
+    /// one's name would be refused.
+    #[test]
+    fn an_archived_account_is_referred_to_by_its_id() {
+        let id = "claude/a84362d7-c93d-4130-af49-34e6fd23b531";
+        let mut account = super::super::account_info(id);
+        account.label = Some("old".into());
+        account.archived = true;
+        let mut report = Report {
+            sampled_at: 123,
+            caller: None,
+            accounts: vec![account],
+            diagnostics: vec![],
+        };
+        let archived = output(&report, None, false);
+        assert_eq!(archived.data["accounts"][0]["name"], "old");
+        assert_eq!(archived.data["accounts"][0]["reference"], id);
+        assert!(!archived.human.contains("hint:"), "{}", archived.human);
+        report.accounts[0].archived = false;
+        let active = output(&report, None, false);
+        assert_eq!(active.data["accounts"][0]["reference"], "old");
+        assert!(active.human.contains("--account old"), "{}", active.human);
+    }
+
     /// A reading from the daemon, as `set_usage` gives an account one: taken
     /// at `observed` with `windows` of (label, used, resets_at, binding).
     fn read(
