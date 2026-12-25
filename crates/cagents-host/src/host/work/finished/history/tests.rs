@@ -160,6 +160,7 @@ fn an_incomplete_log_keeps_the_worktree() {
     write(whole.split_once('\n').unwrap().1);
     fixture.stays(incomplete);
     // One line is missing in between.
+    write(&whole);
     fixture.commit("more");
     let longer = fs::read_to_string(fixture.log()).unwrap();
     let mut lines: Vec<_> = longer.lines().collect();
