@@ -845,7 +845,7 @@ mod tests {
         // The same with the gesture that opens a file in this computer's
         // own application, which places no pane to refuse it later.
         quiet(&mut app);
-        app.keyboard_modifiers = cosmic::iced::keyboard::Modifiers::CTRL;
+        app.keyboard_modifiers = cosmic::iced::keyboard::Modifiers::COMMAND;
         assert_eq!(
             app.clicked_link_gesture(),
             Some(app.settings.link_open_gesture)

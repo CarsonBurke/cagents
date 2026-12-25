@@ -139,8 +139,8 @@ fn shift_tab_reaches_dismiss(
 }
 
 /// Home and End move the conversation from an empty message field, and the
-/// cursor in one that holds a draft; with Ctrl they move the conversation
-/// all the same (#3189).
+/// cursor in one that holds a draft; with Ctrl, or Cmd on macOS, they move
+/// the conversation all the same (#3189).
 #[test]
 fn home_and_end_leave_an_empty_message_field_for_the_conversation() {
     use iced::keyboard::{Event, Modifiers, key::Named};
@@ -171,5 +171,5 @@ fn home_and_end_leave_an_empty_message_field_for_the_conversation() {
     for key in [Named::Home, Named::End] {
         assert!(captured(&app, key, Modifiers::empty()), "{key:?}");
     }
-    assert!(!captured(&app, Named::Home, Modifiers::CTRL));
+    assert!(!captured(&app, Named::Home, Modifiers::COMMAND));
 }

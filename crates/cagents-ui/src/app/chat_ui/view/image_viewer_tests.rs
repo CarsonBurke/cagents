@@ -346,10 +346,11 @@ fn sending_hands_the_keyboard_back_to_the_image() {
         "{messages:?}"
     );
 
-    // Ctrl+End stays in the draft instead of scrolling the covered transcript.
+    // Ctrl+End, or Cmd+End on macOS, stays in the draft instead of scrolling
+    // the covered transcript.
     let mut end = key_press(Named::End);
     if let keyboard::Event::KeyPressed { modifiers, .. } = &mut end {
-        *modifiers = keyboard::Modifiers::CTRL;
+        *modifiers = keyboard::Modifiers::COMMAND;
     }
     let (messages, _) = key_control(app.chat_view(card), composer.clone(), end);
     assert!(
@@ -1126,11 +1127,12 @@ fn the_zoom_controls_step_report_and_fit() {
         drop(app.update(Message::ChatUi(Action::ImageZoom(host, false))));
     }
     assert!((view(&app).0 - 0.1).abs() < 1e-6, "{:?}", view(&app));
-    // Ctrl+0 fits the picture again, wherever the keyboard is not typing.
+    // Ctrl+0, or Cmd+0 on macOS, fits the picture again, wherever the
+    // keyboard is not typing.
     press(
         &mut app,
         keyboard::Key::Character("0".into()),
-        keyboard::Modifiers::CTRL,
+        keyboard::Modifiers::COMMAND,
         Some("0"),
         false,
     );
@@ -1138,7 +1140,7 @@ fn the_zoom_controls_step_report_and_fit() {
     press(
         &mut app,
         keyboard::Key::Character("=".into()),
-        keyboard::Modifiers::CTRL,
+        keyboard::Modifiers::COMMAND,
         Some("="),
         false,
     );
@@ -1472,10 +1474,10 @@ fn tab_walks_the_pane_viewer_toolbar_and_its_keys_still_route() {
     let chords = [
         key_press(Named::ArrowRight),
         crate::app::tests::KeyPress::character("=")
-            .modifiers(keyboard::Modifiers::CTRL)
+            .modifiers(keyboard::Modifiers::COMMAND)
             .event(),
         crate::app::tests::KeyPress::character("c")
-            .modifiers(keyboard::Modifiers::CTRL)
+            .modifiers(keyboard::Modifiers::COMMAND)
             .event(),
         key_press(Named::Escape),
     ];
@@ -1492,7 +1494,7 @@ fn tab_walks_the_pane_viewer_toolbar_and_its_keys_still_route() {
     press(
         &mut app,
         keyboard::Key::Character("=".into()),
-        keyboard::Modifiers::CTRL,
+        keyboard::Modifiers::COMMAND,
         Some("="),
         false,
     );

@@ -477,7 +477,7 @@ fn empty_palette_enter_restores_retained_settings_input_like_escape() {
 }
 
 fn palette_shortcut(character: &str, shift: bool) -> Message {
-    let mut modifiers = keyboard::Modifiers::CTRL;
+    let mut modifiers = keyboard::Modifiers::COMMAND;
     if shift {
         modifiers |= keyboard::Modifiers::SHIFT;
     }
@@ -615,7 +615,7 @@ fn the_palette_shortcut_closes_its_own_page_and_switches_from_another() {
             super::super::tests::KeyPress::character("p")
                 .modified("P")
                 .code(keyboard::key::Code::KeyP)
-                .modifiers(keyboard::Modifiers::CTRL | keyboard::Modifiers::SHIFT)
+                .modifiers(keyboard::Modifiers::COMMAND | keyboard::Modifiers::SHIFT)
                 .repeat(true)
                 .message(false),
         ),

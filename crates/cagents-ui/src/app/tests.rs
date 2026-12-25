@@ -11969,7 +11969,7 @@ mod repository_clone_navigation {
         std::fs::write(fixture.root.join("new.txt"), "new\n").unwrap();
         read(&mut app);
         let mut chord = KeyPress::character("S")
-            .modifiers(keyboard::Modifiers::CTRL | keyboard::Modifiers::SHIFT);
+            .modifiers(keyboard::Modifiers::COMMAND | keyboard::Modifiers::SHIFT);
         chord.repeat = true;
         let task = app.update(chord.message(false));
         finish(&mut app, task).await;

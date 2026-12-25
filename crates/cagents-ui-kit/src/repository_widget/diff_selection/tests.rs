@@ -201,12 +201,12 @@ impl Pane {
         self.key(keyboard::Key::Named(key), modifiers);
     }
 
-    /// What Ctrl+C copies now, if anything.
+    /// What the copy chord copies now, if anything.
     pub(in crate::repository_widget) fn copied(&mut self) -> Option<String> {
         self.clipboard.0.clear();
         self.key(
             keyboard::Key::Character("c".into()),
-            keyboard::Modifiers::CTRL,
+            keyboard::Modifiers::COMMAND,
         );
         self.clipboard.0.pop().map(|(_, text)| text)
     }
@@ -268,7 +268,7 @@ fn a_line_endings_mark_is_not_copied() {
     pane.press(point);
     pane.key(
         keyboard::Key::Character("a".into()),
-        keyboard::Modifiers::CTRL,
+        keyboard::Modifiers::COMMAND,
     );
     assert_eq!(pane.copied().as_deref(), Some("one\ntwo\none\ntwo"));
 }
@@ -287,7 +287,7 @@ fn a_fold_is_copied_whole_and_stepped_over() {
     pane.press(point);
     pane.key(
         keyboard::Key::Character("a".into()),
-        keyboard::Modifiers::CTRL,
+        keyboard::Modifiers::COMMAND,
     );
     let copied = pane.copied().unwrap();
     assert!(copied.contains("line 40\nline 41\n"));
@@ -330,7 +330,7 @@ fn the_keyboard_selects_and_scrolls() {
     pane.named(Named::Escape, keyboard::Modifiers::empty());
     assert_eq!(pane.copied(), None);
 
-    pane.named(Named::End, keyboard::Modifiers::CTRL);
+    pane.named(Named::End, keyboard::Modifiers::COMMAND);
     for _ in 0..4 {
         pane.frame();
     }

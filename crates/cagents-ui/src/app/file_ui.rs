@@ -1191,14 +1191,14 @@ mod tests {
         let worktree = directory.path().to_path_buf();
         std::fs::write(worktree.join("index.html"), "<p>report</p>").unwrap();
         for (modifiers, gesture, system) in [
-            (Modifiers::CTRL, LinkOpenGesture::ControlClick, true),
+            (Modifiers::COMMAND, LinkOpenGesture::ControlClick, true),
             (
-                Modifiers::CTRL | Modifiers::SHIFT,
+                Modifiers::COMMAND | Modifiers::SHIFT,
                 LinkOpenGesture::ControlShiftClick,
                 true,
             ),
             (
-                Modifiers::CTRL | Modifiers::SHIFT,
+                Modifiers::COMMAND | Modifiers::SHIFT,
                 LinkOpenGesture::ControlClick,
                 false,
             ),
@@ -1250,7 +1250,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let worktree = directory.path().to_path_buf();
         std::fs::write(worktree.join("index.html"), "<p>report</p>").unwrap();
-        for modifiers in [Modifiers::CTRL, Modifiers::empty()] {
+        for modifiers in [Modifiers::COMMAND, Modifiers::empty()] {
             let mut app = app();
             let opened: Arc<std::sync::Mutex<Vec<Url>>> = Arc::default();
             app.system_url_opener =
@@ -1422,7 +1422,7 @@ mod tests {
             CardRuntime::Chat(runtime) => runtime.target,
             _ => panic!("draft chat"),
         };
-        app.keyboard_modifiers = cosmic::iced::keyboard::Modifiers::CTRL;
+        app.keyboard_modifiers = cosmic::iced::keyboard::Modifiers::COMMAND;
         let click = Action::OpenDocumentFrom(
             target,
             Some(directory.path().join(".chat")),

@@ -436,18 +436,18 @@ mod tests {
                 })
         };
 
-        let ctrl_c = press(Key::Character("c".into()), Modifiers::CTRL, false);
+        let copy = press(Key::Character("c".into()), Modifiers::COMMAND, false);
         let (task, _) = app
-            .pane_image_key(&ctrl_c, false)
-            .expect("Ctrl+C over the image is the pane's copy");
+            .pane_image_key(&copy, false)
+            .expect("the copy chord over the image is the pane's copy");
         assert_eq!(decode(&copied(task)).into_raw(), pixels);
-        let held = press(Key::Character("c".into()), Modifiers::CTRL, true);
+        let held = press(Key::Character("c".into()), Modifiers::COMMAND, true);
         let (task, _) = app.pane_image_key(&held, false).unwrap();
         assert!(iced::runtime::task::into_stream(task).is_none(), "once");
         let plain = press(Key::Character("c".into()), Modifiers::empty(), false);
         assert!(app.pane_image_key(&plain, false).is_none());
         assert!(
-            app.pane_image_key(&ctrl_c, true).is_none(),
+            app.pane_image_key(&copy, true).is_none(),
             "a control took it"
         );
 
