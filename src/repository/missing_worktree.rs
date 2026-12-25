@@ -180,9 +180,10 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         let conflicts = if unmerged.stdout.is_empty() {
             ""
         } else {
-            "\n\nFiles in conflict stay missing until you run this there for each, with --ours or \
-             --theirs instead of --merge if one side deleted it:\n\
-             git restore --merge FILE"
+            // A hook that stages what it finds would settle every conflict.
+            "\n\nFiles in conflict stay missing until you run this there for each. If one side \
+             deleted it, use --ours or --theirs instead of --merge, whichever brings it back:\n\
+             git -c core.hooksPath=/dev/null restore --merge FILE"
         };
         let submodules = if holds_submodules(&admin).map_err(|error| unchecked(&error))? {
             "\n\nSubmodule folders come back empty. Git keeps their commits and staged changes, but \

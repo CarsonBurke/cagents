@@ -588,21 +588,31 @@ fn shown_commands(refusal: &str) -> Vec<&str> {
 }
 
 /// A file in conflict isn't written, so a hook that stages what it finds in
-/// the folder would record it as deleted. `git merge --squash` leaves no
-/// unfinished merge to know the conflict by.
+/// the folder would record it as deleted, or as settled once it is written.
+/// `git merge --squash` leaves no unfinished merge to know the conflict by.
 #[test]
 fn bringing_a_missing_worktree_back_keeps_a_conflict_from_a_hook_that_stages() {
     let fixture = Fixture::new();
+    let project = &fixture.request.repository;
+    let files = ["tracked.txt", "other.txt"];
+    let write = |folder: &Path, content: &str| {
+        for file in files {
+            fs::write(folder.join(file), content).unwrap();
+        }
+    };
+    write(project, "both\n");
+    fixture.git(&["add", "other.txt"]);
+    fixture.git(&["commit", "--quiet", "-am", "both"]);
     let path = fixture.directory.path().join("side");
     let folder = path.to_str().unwrap();
     fixture.git(&["worktree", "add", "--quiet", "-b", "side", folder]);
-    fs::write(path.join("tracked.txt"), "side\n").unwrap();
+    write(&path, "side\n");
     fixture.git(&["-C", folder, "commit", "--quiet", "-am", "side"]);
-    fs::write(fixture.request.repository.join("tracked.txt"), "main\n").unwrap();
+    write(project, "main\n");
     fixture.git(&["commit", "--quiet", "-am", "main"]);
     fixture.shell("! git -C ../side merge --quiet --squash main");
     let conflict = fixture.git(&["-C", folder, "ls-files", "--unmerged"]);
-    assert_eq!(conflict.lines().count(), 3, "{conflict}");
+    assert_eq!(conflict.lines().count(), 6, "{conflict}");
     fixture.add_hook("post-checkout", "exec git add --all");
     fs::remove_dir_all(&path).unwrap();
 
@@ -611,15 +621,22 @@ fn bringing_a_missing_worktree_back_keeps_a_conflict_from_a_hook_that_stages() {
     let [bring_back, restore, _, _] = commands.as_slice() else {
         panic!("{refusal}");
     };
-    assert_eq!(*restore, "git restore --merge FILE");
     fixture.shell(bring_back);
     assert_eq!(
         fixture.git(&["-C", folder, "ls-files", "--unmerged"]),
         conflict
     );
-    fixture.git(&["-C", folder, "restore", "--merge", "tracked.txt"]);
-    let content = fs::read_to_string(path.join("tracked.txt")).unwrap();
-    assert!(content.contains("<<<<<<<"), "{content}");
+    for file in files {
+        assert!(!path.join(file).exists(), "{file}");
+        fixture.shell(&format!("cd ../side && {}", restore.replace("FILE", file)));
+        let content = fs::read_to_string(path.join(file)).unwrap();
+        assert!(content.contains("<<<<<<<"), "{content}");
+        assert_eq!(
+            fixture.git(&["-C", folder, "ls-files", "--unmerged"]),
+            conflict,
+            "{file}"
+        );
+    }
 }
 
 /// With `submodule.recurse`, restoring files would also move each submodule
