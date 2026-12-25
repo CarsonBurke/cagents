@@ -196,6 +196,15 @@ fn protocol_error_classifies_reply_timeouts_and_unwraps_unsent_errors() {
     assert_eq!(unsent_closed.kind, "connection");
     assert_eq!(error_exit_code(&unsent_closed), ExitCode::FAILURE);
     assert_eq!(unsent_closed.details, Some(json!({ "sent": false })));
+    assert!(unsent_closed.message.contains("nothing was done"));
+
+    let reset = protocol_error(ControlError::Frame(FrameError::Io(
+        io::ErrorKind::ConnectionReset.into(),
+    )));
+    assert_eq!(reset.kind, "connection");
+    assert_eq!(error_exit_code(&reset), ExitCode::FAILURE);
+    assert_eq!(reset.details, None);
+    assert!(reset.message.contains("check whether it did"), "{reset:?}");
 
     let unsent_timeout = protocol_error(ControlError::NotSent(Box::new(reply_timeout())));
     assert_eq!(unsent_timeout.kind, "timeout");
@@ -572,6 +581,28 @@ fn release_upgrade_preserves_the_selected_version_and_review_options() {
         version: Some(version), yes: true, interrupt: true, ..
     }} if version == "0.2.3")
     );
+}
+
+/// The command itself updates, whichever version's service runs, and needs no
+/// service to do it.
+#[test]
+fn update_runs_in_the_command_that_was_typed() {
+    use clap::Parser;
+    for (arguments, asked, goes_back) in [
+        (&["cagents", "update"][..], None, false),
+        (&["cagents", "update", "0.2.21"][..], Some("0.2.21"), false),
+        (&["cagents", "update", "--back"][..], None, true),
+    ] {
+        let command = super::Cli::try_parse_from(arguments).unwrap().command;
+        assert!(!super::routes_to_staged_owner(&command));
+        assert!(!super::staged_command_requires_daemon(&command));
+        assert!(matches!(
+            command,
+            super::TopCommand::Update { version, back }
+                if version.as_deref() == asked && back == goes_back
+        ));
+    }
+    assert!(super::Cli::try_parse_from(["cagents", "update", "0.2.20", "--back"]).is_err());
 }
 
 /// A hosted session stops a development daemon with a runtime of its own,
@@ -2264,6 +2295,11 @@ fn project_and_channel_open_name_a_separate_git_directory_from_its_checkout() {
 
     let mut model = model_with_channels(&metadata, &[]);
     model.projects[0].name = name;
+    // The key says nothing of the folder, but it was opened just now.
+    assert_eq!(
+        project_line(&model.projects[0]),
+        format!("{}\tprimary", primary.display())
+    );
     let ResolvedChannel::Spawn {
         repository, name, ..
     } = (ChannelCommand::Spawn {
@@ -3485,9 +3521,10 @@ fn diagnostics_accepts_explicit_local_device_and_refuses_remotes() {
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(output.status.success(), "{stdout}\n{stderr}");
+        // The harness leaves its `test NAME ... ` on the first one's line.
         let successes = stdout
             .lines()
-            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .filter_map(|line| serde_json::from_str::<Value>(&line[line.find('{')?..]).ok())
             .collect::<Vec<_>>();
         assert_eq!(successes.len(), 2, "{stdout}");
         assert!(

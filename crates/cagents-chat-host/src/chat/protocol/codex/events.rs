@@ -183,7 +183,7 @@ impl Codex {
             // The composer that wrote the message waits for this answer.
             let prompt = matches!(
                 pending,
-                Pending::Turn { .. } | Pending::Steer | Pending::QueueAdd
+                Pending::Turn { .. } | Pending::Steer | Pending::QueueAdd(_)
             )
             .then(|| string(&frame, "id").map(str::to_owned))
             .transpose()?;
@@ -335,10 +335,12 @@ impl Codex {
                 if matches!(pending, Pending::ChildList { .. } | Pending::Config) {
                     return Ok(step);
                 }
-                if matches!(pending, Pending::QueueList) {
+                if matches!(pending, Pending::QueueList(_)) {
                     self.queue_unlisted(&mut step)?;
                 }
-                if matches!(pending, Pending::QueueList) && error["code"].as_i64() == Some(-32601) {
+                if matches!(pending, Pending::QueueList(_))
+                    && error["code"].as_i64() == Some(-32601)
+                {
                     self.queue_available = false;
                     self.queue_listing.clear();
                     step.events.push(Event::QueueChanged(Vec::new()));
@@ -358,7 +360,7 @@ impl Codex {
                     self.models = std::mem::take(&mut self.listing);
                     self.model_events(&mut step);
                 }
-                if let Pending::QueueDelete(id) = &pending {
+                if let Pending::QueueDelete { id, .. } = &pending {
                     let unsupported = error["code"].as_i64() == Some(-32601);
                     // Whatever the queue holds now, this entry was not taken
                     // out of it by the request.
@@ -1105,12 +1107,12 @@ impl Codex {
                     }
                     self.reread(&mut step)?;
                 }
-                Pending::QueueAdd => self.read_queue(&mut step)?,
-                Pending::QueueStart => {
+                Pending::QueueAdd(_) => self.read_queue(&mut step)?,
+                Pending::QueueStart(_) => {
                     self.turn_taken_up(&frame["id"]);
                     self.read_queue(&mut step)?;
                 }
-                Pending::QueueDelete(id) => {
+                Pending::QueueDelete { id, .. } => {
                     self.submissions.removed(&id);
                     step.events.push(Event::QueueRemoval(chat::QueueRemoval {
                         id,
@@ -1330,7 +1332,7 @@ impl Codex {
                         }
                     }
                 }
-                Pending::QueueList => {
+                Pending::QueueList(_) => {
                     if let Err(message) = self.queue_page(result, &mut step) {
                         self.queue_listing.clear();
                         self.queue_unlisted(&mut step)?;

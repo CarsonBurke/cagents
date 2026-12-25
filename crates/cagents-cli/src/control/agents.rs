@@ -675,8 +675,19 @@ fn observe_wait_turn(
         return Ok(());
     }
     if summary_cache.is_none() {
+        if Instant::now() >= deadline {
+            return Err(cagents::terminal::ipc::FrameError::Io(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "agent wait deadline elapsed",
+            ))
+            .into());
+        }
         let reply = patiently(client, Some(deadline), |client| {
-            client.agent_before(authority.clone(), Operation::List, Some(deadline))
+            client.agent_before(
+                authority.clone(),
+                Operation::List,
+                Some(super::patience::poll_deadline(deadline)),
+            )
         })?;
         let Reply::Listed(summaries) = reply else {
             return Err(ControlError::UnexpectedResponse {
@@ -706,7 +717,7 @@ fn read_wait_run(
         client.agent_before(
             authority.clone(),
             Operation::Run(target.run()),
-            Some(deadline),
+            Some(super::patience::poll_deadline(deadline)),
         )
     })
 }
@@ -722,12 +733,34 @@ pub(super) fn read_wait_mail(
         replies_to: None,
     });
     let read = patiently(client, Some(deadline), |client| {
-        client.agent_before(authority.clone(), inbox.clone(), Some(deadline))
+        client.agent_before(
+            authority.clone(),
+            inbox.clone(),
+            Some(super::patience::poll_deadline(deadline)),
+        )
     })?;
     match read {
         Reply::Inbox(messages) => Ok(messages),
         _ => Ok(Vec::new()),
     }
+}
+
+fn wait_error(error: ControlError, statuses: &[ObservedStatus]) -> AppError {
+    let mut app = protocol_error(error);
+    if app.kind == "connection" && !statuses.is_empty() {
+        let summary = match statuses {
+            [only] => format!("last known state: {}", state_label(only.state)),
+            many => format!(
+                "last known states: {}",
+                many.iter()
+                    .map(|status| state_label(status.state))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        };
+        app.message.push_str(&format!(" ({summary})"));
+    }
+    app
 }
 
 trait WaitAgents {
@@ -771,7 +804,7 @@ impl WaitAgents for ControlClient {
                 Err(error) if is_timeout_error(&error) => {
                     return waited(statuses, true, Vec::new());
                 }
-                Err(error) => return Err(protocol_error(error)),
+                Err(error) => return Err(wait_error(error, &statuses)),
             };
             match observe_wait_turn(
                 self,
@@ -786,7 +819,7 @@ impl WaitAgents for ControlClient {
                     // Activity could not be confirmed, so this target is unresolved.
                     return waited(statuses, true, Vec::new());
                 }
-                Err(error) => return Err(protocol_error(error)),
+                Err(error) => return Err(wait_error(error, &statuses)),
             }
             let done = any && status.state.wait_ready();
             statuses.push(status);
@@ -804,6 +837,9 @@ impl WaitAgents for ControlClient {
             if done {
                 return waited(statuses, false, Vec::new());
             }
+            if Instant::now() >= deadline {
+                return waited(statuses, true, Vec::new());
+            }
             if messages {
                 match read_wait_mail(self, &authority, deadline) {
                     Ok(new) if !new.is_empty() => {
@@ -812,6 +848,9 @@ impl WaitAgents for ControlClient {
                     Ok(_) => {}
                     Err(error) if is_timeout_error(&error) => {
                         return waited(statuses, true, Vec::new());
+                    }
+                    Err(error) if error.is_daemon_changing() && Instant::now() >= deadline => {
+                        return Err(wait_error(error, &statuses));
                     }
                     // Messages are a courtesy here; the runs are the wait.
                     Err(error) => {
@@ -838,6 +877,9 @@ impl WaitAgents for ControlClient {
             }
             let mut summaries = None;
             for (&target, status) in targets.iter().zip(statuses.iter_mut()) {
+                if Instant::now() >= deadline {
+                    return waited(statuses, true, Vec::new());
+                }
                 let mut next = None;
                 if !status.run.state.is_terminal() {
                     match read_wait_run(self, &authority, target, deadline) {
@@ -845,7 +887,7 @@ impl WaitAgents for ControlClient {
                         Err(error) if is_timeout_error(&error) => {
                             return waited(statuses, true, Vec::new());
                         }
-                        Err(error) => return Err(protocol_error(error)),
+                        Err(error) => return Err(wait_error(error, &statuses)),
                     }
                 }
                 let sampled = next.as_mut().unwrap_or(&mut *status);
@@ -857,7 +899,7 @@ impl WaitAgents for ControlClient {
                         // Keep the previous sample until its live read succeeds.
                         return waited(statuses, true, Vec::new());
                     }
-                    Err(error) => return Err(protocol_error(error)),
+                    Err(error) => return Err(wait_error(error, &statuses)),
                 }
                 if let Some(next) = next {
                     *status = next;
@@ -1708,9 +1750,7 @@ impl Session {
         };
         match sent {
             Ok(reply) => Ok((reply, tries > 1)),
-            Err(
-                ControlError::Frame(_) | ControlError::ConnectionClosed | ControlError::Connect(_),
-            ) => {
+            Err(error) if error.is_daemon_changing() || matches!(error, ControlError::Frame(_)) => {
                 // A new connection, to the daemon that is running now.
                 self.connection = None;
                 let reply = send(self.client()?, authority).map_err(protocol_error)?;
@@ -3436,13 +3476,15 @@ fn with_standing_once(
             "\nStopped by a usage limit: {}",
             super::sessions::limit_phrase(limit, now)
         ));
-        // Its daemon holds such a run rather than end it.
-        if member
-            .session
-            .delegation
-            .as_ref()
-            .and_then(|delegation| delegation.run_state)
-            .is_some_and(|state| !state.wait_ready())
+        // Its daemon holds such a run rather than end it, and says so of one
+        // that usage alone doesn't bring back.
+        if !lines.contains(cagents::agent_execution::WAITS_FOR_NEWER)
+            && member
+                .session
+                .delegation
+                .as_ref()
+                .and_then(|delegation| delegation.run_state)
+                .is_some_and(|state| !state.wait_ready())
         {
             standing.push_str("\nThe run goes on by itself once there is usage again");
         }

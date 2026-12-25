@@ -445,6 +445,7 @@ fn with_connection<C, T>(
 /// another daemon took over and told it to go first.
 fn closed(error: &ControlError) -> bool {
     match error {
+        ControlError::NotSent(error) => closed(error),
         ControlError::ConnectionClosed
         | ControlError::ConnectionRejected { .. }
         | ControlError::UnexpectedMessage { .. } => true,

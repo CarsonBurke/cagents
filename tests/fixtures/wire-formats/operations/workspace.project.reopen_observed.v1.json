@@ -1,0 +1,88 @@
+{
+  "client": {
+    "Container": "cagents::terminal::ipc::named::ReopenObservedProject"
+  },
+  "server": {
+    "Container": "cagents::terminal::ipc::named::ReopenObservedProjectReply"
+  },
+  "containers": {
+    "cagents::model::ProjectKind": {
+      "Enum": [
+        [
+          "Git",
+          "Unit"
+        ],
+        [
+          "Folder",
+          "Unit"
+        ]
+      ]
+    },
+    "cagents::terminal::ipc::named::ReopenObservedProject": {
+      "Struct": [
+        [
+          "repository",
+          "Str"
+        ],
+        [
+          "name",
+          "Str"
+        ],
+        [
+          "kind",
+          {
+            "Container": "cagents::model::ProjectKind"
+          }
+        ],
+        [
+          "observed",
+          {
+            "Container": "cagents::workspace_model::ProjectCloseObservation"
+          }
+        ]
+      ]
+    },
+    "cagents::terminal::ipc::named::ReopenObservedProjectReply": {
+      "Struct": [
+        [
+          "identity",
+          "Bytes"
+        ],
+        [
+          "sequence",
+          "U64"
+        ],
+        [
+          "repository",
+          "Str"
+        ],
+        [
+          "name",
+          "Str"
+        ],
+        [
+          "kind",
+          {
+            "Container": "cagents::model::ProjectKind"
+          }
+        ],
+        [
+          "ordinal",
+          "U32"
+        ]
+      ]
+    },
+    "cagents::workspace_model::ProjectCloseObservation": {
+      "Struct": [
+        [
+          "registry",
+          "Bytes"
+        ],
+        [
+          "through",
+          "U64"
+        ]
+      ]
+    }
+  }
+}

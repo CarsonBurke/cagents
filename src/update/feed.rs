@@ -76,6 +76,54 @@ pub(super) struct Feed {
     keys: Vec<signature::TrustedKey>,
 }
 
+/// Where this build's updates come from and whose signatures it trusts, for
+/// the service, which reads the feed in its own way.
+pub struct Source {
+    /// An `https://` address or a `file:///` folder with the public layout.
+    pub base: String,
+    /// The name of the signed metadata this build reads.
+    pub metadata: &'static str,
+    pub repository: &'static str,
+    pub target: &'static str,
+    pub keys: Vec<signature::TrustedKey>,
+}
+
+/// # Errors
+///
+/// Why this build cannot update itself, as a sentence for a person.
+pub fn source() -> Result<Source, String> {
+    Ok(Source {
+        keys: trusted_keys()?,
+        base: base()?,
+        metadata: GENERATIONS[GENERATION - 1].0,
+        repository: REPOSITORY,
+        target: NATIVE.target,
+    })
+}
+
+fn trusted_keys() -> Result<Vec<signature::TrustedKey>, String> {
+    let keys = signature::trusted_keys().map_err(|error| error.to_string())?;
+    if keys.is_empty() {
+        return Err("This build cannot verify releases, so it does not offer updates.".into());
+    }
+    Ok(keys)
+}
+
+fn base() -> Result<String, String> {
+    let base = match std::env::var(FEED_OVERRIDE) {
+        Ok(base) if cfg!(feature = "development") || signature::rehearsal_build() => base,
+        _ => PUBLIC_FEED.to_owned(),
+    };
+    let base = base.trim_end_matches('/');
+    if base.starts_with("file:///") || base.starts_with("https://") {
+        Ok(base.to_owned())
+    } else {
+        Err(format!(
+            "{FEED_OVERRIDE} must be an https:// or file:/// URL."
+        ))
+    }
+}
+
 #[derive(Deserialize)]
 struct Metadata {
     schema_version: u32,
@@ -112,24 +160,12 @@ impl Feed {
     /// The feed this build reads, or why it cannot update itself: a plain
     /// sentence for the About page rather than a failure to retry.
     pub(super) fn configured() -> Result<Self, String> {
-        let keys = signature::trusted_keys().map_err(|error| error.to_string())?;
-        if keys.is_empty() {
-            return Err("This build cannot verify releases, so it does not offer updates.".into());
-        }
+        let keys = trusted_keys()?;
         if !curl_available() {
             return Err("Install curl to receive updates.".into());
         }
-        let base = match std::env::var(FEED_OVERRIDE) {
-            Ok(base) if cfg!(feature = "development") || signature::rehearsal_build() => base,
-            _ => PUBLIC_FEED.to_owned(),
-        };
-        let base = base.trim_end_matches('/').to_owned();
+        let base = base()?;
         let local = base.starts_with("file:///");
-        if !local && !base.starts_with("https://") {
-            return Err(format!(
-                "{FEED_OVERRIDE} must be an https:// or file:/// URL."
-            ));
-        }
         Ok(Self { base, local, keys })
     }
 
@@ -664,6 +700,11 @@ fn download_time(size: u64) -> Duration {
 mod tests {
     use super::*;
     use crate::digest::sha256_hex;
+
+    #[test]
+    fn other_computers_are_told_the_platform_that_releases_are_named_for() {
+        assert_eq!(NATIVE.target, crate::install::network::TARGET);
+    }
 
     #[test]
     fn a_large_release_gets_time_for_a_slow_connection() {

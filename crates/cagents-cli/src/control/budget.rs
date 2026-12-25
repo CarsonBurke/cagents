@@ -6,8 +6,8 @@
 pub(super) use cagents::control::grammar::DEFAULT_ROWS;
 use cagents::control::grammar::JSON_PAGE;
 
-/// The columns a line takes when standard output is not a terminal, as when
-/// an agent reads it.
+/// The columns a line takes when standard output is not a terminal and
+/// `$COLUMNS` is unset, as when an agent reads it.
 pub(super) const LINE_WIDTH: usize = 120;
 
 /// The narrowest and widest a terminal's width is taken to be: narrower, a
@@ -16,11 +16,26 @@ pub(super) const LINE_WIDTH: usize = 120;
 const TERMINAL_WIDTHS: std::ops::RangeInclusive<usize> = 60..=240;
 
 /// The columns a listing's line may take: the terminal's width when standard
-/// output is one, and otherwise [`LINE_WIDTH`].
+/// output is one, otherwise `$COLUMNS` when set to a positive integer, and
+/// otherwise [`LINE_WIDTH`]. Detected widths are clamped to
+/// [`TERMINAL_WIDTHS`].
 pub(super) fn line_width() -> usize {
-    terminal_columns().map_or(LINE_WIDTH, |columns| {
-        columns.clamp(*TERMINAL_WIDTHS.start(), *TERMINAL_WIDTHS.end())
-    })
+    line_width_from(terminal_columns(), std::env::var("COLUMNS").ok().as_deref())
+}
+
+fn line_width_from(terminal: Option<usize>, env_columns: Option<&str>) -> usize {
+    terminal
+        .or_else(|| env_columns.and_then(parse_columns))
+        .map_or(LINE_WIDTH, |columns| {
+            columns.clamp(*TERMINAL_WIDTHS.start(), *TERMINAL_WIDTHS.end())
+        })
+}
+
+fn parse_columns(raw: &str) -> Option<usize> {
+    raw.trim()
+        .parse::<usize>()
+        .ok()
+        .filter(|&columns| columns > 0)
 }
 
 #[cfg(unix)]
@@ -460,6 +475,36 @@ mod tests {
              `cagents send SESSION MESSAGE` messages one"
         );
         assert_eq!(hint::<&str>(&[], 80), "");
+    }
+
+    #[test]
+    fn line_width_prefers_terminal_size_then_columns_env_then_default() {
+        assert_eq!(line_width_from(Some(100), Some("200")), 100);
+        assert_eq!(line_width_from(Some(40), Some("200")), 60);
+        assert_eq!(line_width_from(Some(320), None), 240);
+
+        assert_eq!(line_width_from(None, Some("80")), 80);
+        assert_eq!(line_width_from(None, Some("200")), 200);
+        assert_eq!(line_width_from(None, Some(" 140 ")), 140);
+        assert_eq!(line_width_from(None, Some("20")), 60);
+        assert_eq!(line_width_from(None, Some("500")), 240);
+
+        for invalid in [
+            None,
+            Some(""),
+            Some("   "),
+            Some("0"),
+            Some("-80"),
+            Some("bogus"),
+            Some("80px"),
+            Some("999999999999999999999999999999999999"),
+        ] {
+            assert_eq!(
+                line_width_from(None, invalid),
+                LINE_WIDTH,
+                "COLUMNS={invalid:?}"
+            );
+        }
     }
 
     #[test]

@@ -23,6 +23,9 @@ cagents follows the XDG base-directory convention. Production paths are:
 - Agent concurrency limit: `${XDG_CONFIG_HOME:-$HOME/.config}/cagents/agent-concurrency.toml`, which you create to change it (see [Concurrent runs](agent-execution.md#concurrent-runs))
 - Session database: `${XDG_DATA_HOME:-$HOME/.local/share}/cagents/sessions.sqlite3`
 - Named-window databases: `${XDG_DATA_HOME:-$HOME/.local/share}/cagents/windows/<name>/sessions.sqlite3`
+- What a window typed or changed in the last moments, which it shows again after
+  an update or a crash: `carried.sqlite3` beside its database, and `carried/`
+  for pictures that haven't reached the computer their chat is on
 - Full-upgrade checkpoint: `${XDG_DATA_HOME:-$HOME/.local/share}/cagents/daemon-upgrade/`
 - Agent attention journal: `${XDG_DATA_HOME:-$HOME/.local/share}/cagents/agent-attention.sqlite3`
 - Speech models for local dictation (shared across production and development instances; override with `CAGENTS_DICTATION_MODELS`): `${XDG_DATA_HOME:-$HOME/.local/share}/cagents-speech-models/`
@@ -149,6 +152,7 @@ resume_sessions_after_reboot = false
 send_problems_back = true
 trust_projects_in_chats = true
 check_for_updates = true
+early_updates = false
 update_providers_automatically = true
 provider_cli_storage_limit_mib = 8192
 work_stale_after_days = 7
@@ -301,7 +305,8 @@ Floating-point ranges include both ends. NaN and infinity are rejected.
 | `work_pull_request_filter` | string | `"any"` | Which work the Worktrees view lists by its pull request: `"any"`, `"with"` or `"without"` |
 | `candidates_pull_request_filter` | string | `"with"` | The same for the Candidates view. With `"with"`, a project that has branches and no pull request lists its branches |
 | `terminal_keeps_shell_keys` | boolean | `true` | While a terminal has focus, gives the program in it the default shortcuts that shells and terminal programs use too. When `false`, those shortcuts act in cagents. Set it under **Settings → Keyboard**; see [Keys a terminal keeps](#keys-a-terminal-keeps) |
-| `check_for_updates` | boolean | `true` | Looks for a new release at startup, every six hours, and on opening **Settings → About** when the last check is over 15 minutes old. A check that cannot reach the release server is retried with backoff, and About offers **Try again**. With this off, About's **Check for updates** checks on request |
+| `check_for_updates` | boolean | `true` | Looks for a new release at startup, every six hours, and on opening **Settings → About** when the last check is over 15 minutes old. A check that cannot reach the release server is retried with backoff, and About offers **Try again**. The daemon looks every hour, also without a window, and gets a new release ready in the background: it fetches what changed and tries it out on a copy of what is stored. With this off, cagents looks only when asked: by About's **Check for updates**, or when somebody chose to have a version here |
+| `early_updates` | boolean | `false` | Also gets new versions of cagents ready that are still being tried out and that nobody else is offered yet. For the computers a release is tried on first |
 | `update_providers_automatically` | boolean | `true` | Lets the daemon check enrolled provider CLIs at startup and every four hours. Run `cagents provider status` for the last result |
 | `provider_cli_storage_limit_mib` | integer | `8192` | Capacity in MiB for published managed provider executables. An update that would exceed the limit is deferred. Lowering the limit preserves existing versions |
 | `lsp_idle_timeout_seconds` | integer | `600` | Idle language-server lifetime after its final document closes (1 second to 7 days) |

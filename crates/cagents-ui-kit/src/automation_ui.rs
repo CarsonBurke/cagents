@@ -35,6 +35,7 @@ mod rows;
 mod run_page;
 mod run_result;
 mod run_work;
+mod shown;
 mod unsent;
 use draft_view::*;
 use formatting::*;
@@ -46,6 +47,7 @@ pub use formatting::{
 };
 use rows::{Derived, Tracked};
 pub use run_work::{NamedIssue, RunWork, WorkItem};
+pub use shown::{Returning, Shown};
 
 /// Why an automation can't be added while no project is open.
 const NEEDS_PROJECT: &str = "Open a project folder first";
@@ -1520,6 +1522,8 @@ pub struct State {
     draft: Option<Draft>,
     /// What was written when the window last went, until its form opens.
     unsent: Vec<crate::automations::UnsentAutomation>,
+    /// What it showed in the window's last process, until it shows that.
+    returning: Option<Returning>,
     discard_draft: Option<(u64, Action)>,
     /// The list is to be read by the next background read, behind an
     /// automation opened from elsewhere before it; see
@@ -1705,6 +1709,7 @@ impl State {
         if self.section != Section::Commands {
             self.last_automation_section = self.section;
             self.section = Section::Commands;
+            self.returning = None;
         }
     }
 
@@ -1880,14 +1885,18 @@ impl State {
     pub fn draft_dirty(&self) -> bool {
         self.draft.as_ref().is_some_and(Draft::dirty)
     }
+    /// Why even a window that comes back can't go yet: a form is being saved,
+    /// and would come back as if it weren't. What is written in one and not
+    /// saved is kept with the window ([`Self::unsent`]).
+    pub fn save_blocker(&self) -> Option<&'static str> {
+        (self.draft.is_some() && self.saving()).then_some("Wait for the automation save to finish.")
+    }
     pub fn draft_close_blocker(&self) -> Option<&'static str> {
-        if self.draft.is_some() && self.saving() {
-            Some("Wait for the automation save to finish.")
-        } else if self.draft_dirty() {
-            Some("The automation has unsaved changes. Save your changes or discard the draft.")
-        } else {
-            None
-        }
+        self.save_blocker().or_else(|| {
+            self.draft_dirty().then_some(
+                "The automation has unsaved changes. Save your changes or discard the draft.",
+            )
+        })
     }
     fn saving(&self) -> bool {
         matches!(self.pending, Some((_, Pending::Save | Pending::Resave)))
@@ -2835,8 +2844,9 @@ impl State {
     }
 
     /// The automation the user opened since the last call, if any: one they
-    /// selected, not one a poll read again, and not a selection held back
-    /// while they decide about an unsaved draft.
+    /// selected, not one a poll read again or that shows again after the
+    /// window's process was replaced, and not a selection held back while they
+    /// decide about an unsaved draft.
     pub fn take_opened(&mut self) -> Option<Uuid> {
         // One read behind the commands is seen once they are left.
         if self.shows_commands() {
@@ -2849,7 +2859,8 @@ impl State {
 
     /// The runs that failed or were cut off among those a page the user
     /// opened, or came back to, has just listed. Those that only join it while
-    /// it is open are left out: nobody need be looking then.
+    /// it is open are left out, as are those of a page that shows again after
+    /// the window's process was replaced: nobody need be looking then.
     pub fn take_listed_runs(&mut self) -> Vec<crate::model::RunId> {
         std::mem::take(&mut self.listed_runs)
     }
@@ -2918,6 +2929,9 @@ impl State {
     }
 
     pub fn update(&mut self, action: Action) -> Option<Effect> {
+        if !action.background() {
+            self.returning = None;
+        }
         // The open automation's runs are the last of its reads, whether it
         // was opened, refreshed or polled.
         let completes_detail = matches!(
@@ -3468,7 +3482,7 @@ impl State {
                         self.rows.sort_by_key(|row| row.id);
                     }
                     self.selected = Some(*automation);
-                    if matches!(pending, Pending::Show { .. }) {
+                    if matches!(pending, Pending::Show { .. }) && !self.is_returning() {
                         self.opened = Some(id);
                     }
                     if matches!(pending, Pending::Save) {
@@ -3552,7 +3566,7 @@ impl State {
                     }
                     self.history_status = HistoryStatus::Loaded;
                     let refreshes = matches!(pending, Pending::RefreshHistory { .. });
-                    if std::mem::take(&mut self.returned) || !refreshes {
+                    if (std::mem::take(&mut self.returned) || !refreshes) && !self.is_returning() {
                         use crate::automations::FiringState::{Failed, Interrupted};
                         self.listed_runs.extend(
                             page.firings
@@ -5343,6 +5357,7 @@ impl State {
                 widget::scrollable(content.padding(crate::design::with_vertical_rail(
                     cosmic::iced::Padding::from(space::L),
                 )))
+                .id(widget::Id::new("automations.page"))
                 .direction(vertical())
                 .height(Length::Fill)
                 .width(Length::Fill),
@@ -5354,14 +5369,14 @@ impl State {
         let body = if listing.is_empty() {
             content
         } else {
-            let mut search = crate::ui_controls::field::search("Filter automations", &self.search)
-                .on_input(Action::Search)
-                .width(Length::Fill);
-            if !self.search.is_empty() {
-                search = search.trailing_icon(crate::ui_controls::field::clear(Action::Search(
-                    String::new(),
-                )));
-            }
+            let search = crate::ui_controls::field::clearable(
+                crate::ui_controls::field::search("Filter automations", &self.search)
+                    .id(widget::Id::new("automations.filter"))
+                    .on_input(Action::Search)
+                    .width(Length::Fill),
+                &self.search,
+                Some(Action::Search(String::new())),
+            );
             let side_by_side = width >= SIDE_BY_SIDE_WIDTH;
             // The field stays put while its rows scroll beneath it.
             let list = widget::column::with_children(vec![
@@ -5376,6 +5391,7 @@ impl State {
                                 cosmic::iced::Padding::from([0.0, space::S, space::S, space::S]),
                             )),
                     )
+                    .id(widget::Id::new("automations.list"))
                     .direction(vertical())
                     .height(if side_by_side {
                         Length::Fill

@@ -2613,18 +2613,13 @@ fn author<'a>(candidate: &Candidate, sessions: &'a [Session]) -> Option<&'a Sess
 /// The name a candidate's author goes by: its session's title while the
 /// daemon lists it.
 fn author_name(candidate: &Candidate, sessions: &[Session]) -> Option<String> {
-    candidate.author.as_ref()?;
-    Some(
-        author(candidate, sessions)
-            .and_then(|session| {
-                session
-                    .title
-                    .clone()
-                    .filter(|title| !title.trim().is_empty())
-                    .or_else(|| session.provider.map(|provider| provider.label().to_owned()))
-            })
-            .unwrap_or_else(|| "An agent".to_owned()),
-    )
+    author(candidate, sessions).and_then(|session| {
+        session
+            .title
+            .clone()
+            .filter(|title| !title.trim().is_empty())
+            .or_else(|| session.provider.map(|provider| provider.label().to_owned()))
+    })
 }
 
 /// A candidate's state, as a glyph in its tone and the word it reads as.
