@@ -1288,6 +1288,26 @@ impl Runtime {
             .find_map(|error| Self::access_failure_kind(provider, error))
     }
 
+    /// Whether this conversation's provider can recover `kind` on its own
+    /// (live sign-in recovery or usage / account-switch resume), so the queue
+    /// can promise automatic resumption rather than waiting for the reader.
+    pub(in crate::app::chat_ui) fn access_wait_recovers_automatically(
+        &self,
+        kind: chat::failure::FailureKind,
+    ) -> bool {
+        match kind {
+            chat::failure::FailureKind::Authentication => matches!(
+                self.session.launch.provider,
+                Provider::Claude | Provider::Codex | Provider::Antigravity
+            ),
+            chat::failure::FailureKind::NoAllowance => matches!(
+                self.session.launch.provider,
+                Provider::Claude | Provider::Codex
+            ),
+            _ => false,
+        }
+    }
+
     /// Holds `text` for the turn after the running one, as a message written
     /// in the composer and queued would be.
     #[cfg(test)]

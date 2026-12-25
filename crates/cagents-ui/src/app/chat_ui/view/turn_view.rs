@@ -1844,7 +1844,9 @@ impl Runtime {
                 } else if self.update_holds {
                     QueueTiming::AfterUpdate
                 } else if let Some(kind) = self.followups_wait_for_access(&self.snapshot) {
-                    if kind == chat::failure::FailureKind::NoAllowance {
+                    if !self.access_wait_recovers_automatically(kind) {
+                        QueueTiming::Held
+                    } else if kind == chat::failure::FailureKind::NoAllowance {
                         QueueTiming::WithUsage
                     } else {
                         QueueTiming::WithSignIn

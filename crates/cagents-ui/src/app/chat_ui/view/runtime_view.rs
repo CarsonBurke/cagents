@@ -1242,6 +1242,7 @@ impl Runtime {
             None
         } else {
             self.followups_wait_for_access(&self.snapshot)
+                .filter(|&kind| self.access_wait_recovers_automatically(kind))
         };
         match self.snapshot.send_now {
             _ if self.holds_until_connected() => {
