@@ -3250,11 +3250,18 @@ fn limit_message(
     } else {
         text.push_str("\nRetry once a run finishes.");
     }
-    let your_interrupted = refusal
+    let named_interrupted = refusal
         .holders
         .iter()
         .filter(|holder| holder.state == State::Interrupted)
         .count();
+    let exact_yours = refusal.yours == refusal.holders.len();
+    let all_yours = refusal.running <= refusal.yours;
+    let your_interrupted = if !exact_yours && all_yours {
+        refusal.interrupted
+    } else {
+        named_interrupted
+    };
     if your_interrupted > 0 {
         text.push_str(&format!(
             " Use `{program} agent close --interrupted` to close your interrupted agents, or go on with one, in the slot it holds, with `{program} agent send AGENT PROMPT`."
@@ -3267,7 +3274,12 @@ fn limit_message(
             interrupted: refusal.interrupted,
             your_interrupted,
         };
-        if let Some(note) = slot_wait_note(Some(occupancy)) {
+        let note = if exact_yours || all_yours {
+            slot_wait_note(Some(occupancy))
+        } else {
+            occupancy.interrupted_note()
+        };
+        if let Some(note) = note {
             text.push('\n');
             text.push_str(&note);
         }

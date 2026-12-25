@@ -1008,7 +1008,9 @@ fn command_run_reports_waiting_for_slot_and_interrupted_holders() {
 
     let request = fixture.request();
     let accepted = fixture.submit(&Origin::User, &request, 10).unwrap();
-    let RunOutcome::Started(summary) = accepted.outcome else {
+    let (RunOutcome::Started(summary) | RunOutcome::ContinuedInBackground(summary)) =
+        accepted.outcome
+    else {
         panic!("expected started outcome");
     };
     let expected_slots = SlotOccupancy {
@@ -1048,7 +1050,9 @@ fn command_run_reports_waiting_for_busy_agent_and_clears_when_running() {
     let mut fixture = Fixture::new();
     let fresh_request = fixture.request();
     let fresh = fixture.submit(&Origin::User, &fresh_request, 5).unwrap();
-    let RunOutcome::Started(fresh_summary) = fresh.outcome else {
+    let (RunOutcome::Started(fresh_summary) | RunOutcome::ContinuedInBackground(fresh_summary)) =
+        fresh.outcome
+    else {
         panic!("expected started outcome");
     };
     assert_eq!(fresh_summary.waits, None);
@@ -1077,7 +1081,9 @@ fn command_run_reports_waiting_for_busy_agent_and_clears_when_running() {
     queued_request.agent = Some(first.agent.id);
     queued_request.input = Some("follow up".into());
     let queued = fixture.submit(&Origin::User, &queued_request, 10).unwrap();
-    let RunOutcome::Started(queued_summary) = queued.outcome else {
+    let (RunOutcome::Started(queued_summary) | RunOutcome::ContinuedInBackground(queued_summary)) =
+        queued.outcome
+    else {
         panic!("expected started outcome");
     };
     assert_eq!(queued_summary.waits, Some(RunWait::Agent));
