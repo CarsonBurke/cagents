@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 const NOT_WHOLE: &str = "This chat no longer has all of that message, so it can't be edited. Copy it into a new chat instead.";
 const UNSETTLED: &str =
-    "Wait for Claude to finish and for queued messages to send, then edit this message.";
+    "Wait for Claude Code to finish and for queued messages to send, then edit this message.";
 const UNREADY: &str = "This chat isn't ready yet. Edit this message once it is.";
 const COPYING: &str = "Starting a new chat from before this message…";
 const STARTING: &str = "A new chat is already starting from this one.";
