@@ -2449,7 +2449,9 @@ after its writers have stopped. Keep their paths relative to that home.
 
 To back up cagents' own list of chats, use SQLite's `.backup` command on the
 primary `sessions.sqlite3`, the `workspace-model.sqlite3` beside it, and each
-named-window `sessions.sqlite3` you use. Keep `daemon-upgrade/` with the backup
+named-window `sessions.sqlite3` you use. If a window is open, include the
+`carried.sqlite3` beside its database: it can hold text you typed a moment ago.
+Keep `daemon-upgrade/` with the backup
 too: it can hold parts of a stopped chat that exist nowhere else. Don't copy it during
 an update. Account homes also hold credentials: copy only the
 history files you intend to keep from them, and store the backup privately.

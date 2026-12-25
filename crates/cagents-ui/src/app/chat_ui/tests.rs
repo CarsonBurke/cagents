@@ -12503,7 +12503,7 @@ pub(super) fn draft_chat_in(app: &mut Cagents, provider: Provider, directory: &P
     card
 }
 
-pub(super) fn chat_runtime(app: &Cagents, card: CardId) -> &Runtime {
+pub(in crate::app) fn chat_runtime(app: &Cagents, card: CardId) -> &Runtime {
     match app.cards.get(&card) {
         Some(CardRuntime::Chat(runtime)) => runtime,
         _ => panic!("the card holds a chat"),
@@ -22107,7 +22107,7 @@ fn cancel_confirmation_does_not_cross_a_coalesced_turn_boundary() {
 }
 
 /// Answers the command `card` is waiting on with `result`.
-pub(super) fn settle(app: &mut Cagents, card: CardId, result: Result<(), String>) {
+pub(in crate::app) fn settle(app: &mut Cagents, card: CardId, result: Result<(), String>) {
     let runtime = chat_runtime(app, card);
     let id = runtime
         .commands

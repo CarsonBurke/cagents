@@ -30,6 +30,49 @@ const BROWSER_PAYLOAD_IDENTITY: PayloadIdentity = PayloadIdentity {
     payload_by_card: "SELECT browser_id FROM browser_restore WHERE card_id = ?1",
 };
 
+/// Which save of a workspace had which of the changes that its window carries
+/// beside the database; see `Carried`. Every save with them writes one, so a
+/// workspace stored at another generation was last saved without them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct CarriedMark {
+    pub(super) generation: u64,
+    pub(super) changes: u64,
+}
+
+impl CarriedMark {
+    fn key(workspace: &str) -> String {
+        format!("workspace:{workspace}:carried")
+    }
+
+    /// One that can't be read counts as none.
+    pub(super) fn read(connection: &Connection, workspace: &str) -> Result<Option<Self>> {
+        Ok(metadata(connection, &Self::key(workspace))?
+            .and_then(|mark| serde_json::from_str(&mark).ok()))
+    }
+
+    pub(super) fn write(self, transaction: &Transaction<'_>, workspace: &str) -> Result<()> {
+        set_metadata(transaction, &Self::key(workspace), &to_json(&self)?)
+    }
+
+    /// Keeps the mark with a save of `workspace` that isn't one of what its
+    /// window shows, and so has nothing to do with what is carried.
+    pub(super) fn follow(
+        transaction: &Transaction<'_>,
+        workspace: &str,
+        from: u64,
+        to: u64,
+    ) -> Result<()> {
+        match Self::read(transaction, workspace)? {
+            Some(mark) if mark.generation == from => Self {
+                generation: to,
+                ..mark
+            }
+            .write(transaction, workspace),
+            _ => Ok(()),
+        }
+    }
+}
+
 /// `isolate_refused_cards` lets the window commit around an open card whose
 /// content storage refuses, as [`save_open_card`] describes; without it, such
 /// a card refuses the whole snapshot.
@@ -162,7 +205,7 @@ pub(super) fn save_workspace_transaction(
         .map(|(id, _)| *id)
         .collect::<BTreeSet<_>>();
     // Only an open chat can come back to show what its provider held.
-    let open_chats = open_chat_sessions(&state.cards);
+    let open_chats = state.cards.open_chats();
     let folded = held_queue::Folded::of(state, |id| open_chats.contains_key(id));
     set_chat_metadata(
         transaction,
@@ -532,6 +575,14 @@ pub(super) fn save_workspace_transaction(
     } else {
         base.workspace
     };
+    // Also where nothing changed: what was carried may have come and gone.
+    if let Some(changes) = state.carried {
+        CarriedMark {
+            generation,
+            changes,
+        }
+        .write(transaction, &workspace_id)?;
+    }
     Ok(WorkspaceCommit {
         generation,
         card_generations,
@@ -585,18 +636,6 @@ fn set_chat_metadata<V: Serialize>(
 fn savepoint(transaction: &Transaction<'_>, statement: &str) -> Result<()> {
     transaction.prepare_cached(statement)?.execute([])?;
     Ok(())
-}
-
-/// The conversation each open chat card holds, by card.
-pub(super) fn open_chat_sessions(cards: &Cards) -> HashMap<CardId, &crate::chat::Session> {
-    cards
-        .iter()
-        .filter(|card| card.existence.is_open())
-        .filter_map(|card| match &card.kind {
-            CardKind::Chat(session) => Some((card.id, session)),
-            _ => None,
-        })
-        .collect()
 }
 
 /// Writes a card the snapshot holds open.
