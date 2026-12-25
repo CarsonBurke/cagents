@@ -323,7 +323,13 @@ impl Page {
             (CandidateState::Promoted { pull_request }, _) => actions.push(
                 crate::ui_controls::button::primary("View pull request")
                     .icon(Icon::PullRequest.handle())
-                    .on_press_maybe(self.gated(context, Action::OpenUrl(pull_request.clone())))
+                    .on_press_maybe(self.gated(
+                        context,
+                        Action::ViewPullRequest {
+                            number: None,
+                            url: pull_request.clone(),
+                        },
+                    ))
                     .into(),
             ),
             (_, Some(pull_request)) => actions.push(
@@ -332,7 +338,13 @@ impl Page {
                     pull_request.number
                 ))
                 .icon(Icon::PullRequest.handle())
-                .on_press_maybe(self.gated(context, Action::OpenUrl(pull_request.url.clone())))
+                .on_press_maybe(self.gated(
+                    context,
+                    Action::ViewPullRequest {
+                        number: Some(pull_request.number),
+                        url: pull_request.url.clone(),
+                    },
+                ))
                 .into(),
             ),
             (CandidateState::Discarded, None) => {}
@@ -745,8 +757,9 @@ impl Page {
                 let mut parts = vec![
                     design::caption(session_name(*session)).into(),
                     muted(match status {
-                        SessionStatus::Pending => "was started for this",
+                        SessionStatus::Pending => "hasn’t started yet",
                         SessionStatus::Running => "joined this candidate",
+                        SessionStatus::Ended if session.is_none() => "never started",
                         SessionStatus::Ended => "worked on this; its chat has ended",
                     })
                     .into(),
@@ -785,7 +798,13 @@ impl Page {
                     muted("Opened a pull request").into(),
                     link(
                         pull_request_label(url),
-                        self.gated(context, Action::OpenUrl(url.clone())),
+                        self.gated(
+                            context,
+                            Action::ViewPullRequest {
+                                number: None,
+                                url: url.clone(),
+                            },
+                        ),
                     ),
                 ],
             ),
@@ -805,6 +824,18 @@ impl Page {
             }
             None => design::body(text).into(),
         }
+    }
+
+    /// Whether the timeline says that `agent` started. An older daemon tells
+    /// it only there, not on the feedback the agent was started for.
+    pub(super) fn has_begun(&self, agent: crate::model::AgentId) -> bool {
+        self.events.values().any(|event| {
+            matches!(event.kind, EventKind::SessionLinked {
+                agent: Some(linked),
+                status: SessionStatus::Running | SessionStatus::Ended,
+                ..
+            } if linked == agent)
+        })
     }
 
     /// Feedback the user sent: what, to whom, and whether it arrived.
@@ -861,6 +892,12 @@ impl Page {
                     None => ("Message unavailable", design::warning_color),
                 };
                 (label.to_owned(), tone, None)
+            }
+            FeedbackDelivery::Started {
+                agent,
+                session: None,
+            } if !self.has_begun(*agent) => {
+                ("Waiting to start".to_owned(), design::muted_color, None)
             }
             FeedbackDelivery::Started { session, .. } => {
                 ("Started a chat".to_owned(), design::success_color, *session)
@@ -1007,18 +1044,16 @@ impl Page {
             picker,
             widget::Space::new().width(Length::Fill).into(),
         ];
-        if !self.drafts.is_empty() {
+        let review_comments = self.review_comment_count();
+        if review_comments > 0 {
             footer.push(
-                crate::ui_controls::button::secondary(format!(
-                    "Send review ({})",
-                    self.drafts.len()
-                ))
-                .on_press_maybe(
-                    (!sending)
-                        .then_some(Action::SendReview)
-                        .and_then(|action| self.gated(context, action)),
-                )
-                .into(),
+                crate::ui_controls::button::secondary(format!("Send review ({review_comments})"))
+                    .on_press_maybe(
+                        (!sending)
+                            .then_some(Action::SendReview)
+                            .and_then(|action| self.gated(context, action)),
+                    )
+                    .into(),
             );
         }
         footer.push(crate::interaction::tooltip(
@@ -1346,11 +1381,11 @@ impl Page {
                 design::muted_color,
             ));
         }
-        if !self.drafts.is_empty() {
+        let review_comments = self.review_comment_count();
+        if review_comments > 0 {
             summary.push(
                 crate::ui_controls::button::primary(format!(
-                    "Send review ({}) to {}",
-                    self.drafts.len(),
+                    "Send review ({review_comments}) to {}",
                     self.destination_object(_candidate, self.destination())
                 ))
                 .on_press_maybe(

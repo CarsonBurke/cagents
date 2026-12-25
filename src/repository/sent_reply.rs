@@ -27,9 +27,14 @@ impl RepositoryReply {
             Self::Mutation(outcome) => Self::Mutation(outcome.without_credentials()),
             Self::Commit(outcome) => Self::Commit(outcome.without_credentials()),
             Self::Push(outcome) => Self::Push(outcome.without_credentials()),
-            Self::Discarded(Discarded { outcome, recovery }) => Self::Discarded(Discarded {
+            Self::Discarded(Discarded {
+                outcome,
+                recovery,
+                conflict,
+            }) => Self::Discarded(Discarded {
                 outcome: outcome.without_credentials(),
                 recovery,
+                conflict,
             }),
             Self::PullRequestCreated(answer) => Self::PullRequestCreated(
                 answer.map(PullRequestCreationOutcome::without_credentials),
@@ -312,7 +317,10 @@ mod tests {
                 pull_request: None,
                 normalization_warning: Some(Box::new(failure())),
             },
-            PullRequestCreationOutcome::NotCreated { failure: failure() },
+            PullRequestCreationOutcome::NotCreated {
+                failure: failure(),
+                existing: None,
+            },
             PullRequestCreationOutcome::OutcomeUnknown { failure: failure() },
         ];
         let reviews = [
@@ -343,6 +351,7 @@ mod tests {
         let mut replies = vec![RepositoryReply::Discarded(Discarded {
             outcome: not_applied(),
             recovery: Some("kept".into()),
+            conflict: false,
         })];
         replies.extend(mutations.map(RepositoryReply::Mutation));
         replies.extend(commits.map(RepositoryReply::Commit));

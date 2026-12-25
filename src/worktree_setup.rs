@@ -393,10 +393,45 @@ impl SetupPlan {
     }
 }
 
+/// A change to a project's recorded approval that an agent's command asks the
+/// daemon for. It is the part of `worktree_creation::Request` that the command
+/// line, which builds without that module, can send, in the same encoding.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TrustRequest {
+    Trust { primary: PathBuf, plan: SetupPlan },
+    Untrust { primary: PathBuf },
+}
+
+/// What `worktree_creation::Reply` says to a [`TrustRequest`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TrustReply {
+    Trusted,
+    Untrusted {
+        /// Whether any approval was recorded.
+        revoked: bool,
+    },
+}
+
+impl TrustRequest {
+    pub fn encode(&self) -> Result<String, String> {
+        serde_json::to_string(self).map_err(|error| {
+            format!("The project's path can't be sent to the background service: {error}")
+        })
+    }
+}
+
+impl TrustReply {
+    pub fn decode(reply: &str) -> Result<Self, String> {
+        serde_json::from_str(reply).map_err(|error| error.to_string())
+    }
+}
+
 /// Resolves the primary (non-bare) checkout of the Git repository containing `path`.
 pub fn primary_checkout(path: &Path, cancel: &CancellationToken) -> Result<PathBuf, SetupError> {
     check_cancel(cancel)?;
-    git_lock::primary_checkout(path, cancel).map_err(error)
+    git_lock::primary_checkout(path, cancel)
+        .map_err(error)?
+        .ok_or_else(|| error("this repository is bare, so it has no main checkout to set up from"))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -513,8 +548,9 @@ pub fn is_trusted(
     }
 }
 
-/// Call only after explicit user approval of this exact plan for this project.
-/// A repository file cannot grant trust to itself, and changing config revokes it.
+/// Call only after the person, or an agent with Full approvals, approved this
+/// exact plan for this project. A repository file cannot grant trust to itself,
+/// and changing config revokes it.
 pub fn trust(
     primary: &Path,
     plan: &SetupPlan,
@@ -1384,6 +1420,52 @@ mod tests {
             .unwrap();
         assert!(listed.success, "{listed:?}");
         assert_eq!(listed.stdout, b"tracked\0");
+    }
+
+    /// Git lists a submodule's main checkout, and a `--separate-git-dir` one,
+    /// as the directory holding its own data, which has no setup file.
+    #[test]
+    fn setup_is_read_where_a_main_checkout_kept_apart_from_its_git_directory_is() {
+        let source = Fixture::new();
+        let fixture = Fixture::new();
+        let root = fixture._directory.path().canonicalize().unwrap();
+        let (kept, apart) = (root.join("kept"), root.join("apart"));
+        fixture.git(&[
+            "init",
+            "--separate-git-dir",
+            kept.to_str().unwrap(),
+            apart.to_str().unwrap(),
+        ]);
+        fixture.git(&[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            source.primary.to_str().unwrap(),
+            "module",
+        ]);
+        let module = root.join("primary/module");
+        let cancel = CancellationToken::new();
+        for (from, checkout) in [
+            (module.clone(), &module),
+            (root.join("primary/.git/modules/module"), &module),
+            (apart.clone(), &apart),
+        ] {
+            assert_eq!(
+                primary_checkout(&from, &cancel).unwrap(),
+                *checkout,
+                "from {}",
+                from.display()
+            );
+        }
+        // Nothing in this Git directory says where its checkout is.
+        assert!(primary_checkout(&kept, &cancel).is_err());
+
+        fixture.git(&["init", "--bare", root.join("bare.git").to_str().unwrap()]);
+        assert_eq!(
+            git_lock::primary_checkout(&root.join("bare.git"), &cancel),
+            Ok(None)
+        );
     }
 
     #[test]

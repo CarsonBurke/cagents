@@ -214,6 +214,19 @@ impl Submissions {
         Some(self.unanswered.remove(index))
     }
 
+    /// What the person sent that Codex has yet to record, oldest first, but
+    /// for what waits in its queue.
+    pub(super) fn unread(&self) -> Vec<chat::QueuedMessage> {
+        self.ended
+            .iter()
+            .flat_map(|turn| &turn.taken)
+            .chain(self.unanswered.iter().map(|left| &left.submission))
+            .chain(&self.turn.taken)
+            .chain(&self.departed)
+            .filter_map(Submission::message)
+            .collect()
+    }
+
     /// Whether another agent's steered message waits for Codex to record it.
     pub(super) fn courier_unread(&self) -> bool {
         self.ended
@@ -402,6 +415,34 @@ impl Submissions {
 }
 
 impl Submission {
+    /// The person's message: what they typed and the files with it, without
+    /// the names cagents gives those. `None` for another agent's.
+    fn message(&self) -> Option<chat::QueuedMessage> {
+        let mut typed = None;
+        let mut attachments = Vec::new();
+        for (index, part) in self.input.as_ref()?.iter().enumerate() {
+            let text = part["text"].as_str();
+            match part["type"].as_str() {
+                Some("text") => {
+                    let file = text.and_then(super::super::file_references::path);
+                    match file {
+                        Some(path) => attachments.push(Attachment::file(path)),
+                        None if index == 0 => typed = text,
+                        None => {}
+                    }
+                }
+                Some("localImage" | "image") => {
+                    attachments.push(Attachment::file(part["path"].as_str().unwrap_or_default()))
+                }
+                _ => {}
+            }
+        }
+        let mut message =
+            chat::QueuedMessage::new(self.client.clone(), typed.unwrap_or_default().to_owned());
+        message.attachments = attachments;
+        Some(message)
+    }
+
     fn is_courier(&self) -> bool {
         self.input.is_none()
     }
@@ -689,6 +730,63 @@ mod tests {
                     "content":params["input"]},
             }}))
             .unwrap();
+    }
+
+    fn unread(adapter: &Codex) -> Vec<(String, usize)> {
+        let chat::UnreadPrompts::Known(unread) = adapter.unread_prompts() else {
+            panic!("what was steered is not known");
+        };
+        let message = |message: chat::QueuedMessage| (message.text, message.attachments.len());
+        unread.into_iter().map(message).collect()
+    }
+
+    /// A steer shows nowhere until Codex records it, so what was sent and not
+    /// yet read is told apart, without another agent's.
+    #[test]
+    fn what_the_person_steered_is_unread_until_codex_records_it() {
+        let mut codex = adapter();
+        codex.ready = true;
+        assert!(unread(&codex).is_empty());
+        let first = send(&mut codex, "first", PromptMode::Send);
+        turn(&mut codex, "turn/started");
+        recorded(&mut codex, &first);
+        assert!(unread(&codex).is_empty());
+
+        let steer = send(&mut codex, "don't push", PromptMode::Steer);
+        let refused = send(&mut codex, "refused", PromptMode::Steer);
+        assert_eq!(
+            unread(&codex),
+            [("don't push".to_owned(), 0), ("refused".to_owned(), 0)]
+        );
+        codex
+            .receive(json!({"id":refused["id"],"error":{"code":-32600,"message":"too late"}}))
+            .unwrap();
+        assert_eq!(unread(&codex), [("don't push".to_owned(), 0)]);
+        recorded(&mut codex, &steer);
+        assert!(unread(&codex).is_empty());
+    }
+
+    #[test]
+    fn an_unread_message_names_its_files_apart_from_its_words() {
+        let input = |parts: Value| Submission {
+            client: "c".into(),
+            request: None,
+            input: Some(parts.as_array().unwrap().clone()),
+            turn: None,
+        };
+        let file =
+            super::super::super::file_references::caption(Path::new("/tmp/log.txt")).unwrap();
+        let both = input(json!([
+            {"type":"text","text":"Look at these"},
+            {"type":"skill","name":"look","path":"/skills/look"},
+            {"type":"localImage","path":"/tmp/shot.png"},
+            {"type":"text","text":file},
+        ]));
+        let both = both.message().unwrap();
+        assert_eq!((&*both.text, both.attachments.len()), ("Look at these", 2));
+        let alone = input(json!([{"type":"localImage","path":"/tmp/shot.png"}]));
+        let alone = alone.message().unwrap();
+        assert_eq!((&*alone.text, alone.attachments.len()), ("", 1));
     }
 
     /// The message shown when a hook blocks the one whose hooks run now.

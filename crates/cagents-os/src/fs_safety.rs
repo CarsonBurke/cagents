@@ -733,8 +733,8 @@ mod directory_creation;
 pub(crate) use directory_creation::fixture_directory_preparation_failure;
 pub use directory_creation::{
     DirectoryCreateError, DirectoryCreation, DirectoryNamespace, DirectoryPreparation,
-    DirectoryPublication, DirectoryRecovery, DirectoryStage, create_directory_beneath,
-    create_directory_in_namespace, stage_directory_in_namespace,
+    DirectoryPublication, DirectoryRecovery, create_directory_beneath,
+    create_directory_in_namespace,
 };
 pub use directory_creation::{
     OwnedPrivateSibling, PrivateSiblingCreateError, SaveSiblingDurability, StickyParent,
@@ -1451,6 +1451,19 @@ pub fn rename_within(directory: &Root, from: &OsStr, to: &OsStr) -> Result<(), R
     rename_between(directory, from, directory, to)
 }
 
+/// [`rename_within`], for a caller that has to tell by the system's own error
+/// whether the rename may have happened all the same.
+///
+/// # Errors
+///
+/// Returns the underlying [`io::Error`] when the rename fails, and another
+/// when either name is not a single component.
+pub fn rename_within_or_errno(directory: &Root, from: &OsStr, to: &OsStr) -> io::Result<()> {
+    let source = c_component(from, &directory.path).map_err(io::Error::other)?;
+    let destination = c_component(to, &directory.path).map_err(io::Error::other)?;
+    rename_components(directory, &source, directory, &destination)
+}
+
 /// Renames like [`rename_within`] between two directories, replacing whatever
 /// is at `to`.
 fn rename_between(
@@ -1461,6 +1474,21 @@ fn rename_between(
 ) -> Result<(), ResolveError> {
     let source = c_component(from, &source_directory.path)?;
     let destination = c_component(to, &destination_directory.path)?;
+    rename_components(
+        source_directory,
+        &source,
+        destination_directory,
+        &destination,
+    )
+    .map_err(|error| ResolveError::io(&destination_directory.path.join(to), &error))
+}
+
+fn rename_components(
+    source_directory: &Root,
+    source: &CStr,
+    destination_directory: &Root,
+    destination: &CStr,
+) -> io::Result<()> {
     // SAFETY: both names outlive the call and each descriptor is owned by its
     // directory.
     let status = unsafe {
@@ -1472,10 +1500,7 @@ fn rename_between(
         )
     };
     if status < 0 {
-        return Err(ResolveError::io(
-            &destination_directory.path.join(to),
-            &io::Error::last_os_error(),
-        ));
+        return Err(io::Error::last_os_error());
     }
     Ok(())
 }
@@ -1545,9 +1570,85 @@ pub fn rename_new_between(
     Ok(())
 }
 
+/// Atomically swaps two entries, so that neither name is ever without one.
+///
+/// # Errors
+///
+/// Returns an error for invalid leaf names, a name with nothing at it, or
+/// another failed filesystem operation; nothing has moved then. One that
+/// [lacks an exclusive rename](ResolveError::lacks_exclusive_rename) says that
+/// the filesystem can't swap entries. It may still have the exclusive rename.
+pub fn exchange_between(
+    first_directory: &Root,
+    first: &OsStr,
+    second_directory: &Root,
+    second: &OsStr,
+) -> Result<(), ResolveError> {
+    let first = c_component(first, &first_directory.path)?;
+    let second_name = c_component(second, &second_directory.path)?;
+    #[cfg(any(test, feature = "test-support"))]
+    if NO_EXCLUSIVE_RENAME.with(std::cell::Cell::get) || NO_EXCHANGE.with(std::cell::Cell::get) {
+        return Err(ResolveError::exclusive_rename(
+            &second_directory.path.join(second),
+            &io::Error::from_raw_os_error(EXCLUSIVE_RENAME_UNSUPPORTED),
+        ));
+    }
+    // SAFETY: both names and the owned directory descriptors outlive this
+    // call.
+    #[cfg(target_os = "linux")]
+    let status = unsafe {
+        libc::renameat2(
+            first_directory.descriptor(),
+            first.as_ptr(),
+            second_directory.descriptor(),
+            second_name.as_ptr(),
+            libc::RENAME_EXCHANGE,
+        )
+    };
+    #[cfg(target_os = "macos")]
+    let status = unsafe {
+        libc::renameatx_np(
+            first_directory.descriptor(),
+            first.as_ptr(),
+            second_directory.descriptor(),
+            second_name.as_ptr(),
+            libc::RENAME_SWAP,
+        )
+    };
+    if status < 0 {
+        return Err(ResolveError::exclusive_rename(
+            &second_directory.path.join(second),
+            &io::Error::last_os_error(),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(any(test, feature = "test-support"))]
+type Fault = std::thread::LocalKey<std::cell::Cell<bool>>;
+
 #[cfg(any(test, feature = "test-support"))]
 std::thread_local! {
     static NO_EXCLUSIVE_RENAME: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static NO_EXCHANGE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(any(test, feature = "test-support"))]
+struct FaultGuard(&'static Fault, std::marker::PhantomData<std::rc::Rc<()>>);
+
+#[cfg(any(test, feature = "test-support"))]
+impl FaultGuard {
+    fn set(fault: &'static Fault) -> Self {
+        fault.with(|fault| fault.set(true));
+        Self(fault, std::marker::PhantomData)
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl Drop for FaultGuard {
+    fn drop(&mut self) {
+        self.0.with(|fault| fault.set(false));
+    }
 }
 
 /// Until the guard is dropped, this thread's exclusive renames fail as they
@@ -1556,14 +1657,16 @@ std::thread_local! {
 #[doc(hidden)]
 #[must_use = "the fault lasts as long as the guard"]
 pub fn fixture_no_exclusive_rename() -> impl Drop {
-    struct FaultGuard(std::marker::PhantomData<std::rc::Rc<()>>);
-    impl Drop for FaultGuard {
-        fn drop(&mut self) {
-            NO_EXCLUSIVE_RENAME.with(|fault| fault.set(false));
-        }
-    }
-    NO_EXCLUSIVE_RENAME.with(|fault| fault.set(true));
-    FaultGuard(std::marker::PhantomData)
+    FaultGuard::set(&NO_EXCLUSIVE_RENAME)
+}
+
+/// Until the guard is dropped, this thread can't swap entries but can still
+/// rename exclusively, as on exFAT.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+#[must_use = "the fault lasts as long as the guard"]
+pub fn fixture_no_exchange() -> impl Drop {
+    FaultGuard::set(&NO_EXCHANGE)
 }
 
 /// Moves a file or link like [`rename_new_between`], also where the filesystem
@@ -2929,6 +3032,38 @@ pub(crate) mod tests {
             .filter(|entry| entry != "main.rs")
             .collect();
         assert!(leftovers.is_empty(), "{leftovers:?}");
+    }
+
+    #[test]
+    fn an_exchange_swaps_two_entries_or_moves_nothing() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let (first, second) = (
+            directory.path().join("first"),
+            directory.path().join("second"),
+        );
+        for (folder, content) in [(&first, "one"), (&second, "two")] {
+            fs::create_dir(folder).expect("mkdir");
+            fs::write(folder.join("file"), content).expect("write");
+        }
+        let roots = [&first, &second].map(|folder| Root::open(folder).expect("root"));
+        let name = OsStr::new("file");
+        let read = || [&first, &second].map(|folder| fs::read_to_string(folder.join(name)).ok());
+        let contents =
+            |first: &str, second: &str| [Some(first.to_owned()), Some(second.to_owned())];
+
+        exchange_between(&roots[0], name, &roots[1], name).expect("exchange");
+        assert_eq!(read(), contents("two", "one"));
+        {
+            let _fault = fixture_no_exchange();
+            let error = exchange_between(&roots[0], name, &roots[1], name).expect_err("fault");
+            assert!(error.lacks_exclusive_rename(), "{error}");
+        }
+        assert_eq!(read(), contents("two", "one"));
+
+        fs::remove_file(second.join(name)).expect("remove");
+        let error = exchange_between(&roots[0], name, &roots[1], name).expect_err("missing");
+        assert!(error.is_not_found(), "{error}");
+        assert_eq!(read(), [Some("two".to_owned()), None]);
     }
 
     #[test]

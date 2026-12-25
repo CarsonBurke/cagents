@@ -110,7 +110,8 @@ fn what_the_permission_reviewer_kept_is_carried_over() {
         legacy.settled,
         vec![Settled {
             session: answered,
-            request: request("fresh"),
+            request_id: "fresh".into(),
+            request: SettledRequest::Whole(Box::new(request("fresh"))),
             at_ms: now - 1_000,
         }]
     );

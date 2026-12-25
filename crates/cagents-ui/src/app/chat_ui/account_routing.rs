@@ -1,5 +1,48 @@
 use super::*;
 use crate::account::routing::Reach;
+use crate::chat::compose::{names_skill, same_skills};
+use std::collections::BTreeMap;
+
+/// A draft that names skills, and the launch each account it could start on
+/// would give it.
+pub(super) struct SkilledDraft {
+    pub(super) text: String,
+    pub(super) skills: Vec<chat::Skill>,
+    pub(super) launches: BTreeMap<AccountId, chat::Launch>,
+}
+
+impl SkilledDraft {
+    /// Whether `account` has every skill the draft names, invoked the same
+    /// way. Codex invokes one by its real path, so a copy in the account's
+    /// own home is another skill; elsewhere one of the same name counts as
+    /// the same, whatever it says. Reads the account's skills, so it blocks.
+    pub(super) fn keeps_its_skills_on(mut self, account: &AccountId) -> bool {
+        self.launches
+            .remove(account)
+            .and_then(discover_draft_skills)
+            .is_some_and(|there| same_skills(&self.text, &self.skills, &there))
+    }
+}
+
+/// The skills a conversation launched as `launch` could name, or `None`
+/// where its device gave no answer, which says nothing of the skills there.
+/// It blocks.
+fn discover_draft_skills(launch: chat::Launch) -> Option<Vec<chat::Skill>> {
+    if !crate::device::is_remote() {
+        return Some(chat::skills::discover(&launch));
+    }
+    match crate::device_service::request(crate::device_service::Operation::Skills { launch }) {
+        Ok(crate::device_service::Reply::Skills(skills)) => Some(skills),
+        Ok(_) => {
+            tracing::warn!("a device answered a skills request with something else");
+            None
+        }
+        Err(error) => {
+            tracing::warn!(%error, "the device's skills could not be read");
+            None
+        }
+    }
+}
 
 /// The model and effort `defaults` start `provider` on, unless a launch in
 /// this window has refused that model since.
@@ -94,19 +137,38 @@ impl Runtime {
         {
             // Queued, it is a message. From the composer it would be a command.
             Some("The first queued message is a command. Take it back to send it by itself.")
+        } else if self.holds_command_among_others() {
+            Some("One of the queued messages is a command. Take it back to send it by itself.")
         } else {
             None
         }
     }
 
     /// Whether this draft starts on the account it shows even while that one
-    /// is out. The skills and commands it can name were read from that
-    /// account, and another may not have them.
+    /// is out. The commands it can name were read from that account, and
+    /// another may not have them. One that names a skill may still go where
+    /// the skill is the same; see [`SkilledDraft`].
     fn starts_where_shown(&self) -> bool {
         let text = self.composer.text();
-        crate::chat::compose::names_skill(&text, &self.snapshot.skills)
-            || slash_invocation(&text, &self.snapshot).is_some()
-            || resume_invocation(&text).is_some()
+        slash_invocation(&text, &self.snapshot).is_some() || resume_invocation(&text).is_some()
+    }
+
+    /// Whether this draft stays on the account it shows while that one has
+    /// usage left, because the permissions it starts with aren't known and
+    /// another account's default may allow more. A local draft that names no
+    /// skill is routed all the same.
+    fn stays_with_unknown_permissions(&self) -> bool {
+        matches!(
+            self.session.launch.provider,
+            Provider::Claude | Provider::Codex
+        ) && self.chosen_permission_mode().is_none()
+            && self.prefers_shown_account()
+    }
+
+    /// Whether this draft goes to another account only where that one starts
+    /// it with the same permissions: it is in a device window or names a skill.
+    fn prefers_shown_account(&self) -> bool {
+        crate::device::is_remote() || names_skill(&self.composer.text(), &self.snapshot.skills)
     }
 
     /// Why Send starts this draft on another account than the reader's
@@ -191,6 +253,17 @@ impl Cagents {
             GlobalShortcut::ChatPermissions => !capabilities.permission_modes.is_empty(),
             _ => false,
         }
+    }
+
+    /// Whether the chat a command would act on offers the mode Claude Code
+    /// calls Don't ask.
+    pub(in crate::app) fn composing_chat_offers_allowed_only(&self) -> bool {
+        self.composing_card()
+            .and_then(|card| self.cards.get(&card))
+            .is_some_and(|card| {
+                matches!(card, CardRuntime::Chat(runtime)
+                    if super::completion::offers_allowed_only(&runtime.snapshot))
+            })
     }
 
     /// Keyboard and palette commands use the same pickers as the composer.
@@ -297,8 +370,9 @@ impl Cagents {
     }
 
     /// Puts the keyboard in the account or permission picker just opened: on
-    /// the account search, or the first account, or the permission mode in
-    /// use. The model picker's search takes it by itself.
+    /// the account search, or the first account, or the active permission mode
+    /// (falling back to the first enabled permission option rather than Close).
+    /// The model picker's search takes it by itself.
     pub(in crate::app) fn enter_chat_picker(&mut self, target: Target) -> Task<Message> {
         let card = target.card;
         let Some(runtime) = self.chat_runtime(target) else {
@@ -314,7 +388,10 @@ impl Cagents {
             (0, card_control_id(card, first))
         } else if runtime.permission_picker {
             let controls = self.permission_picker_controls(runtime);
-            let current = self.chat_picker_choice(runtime, &controls).unwrap_or(0);
+            let current = self
+                .chat_picker_choice(runtime, &controls)
+                .or_else(|| runtime.first_permission_choice(&controls))
+                .unwrap_or(0);
             let Some(control) = controls.into_iter().nth(current) else {
                 return Task::none();
             };
@@ -324,20 +401,30 @@ impl Cagents {
         };
         if let Some(runtime) = self.chat_runtime_mut(target) {
             runtime.picker_keyboard = true;
-            runtime.picker_focus = index;
         }
-        iced::widget::operation::focus(control).map(cosmic::Action::App)
+        self.focus_chat_picker(target, index, control)
+            .unwrap_or_else(Task::none)
     }
 
     /// What the keyboard walks through in `runtime`'s permission picker, as
     /// it is drawn now.
-    fn permission_picker_controls(&self, runtime: &Runtime) -> Vec<widget::Id> {
-        runtime.permission_controls(
-            !self.chat_start_pending(runtime.target.card)
+    pub(super) fn permission_picker_controls(&self, runtime: &Runtime) -> Vec<widget::Id> {
+        let card = runtime.target.card;
+        let mut controls = runtime.permission_controls(
+            !self.chat_start_pending(card)
                 && !runtime.disconnected
                 && (!runtime.snapshot.exited || runtime.can_send_after_idle_resume())
                 && runtime.queued.is_none(),
-        )
+        );
+        // The default stands below the modes, and is new chats' rather than
+        // this one's: it can be made whatever this chat is doing.
+        if !runtime.snapshot.capabilities.permission_modes.is_empty() {
+            controls.extend(
+                self.default_footer(runtime)
+                    .and_then(|footer| footer.control(card)),
+            );
+        }
+        controls
     }
 
     pub(in crate::app) fn chat_picker_owns_keyboard(&self) -> bool {
@@ -452,8 +539,8 @@ impl Cagents {
             let index = accounts.choices.iter().position(|choice| choice.selected)?;
             card_control_id(card, &format!("chat-account-choice-{index}"))
         } else {
-            let mode = runtime.snapshot.permission_mode.as_ref()?;
-            card_control_id(card, &format!("chat-permission-mode-{mode}"))
+            let mode = runtime.chosen_permission_mode()?;
+            permissions::mode_control_id(card, mode)
         };
         ring.iter().position(|id| *id == control)
     }
@@ -470,10 +557,12 @@ impl Cagents {
         let runtime = self.chat_runtime_mut(target)?;
         runtime.picker_focus = place;
         let task = if runtime.permission_picker {
-            iced::advanced::widget::operate(iced::advanced::widget::operation::scoped(
-                card_control_id(card, "chat-permissions-surface"),
-                iced::advanced::widget::operation::focusable::focus(control),
-            ))
+            // Approvals and blocks can leave the modes and the default below
+            // the fold.
+            crate::ui_controls::focus_and_reveal(
+                control,
+                card_control_id(card, "chat-permissions-scroll"),
+            )
         } else if runtime.scope_picker.is_some() {
             crate::ui_controls::focus_and_reveal(
                 control,
@@ -523,13 +612,18 @@ impl Cagents {
             return runtime.other_menu_key(key);
         };
         let entered = runtime.picker_keyboard;
-        // Beside a search, the list starts beneath it.
-        let searches = runtime.account_query.is_some()
-            || runtime
-                .scope_picker
-                .as_ref()
-                .is_some_and(|picker| picker.query.is_some());
-        let first = usize::from(searches).min(last);
+        // Beside a search, the list starts beneath it; in permissions, it
+        // starts on the first actionable option rather than Close.
+        let first = if runtime.permission_picker {
+            runtime.first_permission_choice(&ring).unwrap_or(0)
+        } else {
+            let searches = runtime.account_query.is_some()
+                || runtime
+                    .scope_picker
+                    .as_ref()
+                    .is_some_and(|picker| picker.query.is_some());
+            usize::from(searches).min(last)
+        };
         let current = if entered {
             Some(runtime.picker_focus.min(last))
         } else {
@@ -1224,9 +1318,10 @@ impl Cagents {
         self.status = Some(
             TransientNotice::success(Raised::Asked, notice).with_key(NoticeKey::ChatAttach(card)),
         );
-        if self.workspace_holds_chat_start(card) {
+        if self.window_exit.update_prepared || self.workspace_holds_chat_start(card) {
             // Restoring account files is independent. A new provider needs a
-            // separate explicit Send or Retry once the writer returns.
+            // separate explicit Send or Retry once the writer returns, or the
+            // update doesn't go ahead.
             if let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&card)
                 && runtime.is_draft()
             {
@@ -1267,26 +1362,6 @@ impl Cagents {
         target: Target,
         mode: PromptMode,
     ) -> Option<(Account, &Runtime)> {
-        let (current, runtime) = self.automatic_chat_source_inner(target, mode, false)?;
-        Some((current, runtime))
-    }
-
-    /// Window-side automatic-source eligibility for a remote/device draft
-    /// whose permission check is already in flight on a device.
-    pub(super) fn automatic_device_draft_source(
-        &self,
-        target: Target,
-        mode: PromptMode,
-    ) -> Option<(Account, &Runtime)> {
-        self.automatic_chat_source_inner(target, mode, true)
-    }
-
-    fn automatic_chat_source_inner(
-        &self,
-        target: Target,
-        mode: PromptMode,
-        device_draft: bool,
-    ) -> Option<(Account, &Runtime)> {
         if mode != PromptMode::Send || self.chat_start_pending(target.card) {
             return None;
         }
@@ -1302,11 +1377,8 @@ impl Cagents {
             || slash_invocation(&runtime.composer.text(), &runtime.snapshot).is_some()
             || resume_invocation(&runtime.composer.text()).is_some()
             || runtime.is_draft()
-                && ((!device_draft && self.draft_routes_through_daemon(target))
-                    || crate::chat::compose::names_skill(
-                        &runtime.composer.text(),
-                        &runtime.snapshot.skills,
-                    ))
+                && (self.draft_routes_through_daemon(target)
+                    || names_skill(&runtime.composer.text(), &runtime.snapshot.skills))
         {
             return None;
         }
@@ -1798,9 +1870,12 @@ impl Cagents {
     /// every conversation it hosts and the launches reserved on each
     /// account. The daemon reserves that account for the conversation until
     /// it is hosted, so drafts sent together spread out instead of all
-    /// starting on the account that looked emptiest. Drafts pinned to an
-    /// account, on another device or with only one account to choose from
-    /// start as they are.
+    /// starting on the account that looked emptiest. One that names a skill
+    /// goes only where that skill is the same. One whose permissions aren't
+    /// known may stay on the account it shows; see
+    /// [`Runtime::stays_with_unknown_permissions`]. Drafts pinned to an account,
+    /// in a pane on another device than the window's or with only one account
+    /// to choose from start as they are.
     pub(super) fn route_chat_draft(&mut self, target: Target) -> Task<Message> {
         if self.chat_ui.capacity_routes.contains_key(&target) {
             return Task::none();
@@ -1825,8 +1900,11 @@ impl Cagents {
             revision: runtime.revision,
             launch: runtime.session.launch.clone(),
             settings: SendSettings::shown(runtime),
+            skills: runtime.snapshot.skills.clone(),
             cancel: cancel.clone(),
         };
+        let skilled = self.skilled_draft(runtime);
+        let shown = request.preferred.clone();
         self.chat_ui.capacity_routes.insert(target, route);
         self.note_send_waits(target.card, true);
         cosmic::task::future(async move {
@@ -1837,9 +1915,10 @@ impl Cagents {
                 if cancel.is_cancelled() {
                     return CapacityRouteOutcome::Fallback;
                 }
-                // Never start a daemon merely to route; starting the draft
-                // starts one, on the account it would have used anyway.
-                let socket = match crate::terminal::ipc::daemon_socket_path() {
+                // Never start a daemon merely to route, here or on the
+                // window's device; starting the draft starts one, on the
+                // account it would have used anyway.
+                let socket = match crate::terminal::existing_daemon_socket_path() {
                     Ok(socket) => socket,
                     Err(error) => {
                         tracing::warn!(%error, "couldn't route a new chat's account; starting on its own");
@@ -1862,8 +1941,16 @@ impl Cagents {
                 let result = crate::control::ControlClient::from_stream(stream)
                     .and_then(|mut client| client.chat_account_route(request));
                 match result {
-                    Ok(Some(reply)) => CapacityRouteOutcome::Routed(reply),
-                    Ok(None) => CapacityRouteOutcome::Fallback,
+                    Ok(Some(reply)) => {
+                        let moved =
+                            skilled.filter(|_| reply.account != shown && !cancel.is_cancelled());
+                        if moved.is_some_and(|draft| !draft.keeps_its_skills_on(&reply.account)) {
+                            CapacityRouteOutcome::LacksSkill
+                        } else {
+                            CapacityRouteOutcome::Routed(reply)
+                        }
+                    }
+                    Ok(None) => CapacityRouteOutcome::Unsupported,
                     Err(ControlError::Remote {
                         code: ProtocolErrorCode::NotAdmitted,
                         message,
@@ -1897,9 +1984,32 @@ impl Cagents {
         })
     }
 
-    /// Whether `target` is a local draft whose account choice and reservation
-    /// belong to the daemon (`chat.account_route.v1`) rather than window-side
-    /// routing.
+    /// What tells whether an account has the skills `runtime`'s draft names,
+    /// or `None` where it names none.
+    fn skilled_draft(&self, runtime: &Runtime) -> Option<SkilledDraft> {
+        let text = runtime.composer.text();
+        let skills = &runtime.snapshot.skills;
+        if !names_skill(&text, skills) {
+            return None;
+        }
+        let launch = &runtime.session.launch;
+        Some(SkilledDraft {
+            text,
+            skills: skills.clone(),
+            launches: self
+                .listed_accounts(launch.provider)
+                .filter_map(|account| {
+                    let mut launch = launch.clone();
+                    bind_chat_account(&mut launch.recipe, account).ok()?;
+                    Some((account.id(), launch))
+                })
+                .collect(),
+        })
+    }
+
+    /// Whether `target` is a draft whose account choice and reservation belong
+    /// to the window's daemon, its device's in a device window
+    /// (`chat.account_route.v1`), rather than window-side routing.
     pub(super) fn draft_routes_through_daemon(&self, target: Target) -> bool {
         let Some(runtime) = self.chat_runtime(target) else {
             return false;
@@ -1911,11 +2021,7 @@ impl Cagents {
         let provider = launch.provider;
         if runtime.starts_where_shown()
             || !self.routes_new_chat(provider, &launch.recipe)
-            || draft_start_backend().is_some()
             || self.card_device(target.card) != crate::device::DeviceKey::Primary
-            || self
-                .card_endpoint(target.card)
-                .is_ok_and(|endpoint| endpoint.is_remote())
         {
             return false;
         }
@@ -1965,6 +2071,20 @@ impl Cagents {
             && self.routing_account_available(account)
     }
 
+    /// Whether `target`'s draft starts on the account it shows when the one
+    /// chosen for it can't keep its permissions. Once its own account is out,
+    /// its message is kept instead.
+    pub(super) fn draft_can_stay(&self, target: Target) -> bool {
+        self.chat_runtime(target).is_some_and(|runtime| {
+            let launch = &runtime.session.launch;
+            runtime.prefers_shown_account()
+                && !self
+                    .chat_account(launch.provider, &launch.recipe)
+                    .and_then(|shown| self.known_account(&shown))
+                    .is_some_and(|shown| self.routing_account_blocked(&shown))
+        })
+    }
+
     /// What to ask the daemon to route `target`'s draft by, or `None` when
     /// the draft starts on the account it shows.
     fn capacity_route_request(
@@ -1980,6 +2100,13 @@ impl Cagents {
         let provider = launch.provider;
         let directory = &launch.recipe.working_directory;
         let preferred = self.chat_account(provider, &launch.recipe)?;
+        if runtime.stays_with_unknown_permissions()
+            && !self
+                .known_account(&preferred)
+                .is_some_and(|account| self.routing_account_blocked(&account))
+        {
+            return None;
+        }
         let model = runtime.chosen_model();
         Some(crate::terminal_ipc::named::ChatAccountRoute {
             chat,
@@ -2068,35 +2195,71 @@ impl Cagents {
             return self.decline_send(target, SendRefusal::WorkspaceReopening, WORKSPACE_REFUSAL);
         }
         let current = self.chat_account(route.launch.provider, &route.launch.recipe);
+        let shown_out = current
+            .as_ref()
+            .and_then(|id| self.known_account(id))
+            .filter(|account| self.routing_account_blocked(account));
         let account = match outcome {
             CapacityRouteOutcome::Refused { refusal, note } => {
                 return self.decline_send(target, refusal, note);
             }
-            CapacityRouteOutcome::Fallback => {
-                if let Some(account) = current
-                    .as_ref()
-                    .and_then(|id| self.known_account(id))
-                    .filter(|account| self.routing_account_blocked(account))
-                {
-                    let model = self
-                        .chat_runtime(target)
-                        .and_then(|runtime| runtime.chosen_model().id);
-                    let note = self.no_alternate_note(&account, None, model);
-                    return self.decline_send(target, SendRefusal::AccountUnavailable, note);
+            CapacityRouteOutcome::LacksSkill => {
+                if shown_out.is_some() {
+                    return self.decline_send(
+                        target,
+                        SendRefusal::AccountUnavailable,
+                        "The account with usage left doesn't have the same skill. Choose an account, or remove the skill, and send again.",
+                    );
                 }
                 None
             }
+            CapacityRouteOutcome::Fallback => {
+                if let Some(account) = shown_out {
+                    return self.decline_blocked_draft(target, &account);
+                }
+                None
+            }
+            CapacityRouteOutcome::Unsupported => match shown_out {
+                Some(shown) => {
+                    // The window reads no other account's skills, so a draft
+                    // that names one stays where they were read.
+                    let alternate = self
+                        .chat_runtime(target)
+                        .filter(|runtime| {
+                            crate::device::is_remote()
+                                && !names_skill(&runtime.composer.text(), &runtime.snapshot.skills)
+                        })
+                        .and_then(|runtime| {
+                            self.available_routing_account(&shown, None, runtime.chosen_model().id)
+                        });
+                    if alternate.is_none() {
+                        // Another account may only lack a recent reading, so
+                        // read them for the next Send.
+                        let (_, refresh) = self.refresh_routing_accounts(&shown, None);
+                        let kept = self.decline_blocked_draft(target, &shown);
+                        return Task::batch([refresh, kept]);
+                    }
+                    alternate
+                }
+                None => None,
+            },
             CapacityRouteOutcome::Routed(routed) => {
+                // The account shown may have usage again since it was asked.
+                let stays = shown_out.is_none()
+                    && self
+                        .chat_runtime(target)
+                        .is_some_and(Runtime::stays_with_unknown_permissions);
                 if current.as_ref() == Some(&routed.account) {
                     None
+                } else if !self.draft_routes_through_daemon(target) {
+                    return self.decline_send(
+                        target,
+                        SendRefusal::AccountUnavailable,
+                        "The account settings changed while choosing its account. Review them and send again.",
+                    );
+                } else if stays {
+                    None
                 } else {
-                    if !self.draft_routes_through_daemon(target) {
-                        return self.decline_send(
-                            target,
-                            SendRefusal::AccountUnavailable,
-                            "The account settings changed while choosing its account. Review them and send again.",
-                        );
-                    }
                     let Some(account) =
                         self.listed_provider_account(route.launch.provider, &routed.account)
                     else {
@@ -2106,6 +2269,21 @@ impl Cagents {
                             "The chosen account is no longer available. Review it and send again.",
                         );
                     };
+                    // The account was checked for the skills listed when the
+                    // draft was sent; its own may have loaded since.
+                    if self.chat_runtime(target).is_some_and(|runtime| {
+                        !same_skills(
+                            &runtime.composer.text(),
+                            &route.skills,
+                            &runtime.snapshot.skills,
+                        )
+                    }) {
+                        return self.decline_send(
+                            target,
+                            SendRefusal::StaleComposer,
+                            "The skills this message names changed while choosing its account. Send it again.",
+                        );
+                    }
                     Some(account)
                 }
             }
@@ -2117,9 +2295,19 @@ impl Cagents {
         self.start_routed_draft(target, account, route.chat)
     }
 
+    /// Keeps `target`'s message where the account it shows is out and no other
+    /// was found.
+    fn decline_blocked_draft(&mut self, target: Target, shown: &Account) -> Task<Message> {
+        let model = self
+            .chat_runtime(target)
+            .and_then(|runtime| runtime.chosen_model().id);
+        let note = self.no_alternate_note(shown, None, model);
+        self.decline_send(target, SendRefusal::AccountUnavailable, note)
+    }
+
     /// Starts `target`'s draft as `chat`. Once a start has begun under that
     /// identity, the next Send needs one of its own, so it routes afresh.
-    fn start_routed_draft(
+    pub(super) fn start_routed_draft(
         &mut self,
         target: Target,
         account: Option<Account>,
@@ -2822,6 +3010,7 @@ impl Cagents {
                     })
                     .into(),
                     widget::selectable_text(self.account_ui.display_home_path(home))
+                        .focus_stop(true)
                         .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
                         .into(),
                     crate::ui_controls::button::primary(RELINK_HOME)
@@ -3158,33 +3347,12 @@ impl Cagents {
         let launch = runtime.session.launch.clone();
         cosmic::task::future(async move {
             let source = launch.clone();
-            let skills = tokio::task::spawn_blocking(move || {
-                if crate::device::is_remote() {
-                    match crate::device_service::request(crate::device_service::Operation::Skills {
-                        launch: source,
-                    }) {
-                        Ok(crate::device_service::Reply::Skills(skills)) => Some(skills),
-                        // An unanswered request says nothing of the device's
-                        // skills: the list keeps those it has, and the next
-                        // change to the draft asks again.
-                        Ok(_) => {
-                            tracing::warn!(
-                                "a device answered a skills request with something else"
-                            );
-                            None
-                        }
-                        Err(error) => {
-                            tracing::warn!(%error, "the device's skills could not be read");
-                            None
-                        }
-                    }
-                } else {
-                    Some(chat::skills::discover(&source))
-                }
-            })
-            .await
-            .ok()
-            .flatten();
+            // Without an answer the list keeps the skills it has, and the
+            // next change to the draft asks again.
+            let skills = tokio::task::spawn_blocking(move || discover_draft_skills(source))
+                .await
+                .ok()
+                .flatten();
             Message::ChatUi(Action::DraftSkills(target, launch, skills))
         })
     }

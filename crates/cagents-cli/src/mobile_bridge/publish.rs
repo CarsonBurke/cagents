@@ -1105,7 +1105,7 @@ impl<R: Repository + Change> Steps<'_, R> {
                 text: format!("Opened pull request #{}.", key.number),
                 url: Some(url.into()),
             }),
-            PullRequestCreationOutcome::NotCreated { failure } => {
+            PullRequestCreationOutcome::NotCreated { failure, .. } => {
                 Err(refused(match CreationRefusal::of(&failure) {
                     // gh puts the link on a line of its own, which the detail
                     // leaves out.

@@ -27,6 +27,7 @@ use std::{
 #[cfg(feature = "ui")]
 use std::{
     os::unix::{fs::FileTypeExt, net::UnixListener},
+    sync::Arc,
     thread::{self, JoinHandle},
 };
 
@@ -47,7 +48,9 @@ pub use ui_update_guard::{
 };
 #[cfg(feature = "host")]
 pub use ui_update_guard::{UpdateFenceRelease, update_fence_held_in};
-pub(crate) use ui_update_guard::{update_recovery_fences, verified_window_restore_notes};
+pub(crate) use ui_update_guard::{
+    WindowRefusal, update_recovery_fences, verified_window_restore_notes,
+};
 #[cfg(target_os = "linux")]
 mod window_display;
 #[cfg(target_os = "linux")]
@@ -97,6 +100,10 @@ const ACTIVATION_SOCKET_FILE: &str = if IS_DEVELOPMENT {
 };
 const ACTIVATION_IO_TIMEOUT: Duration = Duration::from_secs(1);
 const MAX_ACTIVATION_LINE_BYTES: usize = 4096;
+/// The longest answer to a [`UiUpdateRequest`] that its updater reads: a line
+/// without its end.
+#[cfg(feature = "ui")]
+pub const MAX_UPDATE_ANSWER_BYTES: usize = MAX_ACTIVATION_LINE_BYTES - 1;
 #[cfg(feature = "ui")]
 const PRIVATE_SOCKET_MODE: libc::mode_t = 0o600;
 #[cfg(target_os = "linux")]
@@ -109,6 +116,8 @@ pub const CONFIRM_DAEMON_STOP_MODE: &str = "--confirm-daemon-stop";
 pub const STARTUP_ERROR_MODE: &str = "--startup-error";
 pub const STARTUP_UPDATE_MODE: &str = "--startup-update";
 pub const STARTUP_WAIT_MODE: &str = "--startup-wait";
+/// The wait notice for a closed window whose process is still finishing.
+pub const STARTUP_WAIT_CLOSING: &str = "--closing";
 pub const RENDER_PAGE_MODE: &str = "--internal-render-page";
 pub const RENDER_DIAGRAM_MODE: &str = "--internal-render-diagram";
 /// A device window that could not reopen explains why and tries again.
@@ -134,6 +143,9 @@ pub const UI_LAUNCH_HANDSHAKE_ENV: &str = "CAGENTS_UI_LAUNCH_HANDSHAKE";
 pub const UI_LAUNCH_RECOVERY_PROGRESS_ENV: &str = "CAGENTS_UI_LAUNCH_RECOVERY_PROGRESS";
 /// A newer launcher can receive pane notes with the successful acknowledgement.
 pub(crate) const UI_LAUNCH_PANE_NOTES_ENV: &str = "CAGENTS_UI_LAUNCH_PANE_NOTES";
+/// Set for the `cagents ui` that the startup error dialog or the tray runs,
+/// which nobody typed in a terminal.
+pub const UI_LAUNCH_FROM_APP_ENV: &str = "CAGENTS_UI_LAUNCH_FROM_APP";
 pub const UI_LAUNCH_READY: &str = "ready";
 pub(crate) const UI_LAUNCH_PANE_NOTES_PREFIX: &str = "ready-with-pane-notes: ";
 pub const UI_LAUNCH_ERROR_PREFIX: &str = "error: ";
@@ -465,30 +477,19 @@ pub fn is_daemon_still_starting(error: &(dyn std::error::Error + 'static)) -> bo
     caused_by::<DaemonStillStarting>(error)
 }
 
-/// Whether `error` is a daemon that ended while it started, on a disk with no
-/// room for what it writes then. Nobody hears its own reason: it has no window
-/// or terminal to say it in.
-#[cfg(feature = "ui")]
-pub fn daemon_had_no_disk_space(error: &(dyn std::error::Error + 'static)) -> bool {
+/// Whether the disk with this installation's data has no room for what a
+/// daemon writes as it starts.
+pub(crate) fn data_disk_is_full() -> bool {
     use std::os::unix::ffi::OsStrExt;
     /// What a new daemon writes takes more than this.
     const NEEDED_BYTES: u64 = 1024 * 1024;
-    let mut current = Some(error);
-    let ended = loop {
-        let Some(error) = current else { break false };
-        if matches!(
-            error.downcast_ref(),
-            Some(crate::terminal::HostedTerminalStartError::HostExited { .. })
-        ) {
-            break true;
-        }
-        current = error.source();
-    };
-    ended
-        && project_dirs()
-            .and_then(|dirs| std::ffi::CString::new(dirs.data_dir().as_os_str().as_bytes()).ok())
-            .and_then(|path| crate::device_stats::block_counts(&path))
-            .is_some_and(|(unit, _, _, available)| available.saturating_mul(unit) < NEEDED_BYTES)
+    project_dirs()
+        .and_then(|dirs| std::ffi::CString::new(dirs.data_dir().as_os_str().as_bytes()).ok())
+        .and_then(|path| crate::device_stats::block_counts(&path))
+        // Some file systems give no sizes at all.
+        .is_some_and(|(unit, blocks, _, available)| {
+            blocks > 0 && available.saturating_mul(unit) < NEEDED_BYTES
+        })
 }
 
 fn caused_by<T: std::error::Error + 'static>(error: &(dyn std::error::Error + 'static)) -> bool {
@@ -540,7 +541,6 @@ pub(crate) fn private_lock_is_held(path: &Path) -> io::Result<bool> {
     Ok(held)
 }
 
-#[cfg(any(target_os = "linux", feature = "ui"))]
 pub(crate) fn update_fence_path() -> io::Result<PathBuf> {
     Ok(daemon_admission::fence_path_in(&runtime_directory()?))
 }
@@ -778,7 +778,6 @@ impl WindowLease {
 
 /// The detached notice a starting window shows while it waits for the daemon,
 /// with the lock that makes it the only one on screen.
-#[cfg(feature = "ui")]
 static STARTUP_WAIT_NOTICE: std::sync::Mutex<Option<(process::Child, OwnedLock)>> =
     std::sync::Mutex::new(None);
 
@@ -787,7 +786,6 @@ static STARTUP_WAIT_NOTICE: std::sync::Mutex<Option<(process::Child, OwnedLock)>
 /// Launches that wait together wait for the same daemon, so one notice speaks
 /// for all of them: while another starting window shows one, this does
 /// nothing. The lock outside the window slot namespace ends with its holder.
-#[cfg(feature = "ui")]
 pub fn show_startup_wait_notice(
     spawn: impl FnOnce() -> io::Result<process::Child>,
 ) -> io::Result<()> {
@@ -810,12 +808,57 @@ pub fn show_startup_wait_notice(
     Ok(())
 }
 
+/// Starts `executable`, a `cagents-ui`, as the wait notice that `kind` names.
+pub fn spawn_startup_wait_notice(executable: &Path, kind: &[&str]) -> io::Result<process::Child> {
+    use std::os::unix::process::CommandExt as _;
+    let parent = process::id();
+    let mut command = process::Command::new(executable);
+    command
+        .arg(STARTUP_WAIT_MODE)
+        .args(kind)
+        .env_remove(UI_LAUNCH_HANDSHAKE_ENV)
+        .env_remove(UI_LAUNCH_RECOVERY_PROGRESS_ENV)
+        .stdin(process::Stdio::null())
+        .stdout(process::Stdio::null())
+        .stderr(process::Stdio::null())
+        .process_group(0);
+    // SAFETY: the hook makes only async-signal-safe syscalls before exec.
+    unsafe {
+        command.pre_exec(move || {
+            // A notice must not outlive the startup it describes, even when
+            // that process dies without dismissing it. Darwin has no parent
+            // death signal; the notice watches its parent itself instead.
+            #[cfg(target_os = "linux")]
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) == -1 {
+                return Err(io::Error::last_os_error());
+            }
+            if libc::getppid() as u32 != parent {
+                return Err(io::Error::other("the waiting process has exited"));
+            }
+            Ok(())
+        });
+    }
+    command.spawn()
+}
+
 /// Close the wait notice, if one is showing: the window it stood in for has
 /// opened, or startup has ended in another way that explains itself.
-#[cfg(feature = "ui")]
 pub fn dismiss_startup_wait_notice() {
     if let Some((notice, _lock)) = take_startup_wait_notice() {
         close_startup_wait_notice(notice);
+    }
+}
+
+/// Lets another launch show its notice once someone has hidden this one's.
+pub fn release_hidden_startup_wait_notice() {
+    let mut shown = STARTUP_WAIT_NOTICE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if shown
+        .as_mut()
+        .is_some_and(|(notice, _)| matches!(notice.try_wait(), Ok(Some(_))))
+    {
+        *shown = None;
     }
 }
 
@@ -828,7 +871,6 @@ pub fn dismiss_startup_wait_notice_before_exec() {
     }
 }
 
-#[cfg(feature = "ui")]
 fn take_startup_wait_notice() -> Option<(process::Child, OwnedLock)> {
     STARTUP_WAIT_NOTICE
         .lock()
@@ -836,12 +878,11 @@ fn take_startup_wait_notice() -> Option<(process::Child, OwnedLock)> {
         .take()
 }
 
-#[cfg(feature = "ui")]
 fn close_startup_wait_notice(mut notice: process::Child) {
     // The notice holds no state. Signal it here and reap it elsewhere, so
     // neither the UI thread nor an exiting launch waits for its teardown.
     let _ = notice.kill();
-    let _ = thread::Builder::new()
+    let _ = std::thread::Builder::new()
         .name("cagents-startup-notice-reaper".into())
         .spawn(move || {
             let _ = notice.wait();
@@ -1303,8 +1344,8 @@ fn window_database_paths_at(primary: PathBuf, include_devices: bool) -> io::Resu
     Ok(paths)
 }
 
-/// Whether window `slot` is open, or opening.
-#[cfg(feature = "ui")]
+/// Whether window `slot` is open, or opening, or closed with its process
+/// still finishing.
 pub fn window_running(slot: &str) -> io::Result<bool> {
     Ok(running_window_slots(&runtime_directory()?)?
         .iter()
@@ -1410,7 +1451,7 @@ pub(crate) fn editor_executable(
             // an opaque old editor without treating every hardened desktop
             // process as editor ownership. Custom-renamed binaries are outside
             // the same installed-product identity policy as the exe census.
-            let name = match fs::read_to_string(process.join("comm")) {
+            let name = match crate::process::stat::read_lossy(process.join("comm")) {
                 Ok(name) => name,
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {
                     return match process.metadata() {
@@ -1603,6 +1644,13 @@ impl VerifiedWindow {
             && owns_lease(Path::new("/proc"), &self.process, &marker, &metadata)?)
     }
 
+    /// The name of the device this window shows; `None` for a window that
+    /// shows this computer.
+    #[cfg(feature = "host")]
+    pub(crate) fn device(&self) -> Option<String> {
+        device_shown_by(&self.lease_path)
+    }
+
     #[cfg(any(feature = "host", test))]
     pub fn pid(&self) -> u32 {
         self.pid
@@ -1634,6 +1682,28 @@ impl VerifiedWindow {
     fn wait_exit(&self, timeout: Duration) -> io::Result<bool> {
         self.process.wait_for_exit(timeout)
     }
+}
+
+/// The device shown by the window that holds the lease at `lease`, from the
+/// identity file it wrote beside it.
+#[cfg(any(feature = "host", test))]
+fn device_shown_by(lease: &Path) -> Option<String> {
+    let slot = lease
+        .file_name()?
+        .to_str()?
+        .strip_prefix(APPLICATION_LOCK_FILE)?
+        .strip_prefix('.')?;
+    if !slot.starts_with("device-") {
+        return None;
+    }
+    let identity = lease.with_file_name(device_identity_file_name(slot));
+    let mut name = String::new();
+    let read = crate::secure_file::open_existing_private_file_readonly(&identity)
+        .and_then(|file| file.take(64).read_to_string(&mut name));
+    Some(match read {
+        Ok(_) if !name.is_empty() => name,
+        _ => "another computer".into(),
+    })
 }
 
 /// Whether `process` holds the exclusive flock on the lease `lease` opened,
@@ -1920,14 +1990,13 @@ fn lease_released(lock: &File, expected: &fs::Metadata) -> io::Result<bool> {
     exclusive_lock_is_held(&probe).map(|held| !held)
 }
 
-/// Starts another independent process using the same installed UI executable.
-pub fn launch_window(new_window: bool, slot: Option<&str>, source: Option<&str>) -> io::Result<()> {
+/// Opens saved window `slot` in its own process, using the same installed UI
+/// executable.
+pub fn launch_window(slot: &str) -> io::Result<()> {
     let executable = crate::companion::Product::Ui.beside_current()?;
     launch_window_at(
         &executable,
-        new_window,
         slot,
-        source,
         WindowRestorePolicy::Ordinary,
         #[cfg(target_os = "linux")]
         None,
@@ -2045,21 +2114,14 @@ fn window_device_identity(
 
 fn launch_window_at(
     executable: &Path,
-    new_window: bool,
-    slot: Option<&str>,
-    source: Option<&str>,
+    slot: &str,
     restore_policy: WindowRestorePolicy,
     #[cfg(target_os = "linux")] display: Option<&WindowDisplay>,
 ) -> io::Result<Option<String>> {
-    let device_name = match slot {
-        Some(slot) => window_device_identity(&runtime_directory()?, slot, &crate::device::list()?)?,
-        None => crate::device::selected().map(|device| device.name.clone()),
-    };
+    let device_name = window_device_identity(&runtime_directory()?, slot, &crate::device::list()?)?;
     launch_window_at_with_device(
         executable,
-        new_window,
         slot,
-        source,
         restore_policy,
         device_name.as_deref(),
         #[cfg(target_os = "linux")]
@@ -2069,19 +2131,12 @@ fn launch_window_at(
 
 fn launch_window_at_with_device(
     executable: &Path,
-    new_window: bool,
-    slot: Option<&str>,
-    source: Option<&str>,
+    slot: &str,
     restore_policy: WindowRestorePolicy,
     device_name: Option<&str>,
     #[cfg(target_os = "linux")] display: Option<&WindowDisplay>,
 ) -> io::Result<Option<String>> {
-    if let Some(slot) = slot {
-        validate_window_slot(slot)?;
-    }
-    if let Some(source) = source {
-        validate_window_slot(source)?;
-    }
+    validate_window_slot(slot)?;
     let mut command = process::Command::new(executable);
     #[cfg(target_os = "linux")]
     if let Some(display) = display {
@@ -2093,15 +2148,7 @@ fn launch_window_at_with_device(
     if let Some(name) = device_name {
         command.args(["--device", name, "--device-window-scoped"]);
     }
-    if new_window {
-        command.arg("--new-window");
-    }
-    if let Some(slot) = slot {
-        command.args(["--window", slot]);
-    }
-    if let Some(source) = source {
-        command.args(["--from-window", source]);
-    }
+    command.args(["--window", slot]);
     crate::control::spawn_ui_process(&mut command)
 }
 
@@ -2202,6 +2249,96 @@ pub struct UiActivation {
     /// A clicked notice of the device this window works with.
     pub notice: Option<uuid::Uuid>,
     pub update: Option<UiUpdateRequest>,
+    /// The window that a switch to this one left open.
+    pub held: Option<HeldWindowNotice>,
+}
+
+/// A window that a switch to another one couldn't close yet.
+#[cfg(feature = "ui")]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct HeldWindow {
+    pub slot: String,
+    /// The saved name of the device it works on, or `None` for this computer.
+    pub device: Option<String>,
+    /// What it waits for, in the person's terms.
+    pub reason: String,
+}
+
+/// What a [`HeldWindow`] told the window that was switched to. It holds for as
+/// long as the held window keeps the connection open, so it ends with that
+/// window however that goes.
+#[cfg(feature = "ui")]
+#[derive(Debug, Clone)]
+pub struct HeldWindowNotice {
+    pub window: HeldWindow,
+    connection: Arc<UnixStream>,
+}
+
+#[cfg(feature = "ui")]
+impl HeldWindowNotice {
+    pub fn new(window: HeldWindow, connection: UnixStream) -> Self {
+        Self {
+            window,
+            connection: Arc::new(connection),
+        }
+    }
+
+    pub fn is(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.connection, &other.connection)
+    }
+
+    /// Returns once the window is closed or no longer waits to be, or when
+    /// that can't be followed.
+    pub async fn settled(&self) {
+        use tokio::io::AsyncReadExt as _;
+        let connection = self.connection.try_clone().and_then(|connection| {
+            connection.set_nonblocking(true)?;
+            tokio::net::UnixStream::from_std(connection)
+        });
+        match connection {
+            // Nothing more is said on it: it only ends.
+            Ok(mut connection) => while matches!(connection.read(&mut [0; 16]).await, Ok(1..)) {},
+            Err(error) => {
+                tracing::warn!(%error, "could not follow the window a switch left open");
+            }
+        }
+    }
+}
+
+/// Keeps a [`HeldWindow`]'s notice standing in the window switched to until
+/// it is dropped.
+#[cfg(feature = "ui")]
+#[derive(Debug)]
+pub struct HeldWindowReport {
+    _connection: UnixStream,
+}
+
+#[cfg(feature = "ui")]
+impl HeldWindowReport {
+    pub fn new(connection: UnixStream) -> Self {
+        Self {
+            _connection: connection,
+        }
+    }
+}
+
+/// Tells window `slot` that a switch to it left `held` open. `None` when no
+/// window took it: it has closed, or is from a version that doesn't know this.
+#[cfg(feature = "ui")]
+pub fn report_held_window(slot: &str, held: &HeldWindow) -> io::Result<Option<HeldWindowReport>> {
+    report_held_window_in(&runtime_directory()?, slot, held)
+}
+
+#[cfg(feature = "ui")]
+fn report_held_window_in(
+    runtime: &Path,
+    slot: &str,
+    held: &HeldWindow,
+) -> io::Result<Option<HeldWindowReport>> {
+    validate_window_slot(slot)?;
+    let request = format!("held {}", serde_json::to_string(held)?);
+    open_activation(runtime, slot_socket_name(slot), &request, None)
+        .map(|connection| connection.map(HeldWindowReport::new))
 }
 
 #[cfg(feature = "ui")]
@@ -2597,6 +2734,17 @@ fn request_activation(
     request: &str,
     token: Option<&str>,
 ) -> io::Result<bool> {
+    open_activation(runtime_directory, socket, request, token)
+        .map(|connection| connection.is_some())
+}
+
+/// [`request_activation`], keeping the connection on which the window took it.
+fn open_activation(
+    runtime_directory: &Path,
+    socket: String,
+    request: &str,
+    token: Option<&str>,
+) -> io::Result<Option<UnixStream>> {
     require_owned_runtime_directory(runtime_directory)?;
     let socket_path = runtime_directory.join(socket);
     let mut stream = match connect_activation_socket(&socket_path) {
@@ -2607,7 +2755,7 @@ fn request_activation(
                 io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
             ) =>
         {
-            return Ok(false);
+            return Ok(None);
         }
         Err(error) => return Err(error),
     };
@@ -2617,7 +2765,8 @@ fn request_activation(
         Some(token) => writeln!(stream, "{request} {token}")?,
         None => writeln!(stream, "{request}")?,
     }
-    Ok(read_capped_line(&stream)? == "ok")
+    let taken = read_capped_line(&stream)? == "ok";
+    Ok(taken.then_some(stream))
 }
 
 /// Connects to a window's activation socket. Its full path can exceed a Unix
@@ -2750,6 +2899,7 @@ fn serve_activation_socket(listener: UnixListener, events: async_channel::Sender
                         session: None,
                         notice: None,
                         update: None,
+                        held: None,
                     })
                     .is_err()
                 {
@@ -2765,6 +2915,7 @@ fn serve_activation_socket(listener: UnixListener, events: async_channel::Sender
                         session: Some(session),
                         notice: None,
                         update: None,
+                        held: None,
                     })
                     .is_err()
                 {
@@ -2780,6 +2931,7 @@ fn serve_activation_socket(listener: UnixListener, events: async_channel::Sender
                         session: None,
                         notice: Some(notice),
                         update: None,
+                        held: None,
                     })
                     .is_err()
                 {
@@ -2787,6 +2939,26 @@ fn serve_activation_socket(listener: UnixListener, events: async_channel::Sender
                     break;
                 }
                 let _ = writeln!(&stream, "ok");
+            }
+            Ok(ActivationRequest::Held(window)) => {
+                let held = HeldWindowNotice::new(window, stream);
+                if events
+                    .send_blocking(UiActivation {
+                        token: None,
+                        session: None,
+                        notice: None,
+                        update: None,
+                        held: Some(held.clone()),
+                    })
+                    .is_err()
+                {
+                    let _ = writeln!(
+                        &*held.connection,
+                        "error: window is no longer accepting activations"
+                    );
+                    break;
+                }
+                let _ = writeln!(&*held.connection, "ok");
             }
             Ok(ActivationRequest::Update(action)) => {
                 let (response, receiver) = std::sync::mpsc::sync_channel(1);
@@ -2796,6 +2968,7 @@ fn serve_activation_socket(listener: UnixListener, events: async_channel::Sender
                         session: None,
                         notice: None,
                         update: Some(UiUpdateRequest { action, response }),
+                        held: None,
                     })
                     .is_err()
                 {
@@ -2838,6 +3011,7 @@ fn recheck_cutover_ready(
                         action: UiUpdateAction::Recheck(job),
                         response,
                     }),
+                    held: None,
                 })
                 .is_ok()
             {
@@ -2966,6 +3140,7 @@ enum ActivationRequest {
     Activate(Option<String>),
     Session(crate::model::TerminalId, Option<String>),
     Notice(uuid::Uuid, Option<String>),
+    Held(HeldWindow),
     Shutdown,
     UpdateReady,
     Update(UiUpdateAction),
@@ -3032,6 +3207,11 @@ fn parse_activation_request(line: &str) -> io::Result<ActivationRequest> {
             .map(|(session, token)| ActivationRequest::Session(session, token)),
         Some(("notice", identity)) => activation_identity(identity)
             .map(|(notice, token)| ActivationRequest::Notice(notice, token)),
+        Some(("held", window)) => {
+            let window: HeldWindow = serde_json::from_str(window)?;
+            validate_window_slot(&window.slot)?;
+            Ok(ActivationRequest::Held(window))
+        }
         Some(("activate", token)) if !token.is_empty() => {
             Ok(ActivationRequest::Activate(Some(token.to_owned())))
         }
@@ -3306,7 +3486,7 @@ pub const APPLICATION_ID: &str = if IS_DEVELOPMENT {
 };
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 #[cfg(all(test, feature = "ui"))]
 mod startup_update_tests {
@@ -3574,6 +3754,38 @@ mod startup_update_tests {
             )
             .unwrap()
         );
+    }
+
+    /// The window switched to hears which window is still open and why, and
+    /// that it no longer is however it goes: the connection ends with it.
+    #[test]
+    fn a_held_window_is_reported_until_it_lets_go() {
+        let runtime = tempfile::tempdir().unwrap();
+        fs::set_permissions(runtime.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let held = HeldWindow {
+            slot: "primary-other".into(),
+            device: Some("dev box".into()),
+            reason: "Finish saving.".into(),
+        };
+        let report =
+            |held: &HeldWindow| report_held_window_in(runtime.path(), PRIMARY_WINDOW, held);
+        assert!(report(&held).unwrap().is_none(), "no window is open");
+
+        let (sender, receiver) = async_channel::unbounded();
+        let _listener = UiActivationListener::bind_in(runtime.path(), sender).unwrap();
+        let connection = report(&held).unwrap().expect("the window takes it");
+        let notice = receiver.recv_blocking().unwrap().held.unwrap();
+        assert_eq!(notice.window, held);
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let settles = |within| tokio::time::timeout(within, notice.settled());
+                assert!(settles(Duration::from_millis(50)).await.is_err());
+                drop(connection);
+                assert!(settles(Duration::from_secs(10)).await.is_ok());
+            });
     }
 
     #[test]

@@ -23,7 +23,7 @@
 
 use super::{
     AWAITS_CONTINUATION, ExecutionError, Registry, Settler, advance_agent_run_in,
-    continuation_forgone, decode, encode, read_agent, resumes_after_update, take_back_in,
+    continuation_forgone, decode, encode, holds, read_agent, resumes_after_update, take_back_in,
     update_suspension,
 };
 use crate::{
@@ -85,12 +85,22 @@ pub(in crate::host) enum Cause {
     Connection,
 }
 
+/// Whether the daemon carries on a run of `provider` that its account, model or
+/// network stopped.
+fn carries_on(provider: Provider) -> bool {
+    matches!(provider, Provider::Claude | Provider::Codex)
+}
+
 impl Cause {
     fn of(provider: Provider, result: &ResultSummary) -> Option<Self> {
-        if !matches!(provider, Provider::Claude | Provider::Codex) {
+        Self::of_failure(provider, result.diagnostic.as_deref()?)
+    }
+
+    /// What of these made a provider end a turn with `diagnostic`, if any did.
+    pub(in crate::host) fn of_failure(provider: Provider, diagnostic: &str) -> Option<Self> {
+        if !carries_on(provider) {
             return None;
         }
-        let diagnostic = result.diagnostic.as_deref()?;
         match Failure::parse(provider, diagnostic)?.kind {
             FailureKind::AccountLimit => Some(Self::Usage),
             FailureKind::Authentication => Some(Self::SignIn),
@@ -112,6 +122,14 @@ impl Cause {
             Self::Usage | Self::SignIn => None,
             Self::Capacity | Self::Connection => Some(wait_ms(stops)),
         }
+    }
+
+    /// How long after the `stops`th such stop in a row its provider is asked
+    /// again, in milliseconds. `None` once that has been tried through a
+    /// night, or where what is known of the account says when.
+    pub(in crate::host) fn tried_again_after(self, stops: u32) -> Option<u64> {
+        self.asks_again_after(stops)
+            .filter(|_| stops <= self.most_stops())
     }
 
     /// Whether such a stop at `now_ms` is one trouble with the `last` one:
@@ -568,6 +586,12 @@ pub(super) fn left(db: &Connection, run: RunId) -> Result<Option<Stopped>, Execu
     .transpose()
 }
 
+/// Whether the account's spent allowance is what stopped `run` last, rather
+/// than its sign-in or the provider's capacity.
+pub(super) fn stopped_by_usage(db: &Connection, run: RunId) -> Result<bool, ExecutionError> {
+    Ok(left(db, run)?.is_some_and(|last| last.cause == Some(Cause::Usage)))
+}
+
 pub(super) fn is_held(db: &Connection, run: RunId) -> Result<bool, ExecutionError> {
     Ok(db.query_row(
         &format!("SELECT EXISTS(SELECT 1 FROM agent_runs r WHERE r.id = ?1 AND {HELD})"),
@@ -623,6 +647,9 @@ pub(super) fn keep_over_update(
 /// stops, the conversation must have the work and nobody else may be deciding
 /// what its agent does next. Where someone chose the account of the agent, the
 /// run waits for that one.
+///
+/// Where someone had asked it to stop before its provider said so, their stop
+/// stands: it ends as one does that they stop while it is held.
 pub(super) fn hold(
     tx: &Transaction<'_>,
     run: &Run,
@@ -677,6 +704,7 @@ pub(super) fn hold(
         run.provider_key = None;
         run.started_ms = None;
     }
+    let stopped = stopped_by_someone(tx, run.id)?;
     let run = take_back_in(tx, run, !unsent)?;
     tx.execute(
         "INSERT OR REPLACE INTO agent_run_limits(run, session, stopped_ms, stops, result, prompt)
@@ -689,7 +717,27 @@ pub(super) fn hold(
             encode_left(result, trouble)?
         ],
     )?;
-    Ok(Some(run))
+    if !stopped {
+        return Ok(Some(run));
+    }
+    let cancelled = Update::Finished {
+        state: State::Cancelled,
+        result: ResultSummary::default(),
+    };
+    super::apply_run_update(tx, run, cancelled, now_ms, Settler::Daemon).map(Some)
+}
+
+/// Whether someone is known to have asked that `run` stop, rather than only an
+/// update, which has it go on.
+fn stopped_by_someone(db: &Connection, run: RunId) -> Result<bool, ExecutionError> {
+    Ok(db.query_row(
+        "SELECT stop_asked = 1
+                AND NOT EXISTS(SELECT 1 FROM agent_run_update_suspensions s
+                               WHERE s.run = r.id AND s.stopped = 1)
+         FROM agent_runs r WHERE id = ?1",
+        [run.to_string()],
+        |row| row.get(0),
+    )?)
 }
 
 /// Takes `run`, whose turn ended with its process and no word of how, back to
@@ -975,6 +1023,28 @@ fn may_go_on(db: &Connection, agent: &Agent) -> Result<bool, ExecutionError> {
     )?)
 }
 
+/// A run that was cut off with its process and goes on by itself.
+#[derive(Debug, Clone)]
+pub(in crate::host) struct CutRun {
+    pub run: RunId,
+    pub agent: Agent,
+    /// The process it was cut off in.
+    pub session: TerminalId,
+    /// Whether it still waits to go on, rather than being under way in the
+    /// process that took the agent over.
+    pub waits: bool,
+}
+
+impl CutRun {
+    /// The chat the agent is in now.
+    pub(in crate::host) fn chat(&self) -> Option<&crate::chat::Session> {
+        match &self.agent.session {
+            Some(HostedSession::Chat(session)) => Some(session),
+            _ => None,
+        }
+    }
+}
+
 /// A run a usage limit stopped, for which nothing has decided yet how it goes
 /// on.
 #[derive(Debug, Clone)]
@@ -990,6 +1060,9 @@ pub(in crate::host) struct HeldRun {
     /// Whether the daemon still decides what the agent does next, not a
     /// person who took it over.
     pub may_go_on: bool,
+    /// Whether a later version of cagents decides that instead, once it is
+    /// back.
+    pub waits_for_newer: bool,
 }
 
 impl HeldRun {
@@ -1003,10 +1076,11 @@ impl Registry {
         let rows = self
             .db
             .prepare_cached(&format!(
-                "SELECT r.id, a.record, l.session, l.stopped_ms, l.stops, l.result
+                "SELECT r.id, a.record, l.session, l.stopped_ms, l.stops, l.result, {newer}
                  FROM agent_run_limits l
                  JOIN agent_runs r ON r.id = l.run JOIN agents a ON a.id = r.agent
-                 WHERE {HELD} ORDER BY r.rowid"
+                 WHERE {HELD} ORDER BY r.rowid",
+                newer = holds::WAITS_FOR_NEWER,
             ))
             .map_err(|error| error.to_string())?
             .query_map([], |row| {
@@ -1017,26 +1091,31 @@ impl Registry {
                     row.get::<_, u64>(3)?,
                     row.get::<_, u32>(4)?,
                     row.get::<_, String>(5)?,
+                    row.get::<_, bool>(6)?,
                 ))
             })
             .and_then(Iterator::collect::<rusqlite::Result<Vec<_>>>)
             .map_err(|error| error.to_string())?;
         rows.into_iter()
-            .map(|(run, agent, session, stopped_ms, stops, result)| {
-                let agent: Agent = decode(&agent)?;
-                let cause = Cause::of(agent.spec.provider, &decode(&result)?).unwrap_or_default();
-                Ok(HeldRun {
-                    run: run.parse().map_err(|_| "Invalid stored run ID")?,
-                    may_go_on: may_go_on(&self.db, &agent)?,
-                    agent,
-                    session: session.parse().map_err(|_| "Invalid stored session ID")?,
-                    stopped_ms,
-                    cause,
-                    again_ms: cause
-                        .asks_again_after(stops)
-                        .map(|wait| stopped_ms.saturating_add(wait)),
-                })
-            })
+            .map(
+                |(run, agent, session, stopped_ms, stops, result, waits_for_newer)| {
+                    let agent: Agent = decode(&agent)?;
+                    let cause =
+                        Cause::of(agent.spec.provider, &decode(&result)?).unwrap_or_default();
+                    Ok(HeldRun {
+                        run: run.parse().map_err(|_| "Invalid stored run ID")?,
+                        may_go_on: may_go_on(&self.db, &agent)?,
+                        agent,
+                        session: session.parse().map_err(|_| "Invalid stored session ID")?,
+                        stopped_ms,
+                        cause,
+                        again_ms: cause
+                            .asks_again_after(stops)
+                            .map(|wait| stopped_ms.saturating_add(wait)),
+                        waits_for_newer,
+                    })
+                },
+            )
             .collect()
     }
 
@@ -1054,6 +1133,12 @@ impl Registry {
         }
         let agent = read_agent(&self.db, super::read_agent_run(&self.db, run)?.agent)?;
         may_go_on(&self.db, &agent).map_err(Into::into)
+    }
+
+    /// Whether a run of `agent` that a usage limit refuses is
+    /// [held](Self::agent_run_is_held), to go on later, rather than failed.
+    pub(in crate::host) fn carries_on_past_limits(&self, agent: &Agent) -> Result<bool, String> {
+        Ok(carries_on(agent.spec.provider) && may_go_on(&self.db, agent)?)
     }
 
     /// Whether `agent` has a [held](Self::agent_run_is_held) run.
@@ -1202,16 +1287,12 @@ impl Registry {
         Ok(stopped(&self.db, run)?.is_some_and(|stopped| stopped.cut))
     }
 
-    /// The processes agents were cut off in whose runs the daemon has go on by
-    /// themselves: each still waits for that, or is under way in the process
-    /// that took the agent over.
-    pub(in crate::host) fn cut_off_sessions_going_on(
-        &self,
-    ) -> Result<BTreeSet<TerminalId>, String> {
+    /// The runs that were cut off and that the daemon has go on by themselves.
+    pub(in crate::host) fn cut_off_runs_going_on(&self) -> Result<Vec<CutRun>, String> {
         let rows = self
             .db
             .prepare_cached(&format!(
-                "SELECT a.record, l.session FROM agent_run_limits l
+                "SELECT a.record, l.session, r.id, r.state = 'accepted' FROM agent_run_limits l
                  JOIN agent_runs r ON r.id = l.run JOIN live_agents a ON a.id = r.agent
                  WHERE l.cut IN ({CUT}, {CUT_COUNTED})
                    AND (r.state = 'accepted'
@@ -1219,17 +1300,36 @@ impl Registry {
             ))
             .map_err(|error| error.to_string())?
             .query_map([], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, bool>(3)?,
+                ))
             })
             .and_then(Iterator::collect::<rusqlite::Result<Vec<_>>>)
             .map_err(|error| error.to_string())?;
-        let mut sessions = BTreeSet::new();
-        for (agent, session) in rows {
-            if may_go_on(&self.db, &decode(&agent)?)? {
-                sessions.insert(session.parse().map_err(|_| "Invalid stored session ID")?);
+        let mut runs = Vec::new();
+        for (agent, session, run, waits) in rows {
+            let agent = decode(&agent)?;
+            if may_go_on(&self.db, &agent)? {
+                runs.push(CutRun {
+                    run: run.parse().map_err(|_| "Invalid stored run ID")?,
+                    agent,
+                    session: session.parse().map_err(|_| "Invalid stored session ID")?,
+                    waits,
+                });
             }
         }
-        Ok(sessions)
+        Ok(runs)
+    }
+
+    /// The processes those runs were cut off in.
+    pub(in crate::host) fn cut_off_sessions_going_on(
+        &self,
+    ) -> Result<BTreeSet<TerminalId>, String> {
+        let runs = self.cut_off_runs_going_on()?;
+        Ok(runs.into_iter().map(|cut| cut.session).collect())
     }
 
     /// The run of `agent` that waits to go on after it was cut off, while its

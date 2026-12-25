@@ -147,6 +147,70 @@ fn the_keyboard_returns_to_the_terminal_it_came_from() {
     opens_and_returns(app, card);
 }
 
+/// What `event` asks the chats for in `window`, without it being done.
+fn asks_for(window: &mut Window<'_>, event: keyboard::Event) -> Vec<&'static str> {
+    let (messages, _) = window.deliver_event(event);
+    messages
+        .iter()
+        .filter_map(|message| match message {
+            Message::ChatUi(action) => Some(action.name()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Enter sends from the box and Escape closes it. Pressed twice, neither sends
+/// the draft in the chat the keyboard went back to, nor stops its turn.
+#[test]
+fn a_key_that_closed_the_box_does_nothing_in_the_chat_pressed_again() {
+    for key in [Named::Enter, Named::Escape] {
+        let (mut app, _, card) = in_a_chat();
+        app.settings.chat_enter_sends = true;
+        chat_runtime_mut(&mut app, card)
+            .replace_draft(text_editor::Content::with_text("Half a message"));
+        let pane = card_control_id(card, "chat-composer");
+        let mut window = Window::new(&mut app);
+        window.focus(&pane);
+        press(&mut window, [shortcut()]);
+        write(&mut window, "hello");
+        press(&mut window, [named(key)]);
+        assert!(!window.app.quick_chat.is_shown());
+        assert_eq!(window.focused().as_ref(), Some(&pane));
+
+        let again = asks_for(&mut window, named(key));
+        assert!(again.contains(&"RequestKeyIgnored"), "{key:?}: {again:?}");
+        assert!(!again.contains(&"Submit"), "{key:?}: {again:?}");
+
+        chat_runtime(window.app, card).composer_rests.set(None);
+        let later = asks_for(&mut window, named(Named::Enter));
+        assert!(later.contains(&"Submit"), "{key:?}: {later:?}");
+    }
+}
+
+/// The Escape that closed the box, pressed twice or held down, isn't for the
+/// program in the terminal behind it. Any other key is, and the next Escape.
+#[test]
+fn an_escape_that_closed_the_box_reaches_no_terminal_pressed_again() {
+    let (mut app, card, _directory) = in_a_terminal();
+    add_project(&mut app, "acme-api", API);
+    let terminal = app.card_keyboard_focus(card);
+    let mut window = Window::new(&mut app);
+    window.focus(&terminal);
+    press(&mut window, [shortcut(), named(Named::Escape)]);
+    assert!(!window.app.quick_chat.is_shown());
+    assert_eq!(window.focused(), Some(terminal));
+    for repeat in [true, false] {
+        let escape = KeyPress::named(Named::Escape).repeat(repeat).event();
+        let again = asks_for(&mut window, escape);
+        assert!(again.contains(&"RequestKeyIgnored"), "{repeat}: {again:?}");
+    }
+
+    for key in [typed('x'), named(Named::Escape)] {
+        let taken = asks_for(&mut window, key.clone());
+        assert!(!taken.contains(&"RequestKeyIgnored"), "{key:?}: {taken:?}");
+    }
+}
+
 #[test]
 fn the_keyboard_returns_to_the_editor_it_came_from() {
     let (mut app, card) = editing_repository_app();
@@ -218,7 +282,10 @@ fn escape_keeps_the_message_for_the_next_time() {
     let target = shown(window.app).target;
     window.update(Message::ChatUi(Action::ChooseProject(target, api)));
     assert_eq!(text(window.app), "Fix the checkout");
+    // The Escape is a press of its own, not the one that chose, again.
+    shown(window.app).composer_rests.set(None);
     press(&mut window, [named(Named::Escape)]);
+    assert!(!window.app.quick_chat.is_shown());
 
     press(&mut window, [shortcut()]);
     assert_eq!(text(window.app), "Fix the checkout");
@@ -238,6 +305,63 @@ fn escape_keeps_the_message_for_the_next_time() {
     next.restore_quick_chat(&mut unsent);
     drop(next.open_quick_chat());
     assert_eq!(text(&next), "Fix the checkout");
+}
+
+/// A clicked desktop notification opens its chat, whatever small thing is open
+/// over the window, and takes nothing the person wrote.
+#[test]
+fn a_clicked_notification_opens_its_chat_in_the_boxs_place() {
+    use crate::app::chrome_ui;
+    let clicked = |app: &Cagents, card| {
+        let session = crate::app::notification_ui::card_session(app.card_state(card).unwrap());
+        Message::NotificationUi(crate::app::notification_ui::Action::Activated(
+            crate::notifications::Target::Session(session.unwrap()),
+        ))
+    };
+    let (mut app, _, other) = in_a_chat();
+    let card = draft_chat_in(&mut app, Provider::Claude, Path::new(API));
+    drop(app.workspace.resize_viewport(1600.0));
+    let origin = app.card_keyboard_focus(card);
+    let mut window = Window::new(&mut app);
+    window.focus(&origin);
+    press(&mut window, [shortcut()]);
+    write(&mut window, "Fix the checkout");
+    let click = clicked(window.app, other);
+    window.update(click);
+    assert!(!window.app.quick_chat.is_shown());
+    assert_eq!(window.app.workspace.focused(), Some(other));
+    assert_ne!(window.focused(), Some(origin), "the keyboard went along");
+
+    // Its own chat is in front already, so only the box closes.
+    let origin = window.app.card_keyboard_focus(other);
+    window.focus(&origin);
+    press(&mut window, [shortcut()]);
+    assert_eq!(text(window.app), "Fix the checkout");
+    let click = clicked(window.app, other);
+    window.update(click);
+    assert!(!window.app.quick_chat.is_shown());
+    assert_eq!(window.focused(), Some(origin));
+
+    // A menu makes way as well.
+    drop(window.app.update_chrome(chrome_ui::Action::ToggleNewTab));
+    assert!(window.app.chrome_ui.is_open());
+    let click = clicked(window.app, card);
+    window.update(click);
+    assert!(!window.app.chrome_ui.is_open());
+    assert_eq!(window.app.workspace.focused(), Some(card));
+
+    // A rename is something being written: the chat waits, and the click is
+    // answered.
+    drop(window.app.update_chrome(chrome_ui::Action::Rename(card)));
+    assert!(window.app.chrome_ui.is_renaming());
+    let click = clicked(window.app, other);
+    window.update(click);
+    assert!(window.app.chrome_ui.is_renaming());
+    assert_eq!(window.app.workspace.focused(), Some(card));
+    assert_eq!(
+        window.app.notices.recent().next().unwrap().notice.message,
+        "Finish what is open in this window, and what you clicked opens."
+    );
 }
 
 #[test]
@@ -792,4 +916,422 @@ fn a_chat_whose_start_failed_comes_back_to_the_box() {
         None => runtime.composer.text(),
     };
     assert_eq!(sent.trim_end(), "[Image 1]\nFix the checkout");
+}
+
+/// Every enabled keyboard focus stop in `element`, in traversal order:
+/// its total count (matching `focus_next` / `focus_previous`) and the IDs of
+/// its named stops.
+fn focus_stops(element: Element<'_, Message>) -> (usize, Vec<widget::Id>) {
+    use iced::advanced::widget::{Operation, operation};
+    use iced::runtime::user_interface::{Cache, UserInterface};
+
+    #[derive(Default)]
+    struct Stops {
+        total: usize,
+        ids: Vec<widget::Id>,
+    }
+    impl Operation for Stops {
+        fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+            operate(self);
+        }
+        fn focusable(
+            &mut self,
+            id: Option<&widget::Id>,
+            _bounds: iced::Rectangle,
+            state: &mut dyn operation::Focusable,
+        ) {
+            if state.is_focus_stop() || state.is_focused() {
+                self.total += 1;
+                if let Some(id) = id {
+                    self.ids.push(id.clone());
+                }
+            }
+        }
+    }
+
+    let mut renderer = crate::app::tests::headless_renderer();
+    let mut ui = UserInterface::build(
+        element,
+        iced::Size::new(1600.0, 1200.0),
+        Cache::default(),
+        &mut renderer,
+    );
+    let mut stops = Stops::default();
+    ui.operate(&renderer, &mut stops);
+    (stops.total, stops.ids)
+}
+
+/// Every currently focused widget in `window` (including overlays), so tests
+/// catch dual focus as well as where focus landed.
+fn all_focused(window: &mut Window<'_>) -> Vec<Option<widget::Id>> {
+    use iced::advanced::widget::{Operation, operation};
+
+    struct Focused(Arc<std::sync::Mutex<Vec<Option<widget::Id>>>>);
+    impl Operation for Focused {
+        fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+            operate(self);
+        }
+        fn focusable(
+            &mut self,
+            id: Option<&widget::Id>,
+            _bounds: iced::Rectangle,
+            state: &mut dyn operation::Focusable,
+        ) {
+            if state.is_focused() {
+                self.0.lock().unwrap().push(id.cloned());
+            }
+        }
+    }
+
+    let found: Arc<std::sync::Mutex<Vec<Option<widget::Id>>>> = Arc::default();
+    window.run(iced::advanced::widget::operate::<()>(Focused(found.clone())).discard());
+    found.lock().unwrap().clone()
+}
+
+fn tab(shift: bool) -> keyboard::Event {
+    KeyPress::named(Named::Tab)
+        .code(keyboard::key::Code::Tab)
+        .shift(shift)
+        .event()
+}
+
+/// Simulates a real Tab / Shift+Tab press through the full window, including
+/// libcosmic's `keyboard_nav` subscription (`focus_next` / `focus_previous` +
+/// `on_focus_step`) when the event is uncaptured and `core.keyboard_nav()` is
+/// enabled, followed by `Message::KeyEvent`.
+fn press_tab(window: &mut Window<'_>, shift: bool) -> (Vec<Message>, bool) {
+    let (messages, heard) = window.deliver_event(tab(shift));
+    let captured = matches!(heard, Message::KeyEvent { captured: true, .. });
+    for message in &messages {
+        window.update(message.clone());
+    }
+    if !captured && window.app.core.keyboard_nav() {
+        let step: Task<Message> = if shift {
+            iced::widget::operation::focus_previous::<Message>()
+        } else {
+            iced::widget::operation::focus_next::<Message>()
+        }
+        .map(cosmic::Action::App);
+        let reveal = cosmic::Application::on_focus_step(window.app);
+        window.run(step.chain(reveal));
+    }
+    window.update(heard);
+    (messages, captured)
+}
+
+/// Tab past the box's last control wraps to its first, and Shift+Tab before
+/// its first wraps to its last, without reaching the background chat or
+/// sidebar Settings. Composer Tab completion still claims Tab first, and
+/// closing still returns focus to the control behind the box.
+#[test]
+fn tab_wraps_inside_the_box_and_never_reaches_the_window_behind_it() {
+    let (mut app, _, background_card) = in_a_chat();
+    app.core.set_keyboard_nav(true);
+    let background_composer = app.card_keyboard_focus(background_card);
+    let settings = widget::Id::new("sidebar.settings");
+    let (_, before_stops) = focus_stops(cosmic::Application::view(&app));
+    assert!(
+        before_stops.contains(&settings) && before_stops.contains(&background_composer),
+        "Settings and the background chat are in the window before the box opens"
+    );
+
+    let mut window = Window::new(&mut app);
+    window.focus(&background_composer);
+    press(&mut window, [shortcut()]);
+    assert!(window.app.quick_chat.holds_keyboard());
+    assert_eq!(all_focused(&mut window), [Some(composer(window.app))]);
+
+    let (box_total, box_stops) =
+        focus_stops(window.app.quick_chat_surface().expect("the box is open"));
+    let (window_total, window_stops) = focus_stops(cosmic::Application::view(window.app));
+    assert_eq!(
+        (window_total, &window_stops),
+        (box_total, &box_stops),
+        "window traversal exposes only the box's controls while it holds the keyboard"
+    );
+    assert!(!window_stops.contains(&settings));
+    assert!(!window_stops.contains(&background_composer));
+    let (first, last) = match box_stops.as_slice() {
+        [first, .., last] => (first.clone(), last.clone()),
+        ids => panic!("the box has at least two focus stops: {ids:?}"),
+    };
+
+    // Tab from the last control wraps to the first via real keyboard_nav
+    // traversal, with no dual focus and no escape to Settings or the pane.
+    window.focus(&last);
+    let (_, captured) = press_tab(&mut window, false);
+    assert!(!captured);
+    assert_eq!(
+        all_focused(&mut window),
+        [Some(first.clone())],
+        "Tab past the last control wraps to the first"
+    );
+
+    // Shift+Tab from the first control wraps back to the last.
+    let (_, captured) = press_tab(&mut window, true);
+    assert!(!captured);
+    assert_eq!(
+        all_focused(&mut window),
+        [Some(last)],
+        "Shift+Tab before the first control wraps to the last"
+    );
+
+    // Walking a full forward lap stays strictly inside the box's own stops.
+    for expected in &box_stops {
+        let (_, captured) = press_tab(&mut window, false);
+        assert!(!captured);
+        let focused = all_focused(&mut window);
+        assert_eq!(focused, [Some(expected.clone())]);
+        assert_ne!(focused[0].as_ref(), Some(&settings));
+        assert_ne!(focused[0].as_ref(), Some(&background_composer));
+    }
+
+    // Composer Tab completion still claims Tab ahead of keyboard_nav when a
+    // completion list is open.
+    let box_card = shown(window.app).target.card;
+    Arc::make_mut(&mut chat_runtime_mut(window.app, box_card).snapshot).commands =
+        vec![chat::SlashCommand {
+            name: "/review".into(),
+            description: "Review changes".into(),
+        }];
+    let box_composer = composer(window.app);
+    window.focus(&box_composer);
+    write(&mut window, "/rev");
+    assert!(shown(window.app).completion().is_some());
+    let (messages, captured) = press_tab(&mut window, false);
+    assert!(captured, "composer completion captures Tab");
+    assert!(
+        messages
+            .iter()
+            .any(|message| matches!(message, Message::ChatUi(Action::Complete(..)))),
+        "composer completion publishes Complete"
+    );
+    assert_eq!(text(window.app), "/review");
+    assert_eq!(
+        all_focused(&mut window),
+        [Some(box_composer)],
+        "completion leaves focus in the composer"
+    );
+
+    // Closing the box still restores focus to the control behind it, proving
+    // Keyboard::Asking read CameFrom before exclusivity activated.
+    press(&mut window, [named(Named::Escape)]);
+    assert!(!window.app.quick_chat.is_shown());
+    assert_eq!(all_focused(&mut window), [Some(background_composer)]);
+}
+
+/// Keyboard-opened and click-opened Account, Project (`scope_picker`) and
+/// Permissions pickers inside the box keep Tab traversal inside the box and
+/// its open picker, with zero dual focus and zero escape to background controls.
+#[test]
+fn tab_walks_keyboard_and_click_opened_pickers_inside_the_box() {
+    let (mut app, _, background_card) = in_a_chat_with(Provider::Codex);
+    let _ = app.account_ui.add_managed_fixture(Provider::Codex, 22);
+    app.core.set_keyboard_nav(true);
+    let background_composer = app.card_keyboard_focus(background_card);
+    let settings = widget::Id::new("sidebar.settings");
+    let mut window = Window::new(&mut app);
+    press(&mut window, [shortcut()]);
+    let box_card = shown(window.app).target.card;
+    let box_composer = composer(window.app);
+
+    // 1. Keyboard-opened account picker: chat_picker_owns_keyboard() == true,
+    // core.keyboard_nav() == false, and chat_picker_key steps through the ring.
+    let account_opener = card_control_id(box_card, ACCOUNT_PICKER_CONTROL);
+    window.focus(&account_opener);
+    press(&mut window, [named(Named::Enter)]);
+    assert!(shown(window.app).account_picker);
+    assert!(window.app.chat_picker_owns_keyboard());
+    assert!(!window.app.core.keyboard_nav());
+    let first_choice = card_control_id(box_card, "chat-account-choice-0");
+    let second_choice = card_control_id(box_card, "chat-account-choice-1");
+    assert_eq!(all_focused(&mut window), [Some(first_choice.clone())]);
+
+    let (_, captured) = press_tab(&mut window, false);
+    assert!(!captured);
+    assert_eq!(
+        all_focused(&mut window),
+        [Some(second_choice)],
+        "Tab advances through the keyboard-opened account picker"
+    );
+
+    let (_, captured) = press_tab(&mut window, true);
+    assert!(!captured);
+    assert_eq!(
+        all_focused(&mut window),
+        [Some(first_choice.clone())],
+        "Shift+Tab steps back through the keyboard-opened account picker"
+    );
+
+    press(&mut window, [named(Named::Escape)]);
+    assert!(!shown(window.app).account_picker);
+    assert!(!window.app.chat_picker_owns_keyboard());
+    assert!(window.app.core.keyboard_nav());
+    assert_eq!(all_focused(&mut window), [Some(account_opener.clone())]);
+
+    // 2. Click-opened Project, Account (<=3 accounts) and Permissions pickers:
+    // picker_keyboard == false so keyboard_nav stays enabled; Tab walks into
+    // each open picker overlay without dual focus and never escapes to
+    // background controls.
+    let click_cases = [
+        (
+            "project",
+            card_control_id(box_card, new_chat_scope::PROJECT_CONTROL),
+            new_chat_scope::scope_row_control(box_card, 0),
+        ),
+        ("account", account_opener, first_choice),
+        (
+            "permissions",
+            card_control_id(box_card, PERMISSION_PICKER_CONTROL),
+            card_control_id(box_card, "chat-permission-close"),
+        ),
+    ];
+    for (name, opener, overlay_control) in click_cases {
+        window.focus(&box_composer);
+        window.click(&opener);
+        assert!(
+            !window.app.chat_picker_owns_keyboard(),
+            "{name}: click-opened picker leaves picker_keyboard false"
+        );
+        assert!(window.app.core.keyboard_nav());
+        assert_eq!(all_focused(&mut window), [Some(box_composer.clone())]);
+
+        let (total, ring) = focus_stops(cosmic::Application::view(window.app));
+        assert!(
+            ring.contains(&overlay_control),
+            "{name}: open picker overlay control is reachable via traversal"
+        );
+        assert!(!ring.contains(&settings));
+        assert!(!ring.contains(&background_composer));
+
+        let mut reached_overlay = false;
+        for _ in 0..total {
+            let (_, captured) = press_tab(&mut window, false);
+            assert!(!captured, "{name}: Tab uses traversal");
+            let focused = all_focused(&mut window);
+            assert_eq!(focused.len(), 1, "{name}: never creates dual focus");
+            let current = focused[0].as_ref().expect("a named control is focused");
+            assert!(ring.contains(current), "{name}: stays inside box + picker");
+            assert_ne!(current, &settings);
+            assert_ne!(current, &background_composer);
+            reached_overlay |= current == &overlay_control;
+        }
+        assert!(
+            reached_overlay,
+            "{name}: Tab reached the click-opened picker"
+        );
+        assert_eq!(
+            all_focused(&mut window),
+            [Some(box_composer.clone())],
+            "{name}: full lap wraps cleanly back to the composer"
+        );
+
+        press(&mut window, [named(Named::Escape)]);
+        assert!(!window.app.chat_picker_is_open());
+        assert!(window.app.quick_chat.is_shown());
+    }
+}
+
+/// With the Model Picker or `+` Actions Menu open inside the box, Tab and
+/// Shift+Tab walk the open overlay controls and wrap cleanly inside the box
+/// without dual focus and without ever leaking to Settings or panes behind it.
+#[test]
+fn tab_walks_model_picker_and_composer_menu_without_leaving_the_box() {
+    let (mut app, _, background_card) = in_a_chat_with(Provider::Claude);
+    app.core.set_keyboard_nav(true);
+    let background_composer = app.card_keyboard_focus(background_card);
+    let settings = widget::Id::new("sidebar.settings");
+    let mut window = Window::new(&mut app);
+    press(&mut window, [shortcut()]);
+    let box_card = shown(window.app).target.card;
+
+    let (base_total, _) = focus_stops(window.app.quick_chat_surface().expect("the box is open"));
+
+    // 1. Model Picker (`model_picker`): opens with focus in `chat-model-search`.
+    let model_opener = card_control_id(box_card, MODEL_PICKER_CONTROL);
+    window.focus(&model_opener);
+    press(&mut window, [named(Named::Enter)]);
+    assert!(shown(window.app).model_picker.is_some());
+    assert!(!window.app.chat_picker_owns_keyboard());
+    assert!(window.app.core.keyboard_nav());
+    let model_search = card_control_id(box_card, "chat-model-search");
+    assert_eq!(all_focused(&mut window), [Some(model_search.clone())]);
+
+    let (model_total, model_ring) = focus_stops(cosmic::Application::view(window.app));
+    assert!(
+        model_total > base_total && model_ring.contains(&model_search),
+        "model picker overlay controls join traversal"
+    );
+    assert!(!model_ring.contains(&settings));
+    assert!(!model_ring.contains(&background_composer));
+
+    let mut visited_model = Vec::new();
+    for _ in 0..model_total {
+        let (_, captured) = press_tab(&mut window, false);
+        assert!(!captured);
+        let focused = all_focused(&mut window);
+        assert_eq!(focused.len(), 1, "model picker never creates dual focus");
+        let current = focused[0].clone().expect("a named control is focused");
+        assert!(model_ring.contains(&current));
+        assert_ne!(current, settings);
+        assert_ne!(current, background_composer);
+        visited_model.push(current);
+    }
+    assert_eq!(
+        visited_model.last(),
+        Some(&model_search),
+        "full Tab lap wraps back to model search"
+    );
+
+    let (_, captured) = press_tab(&mut window, true);
+    assert!(!captured);
+    let back = all_focused(&mut window);
+    assert_eq!(back.len(), 1);
+    assert!(model_ring.contains(back[0].as_ref().unwrap()));
+
+    press(&mut window, [named(Named::Escape)]);
+    assert!(shown(window.app).model_picker.is_none());
+    assert!(window.app.quick_chat.is_shown());
+
+    // 2. `+` Actions Menu (`composer_actions`): opens with focus in its search.
+    let actions_opener = card_control_id(box_card, "chat-actions");
+    window.focus(&actions_opener);
+    press(&mut window, [named(Named::Enter)]);
+    assert!(shown(window.app).composer_actions);
+    assert!(!window.app.chat_picker_owns_keyboard());
+    assert!(window.app.core.keyboard_nav());
+    let actions_search = card_control_id(box_card, COMPOSER_SEARCH);
+    let attach_row = card_control_id(box_card, ComposerRow::Attach.id());
+    assert_eq!(all_focused(&mut window), [Some(actions_search.clone())]);
+
+    let (menu_total, menu_ring) = focus_stops(cosmic::Application::view(window.app));
+    assert!(menu_ring.contains(&actions_search));
+    assert!(menu_ring.contains(&attach_row));
+    assert!(!menu_ring.contains(&settings));
+    assert!(!menu_ring.contains(&background_composer));
+
+    let mut reached_attach = false;
+    for _ in 0..menu_total {
+        let (_, captured) = press_tab(&mut window, false);
+        assert!(!captured);
+        let focused = all_focused(&mut window);
+        assert_eq!(focused.len(), 1, "actions menu never creates dual focus");
+        let current = focused[0].as_ref().expect("a named control is focused");
+        assert!(menu_ring.contains(current));
+        assert_ne!(current, &settings);
+        assert_ne!(current, &background_composer);
+        reached_attach |= current == &attach_row;
+    }
+    assert!(reached_attach, "Tab walks from search into menu rows");
+    assert_eq!(
+        all_focused(&mut window),
+        [Some(actions_search)],
+        "full Tab lap wraps back to actions search"
+    );
+
+    let (_, captured) = press_tab(&mut window, true);
+    assert!(!captured);
+    let back = all_focused(&mut window);
+    assert_eq!(back.len(), 1);
+    assert!(menu_ring.contains(back[0].as_ref().unwrap()));
 }

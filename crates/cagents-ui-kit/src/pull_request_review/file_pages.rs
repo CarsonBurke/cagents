@@ -1493,7 +1493,7 @@ pub(super) fn reveal_row(id: widget::Id, position: usize, depth: usize) -> iced:
     })
 }
 
-fn reveal_offset(
+pub(super) fn reveal_offset(
     position: usize,
     depth: usize,
     padding: f32,

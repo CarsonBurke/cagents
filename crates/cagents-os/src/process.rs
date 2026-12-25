@@ -1,6 +1,5 @@
 //! Bounded synchronous process execution shared by UI services and daemon workers.
 
-#[cfg(any(feature = "host", feature = "ui", test))]
 pub mod clock;
 pub mod identity;
 mod image;
@@ -1362,7 +1361,9 @@ fn failure_excerpt(mut output: Vec<u8>) -> Vec<u8> {
     output
 }
 
-/// `word` as one shell word.
+/// `word` as one shell word, the same to a POSIX shell and to fish. Inside
+/// single quotes fish reads `\\` and `\'` as escapes and a POSIX shell doesn't,
+/// so backslashes, like the quotes themselves, are escaped between them.
 pub fn shell_quote(word: &str) -> String {
     if !word.is_empty()
         && word
@@ -1371,13 +1372,55 @@ pub fn shell_quote(word: &str) -> String {
     {
         word.to_owned()
     } else {
-        format!("'{}'", word.replace('\'', r"'\''"))
+        let mut quoted = String::with_capacity(word.len() + 2);
+        quoted.push('\'');
+        for character in word.chars() {
+            match character {
+                '\'' => quoted.push_str(r"'\''"),
+                '\\' => quoted.push_str(r"'\\'"),
+                other => quoted.push(other),
+            }
+        }
+        quoted.push('\'');
+        quoted
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_quoted_word_stays_one_word_in_a_posix_shell_and_in_fish() {
+        assert_eq!(shell_quote("src/main.rs"), "src/main.rs");
+        assert_eq!(shell_quote(""), "''");
+        assert_eq!(shell_quote("it's"), r"'it'\''s'");
+        assert_eq!(shell_quote(r"a\'b\"), r"'a'\\''\''b'\\''");
+        for word in [
+            "it's",
+            r"a\'; echo two; echo \'b",
+            r"ends\",
+            "\\",
+            "a\nb\\n",
+            "$HOME `id`",
+        ] {
+            for shell in ["sh", "bash", "fish"] {
+                let script = format!("printf %s {}", shell_quote(word));
+                // Not every computer has fish.
+                let Ok(output) = std::process::Command::new(shell)
+                    .args(["-c", &script])
+                    .output()
+                else {
+                    continue;
+                };
+                assert_eq!(
+                    String::from_utf8_lossy(&output.stdout),
+                    word,
+                    "{shell}: {script}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn a_failed_exit_names_its_status_or_signal_rather_than_an_option() {

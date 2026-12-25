@@ -317,6 +317,7 @@ fn ceditor_checkout_rejects_inflight_same_head_review_identity_changes() {
         entries: Vec::new(),
         discussion_stamp: None,
         merging: None,
+        reader: None,
     };
     let service = RepositoryService::system("git");
     let plan = service
@@ -10084,9 +10085,28 @@ fn closing_with_autosave_saves_and_closes_without_asking() {
     assert!(!app.closed_tabs.is_empty());
 }
 
+/// Handles what `task` says, and returns what that leads to without running
+/// it, as while a save is on its way.
+fn begin(app: &mut Editor, task: Task<Message>) -> Task<Message> {
+    use cosmic::iced::futures::StreamExt;
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let mut next = Vec::new();
+            let mut said = iced::runtime::task::into_stream(task).unwrap();
+            while let Some(action) = said.next().await {
+                if let iced::runtime::Action::Output(cosmic::Action::App(message)) = action {
+                    next.push(app.update(message));
+                }
+            }
+            Task::batch(next)
+        })
+}
+
 #[test]
 fn closing_two_files_of_one_folder_saves_both_without_asking() {
-    use cosmic::iced::futures::StreamExt;
     let (_parent, root, mut app, first) = dirty_tab(true);
     let task = app.add(
         Opened {
@@ -10106,26 +10126,50 @@ fn closing_two_files_of_one_folder_saves_both_without_asking() {
         app.update(Message::CloseTab(first)),
         app.update(Message::CloseTab(second)),
     ]);
-    let saves = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap()
-        .block_on(async {
-            let mut saves = Vec::new();
-            let mut due = iced::runtime::task::into_stream(closes).unwrap();
-            while let Some(action) = due.next().await {
-                if let iced::runtime::Action::Output(cosmic::Action::App(message)) = action {
-                    saves.push(app.update(message));
-                }
-            }
-            saves
-        });
+    let saves = begin(&mut app, closes);
     // The second waits for the first rather than being refused.
     for id in [first, second] {
         assert!(app.tab(id).unwrap().runtime.is_saving());
     }
-    run_tasks(&mut app, Task::batch(saves));
+    run_tasks(&mut app, saves);
     assert_eq!(app.closing, None);
+    assert!(app.tabs.is_empty());
+    for (file, text) in [("a.txt", "typed alpha"), ("b.txt", "typed beta")] {
+        assert_eq!(std::fs::read_to_string(root.join(file)).unwrap(), text);
+    }
+}
+
+/// The window is closed just after two files were edited. The second begins
+/// to save by itself while the first is saved for the close, which goes on
+/// once both have.
+#[test]
+fn a_save_that_begins_while_the_window_closes_does_not_keep_it_open() {
+    let (_parent, root, mut app, first) = dirty_tab(true);
+    let task = app.add(
+        Opened {
+            root: root.clone(),
+            file: Some("b.txt".into()),
+            snapshot: None,
+            language: None,
+            symlinks: Vec::new(),
+        },
+        true,
+    );
+    run_tasks(&mut app, task);
+    let second = app.active.unwrap();
+    paste(&mut app, second, "typed ");
+    let closing = app.update(Message::CloseWindow);
+    let first_save = begin(&mut app, closing);
+    let due = app.save_now(second);
+    let second_save = begin(&mut app, due);
+    for id in [first, second] {
+        assert!(app.tab(id).unwrap().runtime.is_saving());
+    }
+
+    run_tasks(&mut app, first_save);
+    assert!(app.exiting, "it waits for the second");
+    assert_eq!(app.closing, None);
+    run_tasks(&mut app, second_save);
     assert!(app.tabs.is_empty());
     for (file, text) in [("a.txt", "typed alpha"), ("b.txt", "typed beta")] {
         assert_eq!(std::fs::read_to_string(root.join(file)).unwrap(), text);
@@ -10730,7 +10774,8 @@ fn every_failed_session_entry_is_reported() {
 }
 
 /// Copy image in a tab showing a picture copies the pixels the tab decoded,
-/// as PNG, and says so; an encode a later copy superseded copies nothing.
+/// as PNG, and says so once the clipboard has them, or that it doesn't; an
+/// encode a later copy superseded copies nothing.
 #[test]
 fn copy_image_copies_the_pixels_a_tab_shows() {
     let directory = git_fixture();
@@ -10755,11 +10800,26 @@ fn copy_image_copies_the_pixels_a_tab_shows() {
         .into_rgba8();
     assert_eq!(decoded.dimensions(), (3, 2));
     assert!(decoded.pixels().all(|pixel| pixel.0 == [10, 20, 30, 200]));
+    assert_ne!(
+        app.notices_text().as_deref(),
+        Some("Copied image"),
+        "the clipboard hasn't answered"
+    );
+
+    let copy = app.clipboard_copy;
+    drop(app.update(Message::ImageWritten(copy, Ok(()))));
     assert_eq!(app.notices_text().as_deref(), Some("Copied image"));
+    let unfocused = Err(iced::runtime::clipboard::WriteError::Unfocused);
+    drop(app.update(Message::ImageWritten(copy, unfocused)));
+    assert_eq!(
+        app.notices_text().as_deref(),
+        Some("The image wasn't copied because this window lost focus first. Copy it again.")
+    );
 
     drop(app.update(Message::Dismiss));
-    let stale = app.clipboard_copy - 1;
+    let stale = copy - 1;
     drop(app.update(Message::ImageEncoded(stale, Ok(png))));
+    drop(app.update(Message::ImageWritten(stale, Ok(()))));
     assert_eq!(app.notices_text(), None);
 }
 

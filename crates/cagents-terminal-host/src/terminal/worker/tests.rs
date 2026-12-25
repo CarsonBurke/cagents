@@ -5732,6 +5732,70 @@ fn control_c_interrupts_whatever_keyboard_protocol_the_shell_left_behind() {
     }
 }
 
+/// A program that asks the kitty protocol only to tell chords apart reads what
+/// a key types as text, shifted or not. A German keyboard's AltGr, like an
+/// Option that types, reaches the terminal as no modifier.
+#[test]
+fn a_shifted_character_is_text_until_the_program_asks_for_every_key() {
+    let mut terminal = Terminal::new(TerminalOptions {
+        cols: 80,
+        rows: 24,
+        max_scrollback: 100,
+    })
+    .unwrap();
+    let mut encoder = KeyEncoder::new().unwrap();
+    let mut encode = |terminal: &Terminal<'_>, key, text, unshifted, modifiers| {
+        let mut input = key_input(KeyAction::Press, key, text, unshifted);
+        input.modifiers = modifiers;
+        String::from_utf8(encode_key_input(terminal, &mut encoder, input).unwrap()).unwrap()
+    };
+    let character = TerminalKey::Character;
+    let plain = KeyModifiers::default();
+    let shift = KeyModifiers {
+        shift: true,
+        ..plain
+    };
+    for protocol in [&b""[..], b"\x1b[=1u", b"\x1b[=3u", b"\x1b[=5u"] {
+        terminal.vt_write(protocol);
+        for (key, typed, modifiers) in [
+            ('a', "a", plain),
+            ('a', "A", shift),
+            ('1', "!", shift),
+            (' ', " ", shift),
+            ('8', "{", plain),
+            ('ß', "ẞ", shift),
+        ] {
+            assert_eq!(
+                encode(&terminal, character(key), Some(typed), Some(key), modifiers),
+                typed,
+                "{protocol:?}"
+            );
+        }
+    }
+
+    // A chord is still told apart, with Shift in it, and so is a key that
+    // types nothing.
+    terminal.vt_write(b"\x1b[=1u");
+    let control = KeyModifiers {
+        control: true,
+        ..shift
+    };
+    assert_eq!(
+        encode(&terminal, character('a'), Some("A"), Some('a'), control),
+        "\x1b[97;6u"
+    );
+    assert_eq!(
+        encode(&terminal, TerminalKey::Enter, None, None, shift),
+        "\x1b[13;2u"
+    );
+    // Every key, text or not.
+    terminal.vt_write(b"\x1b[=9u");
+    assert_eq!(
+        encode(&terminal, character('1'), Some("!"), Some('1'), shift),
+        "\x1b[49;2u"
+    );
+}
+
 /// Alt is a chord on every device. The window has already taken it off a
 /// character that a Mac's Option typed, which is then text whichever keyboard
 /// protocol the program asked for.

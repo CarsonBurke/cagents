@@ -13,10 +13,7 @@ import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.heading
@@ -153,15 +150,15 @@ internal fun ModelList(
     modifier: Modifier = Modifier,
     below: @Composable () -> Unit = {},
 ) {
-    var query by rememberSaveable { mutableStateOf("") }
-    val items = searchModels(sections, query).flatMap { section ->
+    val query = rememberSaveable(saver = PickerQuery.Saver) { PickerQuery() }
+    val items = searchModels(sections, query.words).flatMap { section ->
         listOfNotNull(section.title?.let { ModelItem.Heading(section) }) + section.options.flatMap { option ->
             listOfNotNull(ModelItem.Choice(option), ModelItem.Efforts(efforts).takeIf { option.selected && efforts.isNotEmpty() })
         }
     }
     Column(modifier) {
         if (sections.sumOf { it.options.size } >= SEARCH_FROM) {
-            PickerSearchField(query, "Search models") { query = it }
+            PickerSearchField(query, "Search models")
             if (items.isEmpty()) SheetHint("No model matches that.")
         }
         // What is above the one chosen stays in view, to say whose it is and that there is more.

@@ -656,7 +656,7 @@ fn repaint_ticks_skip_the_projection_tail() {
 /// UI thread, a few times a second while agents worked.
 #[test]
 fn background_polls_skip_the_projection_tail() {
-    use super::{account_ui, automation_approval};
+    use super::{account_ui, automation_approval, refresh_ui};
     let (mut app, _card, _peer) = fixture();
     reset();
     let durable = Arc::clone(&app.durable);
@@ -674,6 +674,12 @@ fn background_polls_skip_the_projection_tail() {
         drop(app.update(Message::AccountUi(account_ui::Action::OmpRead(
             crate::account::omp::History::Missing,
         ))));
+        drop(
+            app.update(Message::RefreshUi(refresh_ui::Action::RootChecked {
+                project: crate::model::ProjectId::new(),
+                present: false,
+            })),
+        );
     }
     assert_eq!((counts(), CHROME_SYNCS.get()), ((0, 0), 0));
     assert!(Arc::ptr_eq(&durable, &app.durable));
@@ -895,6 +901,7 @@ fn apply_clipboard_effects(effects: Vec<iced::runtime::clipboard::Action>) -> Ve
             Action::WriteIf {
                 contents,
                 is_current,
+                ..
             } => is_current().then_some(contents),
             _ => None,
         })

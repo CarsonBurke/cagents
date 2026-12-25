@@ -626,13 +626,10 @@ fn begin_chat(chat: &ClientHandle) {
     chat.send(prompt("Begin the original conversation"))
         .unwrap();
     wait_for_chat(chat, "fixture approval", |snapshot| {
-        snapshot
-            .requests
-            .iter()
-            .any(|request| request.id == "console-approval")
+        !snapshot.requests.is_empty()
     });
     chat.send(chat::Command::Answer {
-        request_id: "console-approval".into(),
+        request_id: chat.snapshot().requests[0].id.clone(),
         action: "allow".into(),
         answers: Vec::new(),
     })
@@ -1058,7 +1055,8 @@ fn adopted_terminal_and_chat_stay_usable_while_a_managed_workspace_reopens() {
     chat.set_visible(true).unwrap();
     let locked_prompt = prompt("Continue while the workspace is locked");
     let delivery = uuid::Uuid::new_v4();
-    chat.send_once(locked_prompt.clone(), delivery).unwrap();
+    chat.send_from(chat.place(), locked_prompt.clone(), Some(delivery))
+        .unwrap();
     wait_for_reply(&chat, "CONSOLE_RESULT_2");
     assert_eq!(
         managed_chat_authority(&lock, agent.id, original.id),
@@ -1115,7 +1113,8 @@ fn adopted_terminal_and_chat_stay_usable_while_a_managed_workspace_reopens() {
     terminal_exchange(&mut client, terminal, "after unlock");
     // A prompt can be retried after reconnection. Its original acceptance
     // must survive the transition from the locked workspace to its writer.
-    chat.send_once(locked_prompt, delivery).unwrap();
+    chat.send_from(chat.place(), locked_prompt, Some(delivery))
+        .unwrap();
     chat.send(prompt("Continue after the workspace reopens"))
         .unwrap();
     wait_for_reply(&chat, "CONSOLE_RESULT_3");

@@ -290,6 +290,7 @@ impl Change for Desk {
                 failure.stderr = said.into();
                 RepositoryReply::PullRequestCreated(Ok(PullRequestCreationOutcome::NotCreated {
                     failure,
+                    existing: None,
                 }))
             }
             RepositoryRequest::CreatePullRequest { request, .. } => {

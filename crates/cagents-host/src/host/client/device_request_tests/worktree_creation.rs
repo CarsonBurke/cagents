@@ -317,6 +317,23 @@ fn the_dialog_reads_and_trusts_the_devices_own_setup() {
             }),
             Reply::Trusted
         );
+        assert!(project(window).trusted);
+        for revoked in [true, false] {
+            assert_eq!(
+                window.ask(&Request::Untrust {
+                    primary: setup.primary.clone(),
+                }),
+                Reply::Untrusted { revoked }
+            );
+            assert!(!project(window).trusted);
+        }
+        assert_eq!(
+            window.ask(&Request::Trust {
+                primary: setup.primary.clone(),
+                plan: setup.plan.clone(),
+            }),
+            Reply::Trusted
+        );
         let trusted = project(window);
         assert!(trusted.trusted);
 

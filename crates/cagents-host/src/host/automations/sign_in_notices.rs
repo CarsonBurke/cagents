@@ -135,6 +135,10 @@ impl Transfer {
                 .forget_wait_notice(untold.automation)?;
             self.over.retain(|over| *over != previous);
         }
+        registry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .telling_of_wait(&untold)?;
         let receipt = notifications.record_committed(event(&untold, &name))?;
         self.sent = Some((untold, receipt));
         Ok(Some(RECEIPT_POLL))

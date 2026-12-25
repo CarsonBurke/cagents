@@ -22,20 +22,42 @@ pub(super) fn read(
         return Err("Refreshing usage requires one explicit --account".into());
     }
     let (_, caller_id) = caller(host, authority)?;
-    let registry = Store::installation()
-        .ok_or("Account registry is unavailable")?
-        .load()
-        .map_err(|e| e.to_string())?;
+    let store = Store::installation().ok_or("Account registry is unavailable")?;
+    let homes = Homes::installation();
+    let cache = Cache::installation();
+    let now = crate::chat::now_ms().unwrap_or_default();
+    read_from(
+        host,
+        caller_id,
+        query,
+        archived,
+        &store,
+        homes.as_ref(),
+        cache,
+        now,
+    )
+}
+
+fn read_from(
+    host: &SharedHost,
+    caller_id: Option<crate::model::TerminalId>,
+    query: Query,
+    archived: bool,
+    store: &Store,
+    homes: Option<&Homes>,
+    cache: Option<Cache>,
+    now: u64,
+) -> Result<Report, String> {
+    let registry = store.load().map_err(|e| e.to_string())?;
     if registry.is_newer() {
         return Err("Account registry needs a newer cagents version".into());
     }
-    let homes = Homes::installation();
     let mut configured = if archived {
-        registry.all_accounts(homes.as_ref())
+        registry.all_accounts(homes)
     } else {
-        registry.accounts(homes.as_ref())
+        registry.accounts(homes)
     };
-    let all = Candidates::new(registry.all_accounts(homes.as_ref()));
+    let all = Candidates::new(registry.all_accounts(homes));
     enum Resident {
         Chat(crate::agent::Provider, crate::chat::runtime::Handle),
         Terminal(crate::terminal::TerminalHandle),
@@ -87,12 +109,14 @@ pub(super) fn read(
             usage,
         )
     });
-    let now = crate::chat::now_ms().unwrap_or_default();
-    let cache = Cache::installation();
-    let cached = cache
+    let mut cached = cache
         .as_ref()
         .map(|cache| cache.load(now))
         .unwrap_or_default();
+    host.reported_limits()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .apply_entries(all.accounts(), &mut cached, now);
     let mut diagnostics = Vec::new();
     let mut brokered = std::collections::BTreeMap::new();
     if query
@@ -201,6 +225,7 @@ pub(super) fn read(
                     runtime.block_on(probe::run_with_standard_deadline(
                         account.clone(),
                         cache.clone(),
+                        false,
                     ))
                 } else {
                     runtime.block_on(probe::run(account.clone(), cache.clone(), true))
@@ -209,15 +234,28 @@ pub(super) fn read(
             match outcome {
                 probe::Outcome::Answered {
                     identity, snapshot, ..
-                } => apply(
-                    &mut info,
-                    Entry {
+                } => {
+                    let after = crate::chat::now_ms().unwrap_or(now);
+                    let entry = Entry {
                         identity,
                         inventory_observed_at: Some(snapshot.observed_at),
                         snapshot: *snapshot,
-                    },
-                    crate::chat::now_ms().unwrap_or(now),
-                ),
+                    };
+                    let entry = if let Some(key) = account.cache_key() {
+                        let mut refreshed =
+                            std::collections::BTreeMap::from([(key.clone(), entry)]);
+                        host.reported_limits()
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .apply_entries(std::slice::from_ref(&account), &mut refreshed, after);
+                        refreshed.remove(&key)
+                    } else {
+                        Some(entry)
+                    };
+                    if let Some(entry) = entry {
+                        apply(&mut info, entry, after);
+                    }
+                }
                 probe::Outcome::Failed(failure) => {
                     info.detail = Some(format!(
                         "Refresh failed; retained cached observation: {}",
@@ -235,7 +273,11 @@ pub(super) fn read(
         accounts.push(info);
     }
     Ok(Report {
-        sampled_at: crate::chat::now_ms().unwrap_or(now),
+        sampled_at: if runtime.is_some() {
+            crate::chat::now_ms().unwrap_or(now)
+        } else {
+            now
+        },
         caller,
         accounts,
         diagnostics,
@@ -356,15 +398,30 @@ pub(super) struct Accounts {
 impl Accounts {
     /// `None` when the installation has no readable account registry, as a
     /// listing then names no accounts rather than failing.
-    pub(super) fn load(now: u64) -> Option<Self> {
-        let registry = Store::installation()?.load().ok()?;
+    pub(super) fn load(host: &SharedHost, now: u64) -> Option<Self> {
+        let store = Store::installation()?;
+        let homes = Homes::installation();
+        let cache = Cache::installation();
+        Self::load_from(host, &store, homes.as_ref(), cache.as_ref(), now)
+    }
+
+    fn load_from(
+        host: &SharedHost,
+        store: &Store,
+        homes: Option<&Homes>,
+        cache: Option<&Cache>,
+        now: u64,
+    ) -> Option<Self> {
+        let registry = store.load().ok()?;
         if registry.is_newer() {
             return None;
         }
-        let all = Candidates::new(registry.all_accounts(Homes::installation().as_ref()));
-        let cached = Cache::installation()
-            .map(|cache| cache.load(now))
-            .unwrap_or_default();
+        let all = Candidates::new(registry.all_accounts(homes));
+        let mut cached = cache.map(|cache| cache.load(now)).unwrap_or_default();
+        host.reported_limits()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .apply_entries(all.accounts(), &mut cached, now);
         Some(Self {
             registry,
             all,
@@ -380,6 +437,10 @@ impl Accounts {
         handle: &crate::chat::runtime::Handle,
     ) -> Option<SessionAccount> {
         let account = self.all.select_running(provider, handle)?;
+        Some(self.session_account(&account))
+    }
+
+    fn session_account(&self, account: &Account) -> SessionAccount {
         let entry = account.cache_key().and_then(|key| self.cached.get(&key));
         let usage = entry.map(|entry| &entry.snapshot);
         let remaining = usage.map_or_else(Vec::new, |usage| RemainingWindow::of(usage, self.now));
@@ -388,7 +449,7 @@ impl Accounts {
         let named = |name: &String| !name.trim().is_empty();
         let label = self
             .registry
-            .label(&account)
+            .label(account)
             .map(str::to_owned)
             .filter(named)
             .or_else(|| {
@@ -398,18 +459,15 @@ impl Accounts {
                     .filter(named)
             })
             .or_else(|| entry?.identity.as_ref()?.email.clone().filter(named));
-        Some(SessionAccount {
+        SessionAccount {
             id: account.id(),
             label,
             status: usage.map(|usage| usage.status),
-            stale: RemainingWindow::stale(
-                usage.and_then(|usage| self.now.checked_sub(usage.observed_at)),
-                &remaining,
-            ),
+            stale: usage.is_none_or(|usage| RemainingWindow::stale(usage, &remaining, self.now)),
             remaining,
             observed_at: usage.map(|usage| usage.observed_at),
             ordinary_usage_allowed: usage.and_then(|usage| usage.ordinary_usage_allowed),
-        })
+        }
     }
 }
 
@@ -750,5 +808,387 @@ mod tests {
         drop(reservation);
         with_refresh_admission(&host, &account, || invoked.set(invoked.get() + 1)).unwrap();
         assert_eq!(invoked.get(), 2);
+    }
+
+    #[test]
+    fn active_daemon_limit_refusal_overrides_cached_ok_probe_until_reset() {
+        use crate::account::{UsageSnapshot, UsageSource, UsageStatus, UsageWindow, WindowKind};
+        let root = tempfile::tempdir().unwrap();
+        let homes = Homes::at(root.path().join("homes"));
+        let store = Store::at(root.path().join("registry"));
+        let cache = Cache::at(root.path().join("cache"));
+        let home = root.path().join("claude-home");
+        std::fs::create_dir(&home).unwrap();
+        let key = uuid::Uuid::new_v4();
+        let now = crate::chat::now_ms().unwrap();
+        let now_secs = (now / 1_000) as i64;
+        let resets_at_secs = now_secs + 3_600;
+        let resets_at_ms = (resets_at_secs as u64) * 1_000;
+        let probe_at = now - 600_000;
+        let refusal_at = now - 60_000;
+        store
+            .update(|registry| {
+                registry.link(Provider::Claude, key, home.clone(), None, Some(&homes), now)
+            })
+            .unwrap()
+            .1
+            .unwrap();
+        let account = Account::linked(Provider::Claude, key, home);
+        let mut snapshot = UsageSnapshot::state(UsageStatus::Ok, "", probe_at);
+        snapshot.detail = None;
+        snapshot.windows = vec![
+            UsageWindow {
+                key: "session".into(),
+                kind: WindowKind::Session,
+                label: "Session".into(),
+                used: 0.18,
+                resets_at: Some(resets_at_secs),
+                span_secs: Some(5 * 3_600),
+                binding: false,
+            },
+            UsageWindow {
+                key: "weekly_all".into(),
+                kind: WindowKind::Weekly,
+                label: "Weekly".into(),
+                used: 0.41,
+                resets_at: Some(now_secs + 3 * 86_400),
+                span_secs: Some(7 * 86_400),
+                binding: true,
+            },
+        ];
+        cache
+            .store_account(
+                &account,
+                Entry {
+                    identity: None,
+                    snapshot,
+                    inventory_observed_at: Some(probe_at),
+                },
+            )
+            .unwrap();
+
+        let host = crate::host::AccountReservation::test_host();
+        host.reported_limits().lock().unwrap().report(
+            Provider::Claude,
+            &account.id(),
+            "Claude session limit reached",
+            refusal_at,
+            Some(resets_at_ms),
+            || None,
+        );
+
+        let query = Query {
+            provider: Some(Provider::Claude),
+            account: Some(account.id()),
+            refresh: false,
+        };
+        let report = read_from(
+            &host,
+            None,
+            query.clone(),
+            false,
+            &store,
+            Some(&homes),
+            Some(cache.clone()),
+            now,
+        )
+        .unwrap();
+        assert_eq!(report.accounts.len(), 1);
+        let info = &report.accounts[0];
+        let usage = info.usage.as_ref().unwrap();
+        assert_eq!(usage.status, UsageStatus::Limited);
+        assert_eq!(usage.source, UsageSource::Live);
+        assert_eq!(info.standing(), Some(UsageStatus::Limited));
+        assert!(!info.stale);
+        let tightest = info.tightest().unwrap();
+        assert_eq!(tightest.window.kind, WindowKind::Session);
+        assert_eq!(tightest.remaining_fraction, 0.0);
+        assert_eq!(tightest.window.resets_at, Some(resets_at_secs));
+
+        let loaded = Accounts::load_from(&host, &store, Some(&homes), Some(&cache), now).unwrap();
+        let session = loaded.session_account(&account);
+        assert_eq!(session.status, Some(UsageStatus::Limited));
+        assert_eq!(session.standing(), Some(UsageStatus::Limited));
+        assert!(!session.stale);
+        let session_tightest = session.tightest().unwrap();
+        assert_eq!(session_tightest.window.kind, WindowKind::Session);
+        assert_eq!(session_tightest.remaining_fraction, 0.0);
+        assert_eq!(session_tightest.window.resets_at, Some(resets_at_secs));
+
+        // Once `now >= resets_at`, the expired refusal no longer overrides the
+        // cached status.
+        let after = read_from(
+            &host,
+            None,
+            query,
+            false,
+            &store,
+            Some(&homes),
+            Some(cache.clone()),
+            resets_at_ms,
+        )
+        .unwrap();
+        let after_info = &after.accounts[0];
+        assert_eq!(after_info.usage.as_ref().unwrap().status, UsageStatus::Ok);
+        assert_eq!(after_info.standing(), Some(UsageStatus::Ok));
+        let after_tightest = after_info.tightest().unwrap();
+        assert_eq!(after_tightest.window.kind, WindowKind::Weekly);
+        assert_eq!(crate::account::percent_left(after_tightest.window.used), 59);
+
+        let after_loaded =
+            Accounts::load_from(&host, &store, Some(&homes), Some(&cache), resets_at_ms).unwrap();
+        let after_session = after_loaded.session_account(&account);
+        assert_eq!(after_session.status, Some(UsageStatus::Ok));
+        assert_eq!(after_session.standing(), Some(UsageStatus::Ok));
+        let after_session_tightest = after_session.tightest().unwrap();
+        assert_eq!(after_session_tightest.window.kind, WindowKind::Weekly);
+        assert_eq!(
+            crate::account::percent_left(after_session_tightest.window.used),
+            59
+        );
+    }
+
+    #[test]
+    fn undated_refusal_reports_limited_and_fresher_probe_clears_it() {
+        use crate::account::{UsageSnapshot, UsageStatus, UsageWindow, WindowKind};
+        let root = tempfile::tempdir().unwrap();
+        let homes = Homes::at(root.path().join("homes"));
+        let store = Store::at(root.path().join("registry"));
+        let cache = Cache::at(root.path().join("cache"));
+        let home = root.path().join("claude-home");
+        std::fs::create_dir(&home).unwrap();
+        let key = uuid::Uuid::new_v4();
+        let now = crate::chat::now_ms().unwrap();
+        let now_secs = (now / 1_000) as i64;
+        let probe_at = now - 600_000;
+        let refusal_at = now - 60_000;
+        store
+            .update(|registry| {
+                registry.link(Provider::Claude, key, home.clone(), None, Some(&homes), now)
+            })
+            .unwrap()
+            .1
+            .unwrap();
+        let account = Account::linked(Provider::Claude, key, home);
+        let probe = |observed_at, session_used| {
+            let mut snapshot = UsageSnapshot::state(UsageStatus::Ok, "", observed_at);
+            snapshot.detail = None;
+            snapshot.windows = vec![
+                UsageWindow {
+                    key: "session".into(),
+                    kind: WindowKind::Session,
+                    label: "Session".into(),
+                    used: session_used,
+                    resets_at: Some(now_secs + 3_600),
+                    span_secs: Some(5 * 3_600),
+                    binding: false,
+                },
+                UsageWindow {
+                    key: "weekly_all".into(),
+                    kind: WindowKind::Weekly,
+                    label: "Weekly".into(),
+                    used: 0.41,
+                    resets_at: Some(now_secs + 3 * 86_400),
+                    span_secs: Some(7 * 86_400),
+                    binding: true,
+                },
+            ];
+            Entry {
+                identity: None,
+                snapshot,
+                inventory_observed_at: Some(observed_at),
+            }
+        };
+        cache
+            .store_account(&account, probe(probe_at, 0.18))
+            .unwrap();
+
+        let host = crate::host::AccountReservation::test_host();
+        host.reported_limits().lock().unwrap().report(
+            Provider::Claude,
+            &account.id(),
+            "Claude usage limit reached",
+            refusal_at,
+            None,
+            || None,
+        );
+
+        let query = Query {
+            provider: Some(Provider::Claude),
+            account: Some(account.id()),
+            refresh: false,
+        };
+        let report = read_from(
+            &host,
+            None,
+            query.clone(),
+            false,
+            &store,
+            Some(&homes),
+            Some(cache.clone()),
+            now,
+        )
+        .unwrap();
+        let info = &report.accounts[0];
+        assert_eq!(info.usage.as_ref().unwrap().status, UsageStatus::Limited);
+        assert_eq!(info.standing(), Some(UsageStatus::Limited));
+        assert_eq!(
+            info.tightest(),
+            None,
+            "an account refused while its figures showed some left reads as limited"
+        );
+
+        let loaded = Accounts::load_from(&host, &store, Some(&homes), Some(&cache), now).unwrap();
+        let session = loaded.session_account(&account);
+        assert_eq!(session.status, Some(UsageStatus::Limited));
+        assert_eq!(session.standing(), Some(UsageStatus::Limited));
+        assert_eq!(session.tightest(), None);
+
+        // A fresher probe taken after the refusal clears the overlaid limit.
+        cache
+            .store_account(&account, probe(refusal_at + 10_000, 0.10))
+            .unwrap();
+        let refreshed = read_from(
+            &host,
+            None,
+            query,
+            false,
+            &store,
+            Some(&homes),
+            Some(cache.clone()),
+            now,
+        )
+        .unwrap();
+        let refreshed_info = &refreshed.accounts[0];
+        assert_eq!(
+            refreshed_info.usage.as_ref().unwrap().status,
+            UsageStatus::Ok
+        );
+        assert_eq!(refreshed_info.standing(), Some(UsageStatus::Ok));
+        assert_eq!(
+            refreshed_info.tightest().unwrap().window.kind,
+            WindowKind::Weekly
+        );
+
+        let refreshed_loaded =
+            Accounts::load_from(&host, &store, Some(&homes), Some(&cache), now).unwrap();
+        let refreshed_session = refreshed_loaded.session_account(&account);
+        assert_eq!(refreshed_session.status, Some(UsageStatus::Ok));
+        assert_eq!(refreshed_session.standing(), Some(UsageStatus::Ok));
+        assert_eq!(
+            refreshed_session.tightest().unwrap().window.kind,
+            WindowKind::Weekly
+        );
+    }
+
+    #[test]
+    fn codex_refusal_clears_stale_partial_observations_in_account_info_and_sessions() {
+        use crate::account::{
+            LiveReport, UsageStatus, WindowKind, codex, schedule::DISPLAY_STALE_AFTER,
+        };
+        let root = tempfile::tempdir().unwrap();
+        let homes = Homes::at(root.path().join("homes"));
+        let store = Store::at(root.path().join("registry"));
+        let cache = Cache::at(root.path().join("cache"));
+        let home = root.path().join("codex-home");
+        std::fs::create_dir(&home).unwrap();
+        let key = uuid::Uuid::new_v4();
+        let now = crate::chat::now_ms().unwrap();
+        let now_secs = (now / 1_000) as i64;
+        let resets_at_secs = now_secs + 3_600;
+        let resets_at_ms = (resets_at_secs as u64) * 1_000;
+        let probe_at = now - 2 * DISPLAY_STALE_AFTER;
+        let partial_at = probe_at + 60_000;
+        let refusal_at = now - 60_000;
+        store
+            .update(|registry| {
+                registry.link(Provider::Codex, key, home.clone(), None, Some(&homes), now)
+            })
+            .unwrap()
+            .1
+            .unwrap();
+        let account = Account::linked(Provider::Codex, key, home);
+        let mut snapshot = codex::parse_rate_limits(
+            &serde_json::json!({
+                "ordinaryUsageAllowed": true,
+                "rateLimits": {
+                    "primary": {
+                        "usedPercent": 20,
+                        "windowDurationMins": 300,
+                        "resetsAt": resets_at_secs,
+                    },
+                    "secondary": {
+                        "usedPercent": 40,
+                        "windowDurationMins": 10_080,
+                        "resetsAt": now_secs + 3 * 86_400,
+                    },
+                }
+            }),
+            probe_at,
+        );
+        let update = codex::parse_update(&serde_json::json!({
+            "rateLimits": {
+                "primary": {
+                    "usedPercent": 25,
+                    "windowDurationMins": 300,
+                    "resetsAt": resets_at_secs,
+                }
+            }
+        }))
+        .unwrap();
+        assert!(LiveReport::CodexLimits(update).apply(&mut snapshot, partial_at, partial_at));
+        cache
+            .store_account(
+                &account,
+                Entry {
+                    identity: None,
+                    snapshot,
+                    inventory_observed_at: Some(probe_at),
+                },
+            )
+            .unwrap();
+
+        let host = crate::host::AccountReservation::test_host();
+        host.reported_limits().lock().unwrap().report(
+            Provider::Codex,
+            &account.id(),
+            "Codex session limit reached",
+            refusal_at,
+            Some(resets_at_ms),
+            || None,
+        );
+
+        let query = Query {
+            provider: Some(Provider::Codex),
+            account: Some(account.id()),
+            refresh: false,
+        };
+        let report = read_from(
+            &host,
+            None,
+            query,
+            false,
+            &store,
+            Some(&homes),
+            Some(cache.clone()),
+            now,
+        )
+        .unwrap();
+        let info = &report.accounts[0];
+        assert_eq!(info.usage.as_ref().unwrap().status, UsageStatus::Limited);
+        assert_eq!(info.standing(), Some(UsageStatus::Limited));
+        assert!(!info.stale);
+        let tightest = info.tightest().unwrap();
+        assert_eq!(tightest.window.kind, WindowKind::Session);
+        assert_eq!(tightest.window.resets_at, Some(resets_at_secs));
+
+        let loaded = Accounts::load_from(&host, &store, Some(&homes), Some(&cache), now).unwrap();
+        let session = loaded.session_account(&account);
+        assert_eq!(session.status, Some(UsageStatus::Limited));
+        assert_eq!(session.standing(), Some(UsageStatus::Limited));
+        assert!(!session.stale);
+        let session_tightest = session.tightest().unwrap();
+        assert_eq!(session_tightest.window.kind, WindowKind::Session);
+        assert_eq!(session_tightest.window.resets_at, Some(resets_at_secs));
     }
 }

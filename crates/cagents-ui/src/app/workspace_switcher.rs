@@ -167,7 +167,7 @@ fn composite(under: iced::Color, over: iced::Color) -> iced::Color {
 
 /// The panel's background, which the scrolled list and the footer fade into.
 pub(super) fn panel_color(theme: &Theme) -> iced::Color {
-    theme.current_container().component.base.into()
+    design::floating_fill(theme)
 }
 
 /// A row's background: the panel's, under the selected row's accent tint
@@ -264,7 +264,11 @@ impl Cagents {
         direction: crate::workspace::FocusDirection,
         modifiers: keyboard::Modifiers,
     ) -> Task<Message> {
-        if self.workspace_inputs_blocked() || self.focused_repository_is_saving() {
+        if self.workspace_inputs_blocked() {
+            return Task::none();
+        }
+        if self.focused_repository_is_saving() {
+            self.report_command_awaits_save();
             return Task::none();
         }
         let Some(action) = self.next_workspace(direction) else {

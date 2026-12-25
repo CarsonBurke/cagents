@@ -1551,6 +1551,166 @@ fn unsaved_work_arriving_while_sessions_close_fails_the_deletion() {
     assert!(app.editor_holds_unsaved_work(editor));
 }
 
+/// Lists the open panes of `channel` in the registry's view, as sharing them
+/// does.
+fn share_panes(app: &mut Cagents, channel: ChannelId) {
+    use crate::workspace_model::views::{Pane, Scope, View};
+    let row = app
+        .durable
+        .channels
+        .iter()
+        .find(|row| row.id == channel)
+        .unwrap();
+    let panes = row
+        .cards
+        .iter()
+        .filter_map(|card| Pane::from_card(app.card_state(*card)?, Some("/repo".into())))
+        .collect();
+    app.workspace_model.views.push(View {
+        scope: Scope::Channel(channel),
+        revision: 1,
+        panes,
+        retired: Vec::new(),
+        chat_pane_successions: Vec::new(),
+    });
+}
+
+/// The registry lists a pane without what belongs to one window: which
+/// project a file is of there, and where a page is scrolled.
+#[test]
+fn deleting_a_channel_takes_its_open_file_and_scrolled_page() {
+    use crate::repository_widget::RepositoryRuntime;
+    for page in [false, true] {
+        let (mut app, doomed, conversation, pane) = channel_with_an_editor(|card| {
+            RepositoryRuntime::open_fixture(card, "notes.txt", "saved\n").0
+        });
+        if page {
+            app.cards.remove(&pane);
+            app.card_state_mut(pane).unwrap().kind = scrolled_page();
+        }
+        share_panes(&mut app, doomed);
+        drop(app.delete_channel(doomed));
+        let operation = app.channel_ui.close_operation(doomed);
+        drop(app.handle_channel_ui(Action::SessionsClosed(doomed, operation, Ok(()))));
+        assert!(
+            app.channel_ui.failed.is_empty(),
+            "page: {page}, {:?}",
+            app.channel_ui.failed
+        );
+        assert!(!channel_exists(&app, doomed));
+        for card in [conversation, pane] {
+            assert!(!app.card_state(card).unwrap().existence.is_open());
+        }
+    }
+}
+
+fn scrolled_page() -> CardKind {
+    let url = url::Url::parse("https://example.com/").unwrap();
+    CardKind::Browser(crate::model::BrowserSession {
+        id: crate::model::BrowserId::new(),
+        current_url: url.clone(),
+        history: vec![url],
+        history_index: 0,
+        scroll_x: 0.0,
+        scroll_y: 240.0,
+        fidelity: crate::model::BrowserRestoreFidelity::HistoryAndScroll,
+    })
+}
+
+/// A page that goes on loading, a terminal that says what it would resume, a
+/// new title and Settings opened elsewhere are not new work in the channel.
+/// Another page in the pane's place is.
+#[test]
+fn ordinary_changes_while_sessions_close_do_not_refuse_a_channel_deletion() {
+    for changed in ["page", "resume hint", "title", "settings", "another page"] {
+        let (mut app, doomed, conversation, pane) =
+            channel_with_an_editor(crate::repository_widget::RepositoryRuntime::dirty_fixture);
+        app.cards.remove(&pane);
+        app.card_state_mut(pane).unwrap().kind = scrolled_page();
+        app.card_state_mut(conversation).unwrap().kind =
+            super::super::tests::terminal_card_state().kind;
+        let settings = CardId::new();
+        let durable = Arc::make_mut(&mut app.durable);
+        let mut visiting = durable.cards[0].clone();
+        visiting.id = settings;
+        visiting.kind = CardKind::Settings;
+        durable.cards.push(visiting);
+        let cards = &mut durable
+            .channels
+            .iter_mut()
+            .find(|channel| channel.id == doomed)
+            .unwrap()
+            .cards;
+        cards.push(settings);
+        app.cards.insert(settings, CardRuntime::Settings);
+        share_panes(&mut app, doomed);
+
+        drop(app.delete_channel(doomed));
+        let operation = app.channel_ui.close_operation(doomed);
+        match changed {
+            "page" => {
+                let CardKind::Browser(page) = &mut app.card_state_mut(pane).unwrap().kind else {
+                    unreachable!()
+                };
+                page.current_url = url::Url::parse("https://example.com/next").unwrap();
+                page.scroll_y = 0.0;
+            }
+            "resume hint" => {
+                let CardKind::Terminal(session) =
+                    &mut app.card_state_mut(conversation).unwrap().kind
+                else {
+                    unreachable!()
+                };
+                session.resume_hint = Some("claude --resume fixture".into());
+            }
+            "title" => app.card_state_mut(conversation).unwrap().title = "Renamed".into(),
+            "settings" => Arc::make_mut(&mut app.durable)
+                .channels
+                .iter_mut()
+                .for_each(|channel| channel.cards.retain(|card| *card != settings)),
+            "another page" => app.card_state_mut(pane).unwrap().kind = scrolled_page(),
+            _ => unreachable!(),
+        }
+        drop(app.handle_channel_ui(Action::SessionsClosed(doomed, operation, Ok(()))));
+        let refused = changed == "another page";
+        assert_eq!(channel_exists(&app, doomed), refused, "{changed}");
+        assert_eq!(
+            app.channel_ui.failed.contains_key(&doomed),
+            refused,
+            "{changed}"
+        );
+        assert_eq!(
+            app.card_state(pane).unwrap().existence.is_open(),
+            refused,
+            "{changed}"
+        );
+        assert!(
+            app.card_state(settings).unwrap().existence.is_open(),
+            "{changed}"
+        );
+    }
+}
+
+/// A pane the registry lists in another channel could not go with this one, so
+/// the deletion is refused while its chat still runs.
+#[test]
+fn a_channel_that_could_not_be_deleted_keeps_its_chat_running() {
+    use crate::workspace_model::views::Scope;
+    let (mut app, doomed, survivor, conversation) = channel_with_a_conversation();
+    share_panes(&mut app, doomed);
+    app.workspace_model.views[0].scope = Scope::Channel(survivor);
+    drop(app.delete_channel(doomed));
+    assert!(!app.channel_ui.closing_sessions(doomed), "nothing stops");
+    assert!(!app.channel_ui.is_deleting(doomed));
+    assert!(app.channel_ui.failed.contains_key(&doomed));
+    assert_eq!(app.durable.active_channel, Some(doomed));
+    assert!(app.card_state(conversation).unwrap().existence.is_open());
+
+    app.workspace_model.views[0].scope = Scope::Channel(doomed);
+    drop(app.handle_channel_ui(Action::RetryFailed(doomed)));
+    assert!(app.channel_ui.closing_sessions(doomed));
+}
+
 /// Each named editor is asked in turn; cancelling any of them keeps the
 /// channel, even after another was discarded.
 #[test]
@@ -2054,7 +2214,7 @@ fn deleting_a_channel_keeps_what_was_written_in_a_chat_still_connecting() {
         assert_eq!(
             app.notices
                 .recent()
-                .any(|entry| entry.notice.message.contains("until it closes")),
+                .any(|entry| entry.notice.message.contains("until this window closes")),
             closes
         );
         // The window still waits for the start it gave up. Only an open pane's
@@ -3085,4 +3245,95 @@ fn a_visiting_settings_pane_is_not_what_a_channel_holds() {
         app.cards.get(&settings),
         Some(CardRuntime::Settings)
     ));
+}
+
+#[test]
+fn agent_leads_recognizes_occupied_console_terminals() {
+    use crate::model::{AgentId, TerminalContinuity};
+
+    let mut app = super::super::tests::context_inspector_test_app(true);
+    let console = app.durable.cards[0].id;
+    let chat = CardId::new();
+    {
+        let durable = Arc::make_mut(&mut app.durable);
+        let CardKind::Terminal(session) = &mut durable.cards[0].kind else {
+            panic!("the fixture's first card is a terminal");
+        };
+        session.launch.program = "cagents".into();
+        session.launch.arguments =
+            vec!["agent".into(), "console".into(), AgentId::new().to_string()];
+        session.continuity = TerminalContinuity::RelaunchAvailable {
+            recipe: session.launch.clone(),
+            last_exit: None,
+        };
+        let mut chat_card = durable.cards[0].clone();
+        chat_card.id = chat;
+        chat_card.kind = CardKind::Chat(chat_session());
+        durable.cards.push(chat_card);
+    }
+
+    let mut channel = ProjectChannel {
+        id: ChannelId::new(),
+        project_id: ProjectId::new(),
+        title: "Console parser audit".into(),
+        title_source: crate::model::ChannelTitleSource::Provider,
+        ordinal: 0,
+        shared: true,
+        cards: vec![console, chat],
+        focused: Some(console),
+        checkout: None,
+    };
+
+    assert!(
+        app.agent_leads(&channel, chat),
+        "an occupied console terminal left of a chat leads even without PTY activity"
+    );
+
+    channel.cards = vec![chat, console];
+    assert!(
+        !app.agent_leads(&channel, chat),
+        "a console terminal right of the chat does not lead it"
+    );
+
+    channel.cards = vec![console, chat];
+    let set_continuity = |app: &mut Cagents, continuity: TerminalContinuity| {
+        let durable = Arc::make_mut(&mut app.durable);
+        let CardKind::Terminal(session) = &mut durable.cards[0].kind else {
+            unreachable!();
+        };
+        session.continuity = continuity;
+    };
+
+    set_continuity(
+        &mut app,
+        TerminalContinuity::Exited {
+            last_exit: super::super::terminal_exit(0, None),
+        },
+    );
+    assert!(!app.agent_leads(&channel, chat));
+
+    let recipe = match &app.durable.cards[0].kind {
+        CardKind::Terminal(session) => session.launch.clone(),
+        _ => unreachable!(),
+    };
+    set_continuity(
+        &mut app,
+        TerminalContinuity::RelaunchAvailable {
+            recipe,
+            last_exit: Some(super::super::terminal_exit(0, None)),
+        },
+    );
+    assert!(!app.agent_leads(&channel, chat));
+
+    set_continuity(
+        &mut app,
+        TerminalContinuity::Failed {
+            typed_error: crate::model::RuntimeError {
+                code: "spawn".into(),
+                message: "fixture".into(),
+            },
+            retryable: true,
+        },
+    );
+    assert!(!app.agent_leads(&channel, chat));
 }

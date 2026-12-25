@@ -237,12 +237,6 @@ impl Claude {
         self.streams
             .retain_parents(|parent| !parent.is_empty() && surviving_set.contains(parent));
 
-        macro_rules! reset {
-            ($this:expr, keep: [$($kept:ident),* $(,)?], forget: [$($forgotten:ident),* $(,)?] $(,)?) => {
-                let Self { $($kept: _,)* $($forgotten,)* } = $this;
-                $(*$forgotten = Default::default();)*
-            };
-        }
         reset!(
             self,
             keep: [
@@ -250,6 +244,8 @@ impl Claude {
                 // the conversation.
                 prepared_identity,
                 settings,
+                limits,
+                added_rules,
                 restore_settings,
                 reported_permission_mode,
                 resumed,
@@ -262,6 +258,10 @@ impl Claude {
                 send_now_advertised,
                 saved_root,
                 saved_source,
+                transcripts,
+                bypass_refused_as_root,
+                launch_mode,
+                saved_outputs,
                 plans,
                 mode_before_plan,
                 history_only,
@@ -285,6 +285,7 @@ impl Claude {
                 // with the transcript.
                 schedule,
                 restore_durable_schedule,
+                own_schedule_allowed,
                 owned_schedule,
                 // Background work belongs to the process: Claude Code keeps
                 // background tasks running across `/clear`, and their later
@@ -342,6 +343,8 @@ impl Claude {
                 retired_prompts,
                 controls,
                 permissions_asked,
+                permissions_wanted,
+                unconfirmed_permissions,
                 attention_generation,
                 stop_requests,
                 deferred_attention,
@@ -364,17 +367,27 @@ impl Claude {
                 tracked_compaction,
                 // The reader's still, and listed again below.
                 held,
+                held_for_restart,
+                // The person's choice for the session, which goes on.
+                bypass_awaited,
+                // Granted to the process, which goes on too.
+                allowed_for_session,
+                folder_added,
+                background_reported,
             ],
             // The rest is the discarded conversation's.
             forget: [
                 session_id,
                 history,
+                history_rest,
                 history_error,
+                restart_notice,
                 pending,
                 retired,
                 permissions,
                 send_now,
                 send_now_request,
+                send_now_ask_again,
                 hand_over,
                 held_stop_notice,
                 refused_calls,
@@ -406,6 +419,7 @@ impl Claude {
                 delivered_task_endings,
                 handed_back,
                 addressed_agents,
+                refused_agents,
                 restarted_agents,
                 unreported_agents,
                 unconfirmed_agents,
@@ -483,11 +497,10 @@ impl Claude {
             self.attached_files.clear();
         }
         stopped.sort_by_key(|(place, _)| *place);
-        self.held
-            .extend(stopped.into_iter().map(|(_, submission)| Held {
-                input: submission.input,
-                bytes: submission.deferred_bytes,
-            }));
+        for (_, submission) in stopped {
+            let hold = submission.hold.unwrap_or(Hold::ForReader);
+            self.keep_held(submission.input, submission.deferred_bytes, hold);
+        }
         // Nothing the courier sent is held any longer, whatever was.
         self.settle_awaiting_courier(step);
         // Whoever asked for a compaction hears that it went unconfirmed: no
@@ -772,6 +785,22 @@ impl Claude {
                     return Ok(step);
                 }
                 if string(response, "subtype") == "error" {
+                    if let Some(chosen) = request[restart::CHOSEN].as_bool()
+                        && restart::needs_launch(response)
+                    {
+                        // One the person has since chosen otherwise over is
+                        // answered by that.
+                        if chosen {
+                            self.await_bypass(&mut step)?;
+                        }
+                        self.chosen_mode_answered(true, &mut step)?;
+                        return Ok(step);
+                    }
+                    if restoring_settings && request["mode"] == BYPASS {
+                        self.bypass_not_restored(string(response, "error"), &mut step);
+                        self.restore_next_setting(&mut step)?;
+                        return Ok(step);
+                    }
                     if restoring_settings {
                         let control = string(&request, "subtype");
                         let setting = match control {
@@ -817,20 +846,11 @@ impl Claude {
                             side_failure(response),
                         )));
                     } else if permission_control(&request) {
-                        // The panel keeps the settings last reported, which
-                        // the next read replaces.
-                        self.permissions_asked = None;
-                        let what = if request.get("_cagents_permission_update").is_some()
-                            || request.get("_cagents_deferred_update").is_some()
-                        {
-                            "Claude couldn't change its permission settings"
-                        } else {
-                            "Claude couldn't report its permission settings"
-                        };
-                        step.events.push(Event::Error {
-                            message: format!("{what}: {}", string(response, "error")),
-                            fatal: false,
-                        });
+                        self.permission_request_failed(
+                            &request,
+                            string(response, "error"),
+                            &mut step,
+                        );
                     } else if request["_cagents_automatic"] != true {
                         let what = if request["send_now"] == true {
                             "send now"
@@ -841,6 +861,9 @@ impl Claude {
                             message: format!("Claude {what}: {}", string(response, "error")),
                             fatal: string(&request, "subtype") == "initialize",
                         });
+                    }
+                    if string(&request, "subtype") == "set_permission_mode" {
+                        self.chosen_mode_answered(true, &mut step)?;
                     }
                 } else if string(response, "subtype") != "success" {
                     return Err("Unsupported Claude control response subtype".into());
@@ -904,8 +927,15 @@ impl Claude {
                                 &response["response"],
                             ) {
                                 Ok(snapshot) => {
-                                    step.events
-                                        .push(Event::PermissionSettings(snapshot.settings.clone()));
+                                    step.events.push(Event::PermissionSettings(
+                                        self.shown_permissions(&snapshot.settings),
+                                    ));
+                                    for update in std::mem::take(&mut self.unconfirmed_permissions)
+                                    {
+                                        if snapshot.confirm(&update).is_ok() {
+                                            self.keep_permission_change(&snapshot, &update);
+                                        }
+                                    }
                                     if let Some(update) = request.get("_cagents_permission_update")
                                     {
                                         let update = serde_json::from_value::<
@@ -921,9 +951,9 @@ impl Claude {
                                                 message,
                                                 fatal: false,
                                             });
+                                            self.withdraw_unconfirmed(&mut step);
                                         } else {
-                                            let (key, value) = snapshot.flag_setting(&update);
-                                            self.settings.flags.insert(key.into(), value);
+                                            self.keep_permission_change(&snapshot, &update);
                                         }
                                     }
                                     let deferred =
@@ -945,10 +975,13 @@ impl Claude {
                                             let next = self.ask_permissions(json!({"subtype":"apply_flag_settings", "settings":settings, "_cagents_permissions":true, "_cagents_permission_update":update}))?;
                                             step.writes.extend(next.writes);
                                         }
-                                        Some(Err(message)) => step.events.push(Event::Error {
-                                            message,
-                                            fatal: false,
-                                        }),
+                                        Some(Err(message)) => {
+                                            step.events.push(Event::Error {
+                                                message,
+                                                fatal: false,
+                                            });
+                                            self.withdraw_unconfirmed(&mut step);
+                                        }
                                         None => {}
                                     }
                                 }
@@ -956,19 +989,7 @@ impl Claude {
                                     // A malformed or older-CLI `get_settings` reply (for
                                     // example from a background settings-watcher refresh)
                                     // must not fatally tear down the live conversation.
-                                    self.permissions_asked = None;
-                                    let what =
-                                        if request.get("_cagents_permission_update").is_some()
-                                            || request.get("_cagents_deferred_update").is_some()
-                                        {
-                                            "Claude couldn't change its permission settings"
-                                        } else {
-                                            "Claude couldn't report its permission settings"
-                                        };
-                                    step.events.push(Event::Error {
-                                        message: format!("{what}: {error}"),
-                                        fatal: false,
-                                    });
+                                    self.permission_request_failed(&request, &error, &mut step);
                                 }
                             }
                         }
@@ -1013,6 +1034,7 @@ impl Claude {
                                 let event =
                                     self.progress(format!("Claude permission mode: {mode}"));
                                 step.events.push(event);
+                                self.chosen_mode_answered(false, &mut step)?;
                             }
                         }
                         "interrupt" if request["send_now"] == true => {
@@ -1571,6 +1593,7 @@ impl Claude {
                         if matches!(state, "started" | "completed")
                             && self.submissions.contains_key(id)
                         {
+                            self.note_folder_added(id);
                             self.accept_user_prompt(id, &mut step);
                         }
                         // A courier message is delivered as it starts; one
@@ -1622,15 +1645,13 @@ impl Claude {
                         {
                             if dropped && let Some(hold) = submission.hold {
                                 self.remember_retracted(id);
-                                self.held.push(Held {
-                                    input: submission.input,
-                                    bytes: submission.deferred_bytes,
-                                });
+                                self.keep_held(submission.input, submission.deferred_bytes, hold);
                                 match hold {
                                     Hold::ForReader => {
                                         step.events.push(Event::Capabilities(self.capabilities()))
                                     }
                                     Hold::Released => self.release_held(&mut step),
+                                    Hold::ForRestart => {}
                                 }
                             } else if matches!(state, "started" | "completed") {
                                 // Claude Code may take a message queued for

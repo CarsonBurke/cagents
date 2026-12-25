@@ -131,10 +131,9 @@ impl Step {
             place,
         };
         for content in step
-            .prompts
+            .brief
             .iter_mut()
-            .flatten()
-            .chain(&mut step.brief)
+            .chain(step.prompts.iter_mut().flatten())
             .chain(&mut step.answers)
         {
             content.discard_continuation();
@@ -172,13 +171,38 @@ impl Step {
             .flat_map(super::pull_request_links::named)
     }
 
-    /// Every piece of Markdown the step draws.
+    /// Every piece of Markdown the step holds, in the order its open detail
+    /// draws them. A piece's place among its item's is how whatever draws or
+    /// selects it names it.
     pub(super) fn contents(&self) -> impl Iterator<Item = &markdown::Content> {
-        self.prompts
+        self.brief
             .iter()
-            .flatten()
-            .chain(&self.brief)
+            .chain(self.prompts.iter().flatten())
             .chain(&self.answers)
+    }
+
+    /// The step's [`Self::contents`], each with whether `item`'s open detail
+    /// draws it, in a `card` or as another item's does.
+    pub(super) fn drawn_contents(
+        &self,
+        item: &chat::Item,
+        card: bool,
+    ) -> impl Iterator<Item = (&markdown::Content, bool)> {
+        let left_out = self
+            .run_result()
+            .filter(|_| !draws_result(item, &self.reading, card));
+        self.contents().map(move |content| {
+            let drawn = left_out.is_none_or(|left_out| !std::ptr::eq(left_out, content));
+            (content, drawn)
+        })
+    }
+
+    /// What the run the step started or waited on came back with, which
+    /// follows the messages among its answers.
+    fn run_result(&self) -> Option<&markdown::Content> {
+        let outcome = &self.reading.outcome;
+        outcome.run.as_ref().filter(|run| !run.result.is_empty())?;
+        self.answers.get(outcome.messages.len())
     }
 
     /// The name that keeps one of the step's folds, such as `body`, apart
@@ -280,11 +304,14 @@ impl Step {
                 Act::Inbox { waits: false } => ("Checked", "the inbox".into()),
                 Act::Inbox { waits: true } => ("Waited for", "a message".into()),
                 Act::Agents => ("Listed", "its agents".into()),
-                Act::Status { agent } => ("Checked on", name(agent)),
+                Act::Status { agents } => ("Checked on", names(agents)),
                 // Codex names the agents waited on only once the wait ends.
                 Act::Wait { agents } if agents.is_empty() => ("Waited for", "agents".into()),
                 Act::Wait { agents } => ("Waited for", names(agents)),
-                Act::Requests { agent } => ("Read what", format!("{} is asking", name(agent))),
+                Act::Requests { agent: Some(agent) } => {
+                    ("Read what", format!("{} is asking", name(agent)))
+                }
+                Act::Requests { agent: None } => ("Read what", "agents are asking".into()),
                 Act::Answer {
                     agent,
                     request: _,
@@ -840,18 +867,23 @@ fn step_succeeded(item: &chat::Item, step: &Step) -> bool {
 /// How `step` of `item` went, as its reading reports it, and what it
 /// printed: the step's own part of the output where the item took several.
 fn reported<'a>(item: &'a chat::Item, step: &Step) -> (ToolStatus, &'a str) {
+    reported_of(item, &step.reading)
+}
+
+/// [`reported`], for a step known by its `reading` alone.
+fn reported_of<'a>(item: &'a chat::Item, reading: &Coordination) -> (ToolStatus, &'a str) {
     let reported = item.content.status().unwrap_or(ToolStatus::Succeeded);
     let output = match &item.content {
         ItemContent::Command { output, .. } | ItemContent::Tool { output, .. } => output.as_str(),
         _ => "",
     };
-    let output = match &step.reading.sequence {
+    let output = match &reading.sequence {
         // The output the step was read from; it only grows while the
         // command runs, so a range past its end reads as nothing yet.
         Some(sequence) => output.get(sequence.output.clone()).unwrap_or_default(),
         None => output,
     };
-    (step.reading.status(reported), output)
+    (reading.status(reported), output)
 }
 
 /// Messages to other agents one after another, as the one row they fold
@@ -955,6 +987,8 @@ impl MessageRun {
         let mut bodies = Vec::new();
         let mut agents: Vec<Agent> = Vec::new();
         let mut states = Vec::new();
+        // Those the verb does not already count as not sent.
+        let mut rest = Vec::new();
         let mut each = Vec::new();
         // How many messages did not go and how many agents they were for.
         let (mut unsent, mut missed) = (0, 0);
@@ -973,8 +1007,12 @@ impl MessageRun {
             let state = unreached(step, status, output, behind)
                 .unwrap_or_else(|| message_state(reading, message, status, output));
             going = Some((&item.id, behind || status == ToolStatus::Running));
-            let gone = went(&state);
+            // A run that failed had its message all the same.
+            let gone = left_run(reading).is_some() || went(&state);
             each.push((recipient(message, reading, listed).plain(), state.clone()));
+            if gone || state.tone != Tone::Error {
+                rest.push(state.clone());
+            }
             states.push(state);
             // Compared whole, as the agent wrote them: messages that open
             // alike and differ further on are not one message.
@@ -1091,12 +1129,7 @@ impl MessageRun {
         // them, so the state's words go to how the rest stand, such as a
         // run that failed; the tooltip says which went to whom.
         let state = if status == Some(disclosure::Status::PartlyFailed) {
-            rollup(
-                states
-                    .into_iter()
-                    .filter(|state| state.text != "Not sent")
-                    .collect(),
-            )
+            rollup(rest)
         } else {
             rollup(states)
         };
@@ -1231,6 +1264,37 @@ fn count_terms(counted: &[(RowStatus, usize)]) -> impl Iterator<Item = String> +
     })
 }
 
+/// The run a `cagents` command of `reading` started or addressed, by which its
+/// message reached the agent whatever the command itself ended with.
+fn left_run(reading: &Coordination) -> Option<&Run> {
+    reading.outcome.run.as_ref().filter(|_| reading.cli)
+}
+
+/// How `run` stands once the command that waited on it failed: as the run
+/// does, but for one still at work, on which only the wait ended.
+fn after_wait(run: &Run, reading: &Coordination) -> RowStatus {
+    match run.state {
+        Some(State::Accepted | State::Running) => RowStatus {
+            detail: Some("The wait ended before the agent answered; its work goes on.".to_owned()),
+            ..RowStatus::warning("No answer yet")
+        },
+        // The background service was lost, perhaps with the agent's turn.
+        None => RowStatus {
+            detail: Some("The wait ended before the agent answered.".to_owned()),
+            ..RowStatus::warning("No answer yet")
+        },
+        Some(State::Failed) => RowStatus {
+            detail: Some(match reading.outcome.error.as_deref() {
+                Some(error) => error.to_owned(),
+                None => last_line(&run.result).to_owned(),
+            })
+            .filter(|why| !why.is_empty()),
+            ..run_status(run)
+        },
+        Some(_) => run_status(run),
+    }
+}
+
 /// How a message stands, as its row's status: sending, waiting for an
 /// answer, how it arrived, or why it was not sent.
 fn message_state(
@@ -1241,13 +1305,6 @@ fn message_state(
 ) -> RowStatus {
     let receipt = reading.outcome.receipt.as_ref();
     let answered = !reading.outcome.messages.is_empty();
-    // The prompt went: what failed is the run it began, or the wait for it.
-    if status == ToolStatus::Failed
-        && message.waits
-        && let Some(run) = &reading.outcome.run
-    {
-        return run_status(run);
-    }
     match (status, receipt) {
         (ToolStatus::Running, _) if message.waits => RowStatus::live("Waiting for an answer"),
         (ToolStatus::Running, _) => RowStatus::live("Sending"),
@@ -1271,9 +1328,23 @@ fn message_state(
             detail: Some(failure(reading, output).to_owned()).filter(|why| !why.is_empty()),
             ..RowStatus::plain("Denied", disclosure::Mark::Denied)
         },
-        (ToolStatus::Failed | ToolStatus::Stopped, _) => RowStatus {
-            detail: Some(failure(reading, output).to_owned()).filter(|why| !why.is_empty()),
-            ..RowStatus::error("Not sent")
+        (ToolStatus::Failed | ToolStatus::Stopped, _) => match left_run(reading) {
+            // The agent has it; what failed is its work, or the wait for it.
+            Some(run) => after_wait(run, reading),
+            None => {
+                let why = failure(reading, output);
+                // Its answer was lost, so it may have arrived.
+                let unconfirmed = reading.cli
+                    && why.contains(crate::control::transcript_output::MAY_HAVE_BEEN_SENT);
+                RowStatus {
+                    detail: Some(why.to_owned()).filter(|why| !why.is_empty()),
+                    ..if unconfirmed {
+                        RowStatus::warning("Not confirmed")
+                    } else {
+                        RowStatus::error("Not sent")
+                    }
+                }
+            }
         },
         // It went, and there is an answer to read: the word says so beside
         // the finish, as "delivered" would not.
@@ -1371,7 +1442,9 @@ fn delivered(delivery: Delivery) -> &'static str {
 /// How a started agent's run stands, as a reader would say it.
 pub(super) fn state_phrase(state: State) -> &'static str {
     match state {
-        State::Accepted => "Accepted",
+        // It can wait for hours: behind another run, for a free slot, or
+        // for its account's usage.
+        State::Accepted => "Queued",
         State::Running => "Running",
         State::Waiting => "Waiting for an answer",
         State::Succeeded => "Finished",
@@ -1409,11 +1482,24 @@ fn failure<'a>(reading: &'a Coordination, output: &'a str) -> &'a str {
 
 /// Whether `result`, what a native launch that did not go through came back
 /// with, is the reason its row already gives, rather than an agent's answer.
-fn told_as_failure(item: &chat::Item, step: &Step, result: &str) -> bool {
-    let (status, output) = reported(item, step);
-    !step.reading.cli
+fn told_as_failure(item: &chat::Item, reading: &Coordination, result: &str) -> bool {
+    let (status, output) = reported_of(item, reading);
+    !reading.cli
         && matches!(status, ToolStatus::Failed | ToolStatus::Denied)
-        && result.trim() == failure(&step.reading, output)
+        && result.trim() == failure(reading, output)
+}
+
+/// Whether the open detail of `item` draws, as a result of its own, what the
+/// run one of its steps started or waited on came back with. It leaves out
+/// the reason a launch did not go through, which the row says, and, where
+/// the item is no `card`, a result its output shows. A selection and Find
+/// ask this too, so they take only what is drawn.
+pub(super) fn draws_result(item: &chat::Item, reading: &Coordination, card: bool) -> bool {
+    card && reading
+        .outcome
+        .run
+        .as_ref()
+        .is_some_and(|run| !run.result.is_empty() && !told_as_failure(item, reading, &run.result))
 }
 
 /// Why a step whose output went elsewhere is not known to have worked.
@@ -1421,6 +1507,11 @@ const HIDDEN: &str = "Its output was hidden, so nothing shows whether it went th
 
 /// Why an agent didn't start, where its launch gave no reason.
 const NO_REASON: &str = "No reason was given.";
+
+/// How many agents a chat can list and still be sure to list every one it
+/// started. The daemon drops the oldest finished ones past 256; half of that
+/// leaves room for the rows of refused launches, taken off the list since.
+const WHOLE_AGENT_LIST: usize = 128;
 
 /// Why a later invocation of a command that stopped early did nothing.
 const NOT_REACHED: &str = "The command ended before it ran this.";
@@ -2072,17 +2163,21 @@ impl RowStatus {
 
 /// How a run stands, as a row's status. The agent that runs it is known
 /// here only by its ID, an address rather than a name, so it is not said.
+///
+/// The state is the one the command printed, and nothing updates it: a run
+/// it left accepted may have finished since, so the row says what stays true.
 fn run_status(run: &Run) -> RowStatus {
-    let Some(state) = run.state else {
-        return RowStatus::plain("Launch accepted", disclosure::Mark::Pending);
-    };
-    let mut status = match state {
-        State::Failed => RowStatus::error(state_phrase(state)).quiet(),
-        State::Interrupted => RowStatus::warning(state_phrase(state)),
-        State::Cancelled => RowStatus::warning(state_phrase(state)),
-        State::Running => RowStatus::live(state_phrase(state)).quiet(),
-        State::Accepted | State::Waiting => RowStatus::live(state_phrase(state)),
-        State::Succeeded => {
+    let mut status = match run.state {
+        None | Some(State::Accepted) => {
+            RowStatus::plain("Launch accepted", disclosure::Mark::Pending)
+        }
+        Some(state @ State::Failed) => RowStatus::error(state_phrase(state)).quiet(),
+        Some(state @ (State::Interrupted | State::Cancelled)) => {
+            RowStatus::warning(state_phrase(state))
+        }
+        Some(state @ State::Running) => RowStatus::live(state_phrase(state)).quiet(),
+        Some(state @ State::Waiting) => RowStatus::live(state_phrase(state)),
+        Some(state @ State::Succeeded) => {
             RowStatus::plain(state_phrase(state), disclosure::Mark::Finished).quiet()
         }
     };
@@ -3134,21 +3229,19 @@ impl Runtime {
             full.insert(0, destination.clone());
         }
         let run = reading.outcome.run.as_ref();
-        // A launch refused before its agent did anything, such as one past
-        // the provider's limit of agents at once: there is no agent to open,
-        // and the row's detail shows why in its tool call. The CLI names the
-        // agent it started; a native agent that started has a transcript.
-        // One the person denied never ran, whether or not it is listed.
+        // A launch refused before its agent ran, such as one past the
+        // provider's limit of agents at once: there is no agent to open, and
+        // the row's detail shows why in its tool call. The CLI names the
+        // agent it started; a native agent that started is listed. A listed
+        // one without its steps ran all the same: only the newest agents
+        // keep theirs. One the person denied never ran.
         let unstarted = match status {
             _ if reading.cli => {
                 matches!(status, ToolStatus::Failed | ToolStatus::Denied) && run.is_none()
             }
-            // Codex records the agents a launch reached, so one whose record
-            // names none reached none.
-            ToolStatus::Failed => match listed {
-                Some(agent) => agent.items.is_empty(),
-                None => reading.output_is_agent_states() && reading.subagents.is_empty(),
-            },
+            ToolStatus::Failed | ToolStatus::Stopped => {
+                listed.is_none() && self.reached_no_agent(reading)
+            }
             ToolStatus::Denied => listed.is_none_or(|agent| agent.items.is_empty()),
             _ => false,
         };
@@ -3211,9 +3304,13 @@ impl Runtime {
                     }),
                     ..RowStatus::error("")
                 },
-                ToolStatus::Failed => RowStatus {
-                    detail: Some(failure(reading, output).to_owned()).filter(|why| !why.is_empty()),
-                    ..RowStatus::error("Failed").quiet()
+                ToolStatus::Failed => match left_run(reading) {
+                    Some(run) => after_wait(run, reading),
+                    None => RowStatus {
+                        detail: Some(failure(reading, output).to_owned())
+                            .filter(|why| !why.is_empty()),
+                        ..RowStatus::error("Failed").quiet()
+                    },
                 },
                 // Completing the launch does not complete the agent it left
                 // running: say how it stands, or, where nothing tells, only
@@ -3262,7 +3359,7 @@ impl Runtime {
             verb: match status {
                 _ if at_work => "Running",
                 _ if !unstarted => "Started",
-                ToolStatus::Denied => "Didn't start",
+                ToolStatus::Denied | ToolStatus::Stopped => "Didn't start",
                 _ => "Couldn't start",
             }
             .into(),
@@ -3291,6 +3388,27 @@ impl Runtime {
             } else {
                 "Copy tool call"
             },
+        }
+    }
+
+    /// Whether a native launch that did not go through, and whose agent is
+    /// not listed, is known to have started none.
+    fn reached_no_agent(&self, reading: &Coordination) -> bool {
+        match (self.session.launch.provider, reading.subagents.as_slice()) {
+            // These list every agent of the conversation that starts, by the
+            // call that made it. One made inside another agent is in no list,
+            // and a long list has dropped its oldest finished agents.
+            (Provider::Claude | Provider::Antigravity, [call]) => {
+                self.snapshot.subagents.len() < WHOLE_AGENT_LIST
+                    && !self.agent_addresses.values().any(|known| known == call)
+                    && !self
+                        .snapshot
+                        .subagents
+                        .iter()
+                        .any(|agent| agent.items.iter().any(|item| item.id == *call))
+            }
+            // Codex records the agents a launch reached.
+            _ => reading.output_is_agent_states() && reading.subagents.is_empty(),
         }
     }
 
@@ -3659,10 +3777,8 @@ impl Runtime {
             Kind::Artifact(_) | Kind::Act(_) => {}
         }
         rows.extend(self.arrived(item, cached, step, "From", settings));
-        if let Some(run) = &step.reading.outcome.run
-            && !run.result.is_empty()
-            && !told_as_failure(item, step, &run.result)
-            && let Some(result) = step.answers.last()
+        if draws_result(item, &step.reading, true)
+            && let Some(result) = step.run_result()
         {
             rows.push(self.answer_block(
                 item,

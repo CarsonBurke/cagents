@@ -7,6 +7,7 @@ mod reconcile;
 pub(super) mod seed_refusal;
 mod settled_publication;
 mod settlement;
+mod strip_move;
 mod sync;
 mod view_index;
 
@@ -19,6 +20,7 @@ use crate::workspace_model::{
     views::{self, Change, Pane, PendingPaneClose, Scope, View},
 };
 mod removal;
+pub(super) use strip_move::StripMove;
 /// What became of a pane closed before its views answered, once they have.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum DeferredCapture {
@@ -217,13 +219,12 @@ pub(super) enum FirstSendAdmission {
 
 /// Why a saved channel's checkout was not shared.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(in crate::app) enum CheckoutRefusal {
-    /// This window found something at the saved path that is not one of
-    /// the project's worktrees.
+pub enum CheckoutRefusal {
+    /// Something at the saved path is not one of the project's worktrees.
     Occupied,
     /// The checkout couldn't be confirmed, here or by the daemon, for
-    /// `error`, the most precise reason known. `present` when this window
-    /// found something at the saved path, which then wasn't removed.
+    /// `error`, the most precise reason known. `present` when something
+    /// is at the saved path, which then wasn't removed.
     Failed { error: String, present: bool },
 }
 
@@ -231,6 +232,36 @@ pub(in crate::app) enum CheckoutRefusal {
 pub(super) enum SavedCheckoutWait {
     Project,
     Publication { attempt: uuid::Uuid, retry: bool },
+}
+
+/// What holds a scope back until a pane here gives way to its shared one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum ScopeBlocker {
+    /// `alias`, a pane of the window's own, which can't give way to the
+    /// `shared` one yet. `taken` is whether another alias's draft was already
+    /// going there. [`Cagents::pane_holding`] says what still holds them.
+    Pane {
+        alias: CardId,
+        shared: CardId,
+        taken: bool,
+    },
+    /// The view that lists the shared pane, which can't show here yet.
+    View(Scope),
+}
+
+/// What a pane here still has that keeps one pane from replacing another.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) enum PaneHold {
+    /// Its chat was closed in another window and is kept here until its
+    /// reader closes it, whatever is left in it.
+    Closed,
+    /// Something its reader finishes or discards: a draft, a message that
+    /// may not have arrived, an answer half given, an open file chooser.
+    Unfinished,
+    /// Its conversation stays connected behind the terminal shown for it.
+    Parked,
+    /// Work that ends without its reader.
+    UnderWay,
 }
 
 /// Which scopes need local presentation projected. A selected pass still
@@ -858,6 +889,8 @@ pub(super) struct State {
     pub(super) saved_checkout_retry_failures: HashSet<Scope>,
     /// Scopes waiting for channel publication or canonical pane adoption.
     pub blocked: HashSet<Scope>,
+    /// What each scope waiting for canonical pane adoption waits on.
+    pub(super) blockers: HashMap<Scope, ScopeBlocker>,
     /// Cards fenced from shared projection and publication, keeping their
     /// local presentation and saved evidence: managed panes that fail their
     /// registry proof, and the local aliases of those panes.
@@ -994,12 +1027,22 @@ impl State {
 
     pub(super) fn reset_blocked_scopes(&mut self) {
         self.blocked.clear();
+        self.blockers.clear();
         self.blocked.extend(
             self.refused_saved_checkouts
                 .keys()
                 .chain(self.awaiting_saved_checkouts.keys())
                 .cloned(),
         );
+    }
+
+    /// Holds `scope` back until `blocker` no longer does. A pane is kept over
+    /// a view as what to name, since a person can do something about it.
+    fn block_scope(&mut self, scope: Scope, blocker: ScopeBlocker) {
+        if matches!(blocker, ScopeBlocker::Pane { .. }) || !self.blockers.contains_key(&scope) {
+            self.blockers.insert(scope.clone(), blocker);
+        }
+        self.blocked.insert(scope);
     }
 
     /// Whether an empty local strip means `scope` is empty rather than not
@@ -1058,6 +1101,11 @@ impl State {
             set(&mut self.seen_reveals.iter().map(|id| format!("{id:?}"))),
             sorted_entries(&self.pending_reveals),
         )
+    }
+
+    /// Whether the registry has yet to answer this window's offer of `scope`.
+    pub(super) fn is_seeding(&self, scope: &Scope) -> bool {
+        self.seeding.contains(scope)
     }
 
     #[cfg(test)]
@@ -1239,6 +1287,7 @@ impl State {
             refused_saved_checkouts,
             saved_checkout_retry_failures,
             blocked,
+            blockers,
             quarantined,
             detached_closes,
             worktree_close_retries,
@@ -1315,6 +1364,7 @@ impl State {
             refused_saved_checkouts: refused_saved_checkouts.clone(),
             saved_checkout_retry_failures: saved_checkout_retry_failures.clone(),
             blocked: blocked.clone(),
+            blockers: blockers.clone(),
             quarantined: quarantined.clone(),
             detached_closes: detached_closes.clone(),
             worktree_close_retries: worktree_close_retries.clone(),
