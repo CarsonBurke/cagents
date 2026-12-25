@@ -34291,7 +34291,7 @@ fn a_return_that_outlasts_the_daemon_is_reported_under_the_health_banner() {
     let [entry] = app.notices.entries.make_contiguous() else {
         panic!("the failure is kept");
     };
-    assert!(entry.notice.message.ends_with("to a terminal."));
+    assert!(entry.notice.message.ends_with("in a terminal."));
     assert_eq!(entry.notice.details.as_deref(), Some(reason));
 }
 
