@@ -1,4 +1,5 @@
 use super::*;
+use cagents_ui_kit::image_clipboard::not_copied;
 mod handlers;
 mod ready;
 
@@ -1633,7 +1634,7 @@ impl Cagents {
                 let stop = if action.is_edit()
                     && let Some(id) = self.dictation_listening(target)
                 {
-                    self.dictation_stop(target, id, None);
+                    self.dictation_stop(id, None);
                     dictation::focus_composer(target)
                 } else {
                     Task::none()
@@ -1697,18 +1698,15 @@ impl Cagents {
             | Action::DropPrepared(..)) => return self.handle_attachment_action(action),
             Action::AppendProviderDraft(target) => {
                 if let Some(runtime) = self.chat_runtime_mut(target)
-                    && let Some(provided) = &runtime.snapshot.composer
+                    && let Some(provided) = runtime.snapshot.composer.clone()
                 {
-                    let mut text = runtime.composer.text();
-                    if !text.trim().is_empty() {
-                        text.push('\n');
-                    }
-                    text.push_str(provided);
-                    runtime.replace_draft(text_editor::Content::with_text(&text));
-                    runtime.adopt_recalled_prompt();
+                    runtime.append_to_draft(&provided, "\n");
                 }
             }
             Action::SubmitControl(target, mode) => {
+                if self.pressed_again(target) {
+                    return Task::none();
+                }
                 let was_current = self.chat_card_runtime_mut(target).is_some();
                 let submitted = self.handle_chat_ui(Action::Submit(target, mode));
                 // A picker the draft named, `/permissions` or `/resume`, takes
@@ -1773,6 +1771,9 @@ impl Cagents {
                 let Some(runtime) = self.chat_runtime_mut(target) else {
                     return Task::none();
                 };
+                if runtime.pressed_again() {
+                    return Task::none();
+                }
                 runtime.drop_waiting_message_note();
                 // From its row, where a second press would send it again. Up
                 // in the composer names no message.
@@ -1898,6 +1899,9 @@ impl Cagents {
                     let Some(runtime) = self.chat_runtime_mut(target) else {
                         return Task::none();
                     };
+                    if runtime.pressed_again() {
+                        return Task::none();
+                    }
                     runtime.drop_waiting_message_note();
                     // The keyboard goes from its row to the composer, where a
                     // second press would send what is written.
@@ -1921,6 +1925,9 @@ impl Cagents {
                     let Some(runtime) = self.chat_runtime_mut(target) else {
                         return Task::none();
                     };
+                    if runtime.pressed_again() {
+                        return Task::none();
+                    }
                     runtime.drop_waiting_message_note();
                     runtime.rest_composer_keys();
                     // One already leaving says so on its own row.
@@ -2055,13 +2062,7 @@ impl Cagents {
                     .find(|denial| denial.tool_use_id == id)
                     && let Some(retry) = permissions::retry_draft(denial)
                 {
-                    let mut draft = runtime.composer.text();
-                    if !draft.trim().is_empty() {
-                        draft.push_str("\n\n");
-                    }
-                    draft.push_str(&retry);
-                    runtime.replace_draft(text_editor::Content::with_text(&draft));
-                    runtime.adopt_recalled_prompt();
+                    runtime.append_to_draft(&retry, "\n\n");
                     runtime.permission_picker = false;
                     return iced::widget::operation::focus(card_control_id(
                         target.card,
@@ -2197,6 +2198,7 @@ impl Cagents {
                 .map(cosmic::Action::App);
             }
             Action::LeaveFind(target) => {
+                self.rest_after_answer_key(target.card);
                 return Task::batch([
                     self.leave_find(target),
                     iced::widget::operation::focus(card_control_id(target.card, "chat-composer"))
@@ -2224,6 +2226,13 @@ impl Cagents {
             Action::Command(target, command) => {
                 if matches!(command, Command::Branch { .. })
                     && self.chat_fork_target(target.card) != Some(target)
+                {
+                    return Task::none();
+                }
+                if matches!(
+                    command,
+                    Command::StopSubagent { .. } | Command::StartQueued { .. }
+                ) && self.pressed_again(target)
                 {
                     return Task::none();
                 }
@@ -2326,6 +2335,9 @@ impl Cagents {
                 let Some(runtime) = self.chat_runtime_mut(target) else {
                     return Task::none();
                 };
+                if runtime.pressed_again() {
+                    return Task::none();
+                }
                 if runtime.provider_stopped() {
                     let provider = runtime.session.launch.provider.label();
                     runtime.note_while(
@@ -2393,6 +2405,9 @@ impl Cagents {
                 let Some(runtime) = self.chat_runtime_mut(target) else {
                     return Task::none();
                 };
+                if runtime.pressed_again() {
+                    return Task::none();
+                }
                 runtime.rest_composer_keys();
                 if !runtime.can_send_now() {
                     // The control was drawn before the queue or the chat
@@ -2907,7 +2922,7 @@ impl Cagents {
                 // Preserve any later draft or messages. The in-flight prompt
                 // itself is the first unsent entry until its refusal is applied.
                 let can_resubmit = pending.has_fresh_unsent_prompt()
-                    && !runtime.composer_has_draft()
+                    && runtime.composer_is_untouched()
                     && runtime.commands.unsent().nth(1).is_none()
                     && runtime.followups.is_empty();
                 let snapshot = Arc::make_mut(&mut runtime.snapshot);
@@ -3131,6 +3146,8 @@ impl Cagents {
                         if runtime.commands.turn_coming(&snapshot)
                             || (matches!(pending.choice, Some(commands::Choice::PermissionMode(_)))
                                 && runtime.commands.permission_mode_coming())
+                            || (snapshot.permissions.is_none()
+                                && runtime.commands.permission_settings_coming())
                         {
                             due = commands_due(target);
                         }
@@ -3154,8 +3171,10 @@ impl Cagents {
                                 runtime.find_navigation.document_epoch(),
                             )
                             .map(cosmic::Action::App);
-                            if followups_sent {
+                            if followups_sent || resave {
                                 self.persist();
+                            } else if save_accepted {
+                                due = Task::batch([due, self.save_snapshot_soon()]);
                             }
                             return Task::batch([
                                 remember,
@@ -3206,7 +3225,7 @@ impl Cagents {
                     }
                     (Err(error), None)
                         if provider == Provider::Omp
-                            && error.starts_with(chat::failure::OMP_PROMPT_REFUSED) =>
+                            && chat::failure::omp_prompt_returned(&error) =>
                     {
                         if let Some(source) = pending.prompt_source.as_ref()
                             && source != runtime.history.recovery_source()
@@ -3223,6 +3242,14 @@ impl Cagents {
                             runtime.take_back_lined_up(later);
                         }
                         if let Some(outgoing) = pending.outgoing.take() {
+                            // A refusal is said in the transcript already.
+                            if error == chat::failure::OMP_PROMPT_STOPPED
+                                && pending.prompt_source.as_ref().is_none_or(|source| {
+                                    source == runtime.history.recovery_source()
+                                })
+                            {
+                                runtime.note_attempt(error);
+                            }
                             runtime.restore_refused_omp_prompt(
                                 outgoing.prompt,
                                 pending.prompt_source.take(),
@@ -3372,6 +3399,9 @@ impl Cagents {
                 let Some(runtime) = self.chat_runtime_mut(target) else {
                     return Task::none();
                 };
+                if runtime.pressed_again() {
+                    return Task::none();
+                }
                 // Should it wait and be withdrawn or abandoned, it comes back
                 // as not confirmed.
                 let Some(unconfirmed) = runtime
@@ -3650,6 +3680,7 @@ impl Cagents {
                         runtime.select_subagent(selected);
                     }
                     if !opening {
+                        self.rest_after_answer_key(target.card);
                         return Task::batch([
                             self.resume_history_navigation(target),
                             Self::leave_subagent_bar(target.card),
@@ -3804,7 +3835,7 @@ impl Cagents {
             }
             Action::OpenArtifact(target, shown) => {
                 if self.chat_runtime_mut(target).is_some() {
-                    return self.open_artifact(&shown);
+                    return self.open_artifact(&shown, target.card);
                 }
             }
             Action::OpenDocument(target, raw) => {
@@ -3850,9 +3881,12 @@ impl Cagents {
             }
             Action::FigureLoaded(target, id, attempt, outcome) => {
                 if let Some(runtime) = self.chat_runtime_mut(target) {
-                    return images::figure::complete(runtime, id, attempt, outcome);
+                    let next = images::figure::complete(runtime, id, attempt, outcome);
+                    self.make_image_room();
+                    return next;
                 }
             }
+            Action::MakeImageRoom => self.make_image_room(),
             Action::ProbeFigures(target) => {
                 if let Some(runtime) = self.chat_runtime_mut(target) {
                     return images::figure::probe(runtime);
@@ -3900,6 +3934,7 @@ impl Cagents {
                     // Explicit reader interest outranks automatic previews in
                     // other panes too. Their live widget/gallery clones keep
                     // their leases until redraw or close actually retires them.
+                    missing = self.release_unseen_figures(missing, Some(target));
                     for card in self.cards.values_mut() {
                         if let CardRuntime::Chat(runtime) = card
                             && runtime.target != target
@@ -3924,10 +3959,13 @@ impl Cagents {
                         _ => None,
                     });
                 if let Some(reference) = stored {
-                    return self.open_image_externally(images::External::Stored {
-                        reference,
-                        remote: crate::device::is_remote(),
-                    });
+                    return self.open_image_externally(
+                        images::External::Stored {
+                            reference,
+                            remote: crate::device::is_remote(),
+                        },
+                        Some(target.card),
+                    );
                 }
             }
             Action::OpenAttachedFile(target, row) => {
@@ -3937,7 +3975,7 @@ impl Cagents {
                     .and_then(|item| item.content.attached_file())
                     .map(PathBuf::from);
                 if let Some(path) = path {
-                    return self.open_in_system(path);
+                    return self.open_in_system(path, Some(target.card));
                 }
             }
             Action::OpenImage(..)
@@ -3959,17 +3997,46 @@ impl Cagents {
             Action::ImageCopied(intent, _) if !intent.is_current() => {}
             Action::ImageCopied(intent, result) => match result {
                 Ok(Some(png)) => {
-                    self.status = Some(TransientNotice::success(Raised::Asked, "Copied image"));
-                    return intent.write_data(png);
+                    return intent.write_data(png).map(move |result| {
+                        cosmic::Action::App(Message::ChatUi(Action::ImageWritten(
+                            intent.clone(),
+                            result,
+                        )))
+                    });
                 }
                 Ok(None) => {}
                 Err(error) => {
                     self.status = Some(
                         TransientNotice::error(Raised::Asked, "Could not copy the image")
-                            .with_details(error),
+                            .with_details(error)
+                            .with_key(NoticeKey::ClipboardWrite),
                     );
                 }
             },
+            // The newer copy says what became of it.
+            Action::ImageWritten(intent, _) | Action::TextWritten(intent, ..)
+                if !intent.is_current() => {}
+            Action::ImageWritten(_, result) => {
+                let notice = match result {
+                    Ok(()) => TransientNotice::success(Raised::Asked, "Copied image"),
+                    Err(error) => TransientNotice::error(Raised::Asked, not_copied("image", error)),
+                };
+                self.status = Some(notice.with_key(NoticeKey::ClipboardWrite));
+            }
+            Action::TextWritten(_, target, key, Ok(())) => {
+                self.resolve_notice(NoticeKey::ClipboardWrite);
+                if let Some(runtime) = self.chat_runtime_mut(target) {
+                    return runtime.tell_copy(key, None);
+                }
+            }
+            // A notice waits for a reader who is in another window; what a
+            // copy control says soon goes.
+            Action::TextWritten(.., Err(error)) => {
+                self.status = Some(
+                    TransientNotice::error(Raised::Asked, not_copied("text", error))
+                        .with_key(NoticeKey::ClipboardWrite),
+                );
+            }
             Action::DismissRestoredWaiting(target) => {
                 if let Some(runtime) = self.chat_runtime_mut(target) {
                     runtime.restored_waiting = None;
@@ -4342,8 +4409,7 @@ impl Cagents {
                             attachment,
                             handle,
                         );
-                        runtime.show_image(gallery, opener);
-                        return self.focus_image_viewer(target);
+                        return self.open_image_viewer(target, gallery, opener);
                     }
                     images::Loaded::Failed(error) => runtime.error = Some(error),
                     images::Loaded::Unavailable => {
@@ -4577,17 +4643,11 @@ impl Cagents {
                                 .find(|candidate| candidate.id == field)
                         })
                 {
-                    let values = runtime.answers.entry((request, field)).or_default();
-                    if schema.multiple {
-                        values.retain(|selected| {
-                            schema.choices.iter().any(|choice| &choice.id == selected)
-                        });
-                    } else {
-                        values.clear();
-                    }
-                    if !value.is_empty() {
-                        values.push(value);
-                    }
+                    runtime
+                        .answers
+                        .entry((request, field))
+                        .or_default()
+                        .write(schema, value);
                 }
             }
             Action::RequestRead(target, serial, drawn, theme) => {
@@ -4606,6 +4666,10 @@ impl Cagents {
             }
             Action::RequestFile(target, serial, file, event) => {
                 if let Some(runtime) = self.chat_runtime_mut(target) {
+                    // Only a key says so. Pressed twice, it refuses nothing.
+                    if event == request_card::FileEvent::Patch(patch_view::Event::Unselect) {
+                        runtime.rest_composer_keys();
+                    }
                     let place = runtime.patch_place();
                     return runtime
                         .request_cards
@@ -4680,25 +4744,19 @@ impl Cagents {
                                 .iter()
                                 .find(|candidate| candidate.id == field)
                         })
-                    && schema.choices.iter().any(|choice| choice.id == value)
+                    && field_value::offers(schema, &value)
                 {
-                    let values = runtime.answers.entry((request, field)).or_default();
-                    if schema.multiple {
-                        if let Some(index) = values.iter().position(|selected| selected == &value) {
-                            values.remove(index);
-                        } else {
-                            values.push(value);
-                        }
-                    } else if schema.choices_only && values.as_slice() == [value.as_str()] {
-                        // With no box to empty, choosing the answer again is
-                        // how the reader takes it back.
-                        values.clear();
-                    } else {
-                        *values = vec![value];
-                    }
+                    runtime
+                        .answers
+                        .entry((request, field))
+                        .or_default()
+                        .choose(schema, value);
                 }
             }
             Action::Answer(submission) => {
+                if self.pressed_again(submission.target) {
+                    return Task::none();
+                }
                 return self.answer_request(*submission).unwrap_or_else(Task::none);
             }
             Action::CloseDenialNote(target, request) => {
@@ -4714,10 +4772,11 @@ impl Cagents {
             Action::RevealRequestAnswer(target) => return self.reveal_request_answer(target),
             Action::LinkCardClosed(target) => {
                 if let Some(runtime) = self.chat_runtime_mut(target) {
-                    runtime.rest_all_keys();
+                    runtime.rest_composer_keys();
                 }
             }
-            Action::RequestKeyIgnored => {}
+            // Held down, it goes on doing nothing once the rest is over.
+            Action::RequestKeyIgnored => crate::interaction::spend_answer_key(),
             // Being heard is enough: it starts the wait for the composer.
             Action::ComposerRests => {}
             Action::PromptAnswering(target, enabled) => {
@@ -4807,6 +4866,7 @@ impl Cagents {
                         .completion_token()
                         .map(|token| (token.line, token.start));
                 }
+                self.rest_after_answer_key(target.card);
             }
             Action::HandoffFinished(target, result) => {
                 return self.handle_chat_handoff_finished(target, result);
@@ -4831,6 +4891,12 @@ impl Cagents {
                     return Task::none();
                 };
                 if let Err(error) = result {
+                    // Nothing was there to ask, so nothing refused: it closes
+                    // as any chat does, its stop kept until it can be sent.
+                    if crate::app::channel_ui::awaits_service_to_stop(&error) {
+                        self.chat_ui.close_refused.remove(&current.id);
+                        return self.begin_chat_close(target.card);
+                    }
                     return self.refuse_chat_close(target.card, current, error);
                 }
                 self.chat_ui.close_refused.remove(&current.id);

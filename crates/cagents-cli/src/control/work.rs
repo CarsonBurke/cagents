@@ -11,6 +11,7 @@ use cagents::work::{
     RemovalPlan, Removed, Request, Response, Review, SavedSnapshot, Scope,
     holders::{Contributor, Holders, SendBack},
 };
+use cagents::worktree_content::Verdict;
 use cagents_work_client::{self as work_client, BOARD_TIMEOUT, FRESH_BOARD_TIMEOUT};
 
 mod holders;
@@ -626,7 +627,7 @@ fn remove(
     let Response::RemovalPlan(plan) = daemon.send(request, timeout)? else {
         return Err(AppError::new("work", "Unexpected Work board response"));
     };
-    // The removal, which may take minutes, asks on a connection of its own.
+    // The removal, which reads the worktree again, asks on a connection of its own.
     drop(daemon);
     let described = plan_human(&plan);
     if arguments.dry_run {
@@ -686,7 +687,7 @@ fn remove(
     };
     Ok(CommandOutput {
         command: "work.rm",
-        human: removed_human(&removed),
+        human: removed_human(&removed, &plan.inspection.verdict),
         data: json!({ "plan": plan, "removed": removed }),
     })
 }
@@ -832,14 +833,21 @@ fn plan_human(plan: &RemovalPlan) -> String {
     lines.join("\n")
 }
 
-/// What a removal did. The snapshot is in that device's repository alone, so
-/// the command to restore it names the device.
-fn removed_human(removed: &Removed) -> String {
+/// What a removal did to a worktree of which its plan gave this `verdict`. The
+/// snapshot is in that device's repository alone, so the command to restore it
+/// names the device.
+fn removed_human(removed: &Removed, verdict: &Verdict) -> String {
     let mut lines = vec![format!("Removed {}", removed.path.display())];
     if let Some(snapshot) = &removed.snapshot {
         let refname = &snapshot.refname;
+        // No plan names the others, which are kept unasked.
+        let held = if matches!(verdict, Verdict::Unsaved { .. }) {
+            "Unsaved work is"
+        } else {
+            "Commits it had moved away from are"
+        };
         lines.push(format!(
-            "Unsaved work is in {refname}; bring the worktree back with `{} work restore {}`",
+            "{held} in {refname}; bring the worktree back with `{} work restore {}`",
             super::format::program(),
             refname.rsplit('/').next().unwrap_or(refname),
         ));
@@ -927,7 +935,7 @@ fn list(
         board.items.retain(|item| item.column == column);
     }
     let holders_shown = !board.items.is_empty()
-        && (arguments.fields.is_empty() || arguments.fields.iter().any(|field| field == "holder"));
+        && (arguments.fields.is_empty() || selects_holders(&arguments.fields));
     // The board is worth listing without its holders.
     let mut reads_on = true;
     let (holders, holders_unavailable) = if holders_shown {
@@ -1081,6 +1089,13 @@ impl Listing<'_> {
     }
 }
 
+/// Whether any of the `fields` asked for comes from reading who holds each card.
+fn selects_holders(fields: &[String]) -> bool {
+    fields
+        .iter()
+        .any(|field| matches!(field.as_str(), "holder" | "sent_back"))
+}
+
 /// The listed board as `--json` reports it: the scope it was asked for,
 /// each project once, with the default branch its cards compare against,
 /// and the cards the listing shows, newest activity first, as compact rows.
@@ -1118,9 +1133,7 @@ fn board_json(
         })
         .collect();
     if detail == Detail::Complete {
-        let holders = selected
-            .iter()
-            .any(|field| matches!(field.as_str(), "holder" | "sent_back"));
+        let holders = selects_holders(selected);
         return Row::new(Detail::Sparse)
             .put("cards", super::fields::select(cards, selected))
             .put("omitted", &listed.omitted)
