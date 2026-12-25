@@ -12320,6 +12320,23 @@ mod repository_clone_navigation {
         read(&mut app);
         assert!(app.held_edit_due().is_some());
         assert!(app.held_edit_due().is_none(), "opened once");
+        app.window_exit.update_prepared = true;
+        app.status = None;
+        drop(app.open_held_edit());
+        assert!(app.input_focus.held_edit.is_none());
+        assert!(app.status.is_none(), "an update is prepared, so none opens");
+
+        app.window_exit.update_prepared = false;
+        press(&mut app);
+        read(&mut app);
+        app.window_exit.update_prepared = true;
+        assert!(app.held_edit_due().is_none(), "nor is one released");
+        assert!(app.input_focus.held_edit.is_none());
+        app.window_exit.update_prepared = false;
+
+        press(&mut app);
+        read(&mut app);
+        assert!(app.held_edit_due().is_some());
         let open = app.open_held_edit();
         settle(&mut app, open).await;
         let card = app.workspace.focused().unwrap();
