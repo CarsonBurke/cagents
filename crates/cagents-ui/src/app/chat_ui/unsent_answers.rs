@@ -22,6 +22,19 @@ fn asked(request: &chat::Request, field: &chat::Field) -> String {
     asked.finalize().to_hex().to_string()
 }
 
+/// Whether `now` asks what `before`, a request with the same ID, did. It goes
+/// by what [`asked`] does.
+fn asks_the_same(before: &chat::Request, now: &chat::Request) -> bool {
+    before.title == now.title
+        && before.description == now.description
+        && before.fields.len() == now.fields.len()
+        && before.fields.iter().zip(&now.fields).all(|(before, now)| {
+            before.id == now.id
+                && before.label == now.label
+                && before.description == now.description
+        })
+}
+
 /// Said over the message box that has the words typed for a question.
 const QUESTION_GONE: &str =
     "The question you were answering is no longer open. What you typed is here.";
@@ -163,9 +176,16 @@ impl Runtime {
         self.put_answers_back();
     }
 
-    /// Sets aside the answers begun to questions `snapshot` no longer asks.
+    /// Sets aside the answers begun to questions `snapshot` no longer asks, and
+    /// closes the notes of refusals it no longer waits for. A question can also
+    /// go by another taking its ID, which has to start with no answer.
     pub(super) fn keep_answers_of_gone_questions(&mut self, snapshot: &Snapshot) {
-        let asks = |id: &str| snapshot.requests.iter().any(|request| request.id == id);
+        let shown = Arc::clone(&self.snapshot);
+        let asks = |id: &str| {
+            let now = snapshot.requests.iter().find(|request| request.id == id);
+            let before = shown.requests.iter().find(|request| request.id == id);
+            now.is_some_and(|now| before.is_none_or(|before| asks_the_same(before, now)))
+        };
         if !self.answers.keys().all(|(id, _)| asks(id)) {
             let gone: Vec<_> = self
                 .begun_answers()
@@ -174,6 +194,7 @@ impl Runtime {
             self.saved_answers.extend(gone);
             self.answers.retain(|(id, _), _| asks(id));
         }
+        self.denial_notes.retain(|id| asks(id));
         // An answer set aside says for itself whether it was sent.
         self.doubtful_answers
             .retain(|id| asks(id) || self.commands.answering(id));
@@ -897,6 +918,126 @@ pub(super) mod tests {
             chat_runtime(&app, card).unsent_text().trim_end(),
             "It has the trace\nThen tidy up"
         );
+    }
+
+    /// A restarted agent numbers its questions from the start, so another can
+    /// take the ID of the one being answered, seen or not. It starts empty,
+    /// and what was typed goes where it does for a question that is gone.
+    #[test]
+    fn another_question_with_the_same_id_starts_empty() {
+        for hidden in [false, true] {
+            let (mut app, card) = begun();
+            type_secret(&mut app, card);
+            // Published again, it is still the question being answered.
+            ask(&mut app, card, "Before I start", "Two reports");
+            assert_eq!(answer(&app, card, "report"), ["second"]);
+            assert_eq!(answer(&app, card, "why"), ["It has the trace"]);
+            assert_eq!(answer(&app, card, "token"), [SECRET]);
+
+            if hidden {
+                let runtime = chat_runtime_mut(&mut app, card);
+                let mut snapshot = (*runtime.snapshot).clone();
+                snapshot.generation += 1;
+                snapshot.requests[0].title = "Another question".into();
+                runtime.show(false);
+                runtime.cool();
+                runtime
+                    .handle()
+                    .unwrap()
+                    .replace_snapshot_for_test(snapshot);
+                runtime.refresh();
+                assert_eq!(runtime.snapshot.requests[0].title, "Another question");
+                assert_eq!(app.unsent_text().answers.len(), 2);
+                chat_runtime_mut(&mut app, card).show(true);
+            }
+            ask(&mut app, card, "Another question", "Two reports");
+            for field in ["report", "why", "token"] {
+                assert!(answer(&app, card, field).is_empty(), "{field}, {hidden}");
+            }
+            assert_eq!(app.unsent_text().answers.len(), 2);
+            assert_secret_is_nowhere(&app);
+
+            let mut snapshot = (*chat_runtime(&app, card).snapshot).clone();
+            snapshot.generation += 1;
+            snapshot.busy = false;
+            snapshot.requests.clear();
+            show_chat_snapshot_for_test(&mut app, card, snapshot);
+            assert_eq!(
+                chat_runtime(&app, card).unsent_text().trim_end(),
+                "It has the trace\nThen tidy up"
+            );
+            assert_eq!(chat_composer_note_for_test(&app, card), Some(QUESTION_GONE));
+        }
+    }
+
+    /// An answer that may have arrived was to the question it was given to,
+    /// not to the one that has its ID now.
+    #[test]
+    fn another_question_with_the_same_id_is_not_in_doubt() {
+        let (mut app, card) = begun();
+        chat_runtime_mut(&mut app, card).answer_failed("1", true);
+        ask(&mut app, card, "Another question", "Two reports");
+        let target = chat_runtime(&app, card).target;
+        drop(app.update(Message::ChatUi(Action::Field(
+            target,
+            "1".into(),
+            "why".into(),
+            "It is newer".into(),
+        ))));
+        let answers = app.unsent_text().answers;
+        assert_eq!(answers.len(), 3);
+        for answer in answers {
+            let newer = answer.values == ["It is newer"];
+            assert_eq!(answer.sent, !newer, "{:?}", answer.values);
+        }
+    }
+
+    /// The note begun for one refusal is neither open nor written for another
+    /// approval that has its ID.
+    #[test]
+    fn a_denial_note_stays_out_of_another_approval_with_the_same_id() {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let card = live_chat_for_provider(&mut app, Provider::Claude, Some("asks"));
+        let target = chat_runtime(&app, card).target;
+        let approve = |app: &mut Cagents, command: &str| {
+            let mut snapshot = (*chat_runtime(app, card).snapshot).clone();
+            snapshot.generation += 1;
+            snapshot.busy = true;
+            snapshot.requests = vec![chat::Request {
+                kind: chat::RequestKind::Approval,
+                id: "1".into(),
+                title: "Claude: Bash".into(),
+                description: command.into(),
+                fields: vec![field(chat::DENIAL_NOTE, &[], false)],
+                actions: vec![chat::Choice {
+                    id: chat::DENY.into(),
+                    label: "Deny".into(),
+                    description: String::new(),
+                }],
+                subject: None,
+            }];
+            show_chat_snapshot_for_test(app, card, snapshot);
+        };
+        approve(&mut app, "rm -r build");
+        for message in [
+            Action::DenialNote(target, "1".into(), true),
+            Action::Field(
+                target,
+                "1".into(),
+                chat::DENIAL_NOTE.into(),
+                "Keep the build".into(),
+            ),
+        ] {
+            drop(app.update(Message::ChatUi(message)));
+        }
+        approve(&mut app, "rm -r build");
+        assert!(chat_runtime(&app, card).denial_notes.contains("1"));
+        assert_eq!(answer(&app, card, chat::DENIAL_NOTE), ["Keep the build"]);
+
+        approve(&mut app, "ls");
+        assert!(chat_runtime(&app, card).denial_notes.is_empty());
+        assert!(answer(&app, card, chat::DENIAL_NOTE).is_empty());
+        assert_eq!(app.unsent_text().answers.len(), 1);
     }
 
     /// A chat that opens again in its pane has them, under the session that
