@@ -2884,10 +2884,10 @@ fn change(
 /// refused, says nothing about usage.
 fn still_says_limit(provider: Provider, handle: &runtime::Handle) -> bool {
     use chat::failure::{Failure, FailureKind};
-    handle
-        .failure()
-        .and_then(|failure| Failure::parse(provider, &failure))
-        .is_some_and(|failure| failure.kind == FailureKind::AccountLimit)
+    handle.failure().is_some_and(|failure| {
+        Failure::parse(provider, &failure)
+            .is_some_and(|failure| failure.kind == FailureKind::AccountLimit)
+    })
 }
 
 /// Whether the provider refused the turn that ended in `failure` before it
