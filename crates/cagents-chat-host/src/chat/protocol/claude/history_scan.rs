@@ -249,7 +249,7 @@ pub(super) fn assert_same(kept: &History, whole: &History) {
         result_calls,
         steers,
         stop_markers,
-        update_stops,
+        stop_notices,
         stopped_tools,
         unavailable_results,
         tool_identities,

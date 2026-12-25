@@ -114,6 +114,16 @@ impl Store {
             tx.execute_batch("ALTER TABLE halted ADD COLUMN by_owner INTEGER NOT NULL DEFAULT 0;")
                 .map_err(failed)?;
         }
+        // Nor does this table. It keeps the turn each chat was asked to stop
+        // in so a daemon that starts while it winds down or right after still
+        // treats that exact turn as stopped.
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS stopped (
+                 session TEXT PRIMARY KEY NOT NULL,
+                 turn INTEGER NOT NULL
+             ) WITHOUT ROWID;",
+        )
+        .map_err(failed)?;
         // Nor does this table. What those versions leave in it permits a chat a
         // mode, and never gives it one.
         tx.execute_batch(
@@ -132,24 +142,40 @@ impl Store {
         Ok(Self(connection))
     }
 
+    /// Drops what [`load`](Self::load) and [`load_latest`](Self::load_latest)
+    /// leave out as too old. That waits for the disk, so a start doesn't do it
+    /// before it goes on.
+    pub(super) fn forget_old(&self, now: u64) -> Result<(), String> {
+        for (delete, kept) in [
+            (
+                "DELETE FROM unfinished WHERE changed_at_unix_ms < ?1",
+                KEPT_MS,
+            ),
+            (
+                "DELETE FROM latest WHERE changed_at_unix_ms < ?1",
+                LATEST_KEPT_MS,
+            ),
+        ] {
+            self.0
+                .execute(delete, params![stored(now.saturating_sub(kept))])
+                .map_err(failed)?;
+        }
+        Ok(())
+    }
+
     /// Every chat remembered, without those stopped too long ago to matter
     /// and any this version cannot read.
     pub(super) fn load(&mut self, now: u64) -> Result<BTreeMap<TerminalId, Entry>, String> {
-        self.0
-            .execute(
-                "DELETE FROM unfinished WHERE changed_at_unix_ms < ?1",
-                params![stored(now.saturating_sub(KEPT_MS))],
-            )
-            .map_err(failed)?;
         let mut statement = self
             .0
             .prepare(
                 "SELECT session, provider, conversation, state, commands, changed_at_unix_ms
-                 FROM unfinished",
+                 FROM unfinished WHERE changed_at_unix_ms >= ?1",
             )
             .map_err(failed)?;
+        let since = stored(now.saturating_sub(KEPT_MS));
         let rows = statement
-            .query_map([], |row| {
+            .query_map(params![since], |row| {
                 Ok((
                     row.get::<_, String>(0)?,
                     row.get::<_, String>(1)?,
@@ -229,6 +255,29 @@ impl Store {
             .map_err(failed)
     }
 
+    /// The turn each chat was in when last asked to stop.
+    pub(super) fn load_stopped(&mut self) -> Result<BTreeMap<TerminalId, u64>, String> {
+        let mut statement = self
+            .0
+            .prepare("SELECT session, turn FROM stopped")
+            .map_err(failed)?;
+        let rows = statement
+            .query_map([], |row| {
+                let session: String = row.get(0)?;
+                let turn = row
+                    .get::<_, i64>(1)
+                    .ok()
+                    .and_then(|turn| u64::try_from(turn).ok());
+                let stopped = session.parse().ok().zip(turn);
+                crate::host::try_out::saw("stopped", &session, stopped.is_some());
+                Ok(stopped)
+            })
+            .map_err(failed)?;
+        rows.filter_map(Result::transpose)
+            .collect::<rusqlite::Result<_>>()
+            .map_err(failed)
+    }
+
     /// The permission modes somebody picked, without any this version cannot
     /// read. Such a chat counts as one nobody picked a mode for, and the other
     /// chats keep theirs.
@@ -252,22 +301,18 @@ impl Store {
 
     /// What each chat was last asked and last said.
     pub(super) fn load_latest(&mut self, now: u64) -> Result<Vec<(TerminalId, Latest)>, String> {
-        self.0
-            .execute(
-                "DELETE FROM latest WHERE changed_at_unix_ms < ?1",
-                params![stored(now.saturating_sub(LATEST_KEPT_MS))],
-            )
-            .map_err(failed)?;
         let mut statement = self
             .0
             .prepare(
                 "SELECT session, asked, said, started_at_unix_ms, finished_at_unix_ms
-                 FROM latest ORDER BY changed_at_unix_ms DESC LIMIT ?1",
+                 FROM latest WHERE changed_at_unix_ms >= ?1
+                 ORDER BY changed_at_unix_ms DESC LIMIT ?2",
             )
             .map_err(failed)?;
+        let since = stored(now.saturating_sub(LATEST_KEPT_MS));
         let time = |at: Option<i64>| at.and_then(|at| u64::try_from(at).ok());
         let rows = statement
-            .query_map(params![LATEST_LOADED], |row| {
+            .query_map(params![since, LATEST_LOADED], |row| {
                 Ok((
                     row.get::<_, String>(0)?,
                     Latest {
@@ -291,12 +336,14 @@ impl Store {
         Ok(all)
     }
 
-    /// Remembers each chat as given, or forgets it, and who stopped each of
-    /// `halts`, if anyone did, and what was picked for each of `picks`.
+    /// Remembers each chat as given, or forgets it, who stopped each of
+    /// `halts`, if anyone did, which turn each of `stopped` was asked to stop
+    /// in, and what was picked for each of `picks`.
     pub(super) fn write(
         &mut self,
         changes: &[(TerminalId, Option<Entry>)],
         halts: &[(TerminalId, Option<Who>)],
+        stopped: &[(TerminalId, Option<u64>)],
         latest: &[(TerminalId, Option<Latest>)],
         picks: &[(String, Option<Pick>)],
         now: u64,
@@ -310,6 +357,17 @@ impl Store {
                     params![session, *who == Who::Owner],
                 ),
                 None => tx.execute("DELETE FROM halted WHERE session = ?1", [session]),
+            }
+            .map_err(failed)?;
+        }
+        for (session, turn) in stopped {
+            let session = session.to_string();
+            match turn {
+                Some(turn) => tx.execute(
+                    "INSERT OR REPLACE INTO stopped (session, turn) VALUES (?1, ?2)",
+                    params![session, stored(*turn)],
+                ),
+                None => tx.execute("DELETE FROM stopped WHERE session = ?1", [session]),
             }
             .map_err(failed)?;
         }

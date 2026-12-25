@@ -71,9 +71,10 @@ are listed there too, if there are any.
   To open the project itself then, use the Worktrees pane: the row with the house
   for a repository, or **Project folder** for a folder without Git. The Files
   panel lists children as you expand directories; Git actions appear only for Git
-  projects. Folder projects survive restarts. If you later run `git init`,
-  remove and reopen the project to enable Git features; existing open folder
-  projects keep their identity and channels. `cagents project open PATH` and
+  projects. Folder projects survive restarts. After `git init` in the
+  folder, the open project gains its Git features in place, keeping its name,
+  position, channels and panes. If that `.git` is deleted, it is a plain folder
+  again until one returns. `cagents project open PATH` and
   `cagents channel spawn --repository PATH` accept the same folders.
 
 ### Trust a project in chats
@@ -238,9 +239,11 @@ What the project forbids still holds where the agent has a way to be told, and c
   worktree is then deleted only if there is nothing to tell you, and otherwise
   the dialog shows what it found and waits for another press. The main
   checkout cannot be deleted, nor one locked with `git worktree lock`; a lock
-  that an interrupted creation left behind is cleared for you. Pending editor
-  saves must finish first. **Delete worktree** in another computer's own worktree tools
-  asks in the same dialog, so its repository has to be open as a project.
+  that an interrupted creation left behind is cleared for you. The dialog names
+  any [candidate](#candidates) filed from the worktree that is still open.
+  Pending editor saves must finish first. **Delete worktree** in another
+  computer's own worktree tools asks in the same dialog, so its repository has
+  to be open as a project.
 - Contextual external-editor icons open the current project, worktree, or file
   in your external editor.
 
@@ -625,12 +628,21 @@ action buttons on hover. **Untracked** leaves out ignored files. Lists and
 counts update by themselves; where cagents can't watch the files, as on a
 network drive, they can be a minute behind.
 
+### Create a pull request
+
+**Open or create pull request…** on a worktree publishes its branch first when
+GitHub doesn't have it, or pushes its new commits. The dialog says how many, and
+the button says so. It never pushes the branch your work lands on. If you
+committed there, choose **New worktree from this branch…** in the same menu
+first: the new branch has your commits. If the branch was published but the pull
+request wasn't created, cagents says so.
+
 ### If creating a pull request fails
 
 Your title, description, branches and draft setting are kept, so you can correct
-what is wrong and try again. Often the branch isn't on GitHub yet: push it first.
-If GitHub's answer was lost, check there, then tick **I checked GitHub; no pull request
-was created** to try again, so you don't open it twice.
+what is wrong and try again. If GitHub's answer was lost, check there, then tick
+**I checked GitHub; no pull request was created** to try again, so you don't open
+it twice.
 
 ## Pull request review
 
@@ -752,6 +764,15 @@ Threads whose lines are unavailable,
 including non-text files, also appear above the file so their replies and
 resolution controls remain reachable.
 
+**Ask about this** beside **Reply** puts the discussion, with its file and
+lines, in the message box of an open chat that works on the pull request. With
+none, it goes to the chat this window began for that pull request, or to a new
+one, and a notice says which. It is quoted as
+[lines you ask about](#images-and-diffs-in-the-editor) are, for you to send. Of
+a long discussion, the first comment and the newest of the first 100 are quoted.
+HTML comments and invisible characters are left out; open the quote to read
+exactly what is sent.
+
 **Review** opens a popover with an optional pull request comment and
 **Comment**, **Approve**, or **Request changes**; once you have pending
 comments the button becomes **Finish review** with their count. Save or cancel
@@ -768,6 +789,8 @@ Press **Merge** on an open pull request's page, or on its Work row in the
 inspector. The page shows what stands against merging: a reviewer who asked for
 changes, and whether commits came since, and checks that failed or are still
 running. When GitHub hasn't said whether it can be merged, the page says that.
+**Ask about these** under the failed checks quotes their results and links in
+the same way. It doesn't fetch their logs.
 
 Merging asks first. The question names the branch, the commit and everything
 that stands against it, and shows the commit message, which you can edit. Lines
@@ -877,8 +900,10 @@ what you typed as the branch instead. Without a key, or when Linear can't be
 reached, the dialog says so and the branch is the ID, with the title from a URL.
 
 The dialog says what it will create: a new branch and what that starts from, or
-a branch that exists already, here or on a remote. A base such as `main` means
-your local branch. If it is behind its remote copy, as last fetched, the dialog
+a branch that exists already, here or on a remote. **Base branch** is only for a
+new branch. For an existing one the dialog says it isn't used and keeps it.
+**Clear base branch** empties it. A base such as `main` means your local branch.
+If it is behind its remote copy, as last fetched, the dialog
 says by how many commits and offers the remote one. A branch that starts from a
 remote one, as a new branch does by default, starts from what the remote has at
 that moment, if your repository fetches that branch. If the remote can't be
@@ -1346,7 +1371,9 @@ An agent can file its branch for review with `cagents candidates create`, which
 gives the row a title and description of its own and a page to read them on.
 Until it has a pull request, press the branches button to list it. A worktree
 or chat whose work was filed links to that page. A selection of filed
-work can be dismissed together.
+work can be dismissed together, and its worktrees deleted with it. A worktree
+that another open candidate was filed from stays. To delete it anyway, choose
+**Delete worktree…** in its own menu.
 
 An agent with Full approvals can review and settle filed work as you can: send
 feedback to the agent that wrote it or to a new chat, change its description,
@@ -1395,7 +1422,8 @@ judges what removal would lose:
   mounted inside it, or more than 1 GiB of untracked files.
 
 Ignored files, such as `node_modules` and `.env`, are always deleted with the
-worktree; the plan lists them. A snapshot cannot keep files that a clean
+worktree; the plan lists them. It also names any [candidate](#candidates) filed
+from the worktree that is still open. A snapshot cannot keep files that a clean
 filter changes on their way into Git, nor repositories nested inside the
 worktree. When those are present, only `--discard` removes it. `--discard`
 deletes everything the worktree alone holds, including commits that no branch
@@ -1618,6 +1646,13 @@ name is at the top of its form instead. Left empty, the name is made from how
 the instructions begin. These settings open by themselves when one of them was
 chosen or still has to be.
 
+If cagents can't tell whether a save went through, the form stays open with what
+you wrote. Choose **Save** again: an automation that was already made is not made
+a second time, unless the background service is still an older version. If it was
+removed in the meantime, the form says so, and saving once more adds it as a new
+one. An automation you open from a chat while another is being saved or changed
+opens once that is done.
+
 The account starts as **Auto**: cagents picks each run's account by the usage
 each has left. Your default account, if you set one, comes first until it is out
 of usage or signed out. If an account is set for the project, every new chat
@@ -1734,6 +1769,12 @@ have resumed the automation by then. A run you start with
 **Run now…** while the automation is paused still goes on after its wait,
 also when you enable the automation meanwhile.
 
+If the waiting run was cut off in the middle of its work, such as by a restart, it
+may have left something half done. Pausing the automation then ends that run with an
+uncertain outcome, and the automation can't be enabled again until you have ended
+the run's agent. One that answers permission prompts, or works through the steward
+queue, can.
+
 ### Keep one chat across runs
 
 Each run has a chat of its own, which closes when the run is done. With
@@ -1746,6 +1787,12 @@ chat stays in run history, and in the window while its pane is open.
 automation on. If the chat's agent stops by itself after a run, the next run
 opens the same chat again. If it can't after five tries, that run fails without
 sending anything, and the one after it starts a new chat.
+
+If the chat's agent crashes in the middle of a run, that run fails, its prompt
+isn't sent again, and the automation stays on. The next run opens the same chat
+again in the same way. After two such runs in a row the automation pauses, since
+the chat itself may be what makes its agent crash. End that chat, then enable the
+automation again: its next run starts a new chat.
 
 Subagents that a run with a chat of its own leaves at work when it ends may go on for
 up to six hours. Until they are done, the run says that its subagents are still at
@@ -1831,9 +1878,26 @@ terminal for an agent in one. The sidebar marks that chat as waiting for you. If
 chat isn't open, the request has its own row under its project. You get one
 notification, unless you turned those off. **Review request** opens **Approve
 scheduled work?** with the prompt, schedule, directory, channel, account, model,
-permissions and any command it runs first. Hidden characters are written out, such
-as `\u{200b}`. **Approve and enable** creates the automation; **Decline** creates
-nothing. The agent is told which you chose.
+permissions and any command it runs first. It also says when runs won't show in
+the window by themselves. Hidden characters are written out, such as `\u{200b}`.
+**Approve and enable** creates the automation; **Decline** creates nothing. The agent
+is told which you chose.
+
+You can also answer from a terminal:
+
+```sh
+cagents automation proposals
+cagents automation proposals REQUEST_ID
+cagents automation approve REQUEST_ID --revision REVISION
+cagents automation decline REQUEST_ID --revision REVISION
+```
+
+The first lists the unanswered requests of every open project. With an ID it
+shows all that one request would run: its instructions, shell precheck, schedule
+and timezone, directory, channel, account, model and permissions, and the chat
+that asked. `approve` and `decline` take the revision shown there. If the request
+is at another revision, nothing is decided and you are told to look at it again.
+Agents can't use these commands to list or answer requests.
 
 ### Automations that answer permission prompts
 
@@ -1847,8 +1911,9 @@ turn, never types a secret, and can leave a prompt for you, with a note. It is g
 prompt with the chat's title, the first message you wrote there and the latest
 four, and the last dozen entries of the conversation. Your own messages count
 as your instructions, so what you ruled out there stays ruled out; long ones
-are shortened, and it is told where. Lines you ask about from a diff and words
-you quote from the conversation are marked as quoted, not as yours. Text you
+are shortened, and it is told where. Lines you ask about from a diff, a pull
+request's discussions and failed checks, and words you quote from the
+conversation are marked as quoted, not as yours. Text you
 paste or drop into a message yourself counts as yours, because cagents can't
 tell it from what you type. Everything else, such as an agent's
 replies, the output of tools, and tasks and messages from other agents and
@@ -2022,16 +2087,18 @@ A saved command is instructions you start an agent on again and again, such as
 on them. Choose one and press **Enter**. When it needs a pull request or an issue,
 it takes the one open in the focused pane, also in a browser pane. A pull request
 of another of your projects runs in that project. With none open there, the command
-runs in the current project, on the pull request of the current worktree when it
-needs one. A command that needs something
+runs in the current project, or the open pull request's or focused pull-request
+list's project when none is selected, on the pull request of the current worktree
+when it needs one. A command that needs something
 the palette cannot tell from where you are, such as an issue number
 or a note you type, asks for it in the palette first.
 
 Once started, the palette shows where the run went, as agent, account and
 model, with why that account was chosen, and **Open agent** focuses the new
-agent's pane. A command the background service cannot start says why, with the way out it
-offers: open the project it needs, wait for the run already going, sign in,
-or run on the account whose usage resets soonest.
+agent's pane. Its tab is named after the command and what it runs on, such as
+"Review · PR #48". A command the background service cannot start says why, with
+the way out it offers: open the project it needs, wait for the run already
+going, sign in, or run on the account whose usage resets soonest.
 
 **New command…** and **Manage commands** in the palette open the **Commands**
 view of the Automations pane. There you write a command's name, instructions
@@ -2245,6 +2312,13 @@ the moment an alert is sent can lose or repeat it.
   use **Ctrl+click** or **F12** for its definition, and **Shift+F12** for references.
   **Alt+Shift+F**, or **Format file** in the context menu, lays the file out the way
   its language server does.
+- **Shift+F6**, or **Rename symbol** in the context menu, renames the symbol at
+  the caret wherever its language server finds it. In ceditor **F2** does too; in
+  cagents that key renames the pane. **Ctrl+.**, or **Quick fix**, lists what the
+  server offers for the caret, the selection or a problem on the line. A change
+  that reaches other files is made in all of them or in none: it is refused if
+  one of them is read-only, has unsaved edits in another pane or changes
+  meanwhile. **Undo** in the line under the editor puts every one back.
 - **Alt+Left** (**Cmd+Ctrl+Left** on macOS), or the mouse's back button, returns
   to where you were before a definition, a line or another file took you away,
   and **Alt+Right** (**Cmd+Ctrl+Right** on macOS) goes forward again. **Ctrl+G**
@@ -2283,13 +2357,15 @@ the moment an alert is sent can lose or repeat it.
   back. In a split diff a row counts with both its lines. A new or deleted file
   is staged whole. **Stage this change** and **Revert this change** take the
   whole change that the lines are part of.
-- **Ask about these lines** puts the selected lines, and where they
-  are, in the message box of a chat: the one whose change you are looking at, else one
-  known to have worked on that branch or pull request, else one you used in the same
-  folder, or a new one. The status bar says while the chat is being found. If you go
-  to another pane meanwhile, nothing is added and a notice says so. The lines stand
-  folded above what you write: press them to read them, and **×** or Delete to take
-  them off. Several can go in one message. Nothing is sent until you send it.
+- **Ask about these lines** puts the selected lines, and where they are, in the
+  message box of a chat: the one whose change you are looking at, else one known
+  to have worked on that branch or pull request, else one you used in the same
+  folder, or a new one. Lines of a pull request go to the chat this window began
+  for it, or to a new one. The status bar says while the chat is being found. If
+  you go to another pane meanwhile, nothing is added and a notice says so. The
+  lines stand folded above what you write: press them to read them, and **×** or
+  Delete to take them off. Several can go in one message. Nothing is sent until
+  you send it.
 - Unchanged diff regions fold by default, with context around each change.
   Expand a region from either end or reveal it entirely. Editor settings can
   turn off **Hide unchanged lines in diffs**.
@@ -2573,10 +2649,14 @@ ahead of the rest. Its context menu copies it, and hovering its text shows
 more of it. Two or more messages sit under a heading that folds them, numbered
 in the order they go; where some go at the next step and others the next turn,
 each says which instead. **Send now** hands what is waiting to the agent before
-the turn ends, where the agent can take it early. While it is offered, the
+the turn ends, where the provider can take it early. While it is offered, the
 send key does the same when nothing is typed or attached and no request waits
-for your answer. If Claude Code doesn't answer within half a minute, the queue
-says **not taken yet, try again**; trying again never sends a message twice.
+for your answer. If that cuts a reply short, the reply ends with **This reply
+was cut short for your next message**. If Claude Code doesn't answer within
+half a minute, the queue says **not taken yet, try again**; trying again never
+sends a message twice. Messages still being sent after 30 seconds say **Not
+gone yet**. Try **Stop**, or `Esc` if you have a draft: it asks the agent to
+end the turn and give them back, which takes the agent's answer.
 
 Revising a waiting message means taking it back. The message leaves the queue
 and returns to the composer with its attachments, ahead of anything typed
@@ -2879,6 +2959,9 @@ A chat offers what its agent supports:
   mode that asks, restarts Antigravity on the same chat once any running turn
   ends, and the chat keeps that choice when it is reopened. If your organization
   requires approval for something, Antigravity still asks for it.
+  Its subagents ask for each file edit all the same. While a turn runs, cagents
+  answers for you where the edit is to the project's own files and nothing
+  restricts the chat. Commands, deletions and edits elsewhere are yours to decide.
 - **Muse**: its models, reasoning effort, permissions, approvals, `/compact`,
   stop, and images where it accepts them. Messages sent while it works wait for
   the next turn. Contributor mode is always off and contributor models are not

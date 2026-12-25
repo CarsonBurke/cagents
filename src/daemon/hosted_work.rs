@@ -8,7 +8,7 @@
 use super::{
     LOCK_OPEN_FLAGS, PinnedProcess, PlatformError, RuntimePaths, StoredLockMetadata, current_uid,
     holder_registry::{self, Process, Registered},
-    open_validated_pidfd, peer_scope, read_lock_metadata, validate_lock_file,
+    open_validated_pidfd, peer_scope, read_lock_metadata_while_held, validate_lock_file,
 };
 use std::{
     collections::BTreeMap,
@@ -241,7 +241,7 @@ pub(super) struct Row {
 }
 
 fn daemon(paths: &RuntimePaths) -> Daemon {
-    let lock = match OpenOptions::new()
+    let mut lock = match OpenOptions::new()
         .read(true)
         .custom_flags(LOCK_OPEN_FLAGS)
         .open(&paths.lock)
@@ -256,7 +256,7 @@ fn daemon(paths: &RuntimePaths) -> Daemon {
     if validate_lock_file(&paths.lock, &metadata, current_uid()).is_err() {
         return Daemon::Unnamed(None);
     }
-    match recorded_owner(&lock) {
+    match recorded_owner(&mut lock) {
         Ok(Some(process)) => Daemon::Named(process),
         Ok(None) => Daemon::Absent,
         Err(_) => Daemon::Unnamed(Some(metadata)),
@@ -265,11 +265,19 @@ fn daemon(paths: &RuntimePaths) -> Daemon {
 
 /// The live process `lock` records as its owner, or `None` when no one holds
 /// the lease.
-fn recorded_owner(lock: &File) -> Result<Option<Process>, PlatformError> {
+fn recorded_owner(lock: &mut File) -> Result<Option<Process>, PlatformError> {
     if !crate::user_runtime::exclusive_lock_is_held(lock)? {
         return Ok(None);
     }
-    let stored: StoredLockMetadata = read_lock_metadata(lock)?;
+    let stored: StoredLockMetadata = match read_lock_metadata_while_held(lock) {
+        Ok(stored) => stored,
+        Err(error) => {
+            if !crate::user_runtime::exclusive_lock_is_held(lock)? {
+                return Ok(None);
+            }
+            return Err(error);
+        }
+    };
     // Read before the check, which then vouches for this very process.
     let process = Process::read(i32::try_from(stored.pid).map_err(io::Error::other)?)?;
     open_validated_pidfd(lock, stored.pid)?;

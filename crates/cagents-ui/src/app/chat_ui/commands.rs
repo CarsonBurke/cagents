@@ -134,6 +134,19 @@ pub(super) struct PendingCommand {
 }
 
 impl PendingCommand {
+    /// Whether this is a change the person made to the conversation's
+    /// permissions.
+    fn changes_permissions(&self) -> bool {
+        matches!(self.choice, Some(Choice::PermissionMode(_)))
+            || matches!(
+                self.repeat,
+                Some(
+                    Command::UpdatePermissionSettings { .. }
+                        | Command::DismissPermissionDenial { .. }
+                )
+            )
+    }
+
     pub(super) fn new(id: u64, command: &Command) -> Self {
         let text = match command {
             Command::Prompt { text, .. } if !text.trim().is_empty() => Some(text.clone()),
@@ -935,6 +948,8 @@ pub(super) struct Commands {
     /// Whether the messages [`Self::accepted`], which are saved, changed
     /// since [`Self::take_accepted_changed`].
     accepted_changed: bool,
+    /// See [`Self::permission_error`].
+    permission_error: Option<String>,
 }
 
 /// A turn that a held provider command may start. Codex answers `/goal
@@ -1169,16 +1184,29 @@ impl Commands {
     /// is still on its way, which the permissions panel says it is waiting
     /// on. Reading the settings again is the app's own doing, not theirs.
     pub(super) fn awaiting_permissions(&self) -> bool {
-        self.iter().any(|pending| {
-            matches!(pending.choice, Some(Choice::PermissionMode(_)))
-                || matches!(
-                    pending.repeat,
-                    Some(
-                        Command::UpdatePermissionSettings { .. }
-                            | Command::DismissPermissionDenial { .. }
-                    )
-                )
-        })
+        self.iter().any(PendingCommand::changes_permissions)
+    }
+
+    /// The error a change of this conversation's permissions, or a read of its
+    /// permission settings, last came to. It stands for as long as the
+    /// conversation reports it.
+    pub(super) fn permission_error(&self) -> Option<&str> {
+        self.permission_error.as_deref()
+    }
+
+    /// Keeps `error`, which `pending` came to, where that was a change of
+    /// permissions or a read of their settings, as Load settings asks for. The
+    /// same words said of anything else are no longer of them.
+    pub(super) fn failed_with(&mut self, pending: &PendingCommand, error: &str) {
+        let reads = pending
+            .repeat
+            .as_ref()
+            .is_some_and(reports_permission_settings);
+        if reads || pending.changes_permissions() {
+            self.permission_error = Some(error.to_owned());
+        } else {
+            self.permission_error.take_if(|known| known == error);
+        }
     }
 
     /// Adds a command to the end of the line without dispatching yet. Callers
@@ -1300,18 +1328,75 @@ impl Commands {
             })
     }
 
+    /// Whether the command in flight is a read, navigation, settings, or
+    /// housekeeping command rather than a turn-starting, stopping, branching,
+    /// auth-resuming, or request-answering command, so Stop or StopSubagent
+    /// can overtake it safely.
+    fn non_prompt_in_flight(&self) -> bool {
+        self.in_flight.as_ref().is_some_and(|pending| {
+            pending.outgoing.is_none()
+                && pending.carried.is_none()
+                && pending.queued.is_none()
+                && match pending.repeat.as_ref() {
+                    Some(
+                        Command::LoadEarlier
+                        | Command::LoadLater
+                        | Command::Refresh
+                        | Command::Seek { .. }
+                        | Command::LoadFileChanges { .. }
+                        | Command::LoadFileChangePatches { .. }
+                        | Command::ReadTextCopy { .. }
+                        | Command::ListBranches
+                        | Command::SetModel { .. }
+                        | Command::SetFastMode { .. }
+                        | Command::SetPermissionMode { .. }
+                        | Command::RefreshPermissions
+                        | Command::UpdatePermissionSettings { .. }
+                        | Command::DismissPermissionDenial { .. }
+                        | Command::SetInterruptMode { .. }
+                        | Command::RemoveQueued { .. }
+                        | Command::SideQuestion(_)
+                        | Command::StopScheduled(_)
+                        | Command::ShowSchedule(_),
+                    ) => true,
+                    Some(
+                        Command::Prompt { .. }
+                        | Command::Slash { .. }
+                        | Command::Compact
+                        | Command::Interrupt
+                        | Command::StopSubagent { .. }
+                        | Command::StartQueued { .. }
+                        | Command::SendQueuedNow
+                        | Command::RunScheduled { .. }
+                        | Command::RunMissed(_)
+                        | Command::Branch { .. }
+                        | Command::ResumeAfterLogin { .. }
+                        | Command::Answer { .. }
+                        | Command::RevisePlan { .. },
+                    )
+                    | None => false,
+                }
+        })
+    }
+
     /// The waiting Stop or answer that goes now, ahead of the answer to the
-    /// message in flight. One goes at a time, in the order given.
+    /// command in flight. One goes at a time, in the order given.
     fn overtaking(&self, snapshot: &Snapshot) -> Option<usize> {
-        if self.ahead.is_some() || !self.unanswered_in_turn(snapshot) {
+        if self.ahead.is_some() {
+            return None;
+        }
+        let in_turn = self.unanswered_in_turn(snapshot);
+        let non_prompt = !in_turn && self.non_prompt_in_flight();
+        if !in_turn && !non_prompt {
             return None;
         }
         let coming = self.turn_coming(snapshot);
         self.waiting
             .iter()
             .position(|(pending, command)| match command {
-                command if command.answered_request().is_some() => true,
+                command if in_turn && command.answered_request().is_some() => true,
                 Command::Interrupt => snapshot.busy && (pending.at_once || !coming),
+                Command::StopSubagent { .. } => true,
                 _ => false,
             })
     }
@@ -1679,6 +1764,13 @@ impl Commands {
                 Effect::Choice(ref choice) => {
                     if !settling.choice_settled_by(choice, snapshot) {
                         self.settling.push(settling);
+                    } else if matches!(choice, Choice::PermissionMode(_))
+                        && !choice.shown_by(snapshot)
+                        && !snapshot.exited
+                        && reported_error(snapshot) != settling.error.as_deref()
+                    {
+                        // What undid the choice is what went wrong with it.
+                        self.permission_error = reported_error(snapshot).map(str::to_owned);
                     }
                 }
                 Effect::PermissionSettings => {
@@ -6966,5 +7058,264 @@ mod tests {
         let runtime = chat_runtime(&app, card);
         assert_eq!(runtime.commands.unconfirmed().len(), 1);
         assert!(runtime.commands.unconfirmed()[0].outgoing.lost);
+    }
+
+    /// Stop overtakes any non-prompt command in flight (`LoadEarlier`, `Seek`,
+    /// `SetModel`, `SetPermissionMode`, `Refresh`, `RefreshPermissions`) on a
+    /// busy chat, settles cleanly in either completion order, and still waits
+    /// when a prompt in flight has not started its turn yet.
+    #[test]
+    fn stop_overtakes_non_prompt_in_flight_commands_on_a_busy_chat() {
+        let non_prompt_commands = [
+            Command::LoadEarlier,
+            Command::Seek { index: 0 },
+            Command::SetModel {
+                model: "sonnet".into(),
+                reasoning: None,
+            },
+            Command::SetPermissionMode {
+                mode: "plan".into(),
+            },
+            Command::Refresh,
+            Command::RefreshPermissions,
+        ];
+        for command in non_prompt_commands {
+            for stop_finishes_first in [true, false] {
+                let mut commands = Commands::default();
+                let snapshot = Snapshot {
+                    busy: true,
+                    turn_generation: 2,
+                    ..Snapshot::default()
+                };
+                let first = PendingCommand::new(1, &command);
+                assert_eq!(
+                    commands.push(first, command.clone(), &snapshot).unwrap().id,
+                    1
+                );
+
+                // Stop overtakes immediately into `ahead`.
+                let stop = PendingCommand::new(2, &Command::Interrupt);
+                let dispatched = commands
+                    .push(stop, Command::Interrupt, &snapshot)
+                    .expect("Stop must overtake non-prompt in-flight command");
+                assert_eq!(dispatched.id, 2);
+                assert_eq!(dispatched.command, Command::Interrupt);
+                assert!(commands.stopping());
+                assert_eq!(commands.in_flight().unwrap().id, 1);
+                assert_eq!(commands.ahead.as_ref().unwrap().id, 2);
+                assert_eq!(commands.waiting(), 0);
+
+                // A trailing command waits until both in_flight and ahead finish.
+                let trailing = Command::SetModel {
+                    model: "opus".into(),
+                    reasoning: None,
+                };
+                let third = PendingCommand::new(3, &trailing);
+                assert!(commands.push(third, trailing, &snapshot).is_none());
+
+                let (first_done, second_done) = if stop_finishes_first { (2, 1) } else { (1, 2) };
+                assert_eq!(commands.finish(first_done).unwrap().id, first_done);
+                assert!(
+                    commands.next(&snapshot, true).is_none(),
+                    "trailing command waits until both active commands finish"
+                );
+                assert_eq!(commands.finish(second_done).unwrap().id, second_done);
+                assert_eq!(commands.next(&snapshot, true).unwrap().id, 3);
+                assert_eq!(commands.finish(3).unwrap().id, 3);
+                assert!(commands.is_idle());
+            }
+        }
+
+        // Idle chat: Stop does not overtake a non-prompt command in flight.
+        let mut commands = Commands::default();
+        let idle = Snapshot::default();
+        assert_eq!(
+            commands
+                .push(
+                    PendingCommand::new(1, &Command::LoadEarlier),
+                    Command::LoadEarlier,
+                    &idle
+                )
+                .unwrap()
+                .id,
+            1
+        );
+        assert!(
+            commands
+                .push(
+                    PendingCommand::new(2, &Command::Interrupt),
+                    Command::Interrupt,
+                    &idle
+                )
+                .is_none()
+        );
+        assert!(commands.ahead.is_none());
+        assert_eq!(commands.waiting(), 1);
+
+        // Prompt in flight whose turn has not begun yet: Stop still waits.
+        let mut commands = Commands::default();
+        let mut snapshot = Snapshot::default();
+        let send = Command::Prompt {
+            text: "Start work".into(),
+            attachments: Vec::new(),
+            mode: PromptMode::Send,
+        };
+        let mut pending = PendingCommand::new(1, &send);
+        pending.outgoing = Some(Outgoing::new(
+            "Start work".into(),
+            Vec::new(),
+            PromptMode::Send,
+            &snapshot,
+        ));
+        assert_eq!(commands.push(pending, send, &snapshot).unwrap().id, 1);
+        snapshot.busy = true;
+        assert!(
+            commands
+                .push(
+                    PendingCommand::new(2, &Command::Interrupt),
+                    Command::Interrupt,
+                    &snapshot
+                )
+                .is_none(),
+            "Stop must still wait when a prompt in flight has not started its turn"
+        );
+        assert!(commands.ahead.is_none());
+        assert_eq!(commands.waiting(), 1);
+
+        // StopSubagent also overtakes non-prompt commands in flight.
+        {
+            let mut commands = Commands::default();
+            let snapshot = Snapshot {
+                busy: true,
+                turn_generation: 2,
+                ..Snapshot::default()
+            };
+            assert_eq!(
+                commands
+                    .push(
+                        PendingCommand::new(1, &Command::LoadEarlier),
+                        Command::LoadEarlier,
+                        &snapshot
+                    )
+                    .unwrap()
+                    .id,
+                1
+            );
+            let stop_sub = Command::StopSubagent { id: "child".into() };
+            let dispatched = commands
+                .push(
+                    PendingCommand::new(2, &stop_sub),
+                    stop_sub.clone(),
+                    &snapshot,
+                )
+                .expect("StopSubagent must overtake non-prompt in-flight command");
+            assert_eq!(dispatched.id, 2);
+            assert_eq!(dispatched.command, stop_sub);
+            assert_eq!(commands.ahead.as_ref().unwrap().id, 2);
+        }
+
+        // Turn-starting, stopping, branching, and request-answering commands
+        // must NOT be overtaken by `Interrupt` or `StopSubagent`.
+        let non_overtakeable = [
+            Command::Compact,
+            Command::Slash {
+                command: "/review".into(),
+            },
+            Command::Prompt {
+                text: "Cancel the scheduled run".into(),
+                attachments: Vec::new(),
+                mode: PromptMode::Send,
+            },
+            Command::Interrupt,
+            Command::StopSubagent { id: "other".into() },
+            Command::StartQueued { id: "q1".into() },
+            Command::SendQueuedNow,
+            Command::RunMissed(cagents::chat::schedule::Stop::All),
+            Command::Branch { id: None },
+            Command::Answer {
+                request_id: "req".into(),
+                action: "allow".into(),
+                answers: Vec::new(),
+            },
+        ];
+        for in_flight in non_overtakeable {
+            for stop in [
+                Command::Interrupt,
+                Command::StopSubagent { id: "child".into() },
+            ] {
+                let mut commands = Commands::default();
+                let busy = Snapshot {
+                    busy: true,
+                    turn_generation: 2,
+                    ..Snapshot::default()
+                };
+                assert_eq!(
+                    commands
+                        .push(PendingCommand::new(1, &in_flight), in_flight.clone(), &busy)
+                        .unwrap()
+                        .id,
+                    1
+                );
+                assert!(
+                    commands
+                        .push(PendingCommand::new(2, &stop), stop.clone(), &busy)
+                        .is_none(),
+                    "{stop:?} must not overtake {in_flight:?}"
+                );
+                assert!(commands.ahead.is_none());
+                assert_eq!(commands.waiting(), 1);
+            }
+        }
+    }
+
+    /// Through full app dispatch, pressing Stop while `Seek` or `LoadEarlier`
+    /// is in flight dispatches `Command::Interrupt` immediately and finishes
+    /// cleanly regardless of which response arrives first.
+    #[test]
+    fn stop_overtakes_in_flight_seek_and_load_earlier_through_dispatch() {
+        for command in [Command::Seek { index: 0 }, Command::LoadEarlier] {
+            for stop_finishes_first in [true, false] {
+                let mut app = crate::app::tests::context_inspector_test_app(false);
+                let card = live_chat(&mut app, Some(KNOWN_THREAD));
+                let target = chat_runtime(&app, card).target;
+                publish(&mut app, card, |snapshot| {
+                    snapshot.busy = true;
+                    snapshot.turn_generation = 2;
+                    snapshot.has_earlier = true;
+                });
+
+                drop(app.update(Message::ChatUi(Action::Command(target, command.clone()))));
+                let first_id = chat_runtime(&app, card)
+                    .commands
+                    .in_flight()
+                    .expect("history command in flight")
+                    .id;
+
+                drop(app.update(Message::ChatUi(Action::Interrupt(target))));
+                let commands = &chat_runtime(&app, card).commands;
+                let stop_id = commands
+                    .ahead
+                    .as_ref()
+                    .expect("Stop must dispatch immediately ahead of in-flight history command")
+                    .id;
+                assert_ne!(stop_id, first_id);
+                assert!(commands.stopping());
+                assert_eq!(commands.waiting(), 0);
+                assert_eq!(commands.in_flight().unwrap().id, first_id);
+
+                let order = if stop_finishes_first {
+                    [stop_id, first_id]
+                } else {
+                    [first_id, stop_id]
+                };
+                for id in order {
+                    drop(app.update(Message::ChatUi(Action::CommandFinished(target, id, Ok(())))));
+                }
+                let runtime = chat_runtime(&app, card);
+                assert!(runtime.commands.is_idle());
+                assert!(!runtime.commands.stopping());
+                assert_eq!(runtime.error, None);
+            }
+        }
     }
 }

@@ -135,6 +135,16 @@ pub struct Checked {
     pub error: Option<String>,
 }
 
+impl Failed {
+    /// Whether this failure still refuses the version at `now`. One with a
+    /// retry time in the past has expired; one from the future was written
+    /// while the clock was wrong and says nothing about how long it has been.
+    pub(crate) fn is_active(&self, now: u64) -> bool {
+        self.retry
+            .is_none_or(|retry| (self.at..retry).contains(&now))
+    }
+}
+
 impl State {
     /// Whether `tree` did not work here, or somebody went back from it. When
     /// it may be offered again makes no difference.
@@ -145,15 +155,11 @@ impl State {
     /// Whether `tree` was tried here and did not work, or its version was
     /// taken back, so that it is not offered.
     pub fn refuses(&self, tree: &str, version: &str) -> bool {
-        // One from the future was written while the clock was wrong, and says
-        // nothing about how long it has been.
         let now = now().as_secs();
-        self.failed.iter().any(|failed| {
-            failed.tree == tree
-                && failed
-                    .retry
-                    .is_none_or(|retry| (failed.at..retry).contains(&now))
-        }) || self.withdrawn.iter().any(|it| it.version == version)
+        self.failed
+            .iter()
+            .any(|failed| failed.tree == tree && failed.is_active(now))
+            || self.withdrawn.iter().any(|it| it.version == version)
     }
 
     /// Somebody asks for a version, even if it did not work here before.

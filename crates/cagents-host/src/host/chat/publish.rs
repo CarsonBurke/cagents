@@ -822,6 +822,20 @@ fn start_publishing_inner(
         &process_launch.recipe.unset_environment,
         false,
     )?;
+    if process_launch.provider == Provider::Codex && !saved_history_only {
+        super::super::agent_execution::continuation::opens_fork(host, &requested_source);
+    }
+    if source.is_none() && !saved_history_only {
+        // What the last process changed to before it ended counts too, also where
+        // only the conversation's own record tells.
+        super::super::agent_execution::continuation::last_look(host, requested_source.id);
+        super::super::agent_execution::continuation::narrowed_elsewhere(
+            host,
+            &requested_source,
+            &process_launch,
+            kept_mode_within_limits(host, &requested_source, &process_launch),
+        );
+    }
     let kept = if !saved_history_only && source.is_none() && restart_launch.is_none() {
         retained_resume::settings_for_successor(
             host,
@@ -961,6 +975,14 @@ fn start_publishing_inner(
         chat::protocol::create_for_antigravity_policy_resume(&process_launch, policy)
     } else if process_launch.provider == Provider::Claude
         && !process_launch.needs_read_only_history()
+        && restart_launch.is_none()
+        && lost_with_power(host, requested_source.id)
+        && chat::protocol::claude::history_is_gone(&process_launch)
+    {
+        tracing::warn!(chat = %requested_source.id, "a conversation was lost with the power; it begins anew");
+        chat::protocol::create_claude_anew(&process_launch, claude_settings)
+    } else if process_launch.provider == Provider::Claude
+        && !process_launch.needs_read_only_history()
         && retained_actor::enabled(Provider::Claude, &chat::protocol::TransportSpec::JsonLines)
     {
         // The helper reads the history it will show and page through.
@@ -993,18 +1015,7 @@ fn start_publishing_inner(
         adapter.as_mut(),
     )
     .map_err(error)?;
-    if process_launch.provider == Provider::Codex && !saved_history_only {
-        super::super::agent_execution::continuation::opens_fork(host, &requested_source);
-    }
     if process_launch.provider == Provider::Codex && source.is_none() && !saved_history_only {
-        // What the last process changed to before it ended counts too.
-        super::super::agent_execution::continuation::last_look(host, requested_source.id);
-        super::super::agent_execution::continuation::narrowed_elsewhere(
-            host,
-            &requested_source,
-            &process_launch,
-            chosen_mode_within_limits(host, &requested_source, &process_launch),
-        );
         if let Some(mode) = chosen_mode_within_limits(host, &requested_source, &process_launch) {
             adapter.await_permission_mode(&mode);
             if super::super::agent_execution::continuation::is_recorded(host, &requested_source) {
@@ -2352,6 +2363,24 @@ fn recorded_agent_model_settings_for_resume(
     Some((agent.spec.model, agent.spec.reasoning_effort))
 }
 
+/// Whether the conversation of the agent of `session_id` may have been lost as
+/// the computer went down. Where nothing is saved of any other, it was moved or
+/// deleted.
+fn lost_with_power(host: &SharedHost, session_id: TerminalId) -> bool {
+    let Ok(registry) = super::super::agent_execution::registry(host) else {
+        return false;
+    };
+    let store = registry.lock().unwrap_or_else(|p| p.into_inner());
+    recorded_agent_for_resume(&store, session_id, Provider::Claude).is_some_and(|agent| {
+        store
+            .agent_conversation_at_risk(agent.id, super::super::agent_execution::now())
+            .unwrap_or_else(|error| {
+                tracing::warn!(%error, chat = %session_id, "cannot tell whether a conversation was lost with the power");
+                false
+            })
+    })
+}
+
 /// The permission mode the person chose for the saved conversation of
 /// `session`, whether or not an agent has it. Whatever opens that in a new
 /// process asks here.
@@ -2395,6 +2424,20 @@ fn chosen_mode_within_limits(
         .map(|mode| trust::mode_within_limits(host, session, launch, mode))
 }
 
+/// The permission mode kept for the saved conversation of `session`, also one
+/// of its agent that allows no less than the launch, or what a project that is
+/// off leaves of it in a process that `launch` starts. The caller doesn't hold
+/// the registry.
+fn kept_mode_within_limits(
+    host: &SharedHost,
+    session: &Session,
+    launch: &chat::Launch,
+) -> Option<String> {
+    chosen_mode_for_resume(host, session)
+        .or_else(|| agent_mode_for_resume(host, session))
+        .map(|mode| trust::mode_within_limits(host, session, launch, mode))
+}
+
 /// `settings`, which the last process of `session` had, for the one that
 /// `launch` starts. The caller holds neither the host nor the registry.
 fn settings_to_open_with(
@@ -2433,7 +2476,8 @@ fn agent_mode_for_resume(host: &SharedHost, session: &Session) -> Option<String>
     store.agent_chosen_mode(agent.id).ok().flatten()
 }
 
-fn recorded_agent_for_resume(
+/// The open agent of `provider` whose chat is `session_id`, or goes on in it.
+pub(in crate::host) fn recorded_agent_for_resume(
     store: &super::super::model::Registry,
     session_id: TerminalId,
     provider: Provider,

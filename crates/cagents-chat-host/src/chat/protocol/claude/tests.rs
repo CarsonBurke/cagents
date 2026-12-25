@@ -240,7 +240,7 @@ fn saved_untyped_blocks_are_skipped_but_live_frames_stay_strict() {
     let record = HistoryRecord {
         steered: false,
         stop_markers: Vec::new(),
-        stopped_by_update: false,
+        stop_notice: None,
         stopped_tools: HashSet::new(),
         unavailable_results: HashSet::new(),
         frame: frame(content),
@@ -1922,7 +1922,93 @@ fn an_unanswered_permission_settings_read_is_retired_after_its_grace() {
         retried.events.as_slice(),
         [Event::Error { message, fatal: false }]
             if message.starts_with("Claude didn't confirm the permission settings change")
+                && chat::failure::permission::is_reported(message)
     ));
+}
+
+/// A change that waited for the settings to be read, and can't be made to what
+/// they turn out to be, says that it is the change that failed.
+#[test]
+fn a_deferred_permission_change_that_cannot_be_made_is_reported_as_one() {
+    let mut adapter = Claude::default();
+    let read = adapter.command(Command::RefreshPermissions).unwrap();
+    let deferred = adapter
+        .command(Command::UpdatePermissionSettings {
+            update: chat::PermissionSettingsUpdate::RemoveRule {
+                behavior: chat::PermissionBehavior::Allow,
+                rule: "Read(./docs/**)".into(),
+            },
+        })
+        .unwrap();
+    assert!(deferred.writes.is_empty() && deferred.events.is_empty());
+    let reported = adapter
+        .receive(json!({"type":"control_response","response":{
+            "subtype":"success","request_id":read.writes[0]["request_id"],
+            "response":{"effective":{},"sources":[]}
+        }}))
+        .unwrap();
+    assert!(reported.writes.is_empty());
+    let [
+        Event::PermissionSettings(_),
+        Event::Error {
+            message,
+            fatal: false,
+        },
+    ] = reported.events.as_slice()
+    else {
+        panic!("{:?}", reported.events);
+    };
+    assert_eq!(
+        message,
+        "Claude couldn't change its permission settings: \
+         Only this conversation's permission entries can be removed"
+    );
+    assert!(chat::failure::permission::is_reported(message));
+}
+
+/// A permission mode Claude refused is told from another setting it refused.
+#[test]
+fn only_a_refused_permission_mode_is_reported_as_one_of_permissions() {
+    for (command, of_permissions) in [
+        (
+            Command::SetPermissionMode {
+                mode: "acceptEdits".into(),
+            },
+            true,
+        ),
+        (Command::SetFastMode { enabled: true }, false),
+    ] {
+        let mut adapter = Claude {
+            ready: true,
+            fast_mode: Some(chat::FastMode::default()),
+            ..Claude::default()
+        };
+        let asked = adapter.command(command).unwrap();
+        let refused = adapter
+            .receive(json!({"type":"control_response","response":{
+                "subtype":"error","request_id":asked.writes[0]["request_id"],
+                "error":"unavailable"
+            }}))
+            .unwrap();
+        // The refused mode is told first, for the choice to go back.
+        let [
+            ..,
+            Event::Error {
+                message,
+                fatal: false,
+            },
+        ] = refused.events.as_slice()
+        else {
+            panic!("{:?}", refused.events);
+        };
+        assert_eq!(errors(&refused.events).len(), 1);
+        assert!(message.ends_with(": unavailable"), "{message}");
+        assert_eq!(
+            chat::failure::permission::is_reported(message),
+            of_permissions,
+            "{message}"
+        );
+    }
 }
 
 /// A read that fails says so plainly and leaves the settings last reported
@@ -2211,6 +2297,7 @@ fn a_permission_change_claude_took_but_could_not_confirm_is_not_called_refused()
         failed.events.as_slice(),
         [Event::Error { message, fatal: false }]
             if message == "Claude took the permission settings change but couldn't confirm it: settings file is busy"
+                && chat::failure::permission::is_reported(message)
     ));
 
     let next = adapter.command(allow_rule("Read(./src/**)")).unwrap();
@@ -2621,6 +2708,7 @@ fn silently_ignored_permission_edits_report_actual_metadata_and_actionable_error
             "did not apply"
         }));
         assert!(message.contains("actual settings"));
+        assert!(chat::failure::permission::is_reported(message), "{message}");
         assert!(adapter.permissions.is_some());
     }
 }
@@ -7665,7 +7753,7 @@ fn saved_instructions_without_their_call_load_nowhere() {
     let call = HistoryRecord {
         steered: false,
         stop_markers: Vec::new(),
-        stopped_by_update: false,
+        stop_notice: None,
         stopped_tools: HashSet::new(),
         unavailable_results: HashSet::new(),
         frame: json!({"type":"assistant","uuid":"call","message":{"id":"msg-call","role":"assistant","content":[{"type":"tool_use","id":"toolu_skill","name":"Skill","input":{"skill":"release-notes"}}]}}),
@@ -7676,7 +7764,7 @@ fn saved_instructions_without_their_call_load_nowhere() {
     let instructions = HistoryRecord {
         steered: false,
         stop_markers: Vec::new(),
-        stopped_by_update: false,
+        stop_notice: None,
         stopped_tools: HashSet::new(),
         unavailable_results: HashSet::new(),
         frame: json!({"type":"user","uuid":"instructions","isMeta":true,"sourceToolUseID":"toolu_skill","message":{"role":"user","content":[{"type":"text","text":SKILL_BODY}]}}),
@@ -13075,7 +13163,7 @@ fn history_notification_rendering_does_not_settle_live_owners() {
     let record = HistoryRecord {
         steered: false,
         stop_markers: Vec::new(),
-        stopped_by_update: false,
+        stop_notice: None,
         stopped_tools: HashSet::new(),
         unavailable_results: HashSet::new(),
         frame: frame.clone(),
@@ -19424,10 +19512,27 @@ fn a_saved_stop_says_whether_an_update_or_the_person_made_it() {
         ]
     );
 
+    // A reply noted as making way for a Send now says that instead, and only
+    // that one.
+    let made_way = StopReceipt {
+        id: "theirs-later".into(),
+        anchors: Vec::new(),
+        made_way: true,
+    };
+    assert_eq!(
+        stops(&frames, vec![made_way]),
+        [
+            shown("theirs:0", chat::STOPPED_NOTICE),
+            shown("update:0", chat::STOPPED_BY_UPDATE_NOTICE),
+            shown("theirs-later:0", chat::CUT_SHORT_NOTICE),
+        ]
+    );
+
     // Nothing says when a stop only cagents recorded was made.
     let receipt = StopReceipt {
         id: "saved:stopped".into(),
         anchors: vec!["answer".into()],
+        made_way: false,
     };
     assert_eq!(
         stops(&[prompt("updated"), answer], vec![receipt]),
@@ -19473,6 +19578,7 @@ fn a_provider_stop_record_replaces_only_its_own_fallback_on_replay() {
             vec![StopReceipt {
                 id: "fallback:stopped".into(),
                 anchors: vec!["call-carrier".into()],
+                made_way: false,
             }],
         )
         .unwrap();
@@ -19555,6 +19661,7 @@ fn a_saved_stop_settles_only_its_tools_across_older_pages() {
                 } else {
                     vec!["refusal-carrier".into(), "call-carrier".into()]
                 },
+                made_way: false,
             }],
         )
         .unwrap();
@@ -19701,6 +19808,7 @@ fn a_saved_stop_follows_results_across_task_notices_but_not_message_forks() {
                 vec![StopReceipt {
                     id: "saved:stop".into(),
                     anchors: vec!["missing-live-refusal".into(), "call-carrier".into()],
+                    made_way: false,
                 }],
             )
             .unwrap();
@@ -19852,6 +19960,7 @@ fn a_saved_stop_respects_a_scheduled_turn_boundary_and_sibling_branch() {
         vec![StopReceipt {
             id: "saved:stopped".into(),
             anchors: vec!["stopped".into(), "timer".into()],
+            made_way: false,
         }],
     )
     .unwrap();
@@ -19917,6 +20026,7 @@ fn a_saved_stop_keeps_an_agent_start_in_a_later_turn() {
                 vec![StopReceipt {
                     id: "saved:stop".into(),
                     anchors: vec!["call".into()],
+                    made_way: false,
                 }],
                 "call",
             )
@@ -20472,18 +20582,30 @@ fn exact_activity_allows_idle_recovery_before_claude_confirms_start() {
 }
 
 #[test]
-fn only_an_accepted_reader_stop_labels_claudes_idle_without_a_result() {
-    use crate::chat::runtime::history_test::HistoryHarness;
+fn an_accepted_stop_cancels_the_turn_claude_goes_idle_in_without_a_result() {
+    use crate::{
+        agent_execution::ProviderEvent, chat::runtime::history_test::HistoryHarness, model::RunId,
+        notifications::Kind,
+    };
 
-    for accepted in [false, true] {
+    // The person's Stop refused and accepted, and one of the daemon's own.
+    for (reader, accepted) in [(true, false), (true, true), (false, true)] {
         let mut adapter = Claude {
             ready: true,
             async_input: true,
             ..Default::default()
         };
         let mut live = HistoryHarness::default();
+        let run = RunId::new();
         let sent = adapter
-            .send_prompt("Check the report".into(), Vec::new(), PromptMode::Send)
+            .command_for_run(
+                run,
+                Command::Prompt {
+                    text: "Check the report".into(),
+                    attachments: Vec::new(),
+                    mode: PromptMode::Send,
+                },
+            )
             .unwrap();
         let id = sent.writes[0]["uuid"].clone();
         live.apply_step(sent);
@@ -20495,7 +20617,12 @@ fn only_an_accepted_reader_stop_labels_claudes_idle_without_a_result() {
                 .unwrap(),
         );
 
-        let stop = adapter.interrupt_by_reader().unwrap();
+        let stop = if reader {
+            adapter.interrupt_by_reader()
+        } else {
+            adapter.command(Command::Interrupt)
+        }
+        .unwrap();
         let request = stop.writes[0]["request_id"].as_str().unwrap().to_owned();
         live.apply_step(stop);
         let response = if accepted {
@@ -20513,14 +20640,46 @@ fn only_an_accepted_reader_stop_labels_claudes_idle_without_a_result() {
                 }))
                 .unwrap(),
         );
-        live.apply_step(
-            adapter
-                .expire_outcome(adapter.outcome_deadline().unwrap())
-                .unwrap(),
+        let ended = adapter
+            .expire_outcome(adapter.outcome_deadline().unwrap())
+            .unwrap();
+        let outcome = if accepted {
+            Kind::Cancelled
+        } else {
+            Kind::Interrupted
+        };
+        assert!(ended.events.contains(&Event::Execution {
+            run,
+            event: ProviderEvent::Finished { outcome },
+        }));
+        // A run cannot end before what it did is settled.
+        let settled = Event::Execution {
+            run,
+            event: ProviderEvent::Settled,
+        };
+        assert_eq!(ended.events.contains(&settled), accepted);
+        assert!(
+            !accepted
+                || !ended
+                    .events
+                    .iter()
+                    .any(|event| matches!(event, Event::Error { .. }))
         );
+        live.apply_step(ended);
 
-        assert_eq!(live.detail, chat::TURN_OUTCOME_UNKNOWN);
-        assert_eq!(live.unknown_turn_stopped_by_reader, accepted);
+        let detail = if accepted {
+            chat::TURN_INTERRUPTED
+        } else {
+            chat::TURN_OUTCOME_UNKNOWN
+        };
+        assert_eq!(live.detail, detail);
+        assert!(!live.unknown_turn_stopped_by_reader);
+        let notices = live
+            .items
+            .iter()
+            .filter(|item| item.id.ends_with(":stopped"))
+            .count();
+        assert_eq!(notices, usize::from(accepted));
     }
 }
 
@@ -22545,7 +22704,7 @@ fn a_reset_forgets_the_discarded_conversations_correlations() {
         awaiting_courier: true,
         compaction_failed: true,
         trying_again: Some("Can't reach Claude".into()),
-        history_error: Some("unreadable".into()),
+        history_missing: Some(history_notice("unreadable", String::new())),
         refused_calls: vec![ScopedId::new(None, "call")],
         addressed_agents: HashSet::from(["agent-call".into()]),
         command_task_calls: VecDeque::from([("task".into(), "call".into())]),
@@ -22568,7 +22727,7 @@ fn a_reset_forgets_the_discarded_conversations_correlations() {
     assert!(!adapter.busy_only_for_courier());
     assert!(!adapter.compaction_failed);
     assert!(adapter.trying_again.is_none());
-    assert!(adapter.history_error.is_none());
+    assert!(adapter.history_missing.is_none());
     assert!(adapter.refused_calls.is_empty());
     assert!(adapter.addressed_agents.is_empty());
     assert!(adapter.command_task_calls.is_empty());
@@ -24628,6 +24787,7 @@ fn a_reopened_stop_follows_the_steer_it_came_after() {
         vec![StopReceipt {
             id: "saved-stop".into(),
             anchors: vec!["steer".into(), "work".into(), "prompt".into()],
+            made_way: false,
         }],
     )
     .unwrap();

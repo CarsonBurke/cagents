@@ -23,7 +23,10 @@ pub(super) struct RequestIds {
     /// What was open when the conversation was reset, until something other
     /// than a prompt follows.
     set_aside: Vec<Open>,
-    /// How many times each prompt was asked, by the first id it had.
+    /// How many times each prompt was asked, by the first id it had. A daemon
+    /// that attaches to a running provider counts afresh. No two prompts share
+    /// an id for that: only a Codex server is found running, and it numbers its
+    /// requests upwards for as long as it runs.
     asked: HashMap<String, u64>,
 }
 
@@ -137,7 +140,9 @@ impl RequestIds {
 /// Shows `requests`, published by a helper that shows its provider's own ids,
 /// under ids made here, and gives the provider's id for each. The helper
 /// publishes a prompt in its state and in its transcript, in either order, so
-/// its id depends on the prompt and `provider` alone.
+/// its id depends on the prompt and `provider` alone. That still names one
+/// prompt: only Claude runs in such a helper, and it gives each of its requests
+/// a random id.
 pub(super) fn bind_published(
     provider: &str,
     requests: &mut [Request],

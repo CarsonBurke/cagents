@@ -2724,20 +2724,6 @@ fn final_device_worktree_removal_fences_detached_head() {
         git_output(root, &["worktree", "add", "--detach", ".worktrees/feature"]);
         let checkout = root.join(".worktrees/feature");
         let head = git_output(&checkout, &["rev-parse", "HEAD"]);
-        if format == "reftable" {
-            // Only its log may know some commits, and nothing here reads it.
-            let removal = PreparedWorktreeRemoval::prepare(root.into(), "feature").unwrap();
-            for error in [
-                removal.ensure_removable(in_a_minute()).unwrap_err(),
-                removal
-                    .remove(Instant::now() + Duration::from_secs(60), || Ok(()))
-                    .unwrap_err(),
-            ] {
-                assert!(error.contains("reftable"), "{error}");
-            }
-            assert!(checkout.exists());
-            continue;
-        }
         PreparedWorktreeRemoval::prepare(root.into(), "feature")
             .unwrap()
             .remove(Instant::now() + Duration::from_secs(60), || {

@@ -673,6 +673,24 @@ fn a_finished_run_settles_after_its_provider_exits_by_itself() {
     if isolated_retained() {
         return;
     }
+    a_fresh_run_settles_after_its_provider_exits(false);
+}
+
+/// The same where the provider crashes in the middle of the run: the run
+/// failed, and nothing of it keeps its automation from going on.
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+)]
+fn a_failed_run_settles_after_its_provider_crashes_in_the_middle_of_it() {
+    if isolated_retained() {
+        return;
+    }
+    a_fresh_run_settles_after_its_provider_exits(true);
+}
+
+fn a_fresh_run_settles_after_its_provider_exits(in_its_turn: bool) {
     use crate::automations::SessionMode;
 
     let (host, request, path) = fixture();
@@ -696,10 +714,17 @@ fn a_finished_run_settles_after_its_provider_exits_by_itself() {
             )
             .unwrap()
     };
+    let root = path.parent().unwrap();
+    if in_its_turn {
+        std::fs::write(root.join("crash-mid-turn"), "").unwrap();
+    }
     let accepted = claim_fixture(&host, &automation);
     dispatch_accepted(&host, accepted.clone()).unwrap();
     let done = settled(&host, accepted.run.id);
-    assert_eq!(done.state, State::Succeeded);
+    assert_eq!(done.provider_exit().is_some(), in_its_turn, "{done:?}");
+    if !in_its_turn {
+        assert_eq!(done.state, State::Succeeded);
+    }
     let source = store
         .lock()
         .unwrap()
@@ -710,14 +735,16 @@ fn a_finished_run_settles_after_its_provider_exits_by_itself() {
     let handle = host.lock().unwrap().chats[&source.id()].handle();
     let helper = handle.actor_identity().unwrap().record.holder;
 
-    let pid: libc::pid_t = std::fs::read_to_string(path.parent().unwrap().join("provider-pid"))
-        .unwrap()
-        .trim()
-        .parse()
-        .unwrap();
-    // SAFETY: the PID names the run's own provider, which is still running
-    // until this signal ends it.
-    assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
+    if !in_its_turn {
+        let pid: libc::pid_t = std::fs::read_to_string(root.join("provider-pid"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        // SAFETY: the PID names the run's own provider, which is still running
+        // until this signal ends it.
+        assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
+    }
     wait_until(|| handle.is_completed(), "the provider never exited");
     assert!(helper.is_current(), "the provider's helper goes on");
 
@@ -747,6 +774,22 @@ fn a_finished_run_settles_after_its_provider_exits_by_itself() {
         .expect("the run's conversation is kept");
     assert!(kept.exited);
     assert!(!kept.items.is_empty());
+    if in_its_turn {
+        let kept = format!("{:?}", kept.items);
+        assert!(kept.contains("HALF_OF_THE_WORK"), "{kept}");
+    }
+    let mut store = store.lock().unwrap();
+    let firing = store
+        .reconcile_automation_run(done.id, now())
+        .unwrap()
+        .unwrap();
+    let agent = store.agent(done.agent).unwrap();
+    store
+        .finish_automation_release(firing.id, &agent, now())
+        .unwrap();
+    let released = store.automation(automation.id).unwrap();
+    assert_eq!((released.active_firing, released.blocked), (None, None));
+    drop(store);
     crate::host::finish_chat_shutdown(&host).unwrap();
 }
 
@@ -1113,6 +1156,110 @@ fn goes_on_in_its_chat_after(end: impl FnOnce(&chat::runtime::Handle)) {
         reopened.confirmed_session_id().as_deref(),
         Some(conversation.as_str())
     );
+    crate::host::finish_chat_shutdown(&host).unwrap();
+}
+
+/// An automation that goes on in the same chat keeps to it when its provider
+/// crashes in the middle of a run: once that provider is proved gone, the next
+/// run opens the conversation again. Two such runs in a row are too many.
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+)]
+fn a_reused_automation_chat_is_opened_again_after_its_provider_crashes_in_a_run() {
+    if isolated_retained() {
+        return;
+    }
+    let (host, request, path) = fixture();
+    let root = path.parent().unwrap();
+    let proof = host.lock().unwrap().proof().clone();
+    let paths = crate::daemon::RuntimePaths::discover().unwrap();
+    let _lease = crate::daemon::HostLease::acquire(&paths, &proof).unwrap();
+    let notifications = crate::host::notifications::Broker::start(
+        &host,
+        crate::notifications::Application::Cagents,
+    )
+    .unwrap();
+    host.services()
+        .set_notifications(Some(notifications.handle()));
+    let store = registry(&host).unwrap();
+    let automation = automation_fixture(&host, &request);
+    let hosted = |run: &Run| {
+        let agent = store.lock().unwrap().agent(run.agent).unwrap();
+        host.lock().unwrap().chats[&agent.session.unwrap().id()].handle()
+    };
+    let lines = |file: &str| {
+        std::fs::read_to_string(root.join(file))
+            .unwrap()
+            .lines()
+            .count()
+    };
+
+    let first = claim_fixture(&host, &automation);
+    dispatch_accepted(&host, first.clone()).unwrap();
+    let done = settled(&host, first.run.id);
+    assert_eq!(done.state, State::Succeeded);
+    let conversation = hosted(&done).confirmed_session_id().unwrap();
+    save_confirmed_claude_history(&path, &conversation, &automation.definition.prompt);
+    release_fixture(&host, &done);
+
+    std::fs::write(root.join("crash-mid-turn"), "").unwrap();
+    let second = claim_fixture(&host, &automation);
+    assert_eq!(second.agent.id, first.agent.id);
+    dispatch_accepted(&host, second.clone()).unwrap();
+    let crashed = settled(&host, second.run.id);
+    assert!(crashed.provider_exit().is_some(), "{crashed:?}");
+    let handle = hosted(&crashed);
+    let owner = handle.actor_identity().unwrap().record;
+    wait_until(|| handle.is_completed(), "the provider did not end");
+    assert!(owner.holder.is_current(), "the provider's helper goes on");
+    release_fixture(&host, &crashed);
+    assert!(!owner.root.is_current());
+    wait_until(
+        || !owner.holder.is_current(),
+        "the helper was never let go of",
+    );
+    // A release that has to be tried again finds it settled.
+    assert_eq!(
+        reconcile_agent_run(&host, &crashed, false).unwrap(),
+        Reconciliation::Idle
+    );
+
+    let third = claim_fixture(&host, &automation);
+    assert_eq!(third.agent.id, first.agent.id);
+    dispatch_accepted(&host, third.clone()).unwrap();
+    wait_until(
+        || {
+            let mut store = store.lock().unwrap();
+            let firing = store
+                .reconcile_automation_run(third.run.id, now())
+                .unwrap()
+                .unwrap();
+            firing.retry_cause().is_some()
+        },
+        "the run did not come back unsent",
+    );
+    assert_eq!(start(&host, &third).unwrap(), Start::Sent { resumed: true });
+    let crashed = settled(&host, third.run.id);
+    assert!(crashed.provider_exit().is_some(), "{crashed:?}");
+    let handle = hosted(&crashed);
+    assert_eq!(
+        handle.confirmed_session_id().as_deref(),
+        Some(conversation.as_str()),
+        "the next run goes on in the same conversation"
+    );
+    assert_eq!(host.lock().unwrap().chats.len(), 1);
+    assert_eq!(lines("spawns"), 2, "one process at a time ran it");
+    assert_eq!(lines("prompts"), 3, "no prompt was sent twice");
+
+    wait_until(|| handle.is_completed(), "the provider did not end");
+    assert_eq!(
+        reconcile_agent_run(&host, &crashed, false).unwrap(),
+        Reconciliation::ExitedAgain
+    );
+    let owner = handle.actor_identity().unwrap().record;
+    assert!(owner.holder.is_current(), "its chat is left as it is");
     crate::host::finish_chat_shutdown(&host).unwrap();
 }
 

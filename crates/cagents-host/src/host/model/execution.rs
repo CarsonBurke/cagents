@@ -23,7 +23,7 @@ use crate::{
     agent::Provider,
     agent_execution::{
         Accepted, Agent, Authority, Destination, HostedSession, Lineage, Origin, Placement,
-        ResultSummary, Run, State, Submit, Update, WAITS_FOR_SLOT,
+        ProviderExit, ResultSummary, Run, State, Submit, Update, WAITS_FOR_SLOT,
     },
     model::{
         AgentId, BootId, CardKind, ChannelId, HostIncarnation, HostSessionId, HostSessionProof,
@@ -38,6 +38,14 @@ use uuid::Uuid;
 /// Prefixes the key of the run that sends an agent's first prompt again after
 /// its provider asked it to sign in; the first run's ID follows.
 pub(in crate::host) const RESUMED_SIGN_IN_KEY: &str = "resume-sign-in:";
+/// What the key of a run begins with whose Codex turn has no name. When it was
+/// asked for follows, a colon, and when the service that asked for it ended,
+/// both in Unix milliseconds.
+pub(in crate::host) const UNNAMED_CODEX_TURN: &str = "codex-asked:";
+/// What the key begins with of a run whose Codex turn its conversation can't be
+/// asked for by.
+#[cfg(target_os = "linux")]
+const EARLIER_CODEX_KEY: &str = "codex-request:";
 
 /// How the diagnostic begins of a run that another agent than its owner
 /// stopped; that agent's session follows.
@@ -678,6 +686,21 @@ fn continues_after_update(db: &Connection, run: &Run) -> Result<bool, ExecutionE
     )?)
 }
 
+/// How `run` ends whose provider's process failed under it: as whatever had
+/// set out to stop it, where something had. The turn an update stopped goes on
+/// after the update however its process ended.
+fn state_after_exit(db: &Connection, run: RunId) -> Result<State, ExecutionError> {
+    Ok(
+        if update_suspension(db, run)? == Some(UpdateSuspension::Stopped) {
+            State::Interrupted
+        } else if limits::stop_asked(db, run)? {
+            State::Cancelled
+        } else {
+            State::Failed
+        },
+    )
+}
+
 /// Takes `run`, whose turn a confirmed update stopped, back into its agent's
 /// queue under the same ID, ahead of everything queued behind it, to carry
 /// on with that turn once the update ends. It keeps its start and provider
@@ -973,6 +996,62 @@ impl Registry {
                 self.clear_update_suspension(run)?;
                 Err(error)
             })
+    }
+
+    /// Has the run under way in `chat` go on, although an update killed the
+    /// service that asked for it: its Codex process outlived that, and nobody
+    /// was seen asking it to stop. That service kept neither this nor a name for
+    /// the turn that Codex saves too, so the turn is known by when it was asked
+    /// for and when that service ended. Its agent keeps the permission `mode` it
+    /// had.
+    #[cfg(target_os = "linux")]
+    pub(in crate::host) fn follow_codex_that_stayed(
+        &mut self,
+        chat: crate::model::TerminalId,
+        mode: Option<&str>,
+        service_ended_ms: u64,
+    ) -> Result<(), String> {
+        let Some(agent) = self.agent_for_session(chat)? else {
+            return Ok(());
+        };
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|error| error.to_string())?;
+        let Some(run) = active_run(&tx, agent.id)? else {
+            return Ok(());
+        };
+        let mut run = read_agent_run(&tx, run)?;
+        if !matches!(run.state, State::Running | State::Waiting)
+            || !run
+                .provider_key
+                .as_ref()
+                .is_some_and(|key| key.starts_with(EARLIER_CODEX_KEY))
+        {
+            return Ok(());
+        }
+        let Some(asked_ms) = run.started_ms else {
+            return Ok(());
+        };
+        run.provider_key = Some(format!("{UNNAMED_CODEX_TURN}{asked_ms}:{service_ended_ms}"));
+        run.revision = run
+            .revision
+            .checked_add(1)
+            .ok_or("Agent run revision exhausted")?;
+        tx.execute(
+            "UPDATE agent_runs SET revision = ?2, record = ?3 WHERE id = ?1",
+            params![
+                run.id.to_string(),
+                run.revision,
+                run_over_stored(&tx, &run)?
+            ],
+        )
+        .map_err(|error| error.to_string())?;
+        limits::nobody_asked_to_stop(&tx, run.id)?;
+        if mode.is_some() {
+            limits::choose_mode(&tx, agent.id, mode)?;
+        }
+        tx.commit().map_err(|error| error.to_string())
     }
 
     /// Saves what a provider called the conversation that `ended` with a service
@@ -1442,6 +1521,21 @@ impl Registry {
         let changed = Self::adopt_authenticated_agent_session_in(&tx, retained, successor, None)?;
         tx.commit().map_err(|error| error.to_string())?;
         Ok(changed)
+    }
+
+    /// [`Self::adopt_authenticated_agent_session`] for a terminal that went on
+    /// under this daemon. A power cut that undoes it ends the terminal too, so
+    /// a start, which does this for one after another, doesn't wait for the
+    /// disk here.
+    pub(in crate::host) fn adopt_carried_terminal(
+        &mut self,
+        retained: &[HostedSession],
+        successor: crate::model::TerminalSession,
+    ) -> Result<bool, String> {
+        let successor = HostedSession::Terminal(successor);
+        self.commit_without_sync(|tx| {
+            Self::adopt_authenticated_agent_session_in(tx, retained, &successor, None)
+        })
     }
 
     /// Adopt an authenticated retained native actor's durable agent/authority
@@ -3404,20 +3498,22 @@ impl Registry {
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|error| error.to_string())?;
+        let id = run.to_string();
         let deleted = tx
             .execute(
                 "DELETE FROM agent_dispatches WHERE run = ?1
                  AND EXISTS(SELECT 1 FROM agent_runs WHERE id = ?1 AND state = 'accepted')",
-                [run.to_string()],
+                [&id],
             )
             .map_err(|error| error.to_string())?
             == 1;
         if deleted {
             tx.execute(
                 "UPDATE agent_runs
-                 SET request = CASE WHEN json_valid(request) THEN json_remove(request, '$.pre_launch_claim') ELSE request END
+                 SET stop_asked = 0,
+                     request = CASE WHEN json_valid(request) THEN json_remove(request, '$.pre_launch_claim') ELSE request END
                  WHERE id = ?1",
-                [run.to_string()],
+                [&id],
             )
             .map_err(|error| error.to_string())?;
         }
@@ -3436,6 +3532,7 @@ impl Registry {
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|error| error.to_string())?;
+        let id = run.to_string();
         if let Some(claim) = expected_claim {
             if !claim_matches_in(&tx, run, claim, claim.stage)? {
                 return Ok(false);
@@ -3448,7 +3545,7 @@ impl Registry {
                           OR CASE WHEN json_valid(request)
                                   THEN json_type(request, '$.pre_launch_claim') IS NULL
                                   ELSE 0 END))",
-                    [run.to_string()],
+                    [&id],
                     |row| row.get(0),
                 )
                 .map_err(|error| error.to_string())?;
@@ -3460,16 +3557,17 @@ impl Registry {
             .execute(
                 "DELETE FROM agent_dispatches WHERE run = ?1
                  AND EXISTS(SELECT 1 FROM agent_runs WHERE id = ?1 AND state = 'accepted')",
-                [run.to_string()],
+                [&id],
             )
             .map_err(|error| error.to_string())?
             == 1;
         if deleted {
             tx.execute(
                 "UPDATE agent_runs
-                 SET request = CASE WHEN json_valid(request) THEN json_remove(request, '$.pre_launch_claim') ELSE request END
+                 SET stop_asked = 0,
+                     request = CASE WHEN json_valid(request) THEN json_remove(request, '$.pre_launch_claim') ELSE request END
                  WHERE id = ?1",
-                [run.to_string()],
+                [&id],
             )
             .map_err(|error| error.to_string())?;
         }
@@ -3679,6 +3777,25 @@ impl Registry {
         decode(&record)
     }
 
+    /// Whether the provider also exited in the middle of the run its agent was
+    /// sent before `run`.
+    pub(crate) fn provider_exited_before(&self, run: &Run) -> Result<bool, String> {
+        let before: Option<String> = self
+            .db
+            .query_row(
+                "SELECT record FROM agent_runs
+                 WHERE agent = ?1 AND rowid < (SELECT rowid FROM agent_runs WHERE id = ?2)
+                   AND json_extract(record, '$.started_ms') IS NOT NULL
+                 ORDER BY rowid DESC LIMIT 1",
+                [run.agent.to_string(), run.id.to_string()],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|error| error.to_string())?;
+        let before = before.map(|record| decode::<Run>(&record)).transpose()?;
+        Ok(before.is_some_and(|run| run.provider_exit().is_some()))
+    }
+
     /// The ID and state of the agent's latest run, without its record, or
     /// `None` for an agent that has no run. One that is over in a state this
     /// version has no word for is none either, since a listing asks for that of
@@ -3865,8 +3982,9 @@ impl Registry {
 
     /// Presentation identities come from each agent's first accepted task,
     /// even when its provider has never been attached by a window, or from the
-    /// saved conversation it went on with. Later runs and provider titles do
-    /// not rename the original delegated task.
+    /// saved conversation it went on with or the saved command that started it.
+    /// Later runs and provider titles do not rename the original delegated
+    /// task.
     #[cfg(test)]
     pub(crate) fn agent_labels(&self) -> Result<Vec<(AgentId, String)>, String> {
         self.agent_labels_for_schema(super::SCHEMA_VERSION)
@@ -3880,9 +3998,10 @@ impl Registry {
         let mut query = self
             .db
             .prepare_cached(&format!(
-                "SELECT a.id, a.record, r.id, r.request FROM {source} a LEFT JOIN agent_runs r
+                "SELECT a.id, a.record, r.id, r.request, {title} FROM {source} a LEFT JOIN agent_runs r
                  ON r.rowid=(SELECT min(first.rowid) FROM agent_runs first WHERE first.agent=a.id)
              ORDER BY a.rowid DESC LIMIT 1024",
+                title = super::command_runs::run_title_column(version),
             ))
             .map_err(|error| error.to_string())?;
         let rows = query
@@ -3892,15 +4011,20 @@ impl Registry {
                     row.get::<_, String>(1)?,
                     row.get::<_, Option<String>>(2)?,
                     row.get::<_, Option<String>>(3)?,
+                    row.get::<_, Option<String>>(4)?,
                 ))
             })
             .map_err(|error| error.to_string())?;
         let mut labels = Vec::new();
         for row in rows {
-            let (id, agent, run, request) = row.map_err(|error| error.to_string())?;
+            let (id, agent, run, request, command) = row.map_err(|error| error.to_string())?;
             let Some(agent) = readable("agents", &id, decode::<Agent>(&agent)) else {
                 continue;
             };
+            if let Some(title) = command.as_deref().and_then(super::command_runs::run_title) {
+                labels.push((agent.id, title));
+                continue;
+            }
             let request = run.zip(request).and_then(|(run, request)| {
                 readable("agent_runs", &run, decode::<Submit>(&request))
             });
@@ -6409,6 +6533,17 @@ fn apply_run_update(
                 .filter(|said| said.starts_with(STOPPED_BY_ANOTHER));
             // One that waited for an agent slot starts no more.
             result.diagnostic.take_if(|said| said == WAITS_FOR_SLOT);
+            let state = if matches!(settler, Settler::Provider { .. })
+                && state == State::Failed
+                && result
+                    .diagnostic
+                    .as_deref()
+                    .is_some_and(|said| ProviderExit::said_in(said).is_some())
+            {
+                state_after_exit(tx, id)?
+            } else {
+                state
+            };
             // The turn a usage limit stopped may go on under another account.
             if matches!(settler, Settler::Provider { .. }) && state == State::Failed {
                 if let Some(held) = limits::hold(tx, &run, &result, now_ms)? {

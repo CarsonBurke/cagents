@@ -40,8 +40,6 @@ pub enum RecoveryPlan {
 
 /// The daemon cannot prove absence until its retained terminals are known.
 pub const TERMINALS_RESTORING: &str = "the daemon is still restoring terminals after its restart";
-pub const TERMINAL_ALREADY_CLOSED: &str =
-    "the terminal already closed; use Retry to launch it again";
 pub const RETRY_UNAVAILABLE: &str = "cagents can't restart this agent. Its saved command may reopen a conversation the agent has since left, and cagents can't open the agent's conversation picker instead. Open a new terminal to keep working.";
 
 fn confirmed_conversation(
@@ -1070,8 +1068,7 @@ mod tests {
         cyclic_root_desc.upgrade_sources = vec![saved.clone()];
         let cycle_terminals = vec![cyclic_root_desc, descriptor_of(r1.clone())];
         let cycle_err = adoptable_lineage(&saved, &proof_1, &proof_2, &cycle_terminals)
-            .err()
-            .expect("root cycle must fail closed");
+            .expect_err("root cycle must fail closed");
         assert!(cycle_err.contains("cycle"), "{cycle_err}");
 
         // Cycle 2: non-root cycle S -> R1 -> R2 -> R1.
@@ -1087,8 +1084,7 @@ mod tests {
             descriptor_of(r1_back_edge),
         ];
         let non_root_err = adoptable_lineage(&saved, &proof_1, &proof_2, &non_root_cycle)
-            .err()
-            .expect("non-root cycle must fail closed");
+            .expect_err("non-root cycle must fail closed");
         assert!(non_root_err.contains("cycle"), "{non_root_err}");
 
         // Cycle 3: corrupted 2-cycle when `saved` itself is absent from
@@ -1101,8 +1097,7 @@ mod tests {
             &proof_2,
             &[descriptor_of(r1.clone())],
         )
-        .err()
-        .expect("two-cycle with absent saved terminal must fail closed");
+        .expect_err("two-cycle with absent saved terminal must fail closed");
         assert!(two_cycle_err.contains("cycle"), "{two_cycle_err}");
 
         // Branching ambiguity: S -> R1 and S -> R2 (two exited leaves).
@@ -1112,8 +1107,7 @@ mod tests {
         );
         let branch_terminals = vec![descriptor_of(r1.clone()), descriptor_of(r2)];
         let branch_err = adoptable_lineage(&saved, &proof_1, &proof_2, &branch_terminals)
-            .err()
-            .expect("conflicting branches must fail closed");
+            .expect_err("conflicting branches must fail closed");
         assert!(
             branch_err.contains("multiple recovery descendants"),
             "{branch_err}"
@@ -1124,8 +1118,7 @@ mod tests {
         mismatched.launch.arguments.push("--other".into());
         let mismatch_err =
             adoptable_lineage(&saved, &proof_1, &proof_2, &[descriptor_of(mismatched)])
-                .err()
-                .expect("mismatched descendant must fail closed");
+                .expect_err("mismatched descendant must fail closed");
         assert!(
             mismatch_err.contains("command or conversation differs"),
             "{mismatch_err}"
@@ -1140,8 +1133,7 @@ mod tests {
             host_incarnation: proof_3.host_incarnation,
         };
         let foreign_err = adoptable_lineage(&saved, &proof_1, &proof_2, &[descriptor_of(foreign)])
-            .err()
-            .expect("foreign live proof must fail closed");
+            .expect_err("foreign live proof must fail closed");
         assert!(foreign_err.contains("uncertain ownership"), "{foreign_err}");
     }
 
@@ -1168,8 +1160,7 @@ mod tests {
             proc_root.path(),
             |terminal, kind| Ok((terminal == prior_id && kind == Kind::Terminal).then_some(4242)),
         )
-        .err()
-        .expect("live holder for prior-proof replacement must block relaunch");
+        .expect_err("live holder for prior-proof replacement must block relaunch");
         assert!(err.contains("PID 4242"), "{err}");
 
         // Recovery-origin sibling R1 listed while R2 retries: an unconfirmed
@@ -1207,7 +1198,7 @@ mod tests {
                 },
             );
             if should_block {
-                let reason = result.err().expect("sibling holder must block relaunch");
+                let reason = result.expect_err("sibling holder must block relaunch");
                 assert!(reason.contains("PID 5151"), "{reason}");
             } else {
                 assert!(matches!(result, Ok(RecoveryPlan::Relaunch { .. })));
@@ -1475,8 +1466,7 @@ mod tests {
             &proof_2,
             &[descriptor_of(deterministic_hosted)],
         )
-        .err()
-        .expect("contradictory predecessor must not use deterministic ID fallback");
+        .expect_err("contradictory predecessor must not use deterministic ID fallback");
         assert!(
             det_err.contains("command or conversation differs"),
             "{det_err}"
@@ -1496,8 +1486,7 @@ mod tests {
             proc_root.path(),
             |_, _| Ok(None),
         )
-        .err()
-        .expect("unlinked fresh agent must still be refused");
+        .expect_err("unlinked fresh agent must still be refused");
         assert!(
             refused.contains("command or conversation differs"),
             "{refused}"

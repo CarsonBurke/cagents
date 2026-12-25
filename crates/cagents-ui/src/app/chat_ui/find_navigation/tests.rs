@@ -2989,7 +2989,7 @@ fn resuming_saved_chat_while_find_whole_is_in_flight_restarts_find_cleanly() {
     let (live_handle, live_server) = find_capable_handle(source, live_snapshot, live_reply);
     let ready_task = app.handle_chat_ui(Action::Ready(
         t2,
-        Ready(Arc::new(Mutex::new(Some(Ok(live_handle))))),
+        super::super::Ready(Arc::new(Mutex::new(Some(Ok(live_handle))))),
     ));
     assert_eq!(chat_runtime(&app, card).target, t2);
     assert!(
@@ -3070,7 +3070,7 @@ fn resuming_saved_chat_while_find_whole_is_in_flight_restarts_find_cleanly() {
     let (live_handle, live_server) = find_capable_handle(source, live_snapshot, live_reply);
     let ready_task = app.handle_chat_ui(Action::Ready(
         t2,
-        Ready(Arc::new(Mutex::new(Some(Ok(live_handle))))),
+        super::super::Ready(Arc::new(Mutex::new(Some(Ok(live_handle))))),
     ));
     let runtime = chat_runtime(&app, card);
     assert_eq!(runtime.find_navigation.draft, None);

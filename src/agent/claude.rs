@@ -341,6 +341,40 @@ pub fn transcript_presence(
     })
 }
 
+/// Whether the account directory `config` certainly has no transcript of `id`
+/// left, in any project: a working directory that is now found under another
+/// path left it in another one. The folder of projects has to be there and hold
+/// something, as an empty one can be where a disk is yet to be mounted, and
+/// each project has to be looked into, which a link isn't.
+#[cfg(feature = "host")]
+pub fn transcript_is_gone(config: &Path, id: &str) -> bool {
+    use crate::fs_safety;
+
+    let Ok(lookup) = TranscriptLookup::new(Path::new("/"), id) else {
+        return false;
+    };
+    let Ok(projects) = config
+        .join("projects")
+        .canonicalize()
+        .and_then(|projects| fs_safety::Root::open(&projects))
+    else {
+        return false;
+    };
+    let mut projects_seen = 0;
+    let undecided = fs_safety::any_entry_within(&projects, |entry| {
+        if fs_safety::metadata_beneath(&projects, Path::new(entry))
+            .is_ok_and(|metadata| metadata.is_file())
+        {
+            return false;
+        }
+        projects_seen += 1;
+        projects_seen > 4096
+            || !fs_safety::metadata_beneath(&projects, &Path::new(entry).join(&lookup.filename))
+                .is_err_and(|error| error.is_not_found())
+    });
+    projects_seen > 0 && undecided.is_ok_and(|undecided| !undecided)
+}
+
 /// Whether Claude Code has a transcript for `id` in `cwd`, even one that
 /// [`transcript`] refuses, such as a symlink. Claude Code resumes from any
 /// file it finds there; with none, it has nothing to resume.
@@ -957,6 +991,42 @@ mod transcript_lookup_tests {
             Path::new("/project"),
             "not-a-uuid"
         ));
+    }
+
+    #[test]
+    fn a_transcript_is_gone_only_where_every_project_was_looked_into() {
+        let root = crate::test_fixture::tempdir().unwrap();
+        let gone = || transcript_is_gone(root.path(), ID);
+        let projects = root.path().join("projects");
+        assert!(!gone(), "without the folder of projects");
+        std::fs::create_dir(&projects).unwrap();
+        assert!(!gone(), "an empty one can be where a disk belongs");
+        std::fs::write(projects.join("a-file"), b"").unwrap();
+        assert!(!gone(), "and so can one without a project");
+        std::fs::create_dir(projects.join("-project")).unwrap();
+        assert!(gone());
+        assert!(!transcript_is_gone(root.path(), "not-a-uuid"));
+
+        // The working directory had another path when it was saved.
+        let elsewhere = projects.join("-mnt-project");
+        std::fs::create_dir(&elsewhere).unwrap();
+        let transcript = elsewhere.join(format!("{ID}.jsonl"));
+        std::fs::write(&transcript, b"{}").unwrap();
+        assert!(!gone());
+        std::fs::remove_file(&transcript).unwrap();
+        std::os::unix::fs::symlink("nowhere", &transcript).unwrap();
+        assert!(!gone(), "a link has its name");
+        std::fs::remove_file(transcript).unwrap();
+        assert!(gone());
+
+        let unmounted = projects.join("-linked");
+        std::os::unix::fs::symlink("/nowhere/project", &unmounted).unwrap();
+        assert!(!gone(), "what a link leads to can come back");
+        std::fs::remove_file(unmounted).unwrap();
+        let kept = root.path().join("kept");
+        std::fs::rename(&projects, &kept).unwrap();
+        std::os::unix::fs::symlink(&kept, &projects).unwrap();
+        assert!(gone(), "the folder of projects can be a link that works");
     }
 
     #[test]

@@ -5193,9 +5193,15 @@ fn a_helpers_reading_of_its_requests_reaches_the_daemon() {
     resident.requests = vec![request.clone()];
     resident.request_readings =
         std::collections::BTreeMap::from([(request.id.clone(), reading.clone())]);
+    resident.request_declines =
+        std::collections::BTreeMap::from([(request.id.clone(), vec!["deny".to_owned()])]);
     let sent = serde_json::to_value(&resident).unwrap();
     let received: Resident = serde_json::from_value(sent.clone()).unwrap();
     assert_eq!(received.request_readings.get("toolu_1"), Some(&reading));
+    assert_eq!(
+        received.request_declines.get("toolu_1"),
+        Some(&vec!["deny".to_owned()])
+    );
     let summary = request
         .summary(None, received.request_readings.get("toolu_1"))
         .unwrap();
@@ -5203,8 +5209,10 @@ fn a_helpers_reading_of_its_requests_reaches_the_daemon() {
 
     let mut old = sent;
     old.as_object_mut().unwrap().remove("request_readings");
+    old.as_object_mut().unwrap().remove("request_declines");
     let received: Resident = serde_json::from_value(old).unwrap();
     assert!(received.request_readings.is_empty());
+    assert!(received.request_declines.is_empty());
 }
 
 /// A helper that shows its provider's own ids has them replaced before anyone
@@ -5782,6 +5790,17 @@ fn a_helper_takes_what_is_named_only_once() {
             .unwrap();
         serde_json::from_value(taken).unwrap()
     };
+    let taken_or_pending = |server: &mut Server, names: &[&str]| -> (Vec<String>, Vec<String>) {
+        let answer = server
+            .invoke(Invocation {
+                proof: server.proof.clone(),
+                epoch: Some(server.epoch),
+                method: "taken_or_pending".into(),
+                args: json!([names]),
+            })
+            .unwrap();
+        serde_json::from_value(answer).unwrap()
+    };
     let named = |names: &[&str]| InputPayload::Once {
         names: names.iter().map(ToString::to_string).collect(),
         input: Box::new(InputPayload::Command {
@@ -5805,11 +5824,20 @@ fn a_helper_takes_what_is_named_only_once() {
         give(server, &named(&["a", "b"])).state,
         InputState::Accepted
     );
-    // Until its outcome is known, it is neither taken again nor settled.
+    // Until its outcome is known, it is neither taken again nor settled,
+    // while `taken_or_pending` reports it in flight so crash recovery defers.
     assert_eq!(give(server, &named(&["b", "c"])).state, already);
     assert!(taken(server, &["a", "b", "c"]).is_empty());
+    assert_eq!(
+        taken_or_pending(server, &["a", "b", "c"]),
+        (Vec::new(), vec!["a".into(), "b".into()])
+    );
     settle(server);
     assert_eq!(taken(server, &["a", "b", "c"]), ["a", "b"]);
+    assert_eq!(
+        taken_or_pending(server, &["a", "b", "c"]),
+        (vec!["a".into(), "b".into()], Vec::new())
+    );
     assert_eq!(give(server, &named(&["a"])).state, already);
     assert_eq!(give(server, &named(&["c"])).state, InputState::Accepted);
     settle(server);
@@ -5819,7 +5847,7 @@ fn a_helper_takes_what_is_named_only_once() {
     {
         let mut journal = server.journal.lock().unwrap();
         journal.admit(&identity).unwrap();
-        journal.remember_names(&identity, vec!["d".into()]);
+        journal.remember_names(&identity, vec!["d".into()]).unwrap();
         assert!(journal.was_given(&["d".into()]));
         journal
             .finish(&identity, InputState::Acknowledged(Err("busy".into())))
