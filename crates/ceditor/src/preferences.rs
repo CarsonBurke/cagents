@@ -475,8 +475,8 @@ impl Default for EditorShortcuts {
 /// some of the file's entries were ignored.
 pub fn load_shortcuts(settings: &Path) -> Result<(EditorShortcuts, Option<String>), String> {
     let path = settings.with_file_name("shortcuts.toml");
-    let (shortcuts, ignored) =
-        parse_shortcuts(read_shortcut_table(&path)?).map_err(|error| error.to_string())?;
+    let (shortcuts, ignored) = parse_shortcuts(read_shortcut_table(&path)?.unwrap_or_default())
+        .map_err(|error| error.to_string())?;
     let notice = (!ignored.is_empty()).then(|| {
         format!(
             "{}: ignored {}. Each entry needs an action this version has and a shortcut in quotes.",
@@ -487,11 +487,11 @@ pub fn load_shortcuts(settings: &Path) -> Result<(EditorShortcuts, Option<String
     Ok((shortcuts, notice))
 }
 
-/// The entries of the shortcut file at `path`, none when there is no file.
-fn read_shortcut_table(path: &Path) -> Result<toml::Table, String> {
+/// The entries of the shortcut file at `path`, or `None` without a file.
+fn read_shortcut_table(path: &Path) -> Result<Option<toml::Table>, String> {
     let contents = match std::fs::read_to_string(path) {
         Ok(contents) => contents,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(format!("{}: {error}", path.display())),
     };
     let mut table: toml::Table =
@@ -502,7 +502,7 @@ fn read_shortcut_table(path: &Path) -> Result<toml::Table, String> {
     {
         table.insert("find_in_file".into(), value);
     }
-    Ok(table)
+    Ok(Some(table))
 }
 
 /// Reads a shortcut table, giving actions the table predates their defaults
@@ -592,23 +592,31 @@ fn canonical_chord(value: &str) -> String {
     )
 }
 
-/// Saves `shortcuts` over the file's own, leaving entries this version does
-/// not know as they were. A file that cannot be read is left alone, since
-/// what it binds would be lost; `reset` replaces the file whatever it holds.
+/// Saves the shortcuts that differ from `base`, what this window last read or
+/// wrote, leaving the file's other entries as they are: another window's
+/// changes, or ones made by hand since. A file that cannot be read is left
+/// alone, since what it binds would be lost. Without a `base` the file is
+/// replaced whatever it holds.
 pub fn save_shortcuts(
     settings: &Path,
+    base: Option<&EditorShortcuts>,
     shortcuts: &EditorShortcuts,
-    reset: bool,
 ) -> Result<(), String> {
     let path = settings.with_file_name("shortcuts.toml");
-    let mut table = if reset {
-        toml::Table::new()
-    } else {
-        read_shortcut_table(&path).map_err(|error| {
+    let mut table = shortcut_entries(shortcuts);
+    if let Some(base) = base {
+        let base = shortcut_entries(base);
+        let current = read_shortcut_table(&path).map_err(|error| {
             format!("Shortcuts weren't saved. Fix the file, or reset all settings to replace it.\n{error}")
-        })?
-    };
-    table.extend(shortcut_entries(shortcuts));
+        })?;
+        // A file deleted since says nothing about any shortcut, so none goes
+        // back to its default.
+        if let Some(mut current) = current {
+            table.retain(|key, value| base.get(key) != Some(&*value));
+            current.extend(table);
+            table = current;
+        }
+    }
     let contents = toml::to_string_pretty(&table).map_err(|error| error.to_string())?;
     save_atomic(&path, contents.as_bytes())
 }

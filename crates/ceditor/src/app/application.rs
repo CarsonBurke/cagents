@@ -89,6 +89,7 @@ impl Application for Editor {
             add_notice(&mut notice, shortcut_notice);
         }
         let shortcut_draft = shortcuts.clone();
+        let shortcuts_base = shortcuts.clone();
         let mut targets = flags.targets;
         let mut startup_paths = saved_session.startup_paths(targets.is_empty());
         if startup_paths.is_empty() && targets.is_empty() {
@@ -201,6 +202,8 @@ impl Application for Editor {
                 applied: [0; PreferenceFile::COUNT],
                 settings_base: settings,
                 resets_written: 0,
+                shortcuts_base,
+                shortcut_resets_written: 0,
             })),
             preference_generation: 0,
             settings_resets: 0,
@@ -2147,15 +2150,12 @@ impl Application for Editor {
                             ])
                         })
                         .collect::<Vec<_>>();
-                    let shortcuts = self.capture_preference(PreferenceWrite::Shortcuts {
-                        shortcuts: self.shortcuts.clone(),
-                        reset: true,
-                    });
                     Task::batch([
                         self.set_language_server_assistance(false),
                         self.appearance(),
                         self.save_settings(true),
-                        preference_task(shortcuts),
+                        // After the settings, whose capture counts the reset.
+                        self.save_shortcuts(),
                         Task::batch(runtime_tasks),
                     ])
                 }
@@ -2166,13 +2166,7 @@ impl Application for Editor {
                             self.set_notice(NoticeSource::Shortcut, None);
                             self.shortcuts = self.shortcut_draft.clone();
                             if self.settings_writable {
-                                let shortcuts = self.shortcuts.clone();
-                                return preference_task(self.capture_preference(
-                                    PreferenceWrite::Shortcuts {
-                                        shortcuts,
-                                        reset: false,
-                                    },
-                                ));
+                                return self.save_shortcuts();
                             }
                         }
                         Err(error) => self.set_notice(NoticeSource::Shortcut, Some(error)),

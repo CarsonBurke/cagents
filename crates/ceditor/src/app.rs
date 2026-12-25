@@ -1307,6 +1307,11 @@ struct PreferenceLanes {
     /// How many Reset all actions a successful settings write has carried to
     /// disk.
     resets_written: u64,
+    /// The shortcuts this editor last read or wrote successfully, for the
+    /// same comparison.
+    shortcuts_base: crate::preferences::EditorShortcuts,
+    /// [`Self::resets_written`] for the shortcuts.
+    shortcut_resets_written: u64,
 }
 
 impl PreferenceLanes {
@@ -1342,6 +1347,21 @@ impl PreferenceLanes {
         self.settings_base = settings;
         Ok(())
     }
+
+    /// Writes the shortcuts changed since the last write that succeeded, or
+    /// all of them while a Reset all has yet to reach the file.
+    fn write_shortcuts(
+        &mut self,
+        path: &Path,
+        shortcuts: crate::preferences::EditorShortcuts,
+        resets: u64,
+    ) -> Result<(), String> {
+        let base = (self.shortcut_resets_written >= resets).then_some(&self.shortcuts_base);
+        crate::preferences::save_shortcuts(path, base, &shortcuts)?;
+        self.shortcut_resets_written = resets;
+        self.shortcuts_base = shortcuts;
+        Ok(())
+    }
 }
 
 /// One capture of settings.toml.
@@ -1371,8 +1391,8 @@ enum PreferenceWrite {
     },
     Shortcuts {
         shortcuts: crate::preferences::EditorShortcuts,
-        /// Replaces the file rather than keeping entries it alone has.
-        reset: bool,
+        /// As [`SettingsWrite::resets`].
+        resets: u64,
     },
     Session(crate::preferences::Session),
 }
@@ -1417,8 +1437,8 @@ impl PreferenceSave {
                 lanes.write_settings(&self.path, self.generation, settings)?;
                 crate::preferences::save_language_server_assistance(&self.path, enabled)
             }
-            PreferenceWrite::Shortcuts { shortcuts, reset } => {
-                crate::preferences::save_shortcuts(&self.path, &shortcuts, reset)
+            PreferenceWrite::Shortcuts { shortcuts, resets } => {
+                lanes.write_shortcuts(&self.path, shortcuts, resets)
             }
             PreferenceWrite::Session(session) => {
                 crate::preferences::save_session(&self.path, &session)

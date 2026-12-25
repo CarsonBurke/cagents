@@ -1751,6 +1751,16 @@ impl Editor {
         preference_task(self.capture_settings(reset))
     }
 
+    /// Saves the shortcuts changed since they were last saved, or all of them
+    /// after a Reset all.
+    pub(super) fn save_shortcuts(&mut self) -> Task<Message> {
+        let write = PreferenceWrite::Shortcuts {
+            shortcuts: self.shortcuts.clone(),
+            resets: self.settings_resets,
+        };
+        preference_task(self.capture_preference(write))
+    }
+
     /// Captures the settings to write; `reset` marks a Reset all, which
     /// replaces the file whole.
     pub(super) fn capture_settings(&mut self, reset: bool) -> PreferenceSave {

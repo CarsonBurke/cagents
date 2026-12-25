@@ -1523,6 +1523,8 @@ fn editor() -> Editor {
             applied: [0; PreferenceFile::COUNT],
             settings_base: AppSettings::default(),
             resets_written: 0,
+            shortcuts_base: crate::preferences::EditorShortcuts::default(),
+            shortcut_resets_written: 0,
         })),
         preference_generation: 0,
         settings_resets: 0,
@@ -6824,6 +6826,8 @@ fn an_ignored_shortcut_entry_costs_only_itself_and_survives_an_edit() {
     assert_eq!(entry("search_files"), None);
     assert_eq!(entry("quick_open"), Some("Alt+P"));
     assert_eq!(entry("back"), Some("Ctrl+G"));
+    let unread = saved.get("go_to_line").and_then(toml::Value::as_integer);
+    assert_eq!(unread, Some(5));
 }
 
 #[test]
@@ -6852,6 +6856,72 @@ fn a_shortcut_file_that_cannot_be_read_is_replaced_only_by_a_reset() {
     assert_eq!(
         crate::preferences::load_shortcuts(&app.settings_path),
         Ok((crate::preferences::EditorShortcuts::default(), None))
+    );
+}
+
+fn change_shortcut(app: &mut Editor, action: EditorShortcut, chord: &str) {
+    let task = app.update(Message::ShortcutChanged(action, chord.into()));
+    run_tasks(app, task);
+}
+
+#[test]
+fn a_shortcut_file_repaired_while_the_window_is_open_keeps_its_entries() {
+    let directory = tempfile::tempdir().unwrap();
+    let settings_path = directory.path().join("settings.toml");
+    let path = directory.path().join("shortcuts.toml");
+    std::fs::write(&path, "back = \"Alt+B\"\nforward = \"Alt+N\n").unwrap();
+    let mut app = started(&settings_path, true, |_| Ok(()));
+    app.settings_writable = true;
+    assert_eq!(
+        app.shortcuts,
+        crate::preferences::EditorShortcuts::default()
+    );
+    change_shortcut(&mut app, EditorShortcut::GoToLine, "Alt+G");
+    std::fs::write(&path, "back = \"Alt+B\"\nforward = \"Alt+N\"\n").unwrap();
+    change_shortcut(&mut app, EditorShortcut::QuickOpen, "Alt+P");
+
+    let (saved, notice) = crate::preferences::load_shortcuts(&settings_path).unwrap();
+    assert_eq!(notice, None);
+    assert_eq!(saved.back, "Alt+B");
+    assert_eq!(saved.forward, "Alt+N");
+    // Refused while the file was broken, so it is still to be saved.
+    assert_eq!(saved.go_to_line, "Alt+G");
+    assert_eq!(saved.quick_open, "Alt+P");
+}
+
+#[test]
+fn two_windows_keep_each_others_shortcut_changes() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut first = loaded(&directory);
+    let mut second = loaded(&directory);
+    change_shortcut(&mut first, EditorShortcut::GoToLine, "Alt+G");
+    change_shortcut(&mut second, EditorShortcut::QuickOpen, "Alt+P");
+    change_shortcut(&mut first, EditorShortcut::Back, "Alt+B");
+    let (saved, _) = crate::preferences::load_shortcuts(&first.settings_path).unwrap();
+    assert_eq!(saved.go_to_line, "Alt+G");
+    assert_eq!(saved.quick_open, "Alt+P");
+    assert_eq!(saved.back, "Alt+B");
+}
+
+#[test]
+fn a_shortcut_changed_right_after_a_reset_carries_the_reset() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = loaded(&directory);
+    let path = directory.path().join("shortcuts.toml");
+    std::fs::write(&path, "back = \"Alt+B\"\n").unwrap();
+    app.settings_open = true;
+    drop(app.update(Message::ResetSettings));
+    let reset = app.update(Message::ResetSettings);
+    // The newer write reaches the disk first.
+    change_shortcut(&mut app, EditorShortcut::QuickOpen, "Alt+P");
+    run_tasks(&mut app, reset);
+    let (saved, _) = crate::preferences::load_shortcuts(&app.settings_path).unwrap();
+    assert_eq!(
+        saved,
+        crate::preferences::EditorShortcuts {
+            quick_open: "Alt+P".into(),
+            ..Default::default()
+        }
     );
 }
 
