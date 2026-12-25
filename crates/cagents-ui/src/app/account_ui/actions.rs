@@ -3,6 +3,47 @@ use super::*;
 /// How long after an account's models could not be read to try again.
 const MODELS_RETRY_AFTER: Millis = 60_000;
 
+/// Applies `change` to the device's accounts, which this window last saw as
+/// `seen`. Nothing tells a window that they changed there since, and the
+/// device then refuses what was made of the old ones, so the change is made
+/// once more to those it has now.
+pub(super) fn save_on_device(
+    seen: Registry,
+    change: impl Fn(&mut Registry),
+    request: impl Fn(
+        crate::device_service::Operation,
+    ) -> Result<crate::device_service::Reply, RequestError>,
+) -> Result<Registry, RequestError> {
+    use crate::device_service::{AccountSnapshot, Operation, Reply};
+    let failed = |error: serde_json::Error| RequestError::Failed(error.to_string());
+    let save = |mut registry: Registry| {
+        let expected_revision = registry.revision();
+        change(&mut registry);
+        match request(Operation::AccountsUpdate {
+            expected_revision,
+            registry: serde_json::to_value(registry).map_err(failed)?,
+        })? {
+            Reply::AccountRegistry(value) => serde_json::from_value(value).map_err(failed),
+            _ => Err(RequestError::Failed(
+                "The device did not save account preferences".into(),
+            )),
+        }
+    };
+    let revision = seen.revision();
+    let error = match save(seen) {
+        Err(error @ RequestError::Failed(_)) => error,
+        settled => return settled,
+    };
+    let now = match request(Operation::AccountsRead) {
+        Ok(Reply::Accounts(value)) => serde_json::from_value::<AccountSnapshot>(value).ok(),
+        _ => None,
+    };
+    match now {
+        Some(now) if now.registry.revision() != revision => save(now.registry),
+        _ => Err(error),
+    }
+}
+
 impl Cagents {
     pub(in crate::app) fn resume_catalog_accounts(&self) -> Vec<Account> {
         let mut accounts = self
@@ -448,30 +489,13 @@ impl Cagents {
     pub(super) fn save_registry(
         &mut self,
         origin: RegistrySaveOrigin,
-        change: impl FnOnce(&mut Registry) + Send + 'static,
+        change: impl Fn(&mut Registry) + Send + 'static,
     ) -> Task<Message> {
         if crate::device::is_remote() {
-            let expected_revision = self.account_ui.registry.revision();
-            let mut registry = self.account_ui.registry.clone();
-            change(&mut registry);
+            let seen = self.account_ui.registry.clone();
             return cosmic::task::future(async move {
                 let result = tokio::task::spawn_blocking(move || {
-                    let registry = serde_json::to_value(registry)
-                        .map_err(|error| RequestError::Failed(error.to_string()))?;
-                    match crate::device_service::request_unless_busy(
-                        crate::device_service::Operation::AccountsUpdate {
-                            expected_revision,
-                            registry,
-                        },
-                    )? {
-                        crate::device_service::Reply::AccountRegistry(value) => {
-                            serde_json::from_value(value)
-                                .map_err(|error| RequestError::Failed(error.to_string()))
-                        }
-                        _ => Err(RequestError::Failed(
-                            "The device did not save account preferences".into(),
-                        )),
-                    }
+                    save_on_device(seen, change, crate::device_service::request_unless_busy)
                 })
                 .await
                 .map_err(|error| RequestError::Failed(error.to_string()))
@@ -2435,7 +2459,7 @@ impl Cagents {
                 };
                 let focus = crate::ui_controls::return_focus(table::menu_id(&id));
                 let save = self.save_registry(RegistrySaveOrigin::Requested, move |registry| {
-                    registry.set_label(&account, Some(draft))
+                    registry.set_label(&account, Some(draft.clone()))
                 });
                 Task::batch([save, focus.map(cosmic::Action::App)])
             }

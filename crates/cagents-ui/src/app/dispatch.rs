@@ -828,6 +828,9 @@ impl Cagents {
             Message::Repository(RepositoryAction::AskAboutLines { card, text }) => {
                 self.ask_about_lines(card, text)
             }
+            Message::Repository(RepositoryAction::OpenInDeviceFiles { path, .. }) => {
+                self.update_device(device_ui::Action::OpenAt(path))
+            }
             Message::Repository(RepositoryAction::MarkdownLink { card, uri }) => {
                 self.open_document_link(Some(card), &uri)
             }
