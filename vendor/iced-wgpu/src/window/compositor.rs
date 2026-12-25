@@ -841,6 +841,7 @@ mod tests {
 
     #[test]
     fn what_a_device_refuses_ends_the_device_and_not_the_application() {
+        let _gpu = crate::gpu_test();
         let Some((_adapter, device, _queue)) = device() else {
             eprintln!("skipped: no wgpu adapter");
             return;
@@ -861,6 +862,7 @@ mod tests {
 
     #[test]
     fn a_device_destroyed_on_purpose_is_lost() {
+        let _gpu = crate::gpu_test();
         let Some((_adapter, device, _queue)) = device() else {
             eprintln!("skipped: no wgpu adapter");
             return;
@@ -873,6 +875,7 @@ mod tests {
 
     #[test]
     fn a_panic_while_shaping_text_leaves_the_fonts_usable() {
+        let _gpu = crate::gpu_test();
         let Some((_adapter, device, _queue)) = device() else {
             eprintln!("skipped: no wgpu adapter");
             return;
@@ -891,6 +894,7 @@ mod tests {
 
     #[test]
     fn a_screenshot_of_a_lost_device_is_blank() {
+        let _gpu = crate::gpu_test();
         let Some((adapter, device, queue)) = device() else {
             eprintln!("skipped: no wgpu adapter");
             return;

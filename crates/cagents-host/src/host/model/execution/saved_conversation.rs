@@ -15,7 +15,9 @@ use rusqlite::{Connection, OptionalExtension, Transaction};
 
 /// Why a prompt ended that an older daemon can't send where it was meant to go.
 const NOT_SENT_BY_OLDER: &str = "This wasn't sent: an earlier version of cagents was put back, \
-    which can't go on with a saved conversation. Update cagents, then send it again.";
+    which can't go on with a saved conversation. Update cagents before you send it again.";
+/// How much of such a prompt its run repeats, in characters.
+const UNSENT_PROMPT: u32 = 4000;
 
 /// The conversation `agent` was started to go on with, which every launch of
 /// it resumes until it has a session: one that failed to start is still about
@@ -60,23 +62,37 @@ pub(in crate::host::model) fn downgrade(tx: &Transaction<'_>) -> Result<(), Stri
     if moved == 0 {
         return Ok(());
     }
+    end_unsent(
+        tx,
+        "SELECT a.id FROM agents a JOIN agent_runs s ON s.agent = a.id
+         WHERE a.session_id IS NULL
+           AND json_type(s.request, '$.saved_conversation') = 'object'",
+        NOT_SENT_BY_OLDER,
+    )
+}
+
+/// Ends the prompts that nobody began to send to any of `agents`, a query for
+/// their IDs, saying `why` and repeating what each asked for.
+pub(super) fn end_unsent(tx: &Transaction<'_>, agents: &str, why: &str) -> Result<(), String> {
+    let sql = |error: rusqlite::Error| error.to_string();
     let ended = tx
         .execute(
-            "UPDATE agent_runs AS r SET state = 'cancelled', revision = revision + 1,
+            &format!(
+                "UPDATE agent_runs AS r SET state = 'cancelled', revision = revision + 1,
                  record = json_set(record,
                      '$.state', 'Cancelled',
                      '$.revision', revision + 1,
                      '$.finished_ms', ?1,
-                     '$.result.diagnostic', ?2)
+                     '$.result.diagnostic', ?2 || char(10, 10)
+                         || substr(json_extract(r.request, '$.prompt'), 1, ?3)
+                         || iif(length(json_extract(r.request, '$.prompt')) > ?3, '…', ''))
              WHERE r.state = 'accepted'
                AND json_extract(r.record, '$.provider_key') IS NULL
                AND NOT EXISTS(SELECT 1 FROM agent_dispatches d WHERE d.run = r.id)
                AND NOT EXISTS(SELECT 1 FROM agent_run_update_resumptions u WHERE u.run = r.id)
-               AND r.agent IN (
-                   SELECT a.id FROM agents a JOIN agent_runs s ON s.agent = a.id
-                   WHERE a.session_id IS NULL
-                     AND json_type(s.request, '$.saved_conversation') = 'object')",
-            rusqlite::params![crate::chat::now_ms().unwrap_or(0), NOT_SENT_BY_OLDER],
+               AND r.agent IN ({agents})"
+            ),
+            rusqlite::params![crate::chat::now_ms().unwrap_or(0), why, UNSENT_PROMPT],
         )
         .map_err(sql)?;
     if ended > 0 {

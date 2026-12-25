@@ -251,8 +251,8 @@ struct ThisDesktop<F> {
     daemon: Kept<F>,
     device: String,
     window: String,
-    /// The daemon that last showed something.
-    last: Option<HostSessionProof>,
+    /// The run of the daemon that last showed something.
+    last: Option<DaemonRun>,
 }
 
 impl<F: FnMut() -> Result<ControlClient, String>> Desktop for ThisDesktop<F> {
@@ -270,7 +270,7 @@ impl<F: FnMut() -> Result<ControlClient, String>> Desktop for ThisDesktop<F> {
         daemon.request(|client| {
             // A daemon started in the last one's place finds its notices on
             // the desktop. The same daemon took them down with the connection.
-            let posted = if last.as_ref().is_some_and(|last| last != client.proof()) {
+            let posted = if last.as_ref().is_some_and(|last| last != client.run()) {
                 shown.iter().map(|notice| notice.id).collect()
             } else {
                 Vec::new()
@@ -281,7 +281,7 @@ impl<F: FnMut() -> Result<ControlClient, String>> Desktop for ThisDesktop<F> {
                 notices: notices.to_vec(),
                 posted,
             })?;
-            *last = Some(client.proof().clone());
+            *last = Some(client.run().clone());
             Ok(reply)
         })
     }

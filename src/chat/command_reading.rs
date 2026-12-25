@@ -258,10 +258,18 @@ fn part(simple: &Simple) -> Part {
         }
         // `tree -o FILE` writes its listing.
         "tree" if arguments.iter().any(|argument| argument == "-o") => Part::Run,
-        "ls" | "tree" | "eza" | "exa" => match operands(arguments, &["-I", "-L", "--ignore"]) {
-            Some(paths) if paths.len() <= 1 => Part::List(paths.into_iter().next()),
-            _ => Part::Run,
-        },
+        program @ ("ls" | "tree" | "eza" | "exa") => {
+            // To `ls`, `-L` follows links; to the others it is a depth.
+            let valued: &[&str] = if program == "ls" {
+                &["-I", "--ignore"]
+            } else {
+                &["-I", "-L", "--ignore"]
+            };
+            match operands(arguments, valued) {
+                Some(paths) if paths.len() <= 1 => Part::List(paths.into_iter().next()),
+                _ => Part::Run,
+            }
+        }
         // `find PATH -name …` lists; one that runs or deletes does not.
         "find" => {
             if arguments.iter().any(|argument| {
@@ -335,6 +343,20 @@ fn short_flags(argument: &str) -> Option<&str> {
         .filter(|flags| !flags.is_empty() && !flags.starts_with('-'))
 }
 
+/// Which of the `valued` flags in `argument` takes the argument after it. The
+/// first in a group of short flags takes what is left of the group, and the
+/// next argument only when nothing is, as in `-rnA 3` but not `-rnA3`.
+fn takes_next<'a>(argument: &str, valued: &[&'a str]) -> Option<&'a str> {
+    let named = |name: &str| valued.iter().copied().find(|flag| *flag == name);
+    named(argument).or_else(|| {
+        let flags = short_flags(argument)?;
+        let (at, flag) = flags
+            .char_indices()
+            .find_map(|(at, letter)| Some((at, named(&format!("-{letter}"))?)))?;
+        flags[at..].chars().nth(1).is_none().then_some(flag)
+    })
+}
+
 /// Whether a pager's or a viewer's `argument` has it start a program or
 /// write a log: `--pager`, less's `-o`/`-O`/`--log-file`, or a preprocessor.
 fn starts_or_logs(argument: &str) -> bool {
@@ -389,7 +411,7 @@ fn operands(arguments: &[String], valued: &[&str]) -> Option<Vec<String>> {
         if flags && argument == "--" {
             flags = false;
         } else if flags && argument.starts_with('-') && argument.len() > 1 {
-            if valued.contains(&argument.as_str()) {
+            if takes_next(argument, valued).is_some() {
                 arguments.next();
             }
         } else if argument == "-" {
@@ -422,6 +444,8 @@ fn starts_program(program: &str, argument: &str) -> bool {
 fn searched(program: &str, arguments: &[String]) -> Part {
     // Flags of `rg` and `grep` that take the argument after them.
     const VALUED: &[&str] = &[
+        "-e",
+        "--regexp",
         "-A",
         "-B",
         "-C",
@@ -454,8 +478,11 @@ fn searched(program: &str, arguments: &[String]) -> Part {
     // and `--color` takes its value only after `=`.
     const RG_VALUED: &[&str] = &["-r", "-T", "-j", "-M", "--color"];
     let rg = program == "rg";
-    let valued =
-        |argument: &str| VALUED.contains(&argument) || (rg && RG_VALUED.contains(&argument));
+    let valued = if rg {
+        [VALUED, RG_VALUED].concat()
+    } else {
+        VALUED.to_vec()
+    };
     let mut pattern = None;
     let mut operands = Vec::new();
     let mut arguments = arguments.iter();
@@ -467,9 +494,7 @@ fn searched(program: &str, arguments: &[String]) -> Part {
             // `rg --pre CMD` runs CMD on every file it searches; a pager,
             // or `git grep -O`, opens what was found in another program.
             return Part::Run;
-        } else if flags && (argument == "-e" || argument == "--regexp") {
-            pattern = arguments.next().cloned();
-        } else if flags && argument == "--files" && program == "rg" {
+        } else if flags && argument == "--files" && rg {
             // `rg --files [PATH]` lists files rather than searching them.
             let rest: Vec<String> = arguments.cloned().collect();
             if rest
@@ -478,14 +503,17 @@ fn searched(program: &str, arguments: &[String]) -> Part {
             {
                 return Part::Run;
             }
-            let valued: Vec<&str> = VALUED.iter().chain(RG_VALUED).copied().collect();
             return match self::operands(&rest, &valued) {
                 Some(paths) if paths.len() <= 1 => Part::List(paths.into_iter().next()),
                 _ => Part::Run,
             };
         } else if flags && argument.starts_with('-') && argument.len() > 1 {
-            if valued(argument) {
-                arguments.next();
+            match takes_next(argument, &valued) {
+                Some("-e" | "--regexp") => pattern = arguments.next().cloned(),
+                Some(_) => {
+                    arguments.next();
+                }
+                None => {}
             }
         } else {
             operands.push(argument.clone());
@@ -618,6 +646,8 @@ mod tests {
             kind("echo '--- a'; cat a.rs 2>&1 | wc -l"),
             files(&["a.rs"])
         );
+        assert_eq!(kind("cat a.rs | grep -iA 3 foo"), files(&["a.rs"]));
+        assert_eq!(kind("cat a.rs | uniq -cf 1"), files(&["a.rs"]));
         assert_eq!(kind("cat a.rs a.rs"), files(&["a.rs"]));
         // Edits and standard input are not reads.
         assert_eq!(kind("sed -i s/a/b/ a.rs"), Kind::Run);
@@ -657,6 +687,24 @@ mod tests {
                 path: None,
             }
         );
+        // The last of a group of short flags can take the next argument.
+        for (command, query, path) in [
+            ("grep -rnA 3 foo src", "foo", Some("src")),
+            ("grep -rnA3 foo src", "foo", Some("src")),
+            ("rg -lg '*.rs' foo", "foo", None),
+            ("rg -nt rust foo", "foo", None),
+            ("grep -rne TODO src", "TODO", Some("src")),
+            ("grep -rne TODO -e FIXME src", "FIXME", Some("src")),
+        ] {
+            assert_eq!(
+                kind(command),
+                Kind::Search {
+                    query: query.into(),
+                    path: path.map(Into::into),
+                },
+                "{command}"
+            );
+        }
         // Two searches are a command that ran, not one search.
         assert_eq!(kind("rg a src; rg b src"), Kind::Run);
     }
@@ -666,6 +714,9 @@ mod tests {
         assert_eq!(kind("ls -la assets/"), Kind::List(Some("assets/".into())));
         assert_eq!(kind("ls"), Kind::List(None));
         assert_eq!(kind("tree -L 2 src"), Kind::List(Some("src".into())));
+        assert_eq!(kind("tree -aL 2 src"), Kind::List(Some("src".into())));
+        assert_eq!(kind("ls -L src"), Kind::List(Some("src".into())));
+        assert_eq!(kind("ls -lL src"), Kind::List(Some("src".into())));
         assert_eq!(
             kind("find crates -name '*.rs'"),
             Kind::List(Some("crates".into()))

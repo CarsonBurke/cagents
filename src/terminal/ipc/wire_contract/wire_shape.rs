@@ -14,6 +14,9 @@ pub(super) enum Shape {
     /// Never reached by tracing.
     #[default]
     Unknown,
+    /// A field its reader asks nothing for, so that it takes no bytes: one that
+    /// came later than the protocol it reads.
+    Nothing,
     Unit,
     Bool,
     I8,

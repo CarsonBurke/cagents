@@ -68,6 +68,7 @@ where
     format: Format<Renderer::Font>,
     class: Theme::Class<'a>,
     selectable: bool,
+    focus_stop: bool,
     #[cfg(feature = "a11y")]
     live: Option<iced_accessibility::accesskit::Live>,
 }
@@ -85,6 +86,7 @@ where
             format: Format::default(),
             class: Theme::default(),
             selectable: false,
+            focus_stop: false,
             #[cfg(feature = "a11y")]
             live: None,
         }
@@ -218,6 +220,13 @@ where
         self
     }
 
+    /// Sets whether keyboard traversal stops on the [`Text`] while it is
+    /// selectable. It does not by default: a click focuses it.
+    pub fn focus_stop(mut self, focus_stop: bool) -> Self {
+        self.focus_stop = focus_stop;
+        self
+    }
+
     /// Sets the style class of the [`Text`].
     #[cfg(feature = "advanced")]
     #[must_use]
@@ -235,6 +244,8 @@ pub struct State<P: Paragraph> {
     selection: Option<Box<SelectionState>>,
     focused: bool,
     keyboard_focused: bool,
+    /// Whether keyboard traversal stops here: see [`Text::focus_stop`].
+    focus_stop: bool,
     context_menu_position: Option<Point>,
 }
 
@@ -245,6 +256,7 @@ impl<P: Paragraph> Default for State<P> {
             selection: None,
             focused: false,
             keyboard_focused: false,
+            focus_stop: false,
             context_menu_position: None,
         }
     }
@@ -334,6 +346,14 @@ impl<P: Paragraph> crate::widget::operation::Focusable for State<P> {
 
     fn unfocus(&mut self) {
         self.clear_focus();
+    }
+
+    fn is_focus_stop(&self) -> bool {
+        self.focus_stop
+    }
+
+    fn is_control(&self) -> bool {
+        false
     }
 }
 
@@ -738,7 +758,8 @@ where
 
         if self.selectable {
             let state = tree.state.downcast_mut::<State<Renderer::Paragraph>>();
-            operation.focusable(None, layout.bounds(), state);
+            state.focus_stop = self.focus_stop;
+            operation.focusable(Some(&self.id), layout.bounds(), state);
         }
     }
 

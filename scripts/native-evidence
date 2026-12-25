@@ -185,13 +185,15 @@ both use the same fixture data and selected providers.
                   Leave the running session for at most SECONDS more (1-1800,
                   never past its --limit), then end it as stop does.
   save-seed       Keep the stopped fixture as the data every later start restores.
-  seed --profile NAME [--seed N] [--side SIDE]
+  seed --profile NAME [--seed N] [--epoch SECONDS] [--side SIDE]
                   Generate a workspace with scripts/fixture-workspace (see
                   docs/fixture-workspace.md) into the fixture, load it through
                   SIDE's executables (default after), and save it as the seed.
                   Uses SIDE's own checkout's generator, which matches its
                   executables. Replaces the fixture and any saved seed.
-  seed-device NAME --profile NAME [--seed N] [--side SIDE]
+                  Its dates count back from --epoch, in Unix seconds, or
+                  else from a fixed day, so that every run is the same.
+  seed-device NAME --profile NAME [--seed N] [--epoch SECONDS] [--side SIDE]
                   Generate a workspace the same way into the fixture device
                   NAME (devices/NAME, see docs/fixtures.md), so its home holds
                   the projects and Claude Code and Codex histories a device
@@ -900,8 +902,9 @@ fixture_env() {
     # CAGENTS_BROWSER_FRAMES=software has its panes drawn in software, and
     # CAGENTS_BROWSER_FRAME_STATS has it report how fast it copies frames, and
     # CAGENTS_BROWSER_SANDBOX=off runs its pages outside Chromium's sandbox,
-    # as where the sandbox can't run.
-    for name in LANG LC_ALL LC_CTYPE TERM WGPU_BACKEND CEF_PATH CAGENTS_BROWSER_FRAMES CAGENTS_BROWSER_FRAME_STATS CAGENTS_BROWSER_SANDBOX $session_variables; do
+    # as where the sandbox can't run. CAGENTS_KEEPER=1 gives its windows a
+    # keeper, which outlives the program that draws them.
+    for name in LANG LC_ALL LC_CTYPE TERM WGPU_BACKEND CEF_PATH CAGENTS_BROWSER_FRAMES CAGENTS_BROWSER_FRAME_STATS CAGENTS_BROWSER_SANDBOX CAGENTS_KEEPER $session_variables; do
         if [ "${!name+x}" ]; then
             passed+=("$name=${!name}")
         fi
@@ -916,7 +919,9 @@ fixture_env() {
     local stats=cpu=18,memory=42,disk=57
     [ ! -f "$fixture/device-stats" ] || stats=$(<"$fixture/device-stats")
     # And its name, which is no more anyone else's business.
-    [ ! -f "$state/neutral-host-name.so" ] || passed+=("LD_PRELOAD=$state/neutral-host-name.so")
+    # And how long the app thinks the computer slept (tests/fixtures/slept-clock.c).
+    # The first library has cagents programs drop the variable, for both.
+    [ ! -f "$state/neutral-host-name.so" ] || passed+=("LD_PRELOAD=$state/neutral-host-name.so:$state/slept-clock.so")
     # Times show in UTC, not in this machine's zone.
     env -i "${passed[@]}" TZ=UTC \
         CAGENTS_DEVELOPMENT_DEVICE_STATS="$stats" \
@@ -941,8 +946,15 @@ seeded_home_identity() {
 save_seed() {
     require_task_path HOME "$fixture"
     require_fixture_environment
+    # Copied whole before it takes the place of the last one: a start restores
+    # whatever is there, so a copy cut short by a full disk must not be.
+    rm -rf -- "$seed.new"
+    cp -a --reflink=auto -- "$fixture" "$seed.new" || {
+        rm -rf -- "$seed.new"
+        die 'could not save the fixture; any seed saved before is still there'
+    }
     rm -rf -- "$seed" "$seed_home"
-    cp -a --reflink=auto -- "$fixture" "$seed"
+    mv -T -- "$seed.new" "$seed"
     seeded_home_identity >"$seed_home"
 }
 
@@ -1054,6 +1066,11 @@ DESKTOP
     if ! cc -shared -fPIC -O1 -o "$state/neutral-host-name.so" "$tool_root/tests/fixtures/neutral-host-name.c" \
         2>"$logs/neutral-host-name.log"; then
         printf 'could not build what hides the host name; see %s\n' "$logs/neutral-host-name.log" >"$state/failed"
+        return 1
+    fi
+    if ! cc -shared -fPIC -O1 -o "$state/slept-clock.so" "$tool_root/tests/fixtures/slept-clock.c" -ldl \
+        2>"$logs/slept-clock.log"; then
+        printf 'could not build the clock a sleep is shown with; see %s\n' "$logs/slept-clock.log" >"$state/failed"
         return 1
     fi
     install_codex
@@ -2375,17 +2392,19 @@ require_stopped_fixture() {
 }
 
 cmd_seed() {
-    local side=after profile= number=1
+    local side=after profile= number=1 epoch=()
     while [ "$#" -gt 0 ]; do
         case $1 in
             --profile) profile=${2:?--profile needs a name}; shift 2 ;;
             --seed) number=${2:?--seed needs a number}; shift 2 ;;
+            --epoch) epoch=(--epoch "${2:?--epoch needs a time}"); shift 2 ;;
             --side) side=${2:?--side needs before or after}; shift 2 ;;
             *) die "unknown seed option: $1" 2 ;;
         esac
     done
     [ -n "$profile" ] || die 'seed needs --profile NAME; scripts/fixture-workspace generate --help lists them' 2
     [[ $number =~ ^[0-9]+$ ]] || die '--seed must be a whole number' 2
+    [[ ${epoch[1]-0} =~ ^[0-9]+$ ]] || die '--epoch must be a whole number of seconds' 2
     require_side "$side"
     require_stopped_fixture
     mark_used
@@ -2397,7 +2416,7 @@ cmd_seed() {
     # The fixture's own directories hold every store, and nothing from this
     # shell reaches the generator or the executables beyond fixture_env's.
     rm -rf -- "$fixture"
-    fixture_env "$generator" generate --profile "$profile" --seed "$number" --root "$fixture" 5>&- ||
+    fixture_env "$generator" generate --profile "$profile" --seed "$number" "${epoch[@]}" --root "$fixture" 5>&- ||
         die "generating the $profile workspace failed; the fixture is incomplete, so seed again"
     # A task that selected a named instance starts that instance's stores, so
     # the seed must write them; fixture_env keeps them inside the fixture.
@@ -2411,7 +2430,7 @@ cmd_seed() {
 }
 
 cmd_seed_device() {
-    local device=${1:-} side=after profile= number=1
+    local device=${1:-} side=after profile= number=1 epoch=()
     [[ $device =~ ^[A-Za-z0-9][A-Za-z0-9_-]{0,39}$ ]] ||
         die 'seed-device needs a device name: 1-40 letters, digits, underscores or hyphens' 2
     shift
@@ -2419,12 +2438,14 @@ cmd_seed_device() {
         case $1 in
             --profile) profile=${2:?--profile needs a name}; shift 2 ;;
             --seed) number=${2:?--seed needs a number}; shift 2 ;;
+            --epoch) epoch=(--epoch "${2:?--epoch needs a time}"); shift 2 ;;
             --side) side=${2:?--side needs before or after}; shift 2 ;;
             *) die "unknown seed-device option: $1" 2 ;;
         esac
     done
     [ -n "$profile" ] || die 'seed-device needs --profile NAME; scripts/fixture-workspace generate --help lists them' 2
     [[ $number =~ ^[0-9]+$ ]] || die '--seed must be a whole number' 2
+    [[ ${epoch[1]-0} =~ ^[0-9]+$ ]] || die '--epoch must be a whole number of seconds' 2
     require_side "$side"
     require_stopped_fixture
     [ -d "$fixture" ] || die 'there is no fixture to add a device to yet; start a session once, or seed it'
@@ -2441,7 +2462,7 @@ cmd_seed_device() {
     local root=$fixture/devices/$device
     rm -rf -- "$root"
     mkdir -p "$fixture/devices"
-    fixture_env "$generator" generate --profile "$profile" --seed "$number" --root "$root" 5>&- ||
+    fixture_env "$generator" generate --profile "$profile" --seed "$number" "${epoch[@]}" --root "$root" 5>&- ||
         die "generating the $profile workspace for $device failed; seed-device again"
     save_seed
     printf 'seeded the device %s with the %s workspace (seed %s); a device window lists its histories\n' \
@@ -2635,6 +2656,8 @@ print(width)
             "$(cat "$state/width")" "$(magick identify -format '%wx%h' "$task/raw/$side-$name.webp")"
     } >"$manifest.new"
     mv -- "$manifest.new" "$manifest"
+    # What `--remote pair`, which empties this first, says it took.
+    printf '%s\n' "$side-$name.webp" >>"$state/taken"
     # Early word of an identity in the capture, from this host's OCR; the
     # check that refuses it is the one before publishing.
     /usr/bin/python3 -I "$tool_root/scripts/pr-screenshots" scan --warn "$task/raw/$side-$name.webp" >&2 || true

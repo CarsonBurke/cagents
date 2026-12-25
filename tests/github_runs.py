@@ -9,6 +9,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -19,7 +20,7 @@ import github_runs  # noqa: E402
 
 REPOSITORY = "fixture/repository"
 RUST, COMPILES, SCRIPTS = ".github/workflows/rust.yml", ".github/workflows/rust-compile.yml", ".github/workflows/script-contracts.yml"
-WEBSITE = ".github/workflows/pages.yml"
+WEBSITE, MAC = ".github/workflows/pages.yml", ".github/workflows/macos.yml"
 LIST = "actions/runs?"
 
 # Answers each request from a file of [part of the path, status, headers, body].
@@ -90,7 +91,11 @@ class GitHub(unittest.TestCase):
         self.runs.append({"id": 100 + number, "path": path, "run_number": number, "run_attempt": attempt, "event": "push",
                           "head_branch": "main", "head_sha": self.commits[number], "status": "completed",
                           "conclusion": conclusion, "html_url": f"https://github.example/runs/{100 + number}",
-                          "head_repository": {"full_name": REPOSITORY}} | more)
+                          "created_at": self.stamp(), "head_repository": {"full_name": REPOSITORY}} | more)
+
+    def stamp(self):
+        """Now, as GitHub writes it."""
+        return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(self.now))
 
     def job(self, number, name="Rust cli", log=RUST_LOG, conclusion="failure", step="Test", status=200, headers=None):
         """What run NUMBER's one job is, and its log."""
@@ -100,6 +105,24 @@ class GitHub(unittest.TestCase):
                     {"name": "Check out", "conclusion": "success"}, {"name": step, "conclusion": conclusion}]},
                 {"id": 1, "name": "Another", "conclusion": "success", "steps": []}]})],
             [f"jobs/{7000 + number}/logs", status, headers or {}, log]]
+
+    def lanes(self, number, etag=None, prefix="Rust ", **ended):
+        """How run NUMBER's jobs stand: lane=None goes on, "success", "untaken" by any machine, or the log it failed with."""
+        self.answers = [answer for answer in self.answers if f"runs/{100 + number}/" not in answer[0]]
+        jobs = []
+        for index, (lane, log) in enumerate(ended.items()):
+            conclusion = log if log in (None, "success", "cancelled") else "cancelled" if log == "untaken" else "failure"
+            jobs.append({"id": number * 1000 + index, "name": prefix + lane, "conclusion": conclusion,
+                         "steps": [] if log == "untaken" else [{"name": "Test", "conclusion": conclusion}]})
+            if conclusion == "failure":
+                self.answers.insert(0, [f"jobs/{number * 1000 + index}/logs", 200, {}, log])
+        body = json.dumps({"jobs": jobs})
+        self.answers.insert(0, [f"runs/{100 + number}/jobs", 200, {"Etag": f'W/"{hash(body)}"'}, body])
+
+    @staticmethod
+    def failed(lane, test):
+        return stamped(json.dumps({"sha": "a", "lane": lane, "result": "failed", "step": "tests", "diagnostics": [],
+                                   "failed_tests": [{"target": None, "test": test}], "failed_targets": [], "skipped_tests": []}))
 
     def read(self, wait=github_runs.INTERVAL, **options):
         """Reads after WAIT seconds; returns what is known and the paths asked for."""
@@ -114,6 +137,14 @@ class GitHub(unittest.TestCase):
 
 
 class Reading(GitHub):
+    def test_a_run_github_could_not_start_is_no_pass(self):
+        self.run_at(1, "success")
+        self.run_at(2, "startup_failure")
+        self.lanes(2)
+        entry = self.read()[0][RUST]
+        self.assertEqual(entry["detail"].splitlines()[-1], "No job failed: GitHub could not start the run.")
+        self.assertEqual(entry["passed"], self.commits[1])
+
     def test_a_failed_run_says_what_failed_and_what_changed_since_the_last_pass(self):
         self.run_at(0, "success")
         self.run_at(1, "success")
@@ -283,6 +314,43 @@ class Reading(GitHub):
             self.run_at(3, "success")
             self.assertEqual(stood(), {3: "success"})
 
+    def test_a_run_another_one_started_counts_for_the_commit_its_title_has(self):
+        def follows(number, conclusion, **more):
+            self.run_at(number, conclusion, event="workflow_run", head_sha=self.commits[4],
+                        display_title=f"Rust at {self.commits[number]}", **more)
+
+        follows(1, "success")
+        # Its commit didn't compile, so nothing was tested.
+        follows(2, "skipped")
+        follows(3, "failure")
+        self.job(3)
+        known = self.read()[0][RUST]
+        self.assertEqual((known["passed"], known["sha"]), (self.commits[1], self.commits[3]))
+        self.assertIn(f"failed at `{self.commits[3]}`", known["opening"])
+        self.assertEqual({sha: run["result"] for sha, run in github_runs.rust(self.state).items()},
+                         {self.commits[1]: "success", self.commits[3]: "failure"})
+        # One that has left the list by the time it ends.
+        follows(4, None, status="in_progress")
+        self.read()
+        follows(4, "success")
+        [run] = [run for run in self.runs if run["run_number"] == 4]
+        self.runs.remove(run)
+        self.answers = [[f"runs/{run['id']}", 200, {}, json.dumps(run)]]
+        self.assertEqual(self.read()[0][RUST]["passed"], self.commits[4])
+
+    def test_a_commits_newest_run_says_how_it_stands(self):
+        # `Rust compile` failed for want of a runner, ran again and passed.
+        here = {"event": "workflow_run", "head_sha": self.commits[1], "display_title": f"Rust at {self.commits[1]}"}
+        for older in ("skipped", "cancelled", "failure"):
+            for newest_first in (True, False):
+                with self.subTest(older=older, newest_first=newest_first):
+                    self.runs = []
+                    self.run_at(1, older, **here)
+                    self.run_at(2, "success", **here)
+                    self.runs.sort(key=lambda run: run["run_number"], reverse=newest_first)
+                    self.read()
+                    self.assertEqual(github_runs.rust(self.state), {self.commits[1]: {"number": 2, "result": "success"}})
+
     def test_a_cancelled_replaced_or_foreign_run_says_nothing(self):
         self.run_at(1, "failure")
         self.job(1)
@@ -308,6 +376,47 @@ class Reading(GitHub):
         # A release has it run on main without a push.
         self.run_at(4, "success", path=WEBSITE, event="workflow_dispatch")
         self.assertIsNone(self.read()[0][WEBSITE]["detail"])
+
+    def test_a_nightly_failure_stands_whatever_a_push_runs_until_the_mac_passes(self):
+        self.run_at(0, "success", path=MAC, event="workflow_dispatch")
+        self.run_at(1, "failure", path=MAC, event="schedule")
+        self.job(1, name="Behavior on Apple Silicon", step="Files, folders, ports and tools", log=stamped("""##[group]Run scripts/test-macos system
+##[group]os
+test volumes::fine ... ok
+test volumes::unmounts ... FAILED
+error: test failed, to rerun pass `-p cagents-os --lib`
+##[endgroup]
+##[error]os failed
+test-macos: failed: os
+##[error]Process completed with exit code 1."""))
+        failed = self.read()[0][MAC]
+        self.assertIn("[macOS behavior run 1](https://github.example/runs/101) of main failed", failed["opening"])
+        self.assertEqual(failed["detail"].splitlines()[-5:], [
+            "Behavior on Apple Silicon: failed in Files, folders, ports and tools",
+            "  test volumes::unmounts ... FAILED",
+            "  error: test failed, to rerun pass `-p cagents-os --lib`",
+            "  os failed",
+            "  test-macos: failed: os"])
+        # Newer runs that pass: another workflow's, and this one's for a push, for a branch and in a fork.
+        self.run_at(2, "success")
+        self.run_at(2, "success", path=MAC)
+        self.run_at(3, "success", path=MAC, event="workflow_dispatch", head_branch="fix")
+        self.run_at(4, "success", path=MAC, event="schedule", head_repository={"full_name": "someone/fork"})
+        known = self.read()[0]
+        self.assertEqual(known[MAC], failed)
+        self.assertIsNone(known[RUST]["detail"])
+        # Nor does a night's run speak for what a push runs.
+        self.run_at(3, "failure")
+        self.job(3)
+        red = self.read()[0][RUST]
+        self.run_at(4, "success", event="schedule")
+        self.assertEqual(self.read()[0][RUST], red)
+        # Started by hand on main, it confirms a fix the same day.
+        self.runs = [run for run in self.runs if run["path"] == RUST]
+        self.run_at(4, "success", path=MAC, event="workflow_dispatch")
+        known = self.read()[0]
+        self.assertIsNone(known[MAC]["detail"])
+        self.assertEqual(known[RUST], red)
 
     def test_a_run_going_again_neither_clears_nor_repeats_its_failure(self):
         self.run_at(1, "success")
@@ -485,7 +594,7 @@ Post job cleanup."""))
         self.assertIsNone(quiet(), "nothing landed since")
         self.git("-C", str(self.repo), "update-ref", "refs/remotes/origin/main", self.commits[4])
         said = quiet()
-        self.assertIn(f"ended since the one at {self.commits[1][:12]}", said)
+        self.assertIn(f"tested every lane since the one at {self.commits[1][:12]}", said)
         self.assertTrue(said.endswith(" change 2"), said)
         # What the workflow does not run for is not waited for.
         self.git("-C", str(self.repo), "checkout", "-q", "--detach", self.commits[1])
@@ -526,8 +635,124 @@ Post job cleanup."""))
         self.read(wait=github_runs.QUIET)
         self.assertIn("could not all be read", quiet())
 
+    def nightly(self):
+        """The Mac's run becomes due each day. Returns when it next is, what `read` asks of it at a
+        time, and the paths that list its runs and start one."""
+        self.commit("a nightly run", MAC, 'on:\n  schedule:\n    - cron: "41 9 * * *"\n')
+        self.git("-C", str(self.repo), "update-ref", "refs/remotes/origin/main", "HEAD")
+
+        def asked(at):
+            return [path for path in self.read(wait=at - self.now)[1] if "/workflows/" in path]
+
+        workflow = "actions/workflows/macos.yml"
+        return ((20 * 24 + 9) * 60 + 41) * 60, asked, f"{workflow}/runs?branch=main&per_page=20", f"{workflow}/dispatches"
+
+    def test_a_daily_run_that_github_leaves_out_is_started_an_hour_late(self):
+        hour = 60 * 60
+        due, asked, runs, start = self.nightly()
+        # Yesterday's is long off the list of main's newest runs, and no run of a branch counts.
+        self.now = due - 24 * hour + 300
+        listed = [{"path": MAC, "run_number": 1, "event": "schedule", "head_branch": "main",
+                   "head_repository": {"full_name": REPOSITORY}, "created_at": self.stamp()}]
+        self.answers = [["workflows/macos.yml/runs", 200, {}, json.dumps({"workflow_runs": listed})], [start, 204, {}, ""]]
+        self.assertEqual(asked(due - 2 * hour), [runs], "yesterday's came")
+        self.assertEqual(asked(due - hour), [], "which is remembered")
+        self.now = due + 600
+        self.run_at(1, "success", path=MAC, event="workflow_dispatch", head_branch="a/branch")
+        self.assertEqual(asked(due + hour - 300), [])
+        self.assertEqual(asked(due + hour + 1), [runs, start])
+        self.assertEqual(json.loads((self.root / "asked").read_text().splitlines()[-1])[3:-1], ["--method", "POST", "-f", "ref=main"])
+        self.assertEqual(self.said.getvalue(), "main-build-sentinel: macOS behavior started, as GitHub had not\n")
+        self.assertEqual(asked(due + 24 * hour), [], "once a day")
+
+        # GitHub's own within the hour is enough, and so is one that a person started.
+        for day, event in ((1, "schedule"), (2, "workflow_dispatch")):
+            self.now = due + day * 24 * hour + 50 * 60
+            self.run_at(1 + day, None, path=MAC, event=event, status="queued")
+            self.assertEqual(asked(due + (day * 24 + 1) * hour + 1), [], event)
+            self.assertEqual(asked(due + (day + 1) * 24 * hour), [], event)
+
+        # One that GitHub refuses is tried again an hour later, and hides nothing that was read.
+        self.answers[-1] = [start, 403, {}, "Resource not accessible"]
+        self.run_at(4, "failure")
+        self.job(4)
+        self.assertEqual(asked(due + 73 * hour + 1), [runs, start])
+        self.assertRegex(self.said.getvalue(), r"^main-build-sentinel: macOS behavior could not be started: .+ HTTP 403\n$")
+        known, _ = self.read()
+        self.assertEqual(known[RUST]["lanes"], ["cli"])
+        self.assertEqual(asked(due + 74 * hour - 300), [])
+        self.assertEqual(asked(due + 74 * hour + 1), [runs, start])
+
+        # One started while the clock was a day ahead stands for none that comes due once it is right.
+        self.answers[-1] = [start, 204, {}, ""]
+        self.assertEqual(asked(due + 121 * hour + 1), [runs, start])
+        self.assertEqual(asked(due + 97 * hour + 1), [runs, start])
+        self.assertEqual(asked(due + 98 * hour + 1), [])
+
+    def test_a_daily_run_no_machine_took_says_nothing_and_is_started_again_an_hour_later(self):
+        hour = 60 * 60
+        due, asked, runs, start = self.nightly()
+        self.answers = [["workflows/macos.yml/runs", 200, {}, json.dumps({"workflow_runs": []})], [start, 204, {}, ""]]
+
+        def idle(number, **more):
+            self.run_at(number, "failure", path=MAC, **more)
+            self.lanes(number, prefix="", **{"macOS behavior": "untaken"})
+
+        self.now = due
+        self.run_at(1, "failure", path=MAC, event="schedule")
+        self.job(1, name="macOS behavior")
+        self.assertEqual(asked(due + 600), [])
+        failed, _ = self.read()
+        self.assertIn("macOS behavior: failed in Test", failed[MAC]["detail"])
+
+        # The next one leaves that failure as it was, and one that passed since cleared it.
+        self.now = due + 24 * hour
+        idle(2, event="schedule")
+        self.assertEqual(asked(due + 24 * hour + 600), [], "a machine may be long in coming")
+        known, _ = self.read()
+        self.assertEqual({name: known[MAC][name] for name in ("opening", "detail", "found")},
+                         {name: failed[MAC][name] for name in ("opening", "detail", "found")})
+        self.assertEqual(asked(due + 25 * hour - 300), [])
+        self.assertEqual(asked(due + 25 * hour + 601), [runs, start])
+        self.assertEqual(asked(due + 26 * hour), [], "once")
+        self.run_at(3, "success", path=MAC, event="workflow_dispatch")
+        idle(4, event="workflow_dispatch")
+        self.assertEqual(asked(due + 27 * hour), [])
+        known, _ = self.read()
+        self.assertIsNone(known[MAC]["detail"])
+        self.assertEqual(known[MAC]["passed"], self.commits[3])
+        self.assertIn("runs/103) passed at", known[MAC]["recovery"])
+        self.assertEqual(asked(due + 28 * hour + 1), [runs, start])
+
+        # A failure after it is told as ever, and the day's run has come.
+        self.run_at(4, "failure", path=MAC, attempt=2, event="workflow_dispatch")
+        self.job(4, name="macOS behavior")
+        self.assertEqual(asked(due + 29 * hour + 600), [])
+        self.assertIn("macOS behavior: failed in Test", self.read()[0][MAC]["detail"])
+        self.assertEqual(asked(due + 48 * hour), [])
+
+    def test_a_daily_run_no_machine_took_hides_no_failure(self):
+        self.run_at(1, "success", path=MAC, event="schedule")
+        self.run_at(2, "failure", path=MAC, event="schedule")
+        self.job(2, name="macOS behavior")
+        self.run_at(3, "failure", path=MAC, event="workflow_dispatch")
+        self.lanes(3, prefix="", **{"macOS behavior": "untaken"})
+        known, _ = self.read()
+        self.assertIn("macOS behavior: failed in Test", known[MAC]["detail"], "nobody read the one before it yet")
+        self.assertEqual(known[MAC]["passed"], self.commits[1])
+
+        # A job that ran until GitHub stopped it had a machine, and so did one that failed.
+        for attempt, (jobs, said) in enumerate([
+                ({"macOS behavior": "cancelled"}, "No job failed"),
+                ({"Another": "untaken", "macOS behavior": stamped("##[error]No such file")}, "macOS behavior: failed in Test")], 1):
+            self.run_at(4, "failure", path=MAC, attempt=attempt, event="schedule")
+            self.lanes(4, prefix="", **jobs)
+            known, _ = self.read()
+            self.assertIn(said, known[MAC]["detail"])
+            self.assertNotIn("idle", known[MAC])
+
     def test_the_files_no_rust_run_is_for_are_the_workflows_own(self):
-        listed = (ROOT / RUST).read_text().partition("paths-ignore:\n")[2]
+        listed = (ROOT / COMPILES).read_text().partition("paths-ignore:\n")[2]
         self.assertEqual(tuple(re.findall(r'^ +- "(.+)"\n', listed.partition("  # ")[0], re.MULTILINE)), github_runs.RUST_IGNORES)
 
     def test_a_log_without_a_verdict_blames_no_lane(self):
@@ -701,23 +926,6 @@ test a::two ... ok
 
 class UnderWay(GitHub):
     """A Rust run on main whose lanes end one after another."""
-    def lanes(self, number, etag=None, prefix="Rust ", **ended):
-        """How run NUMBER's jobs stand: lane=None goes on, "success", or the log it failed with."""
-        self.answers = [answer for answer in self.answers if f"runs/{100 + number}/" not in answer[0]]
-        jobs = []
-        for index, (lane, log) in enumerate(ended.items()):
-            conclusion = log if log in (None, "success", "cancelled") else "failure"
-            jobs.append({"id": number * 1000 + index, "name": prefix + lane, "conclusion": conclusion,
-                         "steps": [{"name": "Test", "conclusion": conclusion}]})
-            if conclusion == "failure":
-                self.answers.insert(0, [f"jobs/{number * 1000 + index}/logs", 200, {}, log])
-        body = json.dumps({"jobs": jobs})
-        self.answers.insert(0, [f"runs/{100 + number}/jobs", 200, {"Etag": f'W/"{hash(body)}"'}, body])
-
-    @staticmethod
-    def failed(lane, test):
-        return stamped(json.dumps({"sha": "a", "lane": lane, "result": "failed", "step": "tests", "diagnostics": [],
-                                   "failed_tests": [{"target": None, "test": test}], "failed_targets": [], "skipped_tests": []}))
 
     def test_a_job_that_failed_is_told_before_its_run_ends(self):
         self.run_at(0, "success")
@@ -849,6 +1057,97 @@ class UnderWay(GitHub):
         self.assertEqual(json.loads(path.read_text())["workflows"][RUST]["number"], 0)
 
 
+class WhereItCompiles(GitHub):
+    """Rust runs on main at commits where a lane doesn't compile, which test only the others."""
+    UNTESTED = stamped(json.dumps({"sha": "a", "lane": "host", "result": "none", "step": "compile", "diagnostics": []}))
+
+    def partly(self, number, conclusion="failure", **more):
+        self.run_at(number, conclusion, event="workflow_run", head_sha=self.commits[4],
+                    display_title=f"Rust at {self.commits[number]}, where it compiles", **more)
+
+    def test_a_lane_that_does_not_compile_is_no_failed_test(self):
+        self.run_at(0, "success")
+        self.partly(1)
+        self.lanes(1, cli="success", host=self.UNTESTED, ui="success")
+        entry = self.read()[0][RUST]
+        self.assertIsNone(entry["detail"])
+        self.assertEqual(entry["recovery"], "GitHub's [Rust run 1](https://github.example/runs/101) passed "
+                                            f"at `{self.commits[1]}` in the lanes that compile there.")
+        # That is no pass of main, nor a commit for fw16 to build.
+        self.assertEqual((entry["passed"], entry["lanes"]), (self.commits[0], []))
+        self.assertEqual(list(github_runs.rust(self.state)), [self.commits[0]])
+        # A test that fails beside it is named, with what changed since its own lane passed.
+        self.partly(2)
+        self.lanes(2, cli="success", host=self.UNTESTED, ui=self.failed("ui", "a::one"))
+        entry = self.read()[0][RUST]
+        self.assertEqual(entry["detail"].splitlines()[-3:],
+                         ["Rust host: not tested, as it does not compile there", "Rust ui: failed in Test", "  test a::one"])
+        self.assertEqual((entry["failed_at"], entry["warned"], list(entry["found"])), ({"ui": self.commits[2]}, [], ["test a::one"]))
+        self.assertEqual(entry["found"]["test a::one"]["passed"], self.commits[1])
+
+    def test_a_failed_test_stands_until_its_lane_is_tested_again(self):
+        self.run_at(0, "failure")
+        self.lanes(0, cli="success", host=self.failed("host", "b::two"), ui=self.failed("ui", "a::one"))
+        for number in (1, 2):
+            self.partly(number)
+            self.lanes(number, cli="success", host=self.UNTESTED, ui="success")
+            entry = self.read()[0][RUST]
+            self.assertEqual((entry["failed_at"], list(entry["found"])), ({"host": self.commits[0]}, ["test b::two"]))
+            self.assertEqual(entry["detail"].splitlines()[-4:], ["Rust host: not tested, as it does not compile there", "",
+                                                                 "Failed before in a lane not tested since:", "  test b::two"])
+        self.run_at(3, "success")
+        self.assertIsNone(self.read()[0][RUST]["detail"])
+
+    def test_one_that_passes_tested_every_lane(self):
+        # As where all that `Rust compile` found were warnings.
+        self.run_at(0, "failure")
+        self.lanes(0, cli="success", ui=self.failed("ui", "a::one"))
+        self.partly(1, "success")
+        entry = self.read()[0][RUST]
+        self.assertEqual((entry["detail"], entry["passed"]), (None, self.commits[1]))
+        self.assertEqual(github_runs.rust(self.state)[self.commits[1]], {"number": 1, "result": "success"})
+
+    def test_one_says_nothing_before_an_earlier_run_of_every_lane_has(self):
+        self.run_at(0, "success")
+        self.run_at(1, None, status="in_progress")
+        self.lanes(1, cli=None, host=None, ui=None)
+        self.partly(2)
+        self.lanes(2, cli="success", host=self.UNTESTED, ui=self.failed("ui", "a::one"))
+        self.partly(3, None, status="in_progress")
+        self.lanes(3, cli=None, host=self.UNTESTED, ui=None)
+        self.assertEqual(self.read()[0][RUST]["number"], 0)
+        # Which would never be heard once a later one had been.
+        self.run_at(1, "failure")
+        self.lanes(1, cli="success", host=self.failed("host", "b::two"), ui="success")
+        entry = self.read()[0][RUST]
+        self.assertEqual((entry["number"], entry["failed_at"]), (2, {"host": self.commits[1], "ui": self.commits[2]}))
+        # Nor is one needed that a later run of every lane has overtaken.
+        self.partly(3)
+        self.run_at(4, "success")
+        known, asked = self.read()
+        self.assertIsNone(known[RUST]["detail"])
+        self.assertEqual(len(asked), 1)
+
+    def test_while_one_goes_on_only_its_failed_tests_are_told(self):
+        self.run_at(0, "success")
+        self.partly(1, None, status="in_progress")
+        self.lanes(1, cli=None, host=self.UNTESTED, ui=None)
+        self.assertIsNone(self.read()[0][RUST]["detail"])
+        self.lanes(1, cli=None, host=self.UNTESTED, ui=self.failed("ui", "a::one"))
+        entry = self.read()[0][RUST]
+        self.assertEqual((entry["lanes"], list(entry["found"])), (["ui"], ["test a::one"]))
+        self.assertIn("It has not finished", entry["opening"])
+
+    def test_it_is_no_run_of_every_lane_for_main_that_waits_for_one(self):
+        self.run_at(1, "success")
+        self.partly(2)
+        self.lanes(2, cli="success", host=self.UNTESTED)
+        self.git("-C", str(self.repo), "update-ref", "refs/remotes/origin/main", self.commits[2])
+        self.now = int(self.git("-C", str(self.repo), "log", "-1", "--format=%ct", self.commits[2])) + github_runs.QUIET
+        self.read()
+        self.assertIn(f"tested every lane since the one at {self.commits[1][:12]}", github_runs.quiet(self.repo, self.state))
+
+
 class Failures(unittest.TestCase):
     def test_a_lane_nobody_judged_is_not_blamed_on_the_code(self):
         verdict = {"sha": "a", "lane": "ui", "result": "none", "step": "setup"}
@@ -938,7 +1237,36 @@ not ok 4 - a title
         for path, name in github_runs.WORKFLOWS.items():
             text = (ROOT / path).read_text()
             self.assertRegex(text, rf"(?m)^name: {re.escape(name)}$")
-            self.assertRegex(text, r"(?m)^  push:\n    branches:\n      - main$")
+            # Runs of Rust that a push started are from before its workflow changed.
+            for event in ("workflow_run",) if path == RUST else github_runs.EVENTS.get(path, ("push",)):
+                self.assertRegex(text, {"push": r"(?m)^  push:\n    branches:\n      - main$",
+                                        "workflow_run": r"(?m)^  workflow_run:\n    workflows:\n      - Rust compile\n"
+                                                        r"    types:\n      - completed\n    branches:\n      - main$",
+                                        # GitHub runs a schedule on the default branch alone.
+                                        "schedule": rf"(?m)^  schedule:\n{github_runs.DAILY.pattern[1:-1]}$",
+                                        "workflow_dispatch": r"(?m)^  workflow_dispatch:$"}[event])
+
+    def test_a_step_runs_out_of_time_before_its_job_does(self):
+        # GitHub ends a job at its limit as cancelled, which says nothing here. tests/rust_ci.py has the Rust workflows.
+        suites = {"contracts": {"Run this job's suites"}}
+        limited = {
+            SCRIPTS: suites | {"more": {"Run this job's suites"}}, ".github/workflows/script-contracts-daily.yml": {},
+            ".github/workflows/mobile.yml": {"test": {"Test the shared protocol client and the app", "Build the minified preview"}},
+            WEBSITE: {"build": {"Install dependencies", "Test and build website", "List the pages this deployment changes"},
+                      "deploy": {"Deploy to GitHub Pages"}},
+            MAC: {"behavior": {"Files, folders, ports and tools", "Processes", "Coming back and changing versions",
+                               "The interface and the Trash", "Open the app"}}}
+        self.assertEqual(set(limited), set(github_runs.WORKFLOWS) - set(github_runs.LANE_JOBS))
+        for path, expected in limited.items():
+            found = {}
+            for job in re.split(r"(?m)^  (?=[\w-]+:$)", (ROOT / path).read_text().partition("\njobs:\n")[2])[1:]:
+                limits = {step.partition("\n")[0]: int(limit[1]) for step in re.split(r"(?m)^      - name: ", job)[1:]
+                          if (limit := re.search(r"(?m)^        timeout-minutes: (\d+)$", step))}
+                if limits:
+                    found[job.partition(":")[0]] = set(limits)
+                    [total] = re.findall(r"(?m)^    timeout-minutes: (\d+)$", job)
+                    self.assertLessEqual(sum(limits.values()) + 5, int(total), f"{path}: {job.partition(':')[0]}")
+            self.assertEqual(found, expected, path)
 
 
 if __name__ == "__main__":

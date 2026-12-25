@@ -427,3 +427,77 @@ fn legacy_omp_tracked_turn_and_paged_history_match_after_exact_idle_proof() {
         ]
     ));
 }
+
+/// Reopened, a compacted conversation starts at the summary. A search that
+/// comes to it reads on through what the session file has from before.
+#[test]
+fn find_reaches_words_from_before_an_omp_compaction() {
+    use crate::chat::find::{Earlier, Request, Start};
+
+    let directory = tempfile::tempdir().unwrap();
+    let sessions = directory.path().join("agent/sessions/project");
+    std::fs::create_dir_all(&sessions).unwrap();
+    let file = sessions.join("saved.jsonl");
+    let entries = [
+        json!({"type": "session", "id": SESSION}),
+        json!({"type": "message", "id": "asked", "parentId": null,
+            "timestamp": "2026-01-02T03:04:05.000Z", "message": {
+                "role": "user", "timestamp": 1_767_323_045_000_i64,
+                "content": "Paint the lighthouse"}}),
+        json!({"type": "compaction", "id": "compacted", "parentId": "asked",
+            "timestamp": "2026-01-02T03:05:00.250Z", "summary": "Painting was planned."}),
+    ];
+    let lines: String = entries.iter().map(|entry| format!("{entry}\n")).collect();
+    std::fs::write(&file, lines).unwrap();
+
+    let mut saved = Replay::new(Provider::Omp, directory.path(), Some(SESSION));
+    assert!(saved.initialize().is_empty());
+    let negotiate = saved.receive(json!({"type": "ready"}));
+    let refresh = saved.receive(reply(
+        request(&negotiate, "type", "negotiate_protocol"),
+        json!({"protocolVersion": 2}),
+    ));
+    let mut state = idle(request(&refresh, "type", "get_state"));
+    state["data"]["sessionFile"] = file.to_str().unwrap().into();
+    let pages = saved.receive(state);
+    let summary = json!({"role": "compactionSummary", "timestamp": 1_767_323_100_250_i64,
+        "summary": "Painting was planned."});
+    saved.receive(page(
+        request(&pages, "type", "get_messages_page"),
+        &[summary],
+        None,
+    ));
+
+    let search = Request {
+        chat: crate::model::TerminalId::new(),
+        query: "lighthouse".into(),
+        from: Start::Newest,
+        directory: String::new(),
+        home: None,
+        retry: false,
+        known: None,
+        words: false,
+        message: None,
+    };
+    let found = saved.stored.store.reader().find(&search).unwrap();
+    assert!(found.done && found.matches.is_empty());
+    assert_eq!(
+        saved.stored.store.earlier_for_find(true, false),
+        Earlier::Loading
+    );
+
+    assert!(saved.stored.store.fill());
+    let asked = saved.adapter.command(Command::LoadEarlier).unwrap();
+    assert!(saved.apply(asked).is_empty());
+    assert!(saved.stored.history_loading);
+    let answered = saved.adapter.refresh_metadata().unwrap();
+    assert!(saved.apply(answered).is_empty());
+    assert!(!saved.stored.history_loading);
+
+    let found = saved.stored.store.reader().find(&search).unwrap();
+    assert_eq!(found.matches.len(), 1);
+    assert_eq!(
+        saved.stored.store.earlier_for_find(true, false),
+        Earlier::None
+    );
+}

@@ -1,11 +1,19 @@
 //! Conservative automatic cleanup and process-owned protection of worktrees.
 //!
 //! The leases themselves are in [`crate::worktree_protection`].
+#[cfg(feature = "host")]
+mod aside;
+
 use crate::worktree_protection::acquire;
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub use crate::worktree_protection::fixture_protection;
 pub use crate::worktree_protection::protect_root_operation;
+#[cfg(feature = "host")]
+pub use aside::{
+    Hold, Progress, Survey, make_whole, recover, recover_now, survey, survey_unless, survey_while,
+    underway,
+};
 #[cfg(any(feature = "host", feature = "ui", not(test)))]
 pub(crate) use cagents_repository::worktree_cleanup::protect_operation;
 pub use cagents_repository::worktree_cleanup::{Protection, protect};
@@ -55,12 +63,6 @@ pub struct RemovedWorktree {
     pub path: PathBuf,
     /// The branch it had checked out, as a full ref.
     pub branch: Option<String>,
-}
-
-#[cfg(feature = "host")]
-pub struct PreparedRemoval {
-    request: RemovalRequest,
-    target: FencedTarget,
 }
 
 /// A worktree identified before a fenced removal takes its fences, which the
@@ -144,222 +146,137 @@ impl FencedTarget {
     }
 }
 
-/// Refusal for an older client that still requests automatic removal.
-#[cfg(feature = "host")]
-fn automatic_retention_reason(path: &Path) -> String {
-    format!(
-        "Kept {}: merged worktrees are no longer deleted automatically. Choose Delete worktree and confirm to remove it.",
-        path.display()
-    )
-}
-
-#[cfg(feature = "host")]
-fn exact_merged_head(request: &RemovalRequest, pr: &crate::github::PullRequest) -> bool {
-    pr.state.0 == "MERGED"
-        && pr.number == request.pull_request.number
-        && pr.head_ref_name == request.branch
-        && pr.head_ref_oid == request.head_oid
-        && pr.belongs_to_head(&request.source_repository)
-}
-
-#[cfg(feature = "host")]
-fn checked_record(request: &RemovalRequest) -> Result<crate::repository::WorktreeRecord, String> {
-    let cancellation = crate::process::CancellationToken::new();
-    let service = crate::repository::RepositoryService::system("git");
-    crate::repository::ValidatedBranchName::parse(&request.branch)
-        .map_err(|error| error.to_string())?;
-    if matches!(request.branch.as_str(), "main" | "master") {
-        return Err("Main branches are preserved".into());
-    }
-    crate::repository::Oid::parse_object(&request.head_oid).map_err(|error| error.to_string())?;
-    for path in [&request.repository, &request.path] {
-        if !path.is_absolute() {
-            return Err("Worktree path is not absolute".into());
-        }
-        crate::secure_file::reject_symlink_components(path).map_err(|error| error.to_string())?;
-        if path.canonicalize().map_err(|error| error.to_string())? != *path {
-            return Err("Worktree path changed".into());
-        }
-    }
-    let records = service
-        .list_worktrees(&request.repository, &cancellation)
-        .map_err(|error| error.to_string())?;
-    let record = records
-        .iter()
-        .find(|record| record.path == request.path)
-        .ok_or("Worktree is no longer registered")?;
-    if records
-        .first()
-        .is_some_and(|primary| primary.path == record.path)
-        || record.bare
-        || record.detached
-        || record.lock.locked
-        || record.prunable_reason.is_some()
-    {
-        return Err("Primary, detached, locked or unavailable worktrees are preserved".into());
-    }
-    crate::repository::refuse_nested_worktrees(&record.path, &records)?;
-    if record.branch.as_deref() != Some(format!("refs/heads/{}", request.branch).as_str())
-        || record.head_oid.as_deref() != Some(request.head_oid.as_str())
-    {
-        return Err("Worktree branch or commit changed".into());
-    }
-    let common = service
-        .common_dir(&request.repository, &cancellation)
-        .map_err(|error| error.to_string())?;
-    if service
-        .common_dir(&request.path, &cancellation)
-        .map_err(|error| error.to_string())?
-        != common
-    {
-        return Err("Worktree repository changed".into());
-    }
-    let source =
-        crate::github::worktree_head_repository(&request.path, &request.branch, &cancellation)
-            .ok_or("Worktree source repository is unknown")?;
-    if !source.same_repository(&request.source_repository) {
-        return Err("Worktree source repository changed".into());
-    }
-    let status = service
-        .status_for_removal(&request.path, &cancellation)
-        .map_err(|error| error.to_string())?;
-    if status.untracked_omitted || status.dirty.is_dirty() || !status.entries.is_empty() {
-        return Err("Worktree has changes or untracked files".into());
-    }
-    let ignored = service
-        .notable_ignored_files(&request.path, &cancellation)
-        .map_err(|error| error.to_string())?;
-    if !ignored.is_empty() {
-        return Err(format!(
-            "Kept: ignored files {}",
-            ignored
-                .iter()
-                .take(5)
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join(", ")
-        ));
-    }
-    Ok(record.clone())
-}
-
 #[cfg(feature = "host")]
 fn cleanup_ref_storage_command(repository: &Path) -> crate::process::CommandSpec {
     crate::repository::RepositoryService::system("git")
         .git_read(repository, ["config", "--get", "extensions.refStorage"])
 }
 
+/// Git's own check for changed and untracked files. `git worktree remove`
+/// makes one like it.
 #[cfg(feature = "host")]
-fn cleanup_removal_command(
-    repository: &Path,
-    path: &Path,
-    force: bool,
-    timeout: std::time::Duration,
-) -> crate::process::CommandSpec {
-    let mut command = crate::repository::RepositoryService::system("git")
-        .git_base(repository, false)
-        // Unless forced, Git refuses a worktree with untracked files, but not
-        // where its configuration hides them.
+fn cleanup_status_command(path: &Path) -> crate::process::CommandSpec {
+    crate::repository::RepositoryService::system("git")
+        .git_base(path, false)
+        // Its configuration may hide them.
         .args(["-c", "status.showUntrackedFiles=all"])
-        .args(["worktree", "remove"]);
-    if force {
-        command = command.arg("--force");
-    }
-    command
-        .arg("--")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .args(["status", "--porcelain", "--ignore-submodules=none"])
+}
+
+/// Removes Git's record of a worktree whose folder has been taken away. Git
+/// isn't told to force it, so it keeps a folder with work in it that comes to
+/// be there in between.
+#[cfg(feature = "host")]
+fn cleanup_retire_command(repository: &Path, path: &Path) -> crate::process::CommandSpec {
+    crate::repository::RepositoryService::system("git")
+        .git_base(repository, false)
+        .args(["-c", "status.showUntrackedFiles=all"])
+        .args(["worktree", "remove", "--"])
         .arg(path.as_os_str())
-        .timeout(timeout)
         .output_limits(64 * 1024, 64 * 1024)
 }
 
+/// The record of the worktree whose canonical path is `path`. Git may know it
+/// by a path that leads there through a link.
 #[cfg(feature = "host")]
-impl PreparedRemoval {
-    /// GitHub is read afresh before taking exclusive lifecycle fences. Sidebar
-    /// branch badges and cached archived PRs never authorize removal.
-    pub fn prepare(request: RemovalRequest) -> Result<Self, String> {
-        checked_record(&request)?;
-        let cancellation = crate::process::CancellationToken::new();
-        let pr = crate::github::GitHubService::system("gh")
-            .view(&request.pull_request, &cancellation)
-            .map_err(|error| error.to_string())?;
-        if request.branch == pr.base_ref_name || !exact_merged_head(&request, &pr) {
-            return Err("The exact current worktree commit is not confirmed merged".into());
-        }
-        Ok(Self {
-            target: FencedTarget::capture(
-                &request.repository,
-                &request.path,
-                Some(request.branch.clone()),
-            )?,
-            request,
-        })
-    }
+fn record_at<'a>(
+    records: &'a [crate::repository::WorktreeRecord],
+    path: &Path,
+) -> Option<&'a crate::repository::WorktreeRecord> {
+    records.iter().find(|record| {
+        record.path == path
+            || crate::project_location::canonicalize_with_missing_tail(&record.path)
+                .is_ok_and(|resolved| resolved == path)
+    })
+}
 
-    /// Caller retains the daemon's exclusive admission gate through this call.
-    /// Advisory leases cannot fence later writes by unrelated programs.
-    /// Automatic cleanup retains the checkout for explicit confirmation.
-    pub fn remove(
-        self,
-        _check_quiescence: impl FnOnce(&[crate::instance::VerifiedWindow]) -> Result<(), String>,
-    ) -> Result<crate::repository::RemovedWorktree, String> {
-        let Self {
-            request,
-            target: _target,
-        } = self;
-        Err(automatic_retention_reason(&request.path))
+/// `command`, stopped at `deadline` if there is one.
+#[cfg(feature = "host")]
+fn until(
+    command: crate::process::CommandSpec,
+    deadline: Option<std::time::Instant>,
+) -> crate::process::CommandSpec {
+    match deadline {
+        Some(deadline) => {
+            command.timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+        }
+        None => command,
     }
 }
 
-/// Which running windows a fenced removal accepts. Every window must have
-/// established directory protection, so none can show the worktree unfenced.
+/// [`cleanup_retire_command`] for the worktree whose canonical path was
+/// `path`, unless Git has no such record any more.
 #[cfg(feature = "host")]
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum WindowPolicy {
-    /// At least one window, as for a removal a window asked for.
-    RequireOne,
-    /// Any number, none included, as for the command line.
-    AllowNone,
+fn retire(
+    service: &crate::repository::RepositoryService<impl crate::process::ProcessExecutor>,
+    repository: &Path,
+    path: &Path,
+    hold: &Hold,
+    deadline: Option<std::time::Instant>,
+) -> Result<(), String> {
+    let cancellation = crate::process::CancellationToken::new();
+    let registered = || {
+        service
+            .list_worktrees(repository, &cancellation)
+            .map(|records| record_at(&records, path).map(|record| record.path.clone()))
+            .map_err(|error| error.to_string())
+    };
+    let Some(known) = registered()? else {
+        return Ok(());
+    };
+    let command = hold.shared_with(until(cleanup_retire_command(repository, &known), deadline))?;
+    let result = service
+        .executor()
+        .execute(&command, &cancellation)
+        .and_then(|output| output.require_success(&command.program));
+    if let Err(error) = result
+        && registered()?.is_some()
+    {
+        return Err(error.reported_detail());
+    }
+    Ok(())
 }
 
 /// Removes a worktree behind every fence that keeps its content from changing
-/// or coming back into use: the window launch fence, `admit` while windows are
-/// verified, the independent-editor census, the exclusive directory lease,
-/// and Git's own locks on HEAD and the branch. `verify` runs once the
-/// target's identity is confirmed under those locks; it may still refuse, or
-/// act on the worktree before it goes. Git's locks on packed refs and config
-/// are checked after it. `force` removes
-/// it even with changes, which `verify` must have accounted for; Git gets
-/// `timeout` to delete the tree.
+/// or coming back into use: the window launch fence, every running window's
+/// word that what it shows is protected, `admit`, the independent-editor
+/// census, the exclusive directory lease, and Git's own locks on HEAD and the
+/// branch. `verify` runs once the target's identity is confirmed under those
+/// locks; it may still refuse, or act on the worktree before it goes. It
+/// returns a [`survey`] from just before it read what is in there, so that a
+/// write at any time after shows. Git's locks on packed refs and config are
+/// checked after it. The folder is then taken away, and `left` is told where
+/// it is, to refuse if something still uses it. `before_decide` runs once the
+/// folder is set aside and verified unchanged, immediately before the removal
+/// is decided on disk. `force` removes it even with changes, which `verify`
+/// must have accounted for.
 ///
-/// Automatic cleanup holds the exclusive control gate through this call,
-/// which `admit` checks for global quiescence. A removal the worktree's own
-/// reservation fences holds no control admission, so a long inspection and
-/// deletion hold off no other request.
+/// The caller holds the worktree's own reservation and no control admission,
+/// so a long inspection and deletion hold off no other request.
 #[cfg(feature = "host")]
 pub fn remove_fenced(
     target: FencedTarget,
-    windows: WindowPolicy,
-    admit: impl FnOnce(&[crate::instance::VerifiedWindow]) -> Result<(), String>,
-    verify: impl FnOnce() -> Result<(), String>,
+    admit: impl FnOnce() -> Result<(), String>,
+    verify: impl FnOnce() -> Result<Survey, String>,
+    left: impl FnOnce(&Path) -> Result<(), String>,
+    before_decide: impl FnOnce() -> Result<(), String>,
     force: bool,
-    timeout: std::time::Duration,
 ) -> Result<crate::repository::RemovedWorktree, String> {
     let launch = crate::instance::worktree_mutation_launch_fence().map_err(|_| {
         "An update or another worktree removal is in progress; retry shortly".to_owned()
     })?;
-    let policy = windows;
     let windows =
         crate::instance::verified_admitted_windows().map_err(|error| error.to_string())?;
-    if (policy == WindowPolicy::RequireOne && windows.is_empty())
-        || windows
-            .iter()
-            .any(|window| !window.protects_worktrees().unwrap_or(false))
+    if let Some(window) = windows
+        .iter()
+        .find(|window| !window.protects_worktrees().unwrap_or(false))
     {
-        return Err("Window directory protection is not ready".into());
+        return Err(unready_window(window.device().as_deref()));
     }
     // Busy applications skip before the independent-editor process census.
     // Admission remains fenced while directory leases are then acquired.
-    admit(&windows)?;
+    admit()?;
     let _editors =
         crate::instance::verified_running_editors().map_err(|error| error.to_string())?;
     let _directory = acquire(
@@ -374,28 +291,46 @@ pub fn remove_fenced(
     remove_fenced_checkout(
         target,
         verify,
+        left,
+        before_decide,
         force,
-        timeout,
         &crate::repository::RepositoryService::system("git"),
     )
+}
+
+/// Why nothing may be removed while a window hasn't said that what it uses is
+/// protected, and what to do. `device` is the other computer it shows, if any.
+#[cfg(any(feature = "host", test))]
+fn unready_window(device: Option<&str>) -> String {
+    match device {
+        Some(device) => format!(
+            "Nothing was deleted. The cagents window that shows {device} may still be using \
+             files on this computer. Send or discard attachments that haven't reached {device}, \
+             or close that window, then try again."
+        ),
+        None => "Nothing was deleted. A cagents window hasn't finished protecting the folders it \
+                 shows. Try again in half a minute. If that doesn't help, close your cagents windows."
+            .into(),
+    }
 }
 
 /// Removes a worktree as [`remove_fenced`] does, for a person who confirmed
 /// what would be lost. It takes no window lease: a window showing the
 /// worktree, theirs included, does not stop its deletion. The caller holds
-/// the worktree's removal reservation, and `verify` rules out other
+/// the worktree's removal reservation, and `verify` and `left` rule out other
 /// processes.
 #[cfg(feature = "host")]
 pub fn remove_confirmed(
     target: FencedTarget,
-    verify: impl FnOnce() -> Result<(), String>,
-    timeout: std::time::Duration,
+    verify: impl FnOnce() -> Result<Survey, String>,
+    left: impl FnOnce(&Path) -> Result<(), String>,
 ) -> Result<RemovedWorktree, String> {
     remove_fenced_checkout(
         target,
         verify,
+        left,
+        || Ok(()),
         true,
-        timeout,
         &crate::repository::RepositoryService::system("git"),
     )
 }
@@ -434,12 +369,134 @@ pub fn running_windows() -> Result<Vec<crate::instance::VerifiedWindow>, String>
     }
 }
 
+/// What was in the worktree's folder is no longer what was checked.
+#[cfg(feature = "host")]
+pub const WRITTEN_MEANWHILE: &str =
+    "Something wrote in the worktree while it was being deleted. Nothing was deleted.";
+
+/// Whether a submodule is checked out in the worktree whose files are in
+/// `folder`: one whose directory holds a `.git`. One never checked out there is
+/// removed like any directory. Only a gitlink can hold one: every other index
+/// entry is a file.
+#[cfg(feature = "host")]
+pub(crate) fn has_checked_out_submodule(
+    service: &crate::repository::RepositoryService<impl crate::process::ProcessExecutor>,
+    folder: &Path,
+) -> Result<bool, String> {
+    let index = service
+        .index_paths(folder, &crate::process::CancellationToken::new())
+        .map_err(|error| error.to_string())?;
+    Ok(index.gitlinks
+        && index.paths.iter().any(|path| {
+            // A tracked symlink is a file entry, even when it points at
+            // a directory holding a `.git`.
+            let entry = folder.join(path.as_os_str());
+            std::fs::symlink_metadata(&entry).is_ok_and(|metadata| metadata.is_dir())
+                && entry.join(".git").exists()
+        }))
+}
+
+/// Refuses a worktree, whose files are in `folder`, that `git worktree remove`
+/// would refuse. Git itself can't once the folder is set aside.
+#[cfg(feature = "host")]
+fn refuse_changed(
+    service: &crate::repository::RepositoryService<impl crate::process::ProcessExecutor>,
+    folder: &Path,
+    admin: &crate::fs_safety::Root,
+    deadline: Option<std::time::Instant>,
+) -> Result<(), String> {
+    let command = until(cleanup_status_command(folder), deadline);
+    let changes = service
+        .executor()
+        .execute(&command, &crate::process::CancellationToken::new())
+        .and_then(|output| output.require_success(&command.program))
+        .map_err(|error| error.reported_detail())?;
+    if !changes.stdout.is_empty() {
+        return Err("The worktree has changed or untracked files. Nothing was deleted.".into());
+    }
+    if std::fs::read_dir(admin.path().join("modules"))
+        .is_ok_and(|mut modules| modules.next().is_some())
+        || has_checked_out_submodule(service, folder)?
+    {
+        return Err("The worktree has submodules of its own. Nothing was deleted.".into());
+    }
+    Ok(())
+}
+
+/// Takes the worktree's folder away from `path`, where nobody can reach it any
+/// more, and has Git forget the worktree once `last` has found nothing against
+/// that in the folder and `before_decide` has run immediately before deciding
+/// the removal on disk. Its files go after this has returned. Whatever stops
+/// it, a kill of this process included, leaves the worktree as it was or gone.
+#[cfg(feature = "host")]
+fn take_away(
+    mut removal: aside::Removal,
+    service: &crate::repository::RepositoryService<impl crate::process::ProcessExecutor>,
+    repository: &Path,
+    path: &Path,
+    deadline: Option<std::time::Instant>,
+    last: impl FnOnce(&Path) -> Result<(), String>,
+    before_decide: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    removal.set_aside()?;
+    // What was in the folder already, or wrote since it was checked, shows now.
+    let settled = last(&removal.aside())
+        .and_then(|()| before_decide())
+        .and_then(|()| {
+            removal.decide().map_err(|error| {
+                format!("What the repository keeps of the worktree couldn't be written to disk: {error}. Nothing was deleted.")
+            })
+        })
+        .and_then(|()| {
+            removal.let_go().map_err(|error| {
+                format!("Git's lock on the worktree couldn't be removed: {error}. Nothing was deleted.")
+            })?;
+            retire(service, repository, path, &removal.to_share(), deadline)
+        });
+    if let Err(reason) = settled {
+        return Err(removal.put_back(&reason));
+    }
+    removal.delete_in_background();
+    Ok(())
+}
+
+/// Removes a worktree that the caller found clean and holds the lock `head`
+/// of, unless it was changed since. Git is given until `deadline`.
+#[cfg(feature = "host")]
+pub(crate) fn remove_clean_checkout(
+    service: &crate::repository::RepositoryService<impl crate::process::ProcessExecutor>,
+    repository: &Path,
+    common: &Path,
+    checkout: &crate::fs_safety::Root,
+    admin: &crate::fs_safety::Root,
+    head: &crate::repository::GitFileLock,
+    deadline: std::time::Instant,
+) -> Result<(), String> {
+    let removal = aside::Removal::begin(common, checkout, admin, &[head]).map_err(unrecorded)?;
+    let deadline = Some(deadline);
+    take_away(
+        removal,
+        service,
+        repository,
+        checkout.path(),
+        deadline,
+        |aside| refuse_changed(service, aside, admin, deadline),
+        || Ok(()),
+    )
+}
+
+#[cfg(feature = "host")]
+fn unrecorded(error: io::Error) -> String {
+    format!("The removal can't be recorded: {error}. Nothing was deleted.")
+}
+
 #[cfg(feature = "host")]
 fn remove_fenced_checkout(
     target: FencedTarget,
-    verify: impl FnOnce() -> Result<(), String>,
+    verify: impl FnOnce() -> Result<Survey, String>,
+    left: impl FnOnce(&Path) -> Result<(), String>,
+    before_decide: impl FnOnce() -> Result<(), String>,
     force: bool,
-    timeout: std::time::Duration,
     service: &crate::repository::RepositoryService<impl crate::process::ProcessExecutor>,
 ) -> Result<RemovedWorktree, String> {
     let path = target.checkout.path();
@@ -486,11 +543,14 @@ fn remove_fenced_checkout(
     {
         return Err("Worktree administrative identity changed".into());
     }
-    verify()?;
+    let locks = std::iter::once(&head).chain(&branch).collect::<Vec<_>>();
+    let removal =
+        aside::Removal::begin(&target.common_dir, &target.checkout, &target.admin, &locks)
+            .map_err(unrecorded)?;
+    let checked = verify()?;
     // The repository-wide locks confirm that no ref packing or config write
     // is in flight as the removal commits, then go: the HEAD and branch locks
-    // alone fix the confirmed head while Git deletes the tree, which can take
-    // minutes that other worktrees of the repository need not wait out.
+    // alone fix the confirmed head.
     for name in ["packed-refs", "config"] {
         crate::repository::GitFileLock::acquire(&target.common_dir.join(name))
             .and_then(|lock| lock.check())
@@ -505,31 +565,38 @@ fn remove_fenced_checkout(
         .map_err(|error| error.to_string())?;
     crate::repository::refuse_nested_worktrees(path, &records)?;
     // Git's registration can still name the path after a checkout swap.
-    let command = cleanup_removal_command(&target.repository, path, force, timeout);
     target.ensure_directories_current()?;
-    let result = service
-        .executor()
-        .execute(&command, &cancellation)
-        .and_then(|output| output.require_success(&command.program));
-    if let Err(error) = result {
-        // A timeout does not certify removal. Preserve the UI row unless
-        // both Git's registration and the exact directory are gone.
-        let records = service
-            .list_worktrees(&target.repository, &cancellation)
-            .map_err(|_| error.reported_detail())?;
-        if records.iter().any(|record| record.path == path) {
-            return Err(error.reported_detail());
-        }
-        // Git retires the record even when it can't delete every file.
-        if path.exists() {
-            return Err(format!(
-                "Git removed this worktree but couldn't delete all of its folder. Delete {} \
-                 yourself. Git said: {}",
-                path.display(),
-                error.reported_detail()
-            ));
-        }
+    let record = record_at(&records, path)
+        .ok_or("Git no longer lists this worktree. Nothing was deleted.")?;
+    if record.lock.locked {
+        return Err(match &record.lock.reason {
+            Some(reason) => format!(
+                "This worktree is locked: {}. Unlock it with git worktree unlock first.",
+                reason.trim().trim_end_matches('.')
+            ),
+            None => "This worktree is locked. Unlock it with git worktree unlock first.".into(),
+        });
     }
+    if !force {
+        refuse_changed(service, path, &target.admin, None)?;
+    }
+    target.ensure_directories_current()?;
+    take_away(
+        removal,
+        service,
+        &target.repository,
+        path,
+        None,
+        |aside| {
+            left(aside)?;
+            if aside::survey(aside)? == checked {
+                Ok(())
+            } else {
+                Err(WRITTEN_MEANWHILE.into())
+            }
+        },
+        before_decide,
+    )?;
     head.retired_with_directory();
     Ok(crate::repository::RemovedWorktree {
         common_dir: target.common_dir,
@@ -629,6 +696,9 @@ fn unprotected(directory: &Path, error: &io::Error) -> io::Error {
     io::Error::new(error.kind(), format!("{}: {error}", directory.display()))
 }
 
+/// How long until what couldn't be protected is tried again.
+const RETRY_DELAY: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// Selected scopes and restored editor descriptors remain protected even
 /// when their actual widgets are parked or have not mounted yet.
 #[derive(Default)]
@@ -640,6 +710,8 @@ pub struct WindowProtections {
     retry_after: Option<std::time::Instant>,
     last_failure: Option<String>,
     missing: BTreeSet<PathBuf>,
+    /// Whether `ready` answers for a window that shows another computer.
+    shows_device: bool,
     #[cfg(any(test, feature = "test-support"))]
     fixture_runtime: Option<PathBuf>,
 }
@@ -753,6 +825,9 @@ impl WindowProtections {
                 .insert(directory.to_owned(), protection.directory().to_owned());
             self.directories
                 .insert(protection.directory().to_owned(), protection);
+            if self.shows_device {
+                self.ready = None;
+            }
         }
         Ok(())
     }
@@ -823,9 +898,9 @@ impl WindowProtections {
             return Ok(());
         }
         if crate::device::selected().is_some() {
-            // Retain earlier local guards across a device switch, but stop
-            // certifying readiness until all local scopes are resynchronized.
-            self.suspend_readiness();
+            // The paths are the device's. `sync_device` answers for what the
+            // window holds here.
+            self.show_device();
             return Ok(());
         }
         self.sync_with(
@@ -835,6 +910,85 @@ impl WindowProtections {
             |path| protect(path)?.ok_or_else(|| io::Error::other("window protection unavailable")),
             crate::instance::window_protection_ready,
         )
+    }
+
+    /// Lets worktrees of this computer be removed while the window shows
+    /// another one. That takes proof that the window holds nothing here: no
+    /// lease or folder of its own, no file `holds_local_files` tells of, and a
+    /// device that isn't this computer under another name.
+    #[cfg(feature = "ui")]
+    pub fn sync_device(&mut self, holds_local_files: bool) -> io::Result<()> {
+        if !crate::instance::window_is_initialized() || !crate::device::is_remote() {
+            return Ok(());
+        }
+        self.sync_device_with(
+            holds_local_files,
+            crate::device::registry().primary().device_id(),
+            std::time::Instant::now(),
+            || {
+                let dirs = crate::instance::project_dirs()
+                    .ok_or_else(|| io::Error::other("no data directory"))?;
+                crate::device::read_saved_id(dirs.data_dir())
+            },
+            crate::instance::window_protection_ready,
+        )
+    }
+
+    #[cfg(any(feature = "ui", test))]
+    fn sync_device_with(
+        &mut self,
+        holds_local_files: bool,
+        device: Option<crate::device::DeviceId>,
+        now: std::time::Instant,
+        this_computer: impl FnOnce() -> io::Result<crate::device::DeviceId>,
+        ready: impl FnOnce() -> io::Result<crate::instance::OwnedLock>,
+    ) -> io::Result<()> {
+        self.show_device();
+        let holds_nothing =
+            !holds_local_files && self.directories.is_empty() && self.requested.is_empty();
+        let Some(device) = device.filter(|_| holds_nothing) else {
+            self.ready = None;
+            return Ok(());
+        };
+        if self.ready.is_some() || self.retry_after.is_some_and(|deadline| now < deadline) {
+            return Ok(());
+        }
+        let ready = this_computer().and_then(|this_computer| {
+            if this_computer == device {
+                return Err(io::Error::other("the device is this computer"));
+            }
+            ready()
+        });
+        match ready {
+            Ok(guard) => {
+                self.ready = Some(guard);
+                self.retry_after = None;
+                self.last_failure = None;
+                Ok(())
+            }
+            Err(error) => self.retry_later(now, error.to_string()),
+        }
+    }
+
+    /// Withdraws what was said of local scopes. What the window asked for or
+    /// holds here stays, and keeps it from being ready.
+    fn show_device(&mut self) {
+        if !std::mem::replace(&mut self.shows_device, true) {
+            self.ready = None;
+            self.retry_after = None;
+            self.last_failure = None;
+        }
+    }
+
+    /// Leaves the window unready, reporting `failure` unless it was the last.
+    fn retry_later(&mut self, now: std::time::Instant, failure: String) -> io::Result<()> {
+        self.ready = None;
+        self.retry_after = Some(now + RETRY_DELAY);
+        if self.last_failure.as_ref() == Some(&failure) {
+            return Ok(());
+        }
+        self.last_failure = Some(failure.clone());
+        Err(io::Error::other(failure))
     }
 
     /// Missing paths and failed leases are revisited on a slow timer. The
@@ -847,7 +1001,10 @@ impl WindowProtections {
         mut protect: impl FnMut(&Path) -> io::Result<Protection>,
         ready: impl FnOnce() -> io::Result<crate::instance::OwnedLock>,
     ) -> io::Result<()> {
-        const RETRY_DELAY: std::time::Duration = std::time::Duration::from_secs(30);
+        if std::mem::take(&mut self.shows_device) {
+            // What made a device's window ready says nothing of local scopes.
+            self.suspend_readiness();
+        }
         let requested = directories
             .into_iter()
             .collect::<std::collections::BTreeSet<_>>();
@@ -930,14 +1087,7 @@ impl WindowProtections {
                 return Ok(());
             }
         }
-        self.ready = None;
-        self.retry_after = Some(now + RETRY_DELAY);
-        let failure = errors.join("; ");
-        if self.last_failure.as_ref() == Some(&failure) {
-            return Ok(());
-        }
-        self.last_failure = Some(failure.clone());
-        Err(io::Error::other(failure))
+        self.retry_later(now, errors.join("; "))
     }
 }
 
@@ -1136,7 +1286,7 @@ mod tests {
         tempfile::tempdir_in(parent).unwrap()
     }
 
-    fn fixture_git(root: &Path) -> std::process::Command {
+    pub(super) fn fixture_git(root: &Path) -> std::process::Command {
         let mut command = std::process::Command::new("git");
         command
             .args(["-c", "core.hooksPath=/dev/null", "-C"])
@@ -1159,49 +1309,6 @@ mod tests {
     }
 
     #[cfg(feature = "host")]
-    fn request() -> RemovalRequest {
-        let source =
-            crate::github_identity::GitHubRepoKey::new("github.com", None, "source", "repository")
-                .unwrap();
-        RemovalRequest {
-            repository: "/fixture/repository".into(),
-            path: "/fixture/worktree".into(),
-            branch: "feature".into(),
-            head_oid: "a".repeat(40),
-            source_repository: source.clone(),
-            pull_request: crate::github_identity::PullRequestKey {
-                repository: source,
-                number: 9,
-            },
-        }
-    }
-
-    #[cfg(feature = "host")]
-    #[test]
-    fn merged_eligibility_requires_exact_commit_branch_and_source_identity() {
-        let request = request();
-        let mut pr: crate::github::PullRequest = serde_json::from_value(serde_json::json!({
-            "number": 9, "title": "Fixture", "state": "MERGED", "headRefName": "feature",
-            "headRefOid": "a".repeat(40), "headRepository": {"name": "repository"},
-            "headRepositoryOwner": {"login": "source"}, "baseRefName": "main",
-            "updatedAt": "2026-10-09T00:00:00Z", "url": "https://github.com/source/repository/pull/9"
-        })).unwrap();
-        assert!(exact_merged_head(&request, &pr));
-        let original = pr.clone();
-        for variation in 0..5 {
-            pr = original.clone();
-            match variation {
-                0 => pr.state.0 = "CLOSED".into(),
-                1 => pr.head_ref_oid = "b".repeat(40),
-                2 => pr.head_ref_name = "reused-branch".into(),
-                3 => pr.head_repository_owner.as_mut().unwrap().login = "fork".into(),
-                _ => pr.head_repository = None,
-            }
-            assert!(!exact_merged_head(&request, &pr));
-        }
-    }
-
-    #[cfg(feature = "host")]
     #[test]
     fn fenced_removal_rechecks_checkout_after_registration_read() {
         use crate::{
@@ -1211,7 +1318,7 @@ mod tests {
             },
             repository::RepositoryService,
         };
-        use std::{os::unix::fs::symlink, sync::Arc, time::Duration};
+        use std::{os::unix::fs::symlink, sync::Arc};
 
         struct ChangeCheckout {
             path: PathBuf,
@@ -1285,9 +1392,15 @@ mod tests {
                 }),
             );
 
-            let failure =
-                remove_fenced_checkout(target, || Ok(()), true, Duration::from_secs(30), &service)
-                    .unwrap_err();
+            let failure = remove_fenced_checkout(
+                target,
+                || survey(&checkout),
+                |_| Ok(()),
+                || Ok(()),
+                true,
+                &service,
+            )
+            .unwrap_err();
 
             assert_eq!(failure, "Worktree directory was replaced");
             assert!(checkout.with_file_name("moved").join(".git").is_file());
@@ -1301,12 +1414,12 @@ mod tests {
 
     #[cfg(feature = "host")]
     #[test]
-    fn unforced_removal_sees_untracked_files_a_repository_hides() {
+    fn retiring_a_record_keeps_untracked_files_a_repository_hides() {
         use crate::process::{CancellationToken, ProcessExecutor, SystemProcessExecutor};
 
         let Some(_git_fixture) = crate::repository::isolated_git_test(concat!(
             module_path!(),
-            "::unforced_removal_sees_untracked_files_a_repository_hides"
+            "::retiring_a_record_keeps_untracked_files_a_repository_hides"
         )) else {
             return;
         };
@@ -1336,8 +1449,7 @@ mod tests {
             );
         }
         let remove = || {
-            let timeout = std::time::Duration::from_secs(30);
-            let command = cleanup_removal_command(&repository, &checkout, false, timeout);
+            let command = cleanup_retire_command(&repository, &checkout);
             SystemProcessExecutor
                 .execute(&command, &CancellationToken::new())
                 .unwrap()
@@ -1371,15 +1483,7 @@ mod tests {
                 output.stdout.is_empty(),
                 "foreign ref storage must not be read"
             );
-            let mut removal = request();
-            removal.repository = root.join("primary");
-            removal.path = root.join("worktree");
-            let command = cleanup_removal_command(
-                &removal.repository,
-                &removal.path,
-                false,
-                std::time::Duration::from_secs(30),
-            );
+            let command = cleanup_retire_command(&root.join("primary"), &root.join("worktree"));
             let removed = crate::process::SystemProcessExecutor
                 .execute(&command, &cancellation)
                 .unwrap();
@@ -1465,7 +1569,7 @@ mod tests {
 
     #[cfg(feature = "host")]
     #[test]
-    fn fresh_git_eligibility_preserves_dirty_untracked_locked_changed_and_primary_worktrees() {
+    fn git_locks_keep_other_git_commands_from_changing_a_worktree() {
         let parent = Path::new("/var/tmp").canonicalize().unwrap();
         let directory = tempfile::tempdir_in(parent).unwrap();
         let repository = directory.path().join("repository");
@@ -1498,15 +1602,6 @@ mod tests {
         git(
             &repository,
             &[
-                "remote",
-                "add",
-                "origin",
-                "https://github.com/source/repository.git",
-            ],
-        );
-        git(
-            &repository,
-            &[
                 "worktree",
                 "add",
                 "-b",
@@ -1514,92 +1609,7 @@ mod tests {
                 worktree.to_str().unwrap(),
             ],
         );
-        git(&repository, &["config", "branch.feature.remote", "origin"]);
-        let mut request = request();
-        request.repository = repository.clone();
-        request.path = worktree.clone();
-        request.head_oid = git(&worktree, &["rev-parse", "HEAD"]);
-        checked_record(&request).unwrap();
-        std::fs::write(repository.join(".git/info/exclude"), ".env\ntarget/\n").unwrap();
-        let service = crate::repository::RepositoryService::system("git");
-        let cancellation = crate::process::CancellationToken::new();
-        let before = service.list_worktrees(&repository, &cancellation).unwrap();
-        let admin = service.git_dir(&worktree, &cancellation).unwrap();
-        let head_before = std::fs::read(admin.join("HEAD")).unwrap();
-        for late_user_file in [true, false] {
-            let prepared = PreparedRemoval {
-                request: request.clone(),
-                target: FencedTarget::capture(&repository, &worktree, Some(request.branch.clone()))
-                    .unwrap(),
-            };
-            let file = if late_user_file {
-                worktree.join(".env")
-            } else {
-                std::fs::create_dir_all(worktree.join("target/nested")).unwrap();
-                worktree.join("target/nested/generated")
-            };
-            std::fs::write(&file, "late external data").unwrap();
-            let refusal = prepared
-                .remove(|_| panic!("automatic retention must not request destructive admission"))
-                .unwrap_err();
-            assert!(refusal.contains("no longer deleted automatically"));
-            assert!(refusal.contains("Delete worktree and confirm"));
-            assert_eq!(std::fs::read(&file).unwrap(), b"late external data");
-            assert_eq!(std::fs::read(admin.join("HEAD")).unwrap(), head_before);
-            assert_eq!(
-                service.list_worktrees(&repository, &cancellation).unwrap(),
-                before
-            );
-            assert_eq!(
-                git(&repository, &["rev-parse", "refs/heads/feature"]),
-                request.head_oid
-            );
-            if late_user_file {
-                assert!(
-                    matches!(PreparedRemoval::prepare(request.clone()), Err(reason) if reason.contains("ignored files .env")),
-                    "fresh ignored-data refusal must happen before the GitHub read"
-                );
-            } else {
-                checked_record(&request).unwrap();
-            }
-            std::fs::remove_file(&file).unwrap();
-        }
-        std::fs::write(worktree.join("tracked"), "changed").unwrap();
-        assert!(checked_record(&request).is_err());
-        git(&worktree, &["restore", "tracked"]);
-        std::fs::write(worktree.join("untracked"), "preserve").unwrap();
-        assert!(checked_record(&request).is_err());
-        std::fs::remove_file(worktree.join("untracked")).unwrap();
-        git(
-            &repository,
-            &["worktree", "lock", worktree.to_str().unwrap()],
-        );
-        assert!(checked_record(&request).is_err());
-        git(
-            &repository,
-            &["worktree", "unlock", worktree.to_str().unwrap()],
-        );
-        git(
-            &worktree,
-            &[
-                "-c",
-                "user.name=Fixture",
-                "-c",
-                "user.email=fixture@example.invalid",
-                "commit",
-                "--allow-empty",
-                "-m",
-                "new unmerged head",
-            ],
-        );
-        assert!(checked_record(&request).is_err());
-        request.path = repository.clone();
-        request.branch = "main".into();
-        assert!(checked_record(&request).is_err());
-        request.path = worktree.clone();
-        request.branch = "feature".into();
-        request.head_oid = git(&worktree, &["rev-parse", "HEAD"]);
-        checked_record(&request).unwrap();
+        let tip = git(&worktree, &["rev-parse", "HEAD"]);
 
         let admin = PathBuf::from(git(&worktree, &["rev-parse", "--absolute-git-dir"]));
         let common = repository.join(".git");
@@ -1614,7 +1624,7 @@ mod tests {
             .unwrap();
         assert!(!checkout.status.success(), "HEAD lock must fence checkout");
         let update = fixture_git(&repository)
-            .args(["update-ref", "refs/heads/feature", &request.head_oid])
+            .args(["update-ref", "refs/heads/feature", &tip])
             .output()
             .unwrap();
         assert!(
@@ -1641,10 +1651,7 @@ mod tests {
         assert!(!worktree.exists());
         assert!(!admin.exists());
         drop((head, branch, packed, config));
-        assert_eq!(
-            git(&repository, &["rev-parse", "refs/heads/feature"]),
-            request.head_oid
-        );
+        assert_eq!(git(&repository, &["rev-parse", "refs/heads/feature"]), tip);
         for path in [
             common.join("refs/heads/feature.lock"),
             common.join("packed-refs.lock"),
@@ -2051,6 +2058,136 @@ mod tests {
         assert!(window.ready.is_some());
         assert!(window.last_failure.is_none());
         assert!(window.retry_after.is_none());
+    }
+
+    /// Asks a device's window whether it is ready, with this computer's
+    /// daemon at [`THIS_COMPUTER`] and the marker in `runtime`.
+    fn sync_device(
+        window: &mut WindowProtections,
+        runtime: &Path,
+        holds_local_files: bool,
+        device: Option<&str>,
+        now: std::time::Instant,
+    ) -> io::Result<()> {
+        window.sync_device_with(
+            holds_local_files,
+            device.map(|id| id.parse().unwrap()),
+            now,
+            || Ok(THIS_COMPUTER.parse().unwrap()),
+            || crate::instance::owned_lock(&runtime.join("ready"), libc::LOCK_EX | libc::LOCK_NB),
+        )
+    }
+
+    const THIS_COMPUTER: &str = "00000000-0000-4000-8000-000000000001";
+    const ANOTHER: &str = "00000000-0000-4000-8000-000000000002";
+
+    #[test]
+    fn a_device_window_is_ready_only_while_it_holds_nothing_here() {
+        let runtime = fixture_directory();
+        let directory = fixture_directory();
+        let now = std::time::Instant::now();
+        let mut window = WindowProtections::default();
+
+        sync_device(&mut window, runtime.path(), false, Some(ANOTHER), now).unwrap();
+        assert!(window.ready.is_some());
+
+        // A file of this computer waits in a draft, then is sent.
+        sync_device(&mut window, runtime.path(), true, Some(ANOTHER), now).unwrap();
+        assert!(window.ready.is_none());
+        sync_device(&mut window, runtime.path(), false, Some(ANOTHER), now).unwrap();
+        assert!(window.ready.is_some());
+
+        // A folder it takes a lease on counts from that moment.
+        window.fixture_runtime = Some(runtime.path().to_owned());
+        window.protect_next(directory.path()).unwrap();
+        assert!(window.ready.is_none());
+        sync_device(&mut window, runtime.path(), false, Some(ANOTHER), now).unwrap();
+        assert!(window.ready.is_none());
+    }
+
+    #[test]
+    fn a_device_window_isnt_ready_for_a_device_that_may_be_this_computer() {
+        let runtime = fixture_directory();
+        let now = std::time::Instant::now();
+        let mut window = WindowProtections::default();
+        // Until the device has told its ID, it could be any computer.
+        sync_device(&mut window, runtime.path(), false, None, now).unwrap();
+        assert!(window.ready.is_none());
+
+        sync_device(&mut window, runtime.path(), false, Some(THIS_COMPUTER), now).unwrap_err();
+        assert!(window.ready.is_none());
+
+        let mut window = WindowProtections::default();
+        window
+            .sync_device_with(
+                false,
+                Some(ANOTHER.parse().unwrap()),
+                now,
+                || Err(io::ErrorKind::NotFound.into()),
+                || panic!("this computer's own ID is unknown"),
+            )
+            .unwrap_err();
+        assert!(window.ready.is_none());
+        // It is looked for again, but not at every update.
+        sync_device(&mut window, runtime.path(), false, Some(ANOTHER), now).unwrap();
+        assert!(window.ready.is_none());
+        let later = now + RETRY_DELAY;
+        sync_device(&mut window, runtime.path(), false, Some(ANOTHER), later).unwrap();
+        assert!(window.ready.is_some());
+    }
+
+    #[test]
+    fn a_window_is_never_ready_between_this_computer_and_a_device() {
+        let runtime = fixture_directory();
+        let directory = fixture_directory();
+        let now = std::time::Instant::now();
+        let marker = runtime.path().join("ready");
+        let ready = || crate::instance::owned_lock(&marker, libc::LOCK_EX | libc::LOCK_NB);
+        let mut window = WindowProtections::default();
+        let local = |window: &mut WindowProtections, protect: bool| {
+            window.sync_with(
+                [directory.path().to_owned()],
+                now,
+                |path| path.canonicalize(),
+                |path| {
+                    // The window can't be ready while its lease is still sought.
+                    drop(ready().expect("the window is still ready"));
+                    if protect {
+                        acquire(runtime.path(), path, false)
+                    } else {
+                        Err(io::Error::other("busy"))
+                    }
+                },
+                ready,
+            )
+        };
+
+        // A folder it never managed to protect still counts.
+        local(&mut window, false).unwrap_err();
+        sync_device(&mut window, runtime.path(), false, Some(ANOTHER), now).unwrap();
+        assert!(window.ready.is_none());
+
+        let mut window = WindowProtections::default();
+        sync_device(&mut window, runtime.path(), false, Some(ANOTHER), now).unwrap();
+        assert!(window.ready.is_some());
+        local(&mut window, true).unwrap();
+        assert!(window.ready.is_some());
+        window.show_device();
+        assert!(window.ready.is_none());
+        sync_device(&mut window, runtime.path(), false, Some(ANOTHER), now).unwrap();
+        assert!(window.ready.is_none(), "it still holds the folder");
+    }
+
+    #[test]
+    fn a_refused_removal_names_the_window_and_what_to_do() {
+        let device = unready_window(Some("build-host"));
+        assert!(device.contains("window that shows build-host"), "{device}");
+        assert!(device.contains("close that window"), "{device}");
+        let local = unready_window(None);
+        assert!(local.contains("Try again in half a minute"), "{local}");
+        for refusal in [device, local] {
+            assert!(refusal.starts_with("Nothing was deleted. "), "{refusal}");
+        }
     }
 
     #[test]

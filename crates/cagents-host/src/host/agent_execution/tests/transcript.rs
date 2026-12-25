@@ -190,6 +190,18 @@ fn an_acp_transcript_pages_through_a_saved_pane_without_starting_its_provider() 
             matches!(&last.entries[..], [entry] if matches!(&entry.content, Content::Assistant { text, .. } if text.text == "The fixture is ready."))
         );
 
+        // So does an ID given out for a session that nothing lists any more.
+        let earlier = TerminalId::new();
+        drop(
+            model
+                .lock()
+                .unwrap()
+                .succeed(earlier, chat.id, None, |_| false)
+                .unwrap(),
+        );
+        let same = read(&host, &authority, query(&earlier.to_string(), None, 1)).unwrap();
+        assert_eq!(same.entries, last.entries);
+
         let conversation = chat.launch.session_id.unwrap();
         let cursor = crate::agent_execution::transcript::cursor(last.earlier.as_deref().unwrap());
         let prior = read(&host, &authority, query(&conversation, Some(&cursor), 1)).unwrap();

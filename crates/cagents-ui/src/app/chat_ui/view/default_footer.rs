@@ -4,16 +4,31 @@
 use super::super::make_default::{DefaultFooter, Press};
 use super::*;
 
+/// The footer's button: one control in two states, so the keyboard stays on
+/// it.
+fn button_id(card: CardId) -> widget::Id {
+    card_control_id(card, "chat-make-default")
+}
+
 impl DefaultFooter {
+    /// The button the keyboard can go to and press, where there is one.
+    pub(in crate::app::chat_ui) fn control(&self, card: CardId) -> Option<widget::Id> {
+        match self.press {
+            Some(Press::Make | Press::Remove) => Some(button_id(card)),
+            Some(Press::Elsewhere(_)) | None => None,
+        }
+    }
+
     pub(in crate::app::chat_ui) fn view<'a>(self, target: Target) -> Element<'a, Message> {
-        // One control in two states, so the keyboard stays on it.
-        let id = card_control_id(target.card, "chat-make-default");
+        let id = button_id(target.card);
         let button: Option<Element<'a, Message>> = self.press.map(|press| match press {
             Press::Make => crate::ui_controls::button::secondary("Make default")
                 .id(id)
                 .on_press(action(Action::MakeDefault(target, self.part)))
                 .into(),
             Press::Remove => crate::ui_controls::button::quiet("Remove default")
+                .compact()
+                .outdent()
                 .id(id)
                 .on_press(action(Action::RemoveDefault(target, self.part)))
                 .into(),
@@ -31,10 +46,14 @@ impl DefaultFooter {
             }))
             .wrapping(iced::widget::text::Wrapping::Word)
             .width(Length::Fill);
+        // Stack the action beneath the caption so the caption uses the
+        // popover's full width instead of wrapping a trailing orphan word
+        // beside the button.
         widget::container(
-            widget::row::with_children(std::iter::once(text.into()).chain(button))
-                .spacing(step::GAP_M)
-                .align_y(Alignment::Center),
+            widget::column::with_children(std::iter::once(text.into()).chain(button))
+                .spacing(space::XS)
+                .align_x(Alignment::Start)
+                .width(Length::Fill),
         )
         // As far from the menu's edge as from the rule above it.
         .padding(iced::Padding {
