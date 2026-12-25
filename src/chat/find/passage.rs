@@ -209,11 +209,62 @@ fn alike(
         })
 }
 
+/// How well a passage covers the query's terms: the most distinct terms first,
+/// then the longest total length of those terms, then whole-word matches over
+/// substrings inside other words.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+struct Weight {
+    terms: usize,
+    chars: usize,
+    whole_terms: usize,
+    whole_chars: usize,
+}
+impl Weight {
+    fn of(held: Seen, whole: Seen, query: &Query) -> Self {
+        let mut chars = 0usize;
+        let mut whole_chars = 0usize;
+        for (bit, pattern) in query.missing(0) {
+            if held & bit != 0 {
+                let len = pattern.chars();
+                chars += len;
+                if whole & bit != 0 {
+                    whole_chars += len;
+                }
+            }
+        }
+        Self {
+            terms: held.count_ones() as usize,
+            chars,
+            whole_terms: (whole & held).count_ones() as usize,
+            whole_chars,
+        }
+    }
+    fn ideal(query: &Query) -> Self {
+        let all = query.everything();
+        Self::of(all, all, query)
+    }
+}
+
+/// One candidate passage's score: higher [`Weight`] wins, and on a tie a
+/// tighter byte span between the terms that achieve it wins.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Score {
+    weight: Weight,
+    span: usize,
+}
+impl Score {
+    fn beats(self, other: Self) -> bool {
+        (self.weight, std::cmp::Reverse(self.span)) > (other.weight, std::cmp::Reverse(other.span))
+    }
+}
+
 /// Picks the passage to show of an item, from its texts in the order they are
-/// searched: the one that holds the most of the words, and the first of those.
+/// searched: the one that holds the most and longest of the words, preferring
+/// whole-word matches over substrings inside other words, and the first of
+/// those on a tie.
 pub struct Excerpt<'a> {
     query: &'a Query,
-    best: Option<(usize, Author, Passage)>,
+    best: Option<(Score, Author, Passage)>,
 }
 impl<'a> Excerpt<'a> {
     pub fn new(query: &'a Query) -> Self {
@@ -229,19 +280,42 @@ impl<'a> Excerpt<'a> {
         cut: (bool, bool),
         current: &impl Fn() -> bool,
     ) -> Option<()> {
-        let most = self.query.everything().count_ones() as usize;
-        if self.best.as_ref().is_some_and(|(held, ..)| *held == most) {
+        let ideal = Weight::ideal(self.query);
+        if self
+            .best
+            .as_ref()
+            .is_some_and(|(score, ..)| score.weight == ideal)
+        {
             return Some(());
         }
         let shown = match reading {
             Reading::Written => around(text, false, self.query, cut, current)?,
-            Reading::Prose => match around(text, true, self.query, cut, current)? {
-                // The marks that divide the words are gone where it is read.
-                None if text.len() <= RENDERED_BYTES => {
-                    around(&rendered(text), false, self.query, cut, current)?
+            Reading::Prose => {
+                if text.len() <= RENDERED_BYTES {
+                    let read = rendered(text, current)?;
+                    let prose = around(&read, false, self.query, cut, current)?;
+                    if prose
+                        .as_ref()
+                        .is_some_and(|(score, _)| score.weight.terms == ideal.terms)
+                    {
+                        prose
+                    } else {
+                        // A term may only appear in how it is written, such as
+                        // a link's address or literal Markdown marks.
+                        match (prose, around(text, false, self.query, cut, current)?) {
+                            (Some(prose), Some(raw))
+                                if raw.0.weight.terms > prose.0.weight.terms =>
+                            {
+                                Some(raw)
+                            }
+                            (Some(prose), _) => Some(prose),
+                            (None, raw) => raw,
+                        }
+                    }
+                } else {
+                    around(text, true, self.query, cut, current)?
                 }
-                shown => shown,
-            },
+            }
             Reading::Input => match readable::readable(text) {
                 Some(readable) => around(&readable.text, false, self.query, cut, current)?,
                 None => around(text, false, self.query, cut, current)?,
@@ -251,10 +325,13 @@ impl<'a> Excerpt<'a> {
                 None => around(text, false, self.query, cut, current)?,
             },
         };
-        if let Some((held, passage)) = shown
-            && self.best.as_ref().is_none_or(|(most, ..)| held > *most)
+        if let Some((score, passage)) = shown
+            && self
+                .best
+                .as_ref()
+                .is_none_or(|(most, ..)| score.beats(*most))
         {
-            self.best = Some((held, author, passage));
+            self.best = Some((score, author, passage));
         }
         Some(())
     }
@@ -286,20 +363,20 @@ impl<'a> Excerpt<'a> {
     }
 }
 
-/// The passage of `text` with the most of the query's terms close together,
-/// and how many it has.
+/// The passage of `text` with the best coverage of the query's terms close
+/// together, and its score.
 fn around(
     text: &str,
     prose: bool,
     query: &Query,
     cut: (bool, bool),
     current: &impl Fn() -> bool,
-) -> Option<Option<(usize, Passage)>> {
-    let Some((_, at)) = densest(text, query, current)? else {
+) -> Option<Option<(Score, Passage)>> {
+    let Some((initial, at)) = densest(text, query, current)? else {
         return Some(None);
     };
     let mut start = text.floor_char_boundary(at.saturating_sub(BEFORE_BYTES));
-    let end = text.ceil_char_boundary((at + AFTER_BYTES).min(text.len()));
+    let mut end = text.ceil_char_boundary((at + AFTER_BYTES).min(text.len()));
     if start > 0 {
         // From a whole line where there is one, or a whole word.
         let before = &text[start..at];
@@ -313,86 +390,297 @@ fn around(
             .or_else(|| after(char::is_whitespace))
             .unwrap_or(0);
     }
-    let cut = (cut.0 || start > 0, cut.1 || end < text.len());
+    let mut in_fence = false;
     if prose {
-        let read = line(&rendered(&text[start..end]));
-        if let Some((held, at)) = densest(&read, query, current)? {
-            return Some(Some((held, crop(&read, at, cut, query, current)?)));
+        (start, end, in_fence) = fence_bounds(text, start, at, end);
+    }
+    let cut = (cut.0 || start > 0, cut.1 || end < text.len());
+    if prose && !in_fence {
+        let read = line(&rendered(&text[start..end], current)?);
+        if let Some((score, at)) = densest(&read, query, current)? {
+            return Some(Some((score, crop(&read, at, cut, query, current)?)));
         }
     }
-    // What was found is only in how it is written, such as a link's address.
+    // What was found is inside a code fence or only in how it is written, such
+    // as a link's address.
     let read = line(&text[start..end]);
-    let (held, at) = densest(&read, query, current)?.unwrap_or((
-        1,
+    let (score, at) = densest(&read, query, current)?.unwrap_or((
+        initial,
         // A run of spaces in what was asked for is one space on this line.
         line(&text[start..at]).len().min(read.len()),
     ));
     Some(Some((
-        held,
+        score,
         crop(&read, read.floor_char_boundary(at), cut, query, current)?,
     )))
 }
 
-/// How many terms the passage of `text` with the most of them holds, and
-/// where it starts. `None` inside where the text holds none.
+/// Opening or closing CommonMark code fence on a single line (without trailing
+/// `\n`): fence byte (`` b'`' `` or `b'~'`), run length (`>= 3`), and whether
+/// it is a valid closing fence (only optional spaces/tabs follow).
+fn fence_line(line: &str) -> Option<(u8, usize, bool)> {
+    let line = line.strip_suffix('\r').unwrap_or(line);
+    let bytes = line.as_bytes();
+    let indent = bytes.iter().take_while(|&&byte| byte == b' ').count();
+    if indent > 3 {
+        return None;
+    }
+    let rest = &bytes[indent..];
+    let marker = *rest.first()?;
+    if marker != b'`' && marker != b'~' {
+        return None;
+    }
+    let count = rest.iter().take_while(|&&byte| byte == marker).count();
+    if count < 3 {
+        return None;
+    }
+    let after = &rest[count..];
+    let closing = after.iter().all(|&byte| byte == b' ' || byte == b'\t');
+    // A backtick opening fence may not contain backticks in its info string.
+    if marker == b'`' && !closing && after.contains(&b'`') {
+        return None;
+    }
+    Some((marker, count, closing))
+}
+
+#[derive(Clone, Copy)]
+struct OpenFence {
+    marker: u8,
+    count: usize,
+    start: usize,
+    after: usize,
+}
+
+/// Keeps a Markdown slice `start..end` around `at` from cutting across a
+/// fenced code block, which would invert its closing fence into an opening
+/// one and turn following prose into literal code. Returns adjusted
+/// `(start, end, at_in_fence)`.
+fn fence_bounds(text: &str, start: usize, at: usize, end: usize) -> (usize, usize, bool) {
+    if !text[..end].contains("```") && !text[..end].contains("~~~") {
+        return (start, end, false);
+    }
+    let mut open: Option<OpenFence> = None;
+    let mut prose_start = start;
+    let mut offset = 0usize;
+    while offset < end {
+        let rest = &text[offset..];
+        let line_len = rest.find('\n').map_or(rest.len(), |nl| nl + 1);
+        let line_end = offset + line_len;
+        let line = text[offset..line_end]
+            .strip_suffix('\n')
+            .unwrap_or(&text[offset..line_end]);
+        if let Some(fence) = open {
+            if let Some((marker, count, closing)) = fence_line(line)
+                && marker == fence.marker
+                && count >= fence.count
+                && closing
+            {
+                open = None;
+                if offset >= at {
+                    // `at` was inside this code block; stop before its closing fence.
+                    return (start.max(fence.after).min(at), offset.min(end), true);
+                }
+                if start > fence.start && line_end <= at {
+                    prose_start = prose_start.max(line_end);
+                }
+            }
+        } else if let Some((marker, count, _)) = fence_line(line) {
+            open = Some(OpenFence {
+                marker,
+                count,
+                start: offset,
+                after: line_end,
+            });
+        }
+        if offset <= at && at < line_end && open.is_none() {
+            return (prose_start.min(at), end, false);
+        }
+        offset = line_end;
+    }
+    if let Some(fence) = open {
+        (start.max(fence.after).min(at), end, true)
+    } else {
+        (prose_start.min(at), end, false)
+    }
+}
+
+/// Whether `text[start..end]` stands on word boundaries rather than inside
+/// another word, as `"at"` does inside `"that"`.
+fn whole_word(text: &str, start: usize, end: usize) -> bool {
+    let Some(slice) = text.get(start..end) else {
+        return false;
+    };
+    let left_word = slice.chars().next().is_some_and(char::is_alphanumeric);
+    let right_word = slice.chars().next_back().is_some_and(char::is_alphanumeric);
+    let left_ok = !left_word
+        || text[..start]
+            .chars()
+            .next_back()
+            .is_none_or(|ch| !ch.is_alphanumeric());
+    let right_ok = !right_word
+        || text[end..]
+            .chars()
+            .next()
+            .is_none_or(|ch| !ch.is_alphanumeric());
+    left_ok && right_ok
+}
+
+#[derive(Clone, Copy)]
+struct Spot {
+    start: usize,
+    end: usize,
+    term: Seen,
+    whole: bool,
+}
+
+struct TermSpots {
+    chars: usize,
+    truncated: bool,
+    spots: Vec<Spot>,
+}
+
+/// The best passage of `text` for `query`, and where it starts. `None` inside
+/// where the text holds no term of `query`.
 fn densest(
     text: &str,
     query: &Query,
     current: &impl Fn() -> bool,
-) -> Option<Option<(usize, usize)>> {
-    let places = places(text, query, current)?;
-    let mut best = weigh(places.iter().flatten().copied().collect());
-    let held = places.iter().filter(|places| !places.is_empty()).count();
-    if best.is_none_or(|(most, _)| most == held) {
+) -> Option<Option<(Score, usize)>> {
+    let (places, any_truncated) = places(text, 0..text.len(), query, current)?;
+    let mut best = weigh(
+        places
+            .iter()
+            .flat_map(|term| term.spots.iter().copied())
+            .collect(),
+        query,
+    );
+    let present: Seen = places
+        .iter()
+        .filter_map(|term| term.spots.first().map(|spot| spot.term))
+        .fold(0, |seen, term| seen | term);
+    let ceiling = Weight::of(present, present, query);
+    if !any_truncated || best.is_none_or(|(score, _)| score.weight == ceiling) {
         return Some(best);
     }
-    // A common word can have more places than are weighed before the first
-    // that stands by a rare one.
-    let rarest = places
+    // A common word can have more places than [`PLACES`] before the first that
+    // stands beside a rarer or longer one. Probe round-robin across the rarest
+    // terms so one term's occurrences don't crowd out another's.
+    let mut order: Vec<usize> = places
         .iter()
-        .filter(|places| !places.is_empty())
-        .min_by_key(|places| places.len());
-    for (start, end, _) in rarest.into_iter().flatten().take(RARE_PLACES) {
-        let from = text.floor_char_boundary(start.saturating_sub(CLOSE));
-        let to = text.ceil_char_boundary((end + CLOSE).min(text.len()));
-        let near = self::places(&text[from..to], query, current)?;
-        if let Some((held, at)) = weigh(near.into_iter().flatten().collect())
-            && best.is_none_or(|(most, _)| held > most)
-        {
-            best = Some((held, from + at));
+        .enumerate()
+        .filter(|(_, term)| !term.spots.is_empty())
+        .map(|(index, _)| index)
+        .collect();
+    order.sort_unstable_by_key(|&index| {
+        let term = &places[index];
+        (
+            term.truncated,
+            term.spots.len(),
+            std::cmp::Reverse(term.chars),
+        )
+    });
+    let mut probed = 0usize;
+    let mut round = 0usize;
+    while probed < RARE_PLACES {
+        let mut progressed = false;
+        for &index in &order {
+            let Some(spot) = places[index].spots.get(round) else {
+                continue;
+            };
+            progressed = true;
+            let from = text.floor_char_boundary(spot.start.saturating_sub(CLOSE));
+            let to = text.ceil_char_boundary((spot.end + CLOSE).min(text.len()));
+            let (near, _) = self::places(text, from..to, query, current)?;
+            if let Some((score, at)) = weigh(
+                near.into_iter().flat_map(|term| term.spots).collect(),
+                query,
+            ) && best.is_none_or(|(most, _)| score.beats(most))
+            {
+                best = Some((score, at));
+                if score.weight == ceiling {
+                    return Some(best);
+                }
+            }
+            probed += 1;
+            if probed >= RARE_PLACES {
+                break;
+            }
         }
+        if !progressed {
+            break;
+        }
+        round += 1;
     }
     Some(best)
 }
 
-/// The first places of each term, with its bit.
+/// The first places of each term in `text[range]`, with its bit, whether it
+/// stands on word boundaries in `text`, and whether any term had more places
+/// than [`PLACES`].
 fn places(
     text: &str,
+    range: Range<usize>,
     query: &Query,
     current: &impl Fn() -> bool,
-) -> Option<Vec<Vec<(usize, usize, Seen)>>> {
-    query
-        .missing(0)
-        .map(|(term, pattern)| {
-            let found = super::matched_pattern_checked(text, pattern, PLACES, current)?;
-            let places = found.ranges.into_iter();
-            Some(places.map(|at| (at.start, at.end, term)).collect())
-        })
-        .collect()
+) -> Option<(Vec<TermSpots>, bool)> {
+    let base = range.start;
+    let slice = &text[range];
+    let mut any_truncated = false;
+    let mut all = Vec::new();
+    for (term, pattern) in query.missing(0) {
+        let found = super::matched_pattern_checked(slice, pattern, PLACES, current)?;
+        any_truncated |= found.truncated;
+        let spots = found
+            .ranges
+            .into_iter()
+            .map(|at| {
+                let start = base + at.start;
+                let end = base + at.end;
+                Spot {
+                    start,
+                    end,
+                    term,
+                    whole: whole_word(text, start, end),
+                }
+            })
+            .collect();
+        all.push(TermSpots {
+            chars: pattern.chars(),
+            truncated: found.truncated,
+            spots,
+        });
+    }
+    Some((all, any_truncated))
 }
 
-/// The first of `places` that has the most terms close after it, and how many.
-fn weigh(mut places: Vec<(usize, usize, Seen)>) -> Option<(usize, usize)> {
-    places.sort_unstable();
-    let mut best: Option<(usize, usize)> = None;
-    for (index, (start, _, own)) in places.iter().enumerate() {
-        let held = places[index..]
+/// The best window among `places` within [`CLOSE`] bytes: the most distinct
+/// terms, the longest total term length, whole-word matches over substrings,
+/// and the tightest span on ties.
+fn weigh(mut places: Vec<Spot>, query: &Query) -> Option<(Score, usize)> {
+    places.sort_unstable_by_key(|spot| (spot.start, spot.end));
+    let mut best: Option<(Score, usize)> = None;
+    for (index, spot) in places.iter().enumerate() {
+        let mut held = spot.term;
+        let mut whole = if spot.whole { spot.term } else { 0 };
+        let mut last_end = spot.end;
+        for next in places[index + 1..]
             .iter()
-            .take_while(|(_, end, _)| *end <= start + CLOSE)
-            .fold(*own, |held, (_, _, term)| held | *term)
-            .count_ones() as usize;
-        if best.is_none_or(|(most, _)| held > most) {
-            best = Some((held, *start));
+            .take_while(|next| next.end <= spot.start + CLOSE)
+        {
+            let next_held = held | next.term;
+            let next_whole = whole | if next.whole { next.term } else { 0 };
+            if next_held != held || next_whole != whole {
+                held = next_held;
+                whole = next_whole;
+                last_end = last_end.max(next.end);
+            }
+        }
+        let score = Score {
+            weight: Weight::of(held, whole, query),
+            span: last_end.saturating_sub(spot.start),
+        };
+        if best.is_none_or(|(most, _)| score.beats(most)) {
+            best = Some((score, spot.start));
         }
     }
     best
@@ -471,24 +759,38 @@ fn line(text: &str) -> String {
     line
 }
 
-/// Markdown as it reads, with its blocks on lines of their own.
-fn rendered(text: &str) -> String {
+/// Markdown as it reads, with its blocks on lines of their own. `None` when
+/// no longer wanted.
+fn rendered(text: &str, current: &impl Fn() -> bool) -> Option<String> {
     use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
     let options =
         Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TABLES | Options::ENABLE_TASKLISTS;
     let mut read = String::with_capacity(text.len());
-    for event in Parser::new_ext(text, options) {
+    for (index, event) in Parser::new_ext(text, options).enumerate() {
+        if index % 1024 == 0 && !current() {
+            return None;
+        }
         match event {
             Event::Text(text) | Event::Code(text) => read.push_str(&text),
             Event::SoftBreak => read.push(' '),
-            Event::Start(Tag::Emphasis | Tag::Strong | Tag::Strikethrough | Tag::Link { .. })
+            Event::Start(
+                Tag::Emphasis
+                | Tag::Strong
+                | Tag::Strikethrough
+                | Tag::Link { .. }
+                | Tag::Image { .. },
+            )
             | Event::End(
-                TagEnd::Emphasis | TagEnd::Strong | TagEnd::Strikethrough | TagEnd::Link,
+                TagEnd::Emphasis
+                | TagEnd::Strong
+                | TagEnd::Strikethrough
+                | TagEnd::Link
+                | TagEnd::Image,
             ) => {}
             _ => read.push('\n'),
         }
     }
-    read
+    current().then_some(read)
 }
 
 #[cfg(test)]
@@ -668,5 +970,158 @@ mod tests {
     fn nothing_logs_the_words() {
         let passage = read("a needle", Reading::Written, "needle").unwrap();
         assert!(!format!("{passage:?}").contains("needle"));
+    }
+
+    #[test]
+    fn multi_word_passage_prefers_most_longest_and_whole_word_terms() {
+        let filler = "The build kept running without any problem. ".repeat(6);
+        // Short word "at" inside "that" earlier in the message must not beat
+        // the longer words "linker" and "memory" when all three are far apart.
+        let spread = format!(
+            "Check that paging preserves the position.{filler}\
+             The linker failed during final assembly.{filler}\
+             Peak memory grew with debug sections."
+        );
+        let passage = read(&spread, Reading::Prose, "linker memory at").unwrap();
+        assert!(
+            passage.text.contains("linker"),
+            "prefers longer word over 'at' inside 'that': {}",
+            passage.text
+        );
+        assert_eq!(marked(&passage), ["linker"]);
+
+        // Two longer words together ("linker" + "memory") beat one longer word
+        // paired with a short word ("that" + "linker").
+        let paired = format!(
+            "That linker run stopped early.{filler}\
+             The linker ran out of memory here."
+        );
+        let passage = read(&paired, Reading::Prose, "linker memory at").unwrap();
+        assert!(
+            passage.text.contains("out of memory"),
+            "prefers longer pair over short+long pair: {}",
+            passage.text
+        );
+        assert_eq!(marked(&passage), ["linker", "memory"]);
+
+        // When all three words appear, a whole-word "at" beats "at" inside "that".
+        let whole_vs_sub = format!(
+            "That linker needs memory soon.{filler}\
+             The linker needs memory at checkpoint 37."
+        );
+        let passage = read(&whole_vs_sub, Reading::Prose, "linker memory at").unwrap();
+        assert!(
+            passage.text.contains("at checkpoint 37"),
+            "prefers whole-word match on tie: {}",
+            passage.text
+        );
+        assert_eq!(marked(&passage), ["linker", "memory", "at"]);
+
+        // Across separate texts of one item, a longer term beats a short
+        // substring match from an earlier text.
+        let query = Query::prepare("linker memory at", &|| true).unwrap();
+        let mut excerpt = Excerpt::new(&query);
+        excerpt
+            .read(
+                "Check that paging works",
+                Reading::Written,
+                Author::Step,
+                (false, false),
+                &|| true,
+            )
+            .unwrap();
+        excerpt
+            .read(
+                "The linker ran out of memory",
+                Reading::Written,
+                Author::Output,
+                (false, false),
+                &|| true,
+            )
+            .unwrap();
+        let (author, passage) = excerpt.found().unwrap();
+        assert_eq!(author, Author::Output);
+        assert_eq!(passage.text, "The linker ran out of memory");
+        assert_eq!(marked(&passage), ["linker", "memory"]);
+
+        // A very common short word ("at" repeated > PLACES times) does not hide
+        // a later cluster with rarer, longer terms.
+        let many_short = format!(
+            "{}Then the build went on slowly. The linker ran out of memory at checkpoint 37.",
+            "that data ".repeat(PLACES + 20)
+        );
+        let passage = read(&many_short, Reading::Prose, "linker memory at").unwrap();
+        assert!(
+            passage.text.contains("linker ran out of memory at"),
+            "{}",
+            passage.text
+        );
+        assert_eq!(marked(&passage), ["linker", "memory", "at"]);
+    }
+
+    #[test]
+    fn prose_passage_strips_markdown_marks_after_fenced_code_and_in_long_messages() {
+        // Matches the fixture shape: a long fenced code block right before a
+        // prose paragraph containing `**linker**`. Slicing inside the fence
+        // previously flipped the closing ``` into an opening fence.
+        let code_body = (0..25)
+            .map(|line| {
+                format!(
+                    "    let value_{line} = checkpoint(37, {line}).map(|row| row.height * {});",
+                    line + 1
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let message = format!(
+            "Checkpoint 037 is complete.\n\n\
+             ```rust\nfn checkpoint_037() -> Option<f32> {{\n{code_body}\n    None\n}}\n```\n\n\
+             The memory that the **linker** needs at checkpoint 037 grew with the debug sections."
+        );
+        let passage = read(&message, Reading::Prose, "linker memory").unwrap();
+        assert!(
+            !passage.text.contains("**"),
+            "must not quote raw bold marks: {}",
+            passage.text
+        );
+        assert!(
+            passage.text.contains("The memory that the linker needs"),
+            "{}",
+            passage.text
+        );
+        assert_eq!(marked(&passage), ["memory", "linker"]);
+
+        // Words split across inline Markdown marks still match alongside other
+        // terms in the same paragraph.
+        let split = read(
+            "The **lin**ker ran out of `memory` and [notes](https://example.test/x).",
+            Reading::Prose,
+            "linker memory",
+        )
+        .unwrap();
+        assert_eq!(split.text, "The linker ran out of memory and notes.");
+        assert_eq!(marked(&split), ["linker", "memory"]);
+
+        // Large prose exceeding RENDERED_BYTES still avoids inverting a
+        // preceding code fence when stripping Markdown marks around the match.
+        let large_prefix = format!(
+            "```rust\n{}\n```\n\n",
+            "    let padding_line = checkpoint_padding_value();\n".repeat(6000)
+        );
+        assert!(large_prefix.len() > RENDERED_BYTES);
+        let large =
+            format!("{large_prefix}The memory that the **linker** needs at checkpoint 037 grew.");
+        let passage = read(&large, Reading::Prose, "linker memory").unwrap();
+        assert!(
+            !passage.text.contains("**"),
+            "large prose after a fence must not quote raw marks: {}",
+            passage.text
+        );
+        assert!(
+            passage.text.contains("The memory that the linker needs"),
+            "{}",
+            passage.text
+        );
+        assert_eq!(marked(&passage), ["memory", "linker"]);
     }
 }
