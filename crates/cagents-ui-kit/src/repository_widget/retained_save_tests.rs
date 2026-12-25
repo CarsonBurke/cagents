@@ -1282,6 +1282,13 @@ async fn a_running_save_holds_an_update_up_and_unsaved_text_does_not() {
         document.note_disk_problem(problem);
         assert_eq!(runtime.restart_blocker().is_some(), waits);
     }
+    let DocumentState::Editable(document) = &mut runtime.document else {
+        panic!("editable");
+    };
+    // Saved to the file it came from, which the link still doesn't lead to.
+    document.disk_problem = None;
+    document.left_link = true;
+    assert!(runtime.restart_blocker().is_some());
 }
 
 /// Saving from Preview keeps the reader in Preview: the write changes nothing

@@ -1383,8 +1383,8 @@ impl Cagents {
                 // Closing asks about an editor's work by itself, so that isn't
                 // among [`CardRuntime::restart_blocker`]'s.
                 CardRuntime::Repository(editor) => editor.restart_blocker().or_else(|| {
-                    // The next process would show the file another window put
-                    // in this one's place.
+                    // The next process would show what another window put in
+                    // this one's place, or no pane at all.
                     (editor.is_dirty() && self.shared_views.holds_editor(*card))
                         .then_some("Save or discard open editor changes before updating.")
                 }),

@@ -135,7 +135,8 @@ impl RepositoryRuntime {
             return false;
         };
         let found_again = match &document.disk_problem {
-            None => true,
+            // Opening the link again leads elsewhere, or nowhere.
+            None => !document.left_link,
             Some(DiskProblem::Deleted) => document.source == document.path,
             Some(DiskProblem::Unreadable { .. }) => {
                 !self.host.is_local() && document.source == document.path
