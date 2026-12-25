@@ -4884,11 +4884,8 @@ fn control(
     let mut dispatch = gate.lock().unwrap_or_else(|p| p.into_inner());
     // Waiting for the gate can take long enough for its approvals to change.
     let answerer = Answerer::of(host, authority)?;
-    if (plain.is_some() || stranger.is_some()) && !answerer.reaches_any() {
-        return Err(answerer.refusal(match plain {
-            Some(_) => "This caller does not own the chat",
-            None => "This caller does not own the agent",
-        }));
+    if plain.is_some() && !answerer.reaches_any() {
+        return Err(answerer.refusal("This caller does not own the chat"));
     }
     let taken_over = plain.is_none()
         && registry(host)?
