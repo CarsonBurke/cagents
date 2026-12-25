@@ -613,16 +613,27 @@ impl Runtime {
     }
 
     /// Explicit Fresh is available after a permanent refusal or when the
-    /// provider ended before loading the requested conversation. Its recipe
-    /// must independently support a fresh start; retirement is checked later.
+    /// provider ended before loading the requested conversation, and is the
+    /// only way on from one the update stopped before it was recorded. Its
+    /// recipe must independently support a fresh start; retirement is checked
+    /// later.
     pub(in crate::app) fn offers_fresh_conversation(&self) -> bool {
         let source = self.return_session();
-        source.launch.session_id.is_some()
-            && self.start_blocked.map_or(
+        let offered = if source.launch.session_id.is_some() {
+            self.start_blocked.map_or(
                 self.snapshot.exited && self.snapshot.session_id != source.launch.session_id,
                 blocked_recovery::Reopen::offers_fresh,
             )
-            && source.fresh_start().is_some()
+        } else {
+            self.start_blocked.is_none() && self.has_connected_saved_history(&self.snapshot)
+        };
+        offered && source.fresh_start().is_some()
+    }
+    /// Whether this card reads what was captured of a conversation that the
+    /// update stopped before its provider named it. The daemon has nothing to
+    /// resume it by.
+    pub(in crate::app) fn reads_unrecorded_chat(&self) -> bool {
+        self.session.launch.session_id.is_none() && self.is_saved_history_snapshot(&self.snapshot)
     }
     /// Whether this card can ask its daemon to resume the stopped actor.
     /// Retained Claude communicates exit through its attachment. A failed

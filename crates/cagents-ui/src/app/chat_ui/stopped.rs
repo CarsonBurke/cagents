@@ -223,6 +223,24 @@ impl Runtime {
                 primary_labels: &[],
             };
         }
+        if saved_history && self.reads_unrecorded_chat() {
+            let reason = snapshot.read_only_reason.as_deref().unwrap_or_default();
+            let close = ("Close", Press::Close, !transitioning);
+            return Stopped {
+                guidance: if fresh_available {
+                    format!("{reason} {}", blocked_recovery::UNRECORDED_FRESH_TRADEOFF)
+                } else {
+                    reason.to_owned()
+                },
+                primary: Some(if fresh_available {
+                    ("Start a new chat", Press::StartFresh, enabled)
+                } else {
+                    close
+                }),
+                secondary: fresh_available.then_some(close),
+                primary_labels: &[],
+            };
+        }
         if saved_history {
             return Stopped {
                 guidance: match snapshot.read_only_reason.as_deref() {
