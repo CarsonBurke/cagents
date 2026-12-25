@@ -103,7 +103,8 @@ struct Reconnect {
     core: Core,
     request: Request,
     phase: Phase,
-    /// Something other than the device kept the window from opening.
+    /// The connection isn't known to be what kept the window from opening the
+    /// last time it was tried.
     unrelated: bool,
     /// The update under way, as far as cancelling it goes.
     cancel: Cancel,
@@ -128,12 +129,10 @@ struct Reconnect {
 }
 
 impl Reconnect {
-    /// Whether `reason` has nothing to do with the device, which had answered
-    /// before the window failed.
-    fn unrelated_to_device(&self, reason: &str, reachability: Option<Reachability>) -> bool {
-        self.request.answered
-            && reachability.is_none()
-            && Reachability::from_legacy_message(&self.request.device, reason).is_none()
+    /// Whether the window failed for want of a connection to the device.
+    fn lost_connection(&self, reason: &str, reachability: Option<Reachability>) -> bool {
+        reachability.is_some()
+            || Reachability::from_legacy_message(&self.request.device, reason).is_some()
     }
 
     fn diagnose(
@@ -142,7 +141,6 @@ impl Reconnect {
         reachability: Option<Reachability>,
     ) -> Task<ReconnectMessage> {
         self.phase = Phase::Checking;
-        self.unrelated = self.unrelated_to_device(&reason, reachability);
         let asleep = crate::device::may_be_asleep(reachability, &reason);
         if asleep {
             self.woken = 0;
@@ -322,7 +320,7 @@ impl cosmic::Application for Reconnect {
             last_retry: None,
         };
         // A device that has just answered needs no checking.
-        let task = if screen.unrelated_to_device(&reason, reachability) {
+        let task = if screen.request.answered && !screen.lost_connection(&reason, reachability) {
             screen.unrelated = true;
             screen.phase = Phase::Failed(crate::ui_controls::sentence(&reason));
             screen.look_later()
@@ -396,6 +394,10 @@ impl cosmic::Application for Reconnect {
             }
             ReconnectMessage::Connected(Ok(())) => iced::exit(),
             ReconnectMessage::Connected(Err((reason, reachability))) => {
+                // Whether the device had answered this time, the window doesn't
+                // say, so the title claims a lost connection only where the
+                // failure is one.
+                self.unrelated = !self.lost_connection(&reason, reachability);
                 self.diagnose(reason, reachability)
             }
             ReconnectMessage::StartUpdate => {
@@ -791,13 +793,14 @@ mod tests {
         assert!(matches!(screen.phase, Phase::Connecting));
         let _ = screen.update(ReconnectMessage::Connected(Err(("refused".into(), None))));
         assert!(matches!(screen.phase, Phase::Checking));
-        // A device that refuses at once still shows the attempt was made.
+        // A device that refuses at once still shows the attempt was made. That
+        // it was the connection again isn't known.
         let _ = screen.update(ReconnectMessage::Diagnosed(OpenFailure::Other(
             "refused".into(),
         )));
         assert_eq!(
             screen.failed_title(),
-            "Still couldn't reconnect to build-host"
+            "Still couldn't open this window on build-host"
         );
         assert!(
             screen
@@ -865,6 +868,45 @@ mod tests {
             let screen = open(lost);
             assert!(matches!(screen.phase, Phase::Checking));
             assert_eq!(screen.failed_title(), "Couldn't reconnect to build-host");
+        }
+    }
+
+    /// Each try can fail in its own way, whatever the first one met.
+    #[test]
+    fn the_title_follows_the_latest_try() {
+        for answered in [false, true] {
+            let mut screen = screen(Phase::Failed("could not connect".into()));
+            screen.request.answered = answered;
+            screen.unrelated = answered;
+            for (reason, reachability, title) in [
+                (
+                    "connect to host build-host port 22: No route to host",
+                    Some(Reachability::Unreachable),
+                    "Still couldn't reconnect to build-host",
+                ),
+                (
+                    "no graphics device could be used",
+                    None,
+                    "Still couldn't open this window on build-host",
+                ),
+                (
+                    "Connection timed out",
+                    Some(Reachability::Unresponsive),
+                    "Still couldn't reconnect to build-host",
+                ),
+            ] {
+                drop(screen.update(ReconnectMessage::Retry));
+                drop(screen.update(ReconnectMessage::Connected(Err((
+                    reason.into(),
+                    reachability,
+                )))));
+                drop(
+                    screen.update(ReconnectMessage::Diagnosed(OpenFailure::Other(
+                        reason.into(),
+                    ))),
+                );
+                assert_eq!(screen.failed_title(), title);
+            }
         }
     }
 

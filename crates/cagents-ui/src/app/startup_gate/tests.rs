@@ -824,6 +824,9 @@ fn a_window_whose_device_cannot_be_read_says_why_it_opened_here() {
         "{}",
         failure.cause
     );
+
+    crate::device::select(Some("local")).unwrap();
+    assert!(told().is_none(), "this computer was asked for");
 }
 
 /// A saved layout this version can't use costs the layout, not the window.

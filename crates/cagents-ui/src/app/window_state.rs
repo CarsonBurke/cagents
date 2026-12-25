@@ -126,9 +126,12 @@ pub struct Startup {
 impl Startup {
     /// Says why window `slot` of this computer opened here, when it may have
     /// been on a device but that couldn't be read. A device removed since is
-    /// no failure.
+    /// no failure, and one who asked for this computer by name got it.
     pub fn note_lost_placement(&mut self, slot: &str) {
         use crate::device::placement;
+        if crate::device::local_chosen() {
+            return;
+        }
         let (headline, error) = match placement::device(slot) {
             Err(error) => (
                 "Couldn't read whether this window was on another device, so it opened on this computer.",
