@@ -216,6 +216,9 @@ pub(super) enum NoticeKey {
     GitStatus(ProjectId),
     /// Queuing the work of the worktree at this path for stewarding.
     StewardWorktree(PathBuf),
+    /// Finding the session that a link names by this ID or start of one.
+    /// Opening the link again replaces what became of it.
+    SessionLink(String),
     /// The pane that last left the channel this window shows, and the way to
     /// it or back.
     PaneMoved,
