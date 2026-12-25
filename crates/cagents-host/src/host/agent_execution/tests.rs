@@ -12020,13 +12020,22 @@ fn a_message_reaches_an_agent_at_work_in_its_running_turn() {
     let courier = mailbox::Courier::start(&host).unwrap();
     let first = agent_taking_messages(&host, request, root);
     let agent = first.agent.id;
-    // The turn's start wakes the courier too, which could take the message
-    // before its sender does.
-    courier.wake_and_wait_for_scan();
 
-    let handed = deliver(&host, agent.to_string(), "Look at the other file");
+    // Hold the courier still while the sender delivers: turn-start updates and
+    // other background wakes can otherwise trigger a courier pass that claims
+    // the message before `hand_now`, turning the receipt into `Unconfirmed`.
+    let handed = {
+        let _paused = courier.pause();
+        deliver(&host, agent.to_string(), "Look at the other file")
+    };
     assert_eq!(handed.agent, None, "no run of its own: {handed:?}");
-    assert_eq!(handed.delivery.taken, Some(Taken::Steered), "{handed:?}");
+    assert_eq!(
+        handed.delivery.taken,
+        Some(Taken::Steered),
+        "{handed:?}, hand_now={:?}, steered={:?}",
+        courier.last_hand_now(),
+        steered(root),
+    );
     let id = handed.delivery.sent.message.id;
     assert_eq!(message_state(&host, id), Delivery::Delivered);
     let taken = steered(root);
@@ -12182,9 +12191,20 @@ fn a_message_the_turn_ended_before_leaves_the_run_its_own_answer() {
         || handle.courier_entry() == Some(chat::runtime::CourierEntry::Steer),
         "the turn never took messages",
     );
-    let handed = deliver(&host, agent.to_string(), "After all, stop");
+    // Hold the courier still while the sender delivers so turn-start wakes
+    // cannot claim the message before `hand_now`.
+    let handed = {
+        let _paused = courier.pause();
+        deliver(&host, agent.to_string(), "After all, stop")
+    };
     assert_eq!(handed.agent, None, "{handed:?}");
-    assert_eq!(handed.delivery.taken, Some(Taken::NextStep), "{handed:?}");
+    assert_eq!(
+        handed.delivery.taken,
+        Some(Taken::NextStep),
+        "{handed:?}, hand_now={:?}, steered={:?}",
+        courier.last_hand_now(),
+        steered(root),
+    );
     std::fs::write(root.join("cleanup-release"), "").unwrap();
     let ended = settled(&host, first.run.id);
     assert_eq!(ended.state, State::Succeeded, "{ended:?}");

@@ -2029,6 +2029,59 @@ enum UpdateWait {
     Retry,
 }
 
+#[cfg(test)]
+#[derive(Default)]
+struct PauseState {
+    holds: usize,
+    in_pass: bool,
+    stopped: bool,
+}
+
+#[cfg(test)]
+#[derive(Default)]
+struct TestPause {
+    state: Mutex<PauseState>,
+    changed: Condvar,
+    last_hand_now: Mutex<Option<String>>,
+}
+
+#[cfg(test)]
+struct InPass<'a>(&'a Inner);
+
+#[cfg(test)]
+impl Drop for InPass<'_> {
+    fn drop(&mut self) {
+        let mut pause = self.0.pause.state.lock().unwrap_or_else(|p| p.into_inner());
+        pause.in_pass = false;
+        self.0.pause.changed.notify_all();
+    }
+}
+
+/// Holds the courier thread between passes until dropped, so a test can
+/// exercise immediate sender delivery without a concurrent courier scan
+/// claiming the message first.
+#[cfg(test)]
+#[must_use = "dropping the guard resumes the courier"]
+pub(in crate::host) struct CourierPause<'a> {
+    courier: &'a Courier,
+}
+
+#[cfg(test)]
+impl Drop for CourierPause<'_> {
+    fn drop(&mut self) {
+        let mut pause = self
+            .courier
+            .handle
+            .0
+            .pause
+            .state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        pause.holds -= 1;
+        self.courier.handle.0.pause.changed.notify_all();
+    }
+}
+
 struct Inner {
     claim_epoch: uuid::Uuid,
     /// When this courier started, in milliseconds since the epoch. An earlier
@@ -2064,6 +2117,8 @@ struct Inner {
     /// How many answers to steers threads of their own wait for.
     #[cfg(test)]
     answering: Arc<std::sync::atomic::AtomicUsize>,
+    #[cfg(test)]
+    pause: TestPause,
 }
 
 /// A conversation's usage limit as the courier last judged it, and the
@@ -2199,6 +2254,45 @@ impl Courier {
         self.wait_for_scan(generation);
     }
 
+    /// Waits for any running pass to finish and holds the courier between
+    /// passes until the returned guard is dropped.
+    #[cfg(test)]
+    pub(in crate::host) fn pause(&self) -> CourierPause<'_> {
+        let mut pause = self
+            .handle
+            .0
+            .pause
+            .state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        pause.holds += 1;
+        let guard = CourierPause { courier: self };
+        let (pause, _) = self
+            .handle
+            .0
+            .pause
+            .changed
+            .wait_timeout_while(pause, Duration::from_secs(5), |pause| pause.in_pass)
+            .unwrap_or_else(|p| p.into_inner());
+        let in_pass = pause.in_pass;
+        drop(pause);
+        assert!(!in_pass, "courier did not finish its pass while pausing");
+        guard
+    }
+
+    /// Diagnostic description of the most recent [`Handle::hand_now`] outcome
+    /// on this courier.
+    #[cfg(test)]
+    pub(in crate::host) fn last_hand_now(&self) -> Option<String> {
+        self.handle
+            .0
+            .pause
+            .last_hand_now
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
     /// A courier that ignores the update fence and drain, so it delivers
     /// while an update holds new work. A test that holds an update uses
     /// [`Self::start_with_update_fence`], as the daemon does.
@@ -2244,6 +2338,8 @@ impl Courier {
             scanned: Condvar::new(),
             #[cfg(test)]
             answering: Default::default(),
+            #[cfg(test)]
+            pause: TestPause::default(),
         }));
         let owner = handle.clone();
         // Publish the handle before the first pass reads HostState, so no
@@ -2276,6 +2372,17 @@ impl Drop for Courier {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .stopped = true;
+        #[cfg(test)]
+        {
+            self.handle
+                .0
+                .pause
+                .state
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .stopped = true;
+            self.handle.0.pause.changed.notify_all();
+        }
         self.handle.0.wait.wake();
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
@@ -2937,6 +3044,20 @@ impl Handle {
     ) {
         let mut pruned_at: Option<Instant> = None;
         loop {
+            #[cfg(test)]
+            let in_pass = {
+                let mut pause = self.0.pause.state.lock().unwrap_or_else(|p| p.into_inner());
+                while pause.holds > 0 && !pause.stopped {
+                    pause = self
+                        .0
+                        .pause
+                        .changed
+                        .wait(pause)
+                        .unwrap_or_else(|p| p.into_inner());
+                }
+                pause.in_pass = true;
+                InPass(&self.0)
+            };
             if pruned_at.is_none_or(|at| at.elapsed() >= PRUNE_EVERY) {
                 pruned_at = Some(Instant::now());
                 if let Err(error) = crate::host::service::attempt("message pruning", &mut prune) {
@@ -2983,6 +3104,7 @@ impl Handle {
                     .lock()
                     .unwrap_or_else(|p| p.into_inner()) = Some(observed);
                 self.0.scanned.notify_all();
+                drop(in_pass);
             }
             if let Err(error) = self.0.wait.until(deadline) {
                 // Rescan on a short interval rather than leave mail stranded.
@@ -3625,47 +3747,68 @@ impl Handle {
             .iter()
             .filter_map(|(id, told)| Some((*id, told.limit.clone()?)))
             .collect();
-        Ok(
-            match self.to_conversation(
-                message,
-                recipient,
-                None,
-                only,
-                &chats,
-                &lineages,
-                &limits,
-                Waits::SENDING,
-            )? {
-                Delivered::Given {
-                    session,
-                    entry: chat::runtime::CourierEntry::Steer,
-                } => Some((session, Taken::Steered)),
-                Delivered::Given {
-                    session,
-                    entry: chat::runtime::CourierEntry::Prompt,
-                } => Some((session, Taken::Prompted)),
-                Delivered::Answering {
-                    session,
-                    entry: chat::runtime::CourierEntry::Steer,
-                    admitted: true,
-                } => Some((session, Taken::NextStep)),
-                Delivered::Answering { session, .. } | Delivered::Unconfirmed { session } => {
-                    Some((session, Taken::Unconfirmed))
-                }
-                // A courier pass claimed it first, and may be handing it
-                // over still; the recipient may have read it since.
-                Delivered::Taken => self
+        let delivered = self.to_conversation(
+            message,
+            recipient,
+            None,
+            only,
+            &chats,
+            &lineages,
+            &limits,
+            Waits::SENDING,
+        )?;
+        #[cfg(test)]
+        let mut hand_now_trace = format!("{delivered:?}");
+        let result = match delivered {
+            Delivered::Given {
+                session,
+                entry: chat::runtime::CourierEntry::Steer,
+            } => Some((session, Taken::Steered)),
+            Delivered::Given {
+                session,
+                entry: chat::runtime::CourierEntry::Prompt,
+            } => Some((session, Taken::Prompted)),
+            Delivered::Answering {
+                session,
+                entry: chat::runtime::CourierEntry::Steer,
+                admitted: true,
+            } => Some((session, Taken::NextStep)),
+            Delivered::Answering { session, .. } | Delivered::Unconfirmed { session } => {
+                Some((session, Taken::Unconfirmed))
+            }
+            // A courier pass claimed it first, and may be handing it
+            // over still; the recipient may have read it since.
+            Delivered::Taken => {
+                let stored = self
                     .0
                     .registry
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
-                    .message(message.id)?
+                    .message(message.id)?;
+                #[cfg(test)]
+                {
+                    let state = stored.as_ref().map(|stored| stored.state);
+                    let session = stored.as_ref().and_then(|stored| stored.to.session);
+                    hand_now_trace =
+                        format!("Taken (stored_state={state:?}, stored_session={session:?})");
+                }
+                stored
                     .filter(|stored| stored.state != State::Pending)
                     .and_then(|stored| stored.to.session)
-                    .map(|session| (session, Taken::Unconfirmed)),
-                Delivered::Yields(_) | Delivered::Elsewhere | Delivered::Failed => None,
-            },
-        )
+                    .map(|session| (session, Taken::Unconfirmed))
+            }
+            Delivered::Yields(_) | Delivered::Elsewhere | Delivered::Failed => None,
+        };
+        #[cfg(test)]
+        {
+            *self
+                .0
+                .pause
+                .last_hand_now
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()) = Some(hand_now_trace);
+        }
+        Ok(result)
     }
 
     /// Gives one pending message to its recipient: as a run of the agent
@@ -4582,6 +4725,7 @@ enum HandOver {
 }
 
 /// What became of a message the courier tried to deliver.
+#[cfg_attr(test, derive(Debug))]
 enum Delivered {
     /// That conversation was given it, as `entry` says, with every other
     /// message then waiting for it.

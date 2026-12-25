@@ -408,6 +408,7 @@ fn courier_requeues_a_claim_if_a_request_arrives_after_its_idle_scan() {
         scanned_generation: Mutex::new(None),
         scanned: Condvar::new(),
         answering: Default::default(),
+        pause: Default::default(),
     }));
     let recognizer = frames.recognizer(&courier.0.seal, vec![session]);
     let prompt = prompt_item(FramedPrompt::batch([&message], 0).text);
@@ -579,6 +580,7 @@ fn courier_keeps_delivery_after_actor_step_fails_with_queued_input() {
         scanned_generation: Mutex::new(None),
         scanned: Condvar::new(),
         answering: Default::default(),
+        pause: Default::default(),
     }));
     let mut actor = RequestRaceFixture::with_input_failure(true);
     courier
@@ -675,6 +677,7 @@ fn retained_idle_uncertainty_keeps_the_courier_claim_and_explicit_refusal_requeu
             scanned_generation: Mutex::new(None),
             scanned: Condvar::new(),
             answering: Default::default(),
+            pause: Default::default(),
         }));
         let recognizer = frames.recognizer(&courier.0.seal, vec![session]);
         let prompt = prompt_item(FramedPrompt::batch([&message], 0).text);
@@ -876,6 +879,7 @@ fn courier_survives_prune_and_delivery_panics_and_stops() {
         scanned_generation: Mutex::new(None),
         scanned: Condvar::new(),
         answering: Default::default(),
+        pause: Default::default(),
     }));
     let owner = handle.clone();
     let (reported, received) = std::sync::mpsc::channel();
@@ -989,6 +993,7 @@ fn atomic_account_cache_replacement_wakes_the_courier() {
         scanned_generation: Mutex::new(None),
         scanned: Condvar::new(),
         answering: Default::default(),
+        pause: Default::default(),
     }));
     let account = temporary.path().join("account-usage.json");
     std::fs::write(&account, "initial fixture").unwrap();
@@ -1074,6 +1079,7 @@ fn empty_courier_waits_for_an_event_instead_of_the_fallback_tick() {
         scanned_generation: Mutex::new(None),
         scanned: Condvar::new(),
         answering: Default::default(),
+        pause: Default::default(),
     }));
     let wake = handle.clone();
     let (reported, received) = std::sync::mpsc::channel();
@@ -1100,6 +1106,89 @@ fn empty_courier_waits_for_an_event_instead_of_the_fallback_tick() {
     wake.wake();
     assert_eq!(received.recv_timeout(Duration::from_secs(5)).unwrap(), 2);
     thread.join().unwrap();
+}
+
+#[test]
+fn courier_pause_holds_passes_across_wakes_and_resumes_on_drop() {
+    let directory = tempfile::tempdir().unwrap();
+    let host = crate::host::service::test_host();
+    let handle = Handle(Arc::new(Inner {
+        claim_epoch: uuid::Uuid::new_v4(),
+        update_runtime: None,
+        host: Arc::downgrade(&host),
+        registry: Arc::new(Mutex::new(
+            crate::host::model::Registry::at(&directory.path().join("model.sqlite3")).unwrap(),
+        )),
+        seal: Arc::new(Seal::new([7; 32])),
+        frames: None,
+        state: Mutex::default(),
+        wait: wait::Wait::new(),
+        devices: Default::default(),
+        limits: Mutex::default(),
+        replanned: Mutex::default(),
+        yielding: Mutex::default(),
+        readers: Mutex::default(),
+        started_ms: 0,
+        continuations: Default::default(),
+        scanned_generation: Mutex::new(None),
+        scanned: Condvar::new(),
+        answering: Default::default(),
+        pause: Default::default(),
+    }));
+    let owner = handle.clone();
+    let (entered, started) = std::sync::mpsc::channel();
+    let (release, gate) = std::sync::mpsc::channel();
+    let thread = std::thread::spawn(move || {
+        let mut passes = 0;
+        owner.run_with(
+            || Ok(()),
+            |_| {
+                passes += 1;
+                let _ = entered.send(passes);
+                if passes == 1 {
+                    let _ = gate.recv();
+                }
+                Ok(None)
+            },
+        );
+    });
+    let courier = Courier {
+        handle,
+        thread: Some(thread),
+    };
+    // Wait until pass 1 is inside `deliver`, then pause from a scoped thread
+    // so we prove `Courier::pause()` waits for the in-flight pass.
+    assert_eq!(started.recv_timeout(Duration::from_secs(5)).unwrap(), 1);
+    let courier_ref = &courier;
+    std::thread::scope(|scope| {
+        let release = release;
+        let (paused_tx, paused_rx) = std::sync::mpsc::channel();
+        let (resume_tx, resume_rx) = std::sync::mpsc::channel();
+        scope.spawn(move || {
+            let _guard = courier_ref.pause();
+            let _ = paused_tx.send(());
+            let _ = resume_rx.recv();
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while courier.handle.0.pause.state.lock().unwrap().holds == 0 {
+            assert!(Instant::now() < deadline, "pause never registered its hold");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(paused_rx.try_recv().is_err());
+        release.send(()).unwrap();
+        paused_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        // Waking the courier while paused must not start pass 2.
+        courier.handle.wake();
+        assert!(
+            started.recv_timeout(Duration::from_millis(100)).is_err(),
+            "courier ran a pass while paused"
+        );
+
+        // Dropping the guard lets the queued wake run pass 2 immediately.
+        resume_tx.send(()).unwrap();
+    });
+    assert_eq!(started.recv_timeout(Duration::from_secs(5)).unwrap(), 2);
 }
 
 /// A courier over a test host listing one live conversation, on a real
@@ -1369,6 +1458,7 @@ impl Delivering {
             scanned_generation: Mutex::new(None),
             scanned: Condvar::new(),
             answering: Default::default(),
+            pause: Default::default(),
         }));
         // As the daemon publishes its courier before the first pass. Without
         // one, a pass goes by the update locks of the user's runtime
@@ -2404,6 +2494,7 @@ fn recover_claims_settles_taken_messages_via_retained_helper_without_replaying()
         scanned_generation: Mutex::new(None),
         scanned: Condvar::new(),
         answering: Default::default(),
+        pause: Default::default(),
     }));
 
     // Prohibit resetting taken or in-flight messages back to pending even
@@ -2584,6 +2675,7 @@ fn recover_claims_retries_transient_taken_error_and_falls_back_when_helper_is_lo
         scanned_generation: Mutex::new(None),
         scanned: Condvar::new(),
         answering: Default::default(),
+        pause: Default::default(),
     }));
     let db = rusqlite::Connection::open(&path).unwrap();
     let stored_claim = |id: MessageId| {
@@ -3503,6 +3595,20 @@ fn a_sender_whose_message_a_courier_pass_took_first_is_told_it_was_handed_over()
         .hand_now(&fixture.host, &message, None)
         .unwrap();
     assert_eq!(handed, Some((fixture.session, Taken::Unconfirmed)));
+    let detail = fixture
+        .courier
+        .0
+        .pause
+        .last_hand_now
+        .lock()
+        .unwrap()
+        .clone();
+    assert!(
+        detail
+            .as_deref()
+            .is_some_and(|detail| detail.starts_with("Taken (")),
+        "expected Taken diagnostic, got {detail:?}"
+    );
     assert_eq!(told(&message, handed), HANDED);
     assert_eq!(fixture.actor.prompt_count(), 0);
     fixture.actor.close();
@@ -4488,6 +4594,7 @@ fn recover_claims_settles_deferred_sending_retained_runs() {
         scanned_generation: Mutex::new(None),
         scanned: Condvar::new(),
         answering: Default::default(),
+        pause: Default::default(),
     }));
 
     // 1. While pending on the helper, courier defers and keeps SendingRetained intact.

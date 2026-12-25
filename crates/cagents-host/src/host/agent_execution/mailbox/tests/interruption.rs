@@ -201,6 +201,7 @@ fn undriven(host: &SharedHost) -> Handle {
         scanned_generation: Mutex::default(),
         scanned: Condvar::new(),
         answering: Default::default(),
+        pause: Default::default(),
     }))
 }
 
