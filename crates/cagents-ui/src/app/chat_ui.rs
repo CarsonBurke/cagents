@@ -4469,6 +4469,8 @@ const CAPACITY_GUIDANCE: &str =
 pub(super) enum IdleResumeAction {
     /// Submit the composer draft (prompt, slash command, or `/btw` side question).
     Submit { revision: u64, mode: PromptMode },
+    /// Retry the unanswered `/btw` side question on the open card.
+    RetrySideQuestion,
     /// Apply a permission mode chosen from the mode picker or `+` menu Plan toggle.
     PermissionMode { mode: String, remember: bool },
     /// Send a provider command once the resumed provider is live and ready.

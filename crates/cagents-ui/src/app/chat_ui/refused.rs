@@ -168,7 +168,7 @@ impl IdleResumeAction {
     /// [`command_undone`] of what waited for its chat to come back.
     fn undone(&self) -> Option<&'static str> {
         match self {
-            Self::Submit { .. } => Some(NOT_SENT),
+            Self::Submit { .. } | Self::RetrySideQuestion => Some(NOT_SENT),
             Self::PermissionMode { .. } => Some("the permissions didn't change"),
             // The picker reads them by itself in a chat that runs, but only a
             // press starts one for them.

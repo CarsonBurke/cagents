@@ -3176,6 +3176,7 @@ impl Cagents {
                     }
                 }
             }
+            IdleResumeAction::RetrySideQuestion => self.retry_side_question(target),
             IdleResumeAction::PermissionMode { mode, remember } => {
                 if let Some(runtime) = self.chat_runtime_mut(target) {
                     runtime.mode_to_remember = remember.then(|| mode.clone());
