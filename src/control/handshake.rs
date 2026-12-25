@@ -453,9 +453,9 @@ impl HandshakeClient {
             HandshakePolicy::Source(protocol)
                 if protocol >= crate::terminal_ipc::named::INTERRUPTION_IMPACT_HELLO_PROTOCOL =>
             {
-                Capabilities::only(
-                    crate::terminal_ipc::capabilities::Capability::UpdateInterruptionImpact,
-                )
+                use crate::terminal_ipc::capabilities::Capability;
+                Capabilities::only(Capability::UpdateInterruptionImpact)
+                    .with(Capability::ChatReopens)
             }
             HandshakePolicy::Source(_) => Capabilities::default(),
             _ if protocol == PROTOCOL_VERSION => Capabilities::for_control_client(),

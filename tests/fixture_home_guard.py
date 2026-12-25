@@ -140,6 +140,7 @@ NOT_APPLICABLE = {
     "composer-attachments-scene.sh": "all writes go through native-evidence env/nested",
     "file-drag-source.py": "window that offers the given URIs to a drag; reads and writes no files",
     "neutral-host-name.c": "library that only answers the host name; opens no files",
+    "slept-clock.c": "library that only reads the fixture's slept-seconds; writes no files",
     "storage-fault.c": "library that only reads its marker below HOME; the scene that preloads it is guarded",
     "notification-server.py": "notification recorder on the session bus; writes only the record, cursor and shot paths native-evidence gives it",
     "many-subagents-frames.py": "generates a static JSONL asset from an explicit output path",
@@ -692,6 +693,30 @@ class FixtureDevice(Home):
             for stream in (link.stdin, link.stdout, link.stderr):
                 stream.close()
 
+    def test_a_silenced_link_never_answers_again_while_new_ones_do(self):
+        # One written before a link opened doesn't touch it.
+        silence = self.device / "silence-open"
+        silence.touch()
+        link = self.open_link("cat")
+        try:
+            link.stdin.write(b"before\n")
+            link.stdin.flush()
+            self.assertEqual(link.stdout.readline(), b"before\n")
+            silence.touch()
+            link.stdin.write(b"lost\n")
+            link.stdin.flush()
+            self.assertEqual(select.select([link.stdout], [], [], 0.6)[0], [])
+            result = self.ssh_command("--", "fixture-device", "printf reached")
+            self.assertEqual((result.returncode, result.stdout), (0, "reached"), result.stderr)
+            silence.unlink()
+            self.assertEqual(select.select([link.stdout], [], [], 0.6)[0], [])
+            self.assertIsNone(link.poll())
+        finally:
+            link.kill()
+            link.wait()
+            for stream in (link.stdin, link.stdout, link.stderr):
+                stream.close()
+
     def test_multiplexing_controls_succeed_without_running_anything(self):
         result = self.ssh_command("-O", "exit", "fixture-device")
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -921,6 +946,7 @@ class Inventory(unittest.TestCase):
             "content.py": "invented strings and in-memory content",
             "determinism.py": "in-memory deterministic random streams and formatting",
             "profiles.py": "in-memory workload definitions",
+            "scenes.py": "invented projects and conversations, in memory",
             "workspace.py": "in-memory plan construction",
         }
         paths = {path.name for path in (ROOT / "scripts/fixture_workspace").glob("*.py")}

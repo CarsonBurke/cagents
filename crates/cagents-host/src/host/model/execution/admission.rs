@@ -11,13 +11,14 @@ use super::{
     Registry, SCHEDULED, Settler, UNACKNOWLEDGED_INTERRUPTION, UNSENT, UNVERIFIED_BEHIND,
     active_run, advance_agent_run_in, channel_open, decode, encode, is_live_agent, limits,
     pin_agent_directory_in, read_agent, read_agent_run, require_checkout, require_placement,
-    run_is_unsent, saved_conversation,
+    run_is_unsent,
+    sandbox::{self, Led},
+    saved_conversation,
 };
 use crate::{
     agent_execution::{
-        AcceptanceError, Accepted, Agent, Destination, DirectoryIdentity, MAX_CHILDREN,
-        MAX_PARENT_DEPTH, Origin, Placement, ResultSummary, Run, Spec, State, Submit, Submitted,
-        Update, WAITS_FOR_SLOT,
+        AcceptanceError, Accepted, Agent, Destination, DirectoryIdentity, MAX_PARENT_DEPTH, Origin,
+        Placement, ResultSummary, Run, Spec, State, Submit, Submitted, Update, WAITS_FOR_SLOT,
         concurrency::{self, Holder, LimitReached},
     },
     chat::{
@@ -44,6 +45,8 @@ pub(in crate::host) struct Selection<'a> {
     /// being refused. An automation's is refused either way: its schedule
     /// starts it.
     pub(in crate::host) waits_for_slot: bool,
+    /// What its caller settled of a new agent by what starts it.
+    pub(in crate::host) led: Led,
 }
 
 impl Registry {
@@ -121,6 +124,7 @@ impl Registry {
         execution: &Submit,
         selected: Option<&Spec>,
         directory: Option<DirectoryIdentity>,
+        led: Led,
         prepared: &Prepared<'_>,
         now_ms: u64,
     ) -> Result<AcceptedCommand, SubmissionError> {
@@ -154,6 +158,7 @@ impl Registry {
             spec: selected,
             directory,
             waits_for_slot: true,
+            led,
             ..Default::default()
         };
         let mut execution = execution.clone();
@@ -257,7 +262,7 @@ impl Registry {
                     .map_err(|error| error.to_string())?;
                 if queued >= MAX_QUEUED {
                     return Err(format!(
-                        "{QUEUE_FULL}{MAX_QUEUED} prompts waiting for its current run; wait for them or close the agent"
+                        "{QUEUE_FULL}{MAX_QUEUED} prompts waiting for its current run. Wait for them, or withdraw yours with `cagents agent interrupt {id}`, which also stops that run"
                     )
                     .into());
                 }
@@ -322,27 +327,13 @@ impl Registry {
                 // Persist the resolved account for this accepted launch while
                 // keeping the caller's original request as its retry key.
                 let spec = selection.spec.unwrap_or(spec);
-                // Child and browser callers own a bounded pool of open
-                // agents. Automations retain completed panes independently
-                // of the live run budget shared with other callers.
-                if matches!(origin, Origin::Child { .. } | Origin::Browser) {
-                    let children: usize = tx
-                        .query_row(
-                            "SELECT count(*) FROM live_agents WHERE origin = ?1",
-                            [&origin_json],
-                            |row| row.get(0),
-                        )
-                        .map_err(|error| error.to_string())?;
-                    if children >= MAX_CHILDREN {
-                        return Err(
-                            "Agent child limit reached; close an existing child first".into()
-                        );
-                    }
-                }
                 if let Some(name) = &request.name
                     && name_in_use(tx, &origin_json, name)?
                 {
-                    return Err(format!("You already have an open agent named {name}").into());
+                    return Err(format!(
+                        "You already have an open agent named {name}. `cagents agent send {name}` gives it more work; `cagents agent close {name}` frees the name"
+                    )
+                    .into());
                 }
                 let repository = repository_key(&spec.target.repository)?;
                 let exists: bool = tx
@@ -353,7 +344,14 @@ impl Registry {
                     )
                     .map_err(|error| error.to_string())?;
                 if !exists {
-                    return Err("The target project is not open".into());
+                    return Err(format!(
+                        "The target project is not open. `cagents project open {}` opens it",
+                        crate::process::shell_quote(
+                            &crate::workspace_model::primary_checkout(&spec.target.repository)
+                                .to_string_lossy()
+                        )
+                    )
+                    .into());
                 }
                 let mut left = None;
                 if let Destination::Saved(_, saved) = &request.destination {
@@ -402,6 +400,7 @@ impl Registry {
                     params![agent.id.to_string(), origin_json, encode(&agent)?],
                 )
                 .map_err(|error| error.to_string())?;
+                sandbox::settle_in(tx, agent.id, origin, selection.led)?;
                 agent
             }
         };
@@ -754,7 +753,9 @@ fn check_parent_depth(db: &Connection, origin: &Origin) -> Result<(), String> {
     let mut seen = std::collections::BTreeSet::new();
     while let Origin::Child { parent } = current {
         if !seen.insert(parent) || seen.len() > MAX_PARENT_DEPTH {
-            return Err("Agent parent depth limit reached".into());
+            return Err(format!(
+                "Agents that start agents are {MAX_PARENT_DEPTH} deep here already; do this work yourself, or have the agent that started you start it"
+            ));
         }
         // The parent is an agent if any session of its lineage hosts one.
         let previous: Option<String> = db
@@ -881,7 +882,7 @@ pub(crate) const EARLIER_MESSAGES: &str =
     "Messages sent to this agent earlier have not reached it yet";
 
 /// The most prompts an agent holds while its current run continues.
-pub(super) const MAX_QUEUED: usize = 8;
+pub(super) const MAX_QUEUED: usize = 64;
 
 fn unacknowledged_interruption(db: &Connection, agent: AgentId) -> Result<Option<RunId>, String> {
     db.query_row(
@@ -906,10 +907,14 @@ fn validate_follow_up(
 ) -> Result<Agent, String> {
     let agent = read_agent(db, id)?;
     if &agent.origin != origin {
-        return Err("This caller does not own the agent".into());
+        return Err(format!(
+            "This caller does not own the agent, so it can't prompt it. `cagents send {id} MESSAGE` reaches it while it is open"
+        ));
     }
     if !is_live_agent(db, id)? {
-        return Err("The agent is closed".into());
+        return Err(format!(
+            "The agent is closed, so it takes no more prompts. `cagents agent status {id} --full` reads its last result; `cagents agent spawn` starts another"
+        ));
     }
     let Some(run) = unacknowledged_interruption(db, id)? else {
         if acknowledge_interrupted.is_some() {
@@ -927,7 +932,7 @@ fn validate_follow_up(
         .map_err(|error| error.to_string())?;
     if pending_launch {
         return Err(format!(
-            "Run {run} was interrupted without proof of its outcome and left an unresolved provider launch. Close the agent to reconcile the launch"
+            "Run {run} was interrupted without proof of its outcome and left an unresolved provider launch. `cagents agent close {id}` settles that and closes the agent"
         ));
     }
     if acknowledge_interrupted != Some(run) {

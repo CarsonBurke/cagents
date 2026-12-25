@@ -400,6 +400,25 @@ fn an_agent_opens_and_closes_its_own_browser_panes_until_the_person_takes_one_ov
     );
     control_as(&host, PERSON, opened.browser, BrowserControl::Agent).unwrap();
 
+    // Taking it over detaches the agent even when the pane can't be read
+    // back, and so does taking it over again.
+    let bridge = crate::host::browser_cdp::bridge(&host);
+    let before = bridge.take_overs();
+    let workspace = host.services().workspace_registry();
+    host.services().set_workspace_registry(None);
+    let failed = control_as(&host, PERSON, opened.browser, BrowserControl::Person);
+    host.services().set_workspace_registry(workspace);
+    assert!(failed.is_err(), "{failed:?}");
+    assert_eq!(
+        control_of(&host, opened.browser),
+        Some(BrowserControl::Person)
+    );
+    assert_eq!(bridge.take_overs(), before + 1);
+    control_as(&host, PERSON, opened.browser, BrowserControl::Person).unwrap();
+    assert_eq!(bridge.take_overs(), before + 2);
+    control_as(&host, PERSON, opened.browser, BrowserControl::Agent).unwrap();
+    assert_eq!(bridge.take_overs(), before + 2);
+
     // Returned, the agent closes it, and its record goes with the pane.
     let closed = close_as(&host, AGENT, opened.browser).unwrap();
     assert_eq!(closed.pane, opened.pane);

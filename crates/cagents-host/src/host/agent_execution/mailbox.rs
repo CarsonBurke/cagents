@@ -32,7 +32,9 @@ mod account_watch;
 mod compact;
 mod devices;
 pub(super) use compact::{compact, status as compaction_status};
-pub(in crate::host) use devices::{links_changed, reached as device_reached, relay_statuses};
+pub(in crate::host) use devices::{
+    elsewhere, links_changed, reached as device_reached, relay_statuses,
+};
 mod hook;
 pub(in crate::host) use hook::{Proof as TerminalHookProof, take as take_for_hook};
 pub(in crate::host) mod relay;
@@ -157,12 +159,14 @@ pub(in crate::host) fn recognizer(
 
 /// A managed message can wait for the agent to reopen under a different
 /// session ID. Record its evidence only once the dispatcher has that owner.
+/// `late` is what [`given_late`] says of the message.
 pub(super) fn deliver_run(
     host: &SharedHost,
     session: TerminalId,
     run: RunId,
     handle: &chat::runtime::Handle,
     text: String,
+    late: &str,
 ) -> Result<(), Rejection> {
     let seal = host.services().mailbox_seal();
     let frames = host.services().delivered_frames();
@@ -172,6 +176,7 @@ pub(super) fn deliver_run(
         let prompt = seal.unseal_run(&text).ok_or_else(|| {
             Rejection::Refused("The queued mailbox prompt could not be verified".into())
         })?;
+        let prompt = prompt.given_late(late);
         return deliver_recorded(Some(host), &frames, &seal, session, handle, run, prompt);
     }
     super::submit_work(Some(host), session, handle, || {
@@ -693,6 +698,39 @@ fn stays_unsaid(
     }
 }
 
+/// The message the run `request` asks for was made of, if it was made of one
+/// that is still kept.
+fn run_message(
+    registry: &crate::host::model::Registry,
+    request: &crate::agent_execution::Submit,
+) -> Result<Option<Message>, String> {
+    let id = request
+        .idempotency_key
+        .strip_prefix(crate::agent_execution::MESSAGE_RUN_KEY)
+        .and_then(|id| id.parse::<MessageId>().ok());
+    id.map_or(Ok(None), |id| registry.message(id))
+}
+
+/// What the message of the run `request` asks for, about to reach its
+/// provider at `now`, says of being late. It may have waited behind a long
+/// turn in which the agent read it.
+pub(super) fn given_late(
+    registry: &SharedRegistry,
+    request: &crate::agent_execution::Submit,
+    now: u64,
+) -> String {
+    let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+    match run_message(&registry, request) {
+        Ok(message) => message.map_or_else(String::new, |message| {
+            crate::agent_execution::mailbox::given_late(&message, now)
+        }),
+        Err(error) => {
+            tracing::warn!(%error, "cannot tell how late a message reaches its agent");
+            String::new()
+        }
+    }
+}
+
 /// Whether the run `request` asks for, about to reach the provider of
 /// `session`, is of a message of cagents' own that stays unsaid: the person
 /// can stop the conversation after the run was claimed.
@@ -702,18 +740,8 @@ pub(super) fn run_stays_unsaid(
     request: &crate::agent_execution::Submit,
     session: TerminalId,
 ) -> Result<bool, String> {
-    let Some(message) = request
-        .idempotency_key
-        .strip_prefix(crate::agent_execution::MESSAGE_RUN_KEY)
-        .and_then(|id| id.parse::<MessageId>().ok())
-    else {
-        return Ok(false);
-    };
     let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
-    if !registry
-        .message(message)?
-        .is_some_and(|message| message.from.is_cagents())
-    {
+    if !run_message(&registry, request)?.is_some_and(|message| message.from.is_cagents()) {
         return Ok(false);
     }
     Ok(crate::host::unfinished::is_halted(host, &registry, session)? != Some(false))
@@ -1154,6 +1182,20 @@ pub(super) fn owner_run_prompt(
         session: Some(session),
         title,
         device: None,
+    };
+    Some(seal.seal_owner_run(&from, body))
+}
+
+/// [`owner_run_prompt`] for a linked computer's session, of the peer lineage
+/// `linked`, named with its computer.
+pub(super) fn linked_run_prompt(host: &SharedHost, linked: Lineage, body: &str) -> Option<String> {
+    host.services().delivered_frames()?;
+    let seal = host.services().mailbox_seal()?;
+    let from = Party {
+        lineage: Some(linked),
+        session: None,
+        title: None,
+        device: Some(crate::host::device_trust::computer_of(host, linked)),
     };
     Some(seal.seal_owner_run(&from, body))
 }
@@ -2093,6 +2135,9 @@ impl Handle {
             let observed = {
                 let state = self.0.state.lock().unwrap_or_else(|p| p.into_inner());
                 if state.stopped {
+                    drop(state);
+                    // The next courier hands over again what is not settled.
+                    self.retry_claim_settlements(u64::MAX);
                     return;
                 }
                 // An edge from here on ends the wait after this pass.
@@ -2100,6 +2145,7 @@ impl Handle {
                 state.generation
             };
             let Some(host) = self.0.host.upgrade() else {
+                self.retry_claim_settlements(u64::MAX);
                 return;
             };
             let pass = crate::host::service::attempt("message delivery", || deliver(&host));

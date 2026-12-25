@@ -51,6 +51,8 @@ struct MaybeSent {
     /// to begin with it, or else every line put back. None where only its
     /// attachments were.
     lines: Vec<String>,
+    /// Whether attachments of the draft may be the message, or part of it.
+    files: bool,
     /// The draft it was last found in.
     revision: u64,
 }
@@ -99,6 +101,10 @@ pub(super) enum Standing {
     /// changed under it. The message stays for the reader to send again,
     /// which ends it, as taking the draft away does.
     SendAgain,
+    /// An attachment for the draft couldn't be saved while these others were
+    /// loading. Writing on doesn't bring it, nor do they; one started since
+    /// that lands ends it, as do a send and Dismiss.
+    Unattached(Vec<draft_input::InputId>),
     /// What this new chat starts with in place of the person's choices for
     /// new chats. Picking the agent, model or permissions for it ends what
     /// that settles, as does the choice being offered again.
@@ -120,7 +126,7 @@ impl Standing {
     /// together.
     fn rank(&self) -> u8 {
         match self {
-            Self::Unshared | Self::Held(_) | Self::SendAgain => 0,
+            Self::Unshared | Self::Held(_) | Self::SendAgain | Self::Unattached(_) => 0,
             Self::Replaced(_) => Self::REPLACED_RANK,
             Self::Unlisted { .. } => 2,
         }
@@ -387,17 +393,41 @@ impl Runtime {
         notes.dismissed.retain(|dismissed| dismissed != state);
     }
 
+    /// Attachment `landed` is in the draft. Started after another couldn't be
+    /// saved, it is the person's answer to that.
+    pub(super) fn end_unattached(&mut self, landed: draft_input::InputId) {
+        self.composer_notes.standing.retain(|(state, _)| {
+            !matches!(state, Standing::Unattached(loading) if !loading.contains(&landed))
+        });
+    }
+
     /// Says that the draft just put back here may have been sent already:
     /// what it begins with where it `leads`, or else some part of it.
     pub(super) fn note_may_have_arrived(&mut self, leads: bool) {
+        self.composer_notes.sent = None;
         let text = self.unsent_text();
+        let files = !self.unsent_attachments().is_empty();
+        self.note_returned_may_have_arrived(&text, files, leads);
+    }
+
+    /// The same of `text`, just put back ahead of what the draft held, and of
+    /// the `files` that came with it. What was already in doubt stays so.
+    pub(super) fn note_returned_may_have_arrived(&mut self, text: &str, files: bool, leads: bool) {
+        let held = self.may_have_arrived();
+        let held = self.composer_notes.sent.take().filter(|_| held);
         let lines = text.lines().map(str::trim).filter(|line| !line.is_empty());
-        let lines = lines
+        let mut lines: Vec<String> = lines
             .take(if leads { 1 } else { usize::MAX })
             .map(str::to_owned)
             .collect();
+        let mut files = lines.is_empty() || (files && !leads);
+        if let Some(held) = held {
+            lines.extend(held.lines);
+            files |= held.files;
+        }
         self.composer_notes.sent = Some(MaybeSent {
             lines,
+            files,
             revision: self.revision,
         });
     }
@@ -406,10 +436,10 @@ impl Runtime {
     /// already. Looking through sent prompts sets the draft aside, with that.
     pub(super) fn may_have_arrived(&self) -> bool {
         self.composer_notes.sent.as_ref().is_some_and(|sent| {
-            if sent.lines.is_empty() {
-                !self.unsent_attachments().is_empty()
-            } else if sent.revision == self.revision {
+            if sent.files && !self.unsent_attachments().is_empty() {
                 true
+            } else if sent.revision == self.revision {
+                !sent.lines.is_empty()
             } else {
                 let text = self.unsent_text();
                 sent.lines.iter().any(|line| {
@@ -565,6 +595,16 @@ impl Runtime {
         self.composer_notes.attempt = None;
     }
 
+    /// Puts away what answered an earlier send, such as a refused account
+    /// switch, once sending again is under way or no longer the way on.
+    pub(super) fn withdraw_send_answer(&mut self) {
+        self.error
+            .take_if(|error| chat::failure::answers_one_send(error));
+        self.composer_notes
+            .attempt
+            .take_if(|(note, _)| chat::failure::answers_one_send(note));
+    }
+
     /// Whether what a note about `cause` says is still so.
     fn lasts(&self, cause: Cause) -> bool {
         match cause {
@@ -579,7 +619,7 @@ impl Runtime {
     /// Whether `state` still holds of this pane.
     fn still(&self, state: &Standing) -> bool {
         match state {
-            Standing::Unshared => true,
+            Standing::Unshared | Standing::Unattached(_) => true,
             // Once they are on their way, they could be sent after all.
             Standing::Held(ids) => {
                 !self.followups_sending()

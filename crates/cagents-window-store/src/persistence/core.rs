@@ -35,6 +35,8 @@ use crate::{
 
 pub use crate::project_sessions::SavedSessionOwner;
 pub use crate::repository::{PendingOperation, PendingOperationStatus};
+#[cfg(feature = "ui")]
+pub(crate) use damaged::{is_damaged, replace_damaged};
 pub use project_owners::{add_saved_owners, read_project_session_owners};
 #[cfg(feature = "ui")]
 pub use pull_request_memory::{PullRequestMemoryStore, RememberedList};

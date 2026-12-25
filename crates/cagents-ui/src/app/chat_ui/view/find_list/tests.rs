@@ -314,7 +314,7 @@ fn rows_are_named_and_a_press_goes_to_one() {
     let size = iced::Size::new(900.0, 900.0);
     let (app, target, _handle) = searched(12);
     let runtime = app.chat_runtime(target).unwrap();
-    assert_eq!(runtime.find_count(), "1 of 24");
+    assert_eq!(runtime.find_count(), "message 1 of 24");
     let mut element = view_in(runtime, size);
     let (mut tree, node) = laid_out(&mut element, &renderer, size);
     let accessible = element

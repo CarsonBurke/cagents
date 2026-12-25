@@ -165,7 +165,10 @@ pub(super) fn move_pane(
     let moved = client.move_pane(pane, to).map_err(|error| match error {
         ControlError::UnsupportedVersion { .. } => AppError::new(
             "unsupported",
-            "The running background service is older than this command and can't make a channel in another project. Restart cagents to update it, or move the pane with `--to CHANNEL`",
+            format!(
+                "{} Or move the pane to an existing channel with `--to CHANNEL`.",
+                older_service("The running background service is older than this command and can't make a channel in another project.")
+            ),
         ),
         error => refusal(error),
     })?;
@@ -270,6 +273,9 @@ pub(super) fn execute_pane(
                 )
             })?;
             let mut client = context.connect(true)?;
+            let channel = channel
+                .map(|channel| channel_id(&mut client, channel))
+                .transpose()?;
             open_file(&mut client, &here, target, channel)
         }
     }
@@ -307,7 +313,7 @@ pub(super) fn arrange(
         .ok_or_else(|| {
             AppError::new(
                 "unsupported",
-                "The running background service is older than this command. Restart cagents to update it",
+                older_service("The running background service is older than this command."),
             )
         })?;
     let human = arranged_line(&arranged, kind, own, width);
@@ -384,7 +390,7 @@ pub(super) fn remove_agent_name(
         .ok_or_else(|| {
             AppError::new(
                 "unsupported",
-                "The running background service is older than this command. Restart cagents to update it",
+                older_service("The running background service is older than this command."),
             )
         })?;
     let (command, which) = match target {
@@ -600,7 +606,7 @@ fn versioned_refusal(error: ControlError) -> AppError {
     match error {
         ControlError::UnsupportedVersion { .. } => AppError::new(
             "unsupported",
-            "The running background service is older than this command. Restart cagents to update it",
+            older_service("The running background service is older than this command."),
         ),
         error => refusal(error),
     }
@@ -636,9 +642,8 @@ fn live_chat(client: &mut ControlClient, target: &str) -> Result<Option<Terminal
 /// with no other, such as one `cagents terminal spawn` started.
 fn live_terminal(client: &mut ControlClient, target: &str) -> Result<Option<TerminalId>, AppError> {
     let target = target.trim().to_ascii_lowercase();
-    // Only what can start an ID, and no shorter than a listing's handles, so
-    // a name or a stray letter finds nothing.
-    if target.len() < 4 || !target.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-') {
+    // Only what can start an ID, so a name or a stray letter finds nothing.
+    if !starts_an_id(&target) {
         return Ok(None);
     }
     let mut found = client
@@ -655,6 +660,104 @@ fn live_terminal(client: &mut ControlClient, target: &str) -> Result<Option<Term
         ));
     }
     Ok(terminal)
+}
+
+/// The terminal `handle` names. A whole ID is taken as it is; only the start
+/// of one is looked up.
+pub(super) fn terminal_id(
+    client: &mut ControlClient,
+    handle: Handle<TerminalId>,
+) -> Result<TerminalId, AppError> {
+    match handle {
+        Handle::Id(id) => Ok(id),
+        Handle::Named(target) => live_terminal(client, &target)?.ok_or_else(|| {
+            AppError::new(
+                "not_found",
+                format!(
+                    "No terminal's ID starts with {target:?}; `{} terminal list --all` lists them",
+                    super::format::program()
+                ),
+            )
+        }),
+    }
+}
+
+/// The channel `handle` names. A whole ID is taken as it is; anything else is
+/// looked up in the shared model.
+pub(super) fn channel_id(
+    client: &mut ControlClient,
+    handle: Handle<ChannelId>,
+) -> Result<ChannelId, AppError> {
+    let model = match &handle {
+        Handle::Id(_) => None,
+        Handle::Named(_) => Some(client.read_workspace_model().map_err(protocol_error)?),
+    };
+    channel_in(model.as_ref(), handle)
+}
+
+/// The channel `handle` names among those of `model`: the only one with that
+/// title, or else the only one whose ID starts so.
+pub(super) fn channel_in(
+    model: Option<&WorkspaceModel>,
+    handle: Handle<ChannelId>,
+) -> Result<ChannelId, AppError> {
+    let named = match handle {
+        Handle::Id(id) => return Ok(id),
+        Handle::Named(named) => named,
+    };
+    let channels = || model.into_iter().flat_map(|model| &model.channels);
+    let title = named.to_lowercase();
+    // Listings leave an automation's own channels out, so their titles can't
+    // be what the caller read.
+    let mut found: Vec<_> = channels()
+        .filter(|channel| {
+            !title.is_empty() && !channel.internal && channel.title.trim().to_lowercase() == title
+        })
+        .collect();
+    if found.is_empty() && starts_an_id(&title) {
+        found = channels()
+            .filter(|channel| channel.id.to_string().starts_with(&title))
+            .collect();
+    }
+    match found.as_slice() {
+        [channel] => Ok(channel.id),
+        [] => Err(AppError::new(
+            "not_found",
+            format!(
+                "No channel has the title {named:?} or an ID that starts so; `{} channel list` lists them",
+                super::format::program()
+            ),
+        )),
+        several => Err(AppError::new(
+            "ambiguous",
+            format!(
+                "{named:?} fits more than one channel; name one by its ID: {}",
+                several
+                    .iter()
+                    .map(|channel| format!(
+                        "{} {:?} in {}",
+                        channel.id,
+                        channel.title,
+                        super::format::location(&channel.repository, None)
+                    ))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        )),
+    }
+}
+
+/// The channel `--channel` scopes a listing or a resume to: the caller's own
+/// when it is given without one.
+pub(super) fn named_scope(channel: &str) -> Result<Option<ChannelId>, AppError> {
+    if channel.is_empty() {
+        return Ok(None);
+    }
+    let Ok(handle) = channel.parse::<Handle<ChannelId>>();
+    match handle {
+        Handle::Id(id) => Ok(Some(id)),
+        named => channel_id(&mut super::control_daemon_client()?, named).map(Some),
+    }
 }
 
 /// One line saying where a session that no saved pane showed now does.
@@ -857,7 +960,7 @@ mod tests {
             ])
             .unwrap();
             assert!(
-                matches!(cli.command, TopCommand::Channel { command: ChannelCommand::Move { target: Some(asked), to: Some(destination), new: None, project: None } } if asked == target && destination == to)
+                matches!(cli.command, TopCommand::Channel { command: ChannelCommand::Move { target: Some(asked), to: Some(destination), new: None, project: None } } if asked == target && destination == Handle::Id(to))
             );
             assert_eq!(find_pane(&model, &target).unwrap().1, &pane);
         }
@@ -1173,7 +1276,7 @@ mod tests {
         .unwrap();
         assert!(matches!(
             cli.command,
-            TopCommand::Channel { command: ChannelCommand::Rename { name: Some(name), channel: Some(id), clear: false, agent_name: false } } if name == "Release" && id == channel
+            TopCommand::Channel { command: ChannelCommand::Rename { name: Some(name), channel: Some(id), clear: false, agent_name: false } } if name == "Release" && id == Handle::Id(channel)
         ));
         assert!(parse(&["channel", "rename"]).is_err());
         // The person removes an agent's name only with a clear and a target.
@@ -1193,7 +1296,7 @@ mod tests {
         .unwrap();
         assert!(matches!(
             cli.command,
-            TopCommand::Channel { command: ChannelCommand::Rename { name: None, channel: Some(id), clear: true, agent_name: true } } if id == channel
+            TopCommand::Channel { command: ChannelCommand::Rename { name: None, channel: Some(id), clear: true, agent_name: true } } if id == Handle::Id(channel)
         ));
         assert!(parse(&["pane", "rename", "--agent-name", "--pane", "abc"]).is_err());
         assert!(parse(&["pane", "rename", "--clear", "--agent-name"]).is_err());
@@ -1819,7 +1922,7 @@ mod tests {
         let channel = ChannelId::new();
         assert_eq!(
             target(&["pane", "open", "a.rs:3", "--channel", &channel.to_string()]),
-            ("a.rs".into(), Some(3), Some(channel))
+            ("a.rs".into(), Some(3), Some(Handle::Id(channel)))
         );
         assert!(parse(&["pane", "open"]).is_err());
         assert!(parse(&["pane", "open", ""]).is_err());
@@ -1971,13 +2074,13 @@ mod tests {
         assert!(matches!(
             cli.command,
             TopCommand::Channel { command: ChannelCommand::Order { channel: None, before: Some(before), .. } }
-                if before == channel
+                if before == Handle::Id(channel)
         ));
         assert!(parse(&["channel", "order", &channel.to_string(), "--first"]).is_err());
         assert!(matches!(
             parse(&["channel", "order", "--channel", &channel.to_string(), "--first"]).unwrap().command,
             TopCommand::Channel { command: ChannelCommand::Order { channel: Some(named), first: true, .. } }
-                if named == channel
+                if named == Handle::Id(channel)
         ));
         assert!(matches!(
             parse(&["project", "order", "/work/a", "--first"])
@@ -2009,7 +2112,9 @@ mod tests {
         };
         assert_eq!(error.kind, "unsupported");
         assert!(
-            error.message.contains("Restart cagents"),
+            error
+                .message
+                .starts_with("The running background service is older than this command."),
             "{}",
             error.message
         );

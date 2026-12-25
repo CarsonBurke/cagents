@@ -763,16 +763,22 @@ fn discard_undo_offer<'a>(
     scope: PanelScope,
 ) -> Element<'a, SidebarAction> {
     let key = &source.key;
+    let (done, undoes) = if undo.conflict {
+        ("Resolved", "Undo resolving the conflict")
+    } else {
+        ("Discarded", "Undo discard")
+    };
     let said = match undo.paths.as_slice() {
+        [] if undo.conflict => "A file in conflict was replaced.".to_owned(),
         [] => "Some files were discarded.".to_owned(),
         [path] => format!(
-            "Discarded {}.",
+            "{done} {}.",
             path.as_path()
                 .file_name()
                 .unwrap_or(path.as_os_str())
                 .to_string_lossy()
         ),
-        paths => format!("Discarded {} files.", paths.len()),
+        paths => format!("{done} {} files.", paths.len()),
     };
     // Each offer has controls of its own, though they share their IDs, so the
     // keyboard doesn't go on to the offer behind this one.
@@ -785,7 +791,7 @@ fn discard_undo_offer<'a>(
         passing_control(
             crate::ui_controls::button::secondary("Undo")
                 .compact()
-                .name("Undo discard")
+                .name(undoes)
                 .id(discard_undo_id(scope, key))
                 .focus_stop(!modal_open)
                 .on_press_maybe(
@@ -1792,6 +1798,14 @@ fn files_section_parts<'a>(
             key: filter_key.clone(),
             query,
         });
+        if !state.files_query().is_empty() {
+            filter = filter.trailing_icon(crate::ui_controls::field::clear(
+                SidebarAction::FilesQueryChanged {
+                    key: key.clone(),
+                    query: String::new(),
+                },
+            ));
+        }
     }
     let folded = fold(state.files_query().trim());
     // File browsing is always a tree: the flat list exists only for
@@ -4659,22 +4673,28 @@ fn changes_footer<'a>(
         "{}+Enter",
         cagents::settings::ModifierNames::CURRENT.primary
     ));
-    let commit = crate::interaction::tooltip(
-        // Ticking Amend relabels Commit in place, as a rebase does.
-        crate::ui_controls::button::primary(if continuing {
-            "Continue rebase"
-        } else {
-            "Commit"
-        })
-        .instead("Amend commit", amending)
-        .instead(commit_all_label, commits_all)
-        .icon(Icon::Commit)
-        .name(commit_label.clone())
-        .description(format!("Shortcut: {commit_chord}"))
-        .id(scope.id(&chrome.commit_id, "panel.commit", key.worktree_id))
-        .on_press_maybe(can_commit.then_some(commit_action)),
-        crate::interaction::RichTip::new(commit_hint).shortcut(commit_chord),
-    );
+    // Ticking Amend relabels Commit in place, as a rebase does.
+    let commit = crate::ui_controls::button::primary(if continuing {
+        "Continue rebase"
+    } else {
+        "Commit"
+    })
+    .instead("Amend commit", amending)
+    .instead(commit_all_label, commits_all)
+    .icon(Icon::Commit)
+    .name(commit_label.clone())
+    .id(scope.id(&chrome.commit_id, "panel.commit", key.worktree_id))
+    .on_press_maybe(can_commit.then_some(commit_action));
+    // Greyed out, it says what it waits for, except beneath a dialog, which
+    // greys out everything.
+    let commit = if can_commit || modal_open {
+        crate::interaction::tooltip(
+            commit,
+            crate::interaction::RichTip::new(commit_hint).shortcut(commit_chord),
+        )
+    } else {
+        crate::interaction::disabled_tooltip(commit, commit_hint)
+    };
 
     if has_subject {
         column = column.push(commit_input);

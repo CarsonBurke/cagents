@@ -58,7 +58,9 @@ impl InspectorSources {
         Some((entry.model, needs_reload))
     }
 
-    pub(super) fn store_demoted(&mut self, key: ActiveWorktreeKey, model: SourceControlModel) {
+    pub(super) fn store_demoted(&mut self, key: ActiveWorktreeKey, mut model: SourceControlModel) {
+        // The panel's next binding refuses the page this one waits for.
+        model.abandon_history_page();
         if let Some(existing) = self.entries.remove(&key)
             && let Some(cancel) = existing.cancel
         {
@@ -192,6 +194,7 @@ impl Cagents {
                 ]));
             }
             Err(error) => {
+                crate::ui_trace::forget("changes shown");
                 self.replace_source_control(SourceControlModel::failed(key, error));
                 self.cancel_branch_changes();
                 // A device that could not be read once is tried again later.
@@ -207,6 +210,7 @@ impl Cagents {
         };
         self.apply_worktree_status(&key, &snapshot.status);
         self.replace_source_control(model);
+        crate::ui_trace::arrived("changes shown");
         // A worktree's first read decides which Git view it opens on.
         if let Some(source) = self.sidebar_model.source_control.as_ref() {
             self.sidebar_state.settle_changes_tab(source);
@@ -503,6 +507,7 @@ impl Cagents {
             | MutationKind::Unstage
             | MutationKind::Discard
             | MutationKind::RestoreDiscarded
+            | MutationKind::ResolveConflict
             | MutationKind::Abort
             | MutationKind::Continue
             | MutationKind::Skip
@@ -1718,6 +1723,54 @@ mod tests {
         assert!(app.refresh_ui.source_cancel.is_none());
     }
 
+    /// The base branch shows its history in place of the Branch view it isn't
+    /// offered. An open inspector loads that as it does a chosen History,
+    /// rather than saying nobody has.
+    #[test]
+    fn a_clean_base_branch_loads_the_history_it_shows() {
+        use super::super::context_sections::{Section, WorkspaceView};
+
+        let mut app = super::super::tests::context_inspector_test_app(true);
+        let card = app.workspace.focused().expect("fixture has a focused card");
+        app.sidebar_model = sidebar::test_support::panel_model();
+        app.sidebar_state = sidebar::test_support::panel_state(&app.sidebar_model);
+        app.context_sections.workspace_view = WorkspaceView::SourceControl;
+        app.context_sections.set_open(Section::Workspace, true);
+        drop(app.rebind_source_control());
+        let key = app.sidebar_state.active_worktree().cloned().expect("bound");
+        app.cancel_source_read();
+        let clean = |branch| {
+            let mut snapshot = snapshot();
+            snapshot.status.entries.clear();
+            let mut source = SourceControlModel::ready(key.clone(), &snapshot);
+            source.head_oid = Some("1".repeat(40).into());
+            source.branch_changes = branch;
+            source
+        };
+        app.sidebar_state.apply(&SidebarAction::SetChangesTab {
+            key: key.clone(),
+            tab: sidebar::ChangesTab::Branch,
+        });
+        app.sidebar_model.source_control = Some(clean(sidebar::BranchChanges::OnBase));
+        drop(app.rebind_source_control());
+        assert!(
+            !source(&app).history_requested(),
+            "nothing is loaded for a closed inspector"
+        );
+
+        drop(app.update(Message::TogglePaneInspector(card)));
+        app.settle_pane_inspectors();
+        drop(app.rebind_source_control());
+        assert!(source(&app).history_requested());
+
+        // A Branch view with something to say stays, and loads no history.
+        app.sidebar_model.source_control = Some(clean(sidebar::BranchChanges::Unavailable(
+            "Waiting for a branch read",
+        )));
+        drop(app.rebind_source_control());
+        assert!(!source(&app).history_requested());
+    }
+
     /// An unchanged answer stands as is for Changes. For Files it rebuilds
     /// from the kept snapshot with the ignored listing cleared, because the
     /// worker lists ignored folders again and the digest never covered
@@ -1801,6 +1854,31 @@ mod tests {
         sources.entries.get_mut(&key_b).unwrap().dirty = true;
         let (_, needs_reload) = sources.take_model(&key_b).expect("promoted");
         assert!(needs_reload);
+    }
+
+    /// The page a demoted model waits for is refused when it arrives, so the
+    /// inspector still showing it has to be free to ask again.
+    #[test]
+    fn demoting_a_model_forgets_the_history_page_it_waits_for() {
+        let mut sources = InspectorSources::default();
+        let key = ActiveWorktreeKey {
+            project_id: ProjectId::new(),
+            worktree_id: crate::model::WorktreeId::new(),
+            canonical_path: PathBuf::from("/repo/wt"),
+        };
+        let mut first = SourceControlModel::ready(key.clone(), &snapshot());
+        first.mark_history_requested();
+        sources.store_demoted(key.clone(), first);
+        let model = &sources.entries[&key].model;
+        assert!(!model.history_loading && !model.history_requested());
+
+        // A later page is asked for again by its button, not by itself.
+        let mut later = SourceControlModel::ready(key.clone(), &snapshot());
+        later.append_history(&[]);
+        later.mark_history_requested();
+        sources.store_demoted(key.clone(), later);
+        let model = &sources.entries[&key].model;
+        assert!(!model.history_loading && model.history_requested());
     }
 
     #[test]

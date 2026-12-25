@@ -472,6 +472,7 @@ impl Cagents {
 
     /// Lists `card` among the panes Reopen closed pane brings back.
     fn log_closed_pane(&mut self, card: CardState, destination: Option<WorkspaceDestination>) {
+        self.put_away.note_closed(card.id);
         self.recently_closed.push((card, destination));
         if self.recently_closed.len() > 32 {
             self.recently_closed.remove(0);
@@ -917,15 +918,30 @@ impl Cagents {
             || self.terminal_close_state.completed_release == Some(card)
     }
 
+    /// The daemon has been asked to close some terminal and hasn't said how
+    /// that went, whether or not a dialog shows it. An update that took the
+    /// window now would find the terminal gone and its pane still saved.
+    pub(super) fn terminal_closing_in_background(&self) -> bool {
+        self.terminal_close_state
+            .intent
+            .as_ref()
+            .is_some_and(|intent| intent.pending)
+            || self.terminal_close_state.completed_release.is_some()
+    }
+
     /// Closes a fenced pane, whatever its kind, or a kept copy of a draft,
     /// like any other pane - it leaves the shared view and can be reopened
     /// from recently closed - but asks nothing of its agent. Its saved
     /// session is unconfirmed or held only as saved draft data.
     pub(super) fn close_fenced_card(&mut self, card: CardId) -> Option<Task<Message>> {
-        if !self.shared_views.quarantined.contains(&card) && !self.is_retained_chat_copy(card) {
-            return None;
-        }
-        Some(self.request_card_removal(card))
+        self.close_only_removes_pane(card)
+            .then(|| self.request_card_removal(card))
+    }
+
+    /// Whether closing `card` leaves its agent as it is, as a fenced pane or
+    /// a kept copy of a draft does.
+    pub(super) fn close_only_removes_pane(&self, card: CardId) -> bool {
+        self.shared_views.quarantined.contains(&card) || self.is_retained_chat_copy(card)
     }
 
     pub(super) fn begin_card_close(&mut self, card: CardId) -> Task<Message> {
@@ -999,9 +1015,12 @@ impl Cagents {
     }
 
     /// Whether [`Self::tidy_ended_terminal`] would leave `card` for now, as
-    /// another pane is closing.
+    /// another pane is closing or an update is taking the window, which a
+    /// close started now would stop.
     pub(super) fn tidying_waits(&self, card: CardId) -> bool {
-        self.chat_close_dialog_visible() || self.another_close_under_way(card)
+        self.window_exit.update_prepared
+            || self.chat_close_dialog_visible()
+            || self.another_close_under_way(card)
     }
 
     /// Settles [`Self::tidy_ended_terminal`] with the daemon's answer.
@@ -1102,9 +1121,7 @@ impl Cagents {
             };
         }
         self.persist();
-        if kept {
-            self.report_kept_chat_work();
-        }
+        self.report_kept_chat_work(&[(card, kept)]);
         Task::batch([emptied, self.sync_chrome()])
     }
 
@@ -1712,14 +1729,13 @@ impl Cagents {
         // does once its conversation has reopened.
         let kept = self.keep_unsent_on_close(id);
         if let Some(card) = closed_descriptor.filter(|card| {
-            (!replacing || kept)
+            (!replacing || kept != super::chat_ui::KeptWork::Nothing)
                 && !self.terminal_close_state.proven_gone_cards.remove(&id)
                 && !self.reopen_superseded(id)
-                // Reopened, an install would download and run its script again.
+                // Reopened, an install or a clone would run again, unasked.
                 && !matches!(
                     &card.kind,
-                    CardKind::Terminal(session)
-                        if crate::account::install::installs(&session.launch).is_some()
+                    CardKind::Terminal(session) if runs_errand(&session.launch)
                 )
                 && self.conversation_open_elsewhere(card).is_none()
         }) {
@@ -1742,9 +1758,7 @@ impl Cagents {
         // keeps after all comes back as one that hasn't been closed, so
         // Close works on it again and it shows its ended shell (#3266).
         self.chat_discard(id);
-        if kept {
-            self.report_kept_chat_work();
-        }
+        self.report_kept_chat_work(&[(id, kept)]);
         // A draft still waiting out its debounce is the last thing
         // typed into the pane; closing it is not discarding it.
         let settings = if matches!(self.cards.get(&id), Some(CardRuntime::Settings)) {
@@ -1852,9 +1866,8 @@ impl Cagents {
             let _ = self.workspace.focus(card);
         }
         match card {
-            Some(card) => self.focus_pane_keyboard(card),
-            None => iced::widget::operation::focus(widget::Id::new(TOOLBAR_FOCUS_ID))
-                .map(cosmic::Action::App),
+            Some(card) if !self.modal_is_open() => self.focus_pane_keyboard(card),
+            _ => self.focus_after_dialog(),
         }
         .chain(self.next_queued_card_close())
     }
@@ -2414,7 +2427,12 @@ fn format_unconfirmed_exited_detail(
         return "This terminal's shell exited, but Cagents couldn't confirm that its background processes ended, so it won't stop them. Try closing again, or close the pane anyway to leave them running.".to_owned();
     }
     let mut lines = vec![
-        "This terminal's shell exited, but Cagents can't prove these processes belong to it, so it won't stop them:".to_owned(),
+        if processes.iter().all(|process| process.proved) {
+            "This terminal's shell ended, but these processes run as another user, so Cagents can't stop them:"
+        } else {
+            "This terminal's shell exited, but Cagents can't prove these processes belong to it, so it won't stop them:"
+        }
+        .to_owned(),
     ];
     for process in processes.iter().take(LISTED_PROCESSES) {
         let name = if process.name.is_empty() {
