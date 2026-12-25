@@ -2245,6 +2245,30 @@ fn quick_open_keyboard_selection_stays_visible_and_queries_reset_scroll() {
     assert_eq!(dialog_scroll_step(&app, &mut tree, id, query), 0.0);
 }
 
+/// Ctrl+F finds a setting on a layout of another script as well.
+#[test]
+fn ctrl_f_focuses_the_settings_search_on_a_cyrillic_layout() {
+    let mut app = editor();
+    app.settings_open = true;
+    let key = keyboard::Key::Character("а".into());
+    let find = app.update(Message::Key(
+        keyboard::Event::KeyPressed {
+            key: key.clone(),
+            modified_key: key,
+            physical_key: keyboard::key::Physical::Code(keyboard::key::Code::KeyF),
+            location: keyboard::Location::Standard,
+            modifiers: keyboard::Modifiers::CTRL,
+            text: None,
+            repeat: false,
+        },
+        false,
+    ));
+    assert!(focuses(
+        find,
+        &cagents_ui_kit::settings_widgets::search_id()
+    ));
+}
+
 #[test]
 fn editor_settings_navigation_reveals_the_content_start() {
     use iced::advanced::widget::Tree;
