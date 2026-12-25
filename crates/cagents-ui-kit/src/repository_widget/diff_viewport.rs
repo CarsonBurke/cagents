@@ -1083,7 +1083,12 @@ impl RepositoryRuntime {
             return;
         }
         let line = left.find(&model.after);
-        let Some(row) = model.row_at_new_line(mode, line) else {
+        let found = if left.deleted {
+            model.row_at_new_line(mode, line)
+        } else {
+            model.exact_row_at_new_line(mode, line)
+        };
+        let Some(row) = found else {
             return;
         };
         // Deleted rows shown above the line start at their top.
@@ -1848,6 +1853,7 @@ impl LeftLine {
             rows: model.rows_digest,
             line,
             lines,
+            deleted: diff_row_lines(model, mode, row).1.is_none(),
             folded,
         })
     }

@@ -3203,6 +3203,8 @@ struct LeftLine {
     line: u32,
     /// Digests of that line and those after it, zero for a blank one.
     lines: [u64; 8],
+    /// Whether the row at the top was a deleted one shown above that line.
+    deleted: bool,
     /// Whether a fold hid it.
     folded: bool,
 }
