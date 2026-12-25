@@ -969,6 +969,18 @@ pub(super) fn apply_with_chat_source(
                 {
                     continue;
                 }
+                // It stays with the window that has it. The channel's other
+                // panes don't wait for it.
+                if let Some(serving) = serving
+                    && !view.panes.iter().any(|existing| existing.id == pane.id)
+                    && foreign_proof::unvouched_chat(transaction, pane, serving)?
+                {
+                    tracing::warn!(
+                        pane = %pane.id,
+                        "left a chat out of its view: it has another daemon's proof"
+                    );
+                    continue;
+                }
                 let inserted = view.apply(&Change::Insert {
                     pane: pane.clone(),
                     before: None,
@@ -1212,23 +1224,15 @@ pub(super) fn apply_with_chat_source(
     if changed && let Some(serving) = serving {
         // Check the resulting view so ignored writes and edits to an existing
         // foreign pane's presentation still follow the normal store rules.
-        // A new pane can show an open agent's conversation just as the agent
-        // records it, under an earlier daemon's proof until it is reopened.
-        // Reopening it then moves that pane along.
         for pane in &view.panes {
-            if let crate::model::CardKind::Chat(chat) = &pane.kind
-                && let Some(proof) = chat.proof.as_ref()
-                && proof != serving
-                && !stored.panes.iter().any(|prior| {
-                    prior.id == pane.id
-                        && matches!(&prior.kind,
-                        crate::model::CardKind::Chat(old)
-                            if old.id == chat.id && old.proof.as_ref() == Some(proof))
-                })
-                && (stored.panes.iter().any(|prior| prior.id == pane.id)
-                    || !pane_agent(transaction, pane)?
-                        .is_some_and(|agent| current_agent_process(&agent, pane)))
-            {
+            let refused = match stored.panes.iter().find(|prior| prior.id == pane.id) {
+                None => foreign_proof::unvouched_chat(transaction, pane, serving)?,
+                Some(prior) => matches!(&pane.kind, crate::model::CardKind::Chat(chat)
+                    if chat.proof.as_ref().is_some_and(|proof| proof != serving)
+                        && !matches!(&prior.kind, crate::model::CardKind::Chat(old)
+                            if old.id == chat.id && old.proof == chat.proof)),
+            };
+            if refused {
                 return Err(EditError::ForeignChatProof);
             }
         }

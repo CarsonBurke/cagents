@@ -76,12 +76,13 @@ impl Registry {
     }
 }
 
-/// `pane`, new to the store, showing the conversation its agent goes on in
-/// now, and the session it named, when the pane names a session of an earlier
+/// `pane`, new to the store, showing the conversation its agent last went on
+/// in, and the session it named, when the pane names a session of an earlier
 /// daemon that the agent has moved on from. A window can still hold that
 /// session: an agent that was cut off is reopened without one. Only the one
-/// open agent of that lineage counts, in the session its record holds under
-/// the proof of the `serving` daemon.
+/// open agent of that lineage counts, in exactly the session its record holds.
+/// That can be an earlier daemon's too: the agent went on under it and has had
+/// nothing to do since the `serving` one replaced it.
 pub(super) fn reopened_agent_pane(
     db: &Connection,
     pane: &crate::workspace_model::views::Pane,
@@ -109,8 +110,7 @@ pub(super) fn reopened_agent_pane(
     let Some(HostedSession::Chat(current)) = agent.session else {
         return Ok(None);
     };
-    if current.proof.as_ref() != Some(serving)
-        || !shows_resumed(named, &current)
+    if !shows_resumed(named, &current)
         || (current.id != named.id
             && !Registry::predecessors_in(db, current.id)?.contains(&named.id))
     {
@@ -124,6 +124,22 @@ pub(super) fn reopened_agent_pane(
         },
         previous,
     )))
+}
+
+/// Whether `pane`, new to the store, shows a chat under the proof of a daemon
+/// other than the `serving` one, and not as an open agent's record holds it.
+/// The agent's own process may be shown before it is reopened, which then
+/// moves the pane along.
+pub(super) fn unvouched_chat(
+    db: &Connection,
+    pane: &crate::workspace_model::views::Pane,
+    serving: &HostSessionProof,
+) -> Result<bool, String> {
+    let CardKind::Chat(chat) = &pane.kind else {
+        return Ok(false);
+    };
+    Ok(chat.proof.as_ref().is_some_and(|proof| proof != serving)
+        && !pane_agent(db, pane)?.is_some_and(|agent| current_agent_process(&agent, pane)))
 }
 
 /// Whether `pane` shows the chat `live` is, under the proof of a daemon that
