@@ -161,10 +161,7 @@ impl Tab {
     fn return_to(&mut self, place: &Location) -> Result<Task<Message>, RevealRefusal> {
         let id = self.id;
         if let Some(scroll) = place.preview {
-            if self.runtime.line_count().is_none() {
-                return Err(RevealRefusal::NotInBuffer);
-            }
-            return Ok(repository_task(self.runtime.preview_at(id, scroll)));
+            return Ok(repository_task(self.runtime.return_to_preview(id, scroll)?));
         }
         let editor = place.editor.ok_or(RevealRefusal::NotInBuffer)?;
         let task = repository_task(self.runtime.return_to_editor(id, editor)?);

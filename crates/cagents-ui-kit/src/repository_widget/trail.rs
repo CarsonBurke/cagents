@@ -377,19 +377,34 @@ impl RepositoryRuntime {
             return Err(RevealRefusal::NotInBuffer);
         };
         if let Some(scroll) = preview {
-            if !matches!(self.document, DocumentState::Editable(_)) {
-                return Err(RevealRefusal::NotInBuffer);
-            }
-            if self.current_disk_comparison().is_some() {
-                return Err(RevealRefusal::Busy);
-            }
-            self.capture_native_viewport();
-            return Ok(Task::batch([
-                self.preview_at(card, *scroll),
-                iced::widget::operation::focus(preview_focus_id(card)),
-            ]));
+            return self.return_to_preview(card, *scroll);
         }
         self.return_to_editor(card, editor.ok_or(RevealRefusal::NotInBuffer)?)
+    }
+
+    /// Shows the open buffer's Markdown preview `scroll` pixels down, keeping
+    /// where the buffer itself was scrolled to.
+    pub fn return_to_preview(
+        &mut self,
+        card: CardId,
+        scroll: f32,
+    ) -> Result<Task<RepositoryAction>, RevealRefusal> {
+        let DocumentState::Editable(document) = &mut self.document else {
+            return Err(RevealRefusal::NotInBuffer);
+        };
+        // Its language may have been changed to one without a preview.
+        document.sync_language();
+        if !document.markdown {
+            return Err(RevealRefusal::NotInBuffer);
+        }
+        if self.current_disk_comparison().is_some() {
+            return Err(RevealRefusal::Busy);
+        }
+        self.capture_native_viewport();
+        Ok(Task::batch([
+            self.preview_at(card, scroll),
+            iced::widget::operation::focus(preview_focus_id(card)),
+        ]))
     }
 
     /// Puts the caret and view of the open buffer back where `editor` has

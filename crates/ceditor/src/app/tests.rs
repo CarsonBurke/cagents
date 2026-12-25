@@ -1815,6 +1815,24 @@ fn go_to(app: &mut Editor, line: usize) {
     assert!(app.quick_open.is_none());
 }
 
+fn show_preview(app: &mut Editor, id: CardId, preview: bool) {
+    drop(
+        app.update(Message::Repository(RepositoryAction::ApplyMarkdownMode {
+            card: id,
+            preview,
+        })),
+    );
+}
+
+/// Follows a link in the preview.
+fn follow(app: &mut Editor, id: CardId, uri: &str) {
+    let task = app.update(Message::Repository(RepositoryAction::MarkdownLink {
+        card: id,
+        uri: uri.into(),
+    }));
+    run_tasks(app, task);
+}
+
 /// Steps through the history, and answers with the file and line it led to.
 fn step(app: &mut Editor, direction: Direction) -> (String, usize) {
     let task = app.update(Message::Navigate(direction));
@@ -1905,12 +1923,7 @@ fn back_and_forward_pass_each_jump_across_files_and_tabs() {
 #[test]
 fn back_returns_to_the_preview_a_line_was_gone_to_from() {
     let (_directory, _root, mut app, id) = navigable("notes.md");
-    drop(
-        app.update(Message::Repository(RepositoryAction::ApplyMarkdownMode {
-            card: id,
-            preview: true,
-        })),
-    );
+    show_preview(&mut app, id, true);
     let previewed = |app: &Editor| app.tab(id).unwrap().runtime.preview_surface_visible();
     assert!(previewed(&app));
     go_to(&mut app, 3);
@@ -1920,6 +1933,69 @@ fn back_returns_to_the_preview_a_line_was_gone_to_from() {
     drop(app.update(Message::Navigate(Direction::Forward)));
     assert!(!previewed(&app));
     assert_eq!(caret(&app, id), Some((3, 1)));
+}
+
+/// A comparison with the disk covers the buffer and its preview, so Back
+/// waits for it instead of being used up behind it.
+#[test]
+fn back_to_a_preview_waits_for_a_comparison_with_the_disk() {
+    let (_directory, root, mut app, id) = navigable("notes.md");
+    let previewed = |app: &Editor| app.tab(id).unwrap().runtime.preview_surface_visible();
+    show_preview(&mut app, id, true);
+    go_to(&mut app, 3);
+    paste(&mut app, id, "typed ");
+    std::fs::write(root.join("notes.md"), "written by an agent\n").unwrap();
+    for action in [
+        RepositoryAction::RetryDocumentWatch { card: id },
+        RepositoryAction::CompareWithDisk { card: id },
+    ] {
+        let task = app.update(Message::Repository(action));
+        run_tasks(&mut app, task);
+    }
+    drop(app.update(Message::Navigate(Direction::Back)));
+    drop(
+        app.update(Message::Repository(RepositoryAction::CompareWithDisk {
+            card: id,
+        })),
+    );
+    assert!(!previewed(&app));
+    assert_eq!(caret(&app, id), Some((3, 7)));
+    drop(app.update(Message::Navigate(Direction::Back)));
+    assert!(previewed(&app));
+}
+
+#[test]
+fn back_to_a_preview_keeps_where_the_text_was_scrolled_to() {
+    let (_directory, _root, mut app, id) = navigable("notes.md");
+    let scrolled = |app: &Editor| {
+        let navigation = app.tab(id).unwrap().runtime.navigation().unwrap();
+        navigation.editor.unwrap().scroll_line
+    };
+    show_preview(&mut app, id, true);
+    follow(&mut app, id, "#L4");
+    assert_eq!(caret(&app, id), Some((4, 1)));
+    assert_eq!(scrolled(&app), 3);
+    drop(app.update(Message::Navigate(Direction::Back)));
+    assert!(app.tab(id).unwrap().runtime.preview_surface_visible());
+    show_preview(&mut app, id, false);
+    assert_eq!(caret(&app, id), Some((4, 1)));
+    assert_eq!(scrolled(&app), 3);
+}
+
+/// A file no longer shown as Markdown has no preview to return to.
+#[test]
+fn back_passes_over_a_preview_the_file_no_longer_has() {
+    let (_directory, root) = plain_folder();
+    // Markdown by its content, until the reader says otherwise.
+    std::fs::write(root.join("plan"), "## Plan\n\n- **ship** it\n- **rest**\n").unwrap();
+    let mut app = editor();
+    let id = open_real_folder(&mut app, &root, Some("plan"));
+    go_to(&mut app, 4);
+    show_preview(&mut app, id, true);
+    assert!(app.tab(id).unwrap().runtime.preview_surface_visible());
+    go_to(&mut app, 3);
+    choose_language(&mut app, id, Some(DocumentLanguage::PlainText));
+    assert_eq!(step(&mut app, Direction::Back), ("plan".into(), 1));
 }
 
 #[test]
