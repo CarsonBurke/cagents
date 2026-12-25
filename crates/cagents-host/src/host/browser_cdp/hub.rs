@@ -25,9 +25,10 @@
 //! which Chromium would apply to the person's profile, is sent as its
 //! pages' setting instead.
 //!
-//! Nothing here does I/O: the relays' and agents' links are queues their
-//! threads drain, and opening or closing a pane is [`Work`] the caller runs
-//! outside the hub's lock.
+//! Nothing does I/O under the hub's lock: the relays' and agents' links are
+//! queues their threads drain, opening or closing a pane is [`Work`] the caller
+//! runs once the lock is released, and [`path_fault`] looks at the paths a
+//! command names before it is taken.
 
 use std::{
     collections::{HashMap, HashSet, VecDeque},
