@@ -466,6 +466,60 @@ pub struct LspLocation {
     pub coordinates: LspCoordinates,
 }
 
+/// The edits a server asks for in one file, each addressed against the file
+/// as it was when the server answered.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LspFileEdits {
+    /// Inside the requesting worktree.
+    pub path: PathBuf,
+    pub edits: Vec<LspTextEdit>,
+    /// `Scalar` in the document the request was about, whose text is known
+    /// here, and `Utf16` in every other file.
+    pub coordinates: LspCoordinates,
+}
+
+/// Edits that belong together, across the files of a worktree: applied in
+/// part they would leave code that doesn't build.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LspWorkspaceEdit {
+    pub files: Vec<LspFileEdits>,
+}
+
+/// A file as it was read, to show a server that has no document for it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LspFileText {
+    pub path: PathBuf,
+    pub text: Arc<str>,
+}
+
+/// Something a server offers to do about a piece of text, such as adding a
+/// missing import.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LspCodeAction {
+    pub title: String,
+    /// The offer as the server made it, which is what it resolves into edits.
+    pub(super) action: Arc<lsp_types::CodeAction>,
+}
+
+impl LspCodeAction {
+    /// This offer among `offers`, made for the same text at another time.
+    /// Servers give offers no identity, so one that reads like another in
+    /// all it says of itself can't be told from it.
+    pub fn again_in<'a>(&self, offers: &'a [Self]) -> Result<&'a Self, LspError> {
+        let mut same = offers.iter().filter(|offer| {
+            offer.title == self.title
+                && offer.action.kind == self.action.kind
+                && offer.action.is_preferred == self.action.is_preferred
+                && offer.action.diagnostics == self.action.diagnostics
+        });
+        match (same.next(), same.next()) {
+            (Some(offer), None) => Ok(offer),
+            (Some(_), Some(_)) => Err(LspError::AmbiguousFix),
+            (None, _) => Err(LspError::NothingToChange),
+        }
+    }
+}
+
 /// Server progress report, forwarded for a status line.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LspProgress {
@@ -560,6 +614,19 @@ pub enum LspEvent {
         doc: LspDocumentId,
         edits: Vec<LspTextEdit>,
     },
+    /// What the server offers to do, best first. Every one can be asked for
+    /// its edits.
+    CodeActions {
+        request: LspRequestId,
+        doc: LspDocumentId,
+        items: Vec<LspCodeAction>,
+    },
+    /// The edits a rename or an offered action makes, never empty.
+    WorkspaceEdit {
+        request: LspRequestId,
+        doc: LspDocumentId,
+        edit: LspWorkspaceEdit,
+    },
     Status {
         doc: LspDocumentId,
         status: LspStatus,
@@ -605,6 +672,8 @@ impl LspEvent {
             | Self::Hover { doc, .. }
             | Self::Locations { doc, .. }
             | Self::Formatting { doc, .. }
+            | Self::CodeActions { doc, .. }
+            | Self::WorkspaceEdit { doc, .. }
             | Self::Status { doc, .. }
             | Self::Progress { doc, .. }
             | Self::ServerMessage { doc, .. }
@@ -645,6 +714,20 @@ pub enum LspError {
     Protocol(String),
     #[error("the language server doesn't offer this")]
     Unsupported,
+    #[error("the language server found nothing to change")]
+    NothingToChange,
+    #[error("it would also change {0}, which is outside this folder")]
+    OutsideWorktree(String),
+    #[error("it would also create, rename or delete files")]
+    FileOperations,
+    #[error("the language server offers this more than once, and it isn't clear which was chosen")]
+    AmbiguousFix,
+    #[error(
+        "another pane has {0} open with different text. Save or reload it there, then try again"
+    )]
+    OpenElsewhere(String),
+    #[error("it reaches more text than the language server can be shown at once")]
+    TooMuchText,
     #[error("superseded by a newer request")]
     Cancelled,
     /// The server dropped the request because the document changed while it
