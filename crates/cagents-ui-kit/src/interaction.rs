@@ -1360,11 +1360,13 @@ thread_local! {
     /// Whether the last key pressed has closed or answered something: see
     /// [`spend_answer_key`].
     static ANSWER_KEY_SPENT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Whether the last key pressed is one that rests: see
+    /// [`answer_key_pressed_again`].
+    static ANSWER_KEY_AGAIN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// What does nothing for now: see [`rest_answer_key`].
     static ANSWER_KEY_RESTS: std::cell::Cell<Option<AnswerKeyRest>> =
         const { std::cell::Cell::new(None) };
     /// [`SECOND_PRESS`], which a test may lengthen.
-    #[cfg(any(test, feature = "test-support"))]
     static MENU_SECOND_PRESS: std::cell::Cell<Duration> =
         const { std::cell::Cell::new(SECOND_PRESS) };
     /// The keys held down whose presses a menu took: see [`follows_menu_key`].
@@ -1382,6 +1384,16 @@ struct AnswerKeyRest {
     /// The key pressed again, or else Enter and Escape both.
     key: Option<AnswerKey>,
     until: Instant,
+}
+
+impl AnswerKeyRest {
+    /// Whether a press of `key`, held down if `repeat`, does nothing. A Space
+    /// does nothing only where one was pressed before it: else it is typing.
+    fn rests(&self, key: AnswerKey, repeat: bool) -> bool {
+        self.key
+            .map_or(key != AnswerKey::Space, |resting| resting == key)
+            && (repeat || Instant::now() < self.until)
+    }
 }
 
 /// A key that answers or closes what has the keyboard. Pressed twice, it
@@ -1419,14 +1431,21 @@ fn note_answer_key(event: &Event) {
         | Event::A11y(..) => {
             ANSWER_KEY_LAST.set(None);
             ANSWER_KEY_SPENT.set(false);
+            ANSWER_KEY_AGAIN.set(false);
             ANSWER_KEY_RESTS.set(None);
         }
         Event::Keyboard(key @ keyboard::Event::KeyPressed { .. }) if !is_modifier_press(event) => {
-            ANSWER_KEY_LAST.set(AnswerKey::pressed(key).map(|key| (key, Instant::now())));
-            if !matches!(key, keyboard::Event::KeyPressed { repeat: true, .. }) {
+            let repeat = matches!(key, keyboard::Event::KeyPressed { repeat: true, .. });
+            let pressed = AnswerKey::pressed(key);
+            ANSWER_KEY_LAST.set(pressed.map(|key| (key, Instant::now())));
+            if !repeat {
                 ANSWER_KEY_SPENT.set(false);
             }
-            if !answer_key_rests(key) {
+            let again = pressed
+                .zip(ANSWER_KEY_RESTS.get())
+                .is_some_and(|(key, rest)| rest.rests(key, repeat));
+            ANSWER_KEY_AGAIN.set(again);
+            if !again {
                 ANSWER_KEY_RESTS.set(None);
             }
         }
@@ -1464,6 +1483,13 @@ pub fn answer_key_spent() -> bool {
     ANSWER_KEY_SPENT.get()
 }
 
+/// Whether the key being pressed is one that [`rest_answer_key`] has do
+/// nothing: the one that closed something, pressed again. Unlike
+/// [`answer_key_rests`], it speaks of a Space too, for what Space presses.
+pub fn answer_key_pressed_again() -> bool {
+    ANSWER_KEY_AGAIN.get()
+}
+
 /// Makes the last press `age` older, as time does or a window that hangs.
 #[cfg(any(test, feature = "test-support"))]
 pub fn age_answer_key_for_test(age: Duration) {
@@ -1498,11 +1524,10 @@ pub fn answer_key_rests(event: &cosmic::iced::keyboard::Event) -> bool {
     let Some(key) = AnswerKey::pressed(event).filter(|key| *key != AnswerKey::Space) else {
         return false;
     };
-    ANSWER_KEY_RESTS.get().is_some_and(|rest| {
-        rest.key.is_none_or(|resting| resting == key)
-            && (matches!(event, Event::KeyPressed { repeat: true, .. })
-                || Instant::now() < rest.until)
-    })
+    let repeat = matches!(event, Event::KeyPressed { repeat: true, .. });
+    ANSWER_KEY_RESTS
+        .get()
+        .is_some_and(|rest| rest.rests(key, repeat))
 }
 
 /// Has a second press count as one for `second_press`, on a test's thread.
@@ -1519,6 +1544,7 @@ pub fn forget_presses_for_test() {
     POINTER_PRESSED_LAST.set(false);
     ANSWER_KEY_LAST.set(None);
     ANSWER_KEY_SPENT.set(false);
+    ANSWER_KEY_AGAIN.set(false);
     ANSWER_KEY_RESTS.set(None);
 }
 
@@ -1581,6 +1607,22 @@ pub(crate) fn note_menu_key(event: &Event) {
                 keys.push(*physical_key);
             }
         });
+    }
+}
+
+/// [`note_menu_key`] for a menu that a key closes or chooses in. The window
+/// never sees that press, and what is behind the menu is to take it for the
+/// same one if it comes twice. The menu itself goes on taking it.
+pub(crate) fn rest_menu_key(event: &Event) {
+    use cosmic::iced::keyboard;
+    note_menu_key(event);
+    if let Event::Keyboard(key @ keyboard::Event::KeyPressed { repeat: false, .. }) = event {
+        note_answer_key(event);
+        // What it chooses counts, though the same key opened a submenu first.
+        ANSWER_KEY_AGAIN.set(false);
+        if AnswerKey::pressed(key).is_some() {
+            rest_answer_key(MENU_SECOND_PRESS.get());
+        }
     }
 }
 

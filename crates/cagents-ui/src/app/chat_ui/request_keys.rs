@@ -198,6 +198,7 @@ impl Runtime {
     /// since. The pointer is never that key.
     pub(super) fn pressed_again(&self) -> bool {
         crate::interaction::answer_key_spent()
+            || crate::interaction::answer_key_pressed_again()
             || self.resting().is_some_and(|rest| {
                 crate::interaction::answer_key_pressed_last()
                     .is_some_and(|key| rest.every == Some(Reach::Chat) || rest.key == Some(key))
