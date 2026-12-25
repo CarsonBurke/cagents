@@ -1437,6 +1437,19 @@ impl State {
         self.deleting.contains_key(&id)
     }
 
+    #[cfg(test)]
+    pub(super) fn delete_for_test(&mut self, id: ChannelId) {
+        self.deleting.insert(
+            id,
+            PendingDeletion {
+                deadline: Instant::now() + CHANNEL_DELETE_START_TIMEOUT,
+                requested_here: true,
+                asked: false,
+                accepted: None,
+            },
+        );
+    }
+
     /// Whether deleting channel `id` is closing its sessions, rather than
     /// waiting for one still starting.
     #[cfg(test)]

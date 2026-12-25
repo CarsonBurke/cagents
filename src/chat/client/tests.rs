@@ -1359,9 +1359,10 @@ fn a_refused_chat_is_found_where_its_conversation_runs() {
     other.launch.session_id = Some("another-conversation".into());
     let live = [source.clone(), other, moved.clone()];
     let nowhere = BTreeSet::new();
-    assert_eq!(runs_as(&source, &live, &nowhere), Some(&moved));
-    assert_eq!(runs_as(&source, &live[..2], &nowhere), None);
-    assert_eq!(runs_as(&source, &live, &BTreeSet::from([moved.id])), None);
+    assert!(runs_as(&source, &live, &nowhere).eq([&moved]));
+    assert_eq!(runs_as(&source, &live[..2], &nowhere).count(), 0);
+    let shown = BTreeSet::from([moved.id]);
+    assert_eq!(runs_as(&source, &live, &shown).count(), 0);
 }
 
 /// A look that a daemon never answers, which ends only once the sender goes.

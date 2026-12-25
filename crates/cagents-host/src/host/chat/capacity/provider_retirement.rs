@@ -58,23 +58,11 @@ fn idle_candidate(state: &HostState, id: TerminalId, record: &Record) -> Option<
     let handle = &record.handle();
     let generation = handle.resident_generation();
     let outdated_actor = is_outdated_actor(record);
-    if state.held_followups.is_held(id)
-        || state
-            .services
-            .mailbox()
-            .is_some_and(|courier| courier.has_pending_compaction(id))
-        || state
-            .chat_work_instances
-            .get(&id)
-            .is_some_and(|(instance, work)| {
-                *instance == record.execution_instance() && work.has_pending()
-            })
-        || !match record.session().launch.provider {
-            Provider::Claude | Provider::Antigravity => true,
-            Provider::Codex => cfg!(target_os = "linux") && record.session().owns_codex_listener(),
-            _ => false,
-        }
-        || !can_stop(state, id, record)
+    if !match record.session().launch.provider {
+        Provider::Claude | Provider::Antigravity => true,
+        Provider::Codex => cfg!(target_os = "linux") && record.session().owns_codex_listener(),
+        _ => false,
+    } || !can_stop(state, id, record)
         || (!outdated_actor && !handle.supports_provider_retirement())
         || handle.confirmed_session_id().is_none()
         || handle.failure().is_some()
@@ -114,17 +102,7 @@ fn exited_outdated_candidate(
         || state.native_closing.contains_key(&id)
         || state.chat_handoffs.contains_key(&id)
         || state.chat_close_reservations.contains_key(&id)
-        || state.held_followups.is_held(id)
-        || state
-            .services
-            .mailbox()
-            .is_some_and(|courier| courier.has_pending_compaction(id))
-        || state
-            .chat_work_instances
-            .get(&id)
-            .is_some_and(|(instance, work)| {
-                *instance == record.execution_instance() && work.has_pending()
-            })
+        || input_waits(state, id, record)
         || handle.confirmed_session_id().is_none()
         || handle.failure().is_some()
     {
@@ -379,30 +357,14 @@ impl Retirement {
                 return false;
             }
         };
-        let supports_retirement = self.candidate.handle.supports_provider_retirement() && {
-            #[cfg(test)]
-            {
-                !super::outdated_test_override::forces_legacy_stop(id)
-            }
-            #[cfg(not(test))]
-            {
-                true
-            }
-        };
-        let handle = &self.candidate.handle;
-        let retired = super::ask_while_idle(handle, self.candidate.generation, |generation| {
-            if supports_retirement {
-                handle.try_retire_idle_provider(generation, detached)
-            } else {
-                // Older retained helpers (such as 0.2.9) predate
-                // `try_retire_idle_provider` but support `try_stop_if_idle`,
-                // which enforces all helper-side `IdleClose::Capacity` safety
-                // checks (background tasks, scheduled work, queued messages,
-                // pending inputs). Never fall back to `try_close_if_idle`,
-                // which skips them.
-                handle.try_stop_if_idle(generation, detached)
-            }
-        });
+        let retired = super::stop_while_idle(
+            id,
+            &self.candidate.handle,
+            self.candidate.generation,
+            true,
+            detached,
+        )
+        .map_err(chat::runtime::RetirementUnconfirmed::wait);
         if retired.is_err() {
             stopping.defer_until_settled();
         } else {
@@ -1476,7 +1438,7 @@ exec /usr/bin/python3 -I "{}" "$@" 2>>"$CAGENTS_TOOL_ROWS_FIXTURE_ROOT/codex.std
     #[test]
     fn a_phone_keeps_following_a_parked_chat_and_resumes_it_by_name() {
         use crate::{
-            control::{ControlClient, ControlError},
+            control::{ControlClient, ControlError, StillRuns},
             terminal_ipc::{MobileWatch, ServerMessage},
         };
 
@@ -1545,6 +1507,13 @@ exec /usr/bin/python3 -I "{}" "$@" 2>>"$CAGENTS_TOOL_ROWS_FIXTURE_ROOT/codex.std
             handle.provider_parked(),
             "finding a chat must not resume it"
         );
+        // A window that asks whether it still runs hears so too, although the
+        // list of chats leaves it out.
+        let listed = control.list_chats().unwrap();
+        assert!(listed.iter().all(|chat| chat.id != source.id));
+        let still = control.still_runs(std::slice::from_ref(&source)).unwrap();
+        assert!(matches!(still, StillRuns::As(chat) if chat.id == source.id));
+        assert!(handle.provider_parked(), "asking must not resume it");
 
         let resumed = control.hosted_chat(source.id, true).unwrap().unwrap();
         assert_eq!(
@@ -1555,6 +1524,14 @@ exec /usr/bin/python3 -I "{}" "$@" 2>>"$CAGENTS_TOOL_ROWS_FIXTURE_ROOT/codex.std
         assert!(running.is_ready() && running.provider_running());
         assert_ne!(resumed.id, source.id);
         assert!(ended(control.hosted_chat(source.id, false)));
+        // It runs under another ID now, and is known by its conversation.
+        let mut before = source.clone();
+        before.launch.session_id = Some(conversation.clone());
+        let still = control.still_runs(std::slice::from_ref(&before)).unwrap();
+        assert!(matches!(still, StillRuns::As(chat) if chat.id == resumed.id));
+        before.launch.session_id = Some("another-conversation".into());
+        let still = control.still_runs(&[before]).unwrap();
+        assert!(matches!(still, StillRuns::No));
         // Asked again, it answers with what already runs.
         let again = control.hosted_chat(resumed.id, true).unwrap().unwrap();
         assert_eq!(again.id, resumed.id);

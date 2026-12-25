@@ -106,6 +106,42 @@ pub fn is_account_recovery(source: &Session, replacement: &Session) -> bool {
     original == candidate
 }
 
+/// Whether a pane saved as `source` may show `running` in its place: the same
+/// conversation, on another account (`is_account_recovery`) or on its own.
+///
+/// On its own account only a pane whose chat was never attached under its
+/// present ID may (`Session::proof`): one placed to resume a conversation. A
+/// history found on disk names no launch options, so its pane holds the
+/// account's defaults. A saved chat that is reopened did run, and its pane
+/// holds the options it was saved with, under a new ID. Neither says what the
+/// process that runs was started with, so that one keeps its own options, and
+/// the pane takes them over. What has to match is where the history is kept
+/// and the folder it runs in.
+pub fn goes_on_as(source: &Session, running: &Session) -> bool {
+    is_account_recovery(source, running) || runs_on_own_account(source, running)
+}
+
+fn runs_on_own_account(source: &Session, running: &Session) -> bool {
+    let (from, to) = (&source.launch, &running.launch);
+    let names = crate::account::credential_overrides(from.provider);
+    source.id != running.id
+        && source.proof.is_none()
+        && running.terminal.is_none()
+        && from.session_id.is_some()
+        && from.session_id == to.session_id
+        && from.provider == to.provider
+        && from.recipe.working_directory == to.recipe.working_directory
+        && from
+            .provider
+            .session_root(&from.recipe)
+            .is_some_and(|home| to.provider.session_root(&to.recipe) == Some(home))
+        && !to
+            .recipe
+            .environment
+            .keys()
+            .any(|name| names.contains(&name.as_str()))
+}
+
 /// The narrow descriptor change an authenticated daemon upgrade may commit.
 /// This predicate is not provenance: callers must also have resolved the exact
 /// source through ResolveUpgradeChat and attached its confirmed replacement.

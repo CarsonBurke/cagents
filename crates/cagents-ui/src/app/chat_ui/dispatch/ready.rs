@@ -61,9 +61,23 @@ impl Cagents {
             // to it, with what is typed here.
             return self.reconcile_shared_views();
         }
+        // The agents this window knows of can have changed since it looked.
+        let result = if attempt.shared_attachment.is_none()
+            && attempt
+                .recovery
+                .as_ref()
+                .is_none_or(|recovery| !recovery.committed)
+        {
+            result.and_then(|handle| {
+                self.unless_an_automation_runs(target.card, &attempt.session, handle)
+            })
+        } else {
+            result
+        };
         // The conversation couldn't start because it already runs under
         // another chat, which came back instead (`moved_chat`). The pane takes
-        // it over as after any change of account.
+        // it over as after any change of account, also where it runs on the
+        // pane's own.
         if attempt.recovery.is_none()
             && attempt.shared_attachment.is_none()
             && let Ok(handle) = &result
@@ -71,7 +85,7 @@ impl Cagents {
             && handle.resumed_from().is_none()
             && let Some(CardKind::Chat(shown)) = self.card_state(target.card).map(|card| &card.kind)
             && shown.id == attempt.session.id
-            && chat::is_account_recovery(shown, &handle.session())
+            && chat::goes_on_as(shown, &handle.session())
         {
             attempt.recovery = Some(AccountRecovery {
                 source: shown.clone(),
@@ -346,7 +360,7 @@ impl Cagents {
                 }
                 if let Some(source) = &account_source {
                     let replacement = handle.session();
-                    if !chat::is_account_recovery(source, &replacement)
+                    if !chat::goes_on_as(source, &replacement)
                         || handle.snapshot().session_id != source.launch.session_id
                     {
                         self.status = Some(TransientNotice::error(
@@ -400,6 +414,9 @@ impl Cagents {
                 self.chat_ui.restorable_accounts.remove(&target.card);
                 let mut session = handle.session();
                 session.proof = handle.proof();
+                let moved = account_source
+                    .as_ref()
+                    .is_none_or(|source| chat::is_account_recovery(source, &session));
                 let completed = self.take_completed_chat_queues(target, &session);
                 let completed_here = completed.iter().any(|receipt| receipt.current);
                 let snapshot = handle.snapshot();
@@ -474,8 +491,7 @@ impl Cagents {
                     runtime.retarget(target);
                     runtime.changes.reconnected();
                     runtime.connection = Connection::Live(handle);
-                    runtime.model_picker = None;
-                    runtime.close_account_picker();
+                    runtime.close_start_pickers();
                     if runtime.session.id != session.id {
                         runtime.restored_queue = None;
                         runtime.forget_limit_wait();
@@ -764,7 +780,7 @@ impl Cagents {
                     // ready Wake::Changed.
                 }
                 if ran_already {
-                    self.keep_waiting_from_moved_chat(target, &attempt.session, kept_send);
+                    self.keep_waiting_from_moved_chat(target, &attempt.session, kept_send, moved);
                 }
                 let automatic_mode = automatic_submit
                     .filter(|send| !disconnected && send.cancelled.is_none())
