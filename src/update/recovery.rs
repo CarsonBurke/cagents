@@ -2370,6 +2370,48 @@ mod tests {
             Outcome::Unverified { .. }
         ));
     }
+    /// Answering a window's "Close this terminal?" can be what the update
+    /// waits for.
+    #[test]
+    fn a_session_closed_while_a_window_kept_an_update_waiting_is_not_missed() {
+        let directory = tempfile::tempdir().unwrap();
+        let state = directory.path();
+        let mut job = UpdateJob {
+            id: uuid::Uuid::new_v4().to_string(),
+            version: "new".into(),
+            phase: UpdatePhase::ClosingWindows,
+            message: String::new(),
+            log_path: state.join("worker.log"),
+            confirmation: None,
+            refusal: None,
+            in_flight: Vec::new(),
+            recorded_by: None,
+        };
+        let (kept, closed) = (terminal(), terminal());
+        let open = std::cell::RefCell::new(vec![kept.clone(), closed]);
+        let record = |state: &Path, job: &UpdateJob| {
+            let mut now = census(&kept);
+            now.transaction = job.id.clone();
+            now.terminals = open.borrow().iter().map(|t| t.session.clone()).collect();
+            now.save_for(state, &job.id)
+        };
+        record(state, &job).unwrap();
+        let slots = prepare_windows(
+            state,
+            &mut job,
+            |waits| {
+                waits("Answer the open dialog first.")?;
+                open.borrow_mut().pop();
+                Ok(vec!["main".into()])
+            },
+            record,
+        )
+        .unwrap();
+        assert_eq!(slots, ["main"]);
+        let expected = Census::load(&census_path(state, &job.id)).unwrap();
+        let outcome = compare(&expected, &proof(), &open.borrow(), &[]);
+        assert!(matches!(outcome, Outcome::Usable { .. }), "{outcome:?}");
+    }
     #[test]
     fn a_terminal_that_ended_or_opened_during_an_update_leaves_it_verified() {
         let original = terminal();

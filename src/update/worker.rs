@@ -381,6 +381,8 @@ pub(super) fn perform_update(
                 }
             }
             let mut recovery = recovery::Context::default();
+            // Recorded again once the windows stand still; one that can't be
+            // recorded ends the update before it asks anything of them.
             recovery.capture(state, job)?;
             let mut guard = crate::instance::UiUpdateGuard::acquire_waiting(UPDATE_GUARD_WAIT)?;
             // The launch fence now holds new work, as the drain did until here.
@@ -423,7 +425,12 @@ pub(super) fn perform_update(
             confirmation::check_before_window_preparation(state, job, || {
                 confirmation::check_window_checkpoint(terminal, confirmed)
             })?;
-            let prepared_slots = prepare_windows(state, job, &mut guard)?;
+            let prepared_slots = prepare_windows(
+                state,
+                job,
+                |waits| guard.prepare_windows_waiting(WINDOW_WAIT, waits),
+                |state, job| recovery.capture(state, job),
+            )?;
             if verified_native_startup {
                 windows::remember_slots(
                     state,
@@ -855,16 +862,24 @@ pub(super) fn write_job_log(job: &UpdateJob, line: &str) {
     }
 }
 
-/// Has every window save itself and stand still. One that isn't ready, as
-/// while a dialog is open in it, has a moment to get there: the person has
-/// confirmed the update by now, and may not see that window.
+/// How long the windows may take to get ready for an update.
+pub(super) const WINDOW_WAIT: Duration = Duration::from_secs(45);
+
+/// Has every window save itself and stand still, which `windows` waits for.
+/// One that isn't ready, as while a dialog is open in it, has a moment to get
+/// there: the person has confirmed the update by now, and may not see that
+/// window. It can still be used until then, so `record` takes the sessions to
+/// look for after the update only now: one closed meanwhile isn't missing.
 pub(super) fn prepare_windows(
     state: &Path,
     job: &mut UpdateJob,
-    guard: &mut crate::instance::UiUpdateGuard,
+    windows: impl FnOnce(
+        &mut dyn FnMut(&str) -> Result<(), UpdateError>,
+    ) -> Result<Vec<String>, UpdateError>,
+    record: impl FnOnce(&Path, &UpdateJob) -> Result<(), UpdateError>,
 ) -> Result<Vec<String>, UpdateError> {
     let mut said = String::new();
-    let slots = guard.prepare_windows_waiting(Duration::from_secs(45), |reason| {
+    let slots = windows(&mut |reason| {
         confirmation::check_cancelled(state, job)?;
         if said != reason {
             said = reason.to_owned();
@@ -881,6 +896,7 @@ pub(super) fn prepare_windows(
             "Saving and closing all application windows",
         )?;
     }
+    record(state, job)?;
     Ok(slots)
 }
 
