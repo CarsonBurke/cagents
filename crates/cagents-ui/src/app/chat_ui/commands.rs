@@ -575,9 +575,10 @@ impl Outgoing {
     /// or among those held for later, or it never will. A turn started and
     /// finished since has had this message's place in it; a reader looking
     /// at earlier history sees it arrive out of view; an exited conversation
-    /// shows nothing more. A message steered into a turn has had its place
-    /// once that turn is over. A snapshot without its items, as a hidden
-    /// chat's is, can only show where the message is held.
+    /// shows nothing more, and is asked [`Self::went_down_in`] first. A
+    /// message steered into a turn has had its place once that turn is over.
+    /// A snapshot without its items, as a hidden chat's is, can only show
+    /// where the message is held.
     fn settled_by(&self, snapshot: &Snapshot, items: bool) -> bool {
         self.reached(snapshot, items)
             || (snapshot.turn_generation > self.turns && !snapshot.busy)
@@ -595,13 +596,17 @@ impl Outgoing {
             || held_messages(snapshot).any(|id| !self.held.iter().any(|held| held == id))
     }
 
-    /// Whether `snapshot` shows the provider gone, or its turn failed, before
-    /// this message, steered into that turn, had its place in it.
+    /// Whether `snapshot` shows the provider gone before this message had its
+    /// place in the conversation, or the turn it was steered into failed. A
+    /// provider can take a message, and even begin its turn, before it keeps
+    /// it: Codex does. One held for later comes back with the others held.
     fn went_down_in(&self, snapshot: &Snapshot, items: bool) -> bool {
-        self.mode == PromptMode::Steer
+        let steered = self.mode == PromptMode::Steer;
+        (steered || self.in_transcript())
             && !self.reached(snapshot, items)
             && (snapshot.exited
-                || (snapshot.generation > self.generation
+                || (steered
+                    && snapshot.generation > self.generation
                     && !snapshot.busy
                     && snapshot.error.is_some()
                     && snapshot.error != self.error))
@@ -3379,14 +3384,19 @@ mod tests {
     /// Steers `text` into the turn `snapshot` shows, which the provider takes
     /// in the computer's run "first".
     fn steered(text: &str, snapshot: &Snapshot) -> Commands {
+        taken(text, PromptMode::Steer, snapshot)
+    }
+
+    /// The same for a message that goes by `mode`.
+    fn taken(text: &str, mode: PromptMode, snapshot: &Snapshot) -> Commands {
         let mut commands = Commands::default();
-        let mut outgoing = Outgoing::new(text.into(), Vec::new(), PromptMode::Steer, snapshot);
+        let mut outgoing = Outgoing::new(text.into(), Vec::new(), mode, snapshot);
         outgoing.leaves_after(snapshot, true);
         outgoing.service = Some(daemon_of("first"));
         let command = Command::Prompt {
             text: text.into(),
             attachments: Vec::new(),
-            mode: PromptMode::Steer,
+            mode,
         };
         let mut pending = PendingCommand::new(1, &command);
         pending.outgoing = Some(outgoing);
@@ -3483,6 +3493,47 @@ mod tests {
                 assert!(commands.unconfirmed().is_empty());
             }
         }
+    }
+
+    /// Codex takes a message, and may begin its turn, before it keeps it: a
+    /// Codex that goes down in between takes the message with it.
+    #[test]
+    fn a_sent_message_outlives_the_provider_that_took_it() {
+        let mut before = third_turn(&["Fix the tests"]);
+        before.busy = false;
+        for began in [false, true] {
+            for items in [true, false] {
+                let mut commands = taken("Now the docs", PromptMode::Send, &before);
+                let mut exited = before.clone();
+                exited.generation += 1;
+                exited.turn_generation += u64::from(began);
+                exited.exited = true;
+                assert!(commands.settle(&exited, items).failed.is_empty());
+                assert!(commands.take_accepted_changed());
+                assert_eq!(commands.accepted().count(), 0);
+                assert_eq!(commands.unconfirmed().len(), 1);
+                assert!(commands.unconfirmed()[0].outgoing.lost);
+                assert!(commands.ask_unconfirmed().is_empty());
+
+                // Let go of once the conversation shows it after all.
+                let mut shown = exited.clone();
+                shown.turn_generation = before.turn_generation + 1;
+                shown.items.push(user_text("u-1", "Now the docs"));
+                let _ = commands.settle(&shown, true);
+                assert!(commands.unconfirmed().is_empty());
+            }
+        }
+
+        // Shown before the provider went, it is where it belongs.
+        let mut commands = taken("Now the docs", PromptMode::Send, &before);
+        let mut exited = before.clone();
+        exited.generation += 1;
+        exited.turn_generation += 1;
+        exited.exited = true;
+        exited.items.push(user_text("u-1", "Now the docs"));
+        let _ = commands.settle(&exited, true);
+        assert_eq!(commands.accepted().count(), 0);
+        assert!(commands.unconfirmed().is_empty());
     }
 
     /// The conversation can have shown the message after the last save. It is
