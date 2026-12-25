@@ -162,7 +162,9 @@ signed; `SHA256SUMS` leaves both files out.
   SHA-256 of the compressed bytes. `part` says what an installation may leave
   out: `base` is everywhere, `desktop` is the window, the editor and dictation,
   and `browser` is Chromium with its credits. A file `release-files` doesn't know
-  is `base`.
+  is `base`. `protocol` and `oldest_protocol` say which protocols the release's
+  service answers; the second is `OLDEST_PROTOCOL` in the release's source, and
+  absent when that names none.
 
 `release-files check` then unpacks every piece and requires exactly the archive's
 files, modes and layout. `publish-release` runs it again before it uploads
