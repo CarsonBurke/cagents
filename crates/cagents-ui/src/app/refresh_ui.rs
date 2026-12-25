@@ -152,9 +152,9 @@ pub(super) struct State {
     pub(super) device_source_poll: source_control_ui::DeviceSourcePoll,
     pub(super) device_source_watch: device_source_watch::DeviceSourceWatch,
     pub(super) projects: HashMap<ProjectId, CancellationToken>,
-    /// This computer's unreadable projects whose folder was not there, until
-    /// a read of it succeeds again. Nothing else reads them meanwhile, unless
-    /// someone presses Try again.
+    /// This computer's unreadable projects, whether or not their folder was
+    /// there, until a read of it succeeds again. Nothing else reads them
+    /// meanwhile, unless someone presses Try again.
     pub(super) gone: HashMap<ProjectId, Gone>,
     /// When the readable folder projects are next looked for; see
     /// [`FOLDER_LOOK_INTERVAL`].
@@ -407,9 +407,12 @@ impl ProjectSchedule {
     }
 }
 
-/// The wait for a project's folder to come back and be read.
+/// The wait for a project's folder to be there and be read.
 #[derive(Debug, Default)]
 pub(super) struct Gone {
+    /// The folder was there all along, so only the reading failed. What else
+    /// reads it goes on.
+    present: bool,
     /// A look for the folder is out.
     looking: bool,
     /// The read under way began by itself.
@@ -885,11 +888,17 @@ impl Cagents {
     /// Whether the Changes panel keeps itself current by reading again: not
     /// while it is at work, nor while its project's folder is gone.
     fn source_control_reloads(&self, source: &sidebar::SourceControlModel) -> bool {
-        !source.busy() && !self.refresh_ui.gone.contains_key(&source.key.project_id)
+        !source.busy()
+            && self
+                .refresh_ui
+                .gone
+                .get(&source.key.project_id)
+                .is_none_or(|gone| gone.present)
     }
 
     /// Looks whether a project whose read just failed is one whose folder is
-    /// gone, which then comes back by itself.
+    /// gone. Either way it is read again by itself: once the folder is back,
+    /// or after a wait where it is there.
     pub(super) fn look_for_unread_project(&self, project: ProjectId) -> Task<Message> {
         if crate::device::is_remote() || self.project_elsewhere(project) {
             return Task::none();
@@ -985,15 +994,22 @@ impl Cagents {
             self.refresh_ui.gone.insert(project, Gone::default());
             return Task::none();
         }
-        // A folder that was there all along could not be read for a reason
-        // that reading it again would only meet again. One that came back is
-        // read, unless a read failed since this look began.
-        if self
-            .refresh_ui
-            .gone
-            .get(&project)
-            .is_none_or(|gone| gone.waits(Instant::now()))
-        {
+        let now = Instant::now();
+        let Some(gone) = self.refresh_ui.gone.get(&project) else {
+            // The folder was there all along. What kept it from being read may
+            // pass, as a busy disk does, but reading it at once would likely
+            // only meet it again.
+            let mut wait = Gone {
+                present: true,
+                ..Gone::default()
+            };
+            wait.read_failed(now);
+            self.refresh_ui.gone.insert(project, wait);
+            return Task::none();
+        };
+        // One that came back is read, unless a read failed since this look
+        // began.
+        if gone.waits(now) {
             return Task::none();
         }
         let (repository, kind) = (row.repository.clone(), row.kind);
@@ -2612,10 +2628,10 @@ mod tests {
         assert_eq!(gone.retry_at, Some(now + MAX_RETURN_BACKOFF));
     }
 
-    /// A folder that is there and could not be read waits for Try again, as
-    /// it did, rather than being read over and over.
+    /// One failed read of a folder that is there doesn't leave its project
+    /// unreadable for good: it is read again after a wait, not at once.
     #[test]
-    fn an_unreadable_project_whose_folder_is_there_is_not_taken_for_gone() {
+    fn an_unreadable_project_whose_folder_is_there_is_read_again_after_a_wait() {
         let directory = tempfile::tempdir().unwrap();
         let mut app = super::super::tests::context_inspector_test_app(false);
         let project = ProjectId::new();
@@ -2629,13 +2645,35 @@ mod tests {
         );
         row.unreachable = Some("Could not read Git metadata".into());
         app.sidebar_model.projects.push(row);
-        let look = app.look_for_unread_project(project);
-        let Message::RefreshUi(action) = super::super::tests::task_app_message(look) else {
-            panic!("expected a look for the folder");
+        let deliver = |app: &mut Cagents, look: Task<Message>| {
+            let Message::RefreshUi(action) = super::super::tests::task_app_message(look) else {
+                panic!("expected a look for the folder");
+            };
+            drop(app.update_refresh(action));
         };
-        drop(app.update_refresh(action));
-        assert!(app.refresh_ui.gone.is_empty());
+        let look = app.look_for_unread_project(project);
+        deliver(&mut app, look);
         assert!(!app.sidebar_model.project(project).unwrap().reloading);
+        assert!(app.refresh_ui.gone[&project].present);
+        assert_eq!(app.look_for_gone_projects().units(), 0, "it does not wait");
+        assert!(
+            app.reconciliation_refresh_needed(),
+            "no tick reads it again"
+        );
+
+        // Time passes.
+        let gone = app.refresh_ui.gone.get_mut(&project).unwrap();
+        assert!(gone.retry_at.take().is_some());
+        let look = app.look_for_gone_projects();
+        deliver(&mut app, look);
+        assert!(app.sidebar_model.project(project).unwrap().reloading);
+        // Failing again only lengthens the wait, without a notice.
+        assert_eq!(
+            app.refresh_ui
+                .returning_read_failed(project, Instant::now()),
+            Some(true)
+        );
+        assert_eq!(app.refresh_ui.gone[&project].failures, 2);
     }
 
     #[test]
