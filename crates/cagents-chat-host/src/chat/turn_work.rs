@@ -1,7 +1,7 @@
 //! Placing a reader's message within the parent turn as it reaches the
 //! transcript: a steer into work under way, or one that begins an exchange.
 
-use super::{Event, Item, ItemContent, Role};
+use super::{Event, Item, Role};
 use crate::agent_execution::mailbox::may_be_frame;
 
 /// What has been seen so far of the parent turn: whether one is under way,
@@ -144,7 +144,7 @@ impl TurnWork {
             );
             if let Event::Item(item) = event
                 && item.reader_message()
-                && let ItemContent::Text { text, .. } = &item.content
+                && let super::ItemContent::Text { text, .. } = &item.content
             {
                 placed.push((text.clone(), item.steered()));
             }
@@ -156,7 +156,7 @@ impl TurnWork {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::chat::{COMPACT_CONTEXT, HOOK_CONTEXT, Phase};
+    use crate::chat::{COMPACT_CONTEXT, HOOK_CONTEXT, ItemContent, Phase};
 
     fn text(id: &str, role: Role) -> Item {
         Item {
