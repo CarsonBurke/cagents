@@ -494,7 +494,7 @@ mod tests {
         // The page still shown reports its history again as the load starts.
         assert!(history.navigate(&mut restore, url("typed")));
         history.engine_history(&mut restore, entries, 1, 0);
-        assert_eq!(history.traverse(&mut restore, -1), Some(Some(Step::Stop)));
+        assert_eq!(step(&mut history, &mut restore, -1), Some(Some(Step::Stop)));
         assert_eq!(shown(&restore), (vec![url("a"), other.clone()], 1, other));
     }
 
