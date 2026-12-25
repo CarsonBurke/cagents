@@ -2335,8 +2335,19 @@ impl Cagents {
                     .worktrees
                     .iter()
                     .any(|worktree| directory.starts_with(&worktree.path));
-            return outside
-                .then(|| format!("Works in {}", crate::ui_controls::display_path(directory)));
+            if !outside {
+                return None;
+            }
+            if let Some(closed_repo) = self.card_closed_project(card)
+                && closed_repo != home.repository
+            {
+                let name = crate::workspace_model::repository_display_name(closed_repo, None);
+                return Some(format!("Works in {name}, which is closed"));
+            }
+            return Some(format!(
+                "Works in {}",
+                crate::ui_controls::display_path(directory)
+            ));
         };
         // A checkout two projects list is at home in either.
         if project == shown_in
@@ -2358,6 +2369,78 @@ impl Cagents {
             Some(branch) => format!("Works in {} · {branch}", project.name),
             None => format!("Works in {}", project.name),
         })
+    }
+
+    /// The open agent record for terminal `card`, if any.
+    pub(super) fn open_terminal_agent(
+        &self,
+        card: CardId,
+        session: &TerminalSession,
+    ) -> Option<&crate::agent_execution::Agent> {
+        let managed = crate::model::AgentId::from_uuid(card.as_uuid());
+        self.workspace_model.agents.iter().find(|agent| {
+            !agent.closed
+                && (agent.id == managed
+                    || matches!(
+                        &agent.session,
+                        Some(crate::agent_execution::HostedSession::Terminal(hosted))
+                            if hosted.id == session.id
+                                || Some(hosted.id) == session.predecessor
+                                || Some(hosted.id) == session.recovery_origin
+                    )
+                    || agent
+                        .console
+                        .as_ref()
+                        .is_some_and(|console| console.id == session.id))
+        })
+    }
+
+    /// The closed project repository that `card` works in, if any.
+    pub(super) fn card_closed_project(&self, card: &CardState) -> Option<&Path> {
+        let (agent_repo, directory) = match &card.kind {
+            CardKind::Chat(session) => (
+                self.open_agent(card.id, session)
+                    .map(|agent| agent.spec.target.repository.as_path()),
+                session.launch.recipe.working_directory.as_path(),
+            ),
+            CardKind::Terminal(session)
+                if !crate::account::login::is_sign_in(&session.launch)
+                    && !runs_errand(&session.launch) =>
+            {
+                (
+                    self.open_terminal_agent(card.id, session)
+                        .map(|agent| agent.spec.target.repository.as_path()),
+                    session.launch.working_directory.as_path(),
+                )
+            }
+            _ => return None,
+        };
+        if let Some(repository) = agent_repo
+            && self
+                .workspace_model
+                .closed_projects
+                .iter()
+                .any(|closed| closed == repository)
+        {
+            return Some(repository);
+        }
+        let resolved = self
+            .known_worktree_roots
+            .cached_canonical(directory, crate::device::is_remote())
+            .flatten();
+        self.workspace_model
+            .closed_projects
+            .iter()
+            .filter_map(|closed| {
+                let root = crate::workspace_model::primary_checkout(closed);
+                let matched = directory.starts_with(root)
+                    || resolved
+                        .as_deref()
+                        .is_some_and(|canonical| canonical.starts_with(root));
+                matched.then_some((root.as_os_str().len(), closed.as_path()))
+            })
+            .max_by_key(|(len, _)| *len)
+            .map(|(_, path)| path)
     }
 
     /// `card_worktree` for a card the caller already knows is in no channel.

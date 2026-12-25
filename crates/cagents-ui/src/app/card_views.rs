@@ -925,6 +925,21 @@ impl Cagents {
                                     );
                                 }
                                 controls
+                            } else if lead == FailedPaneLead::ReopenProject {
+                                let reopening = self
+                                    .closed_terminal_agent_project(id)
+                                    .is_some_and(|(repo, _)| self.agent_project_reopening(&repo));
+                                vec![
+                                    crate::ui_controls::button::primary("Reopen project")
+                                        .id(card_control_id(id, "failure.reopen_project"))
+                                        .on_press_maybe(
+                                            (!reopening && !self.terminal_close_in_progress(id))
+                                                .then_some(Message::TerminalFailure(
+                                                    terminal_failure::Action::ReopenProject(id),
+                                                )),
+                                        )
+                                        .into(),
+                                ]
                             } else if lead == FailedPaneLead::NewTerminal { vec![
                                 self.failed_pane_new_terminal(id),
                                 // Disabled rather than hidden, so the pane

@@ -1743,6 +1743,21 @@ impl Cagents {
             );
             let (cascade, note) = self.group_cascade(dialog);
             rows.extend(cascade.map(super::notice_body));
+            if matches!(kind, SelectionRow::Project(_)) {
+                let closing_repos: Vec<&std::path::Path> = dialog
+                    .targets
+                    .iter()
+                    .filter_map(|target| match target.row {
+                        SelectionRow::Project(id) => self
+                            .sidebar_model
+                            .project(id)
+                            .map(|project| project.repository.as_path()),
+                        _ => None,
+                    })
+                    .collect();
+                let kept_elsewhere = self.agents_kept_in_other_projects(&closing_repos);
+                rows.extend(self.kept_elsewhere_rows(&kept_elsewhere, None));
+            }
             rows.extend(note.map(super::notice_detail));
         }
         let question = dialog.question();

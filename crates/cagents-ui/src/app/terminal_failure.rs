@@ -378,7 +378,10 @@ fn terminal_notice(pane: Option<&str>, text: &str) -> String {
 /// can say the same rather than relay the daemon's wording.
 fn pane_explains(code: &str) -> bool {
     is_missing_terminal(code)
-        || matches!(code, "terminals_restoring" | "terminal_directory_missing")
+        || matches!(
+            code,
+            "terminals_restoring" | "terminal_directory_missing" | PROJECT_CLOSED
+        )
 }
 fn is_missing_terminal(code: &str) -> bool {
     matches!(
@@ -404,6 +407,18 @@ fn missing_terminal_consequence(code: &str, session: &TerminalSession) -> Cow<'s
 }
 /// The code of a Codex browser sign-in that another one keeps from starting.
 const LOGIN_BUSY: &str = "login_callback_busy";
+/// The code of an agent terminal whose working project was closed.
+pub(super) const PROJECT_CLOSED: &str = "project_closed";
+pub(super) const PROJECT_CLOSED_CONSEQUENCE: &str =
+    "Reopen the project to continue this terminal here.";
+pub(super) fn project_closed_creation_failure() -> Failure {
+    Failure::Creation {
+        incident: uuid::Uuid::new_v4(),
+        code: PROJECT_CLOSED,
+        message: known_failure(PROJECT_CLOSED).1.into(),
+        guidance: Some(PROJECT_CLOSED_CONSEQUENCE),
+    }
+}
 fn known_failure(code: &str) -> (&'static str, &'static str) {
     match code {
         "terminal_not_hosted" => ("terminal_not_hosted", "This terminal is no longer running."),
@@ -426,6 +441,7 @@ fn known_failure(code: &str) -> (&'static str, &'static str) {
             "terminal_directory_missing",
             "This terminal's folder is missing.",
         ),
+        PROJECT_CLOSED => (PROJECT_CLOSED, "This agent's project is closed."),
         LOGIN_BUSY => (LOGIN_BUSY, account::login::PORT_BUSY),
         "runtime_hydration_failed" => (
             "runtime_hydration_failed",
@@ -711,6 +727,8 @@ pub enum Action {
     Copy(Box<DiagnosticIntent>),
     /// A new shell beside a pane that can't restart.
     NewTerminal(CardId),
+    /// Reopen the closed working project of a failed agent terminal, then retry.
+    ReopenProject(CardId),
     Reveal(Box<TranscriptIntent>),
     Probed {
         card: CardId,
@@ -749,7 +767,10 @@ impl Action {
     }
 
     pub(super) fn is_user_action(&self) -> bool {
-        matches!(self, Self::Copy(_) | Self::Reveal(_) | Self::NewTerminal(_))
+        matches!(
+            self,
+            Self::Copy(_) | Self::Reveal(_) | Self::NewTerminal(_) | Self::ReopenProject(_)
+        )
     }
 }
 /// Reveals `transcript`, reporting it handed over as soon as the desktop takes
@@ -1114,6 +1135,12 @@ impl Cagents {
             details.code = LOGIN_BUSY;
             details.message = self.browser_sign_in_busy(card);
         }
+        if crate::workspace_model::refused_for_closed_project(&generic)
+            && self.closed_terminal_agent_project(card).is_some()
+        {
+            (details.code, details.message) = known_failure(PROJECT_CLOSED);
+            details.consequence = PROJECT_CLOSED_CONSEQUENCE.into();
+        }
         // Recovery's own sentence is written for the reader and can name the
         // process in the way, whether they pressed Retry or the window started
         // the terminal by itself. Any other error stays out of the pane.
@@ -1175,10 +1202,35 @@ impl Cagents {
             || matches!(
                 self.cards.get(&card),
                 Some(CardRuntime::Failed(Failure::Creation {
-                    code: "terminal_directory_missing",
+                    code: "terminal_directory_missing" | PROJECT_CLOSED,
                     ..
                 }))
             )
+    }
+
+    /// The closed working project `(repository, directory)` of an open agent
+    /// running in terminal `card`, if any.
+    pub(super) fn closed_terminal_agent_project(&self, card: CardId) -> Option<(PathBuf, PathBuf)> {
+        let CardKind::Terminal(session) = &self.card_state(card)?.kind else {
+            return None;
+        };
+        let agent = self.open_terminal_agent(card, session)?;
+        let repository = &agent.spec.target.repository;
+        self.workspace_model
+            .closed_projects
+            .contains(repository)
+            .then(|| (repository.clone(), agent.spec.target.directory.clone()))
+    }
+
+    /// Whether `card` is a failed agent terminal refused because its working
+    /// project is closed (so its primary recovery action is **Reopen project**).
+    pub(super) fn terminal_closed_project(&self, card: CardId) -> bool {
+        let is_closed_failure = match self.cards.get(&card) {
+            Some(CardRuntime::Failed(Failure::Terminal(details))) => details.code == PROJECT_CLOSED,
+            Some(CardRuntime::Failed(Failure::Creation { code, .. })) => *code == PROJECT_CLOSED,
+            _ => false,
+        };
+        is_closed_failure && self.closed_terminal_agent_project(card).is_some()
     }
 
     /// Looks again at once for the transcripts a device was too far away to
@@ -1606,6 +1658,13 @@ impl Cagents {
             Action::NewTerminal(card) => self
                 .failed_pane_directory(card)
                 .map_or_else(Task::none, |directory| self.add_terminal(directory)),
+            Action::ReopenProject(card) => {
+                if let Some((repository, directory)) = self.closed_terminal_agent_project(card) {
+                    self.reopen_closed_project_for_card(card, repository, &directory);
+                    return Task::none();
+                }
+                self.retry_card(card)
+            }
             Action::Probed {
                 card,
                 operation,

@@ -486,6 +486,15 @@ pub enum ProjectRemovalError {
     Failed(String),
 }
 
+/// An agent working in a project being removed while shown in another
+/// project's channel (where it stays running).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct KeptElsewhereAgent {
+    pub(super) agent: String,
+    pub(super) project: String,
+    pub(super) channel: String,
+}
+
 /// How many rows a question's list shows without scrolling, with what each
 /// loses and keeps.
 const LISTED_WHOLE: usize = 2;
@@ -3595,6 +3604,275 @@ impl Cagents {
         widget::column::with_children(rows).into()
     }
 
+    /// Agents working in any of `closing_repositories` that are shown in
+    /// another (non-closing, non-internal) project's channel and therefore
+    /// stay running when those projects close.
+    pub(super) fn agents_kept_in_other_projects(
+        &self,
+        closing_repositories: &[&Path],
+    ) -> Vec<KeptElsewhereAgent> {
+        if closing_repositories.is_empty() {
+            return Vec::new();
+        }
+        let closing: HashSet<&Path> = closing_repositories.iter().copied().collect();
+        let internal = self.internal_channels();
+        let mut seen_cards: HashSet<CardId> = HashSet::new();
+        let mut seen_sessions: HashSet<crate::model::TerminalId> = HashSet::new();
+        let mut kept = Vec::new();
+
+        let channel_place =
+            |channel_id: crate::model::ChannelId| -> Option<(PathBuf, String, String)> {
+                if internal.contains(&channel_id) {
+                    return None;
+                }
+                if let Some(model_ch) = self.workspace_model.channel(channel_id) {
+                    let project = self
+                        .workspace_model
+                        .project(&model_ch.repository)
+                        .map(|p| p.name.clone())
+                        .or_else(|| {
+                            self.sidebar_model
+                                .projects
+                                .iter()
+                                .find(|p| p.repository == model_ch.repository)
+                                .map(|p| p.name.clone())
+                        })
+                        .unwrap_or_else(|| {
+                            crate::workspace_model::repository_display_name(
+                                &model_ch.repository,
+                                None,
+                            )
+                        });
+                    let title = if model_ch.title.trim().is_empty() {
+                        "Untitled".to_owned()
+                    } else {
+                        model_ch.title.clone()
+                    };
+                    return Some((model_ch.repository.clone(), project, title));
+                }
+                let local_ch = self
+                    .durable
+                    .channels
+                    .iter()
+                    .find(|ch| ch.id == channel_id)?;
+                let project = self.sidebar_model.project(local_ch.project_id)?;
+                let title = if local_ch.title.trim().is_empty() {
+                    "Untitled".to_owned()
+                } else {
+                    local_ch.title.clone()
+                };
+                Some((project.repository.clone(), project.name.clone(), title))
+            };
+
+        // 1. Open hosted agents working in a closing repository and placed in
+        // another project's channel.
+        for agent in &self.workspace_model.agents {
+            if agent.closed || !closing.contains(agent.spec.target.repository.as_path()) {
+                continue;
+            }
+            let Some(channel_id) = agent.channel() else {
+                continue;
+            };
+            let Some((other_repo, other_project, channel_title)) = channel_place(channel_id) else {
+                continue;
+            };
+            if closing.contains(other_repo.as_path()) {
+                continue;
+            }
+            let agent_card = CardId::from_uuid(agent.id.as_uuid());
+            let view = self.workspace_model.views.iter().find(|view| {
+                view.scope == crate::workspace_model::views::Scope::Channel(channel_id)
+            });
+            let in_view = view.and_then(|view| {
+                view.panes.iter().find(|pane| {
+                    pane.id == agent_card
+                        || match (&pane.kind, &agent.session, &agent.console) {
+                            (CardKind::Chat(s), Some(owner), _) => owner.id() == s.id,
+                            (
+                                CardKind::Terminal(s),
+                                Some(crate::agent_execution::HostedSession::Terminal(owner)),
+                                _,
+                            ) => owner.id == s.id,
+                            (CardKind::Terminal(s), _, Some(console)) => console.id == s.id,
+                            _ => false,
+                        }
+                })
+            });
+            if in_view.is_none() && view.is_some_and(|view| view.retired.contains(&agent_card)) {
+                continue;
+            }
+            let local_card = self.durable.cards.iter().find(|card| {
+                card.existence.is_open()
+                    && (card.id == agent_card
+                        || match (&card.kind, &agent.session, &agent.console) {
+                            (CardKind::Chat(s), Some(owner), _) => owner.id() == s.id,
+                            (
+                                CardKind::Terminal(s),
+                                Some(crate::agent_execution::HostedSession::Terminal(owner)),
+                                _,
+                            ) => owner.id == s.id,
+                            (CardKind::Terminal(s), _, Some(console)) => console.id == s.id,
+                            _ => false,
+                        })
+            });
+            let name = local_card
+                .map(|card| self.card_display_title(card).trim().to_owned())
+                .filter(|title| !title.is_empty())
+                .or_else(|| {
+                    in_view.and_then(|pane| {
+                        pane.user_title
+                            .as_deref()
+                            .or(pane.agent_title.as_deref())
+                            .or(Some(pane.title.as_str()))
+                            .map(str::trim)
+                            .filter(|title| !title.is_empty())
+                            .map(str::to_owned)
+                    })
+                })
+                .or_else(|| {
+                    agent
+                        .name
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|title| !title.is_empty())
+                        .map(str::to_owned)
+                })
+                .unwrap_or_else(|| agent.spec.provider.label().to_owned());
+
+            seen_cards.insert(agent_card);
+            if let Some(card) = local_card {
+                seen_cards.insert(card.id);
+            }
+            if let Some(pane) = in_view {
+                seen_cards.insert(pane.id);
+            }
+            if let Some(owner) = &agent.session {
+                seen_sessions.insert(owner.id());
+            }
+            if let Some(console) = &agent.console {
+                seen_sessions.insert(console.id);
+            }
+            kept.push(KeptElsewhereAgent {
+                agent: name,
+                project: other_project,
+                channel: channel_title,
+            });
+        }
+
+        // 2. Open moved chat panes working in a closing project but filed in
+        // another project's channel (covers chats not tracked in
+        // `workspace_model.agents`).
+        let closing_project_ids: HashSet<ProjectId> = self
+            .sidebar_model
+            .projects
+            .iter()
+            .filter(|project| closing.contains(project.repository.as_path()))
+            .map(|project| project.id)
+            .collect();
+        for card in &self.durable.cards {
+            if !card.existence.is_open() || seen_cards.contains(&card.id) {
+                continue;
+            }
+            let CardKind::Chat(session) = &card.kind else {
+                continue;
+            };
+            if seen_sessions.contains(&session.id) {
+                continue;
+            }
+            let Some(channel_id) = self.durable.card_channels.get(&card.id).copied() else {
+                continue;
+            };
+            let Some((other_repo, other_project, channel_title)) = channel_place(channel_id) else {
+                continue;
+            };
+            if closing.contains(other_repo.as_path()) {
+                continue;
+            }
+            let dir = session.launch.recipe.working_directory.as_path();
+            let in_closing = self
+                .worktree_paths
+                .row_above(dir)
+                .is_some_and(|(at, project, _)| {
+                    closing_project_ids.contains(&project)
+                        && !self.worktree_paths.rows(at).iter().any(|(listed, _)| {
+                            self.sidebar_model
+                                .project(*listed)
+                                .is_some_and(|p| p.repository == other_repo)
+                        })
+                })
+                || closing_repositories.iter().any(|repo| {
+                    let root = crate::workspace_model::primary_checkout(repo);
+                    dir.starts_with(root)
+                        && !dir.starts_with(crate::workspace_model::primary_checkout(&other_repo))
+                });
+            if !in_closing {
+                continue;
+            }
+            seen_cards.insert(card.id);
+            seen_sessions.insert(session.id);
+            let title = self.card_display_title(card).trim();
+            let name = if title.is_empty() {
+                session.launch.provider.label().to_owned()
+            } else {
+                title.to_owned()
+            };
+            kept.push(KeptElsewhereAgent {
+                agent: name,
+                project: other_project,
+                channel: channel_title,
+            });
+        }
+
+        kept
+    }
+
+    /// Dialog rows explaining which agents working in the project(s) being
+    /// closed are shown in another project's channel and will keep running
+    /// there.
+    pub(super) fn kept_elsewhere_rows<'a>(
+        &self,
+        kept: &[KeptElsewhereAgent],
+        subject: Option<&str>,
+    ) -> Vec<Element<'a, Message>> {
+        if kept.is_empty() {
+            return Vec::new();
+        }
+        let heading = match (kept.len(), subject) {
+            (1, Some(name)) => format!(
+                "1 agent works in {name} from another project's channel and will keep running \
+                 there:"
+            ),
+            (count, Some(name)) => format!(
+                "{count} agents work in {name} from other projects' channels and will keep \
+                 running there:"
+            ),
+            (1, None) => "1 agent works in these projects from another project's channel and will \
+                          keep running there:"
+                .to_owned(),
+            (count, None) => format!(
+                "{count} agents work in these projects from other projects' channels and will \
+                 keep running there:"
+            ),
+        };
+        let items = widget::column::with_children(
+            kept.iter()
+                .map(|item| {
+                    super::notice_detail(format!(
+                        "• {} — {} · {}",
+                        item.agent, item.project, item.channel
+                    ))
+                })
+                .collect::<Vec<_>>(),
+        )
+        .spacing(space::XS);
+        let list: Element<'a, Message> = if kept.len() > LISTED_WHOLE {
+            super::dialog_ui::scrolled_region(items, 160.0)
+        } else {
+            items.into()
+        };
+        vec![super::notice_body(heading), list]
+    }
+
     pub(super) fn project_dialog_view(&self) -> Option<Element<'_, Message>> {
         let workspace_hold = self.workspace_write_hold_reason();
         if let Some(removal) = &self.project_ui.remove_dialog {
@@ -3620,8 +3898,11 @@ impl Cagents {
                         ),
                 )),
                 super::notice_body(removal_note(1, count)),
-                super::notice_detail(self.project_removal_kept(removal)),
             ];
+            let kept_elsewhere =
+                self.agents_kept_in_other_projects(&[removal.repository.as_path()]);
+            rows.extend(self.kept_elsewhere_rows(&kept_elsewhere, Some(&removal.name)));
+            rows.push(super::notice_detail(self.project_removal_kept(removal)));
             if let Some(reason) = workspace_hold {
                 rows.push(super::notice_detail(reason));
             }

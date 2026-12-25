@@ -2026,3 +2026,76 @@ fn a_disconnected_console_says_its_agent_still_runs_and_why() {
     let shown = labels(&app);
     assert!(says(&shown, "the second reason"), "{shown:?}");
 }
+
+#[test]
+fn agent_terminal_refused_for_closed_project_offers_reopen_project() {
+    let mut app = super::super::tests::context_inspector_test_app(false);
+    let repository = PathBuf::from("/code/shop/.git");
+    let directory = PathBuf::from("/code/shop");
+    let session = TerminalSession::shell(directory.clone());
+    let card = CardId::new();
+    app.durable.cards.push(CardState::new(
+        card,
+        "shop-agent",
+        CardKind::Terminal(session.clone()),
+    ));
+    app.workspace_model.identity = uuid::Uuid::new_v4();
+    app.workspace_model
+        .agents
+        .push(crate::agent_execution::Agent {
+            name: Some("shop-agent".into()),
+            id: crate::model::AgentId::from_uuid(card.as_uuid()),
+            origin: crate::agent_execution::Origin::User,
+            spec: crate::agent_execution::Spec {
+                provider: crate::agent::Provider::Claude,
+                account: None,
+                model: None,
+                permission_mode: None,
+                reasoning_effort: None,
+                surface: crate::agent_execution::Surface::Terminal,
+                target: crate::agent_execution::Target {
+                    repository: repository.clone(),
+                    directory: directory.clone(),
+                },
+                system_prompt: None,
+            },
+            placement: crate::agent_execution::Placement::Worktree {
+                repository: PathBuf::from("/code/other/.git"),
+                path: PathBuf::from("/code/other"),
+            },
+            session: Some(crate::agent_execution::HostedSession::Terminal(
+                session.clone(),
+            )),
+            console: None,
+            created_ms: 0,
+            closed: false,
+        });
+
+    let refusal = "The target project is not open. `cagents project open /code/shop` opens it";
+
+    // While the project is NOT closed, the refusal keeps its ordinary code.
+    app.fail_terminal_creation(card, refusal, true);
+    assert!(!app.terminal_closed_project(card));
+    assert_ne!(app.failed_pane_lead(card), FailedPaneLead::ReopenProject);
+
+    // Once the project is closed, creation failure offers Reopen project.
+    app.workspace_model.closed_projects.push(repository.clone());
+    app.fail_terminal_creation(card, refusal, true);
+    assert!(app.terminal_closed_project(card));
+    assert_eq!(app.failed_pane_lead(card), FailedPaneLead::ReopenProject);
+    assert_eq!(
+        rendered_button(&app, card, "Reopen project"),
+        Some((true, None))
+    );
+    assert_eq!(rendered_button(&app, card, "Retry"), None);
+
+    // Runtime failure refusal also classifies as PROJECT_CLOSED and offers Reopen project.
+    app.fail_runtime(card, refusal.into());
+    assert!(app.terminal_closed_project(card));
+    assert_eq!(app.terminal_details(card).unwrap().code, PROJECT_CLOSED);
+    assert_eq!(app.failed_pane_lead(card), FailedPaneLead::ReopenProject);
+    assert_eq!(
+        rendered_button(&app, card, "Reopen project"),
+        Some((true, None))
+    );
+}

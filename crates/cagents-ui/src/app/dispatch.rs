@@ -362,8 +362,11 @@ impl Cagents {
         let task = (|| {
         let task = match message {
             Message::TerminalFailure(action) => {
-                if matches!(action, terminal_failure::Action::NewTerminal(_))
-                    && self.refuse_workspace_write()
+                if matches!(
+                    action,
+                    terminal_failure::Action::NewTerminal(_)
+                        | terminal_failure::Action::ReopenProject(_)
+                ) && self.refuse_workspace_write()
                 {
                     return Task::none();
                 }

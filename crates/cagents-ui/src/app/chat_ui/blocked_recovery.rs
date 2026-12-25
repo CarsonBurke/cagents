@@ -855,6 +855,25 @@ impl Cagents {
     /// agent starts once the registry holds the project (see
     /// [`Self::settle_agent_project_reopens`]).
     fn reopen_agent_project(&mut self, card: CardId, repository: PathBuf) {
+        let Some(agent) = self
+            .chat_return_session(card)
+            .and_then(|source| self.open_agent(card, &source))
+        else {
+            return;
+        };
+        let directory = agent.spec.target.directory.clone();
+        self.reopen_closed_project_for_card(card, repository, &directory);
+    }
+
+    /// Reopens `repository` for any agent pane (chat or terminal) refused
+    /// because its working project is closed, and queues `card` to restart
+    /// once the registry holds the project again.
+    pub(in crate::app) fn reopen_closed_project_for_card(
+        &mut self,
+        card: CardId,
+        repository: PathBuf,
+        directory: &Path,
+    ) {
         if self.refuse_workspace_write() {
             return;
         }
@@ -875,13 +894,7 @@ impl Cagents {
             ));
             return;
         }
-        let Some(agent) = self
-            .chat_return_session(card)
-            .and_then(|source| self.open_agent(card, &source))
-        else {
-            return;
-        };
-        let kind = closed_project_kind(&repository, &agent.spec.target.directory);
+        let kind = closed_project_kind(&repository, directory);
         let name = crate::workspace_model::repository_display_name(&repository, None);
         let observed = self
             .project_close_observations()
@@ -900,7 +913,7 @@ impl Cagents {
         }
     }
 
-    fn agent_project_reopening(&self, repository: &Path) -> bool {
+    pub(in crate::app) fn agent_project_reopening(&self, repository: &Path) -> bool {
         self.project_ui.published_reopens.contains_key(repository)
             || self.project_ui.is_reopening(repository)
     }
@@ -917,7 +930,14 @@ impl Cagents {
         let mut starts = Vec::new();
         for (card, repository) in std::mem::take(&mut self.chat_ui.agent_project_reopens) {
             if self.workspace_model.project(&repository).is_some() {
-                starts.push(self.reopen_stopped(card));
+                if matches!(
+                    self.card_state(card).map(|state| &state.kind),
+                    Some(CardKind::Terminal(_))
+                ) {
+                    starts.push(self.retry_card(card));
+                } else {
+                    starts.push(self.reopen_stopped(card));
+                }
             } else if self.agent_project_reopening(&repository) {
                 self.chat_ui.agent_project_reopens.insert(card, repository);
             }
