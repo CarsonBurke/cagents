@@ -221,8 +221,7 @@ impl Service {
         };
         let daemon = PinnedProcess::open(daemon).unwrap();
         assert!(kill_for_good(&paths, &daemon, SOON).unwrap());
-        self.wait_until_none_is_left();
-        assert!(!HostLease::is_held_at(&paths.socket).unwrap());
+        self.assert_nobody_has_its_place();
     }
 
     pub fn log(&self) -> String {
@@ -237,19 +236,17 @@ impl Service {
     /// As [`assert_stays_away`](Self::assert_stays_away), though the socket's
     /// file may be left.
     pub fn assert_nobody_has_its_place(&mut self) {
-        self.wait_until_none_is_left();
-        assert!(!HostLease::is_held_at(&self.socket()).unwrap());
-    }
-
-    fn wait_until_none_is_left(&mut self) {
         let deadline = Instant::now() + SOON;
         loop {
             // The first daemon is this process's child, which has to reap it.
             let _ = self.first.try_wait();
             let left = self.processes();
-            if left.is_empty() {
+            // One that is ending can't be found by its environment any more a
+            // moment before it lets go of its files.
+            if left.is_empty() && !HostLease::is_held_at(&self.socket()).unwrap() {
                 break;
             }
+            // With none listed, somebody still holds the lease.
             assert!(
                 Instant::now() < deadline,
                 "still there: {left:?}: {}",
