@@ -15,7 +15,7 @@ use crate::{
     agent::Provider,
     agent_execution::{
         Accepted, Agent, Authority, Destination, HostedSession, Lineage, Origin, Placement,
-        ResultSummary, Run, State, Submit, Update, WAITS_FOR_SLOT,
+        ResultSummary, Run, STARTED_ON, State, Submit, Update, WAITS_FOR_SLOT,
     },
     model::{AgentId, CardKind, ChannelId, RunId, TerminalId},
 };
@@ -672,7 +672,11 @@ fn requeues_unstarted(tx: &Transaction<'_>, run: &Run) -> Result<bool, Execution
 fn take_back_in(tx: &Transaction<'_>, mut run: Run, carry_on: bool) -> Result<Run, ExecutionError> {
     run.state = State::Accepted;
     run.finished_ms = None;
-    run.result = ResultSummary::default();
+    run.result = ResultSummary {
+        // Which account it starts on was settled for good.
+        diagnostic: started_on(&mut run),
+        ..Default::default()
+    };
     run.revision = run
         .revision
         .checked_add(1)
@@ -699,6 +703,13 @@ fn take_back_in(tx: &Transaction<'_>, mut run: Run, carry_on: bool) -> Result<Ru
         [],
     )?;
     Ok(run)
+}
+
+/// Takes from `run` what says which account its agent started on.
+fn started_on(run: &mut Run) -> Option<String> {
+    run.result
+        .diagnostic
+        .take_if(|said| said.starts_with(STARTED_ON))
 }
 
 /// How a confirmed update gave up `run`'s outcome, if it did.
@@ -4841,6 +4852,9 @@ fn apply_run_update(
                 if result.diagnostic.is_none() {
                     result.diagnostic = went_on;
                 }
+            }
+            if state == State::Succeeded && result.diagnostic.is_none() {
+                result.diagnostic = started_on(&mut run);
             }
             result.bound();
             run.result = result;

@@ -1587,18 +1587,14 @@ pub(super) fn menu<'a>(
                     .into(),
                 );
             } else if state.login_conflict(account).is_none() {
-                let scope = if binds_shells {
-                    "New chats and shells in every worktree of this project"
-                } else {
-                    "New chats in every worktree of this project"
-                };
                 choose.push(
                     crate::ui_controls::popover_item(
                         Icon::Folder,
                         format!("Use for {name} only"),
-                        match state.table.wont_start(repository, &account.account) {
-                            Some(wont_start) => Cow::Owned(format!("{scope}. {wont_start}.")),
-                            None => Cow::Borrowed(scope),
+                        if binds_shells {
+                            "New chats and shells in every worktree of this project"
+                        } else {
+                            "New chats in every worktree of this project"
                         },
                         action(Action::SetProjectDefault(project, id.clone())),
                     )

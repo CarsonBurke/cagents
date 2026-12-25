@@ -10,9 +10,11 @@ use super::super::{
 use super::{
     Registry, Settler, UNACKNOWLEDGED_INTERRUPTION, UNSENT, UNVERIFIED_BEHIND, active_run,
     advance_agent_run_in, channel_open, decode, encode, is_live_agent, limits,
-    pin_agent_directory_in, read_agent, require_checkout, require_placement, saved_conversation,
+    pin_agent_directory_in, read_agent, read_agent_run, require_checkout, require_placement,
+    run_is_unsent, saved_conversation,
 };
 use crate::{
+    account::AccountId,
     agent_execution::{
         AcceptanceError, Accepted, Agent, Destination, DirectoryIdentity, MAX_CHILDREN,
         MAX_PARENT_DEPTH, Origin, Placement, ResultSummary, Run, Spec, State, Submit, Submitted,
@@ -524,6 +526,52 @@ impl Registry {
         .map_err(|error| error.to_string())?;
         tx.commit().map_err(|error| error.to_string())?;
         Ok(true)
+    }
+
+    /// Settles that `agent`, of which nothing has started, starts on
+    /// `account` with `run`, which `said` tells its owner. Returns both as
+    /// they are then.
+    pub(crate) fn settle_agent_account(
+        &mut self,
+        agent: &Agent,
+        run: &Run,
+        account: AccountId,
+        said: String,
+    ) -> Result<(Agent, Run), String> {
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|error| error.to_string())?;
+        let mut settled = read_agent(&tx, agent.id)?;
+        let mut told = read_agent_run(&tx, run.id)?;
+        if settled.spec != agent.spec
+            || settled.session.is_some()
+            || !is_live_agent(&tx, agent.id)?
+            || told != *run
+            || !run_is_unsent(&tx, run.id)?
+        {
+            return Err("The agent changed while its account was settled; try again".into());
+        }
+        settled.spec.account = Some(account);
+        told.result.diagnostic = Some(said);
+        told.result.bound();
+        tx.execute(
+            "UPDATE agents SET record = ?2 WHERE id = ?1",
+            params![agent.id.to_string(), encode(&settled)?],
+        )
+        .map_err(|error| error.to_string())?;
+        tx.execute(
+            "UPDATE agent_runs SET record = ?2 WHERE id = ?1",
+            params![run.id.to_string(), encode(&told)?],
+        )
+        .map_err(|error| error.to_string())?;
+        tx.execute(
+            "UPDATE metadata SET sequence = sequence + 1 WHERE key = 0",
+            [],
+        )
+        .map_err(|error| error.to_string())?;
+        tx.commit().map_err(|error| error.to_string())?;
+        Ok((settled, told))
     }
 
     /// Whether `run` waits, unsent, for a free agent slot.

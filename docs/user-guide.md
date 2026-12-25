@@ -1805,6 +1805,16 @@ The Accounts pane also explains which settings new provider homes share or copy.
 See [Account configuration](account-configuration.md) for Claude settings and MCP
 copies, Codex's independent configuration option, and keyring isolation.
 
+### After you give a project another account
+
+An agent that is still waiting for a free slot follows the project: it starts on the
+account the project has when its turn comes. It starts on the account it was accepted
+with if the new one is signed out, at its limit or being removed, doesn't list its
+model, or isn't sure to give it the same permissions. In the chat that started it,
+point at its row under **Agents** while it works to read which account it was.
+Afterwards, `cagents agent status` says it. An agent that you named an account for,
+or that has started, stays where it is.
+
 ### After you remove an account
 
 Close the chats and terminals that use an account before you remove it. An agent

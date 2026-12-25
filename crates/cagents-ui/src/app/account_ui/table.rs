@@ -42,15 +42,6 @@ pub(in crate::app) enum SavedChats {
     Unknown,
 }
 
-/// What is known of the new agents that wait to start, for an open menu.
-#[derive(Debug, Default)]
-pub(in crate::app) enum WaitingCount {
-    #[default]
-    Counting,
-    Counted(Vec<account::info::WaitingAgents>),
-    Unknown,
-}
-
 /// The pane's own interface state.
 #[derive(Debug, Default)]
 pub(in crate::app) struct Table {
@@ -67,7 +58,6 @@ pub(in crate::app) struct Table {
     pub(in crate::app) confirm_chats: SavedChats,
     /// The account they are copied to first, rather than staying with it.
     pub(in crate::app) confirm_copy_to: Option<AccountId>,
-    pub(in crate::app) waiting: WaitingCount,
     pub(in crate::app) add_menu: bool,
     pub(in crate::app) own_codex_config: bool,
     /// The row being renamed, and the name typed so far.
@@ -97,33 +87,6 @@ impl Table {
             || self.add_menu
             || self.rename.is_some()
             || self.link.is_some()
-    }
-
-    /// What choosing `account` for the project at `repository` does to the
-    /// agents that wait there, if any do or that isn't known.
-    pub(super) fn wont_start(&self, repository: &Path, account: &Account) -> Option<String> {
-        let counted = match &self.waiting {
-            WaitingCount::Counting => return None,
-            WaitingCount::Counted(counted) => counted,
-            WaitingCount::Unknown => {
-                return Some("Couldn't check for waiting agents".to_owned());
-            }
-        };
-        let id = account.id();
-        let agents: usize = counted
-            .iter()
-            .filter(|waiting| {
-                waiting.repository == repository
-                    && waiting.provider == account.provider
-                    && waiting.account != id
-            })
-            .map(|waiting| waiting.agents)
-            .sum();
-        match agents {
-            0 => None,
-            1 => Some("1 waiting agent won't start".to_owned()),
-            agents => Some(format!("{agents} waiting agents won't start")),
-        }
     }
 
     /// Closes the innermost thing open, as Escape does: a popup, and

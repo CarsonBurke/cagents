@@ -334,15 +334,33 @@ fn terminal_starter_ceiling(
     depth: usize,
 ) -> Result<Option<crate::agent_execution::permission::Ceiling>, String> {
     use crate::agent_execution::permission::Ceiling;
+    let owner = registry(host)?
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .terminal_owner(Lineage(terminal))?;
+    let Some(owner) = owner else {
+        return Ok(None);
+    };
+    Ok(Some(
+        starter_ceiling(host, owner, depth)?.unwrap_or_else(Ceiling::unknown),
+    ))
+}
+
+/// The ceiling the live sessions of `starter` have now, for a caller that
+/// holds no authority of theirs, or `None` when none of them runs. One whose
+/// ceiling can't be read counts as asking.
+fn starter_ceiling(
+    host: &SharedHost,
+    starter: Lineage,
+    depth: usize,
+) -> Result<Option<crate::agent_execution::permission::Ceiling>, String> {
+    use crate::agent_execution::permission::Ceiling;
     let sources = {
         let registry = registry(host)?;
         let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
-        let Some(owner) = registry.terminal_owner(Lineage(terminal))? else {
-            return Ok(None);
-        };
-        let mut sessions = registry.lineage_succession(owner)?;
-        if !sessions.contains(&owner.0) {
-            sessions.push(owner.0);
+        let mut sessions = registry.lineage_succession(starter)?;
+        if !sessions.contains(&starter.0) {
+            sessions.push(starter.0);
         }
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
         sessions
@@ -366,39 +384,36 @@ fn terminal_starter_ceiling(
     let Some(depth) = depth.checked_sub(1) else {
         return Ok(Some(Ceiling::unknown()));
     };
-    Ok(Some(
-        sources
-            .into_iter()
-            .map(|(source, foreground)| {
-                let (agents, root_is_agent) = match foreground {
-                    Some((process, is_root)) => {
-                        use crate::model::agent_recovery::{ObservedProgram, observed_program};
-                        match observed_program(process.pid, process.start) {
-                            Some(ObservedProgram::Agent(launch)) => (
-                                vec![crate::agent_execution::PresentedAgent {
-                                    launch,
-                                    process: Some((process.pid, process.start)),
-                                }],
-                                is_root,
-                            ),
-                            Some(ObservedProgram::Other) => (Vec::new(), false),
-                            None => return Ceiling::unknown(),
-                        }
+    Ok(sources
+        .into_iter()
+        .map(|(source, foreground)| {
+            let (agents, root_is_agent) = match foreground {
+                Some((process, is_root)) => {
+                    use crate::model::agent_recovery::{ObservedProgram, observed_program};
+                    match observed_program(process.pid, process.start) {
+                        Some(ObservedProgram::Agent(launch)) => (
+                            vec![crate::agent_execution::PresentedAgent {
+                                launch,
+                                process: Some((process.pid, process.start)),
+                            }],
+                            is_root,
+                        ),
+                        Some(ObservedProgram::Other) => (Vec::new(), false),
+                        None => return Ceiling::unknown(),
                     }
-                    None => (Vec::new(), false),
-                };
-                let presenter = crate::agent_execution::Presenter {
-                    terminal: source.id(),
-                    agents,
-                    root_is_agent,
-                    person: false,
-                };
-                session_ceiling(host, source, Some(&presenter), depth)
-                    .unwrap_or_else(|_| Ceiling::unknown())
-            })
-            .reduce(Ceiling::within)
-            .unwrap_or_else(Ceiling::unknown),
-    ))
+                }
+                None => (Vec::new(), false),
+            };
+            let presenter = crate::agent_execution::Presenter {
+                terminal: source.id(),
+                agents,
+                root_is_agent,
+                person: false,
+            };
+            session_ceiling(host, source, Some(&presenter), depth)
+                .unwrap_or_else(|_| Ceiling::unknown())
+        })
+        .reduce(Ceiling::within))
 }
 
 pub(super) fn submit(
@@ -1122,7 +1137,7 @@ fn start_with_interrupt(
         forgo_continuations(host, &registry, accepted.agent.id)?;
     }
     let (
-        agent,
+        mut agent,
         mut run,
         queued,
         behind,
@@ -1265,6 +1280,16 @@ fn start_with_interrupt(
             return Ok((Start::Queued { behind: None }, None));
         }
         run = store.agent_run(id)?;
+        drop(store);
+        // Nothing of a new agent has started, and once its launch is claimed
+        // below no other start gets here.
+        (agent, run) = match waiting_account::settle(host, &registry, agent, run)? {
+            Ok(settled) => settled,
+            Err(why) => {
+                account_selection::release_run(host, id, false);
+                return Err(fail(why));
+            }
+        };
     }
     let current = |agent| Accepted {
         agent,
@@ -4260,20 +4285,8 @@ pub(in crate::host) fn account_report(
     authority: &Authority,
     query: crate::account::info::Query,
     archived: bool,
-) -> Result<crate::account::info::FullReport, String> {
-    let report = account_info::read(host, authority, query, archived)?;
-    // What the person's projects have waiting is theirs to see. Usage is told
-    // without it too, and then nothing is said of what waits.
-    let waiting = match origin(host, authority) {
-        Ok(Origin::User) => registry(host)
-            .and_then(|registry| waiting_account::waiting(&registry))
-            .inspect_err(|error| {
-                tracing::warn!(%error, "cannot count the agents that wait on their project's account");
-            })
-            .ok(),
-        _ => None,
-    };
-    Ok(crate::account::info::FullReport { report, waiting })
+) -> Result<crate::account::info::Report, String> {
+    account_info::read(host, authority, query, archived)
 }
 
 /// A session listing that says how many sessions of automations that answer

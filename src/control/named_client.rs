@@ -703,34 +703,6 @@ impl ControlClient {
         archived: bool,
         deadline: Option<Instant>,
     ) -> Result<Option<crate::account::info::Report>, ControlError> {
-        Ok(self
-            .full_account_report(authority, query, archived, deadline)?
-            .map(|full| full.report.with_resets_explained()))
-    }
-
-    /// The new agents that wait to start and end if their project is given
-    /// another account. `None` where the daemon doesn't say.
-    pub fn agents_waiting_on_project_accounts(
-        &mut self,
-        authority: crate::agent_execution::Authority,
-    ) -> Result<Option<Vec<crate::account::info::WaitingAgents>>, ControlError> {
-        Ok(self
-            .full_account_report(
-                authority,
-                crate::account::info::Query::default(),
-                false,
-                None,
-            )?
-            .and_then(|full| full.waiting))
-    }
-
-    fn full_account_report(
-        &mut self,
-        authority: crate::agent_execution::Authority,
-        query: crate::account::info::Query,
-        archived: bool,
-        deadline: Option<Instant>,
-    ) -> Result<Option<crate::account::info::FullReport>, ControlError> {
         use crate::terminal_ipc::named::AccountReport;
         if !self.supports(AccountReport::CAPABILITY) {
             return Ok(None);
@@ -745,7 +717,7 @@ impl ControlClient {
             Some(deadline) => self.request_named_until(request, deadline)?,
             None => self.request_named(request)?,
         };
-        Ok(reply.map(|reply| reply.0))
+        Ok(reply.map(|reply| reply.0.with_resets_explained()))
     }
 
     /// `authority` as the selected device knows it: a hosted session's

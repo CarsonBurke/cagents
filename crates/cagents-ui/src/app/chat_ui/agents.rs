@@ -130,7 +130,7 @@ pub(super) fn started_control(child: &Child) -> String {
 }
 
 /// Whether `child` may have ended before anything of it was sent, as one does
-/// whose project was given another account while it waited. The daemon knows.
+/// whose account or channel is gone once its turn comes. The daemon knows.
 pub(super) fn may_never_have_run(child: &Child) -> bool {
     use crate::agent_execution::State;
     child.session.is_none() && matches!(child.run.state, State::Failed | State::Cancelled)
