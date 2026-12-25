@@ -1404,7 +1404,8 @@ exec /usr/bin/git "$@"
         self.tool(self.repo / "scripts/package-macos", PACKAGE_MACOS)
         macos = self.commit("feat(release): build the macOS release")
         self.git("push", "-q", "origin", "main")
-        self.git("update-ref", "refs/tags/remote-only", macos, cwd=self.origin)
+        for tag in ("remote-only", "update-status"):
+            self.git("update-ref", f"refs/tags/{tag}", macos, cwd=self.origin)
         self.bundle(macos)
         bundle = self.root / "bundles/0.2.4"
         bundle.mkdir(parents=True)
