@@ -1166,10 +1166,12 @@ impl Cagents {
                 return (None, Task::none());
             }
         };
-        let scope = self.new_pane_view_with_redirect(
+        let Some(scope) = self.new_pane_view_with_redirect(
             &working_directory,
             !ephemeral && self.shared_views.creating_default.is_none(),
-        );
+        ) else {
+            return (None, Task::none());
+        };
         let (card, opened) =
             self.insert_chat_card_as(session, None, ephemeral, None, None, None, false);
         (Some(card), Task::batch([scope, opened]))

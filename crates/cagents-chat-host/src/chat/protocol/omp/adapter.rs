@@ -496,16 +496,18 @@ impl Adapter for Omp {
                 let command = if restored { "abort" } else { command };
                 if command == "prompt" {
                     let id = text(&frame, "id");
-                    if self.unresolved_legacy_slash.as_deref() == Some(id) {
+                    if let Some(slash) = self
+                        .unresolved_legacy_slash
+                        .take_if(|slash| slash.request == id)
+                    {
                         if frame["success"] == false {
-                            self.unresolved_legacy_slash = None;
                             let reason = prompt_failure_reason(frame["error"].as_str(), None);
                             self.detached_failures
                                 .retain(|failure| failure.request != id);
                             if self.previous_session_request(id) {
                                 publish_detached_failure(
                                     id,
-                                    &earlier_chat_failure(reason),
+                                    &earlier_chat_failure(slash.chat.as_deref(), reason),
                                     &mut step,
                                 );
                             } else {
@@ -513,8 +515,8 @@ impl Adapter for Omp {
                             }
                             return Ok(step);
                         }
-                        if frame["success"] == true && frame["data"]["agentInvoked"] == false {
-                            self.unresolved_legacy_slash = None;
+                        if frame["success"] != true || frame["data"]["agentInvoked"] != false {
+                            self.unresolved_legacy_slash = Some(slash);
                         }
                     }
                     let exact_result = self.execution.as_ref().is_some_and(|execution| {
@@ -792,6 +794,7 @@ impl Adapter for Omp {
                         {
                             self.cancel_stopped_execution(&mut step);
                             self.settle_switched_run(data.get("isSettled").is_none(), &mut step);
+                            self.session_title = None;
                             self.previous_session_sequence = self.sequence;
                             requested_at = self.activity.switch_conversation(request.activity);
                             self.direct_prompt = None;
@@ -957,9 +960,13 @@ impl Adapter for Omp {
                                     .collect(),
                             ));
                         }
+                        let title = session_title(&data["sessionName"]);
+                        if title.is_some() {
+                            self.session_title.clone_from(&title);
+                        }
                         step.events.push(Event::Session {
                             id: id.into(),
-                            title: session_title(&data["sessionName"]),
+                            title,
                         });
                         step.events.push(if self.ready {
                             self.activity_status()
@@ -1480,8 +1487,9 @@ impl Adapter for Omp {
                     frame["status"].as_str(),
                     Some("completed" | "aborted" | "error")
                 ) || (!invoked && frame["status"].is_null());
-                if valid_result && self.unresolved_legacy_slash.as_deref() == Some(request) {
-                    self.unresolved_legacy_slash = None;
+                if valid_result {
+                    self.unresolved_legacy_slash
+                        .take_if(|slash| slash.request == request);
                 }
                 if self.previous_session_request(request) {
                     self.observe_detached_receipt(request, &frame, &mut step);
