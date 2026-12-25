@@ -3526,4 +3526,174 @@ pub(super) mod tests {
         assert_eq!(count, Some(("1000".into(), CountTone::Danger)));
         assert_eq!(description.as_deref(), Some("1,000 conflicts"));
     }
+
+    /// Forward `Tab` and reverse `Shift+Tab` walk every focusable control in
+    /// the inspector card (both when Workspace heads the card and when it sits
+    /// inside a hover-revealed section header) and continue into the status
+    /// bar beneath with zero empty focus steps.
+    #[test]
+    fn inspector_tab_traversal_reaches_every_control_without_dropping_focus() {
+        use crate::sidebar::{SourceControlModel, test_support};
+        use crate::ui_controls::accessibility_probe::headless_renderer;
+        use iced::{
+            Size,
+            advanced::{
+                Layout, layout,
+                widget::{
+                    Operation, Tree,
+                    operation::{self, Outcome, focusable},
+                },
+            },
+            mouse,
+        };
+        use iced_accessibility::{A11yId, IdEq};
+        use std::sync::{Arc, Mutex};
+
+        let renderer = headless_renderer();
+        let limits = layout::Limits::new(
+            Size::ZERO,
+            Size::new(design::INSPECTOR_DEFAULT_WIDTH, 800.0),
+        );
+        let run = |view: &mut Element<'_, Message>,
+                   tree: &mut Tree,
+                   mut operation: Box<dyn Operation>| {
+            let node = view.as_widget_mut().layout(tree, &renderer, &limits);
+            loop {
+                view.as_widget_mut().operate(
+                    tree,
+                    Layout::new(&node),
+                    &renderer,
+                    operation.as_mut(),
+                );
+                match operation.finish() {
+                    Outcome::Chain(next) => operation = next,
+                    _ => break,
+                }
+            }
+        };
+        let focused = |view: &mut Element<'_, Message>, tree: &mut Tree| {
+            let found: Arc<Mutex<Option<widget::Id>>> = Arc::default();
+            let sink = Arc::clone(&found);
+            run(
+                view,
+                tree,
+                Box::new(operation::map(focusable::find_focused(), move |id| {
+                    *sink.lock().unwrap() = Some(id);
+                })),
+            );
+            found.lock().unwrap().clone()
+        };
+        let walk_case = |app: &Cagents, card: CardId, label: &str| {
+            let mut view: Element<'_, Message> = widget::column::with_children(vec![
+                app.context_card_view(card, app.pane_inspector_toggle(card, true)),
+                app.status_bar().expect("status bar enabled"),
+            ])
+            .width(Length::Fill)
+            .into();
+            let mut tree = Tree::new(&view);
+            let node = view.as_widget_mut().layout(&mut tree, &renderer, &limits);
+            let mut count = focusable::count();
+            view.as_widget_mut().operate(
+                &mut tree,
+                Layout::new(&node),
+                &renderer,
+                &mut operation::black_box(&mut count),
+            );
+            let total = match count.finish() {
+                Outcome::Some(count) => count.total,
+                _ => panic!("{label}: focus count unavailable"),
+            };
+            assert!(total >= 6, "{label}: expected inspector + status bar stops");
+
+            let accessible =
+                view.as_widget()
+                    .a11y_nodes(Layout::new(&node), &tree, mouse::Cursor::Unavailable);
+            let name_of = |id: &widget::Id| -> Option<String> {
+                let target = A11yId::from(id.clone());
+                accessible
+                    .root()
+                    .iter()
+                    .chain(accessible.children())
+                    .find(|node| IdEq::eq(node.id(), &target))
+                    .and_then(|node| node.node().label().map(ToOwned::to_owned))
+            };
+
+            let mut forward_ids = Vec::with_capacity(total);
+            for step in 0..total {
+                run(&mut view, &mut tree, Box::new(focusable::focus_next()));
+                let id = focused(&mut view, &mut tree)
+                    .unwrap_or_else(|| panic!("{label}: forward Tab step {step} dropped focus"));
+                forward_ids.push(id);
+            }
+            // One more Tab wraps cleanly back to the first control.
+            run(&mut view, &mut tree, Box::new(focusable::focus_next()));
+            assert_eq!(
+                focused(&mut view, &mut tree),
+                Some(forward_ids[0].clone()),
+                "{label}: forward Tab did not wrap cleanly after visiting all {total} stops"
+            );
+
+            // Reverse Shift+Tab walks every control in exact reverse order.
+            let mut reverse_ids = Vec::with_capacity(total);
+            for step in 0..total {
+                run(&mut view, &mut tree, Box::new(focusable::focus_previous()));
+                let id = focused(&mut view, &mut tree).unwrap_or_else(|| {
+                    panic!("{label}: reverse Shift+Tab step {step} dropped focus")
+                });
+                reverse_ids.push(id);
+            }
+            let expected_reverse: Vec<_> = forward_ids.iter().rev().cloned().collect();
+            assert_eq!(
+                reverse_ids, expected_reverse,
+                "{label}: Shift+Tab order diverged from reverse Tab order"
+            );
+
+            let labels: Vec<String> = forward_ids.iter().filter_map(name_of).collect();
+            let pos = |needle: &str| {
+                labels
+                    .iter()
+                    .position(|name| name.contains(needle))
+                    .unwrap_or_else(|| panic!("{label}: missing {needle:?} in {labels:?}"))
+            };
+            let sc = pos("Show source control");
+            let files = pos("Show files");
+            let search = pos("Show search");
+            let history = pos("Commit history");
+            let phone = pos("Phone");
+            assert!(
+                sc < files && files < search && search < history && history < phone,
+                "{label}: unexpected focus order: {labels:?}"
+            );
+        };
+
+        let mut app = crate::app::tests::context_inspector_test_app(true);
+        app.sidebar_model = test_support::panel_model();
+        app.sidebar_state = test_support::panel_state(&app.sidebar_model);
+        app.sidebar_model.source_control = Some(SourceControlModel::ready(
+            test_support::main_key(),
+            &test_support::snapshot(),
+        ));
+        app.settings.show_status_bar = true;
+        let card = app.workspace.focused().unwrap();
+        {
+            let CardKind::Terminal(session) = &mut app.card_state_mut(card).unwrap().kind else {
+                unreachable!("the test app's pane is a terminal")
+            };
+            session.launch.working_directory = "/repo/main".into();
+        }
+        app.open_pane_inspector_now(card);
+        assert!(app.context_panes(card).1);
+        walk_case(&app, card, "workspace_head");
+
+        // Also exercise the hover-revealed `section_header_in` path where
+        // Environment heads the inspector card and Workspace sits below it.
+        {
+            let CardKind::Terminal(session) = &mut app.card_state_mut(card).unwrap().kind else {
+                unreachable!("the test app's pane is a terminal")
+            };
+            session.launch.working_directory = "/elsewhere/scratch".into();
+        }
+        assert!(!app.context_panes(card).1);
+        walk_case(&app, card, "section_header_in");
+    }
 }
