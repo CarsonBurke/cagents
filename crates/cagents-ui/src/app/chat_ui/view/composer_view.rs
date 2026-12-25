@@ -890,6 +890,24 @@ impl Runtime {
         Some((anchor.into(), popup))
     }
 
+    /// Whether `row` in the `+` menu sits beneath the hairline divider between
+    /// Actions and Commands/Skills.
+    pub(in crate::app::chat_ui) fn composer_menu_row_after_divider(
+        &self,
+        row: usize,
+        transitioning: bool,
+        waiting: bool,
+    ) -> bool {
+        let entries = self.composer_menu(transitioning, waiting);
+        let has_actions = entries
+            .iter()
+            .any(|(entry, _)| matches!(entry, MenuEntry::Row(_)));
+        has_actions
+            && entries
+                .get(row)
+                .is_some_and(|(entry, _)| matches!(entry, MenuEntry::Named(_)))
+    }
+
     /// The `+` menu's own list: a search when there are commands or skills
     /// to find, then the composer's actions, then the commands and skills
     /// the search matches.
@@ -912,12 +930,23 @@ impl Runtime {
             .then(|| self.composer_menu_choice(&entries, &controls))
             .flatten();
         let marked = chosen.map(|index| controls[index].clone());
-        let rows: Vec<Element<'_, Message>> = entries
-            .into_iter()
-            .zip(controls)
-            .enumerate()
-            .map(|(index, ((entry, enabled), control))| match entry {
+        let mut rows: Vec<Element<'_, Message>> = Vec::with_capacity(entries.len() + 1);
+        let mut saw_action = false;
+        let mut divided = false;
+        for (index, ((entry, enabled), control)) in entries.into_iter().zip(controls).enumerate() {
+            let is_named = matches!(entry, MenuEntry::Named(_));
+            if is_named && saw_action && !divided {
+                rows.push(
+                    widget::container(step::hairline_divider())
+                        .padding(iced::Padding::from([space::XS, design::list::INSET]))
+                        .width(Length::Fill)
+                        .into(),
+                );
+                divided = true;
+            }
+            let row_element: Element<'_, Message> = match entry {
                 MenuEntry::Row(row) => {
+                    saw_action = true;
                     let pressed = enabled.then(|| action(self.composer_row_action(row)));
                     let (icon, label, description, name): (_, Cow<'_, str>, Cow<'_, str>, _) =
                         match row {
@@ -957,19 +986,19 @@ impl Runtime {
                                 if wait {
                                     (
                                         Icon::Jump,
-                                        "Reads messages when it's done".into(),
-                                        "Read at its next step".into(),
+                                        "Read at next step".into(),
+                                        "Now waits until turn ends".into(),
                                         Some(
-                                            "Reads messages when it's done. Press to read them at its next step instead",
+                                            "Read at next step. Now waits until the turn ends; press to read messages at its next step",
                                         ),
                                     )
                                 } else {
                                     (
                                         Icon::Jump,
-                                        "Reads messages at its next step".into(),
-                                        "Read when it's done".into(),
+                                        "Wait until turn ends".into(),
+                                        "Now reads at next step".into(),
                                         Some(
-                                            "Reads messages at its next step. Press to read them when it's done instead",
+                                            "Wait until turn ends. Now reads messages at its next step; press to wait until it finishes",
                                         ),
                                     )
                                 }
@@ -984,46 +1013,55 @@ impl Runtime {
                                 Icon::Compress,
                                 "Compact chat".into(),
                                 "Summarize earlier turns".into(),
-                                Some(
-                                    "Compact the chat: summarize earlier turns to free context",
-                                ),
+                                Some("Compact the chat: summarize earlier turns to free context"),
                             ),
                         };
                     let current = RowCurrent::Menu {
                         enter: chosen == Some(index),
                     };
-                    let lead = MenuLead::Column(Some(icon));
-                    let mut button = menu_row(lead, label.clone(), description, None, current)
-                        .id(control)
-                        .on_press_maybe(pressed);
+                    let mut button = menu_row(
+                        Some(icon),
+                        label.clone(),
+                        description,
+                        crate::ui_controls::FadeEdge::End,
+                        None,
+                        current,
+                    )
+                    .id(control)
+                    .on_press_maybe(pressed);
                     button = button.name(name.map_or(label, Cow::Borrowed));
                     Element::from(button)
                 }
                 MenuEntry::Named(name) => {
                     let insertion = name.insertion.clone().into_owned();
                     let kind = completion_kind(name.kind);
+                    // Leading `/` already tells a reader a row is a command;
+                    // only skills carry a quiet tag so command descriptions
+                    // keep the room they need.
+                    let badge = (name.kind == completion::Kind::Skill).then_some(kind);
                     menu_row(
-                        MenuLead::Column(None),
+                        None,
                         name.label(),
                         name.description,
-                        Some(kind),
+                        crate::ui_controls::FadeEdge::End,
+                        badge,
                         RowCurrent::Menu {
                             enter: chosen == Some(index),
                         },
                     )
-                        .name(format!("{kind}: {}", name.label()))
-                        .id(control)
-                        .on_press_maybe(
-                            enabled.then(|| action(Action::ComposerName(target, insertion))),
-                        )
-                        .into()
+                    .name(format!("{kind}: {}", name.label()))
+                    .id(control)
+                    .on_press_maybe(
+                        enabled.then(|| action(Action::ComposerName(target, insertion))),
+                    )
+                    .into()
                 }
-            })
-            .enumerate()
-            .map(|(index, row)| {
-                crate::ui_controls::listbox::option(row, chosen == Some(index))
-            })
-            .collect();
+            };
+            rows.push(crate::ui_controls::listbox::option(
+                row_element,
+                chosen == Some(index),
+            ));
+        }
         let empty = rows.is_empty();
         // The rows scroll beneath the search field inside the popover.
         let list = crate::interaction::overflow_fade_y(

@@ -2858,7 +2858,9 @@ impl Cagents {
                     runtime.composer_search_focused = true;
                     // The list may be scrolled to a row the arrows marked.
                     if let Some(row) = runtime.composer_menu_marked(transitioning, waiting) {
-                        return view::reveal_composer_row(target, row);
+                        let after_divider =
+                            runtime.composer_menu_row_after_divider(row, transitioning, waiting);
+                        return view::reveal_composer_row(target, row, after_divider);
                     }
                 }
             }
@@ -2875,7 +2877,9 @@ impl Cagents {
                 // The arrow says the search has the keyboard, as typing does.
                 runtime.composer_search_focused = true;
                 if let Some(row) = runtime.step_composer_menu(transitioning, waiting, backwards) {
-                    return view::reveal_composer_row(target, row);
+                    let after_divider =
+                        runtime.composer_menu_row_after_divider(row, transitioning, waiting);
+                    return view::reveal_composer_row(target, row, after_divider);
                 }
             }
             Action::ComposerActionsSubmit(target) => {
