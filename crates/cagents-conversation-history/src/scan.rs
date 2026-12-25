@@ -7,6 +7,7 @@
 //! records whose text could matter are parsed; the rest are skipped by a
 //! substring test, which keeps a first read of a large history cheap.
 use crate::agent::Provider;
+use crate::agent::codex::{GoalRecord, goal_record, long_goal};
 use memchr::memmem;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -501,6 +502,8 @@ struct Records<'a> {
     newest_prompt: Option<Option<(String, bool)>>,
     /// Every message as it was written, when a reader wants them all.
     said: Option<Vec<Said>>,
+    /// The user set a Codex goal whose text is in a record still to come.
+    long_goal_asked: bool,
     finder: Finders,
 }
 
@@ -534,6 +537,8 @@ struct Finders {
     codex_context: memmem::Finder<'static>,
     codex_user: memmem::Finder<'static>,
     codex_old_user: memmem::Finder<'static>,
+    codex_goal: memmem::Finder<'static>,
+    codex_goal_update: memmem::Finder<'static>,
     codex_agent: memmem::Finder<'static>,
     codex_old_agent: memmem::Finder<'static>,
     codex_complete: memmem::Finder<'static>,
@@ -561,6 +566,8 @@ impl Finders {
             codex_context: memmem::Finder::new(b"\"turn_context\""),
             codex_user: memmem::Finder::new(b"\"UserMessage\""),
             codex_old_user: memmem::Finder::new(b"\"user_message\""),
+            codex_goal: memmem::Finder::new(br#"source=\"user_goal\""#),
+            codex_goal_update: memmem::Finder::new(b"\"thread_goal_updated\""),
             codex_agent: memmem::Finder::new(b"\"AgentMessage\""),
             codex_old_agent: memmem::Finder::new(b"\"agent_message\""),
             codex_complete: memmem::Finder::new(b"\"task_complete\""),
@@ -598,6 +605,7 @@ impl<'a> Records<'a> {
             reply: None,
             newest_prompt: None,
             said: None,
+            long_goal_asked: false,
             finder: Finders::new(),
         }
     }
@@ -641,7 +649,10 @@ impl<'a> Records<'a> {
             Provider::Codex => {
                 let meta = !declared && has(&self.finder.codex_meta);
                 let context = has(&self.finder.codex_context);
-                let prompt = has(&self.finder.codex_user) || has(&self.finder.codex_old_user);
+                let prompt = has(&self.finder.codex_user)
+                    || has(&self.finder.codex_old_user)
+                    || has(&self.finder.codex_goal)
+                    || self.long_goal_asked && has(&self.finder.codex_goal_update);
                 let agent = has(&self.finder.codex_agent) || has(&self.finder.codex_old_agent);
                 let complete = has(&self.finder.codex_complete);
                 if !(meta || context || prompt || agent || complete || titled) {
@@ -868,6 +879,23 @@ impl<'a> Records<'a> {
                     .and_then(|text| clean_prompt(Provider::Codex, text))
                 {
                     self.prompt(prompt, false);
+                }
+            }
+            // A goal the user set is recorded only as a message to the model.
+            (Some("response_item"), Some("message")) if payload["role"] == "user" => {
+                match content_text(&payload["content"])
+                    .as_deref()
+                    .and_then(goal_record)
+                {
+                    Some(GoalRecord::Asked(goal)) => self.prompt(goal, false),
+                    Some(GoalRecord::AskedLong) => self.long_goal_asked = true,
+                    Some(GoalRecord::Hidden) | None => {}
+                }
+            }
+            (Some("event_msg"), Some("thread_goal_updated")) if self.long_goal_asked => {
+                if let Some(goal) = long_goal(payload) {
+                    self.long_goal_asked = false;
+                    self.prompt(goal, false);
                 }
             }
             (Some("event_msg"), Some("agent_message")) => {
@@ -1481,6 +1509,51 @@ mod tests {
         assert_eq!(summary.prompts, 1);
         assert_eq!(summary.first_prompt.as_deref(), Some("Replaced history"));
         assert_eq!(summary.name, None);
+    }
+
+    #[test]
+    fn a_codex_goal_the_user_set_is_a_prompt() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("rollout.jsonl");
+        let note = |source: &str, body: &str| {
+            let text = format!(
+                "<codex_internal_context source=\"{source}\">\n{body}\n</codex_internal_context>"
+            );
+            json!({"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":text}]}})
+        };
+        let updated = |objective: &str| json!({"type":"event_msg","payload":{"type":"thread_goal_updated","goal":{"objective":objective}}});
+        let long = format!("Then profile it. {}", "x".repeat(700));
+        write(
+            &path,
+            &[
+                json!({"type":"session_meta","payload":{"id":ID,"cwd":"/work/api","source":"cli"}}),
+                note("user_goal", "User set the goal: \"Fix the login test\""),
+                updated("Fix the login test"),
+                note("goal", "Continue working toward the active thread goal."),
+                note("user_goal", "User set goal status: \"paused\"."),
+                note(
+                    "user_goal",
+                    "User set the goal: [objective omitted; exceeds the evidence limit].",
+                ),
+                updated("Fix the login test"),
+                updated(&long),
+                updated(&long),
+            ],
+        );
+        let scan = read(Provider::Codex, &path, None);
+        let summary = scan.summary().unwrap();
+        assert_eq!(summary.prompts, 2);
+        assert_eq!(
+            summary.first_prompt.as_deref(),
+            Some("/goal Fix the login test")
+        );
+        assert!(
+            summary
+                .last_prompt
+                .as_deref()
+                .unwrap()
+                .starts_with("/goal Then profile it.")
+        );
     }
 
     /// Current Codex rollouts carry the user's words only as completed items;

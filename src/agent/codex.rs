@@ -1,4 +1,5 @@
 use super::{Provider, ProviderAdapter};
+use serde_json::Value;
 use std::path::PathBuf;
 
 pub(super) const ADAPTER: ProviderAdapter = ProviderAdapter {
@@ -354,9 +355,131 @@ fn find_rollouts(
     Ok(())
 }
 
+/// What a user message in a rollout is when Codex wrote it about a goal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GoalRecord {
+    /// The person set a goal: the `/goal` that did.
+    Asked(String),
+    /// The person set one too long for Codex to repeat here. The next
+    /// [`long_goal`] has it.
+    AskedLong,
+    /// What Codex tells the model, such as to go on with the goal, or that
+    /// the person paused or cleared it.
+    Hidden,
+}
+
+/// Reads a user message's `text` as one Codex wrote about a goal. A person's
+/// message that only quotes one, with words of their own around it, is not.
+pub fn goal_record(text: &str) -> Option<GoalRecord> {
+    let text = text.trim();
+    let within = |open: &str, close: &str| text.strip_prefix(open)?.strip_suffix(close);
+    if within("<goal_context>", "</goal_context>").is_some()
+        || within("<external_goal_objective>", "</external_goal_objective>").is_some()
+    {
+        return Some(GoalRecord::Hidden);
+    }
+    let (source, body) = within(
+        "<codex_internal_context source=\"",
+        "</codex_internal_context>",
+    )?
+    .split_once("\">")?;
+    if !source
+        .bytes()
+        .all(|byte| matches!(byte, b'a'..=b'z' | b'0'..=b'9' | b'_'))
+    {
+        return None;
+    }
+    // Only this source is the person's doing.
+    let objective = (source == "user_goal")
+        .then(|| body.trim_start().strip_prefix("User set the goal: "))
+        .flatten();
+    let Some(objective) = objective else {
+        return Some(GoalRecord::Hidden);
+    };
+    // A JSON string, on a line of its own, or a remark that it was left out.
+    let objective = objective.lines().next().unwrap_or_default();
+    Some(
+        serde_json::from_str::<String>(objective).map_or(GoalRecord::AskedLong, |objective| {
+            GoalRecord::Asked(goal_request(&objective))
+        }),
+    )
+}
+
+/// The `/goal` behind a [`GoalRecord::AskedLong`], from the
+/// `thread_goal_updated` record Codex writes after it. `None` for a goal
+/// short enough to have been repeated, which is another one.
+pub fn long_goal(payload: &Value) -> Option<String> {
+    /// The longest objective, as JSON, that Codex repeats.
+    const REPEATED: usize = 700;
+    let objective = &payload["goal"]["objective"];
+    let text = objective.as_str()?;
+    (objective.to_string().len() > REPEATED).then(|| goal_request(text))
+}
+
+fn goal_request(objective: &str) -> String {
+    format!("/goal {objective}")
+}
+
 #[cfg(all(test, feature = "host"))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_goal_record_is_told_from_a_message_that_quotes_one() {
+        let note = |source: &str, body: &str| {
+            format!(
+                "<codex_internal_context source=\"{source}\">\n{body}\n</codex_internal_context>"
+            )
+        };
+        let asked = |goal: &str| Some(GoalRecord::Asked(goal.into()));
+        let objective = "Say \"done\"\nand </codex_internal_context> too";
+        let set = format!(
+            "User set the goal: {}\nUser set goal status: \"active\".",
+            serde_json::json!(objective)
+        );
+        assert_eq!(
+            goal_record(&note("user_goal", &set)),
+            asked(&format!("/goal {objective}"))
+        );
+        assert_eq!(
+            goal_record(&note("user_goal", "User set the goal: \"Fix it\"")),
+            asked("/goal Fix it")
+        );
+        assert_eq!(
+            goal_record(&note(
+                "user_goal",
+                "User set the goal: [objective omitted; exceeds the evidence limit].\nUser set goal status: \"active\"."
+            )),
+            Some(GoalRecord::AskedLong)
+        );
+        for hidden in [
+            note("user_goal", "User set goal status: \"paused\"."),
+            note("user_goal", "User cleared the goal."),
+            note("goal", "Continue working toward the active thread goal."),
+            // Nor is a goal's prompt the person's for repeating these words.
+            note("goal", "User set the goal: \"Fix it\""),
+            "<goal_context>\nContinue working\n</goal_context>\n".into(),
+            "<external_goal_objective>Fix it</external_goal_objective>".into(),
+        ] {
+            assert_eq!(goal_record(&hidden), Some(GoalRecord::Hidden), "{hidden}");
+            for written in [
+                format!("{hidden}\nWhy does this show?"),
+                format!("Why does this show?\n{hidden}"),
+            ] {
+                assert_eq!(goal_record(&written), None, "{written}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_goal_too_long_to_repeat_is_read_from_its_update() {
+        let update = |objective: &str| serde_json::json!({"type":"thread_goal_updated","goal":{"objective":objective}});
+        // Codex measures it quoted.
+        assert_eq!(long_goal(&update(&"x".repeat(698))), None);
+        let long = "x".repeat(699);
+        assert_eq!(long_goal(&update(&long)), Some(format!("/goal {long}")));
+        assert_eq!(long_goal(&serde_json::json!({})), None);
+    }
 
     #[test]
     fn rollout_finds_one_dated_thread_file_and_refuses_ambiguity_and_links() {
