@@ -426,7 +426,26 @@ mod tests {
     fn attach(adapter: &mut Codex, reply: Value) -> (Value, Result<Step, String>) {
         let request = connect(adapter);
         let taken = adapter.receive(json!({"id":request["id"],"result":reply}));
+        if taken.is_ok() {
+            finish_setup(adapter);
+        }
         (request["params"].clone(), taken)
+    }
+
+    /// Answers the last request of the setup, after which the chat takes input.
+    fn finish_setup(adapter: &mut Codex) -> Step {
+        assert!(!adapter.ready);
+        let skills = adapter
+            .pending
+            .iter()
+            .find_map(|(id, pending)| matches!(pending, Pending::Skills).then(|| id.clone()))
+            .unwrap();
+        let id: Value = serde_json::from_str(&skills).unwrap();
+        let step = adapter
+            .receive(json!({"id":id,"result":{"data":[]}}))
+            .unwrap();
+        assert!(adapter.ready);
+        step
     }
 
     fn attached(approval: &str, sandbox: &str) -> Codex {
