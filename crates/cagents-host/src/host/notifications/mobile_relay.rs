@@ -19,6 +19,7 @@ use crossbeam_channel::{Receiver, Sender, after, bounded, never, select_biased};
 use notify::{EventKindMask, RecursiveMode, Watcher};
 use serde::Serialize;
 use ureq::{
+    Timeout,
     config::Config,
     http::Uri,
     unversioned::{
@@ -42,9 +43,17 @@ const POLL: Duration = Duration::from_secs(1);
 const WATCH_RETRY: Duration = Duration::from_secs(60);
 const COALESCE: Duration = Duration::from_secs(2);
 const MIN_INTERVAL: Duration = Duration::from_secs(5);
-const MAX_AGE: Duration = Duration::from_secs(30);
-const HTTP_TIMEOUT: Duration = Duration::from_secs(4);
+/// How long an alert nobody has read yet is still worth sending, as after the
+/// network was away. It doesn't run while the computer sleeps.
+const MAX_AGE: Duration = Duration::from_secs(60 * 60);
+const HTTP_TIMEOUT: Duration = Duration::from_secs(7);
+/// For the lookup and for the connection each. Both fit in [`HTTP_TIMEOUT`],
+/// so a failure to connect is told from an answer that never came.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+/// Attempts that may have reached the relay, which would alert again at each.
 const MAX_ATTEMPTS: u32 = 3;
+/// The longest wait between attempts that found no relay.
+const MAX_BACKOFF: Duration = Duration::from_secs(60);
 const GENERIC: &str = "An agent needs you";
 
 type Test = oneshot::Sender<TestOutcome>;
@@ -280,6 +289,8 @@ struct Batch {
     due: Instant,
     expires: Instant,
     attempts: u32,
+    /// Attempts in a row that never reached the relay.
+    unreached: u32,
 }
 
 impl Delivery {
@@ -336,11 +347,14 @@ impl Delivery {
             due: now + COALESCE,
             expires: now + MAX_AGE,
             attempts: 0,
+            unreached: 0,
         });
-        // Collect the initial burst. Once it has been attempted, later
-        // arrivals get their own window and retry budget.
-        if batch.attempts == 0 {
+        // One alert speaks for everything unread. What arrives while it is
+        // tried again renews its window and retry budget.
+        if latest > batch.through {
             batch.through = latest;
+            batch.expires = now + MAX_AGE;
+            batch.attempts = 0;
         }
         let alert = journal
             .unread_events_since(through, batch.through)?
@@ -356,8 +370,19 @@ impl Delivery {
             self.batch = Some(batch);
             return Ok(());
         }
-        batch.attempts += 1;
         let result = send(alert);
+        if result.as_ref().is_err_and(|failure| failure.unreached) {
+            // As while there is no network. Nothing was sent, so trying until
+            // it is back alerts once.
+            let wait = Duration::from_secs(1 << batch.unreached.min(6)).min(MAX_BACKOFF);
+            batch.unreached += 1;
+            batch.due = clock() + wait;
+            self.batch = Some(batch);
+            self.throttle(&settings.server, clock(), Duration::ZERO);
+            return Ok(());
+        }
+        batch.attempts += 1;
+        batch.unreached = 0;
         let retry_after = result.err().and_then(|failure| failure.retry);
         let mut wait = retry_after.unwrap_or_default();
         if retry_after.is_some() && batch.attempts < MAX_ATTEMPTS {
@@ -409,6 +434,26 @@ impl Alert {
 struct Failure {
     message: &'static str,
     retry: Option<Duration>,
+    /// Nothing was sent, as no connection was made.
+    unreached: bool,
+}
+
+/// Whether `error` came before the request was sent.
+fn before_sending(error: &ureq::Error) -> bool {
+    match error {
+        ureq::Error::HostNotFound
+        | ureq::Error::ConnectionFailed
+        | ureq::Error::Timeout(Timeout::Resolve | Timeout::Connect) => true,
+        ureq::Error::Io(error) => matches!(
+            error.kind(),
+            io::ErrorKind::AddrNotAvailable
+                | io::ErrorKind::ConnectionRefused
+                | io::ErrorKind::HostUnreachable
+                | io::ErrorKind::NetworkUnreachable
+                | io::ErrorKind::NetworkDown
+        ),
+        _ => false,
+    }
 }
 
 fn publish(
@@ -426,6 +471,7 @@ fn publish(
         .map_err(|message| Failure {
             message,
             retry: None,
+            unreached: false,
         })?;
     // A journal decision or test command may have selected the destination
     // before an opt-out or a new relay selection was saved.
@@ -433,6 +479,7 @@ fn publish(
         return Err(Failure {
             message: "Mobile notification settings changed",
             retry: None,
+            unreached: false,
         });
     }
     post(&settings.server, &topic, alert)
@@ -451,7 +498,11 @@ impl Resolver for PublicResolver {
         timeout: NextTimeout,
     ) -> Result<ResolvedSocketAddrs, ureq::Error> {
         let mut addresses = self.empty();
-        for &address in &DefaultResolver::default().resolve(uri, config, timeout)? {
+        // Whatever a lookup fails with, no address was found.
+        let found = DefaultResolver::default()
+            .resolve(uri, config, timeout)
+            .map_err(|_| ureq::Error::HostNotFound)?;
+        for &address in &found {
             if public_address(address.ip()) {
                 addresses.push(address);
             }
@@ -472,6 +523,8 @@ impl Http {
             .max_redirects(0)
             .http_status_as_error(false)
             .timeout_global(Some(HTTP_TIMEOUT))
+            .timeout_resolve(Some(CONNECT_TIMEOUT))
+            .timeout_connect(Some(CONNECT_TIMEOUT))
             .max_idle_connections(0)
     }
 
@@ -515,9 +568,10 @@ impl Http {
                     .header("Content-Type", "application/json")
                     .send(&json)
             })
-            .map_err(|_| Failure {
+            .map_err(|error| Failure {
                 message: "Could not reach the mobile notification relay",
                 retry: Some(Duration::ZERO),
+                unreached: before_sending(&error),
             })?;
         let status = response.status();
         if status.is_success() {
@@ -537,6 +591,7 @@ impl Http {
         Err(Failure {
             message: "The mobile notification relay refused the request",
             retry,
+            unreached: false,
         })
     }
 }
