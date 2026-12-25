@@ -454,6 +454,10 @@ impl Claude {
                 detail: Some(String::new()),
             });
         }
+        if child.is_none() && fresh_assistant_output && frame["isSynthetic"] != true {
+            // A request sent again without streaming answers with no start.
+            self.discard_abandoned(step);
+        }
         if child.is_none()
             && fresh_assistant_output
             && frame["isSynthetic"] != true
@@ -732,6 +736,8 @@ impl Claude {
                 match block_type {
                     "" => self.warn_unknown("content", "<untyped>"),
                     "text" | "thinking" | "redacted_thinking" => {
+                        self.streams
+                            .carried(child.unwrap_or(""), &format!("{id}:{index}"));
                         let text = match block_type {
                             "redacted_thinking" => "[Redacted thinking]",
                             "thinking" => string(block, "thinking"),

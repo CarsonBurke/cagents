@@ -6887,6 +6887,195 @@ fn unix_websocket_rejects_oversized_frame_before_receiving_its_payload() {
     server.join().unwrap();
 }
 
+/// A provider that starts its next turn by itself, as Codex does for a goal,
+/// and with `asks` is asked for something whenever a turn ends.
+#[derive(Default)]
+struct TurnAfterTurn {
+    asks: bool,
+    running: Option<u64>,
+    interrupted: Option<u64>,
+}
+
+impl Adapter for TurnAfterTurn {
+    fn initialize(&mut self) -> Result<Step, String> {
+        Ok(Step {
+            writes: vec![json!("hello")],
+            ..Step::default()
+        })
+    }
+
+    fn command(&mut self, command: Command) -> Result<Step, String> {
+        if command != Command::Interrupt {
+            return Err("fixture only stops turns".into());
+        }
+        self.interrupted = self.running;
+        Ok(Step {
+            writes: vec![json!({"interrupt": self.running})],
+            ..Step::default()
+        })
+    }
+
+    fn unstopped_turn_runs(&self) -> bool {
+        self.running.is_some() && self.running != self.interrupted
+    }
+
+    fn receive(&mut self, frame: Value) -> Result<Step, String> {
+        self.running = frame["turn"].as_u64();
+        let writes = match self.running {
+            None if self.asks => vec![json!("suggest")],
+            _ => Vec::new(),
+        };
+        Ok(Step {
+            writes,
+            events: vec![Event::Status {
+                busy: self.running.is_some(),
+                detail: String::new(),
+            }],
+            ..Step::default()
+        })
+    }
+}
+
+/// Closes the chat during its first turn. Returns how closing failed, as it
+/// does when its time is up with a turn that nothing interrupted.
+fn close_in_the_first_turn(spec: ProcessSpec, asks: bool) -> Option<String> {
+    let mut adapter: Box<dyn Adapter> = Box::new(TurnAfterTurn {
+        asks,
+        ..TurnAfterTurn::default()
+    });
+    let mut initial = adapter.initialize().unwrap();
+    let store = preflight(&spec, &mut initial).unwrap();
+    let handle = LocalHandle::start(spec, adapter, initial, store, None, |_| {}).unwrap();
+    until(&handle, |snapshot| snapshot.busy);
+    handle.close().unwrap();
+    handle.failure()
+}
+
+#[test]
+fn closing_interrupts_a_turn_that_starts_in_the_read_that_ends_another() {
+    let peer = r#"
+import json, sys
+def expect(wanted):
+    asked = json.loads(sys.stdin.readline())
+    if asked != wanted:
+        sys.exit(f"{asked} instead of {wanted}")
+def send(*turns):
+    sys.stdout.write("".join(json.dumps({"turn": turn}) + "\n" for turn in turns))
+    sys.stdout.flush()
+expect("hello")
+send(1)
+expect({"interrupt": 1})
+send(None, 2)
+expect("suggest")
+expect({"interrupt": 2})
+send(None)
+sys.stdin.read()
+"#;
+    let spec = json_lines_spec(
+        vec!["-I".into(), "-c".into(), peer.into()],
+        "/usr/bin/python3",
+    );
+    assert_eq!(close_in_the_first_turn(spec, true), None);
+}
+
+/// As [`close_in_the_first_turn`], over a WebSocket. The server answers each
+/// expected request with the turns that then run, and `ends` the connection.
+fn close_a_websocket_in_the_first_turn(
+    asks: bool,
+    exchanges: Vec<(Value, Vec<Option<u64>>)>,
+    ends: impl FnOnce(tungstenite::WebSocket<UnixStream>) + Send + 'static,
+) -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
+    use tungstenite::Message;
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("turns.sock");
+    let listener = crate::descriptor::bind(&path).unwrap();
+    let metadata = std::fs::metadata(&path).unwrap();
+    let server = thread::spawn(move || {
+        let (stream, _) = crate::descriptor::accept(&listener).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut socket = tungstenite::accept(stream).unwrap();
+        for (wanted, turns) in exchanges {
+            let asked = socket.read().unwrap();
+            assert_eq!(
+                serde_json::from_str::<Value>(asked.to_text().unwrap()).unwrap(),
+                wanted
+            );
+            // Flushed together, so one read can bring them all.
+            for turn in turns {
+                let frame = json!({"turn": turn}).to_string();
+                socket.write(Message::Text(frame.into())).unwrap();
+            }
+            socket.flush().unwrap();
+        }
+        ends(socket);
+    });
+    let spec = ProcessSpec {
+        transport: TransportSpec::UnixWebSocket {
+            socket: path,
+            device: metadata.dev(),
+            inode: metadata.ino(),
+        },
+        ..json_lines_spec(Vec::new(), "/nonexistent/codex-websocket-fixture")
+    };
+    let failure = close_in_the_first_turn(spec, asks);
+    server.join().unwrap();
+    failure
+}
+
+#[test]
+fn closing_a_websocket_interrupts_a_turn_that_starts_as_another_ends() {
+    let asked = (json!("suggest"), Vec::new());
+    for asks in [true, false] {
+        let mut exchanges = vec![
+            (json!("hello"), vec![Some(1)]),
+            (json!({"interrupt": 1}), vec![None, Some(2)]),
+        ];
+        exchanges.extend(asks.then(|| asked.clone()));
+        exchanges.push((json!({"interrupt": 2}), vec![None]));
+        exchanges.extend(asks.then(|| asked.clone()));
+        let failure = close_a_websocket_in_the_first_turn(asks, exchanges, |mut socket| {
+            assert!(matches!(
+                socket.read().unwrap(),
+                tungstenite::Message::Close(_)
+            ));
+        });
+        assert_eq!(failure, None, "asks: {asks}");
+    }
+}
+
+#[test]
+fn a_turn_that_starts_after_the_websockets_close_frame_fails_nothing() {
+    let exchanges = vec![
+        (json!("hello"), vec![Some(1)]),
+        (json!({"interrupt": 1}), vec![None]),
+    ];
+    let failure = close_a_websocket_in_the_first_turn(false, exchanges, |mut socket| {
+        assert!(matches!(
+            socket.read().unwrap(),
+            tungstenite::Message::Close(_)
+        ));
+        // Already on its way. Tungstenite sends no text after a close.
+        let start = br#"{"turn":2}"#;
+        let mut frame = vec![0x81, start.len() as u8];
+        frame.extend_from_slice(start);
+        socket.get_mut().write_all(&frame).unwrap();
+    });
+    assert_eq!(failure, None);
+}
+
+#[test]
+fn a_websocket_lost_before_the_interrupted_turn_ends_fails_the_close() {
+    let exchanges = vec![
+        (json!("hello"), vec![Some(1)]),
+        (json!({"interrupt": 1}), Vec::new()),
+    ];
+    assert!(close_a_websocket_in_the_first_turn(false, exchanges, drop).is_some());
+}
+
 // Use the real Claude adapter with a private synthetic executable. The
 // production launcher supplies its explicit child environment; this test
 // never changes caller authority or performs discovery or authentication.
@@ -11850,6 +12039,7 @@ fn repeated_failed_verifications_keep_only_bounded_latest_detail_and_history() {
 /// also behind another, while the conversation goes on taking commands.
 #[test]
 fn each_message_the_provider_answers_later_is_answered_by_itself() {
+    use crate::chat::failure::delivery::LOST_DELIVERY_OUTCOME;
     struct Answers(crossbeam_channel::Sender<()>);
     impl Adapter for Answers {
         fn initialize(&mut self) -> Result<Step, String> {
@@ -11874,18 +12064,19 @@ fn each_message_the_provider_answers_later_is_answered_by_itself() {
                         ..Step::default()
                     }
                 }
-                // The provider's answer to the message `model` names.
-                Command::SetModel { model, .. } => Step {
-                    prompt_acknowledgement: Some(PromptAcknowledgement::Settled {
-                        result: if model.starts_with("refused") {
-                            Err(format!("fixture refuses {model}"))
-                        } else {
-                            Ok(())
-                        },
-                        request: model,
-                    }),
-                    ..Step::default()
-                },
+                // The provider's answer to each message `model` names.
+                Command::SetModel { model, .. } => {
+                    let mut step = Step::default();
+                    for message in model.split('+') {
+                        let result = match message {
+                            "refused" => Err(format!("fixture refuses {message}")),
+                            "unconfirmed" => Err(LOST_DELIVERY_OUTCOME.into()),
+                            _ => Ok(()),
+                        };
+                        step.settle_prompt(message.into(), result);
+                    }
+                    step
+                }
                 _ => return Err("unsupported fixture command".into()),
             })
         }
@@ -11944,6 +12135,15 @@ fn each_message_the_provider_answers_later_is_answered_by_itself() {
         assert_eq!(
             refused.join().unwrap(),
             Err(Rejection::Refused("fixture refuses refused".into()))
+        );
+        // One frame can answer for several, and not know what became of one.
+        let unconfirmed = send("unconfirmed");
+        let kept = send("kept");
+        answer("unconfirmed+kept");
+        assert_eq!(kept.join().unwrap(), Ok(()));
+        assert_eq!(
+            unconfirmed.join().unwrap(),
+            Err(Rejection::Unacknowledged(LOST_DELIVERY_OUTCOME.into()))
         );
     }
     // One the provider never answers may have been taken.
@@ -12323,6 +12523,31 @@ fn idle_close_accepted_request_tears_down_without_another_wake() {
     let stopped = until(&handle, |snapshot| snapshot.exited && handle.is_completed());
     assert!(stopped.error.is_none());
     assert_eq!(handle.0.detached_work.get(), Some(DetachedWork::Spare));
+    handle.close().unwrap();
+}
+
+#[test]
+fn commands_still_queued_when_the_chat_ends_are_refused() {
+    let (handle, release) = pause_idle_stdio_actor();
+    let answer = handle
+        .begin_courier_prompt("hello".into(), CourierEntry::Prompt, Duration::ZERO)
+        .unwrap();
+    let close = queue_idle_close(
+        &handle,
+        IdleClose::Capacity(DetachedWork::Spare),
+        Instant::now() + OWNERSHIP_ACKNOWLEDGEMENT,
+    );
+    // Its turn is settled, so the actor ends without reading its queue again.
+    handle.request_stop();
+    release.send(()).unwrap();
+    assert_eq!(
+        answer.wait(),
+        Err(Rejection::Refused("Chat is closing".into()))
+    );
+    assert_eq!(
+        close.recv().unwrap(),
+        Err(Rejection::Refused("Chat is closing".into()))
+    );
     handle.close().unwrap();
 }
 

@@ -53,6 +53,9 @@ const EMPTY_HEIGHT: f32 = 3.0 * 52.0;
 /// it listed nothing, adds one [`NOTICE_HEIGHT`].
 const HEADER_HEIGHT: f32 = 115.0;
 const PLACES_HEIGHT: f32 = 36.0;
+/// How tall the list is taken to be until it first reports its view: as in a
+/// window with room for the whole panel.
+pub(super) const FIRST_VIEW: f32 = PANEL_MAX_HEIGHT - HEADER_HEIGHT;
 const NOTICE_HEIGHT: f32 = design::LINE_CAPTION + space::S;
 
 /// How tall the header is laid out, with or without the places to look.
@@ -373,13 +376,7 @@ impl Cagents {
         let selected = state.selected_index();
         let rows = ROWS.options(
             state.results.offset(),
-            // Before the list first reports its view, build what the
-            // tallest one could show.
-            if state.results.view() > 0.0 {
-                state.results.view()
-            } else {
-                PANEL_MAX_HEIGHT
-            },
+            state.results.view_or(FIRST_VIEW),
             state.visible.len(),
             |index| {
                 let row = &state.rows[state.visible[index]];

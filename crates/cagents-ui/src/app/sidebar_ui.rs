@@ -1,7 +1,10 @@
 //! Dispatch for the sidebar's actions: navigation, project, channel and
 //! worktree rows, and the confirmations they open.
 use super::*;
-use crate::model::ChannelId;
+use crate::{
+    interaction::{Ends, ListStep},
+    model::ChannelId,
+};
 use cagents_source_control::{CommitAll, commit_all};
 use sidebar::{
     SelectionIntent, SelectionRow,
@@ -576,6 +579,21 @@ impl Cagents {
                         );
                     }
                     return ControlFlow::Break(Task::none());
+                }
+                // Its rows differ in height, so a page is measured as drawn.
+                if let Some(step @ (ListStep::PageUp | ListStep::PageDown)) = ListStep::named(key) {
+                    return ControlFlow::Break(
+                        step.among_drawn(
+                            self.visible_sidebar_rows()
+                                .into_iter()
+                                .map(sidebar::selection_row_focus_id)
+                                .collect(),
+                            sidebar::selection_row_focus_id(row),
+                            Ends::Stop,
+                            sidebar::focus_and_reveal,
+                        )
+                        .map(cosmic::Action::App),
+                    );
                 }
                 self.sidebar_keyboard_neighbor(row, key).map_or_else(Task::none, |row| sidebar::focus_and_reveal(sidebar::selection_row_focus_id(row)).map(cosmic::Action::App))
             }
