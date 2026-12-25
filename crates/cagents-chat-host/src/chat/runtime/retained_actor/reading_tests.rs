@@ -1,8 +1,9 @@
 use super::*;
 use crate::chat::runtime::Update;
 use crate::chat::runtime::retained_actor::transport::{ActorInspection, Attached};
-use crate::chat::{ItemContent, NativeContinuity, RequestKind};
+use crate::chat::{NativeContinuity, RequestKind};
 use serde_json::json;
+use std::sync::Arc;
 
 /// What helpers of released versions answered, as they put it. Each file was
 /// recorded from that release: a chat that waits for a plan's approval, and
@@ -81,14 +82,36 @@ fn an_unknown_word_costs_only_the_part_that_says_it() {
     spoken["role"] = json!("Narrator");
     let mut drawn = items[0].clone();
     drawn["content"] = json!({"Hologram": {"depth": 3}});
+    spoken["id"] = json!("spoken");
+    drawn["id"] = json!("drawn");
+    let mut nameless = drawn.clone();
+    nameless["id"] = json!(7);
     items.insert(1, spoken);
     items.push(drawn);
+    items.push(nameless);
     told["capabilities"]["skill_reach"] = json!("Everywhere");
     told["selected_model"] = json!({"family": "later"});
     told["arrived_later"] = json!([1, 2, 3]);
 
     let read: Snapshot = super::read(told).unwrap();
-    assert_eq!(read.items, known.items);
+    // What says nothing this version knows says that much where it stood.
+    let mut expected = known.items.clone();
+    let unread = |id: &str| {
+        Arc::new(Item {
+            id: id.into(),
+            role: Role::System,
+            content: ItemContent::Text {
+                text: UNREAD_ITEM.into(),
+                thinking: false,
+                phase: Phase::Final,
+            },
+            started_at: known.items[0].started_at,
+            at: known.items[0].at,
+        })
+    };
+    expected.insert(1, unread("spoken"));
+    expected.push(unread("drawn"));
+    assert_eq!(read.items, expected);
     assert_eq!(read.requests, known.requests);
     assert_eq!(read.commands.len(), known.commands.len());
     assert_eq!(read.selected_model, None);
@@ -214,6 +237,133 @@ fn a_request_read_in_part_says_so_and_waits_for_a_person() {
     let mut nameless = known.clone();
     nameless["id"] = json!(7);
     assert!(read(&nameless).requests.is_empty());
+}
+
+#[test]
+fn a_request_that_says_more_than_this_version_knows_is_not_taken_for_whole() {
+    let state = answers(RELEASED[0].1, "asks")["state"].clone();
+    let shown = |state: &Value| {
+        let value: Resident = super::read(state.clone()).unwrap();
+        let Reading(text): Reading<Resident> = serde_json::from_str(&state.to_string()).unwrap();
+        assert_eq!(value.requests, text.requests);
+        assert_eq!(value.request_readings, text.request_readings);
+        value
+    };
+    let known = shown(&state);
+    assert_eq!(known.requests[0].subject, None, "nothing is missing here");
+
+    // A field with nothing in it says nothing.
+    let mut same = state.clone();
+    same["requests"][0]["reach"] = json!({"hosts": [], "until": null, "always": false});
+    assert_eq!(shown(&same).requests, known.requests);
+
+    let subject = json!({
+        "heading": "Claude wants to run a command", "reason": "", "literal": "cargo test",
+        "changes": [], "notes": [], "details": [], "unshown": "", "whole": null,
+        "allows": "allow", "refuses": "deny",
+    });
+    let mut parted = state.clone();
+    parted["requests"][0]["subject"] = subject;
+    let whole = shown(&parted).requests.remove(0);
+    assert!(whole.shows_whole() && !whole.is_marked_for_a_person());
+    let mut kept = parted.clone();
+    kept["requests"][0]["subject"]["allowing_lasts"] = json!("until the chat closes");
+    let mut choice = parted.clone();
+    choice["requests"][0]["actions"][0]["also_allows"] = json!(["every command"]);
+    let mut plan = state.clone();
+    plan["requests"][0]["also_starts"] = json!(3);
+    for (told, asked) in [(kept, &whole), (choice, &whole), (plan, &known.requests[0])] {
+        let read = shown(&told);
+        let request = &read.requests[0];
+        assert_eq!(request.actions, asked.actions, "its answers stay");
+        assert!(!request.shows_whole() && request.is_marked_for_a_person());
+        assert!(request.main_answer().is_none());
+        assert!(
+            read.request_readings.is_empty(),
+            "it isn't answered in one tap"
+        );
+        // Whatever answers by the whole request leaves out what was read of
+        // its parts, which the helper reads as an older client's.
+        let mut answered = request.clone();
+        answered.forget_unread_subject();
+        assert!(asked.reads_as(&answered));
+    }
+}
+
+#[test]
+fn a_line_that_says_more_than_this_version_knows_offers_no_answer() {
+    let state = answers(RELEASED[0].1, "asks")["state"].clone();
+    let known: Resident = super::read(state.clone()).unwrap();
+    let id = known.requests[0].id.clone();
+    for part in ["line", "answers"] {
+        let mut told = state.clone();
+        told["request_readings"][&id]["line"] = json!({
+            "tool": "Bash", "target": {"Command": "cargo test"}, "whole": true,
+        });
+        let whole: Resident = super::read(told.clone()).unwrap();
+        assert!(whole.request_readings.contains_key(&id));
+        told["request_readings"][&id][part]["also"] = json!("Everywhere");
+        let value: Resident = super::read(told.clone()).unwrap();
+        let Reading(text): Reading<Resident> = serde_json::from_str(&told.to_string()).unwrap();
+        for read in [value, text] {
+            assert!(read.request_readings.is_empty(), "{part}");
+            assert_eq!(
+                read.requests, known.requests,
+                "the request itself was read whole"
+            );
+        }
+    }
+}
+
+#[test]
+fn what_changed_is_read_whole_or_asked_for_again() {
+    let snapshot = waiting_snapshot();
+    let mut metadata = snapshot.clone();
+    metadata["items"] = json!([]);
+    metadata["generation"] = json!(9);
+    let mut message = snapshot["items"][0].clone();
+    message["id"] = json!("said");
+    let change = json!({"chat_update": {
+        "chat_id": TerminalId::new(),
+        "update": {
+            "base_generation": 8,
+            "file_changes_unchanged": false,
+            "metadata": metadata,
+            "order": ["said"],
+            "changes": [{"Replace": message}],
+            "children": [],
+        },
+    }});
+    let read = |told: &Value| match serde_json::from_str(&told.to_string()).unwrap() {
+        Some(Presented::Known(ServerResponse::ChatUpdate { update, .. })) => Some(update),
+        Some(Presented::UnknownChange) => None,
+        _ => panic!("a change was read as something else"),
+    };
+    let known = read(&change).unwrap();
+    assert!(!known.metadata.requests[0].is_unread());
+
+    // A request says for itself that it isn't read whole.
+    let mut more = change.clone();
+    more["chat_update"]["update"]["metadata"]["requests"][0]["also_starts"] = json!(3);
+    let more = read(&more).unwrap();
+    assert!(more.metadata.requests[0].is_unread());
+    assert_eq!(more.changes, known.changes);
+
+    let mut drawn = change.clone();
+    drawn["chat_update"]["update"]["changes"][0]["Replace"]["content"] =
+        json!({"Hologram": {"depth": 3}});
+    assert!(read(&drawn).is_none());
+    let mut moved = change.clone();
+    moved["chat_update"]["update"]["changes"] = json!([{"Move": {"id": "said"}}]);
+    assert!(read(&moved).is_none());
+
+    // Nothing changed, and nothing a helper presents with.
+    assert!(
+        serde_json::from_str::<Option<Presented>>("null")
+            .unwrap()
+            .is_none()
+    );
+    assert!(serde_json::from_str::<Presented>(r#"{"pong": {}}"#).is_err());
 }
 
 #[test]

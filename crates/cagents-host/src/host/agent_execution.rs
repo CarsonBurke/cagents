@@ -5901,8 +5901,8 @@ pub(in crate::host) fn losses(
 }
 
 /// Why an agent may only refuse `request` rather than give it `choice`, and
-/// what to do instead: its provider marks it for a person, or the agent is
-/// `limited` to its own mode, in which it is asked itself.
+/// what to do instead: its provider marks it for a person, this version of
+/// cagents can't read all of it, or the agent is `limited` to its own mode, in which it is asked itself.
 fn withheld_from_agent(
     request: &chat::Request,
     choice: &chat::Choice,
@@ -5912,10 +5912,14 @@ fn withheld_from_agent(
 ) -> Option<String> {
     const INSTEAD: &str = "Refuse it, or ask the person to answer it in the child's pane in cagents; the child stays yours.";
     if request.is_marked_for_a_person() {
+        let why = if request.is_unread() {
+            "cagents can't read everything it says".to_owned()
+        } else {
+            format!("{} marks it for a person", provider.label())
+        };
         return Some(format!(
-            "{} other than to refuse it, as {} marks it for a person. {INSTEAD}",
-            chat::PERSON_ONLY,
-            provider.label()
+            "{} other than to refuse it, as {why}. {INSTEAD}",
+            chat::PERSON_ONLY
         ));
     }
     if !limited {

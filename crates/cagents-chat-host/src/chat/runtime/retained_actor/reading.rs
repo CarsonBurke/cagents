@@ -5,7 +5,9 @@
 //! lives, so any version of the daemon may read any other's. A reply is read
 //! as it is first. Only when that fails is the part this version cannot read
 //! left out, and the reply read again: one unknown word then costs a message
-//! or a menu entry, never the conversation. What says who a helper is, and
+//! or a menu entry, never the conversation. A message that says nothing this
+//! version knows keeps its place and says so, and a request for a person's
+//! answer says when any part of it was left out. What says who a helper is, and
 //! what it owns, is never left out; a reply that words that differently is
 //! refused whole. So is a request to a helper, which must do what it was
 //! asked or say that it can't.
@@ -15,12 +17,17 @@ use super::transport::Resident;
 use crate::{
     agent::ActivityState,
     agent_execution::{ResultSummary, State, Update, permission::Restriction},
-    chat::{Item, Request, SkillReach, Snapshot, Subject, Usage},
+    chat::{
+        Item, ItemContent, Phase, Request, RequestReading, Role, SkillReach, Snapshot, Subject,
+        Usage, presentation::Presentation, subject::UNREAD_ITEM,
+    },
+    model::TerminalId,
+    terminal_ipc::ServerResponse,
 };
-use serde::{Deserialize, Deserializer, de::DeserializeOwned};
-use serde_json::{Value, value::RawValue};
+use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
+use serde_json::{Map, Value, value::RawValue};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     sync::{Mutex, PoisonError},
 };
 
@@ -32,9 +39,55 @@ pub(super) trait Told: DeserializeOwned {
     /// Reads what of `told` this version knows the words for, once it could
     /// not be read as it is.
     fn read_known(told: Value) -> Result<Self, String>;
+
+    /// The requests in it that wait for an answer.
+    fn requests(&self) -> &[Request] {
+        &[]
+    }
+
+    /// What it says of them in a line, by their IDs.
+    fn request_readings(&self) -> Option<&BTreeMap<String, RequestReading>> {
+        None
+    }
+}
+
+/// [`Told::requests`] and [`Told::request_readings`] as they came.
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct Asked {
+    requests: Vec<Value>,
+    request_readings: Map<String, Value>,
+}
+
+impl Asked {
+    /// Whether `read` has all that this says. Nobody may take part of a
+    /// request, or of the line it is answered from, for all of it.
+    fn is_whole_in(&self, read: &impl Told) -> bool {
+        let requests = read.requests();
+        requests.len() == self.requests.len()
+            && requests
+                .iter()
+                .zip(&self.requests)
+                .all(|(known, told)| !says_more(told, known))
+            && read.request_readings().is_none_or(|readings| {
+                self.request_readings.iter().all(|(id, told)| {
+                    readings
+                        .get(id)
+                        .is_some_and(|known| !says_more(told, known))
+                })
+            })
+    }
 }
 
 impl Told for Resident {
+    fn requests(&self) -> &[Request] {
+        &self.requests
+    }
+
+    fn request_readings(&self) -> Option<&BTreeMap<String, RequestReading>> {
+        Some(&self.request_readings)
+    }
+
     fn read_known(mut told: Value) -> Result<Self, String> {
         read_requests(&mut told);
         leave_out(
@@ -52,9 +105,16 @@ impl Told for Resident {
 }
 
 impl Told for Snapshot {
+    fn requests(&self) -> &[Request] {
+        &self.requests
+    }
+
     fn read_known(mut told: Value) -> Result<Self, String> {
         read_requests(&mut told);
         read_items(&mut told);
+        if let Some(Value::Array(subagents)) = told.get_mut("subagents") {
+            subagents.iter_mut().for_each(read_items);
+        }
         leave_out(&mut told, &["session_id", "native_continuity"])
     }
 }
@@ -115,12 +175,33 @@ fn ended_run(entry: &Value) -> Option<Value> {
 /// which no helper has as an outcome.
 const UNREAD_OUTCOME: &str = "Presentation";
 
-/// Reads each message by itself, so that a long conversation is read once and
-/// not again for every message in it that has a part left out.
+/// Each message by itself, so that a long conversation is read once and not
+/// again for every message in it that has a part left out.
 fn read_items(told: &mut Value) {
     if let Some(Value::Array(items)) = told.get_mut("items") {
-        items.retain_mut(|item| leave_out::<Item>(item, &["id"]).is_ok());
+        items.retain_mut(|item| {
+            leave_out::<Item>(item, &["id"]).is_ok()
+                || unread_item(item).map(|unread| *item = unread).is_some()
+        });
     }
+}
+
+/// Stands where `item` does. What changes in a conversation is told by the
+/// messages it names, so one that went missing would have to be told again
+/// with all the others, each time.
+fn unread_item(item: &Value) -> Option<Value> {
+    serde_json::to_value(Item {
+        id: part(item, "id")?,
+        role: Role::System,
+        content: ItemContent::Text {
+            text: UNREAD_ITEM.into(),
+            thinking: false,
+            phase: Phase::default(),
+        },
+        started_at: part(item, "started_at"),
+        at: part(item, "at"),
+    })
+    .ok()
 }
 
 /// Nobody may take part of a request for all of it, so one that does not read
@@ -131,11 +212,16 @@ fn read_requests(told: &mut Value) {
     };
     let mut in_part = Vec::new();
     requests.retain_mut(|request| {
-        if <Request as Deserialize>::deserialize(&*request).is_ok() {
-            return true;
-        }
+        let known = match <Request as Deserialize>::deserialize(&*request) {
+            Ok(known) if !says_more(request, &known) => return true,
+            Ok(mut known) => {
+                known.leave_part_unread();
+                Some(known)
+            }
+            Err(_) => known_of_request(request),
+        };
         note("requests");
-        let Some(known) = known_of_request(request) else {
+        let Some(known) = known else {
             return false;
         };
         let Ok(shown) = serde_json::to_value(&known) else {
@@ -147,7 +233,47 @@ fn read_requests(told: &mut Value) {
     });
     // What it says of the request in a line may not be all of it either.
     if let Some(Value::Object(readings)) = told.get_mut("request_readings") {
-        readings.retain(|id, _| !in_part.contains(id));
+        readings.retain(|id, reading| {
+            !in_part.contains(id)
+                && <RequestReading as Deserialize>::deserialize(&*reading)
+                    .is_ok_and(|known| !says_more(reading, &known))
+        });
+    }
+}
+
+/// Whether `told`, which reads as `known`, says something this version does
+/// not know: a field that isn't among those `known` has, unless it says
+/// nothing.
+fn says_more(told: &Value, known: &impl Serialize) -> bool {
+    fn beyond(told: &Value, known: &Value) -> bool {
+        match (told, known) {
+            (Value::Object(told), Value::Object(known)) => {
+                told.iter().any(|(name, told)| match known.get(name) {
+                    Some(known) => beyond(told, known),
+                    None => says_something(told),
+                })
+            }
+            (Value::Array(told), Value::Array(known)) => {
+                told.len() != known.len()
+                    || told
+                        .iter()
+                        .zip(known)
+                        .any(|(told, known)| beyond(told, known))
+            }
+            _ => false,
+        }
+    }
+    serde_json::to_value(known).is_ok_and(|known| beyond(told, &known))
+}
+
+fn says_something(told: &Value) -> bool {
+    match told {
+        Value::Null => false,
+        Value::Bool(told) => *told,
+        Value::Number(told) => told.as_f64() != Some(0.0),
+        Value::String(told) => !told.is_empty(),
+        Value::Array(told) => told.iter().any(says_something),
+        Value::Object(told) => told.values().any(says_something),
     }
 }
 
@@ -187,23 +313,94 @@ impl<'de, T: Told> Deserialize<'de> for Reading<T> {
 
 /// Reads `told` as it is, or as [`Told`].
 pub(super) fn read<T: Told>(told: Value) -> Result<T, String> {
-    match T::deserialize(&told) {
-        Ok(read) => Ok(read),
-        Err(unread) => T::read_known(told).map_err(|_| unread.to_string()),
-    }
+    let unread = match T::deserialize(&told) {
+        Ok(read) if read.requests().is_empty() => return Ok(read),
+        Ok(read) => {
+            if Asked::deserialize(&told).is_ok_and(|asked| asked.is_whole_in(&read)) {
+                return Ok(read);
+            }
+            None
+        }
+        Err(error) => Some(error.to_string()),
+    };
+    T::read_known(told).map_err(|error| unread.unwrap_or(error))
 }
 
 /// For `#[serde(deserialize_with)]`; see [`Told`].
 pub(super) fn told<'de, D: Deserializer<'de>, T: Told>(deserializer: D) -> Result<T, D::Error> {
     let text = Box::<RawValue>::deserialize(deserializer)?;
-    let unread = match serde_json::from_str(text.get()) {
-        Ok(read) => return Ok(read),
-        Err(error) => error,
+    let unread = match serde_json::from_str::<T>(text.get()) {
+        Ok(read) if read.requests().is_empty() => return Ok(read),
+        Ok(read) => {
+            let asked = serde_json::from_str::<Asked>(text.get());
+            if asked.is_ok_and(|asked| asked.is_whole_in(&read)) {
+                return Ok(read);
+            }
+            None
+        }
+        Err(error) => Some(error.to_string()),
     };
     serde_json::from_str(text.get())
         .map_err(|error| error.to_string())
         .and_then(T::read_known)
-        .map_err(|_| serde::de::Error::custom(unread))
+        .map_err(|error| serde::de::Error::custom(unread.unwrap_or(error)))
+}
+
+/// What a helper presents of its conversation to whoever looks at it.
+pub(super) enum Presented {
+    Known(ServerResponse),
+    /// What changed, in words this version doesn't all know. A change is
+    /// taken whole or not at all: ask for the conversation itself.
+    UnknownChange,
+}
+
+impl<'de> Deserialize<'de> for Presented {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        /// [`ServerResponse`], as far as a conversation is presented with it.
+        #[derive(Deserialize)]
+        #[serde(rename_all = "snake_case")]
+        enum Response {
+            ChatSnapshot {
+                chat_id: TerminalId,
+                snapshot: Option<Reading<Snapshot>>,
+            },
+            ChatUpdate {
+                chat_id: TerminalId,
+                update: Box<RawValue>,
+            },
+        }
+        Ok(match Response::deserialize(deserializer)? {
+            Response::ChatSnapshot { chat_id, snapshot } => {
+                Self::Known(ServerResponse::ChatSnapshot {
+                    chat_id,
+                    snapshot: snapshot.map(|Reading(snapshot)| snapshot),
+                })
+            }
+            Response::ChatUpdate { chat_id, update } => match read_change(&update) {
+                Some(update) => Self::Known(ServerResponse::ChatUpdate { chat_id, update }),
+                None => Self::UnknownChange,
+            },
+        })
+    }
+}
+
+/// What changed, unless this version doesn't know a word of it outside a
+/// request, which itself says that it isn't read whole.
+fn read_change(told: &RawValue) -> Option<Presentation> {
+    #[derive(Deserialize)]
+    struct Changed {
+        metadata: Asked,
+    }
+    if let Ok(read) = serde_json::from_str::<Presentation>(told.get())
+        && (read.metadata.requests.is_empty()
+            || serde_json::from_str::<Changed>(told.get())
+                .is_ok_and(|changed| changed.metadata.is_whole_in(&read.metadata)))
+    {
+        return Some(read);
+    }
+    let mut told: Value = serde_json::from_str(told.get()).ok()?;
+    read_requests(told.get_mut("metadata")?);
+    Presentation::deserialize(told).ok()
 }
 
 /// For `#[serde(deserialize_with)]`: what restricts a conversation. One this
