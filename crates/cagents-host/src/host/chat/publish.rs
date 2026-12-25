@@ -821,6 +821,11 @@ pub(super) fn start_publishing(
         chat::protocol::TransportSpec::History
             | chat::protocol::TransportSpec::UnixWebSocket { .. }
     ) {
+        super::super::agent_execution::holds::admit(
+            host,
+            [session.id, requested_source.id],
+            process_launch.session_id.as_deref(),
+        )?;
         check_launch_account(&session.launch)?;
     }
     // Provider-specific process fields derive from the prepared launch.

@@ -1,7 +1,9 @@
 use super::super::tests::{agent_in_a_turn, fixture};
 use super::*;
 use crate::{
-    agent_execution::{AcceptanceError, Accepted, Destination, Origin, State, Submit},
+    agent_execution::{
+        AcceptanceError, Accepted, Destination, HostedSession, Origin, State, Submit,
+    },
     chat::waiting_work::For,
     host::model::{ADDITIONS_SCHEMA, Registry, SCHEMA_VERSION, schema},
 };
@@ -115,6 +117,28 @@ fn what_is_queued_behind_a_marked_run_waits_for_it() {
             (behind, For::Newer)
         ]
     );
+}
+
+/// A mark on a run alone doesn't keep its conversation from being opened.
+#[test]
+fn a_marked_agent_is_found_by_its_session_or_its_conversation() {
+    let (mut registry, _directory, request) = fixture();
+    let (running, session) = agent_in_a_turn(&mut registry, &request);
+    let HostedSession::Chat(chat) = session else {
+        unreachable!()
+    };
+    let conversation = chat.launch.session_id.as_deref();
+    let elsewhere = TerminalId::new();
+    let waits = |session: TerminalId, conversation: Option<&str>| {
+        registry
+            .conversation_waits_for_newer([session], conversation)
+            .unwrap()
+    };
+    hold(&registry, running.run.id);
+    assert!(!waits(chat.id, conversation) && !waits(elsewhere, conversation));
+    hold(&registry, running.agent.id);
+    assert!(waits(chat.id, None) && waits(elsewhere, conversation));
+    assert!(!waits(elsewhere, None) && !waits(elsewhere, Some("another")));
 }
 
 #[test]

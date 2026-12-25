@@ -560,6 +560,14 @@ pub(super) fn start_terminal_view_owned_reserved(
         )?;
     }
     if adoption.is_none() {
+        // A paired view shows a provider that already runs.
+        if !paired {
+            super::super::agent_execution::holds::admit_terminal(
+                shared,
+                &session,
+                execution_recipe.as_ref().unwrap_or(&session.launch),
+            )?;
+        }
         // Its descriptor stays as it is: what it runs alone names the switch.
         execution_recipe = super::super::agent_execution::sandbox::terminal_recipe(
             shared,
