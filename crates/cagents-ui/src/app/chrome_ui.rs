@@ -3278,7 +3278,7 @@ impl Cagents {
         // does what the agent is up to there, which a wider tab shows after
         // its title: only a failure beside something it asks for keeps a
         // mark there, since neither hides the other. The tab's tip says it.
-        let mut trailing_attention = sidebar::attention_indicator(marked);
+        let mut trailing_attention = sidebar::pane_attention_indicator(marked);
         let mark: Element<'_, Message> = match status_mark(status.as_ref(), marked, compact) {
             Some(TabMark::Spinner) => crate::ui_controls::activity_spinner(
                 design::TAB_STATUS_ICON_SIZE as f32,
