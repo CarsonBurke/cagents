@@ -7,6 +7,7 @@ mod reconcile;
 pub(super) mod seed_refusal;
 mod settled_publication;
 mod settlement;
+mod strip_move;
 mod sync;
 mod view_index;
 
@@ -19,6 +20,7 @@ use crate::workspace_model::{
     views::{self, Change, Pane, PendingPaneClose, Scope, View},
 };
 mod removal;
+pub(super) use strip_move::StripMove;
 /// What became of a pane closed before its views answered, once they have.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum DeferredCapture {
