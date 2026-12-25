@@ -317,6 +317,7 @@ pub(super) fn prune_revisions_sql(scoped: bool) -> String {
     )
 }
 
+#[cfg(test)]
 pub(super) fn prune(
     tx: &Transaction<'_>,
     automation: Option<Uuid>,
@@ -324,6 +325,26 @@ pub(super) fn prune(
     limit: usize,
 ) -> Result<(), String> {
     super::super::schema::require_current(tx)?;
+    prune_inner(tx, automation, now_ms, limit)
+}
+
+pub(super) fn prune_with_cache(
+    tx: &Transaction<'_>,
+    cookie_cache: &super::super::schema::CookieCache,
+    automation: Option<Uuid>,
+    now_ms: u64,
+    limit: usize,
+) -> Result<(), String> {
+    super::super::schema::require_current_with_cache(tx, cookie_cache)?;
+    prune_inner(tx, automation, now_ms, limit)
+}
+
+fn prune_inner(
+    tx: &Transaction<'_>,
+    automation: Option<Uuid>,
+    now_ms: u64,
+    limit: usize,
+) -> Result<(), String> {
     let limit = limit.max(1);
     let cutoff = now_ms.saturating_sub(REMOVED_TTL_MS);
     // Protected rows do not consume any settled-history slots. One latest
@@ -414,8 +435,8 @@ impl Registry {
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|e| e.to_string())?;
-        super::super::schema::require_current(&tx)?;
-        prune(&tx, None, now_ms, HISTORY_RETAINED_ROWS)?;
+        super::super::schema::require_current_with_cache(&tx, &self.validated_schema_cookie)?;
+        prune_inner(&tx, None, now_ms, HISTORY_RETAINED_ROWS)?;
         tx.commit().map_err(|e| e.to_string())
     }
 
@@ -453,7 +474,7 @@ impl Registry {
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|e| e.to_string())?;
-        super::super::schema::require_current(&tx)?;
+        super::super::schema::require_current_with_cache(&tx, &self.validated_schema_cookie)?;
         let cutoff = now_ms.saturating_sub(REMOVED_TTL_MS);
         let ids=tx.prepare(&format!("SELECT a.id FROM automations a WHERE a.deleted_ms<?1 AND (
             EXISTS(SELECT 1 FROM automation_firings f JOIN automation_revisions r
@@ -465,7 +486,7 @@ impl Registry {
             .map_err(|e|e.to_string())?.query_map([cutoff],|row| row.get::<_,String>(0))
             .map_err(|e|e.to_string())?.collect::<rusqlite::Result<Vec<_>>>().map_err(|e|e.to_string())?;
         for id in ids {
-            prune(
+            prune_inner(
                 &tx,
                 Some(
                     id.parse()
@@ -511,7 +532,7 @@ impl Registry {
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|e| e.to_string())?;
-        super::super::schema::require_current(&tx)?;
+        super::super::schema::require_current_with_cache(&tx, &self.validated_schema_cookie)?;
         let raw: Option<String> = tx
             .query_row(
                 "SELECT record FROM automation_firings WHERE id=?1",
@@ -547,7 +568,7 @@ impl Registry {
           ON CONFLICT(firing) DO UPDATE SET evidence=excluded.evidence WHERE revision=excluded.revision",
           params![id.to_string(),revision,evidence]).map_err(|e|e.to_string())?;
         compact(&tx, &mut firing)?;
-        prune(&tx, Some(firing.automation), now_ms, HISTORY_RETAINED_ROWS)?;
+        prune_inner(&tx, Some(firing.automation), now_ms, HISTORY_RETAINED_ROWS)?;
         tx.commit().map_err(|e| e.to_string())
     }
 }

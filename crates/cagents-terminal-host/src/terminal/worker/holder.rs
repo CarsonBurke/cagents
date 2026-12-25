@@ -70,6 +70,11 @@ use crate::terminal::{
 /// word a test filter or a person would type.
 const ARGUMENT: &str = "--cagents-terminal-holder";
 /// Protocol 1 holders could not be detached.
+///
+/// Stays as it is from here on, as does [`HISTORY_VERSION`]: a holder runs on
+/// across updates and the way back, and an earlier version adopts no holder
+/// with a later number. What a later one says besides is a field that an
+/// earlier one leaves out.
 const PROTOCOL: u32 = 5;
 /// The holders a daemon can adopt: any that speak detaching.
 const ADOPTABLE: std::ops::RangeInclusive<u32> = 2..=PROTOCOL;
@@ -947,10 +952,28 @@ fn attach_with_replay_protection(
     if require_registered && protocol < PARKABLE {
         return Err("The registered terminal holder cannot park replay".into());
     }
-    if evidence.as_ref().is_some_and(|record| {
-        record.root.pid != pid || (exited.is_none() && !record.root.is_current())
-    }) {
+    if evidence
+        .as_ref()
+        .is_some_and(|record| record.root.pid != pid)
+    {
         return Err("holder root process no longer matches discovery evidence".into());
+    }
+    let mut exited = exited;
+    let mut exited_survivors = exited_survivors;
+    if exited.is_none()
+        && evidence
+            .as_ref()
+            .is_some_and(|record| !record.root.is_current())
+    {
+        let exit_deadline = (Instant::now() + Duration::from_millis(500)).min(deadline);
+        if let Some((wait_status, survivors)) =
+            await_mid_attach_exit(&holder.control, exit_deadline)
+        {
+            exited = Some(wait_status);
+            exited_survivors = survivors;
+        } else {
+            return Err("holder root process no longer matches discovery evidence".into());
+        }
     }
     let conversation_reports = offered_reports(report_token, &mut descriptors)?;
     let history = if protocol == PROTOCOL && history_version == HISTORY_VERSION {
@@ -983,6 +1006,7 @@ fn attach_with_replay_protection(
     let (screen, output) = (decode(screen)?, decode(output)?);
     holder.protocol = protocol;
     holder.adoption_pending = evidence.is_some();
+    holder.replay_protected = protect_replay && evidence.is_some();
     holder.registered = evidence.is_some();
     holder.record = evidence;
     holder.original_role = original_role;
@@ -1281,6 +1305,7 @@ pub(super) struct Holder {
     awaiting_grant: bool,
     fresh_start_pending: bool,
     adoption_pending: bool,
+    replay_protected: bool,
     registered: bool,
     screen_lost: bool,
     cleanup_proved: bool,
@@ -1522,6 +1547,29 @@ impl Holder {
         self.adoption_pending = false;
         Ok(())
     }
+
+    pub(super) fn clear_retained_replay(&mut self) {
+        if !self.replay_protected || self.adoption_pending || self.detached {
+            return;
+        }
+        self.replay_protected = false;
+        let sent = self
+            .control
+            .set_write_timeout(Some(HANDOVER_TIMEOUT))
+            .and_then(|()| send(&self.control, &Request::CommitAdoption, &[]))
+            .and_then(|()| self.control.set_write_timeout(None));
+        if sent.is_err() {
+            return;
+        }
+        if let Some(acknowledged) = self.acknowledged.as_ref() {
+            let _ = await_acknowledgement(
+                acknowledged,
+                Acknowledgement::AdoptionCommitted,
+                Instant::now() + HANDOVER_TIMEOUT,
+            );
+        }
+    }
+
     fn new(control: UnixStream, process: Option<OriginalChild>) -> Self {
         Self {
             control,
@@ -1536,6 +1584,7 @@ impl Holder {
             recoverable_shutdown: false,
             fresh_start_pending: false,
             adoption_pending: false,
+            replay_protected: false,
             registered: false,
             screen_lost: false,
             cleanup_proved: false,
@@ -2549,14 +2598,23 @@ fn serve(control: UnixStream) -> i32 {
             }
             Attendance::Lost => match &residence {
                 Some(residence) => {
-                    let replay = pending_replay.take().unwrap_or_else(|| {
-                        let (screen, lost) = cached_screen.clone().unwrap_or_default();
-                        Replay {
-                            screen,
-                            screen_lost: cached_screen.is_none() || lost,
-                            ..Replay::default()
-                        }
-                    });
+                    let replay = pending_replay
+                        .take()
+                        .filter(|replay| {
+                            !replay.committed_written.is_some_and(|written| {
+                                history
+                                    .as_ref()
+                                    .is_some_and(|history| history.written() != written)
+                            })
+                        })
+                        .unwrap_or_else(|| {
+                            let (screen, lost) = cached_screen.clone().unwrap_or_default();
+                            Replay {
+                                screen,
+                                screen_lost: cached_screen.is_none() || lost,
+                                ..Replay::default()
+                            }
+                        });
                     (
                         registry::socket(&residence.directory, residence.record.terminal),
                         replay,
@@ -2672,19 +2730,75 @@ fn serve(control: UnixStream) -> i32 {
             root.reap();
         }
         if root.exit.is_some() {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            let mut backoff = Duration::from_millis(100);
+            let mut published = false;
             loop {
-                if registry::cleanup::publish(&residence.record, recovery).is_ok()
-                    && residence.retire().is_ok()
-                {
+                let mut non_transient = false;
+                if !published {
+                    match registry::cleanup::publish(&residence.record, recovery) {
+                        Ok(()) => published = true,
+                        Err(error) => {
+                            non_transient = is_non_transient_cleanup_error(&error);
+                        }
+                    }
+                }
+                if published {
+                    match residence.retire() {
+                        Ok(()) => break,
+                        Err(error) => {
+                            non_transient = error
+                                .raw_os_error()
+                                .is_some_and(is_non_transient_cleanup_errno);
+                        }
+                    }
+                }
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if non_transient || remaining.is_zero() {
+                    let _ = residence.retire();
                     break;
                 }
-                // A failed durable write retains this exact small owner;
-                // callers time out honestly and can retry its receipt.
-                thread::sleep(Duration::from_millis(100));
+                thread::sleep(backoff.min(remaining));
+                backoff = (backoff * 2).min(Duration::from_secs(2));
             }
         }
     }
     0
+}
+
+fn is_non_transient_cleanup_errno(errno: libc::c_int) -> bool {
+    matches!(
+        errno,
+        libc::ENOENT | libc::EROFS | libc::EACCES | libc::ENOTDIR
+    )
+}
+
+fn is_non_transient_cleanup_error(error: &str) -> bool {
+    [libc::ENOENT, libc::EROFS, libc::EACCES, libc::ENOTDIR]
+        .into_iter()
+        .any(|errno| error.contains(&format!("(os error {errno})")))
+}
+
+fn await_mid_attach_exit(
+    control: &UnixStream,
+    deadline: Instant,
+) -> Option<(libc::c_int, Vec<ExitedSurvivor>)> {
+    match crate::descriptor_frame::receive_json_with_fds_until::<Report>(
+        control,
+        deadline,
+        MAX_FRAME as usize,
+        0,
+        crate::descriptor_frame::FrameByteOrder::LittleEndian,
+    ) {
+        Ok((
+            Report::Exited {
+                wait_status,
+                survivors,
+            },
+            extra_fds,
+        )) if extra_fds.is_empty() => Some((wait_status, survivors)),
+        _ => None,
+    }
 }
 
 #[derive(Default)]
@@ -2695,6 +2809,13 @@ struct Replay {
     screen_lost: bool,
     acknowledged_prefix: usize,
     protective: bool,
+    uses_history: bool,
+    committed_written: Option<usize>,
+}
+
+struct Handover {
+    protective: bool,
+    uses_history: bool,
 }
 
 impl Replay {
@@ -2785,18 +2906,29 @@ fn attend(
         if targets[0].revents != 0 {
             let request = receive::<Request>(control);
             if matches!(&request, Ok(Some((Request::CommitAdoption, _)))) {
-                let rollback = history
-                    .zip(pending_replay.as_ref())
-                    .map(|(history, replay)| {
-                        let detached =
-                            history.commit_detached(&replay.output[replay.acknowledged_prefix..]);
-                        (history, detached)
-                    });
+                let rollback =
+                    history
+                        .zip(pending_replay.as_ref())
+                        .and_then(|(history, replay)| {
+                            let unacknowledged = &replay.output[replay.acknowledged_prefix..];
+                            (!unacknowledged.is_empty()).then(|| {
+                                let detached = history.commit_detached(unacknowledged);
+                                (history, detached)
+                            })
+                        });
                 if send(control, &Report::AdoptionCommitted, &[]).is_ok() {
-                    if let Some(replay) = pending_replay.as_mut().filter(|replay| replay.protective)
+                    let keep_for_history_fallback = pending_replay.as_ref().is_some_and(|replay| {
+                        replay.uses_history
+                            && history.is_some_and(|history| history.available().is_none())
+                    });
+                    if let Some(replay) = pending_replay
+                        .as_mut()
+                        .filter(|replay| replay.protective || keep_for_history_fallback)
                     {
                         replay.acknowledged_prefix = replay.output.len();
                         replay.screen_lost = true;
+                        replay.protective = false;
+                        replay.committed_written = history.map(History::written);
                     } else {
                         *pending_replay = None;
                     }
@@ -2878,7 +3010,16 @@ fn await_successor(
         if remaining.is_some_and(|remaining| remaining.is_zero()) {
             return None;
         }
-        let reading = open && replay.output.len() < DETACHED_OUTPUT;
+        let fresh = replay
+            .output
+            .len()
+            .saturating_sub(replay.acknowledged_prefix);
+        let remaining_budget = DETACHED_OUTPUT.saturating_sub(fresh).min(
+            DETACHED_OUTPUT
+                .saturating_mul(2)
+                .saturating_sub(replay.output.len()),
+        );
+        let reading = open && remaining_budget > 0;
         let mut targets = [
             libc::pollfd {
                 fd: listener.as_raw_fd(),
@@ -2919,7 +3060,7 @@ fn await_successor(
             root.reap()?;
         }
         if targets[2].revents != 0 {
-            let room = (DETACHED_OUTPUT - replay.output.len()).min(buffer.len());
+            let room = remaining_budget.min(buffer.len());
             // SAFETY: `buffer` has at least `room` writable bytes.
             match unsafe { libc::read(master, buffer.as_mut_ptr().cast(), room) } {
                 read if read > 0 => replay.output.extend_from_slice(&buffer[..read as usize]),
@@ -2932,7 +3073,7 @@ fn await_successor(
         }
         if targets[0].revents != 0
             && let Ok((successor, _)) = crate::descriptor::accept(listener)
-            && let Ok(Some(protective)) = hand_over_root(
+            && let Ok(Some(handover)) = hand_over_root(
                 &successor,
                 master,
                 root,
@@ -2943,7 +3084,9 @@ fn await_successor(
                 history,
             )
         {
-            replay.protective = protective;
+            replay.protective = handover.protective;
+            replay.uses_history = handover.uses_history;
+            replay.committed_written = None;
             return Some((successor, replay));
         }
     }
@@ -3001,23 +3144,23 @@ fn hand_over_root(
     recovery: &mut Option<Recovery>,
     launch_directory: &LaunchDirectoryPin,
     history: Option<&History>,
-) -> io::Result<Option<bool>> {
+) -> io::Result<Option<Handover>> {
     let adopts_orphans = root.adopts_orphans();
     let PtyRoot {
         pid,
         pin,
         exit,
         exited_survivors,
+        private_tmp,
+        activity,
         orphans,
         conversation_reports,
-        ..
     } = root;
     hand_over_with(
         successor,
         master,
         *pid,
         pin.process(),
-        *exit,
         replay,
         record,
         recovery,
@@ -3026,8 +3169,24 @@ fn hand_over_root(
         history,
         conversation_reports.as_ref(),
         || {
+            if exit.is_none() && pin.exited().unwrap_or(false) {
+                let survivors = orphans
+                    .as_mut()
+                    .map_or_else(Vec::new, |orphans| orphans.capture_pre_reap_survivors(*pid));
+                if let Some(status) = reap(*pid) {
+                    *exit = Some(status);
+                    *exited_survivors = survivors;
+                    if let Some(activity) = activity.take() {
+                        activity.reaped();
+                    }
+                    drop(private_tmp.take());
+                    if let Some(orphans) = orphans.as_mut() {
+                        orphans.reap(None);
+                    }
+                }
+            }
             refresh_exited_survivors(*exit, exited_survivors, orphans);
-            exited_survivors.clone()
+            (*exit, exited_survivors.clone())
         },
     )
 }
@@ -3056,7 +3215,6 @@ fn hand_over(
         master,
         pid,
         root,
-        exit,
         replay,
         record,
         recovery,
@@ -3064,8 +3222,9 @@ fn hand_over(
         adopts_orphans,
         history,
         conversation_reports,
-        || exited_survivors.to_vec(),
+        || (exit, exited_survivors.to_vec()),
     )
+    .map(|handover| handover.map(|handover| handover.protective))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3074,7 +3233,6 @@ fn hand_over_with(
     master: RawFd,
     pid: libc::pid_t,
     root: &PinnedProcess,
-    exit: Option<libc::c_int>,
     replay: &Replay,
     record: Option<&Record>,
     recovery: &mut Option<Recovery>,
@@ -3082,8 +3240,8 @@ fn hand_over_with(
     adopts_orphans: bool,
     history: Option<&History>,
     conversation_reports: Option<&Endpoint>,
-    collect_survivors: impl FnOnce() -> Vec<ExitedSurvivor>,
-) -> io::Result<Option<bool>> {
+    observe_exit: impl FnOnce() -> (Option<libc::c_int>, Vec<ExitedSurvivor>),
+) -> io::Result<Option<Handover>> {
     // SAFETY: getuid cannot fail.
     let peer = peer_credentials(successor)?;
     if peer.uid != unsafe { libc::getuid() } {
@@ -3169,7 +3327,7 @@ fn hand_over_with(
             _,
         )) if protocol >= PROTOCOL => (
             proposed,
-            record.is_some() && (protect_replay || replay.protective),
+            record.is_some() && protect_replay,
             history_version,
             conversation_reports,
         ),
@@ -3187,12 +3345,19 @@ fn hand_over_with(
                 .live_proof()
                 .ok_or(io::ErrorKind::PermissionDenied)?,
         )?;
-        if next.source.launch != current.source.launch
-            || next.execution_recipe != current.execution_recipe
-            || (next.source != current.source
+        // The service may be of a version that knows less of them than this
+        // holder does.
+        let same_execution = match (&next.execution_recipe, &current.execution_recipe) {
+            (Some(next), Some(current)) => next.starts_the_same(current),
+            (None, None) => true,
+            _ => false,
+        };
+        if !next.source.launch.starts_the_same(&current.source.launch)
+            || !same_execution
+            || (!next.source.same_ownership(&current.source)
                 && !next.previous_sources.iter().any(|source| {
                     source.id == current.source.id
-                        && source.launch == current.source.launch
+                        && source.launch.starts_the_same(&current.source.launch)
                         && source.continuity.live_proof() == current.source.continuity.live_proof()
                 }))
             || !next.preserves_history(current).map_err(io::Error::other)?
@@ -3222,6 +3387,7 @@ fn hand_over_with(
     let report_offer = conversation_reports
         .filter(|_| accepts_reports)
         .map(Endpoint::offer);
+    let (exit, exited_survivors) = observe_exit();
     let attached = Report::Attached {
         protocol: PROTOCOL,
         pid,
@@ -3234,7 +3400,7 @@ fn hand_over_with(
         root_started: RootPin::started(root),
         adopts_orphans,
         report_token: report_offer.map(|(token, _)| token),
-        exited_survivors: collect_survivors(),
+        exited_survivors,
     };
     // SAFETY: the caller owns this live master for the whole bounded send.
     let master = unsafe { std::os::fd::BorrowedFd::borrow_raw(master) };
@@ -3264,7 +3430,10 @@ fn hand_over_with(
     if proposed.is_some() {
         *recovery = proposed;
     }
-    Ok(Some(protective))
+    Ok(Some(Handover {
+        protective,
+        uses_history: history_version == HISTORY_VERSION && history.is_some(),
+    }))
 }
 
 /// Reads only the memory of a proven orphan holder; does not adopt or release it.

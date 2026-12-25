@@ -2576,7 +2576,7 @@ fn watch_loop_deduplicates_frames_in_tty_and_non_tty_human_modes() {
         WatchOptions {
             interval: Duration::from_secs(3),
             json_output: false,
-            is_terminal: true,
+            clear_screen: true,
         },
         |duration| {
             sleeps.push(duration);
@@ -2609,7 +2609,7 @@ fn watch_loop_deduplicates_frames_in_tty_and_non_tty_human_modes() {
         WatchOptions {
             interval: Duration::from_secs(2),
             json_output: false,
-            is_terminal: false,
+            clear_screen: false,
         },
         |_| index.get() < snapshots.len(),
     )
@@ -2642,7 +2642,7 @@ fn watch_loop_emits_deduplicated_ndjson_and_handles_broken_pipe() {
         WatchOptions {
             interval: Duration::from_secs(1),
             json_output: true,
-            is_terminal: false,
+            clear_screen: false,
         },
         |_| index.get() < frames.len(),
     )
@@ -2680,9 +2680,77 @@ fn watch_loop_emits_deduplicated_ndjson_and_handles_broken_pipe() {
         WatchOptions {
             interval: Duration::from_secs(1),
             json_output: true,
-            is_terminal: false,
+            clear_screen: false,
         },
         |_| true,
     )
     .unwrap();
+}
+
+#[test]
+fn watch_suppresses_ansi_clear_screen_on_dumb_or_empty_term() {
+    assert!(supports_clear_screen(true, Some("xterm-256color")));
+    assert!(supports_clear_screen(true, Some("vt100")));
+    assert!(!supports_clear_screen(true, Some("dumb")));
+    assert!(!supports_clear_screen(true, Some("DUMB")));
+    assert!(!supports_clear_screen(true, Some(" dumb ")));
+    assert!(!supports_clear_screen(true, Some("")));
+    assert!(!supports_clear_screen(true, Some("   ")));
+    assert!(!supports_clear_screen(true, None));
+    assert!(!supports_clear_screen(false, Some("xterm-256color")));
+
+    for term in [Some("dumb"), Some(""), None] {
+        let snapshots = ["frame one", "frame two"];
+        let mut buf = Vec::new();
+        let index = std::cell::Cell::new(0usize);
+        watch_loop(
+            || {
+                let i = index.get();
+                index.set(i + 1);
+                Ok(CommandOutput {
+                    command: "sessions",
+                    data: Value::Null,
+                    human: snapshots[i].to_owned(),
+                })
+            },
+            &mut buf,
+            WatchOptions {
+                interval: Duration::from_secs(2),
+                json_output: false,
+                clear_screen: supports_clear_screen(true, term),
+            },
+            |_| index.get() < snapshots.len(),
+        )
+        .unwrap();
+        let rendered = String::from_utf8(buf).unwrap();
+        assert!(
+            !rendered.contains('\x1b'),
+            "term={term:?} must not emit ANSI escapes: {rendered:?}"
+        );
+        assert_eq!(rendered, "frame one\n---\nframe two\n", "term={term:?}");
+    }
+
+    let mut tty_buf = Vec::new();
+    watch_loop(
+        || {
+            Ok(CommandOutput {
+                command: "sessions",
+                data: Value::Null,
+                human: "frame one".to_owned(),
+            })
+        },
+        &mut tty_buf,
+        WatchOptions {
+            interval: Duration::from_secs(2),
+            json_output: false,
+            clear_screen: supports_clear_screen(true, Some("xterm-256color")),
+        },
+        |_| false,
+    )
+    .unwrap();
+    let tty_rendered = String::from_utf8(tty_buf).unwrap();
+    assert!(
+        tty_rendered.starts_with("\x1b[2J\x1b[HWatching chats and terminals every 2s"),
+        "{tty_rendered:?}"
+    );
 }

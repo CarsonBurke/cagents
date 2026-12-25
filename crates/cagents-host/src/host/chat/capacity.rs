@@ -316,11 +316,7 @@ fn spare(state: &HostState, id: TerminalId, record: &Record) -> Option<Spare> {
     {
         return None;
     }
-    let finished_at = if outdated {
-        handle.finished_at().unwrap_or(0)
-    } else {
-        handle.finished_at()?
-    };
+    let finished_at = handle.finished_at()?;
     Some(Spare {
         id,
         handle: handle.clone(),

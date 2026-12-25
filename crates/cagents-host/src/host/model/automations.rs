@@ -1052,8 +1052,9 @@ impl Registry {
             automation.updated_ms = now_ms;
             write_firing(&tx, &firing)?;
             write_automation(&tx, &automation)?;
-            history::prune(
+            history::prune_with_cache(
                 &tx,
+                &self.validated_schema_cookie,
                 Some(automation.id),
                 now_ms,
                 crate::automations::HISTORY_RETAINED_ROWS,
@@ -1216,8 +1217,9 @@ impl Registry {
         }
         tx.execute("UPDATE metadata SET sequence=sequence+1 WHERE key=0", [])
             .map_err(|e| e.to_string())?;
-        history::prune(
+        history::prune_with_cache(
             &tx,
+            &self.validated_schema_cookie,
             Some(firing.automation),
             now_ms,
             crate::automations::HISTORY_RETAINED_ROWS,
@@ -1593,8 +1595,9 @@ impl Registry {
                 Some(firing.id),
             )?;
         }
-        history::prune(
+        history::prune_with_cache(
             &tx,
+            &self.validated_schema_cookie,
             Some(automation.id),
             now_ms,
             crate::automations::HISTORY_RETAINED_ROWS,
@@ -1791,6 +1794,7 @@ impl Registry {
     /// Acceptance alone is not permission to launch after a schedule changed.
     pub(super) fn automation_dispatch_allowed_in(
         tx: &Transaction<'_>,
+        cookie_cache: &super::schema::CookieCache,
         accepted: &crate::agent_execution::Accepted,
         current_agent: &crate::agent_execution::Agent,
         now_ms: u64,
@@ -1881,8 +1885,9 @@ impl Registry {
             write_automation(tx, &automation)?;
             tx.execute("UPDATE metadata SET sequence=sequence+1 WHERE key=0", [])
                 .map_err(|error| error.to_string())?;
-            history::prune(
+            history::prune_with_cache(
                 tx,
+                cookie_cache,
                 Some(firing.automation),
                 now_ms,
                 crate::automations::HISTORY_RETAINED_ROWS,
@@ -2146,8 +2151,9 @@ impl Registry {
         )?;
         tx.execute("UPDATE metadata SET sequence=sequence+1 WHERE key=0", [])
             .map_err(|error| error.to_string())?;
-        history::prune(
+        history::prune_with_cache(
             &tx,
+            &self.validated_schema_cookie,
             Some(id),
             now_ms,
             crate::automations::HISTORY_RETAINED_ROWS,
@@ -2242,8 +2248,9 @@ impl Registry {
         automation.next = Some(next);
         automation.updated_ms = now_ms;
         write_automation(&tx, &automation)?;
-        history::prune(
+        history::prune_with_cache(
             &tx,
+            &self.validated_schema_cookie,
             Some(id),
             now_ms,
             crate::automations::HISTORY_RETAINED_ROWS,
@@ -2713,7 +2720,15 @@ impl Registry {
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|error| error.to_string())?;
-        let automation = set_enabled_in(&tx, id, expected_revision, enabled, next, now_ms)?;
+        let automation = set_enabled_in(
+            &tx,
+            &self.validated_schema_cookie,
+            id,
+            expected_revision,
+            enabled,
+            next,
+            now_ms,
+        )?;
         tx.commit().map_err(|error| error.to_string())?;
         Ok(automation)
     }
@@ -2754,8 +2769,9 @@ impl Registry {
             params![id.to_string(), now_ms],
         )
         .map_err(|error| error.to_string())?;
-        history::prune(
+        history::prune_with_cache(
             &tx,
+            &self.validated_schema_cookie,
             Some(automation.id),
             now_ms,
             crate::automations::HISTORY_RETAINED_ROWS,
@@ -2947,6 +2963,7 @@ pub(super) fn create_requested_automation_in(
 /// and the scheduled variant do once the person has confirmed.
 pub(super) fn set_enabled_in(
     tx: &Transaction<'_>,
+    cookie_cache: &super::schema::CookieCache,
     id: Uuid,
     expected_revision: u64,
     enabled: bool,
@@ -3002,8 +3019,9 @@ pub(super) fn set_enabled_in(
         },
         None,
     )?;
-    history::prune(
+    history::prune_with_cache(
         tx,
+        cookie_cache,
         Some(automation.id),
         now_ms,
         crate::automations::HISTORY_RETAINED_ROWS,
@@ -3681,8 +3699,9 @@ impl Registry {
                 )?;
             }
         }
-        history::prune(
+        history::prune_with_cache(
             &tx,
+            &self.validated_schema_cookie,
             Some(id),
             now_ms,
             crate::automations::HISTORY_RETAINED_ROWS,
@@ -3752,8 +3771,9 @@ impl Registry {
             // The exact cleanup receipt settles only this precheck's stale
             // pending attention, never a newer pause or another firing.
             automation_notifications::suppress_precheck(&tx, automation.id, firing.id)?;
-            history::prune(
+            history::prune_with_cache(
                 &tx,
+                &self.validated_schema_cookie,
                 Some(automation.id),
                 now_ms,
                 crate::automations::HISTORY_RETAINED_ROWS,
@@ -3824,8 +3844,9 @@ impl Registry {
                 )?;
             }
         }
-        history::prune(
+        history::prune_with_cache(
             &tx,
+            &self.validated_schema_cookie,
             Some(automation.id),
             now_ms,
             crate::automations::HISTORY_RETAINED_ROWS,
@@ -3928,8 +3949,9 @@ impl Registry {
         automation.updated_ms = now_ms;
         write_firing(&tx, &firing)?;
         write_automation(&tx, &automation)?;
-        history::prune(
+        history::prune_with_cache(
             &tx,
+            &self.validated_schema_cookie,
             Some(automation.id),
             now_ms,
             crate::automations::HISTORY_RETAINED_ROWS,

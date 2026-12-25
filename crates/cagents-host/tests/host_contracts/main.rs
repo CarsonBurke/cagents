@@ -32,6 +32,7 @@ mod agent_console_contract;
 mod automation_cli_contract;
 mod automation_establishment_contract;
 mod automation_precheck_contract;
+mod comes_back_contract;
 mod device_close_contract;
 mod older_client_contract;
 mod person_device_shell_contract;
