@@ -1341,6 +1341,8 @@ struct Claude {
     /// to being handed a new one that names nothing until its first prompt.
     resumed: bool,
     cwd: PathBuf,
+    /// What this process's calls did to the folder its Bash runs in.
+    shell_place: shell_place::ShellPlace,
     ready: bool,
     activity: ParentActivity,
     /// Only advertised for a CLI whose async input contract we have verified.
@@ -1823,8 +1825,14 @@ fn session_permission_suggestions(request: &Value) -> Option<Value> {
 /// what it is. The input used to follow the sentences as one line of JSON,
 /// which the surface could only set as more of the sentence. A command is
 /// shown as the command, an edit as the patch it would make, and anything
-/// else as its input with one argument to a line.
-fn permission_description(name: &str, input: &Value, sentences: &[&str]) -> String {
+/// else as its input with one argument to a line. `place` says what isn't
+/// known of where a command runs.
+fn permission_description(
+    name: &str,
+    input: &Value,
+    sentences: &[&str],
+    place: Option<&str>,
+) -> String {
     let mut question: Vec<&str> = sentences
         .iter()
         .map(|sentence| sentence.trim())
@@ -1839,7 +1847,9 @@ fn permission_description(name: &str, input: &Value, sentences: &[&str]) -> Stri
         }
         notes
     } else if name == "Bash" {
-        bash_notes(input)
+        let mut notes = bash_notes(input);
+        notes.extend(place.map(str::to_owned));
+        notes
     } else {
         Vec::new()
     };
@@ -1868,23 +1878,31 @@ fn permission_description(name: &str, input: &Value, sentences: &[&str]) -> Stri
         // them.
         _ => ("text", crate::chat::readable::value(input)),
     };
+    let question = question.join("\n");
     // A call without arguments has nothing to show beneath the question.
     if payload.trim().is_empty() {
-        return question.join("\n");
+        return question;
     }
+    // No fence ahead of the block may open it early, whether Claude's own
+    // words hold one or an argument does.
+    let question = question.replace("```", "'''");
     // The surface reads the block as running from the first fence to the
     // last, so a fence inside the payload is part of it and needs no longer
     // fence around it.
     format!(
-        "{}\n\n```{language}\n{}\n```",
-        question.join("\n"),
+        "{question}\n\n```{language}\n{}\n```",
         payload.trim_end_matches('\n')
     )
 }
 
 /// What a permission request asks, in the parts its card lays out: the same
 /// as [`permission_description`] says in one text.
-fn permission_subject(name: &str, request: &Value, sentences: &[&str]) -> chat::Subject {
+fn permission_subject(
+    name: &str,
+    request: &Value,
+    sentences: &[&str],
+    place: Option<&str>,
+) -> chat::Subject {
     let input = &request["input"];
     let agent = if string(request, "agent_id").is_empty() {
         "Claude"
@@ -1913,6 +1931,7 @@ fn permission_subject(name: &str, request: &Value, sentences: &[&str]) -> chat::
         subject.heading = format!("{agent} wants to run a command");
         subject.literal = string(input, "command").to_owned();
         subject.notes = bash_notes(input);
+        subject.notes.extend(place.map(str::to_owned));
         reason.push(string(input, "description").trim());
         reason.retain(|sentence| !sentence.is_empty());
     } else {
@@ -2118,14 +2137,8 @@ const BASH_DEFAULT_TIMEOUT_MS: u64 = 120_000;
 /// request says so. Each counts only when set: Claude sends them as
 /// `false` too.
 const BASH_WIDENING: [(&str, &str); 2] = [
-    (
-        "dangerouslyDisableSandbox",
-        "The command would run outside the sandbox.",
-    ),
-    (
-        "run_in_background",
-        "The command would keep running in the background.",
-    ),
+    ("dangerouslyDisableSandbox", "Runs outside the sandbox."),
+    ("run_in_background", "Keeps running in the background."),
 ];
 
 /// Whether a Bash call's input is its command and nothing that widens
@@ -2162,10 +2175,7 @@ fn bash_notes(input: &Value) -> Vec<String> {
     let timeout = &input["timeout"];
     let readable_limit = timeout.as_u64().filter(|_| long_timeout(timeout));
     if let Some(limit) = readable_limit {
-        notes.push(format!(
-            "The command may run for up to {}.",
-            duration_words(limit)
-        ));
+        notes.push(format!("Time limit: {}.", duration_words(limit)));
     }
     let others: serde_json::Map<String, Value> = input
         .as_object()
@@ -2868,9 +2878,15 @@ fn injected(content: &Value) -> Injected<'_> {
 }
 
 /// What a reader is told when the model refused and Claude Code withdrew its
-/// reply to answer with another model. The frame is the harness's record of
-/// the switch, not words for a reader.
-const MODEL_REFUSAL_FALLBACK: &str = "The model declined this request, so Claude Code withdrew its reply and is answering with a fallback model.";
+/// reply to answer with another model, `used` where the frame names it. The
+/// frame is the harness's record of the switch, not words for a reader.
+fn model_refusal_fallback(used: Option<&str>) -> String {
+    format!(
+        "The model declined this request, so Claude Code withdrew its reply and is answering with {}.",
+        used.filter(|used| !used.is_empty())
+            .unwrap_or("a fallback model")
+    )
+}
 
 /// What a local slash command such as `/model` printed, which Claude Code
 /// records as a user message wrapped in `<local-command-stdout>` or
@@ -3264,7 +3280,7 @@ impl Claude {
                 step.events.push(Event::Item(text_item(
                     required(frame, "uuid")?.into(),
                     Role::System,
-                    MODEL_REFUSAL_FALLBACK.to_owned(),
+                    model_refusal_fallback(frame["fallback_model"].as_str()),
                     false,
                 )));
             }
@@ -3835,6 +3851,7 @@ mod blocked_calls;
 mod events;
 mod history;
 mod history_branches;
+mod history_scan;
 #[cfg(test)]
 mod history_tests;
 mod login;
@@ -3845,6 +3862,7 @@ mod session;
 mod session_messages;
 mod session_prompts;
 mod session_tasks;
+mod shell_place;
 use super::saved;
 mod schedule;
 mod stop_markers;

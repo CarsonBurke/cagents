@@ -1084,7 +1084,8 @@ async fn codex_sparse_quota_fails_without_publishing_a_replacement_after_late_mo
                         }
                     );
                     assert_eq!(catalog.unwrap().observed_at, 30);
-                    assert_eq!(identity.is_some(), account_kind == 0);
+                    // A key is a sign-in, though it names nobody.
+                    assert_eq!(identity.is_some(), matches!(account_kind, 0 | 2));
                 }
                 (_, other) => panic!("unexpected sparse-quota/account result: {other:?}"),
             }
@@ -1375,6 +1376,18 @@ PATH=/fixture/bin eval "$3"
         shell_path(&shell, Duration::from_secs(5)).await,
         Some("/fixture/bin".into())
     );
+}
+
+/// An installer that leaves the startup files alone has still installed.
+#[test]
+fn the_persons_own_programs_are_searched_last() {
+    let own = Path::new("/home/fixture/.local/bin");
+    assert_eq!(
+        with_directory("/usr/bin:/bin".into(), own),
+        "/usr/bin:/bin:/home/fixture/.local/bin"
+    );
+    let listed = "/home/fixture/.local/bin:/usr/bin";
+    assert_eq!(with_directory(listed.into(), own), listed);
 }
 
 #[test]

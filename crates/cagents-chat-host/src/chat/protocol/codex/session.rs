@@ -1049,6 +1049,13 @@ impl Codex {
                 *event = session_notice(std::mem::take(message));
             }
         }
+        // A block is the conversation's to show, whoever it stopped.
+        step.events.extend(
+            events
+                .iter()
+                .filter(|event| matches!(event, Event::PermissionDenied(_)))
+                .cloned(),
+        );
         step.events.extend(chat::child_events(id, events));
     }
     pub(super) fn remove_unloaded_notice(&mut self, id: &str, step: &mut Step) {
@@ -1113,9 +1120,9 @@ impl Codex {
                 step.events
                     .extend(parse_item(value, true, id)?.into_iter().map(Event::Item));
             }
-            if let Some(message) = turn["error"]["message"].as_str() {
+            if turn["error"]["message"].is_string() {
                 step.events.push(Event::Error {
-                    message: message.into(),
+                    message: errors::error_report(&turn["error"]),
                     fatal: false,
                 });
             }
@@ -1171,6 +1178,94 @@ impl Codex {
             "thread/queue/list",
             json!({"threadId":self.thread, "limit":64}),
             Pending::QueueList,
+        )
+    }
+
+    /// Whether a message has nothing to wait for: no work, and no queue that
+    /// it would go ahead of.
+    pub(super) fn nothing_ahead(&self) -> bool {
+        !self.activity.is_busy()
+            && !self.compaction_pending()
+            && self.submissions.next_queued().is_none()
+            && !self.pending.values().any(|pending| {
+                matches!(
+                    pending,
+                    Pending::QueueAdd | Pending::QueueStart | Pending::QueueList
+                )
+            })
+    }
+
+    pub(super) fn stop_queue(&mut self) {
+        self.stopped = Some(Stopped {
+            after: self.next_id,
+            written: Vec::new(),
+        });
+    }
+
+    /// Codex took up `request`, which starts a turn, and goes on to its queue
+    /// after that one, unless a stop has been asked for since.
+    pub(super) fn turn_taken_up(&mut self, request: &Value) {
+        let number = request
+            .as_str()
+            .and_then(|id| id.strip_prefix("cagents-")?.parse::<u64>().ok());
+        if let Some(stopped) = &self.stopped
+            && number.is_some_and(|number| number > stopped.after)
+        {
+            self.stopped = None;
+        }
+    }
+
+    pub(super) fn queue_after_turn(&mut self, interrupted: bool, step: &mut Step) {
+        self.goals.keep_turn();
+        if interrupted {
+            if self.stopped.is_none() {
+                self.stop_queue();
+            }
+            self.read_stopped_queue(step);
+        } else if !self.stop_unconfirmed() {
+            // A goal can have begun another turn, which such a stop is for.
+            self.stopped = None;
+        }
+    }
+
+    /// Reads the queue, to start it if a message was written since the stop.
+    pub(super) fn read_stopped_queue(&mut self, step: &mut Step) {
+        if self
+            .stopped
+            .as_ref()
+            .is_some_and(|stopped| !stopped.written.is_empty())
+            && let Err(error) = self.read_queue(step)
+        {
+            tracing::debug!(%error, "Could not read the queue to start after a stop");
+        }
+    }
+
+    /// Starts the queue if it holds a message written since the stop, now
+    /// that all of it is listed. Codex goes on to the rest after that turn.
+    fn start_stopped_queue(&mut self, step: &mut Step) -> Result<(), String> {
+        let Some(stopped) = &self.stopped else {
+            return Ok(());
+        };
+        if self.activity.is_busy()
+            || !self.submissions.queued_any(&stopped.written)
+            // Once answered, the queue is read again or a turn is stopped.
+            || self.pending.values().any(|pending| {
+                matches!(
+                    pending,
+                    Pending::QueueStart
+                        | Pending::QueueDelete(_)
+                        | Pending::GoalStop { until: Some(_), .. }
+                )
+            })
+        {
+            return Ok(());
+        }
+        let id = self.submissions.next_queued().map(str::to_owned);
+        self.call(
+            step,
+            "thread/queue/start",
+            json!({"threadId":self.thread,"queuedSubmissionId":id}),
+            Pending::QueueStart,
         )
     }
 
@@ -1313,6 +1408,7 @@ impl Codex {
             step.events
                 .push(Event::QueueChanged(std::mem::take(&mut self.queue_listing)));
             self.tell_blocked_messages(step)?;
+            self.start_stopped_queue(step)?;
         }
         Ok(())
     }
@@ -1472,16 +1568,95 @@ impl Codex {
         let cwd = self.cwd.clone();
         self.call(step, "skills/list", json!({"cwds":[cwd]}), Pending::Skills)
     }
+    /// Asks for the chosen model and effort in the running turn as well.
+    ///
+    /// The choice is staged for the next turn whatever comes of this: Codex
+    /// takes it into a turn only where its `step_model_switching` feature is
+    /// on and the turn allows it. Until it says so, the running turn is shown
+    /// with the model it started with.
+    pub(super) fn change_running_model(&mut self, step: &mut Step) {
+        let (Some(turn), Some(model)) = (
+            self.confirmed_turn().map(str::to_owned),
+            self.selected.clone(),
+        ) else {
+            return;
+        };
+        let reasoning = self
+            .reasoning
+            .clone()
+            .or_else(|| self.default_reasoning.get(&model).cloned());
+        // Codex reads no effort as the one the turn has, so a default it
+        // hasn't named can't be asked for.
+        if reasoning.is_none()
+            && self
+                .models
+                .iter()
+                .any(|known| known.id == model && !known.reasoning.is_empty())
+        {
+            return;
+        }
+        let asked = self
+            .pending
+            .values()
+            .any(|pending| matches!(pending, Pending::TurnModel { .. }));
+        if !asked
+            && self.running_model.as_ref() == Some(&model)
+            && self.running_reasoning == reasoning
+        {
+            return;
+        }
+        let mut params = json!({"threadId":self.thread,"turnId":turn,"model":model});
+        if let Some(effort) = &reasoning {
+            params["effort"] = json!(effort);
+        }
+        if let Err(error) = self.call(
+            step,
+            "turn/settings/update",
+            params,
+            Pending::TurnModel {
+                turn,
+                model,
+                reasoning,
+            },
+        ) {
+            tracing::debug!(error, "Could not ask for the model in the running turn");
+        }
+    }
+    /// Codex took `model` into the rest of `turn`.
+    pub(super) fn running_model_changed(
+        &mut self,
+        turn: &str,
+        model: String,
+        reasoning: Option<String>,
+        step: &mut Step,
+    ) {
+        if let Some((_, priced, _)) = self.turn_pricing.iter_mut().find(|(id, _, _)| id == turn) {
+            *priced = Some(model.clone());
+        }
+        if self.confirmed_turn() != Some(turn) || self.model_turn.as_deref() != Some(turn) {
+            return;
+        }
+        self.running_model = Some(model);
+        self.running_reasoning = reasoning;
+        self.active_model_event(step);
+        step.events.push(Event::Status {
+            busy: true,
+            detail: "The chosen model applies to the rest of this turn".into(),
+        });
+    }
+    /// What the model picker calls the model `id`.
+    pub(super) fn model_label<'a>(&'a self, id: &'a str) -> &'a str {
+        self.models
+            .iter()
+            .find(|model| model.id == id)
+            .map_or(id, |model| model.label.as_str())
+    }
     pub(super) fn active_model_event(&self, step: &mut Step) {
         step.events
             .push(Event::ActiveModel(self.running_model.as_ref().map(|id| {
                 chat::ActiveModel {
                     id: id.clone(),
-                    label: self
-                        .models
-                        .iter()
-                        .find(|model| &model.id == id)
-                        .map_or_else(|| id.clone(), |model| model.label.clone()),
+                    label: self.model_label(id).to_owned(),
                     reasoning: self.running_reasoning.clone(),
                     default_reasoning: self.default_reasoning.get(id).cloned(),
                     aliases: Vec::new(),
@@ -1493,6 +1668,13 @@ impl Codex {
     pub(super) fn report_permission_mode(&mut self, mode: Option<String>, step: &mut Step) {
         let offered = self.capabilities();
         self.permission_mode.clone_from(&mode);
+        if self
+            .mode_unreported
+            .as_ref()
+            .is_some_and(|(taken, _)| Some(taken) == mode.as_ref())
+        {
+            self.mode_unreported = None;
+        }
         step.events.push(Event::PermissionMode(mode));
         let offers = self.capabilities();
         if offers != offered {
@@ -1985,6 +2167,7 @@ impl Codex {
         }
         self.submissions = Default::default();
         self.stop_active_items(step);
+        self.outage_unanswered(None, step);
         self.compaction_starting = false;
         if scoped
             && self
@@ -2220,7 +2403,7 @@ impl Codex {
             return Ok(());
         }
         let mut actions = BTreeMap::new();
-        let mut fields = Vec::new();
+        let mut fields: Vec<Field> = Vec::new();
         let mut description = params["reason"].as_str().unwrap_or("").to_owned();
         let agent = if child { "A Codex subagent" } else { "Codex" };
         let mut subject = chat::Subject {
@@ -2231,6 +2414,8 @@ impl Codex {
             "item/tool/requestUserInput" | "mcpServer/elicitation/request" => terms::Asked::Form,
             _ => terms::Asked::Other,
         };
+        // The title of a form that asks to approve an MCP tool's call.
+        let mut tool_call = None;
         let (title, kind) = match method {
             "item/commandExecution/requestApproval" => {
                 description = format!(
@@ -2267,7 +2452,10 @@ impl Codex {
                     subject.unshown =
                         "Codex didn\u{2019}t say which command it wants to run.".into();
                 }
-                subject.detail("Folder", params["cwd"].as_str().unwrap_or("Not stated"));
+                subject.detail(
+                    chat::subject::FOLDER,
+                    params["cwd"].as_str().unwrap_or("Not stated"),
+                );
                 terms::subject_details(details.clone(), &mut subject);
                 if !details.is_empty() {
                     description.push('\n');
@@ -2322,7 +2510,7 @@ impl Codex {
                     );
                     let folder = crate::chat::readable::value(&params["grantRoot"]);
                     beyond_parts.push_str(&format!("\nAsks to write in:\n{folder}"));
-                    subject.detail("Asks to write in", folder);
+                    subject.detail(chat::subject::WRITES_IN, folder);
                 }
                 subject.unshown = unshown.join(" ");
                 for said in unshown.iter().chain([&beyond_parts]) {
@@ -2335,7 +2523,7 @@ impl Codex {
                                   until this chat closes.";
                     description = format!("{description}\n{beyond}");
                     subject.notes.push(beyond.into());
-                    subject.detail("Asks to write in", root);
+                    subject.detail(chat::subject::WRITES_IN, root);
                 }
                 if let Some(note) = may_replace(&changes) {
                     description = format!("{description}\n{note}");
@@ -2360,7 +2548,7 @@ impl Codex {
                 ));
                 subject.heading = format!("{agent} wants more access");
                 subject.detail(
-                    "Access",
+                    chat::subject::ACCESS,
                     terms::permissions_in_words(&params["permissions"]),
                 );
                 let details = details_beyond(&ACCESS_APPROVAL_CONVEYED, params);
@@ -2390,6 +2578,19 @@ impl Codex {
                 }
                 .into();
                 for question in array(params, "questions")? {
+                    // Answers go back by question id, so two with one id can't
+                    // both be answered. Refusing them keeps the session.
+                    let id = string(question, "id")?;
+                    if fields.iter().any(|field| field.id == id) {
+                        step.writes.push(json!({"id":frame["id"],"error":{
+                            "code":-32602,"message":"Two questions have the same id"
+                        }}));
+                        step.events.push(Event::Error {
+                            message: "Codex asked two questions under one name, so they can't be answered.".into(),
+                            fatal: false,
+                        });
+                        return Ok(());
+                    }
                     fields.push(Field {
                         id: string(question, "id")?.into(),
                         label: string(question, "header")?.into(),
@@ -2426,9 +2627,25 @@ impl Codex {
                 actions.insert("decline".into(), json!("decline"));
                 actions.insert("cancel".into(), json!("cancel"));
                 match params["mode"].as_str() {
+                    // Accepting says the page is done with, as Codex's own
+                    // client does once the person confirms it.
                     Some("url") => {
-                        step.events.push(Event::OpenUrl { url: string(params, "url")?.into(), instructions: description.clone() });
-                        // URL elicitation completion is provider-managed, not an invented form acceptance.
+                        asked = terms::Asked::Page;
+                        match params["url"].as_str().filter(|url| {
+                            url::Url::parse(url)
+                                .is_ok_and(|url| matches!(url.scheme(), "http" | "https"))
+                        }) {
+                            Some(url) => {
+                                step.events.push(Event::OpenUrl {
+                                    url: url.into(),
+                                    instructions: description.clone(),
+                                });
+                                actions.insert("accept".into(), json!("accept"));
+                            }
+                            None => description.push_str(
+                                "\nThe server gave no web address cagents can open. Decline/cancel remain available.",
+                            ),
+                        }
                     }
                     Some("form") => {
                         match super::super::elicitation::form(&params["requestedSchema"], super::super::elicitation::Dialect::Mcp) {
@@ -2436,17 +2653,10 @@ impl Codex {
                                 fields = value;
                                 actions.insert("accept".into(), json!("accept"));
                                 if fields.is_empty() {
-                                    let lasting = actions.len();
                                     actions.extend(terms::lasting_tool_approvals(&params["_meta"]));
-                                    // A server can send the same marks itself, so what is
-                                    // allowed to last says whose request it is, whatever
-                                    // the server's own words say. Codex runs the person's
-                                    // connectors as one server of its own.
-                                    if actions.len() > lasting
-                                        && let Some(server) = params["serverName"].as_str()
-                                        && server != "codex_apps"
-                                    {
-                                        description.push_str(&format!("\nAsked for by the MCP server {server}."));
+                                    if terms::asks_for_tool(&params["_meta"]) {
+                                        tool_call = Some(terms::tool_title(params));
+                                        description = terms::tool_call(params, agent, &mut subject);
                                     }
                                 }
                             }
@@ -2478,20 +2688,26 @@ impl Codex {
         step.events.push(Event::Request(Request {
             kind: match &kind {
                 RequestKind::Decision | RequestKind::Permissions => chat::RequestKind::Approval,
+                // A form with nothing to fill in: it asks for permission.
+                RequestKind::Elicitation if tool_call.is_some() => chat::RequestKind::Approval,
                 RequestKind::Questions => chat::RequestKind::Question,
                 RequestKind::Elicitation => chat::RequestKind::Consent,
             },
             id: id.clone(),
-            title: if child {
-                format!("Child agent · {title}")
-            } else {
-                title.into()
+            title: {
+                let title = tool_call.as_deref().unwrap_or(title);
+                if child {
+                    format!("Child agent · {title}")
+                } else {
+                    title.into()
+                }
             },
             description,
             fields,
             actions: choices,
-            subject: matches!(kind, RequestKind::Decision | RequestKind::Permissions)
-                .then(|| Box::new(subject)),
+            subject: (tool_call.is_some()
+                || matches!(kind, RequestKind::Decision | RequestKind::Permissions))
+            .then(|| Box::new(subject)),
         }));
         self.requests.insert(
             id,
@@ -2549,7 +2765,12 @@ impl Codex {
                 json!({"answers":response})
             }
             RequestKind::Elicitation => {
-                if action == "accept" {
+                if action == "accept" && request.frame["params"]["mode"] == "url" {
+                    if !answers.is_empty() {
+                        return Err("A web page's request takes no form fields".into());
+                    }
+                    json!({"action":"accept"})
+                } else if action == "accept" {
                     let (form, _) = super::super::elicitation::form(
                         &request.frame["params"]["requestedSchema"],
                         super::super::elicitation::Dialect::Mcp,
@@ -2572,6 +2793,12 @@ impl Codex {
                 .is_some();
         step.writes
             .push(json!({"id":request.frame["id"],"result":result}));
+        // Codex stops the turn that asked for it, as for a Stop.
+        if result["decision"] == "cancel"
+            && request.frame["params"]["threadId"].as_str() == self.thread.as_deref()
+        {
+            self.stop_queue();
+        }
         self.requests.remove(&id);
         step.events.push(Event::RequestResolved { id });
         Ok(())

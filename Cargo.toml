@@ -38,6 +38,7 @@ ed25519-dalek = { version = "3.0", default-features = false }
 foldhash = "0.2"
 getrandom = "0.4"
 glob = "0.3.4"
+ignore = "0.4.25"
 image = { version = "0.25", default-features = false }
 imara-diff = "0.2.0"
 jiff = "0.2.35"
@@ -45,6 +46,7 @@ libc = "0.2.189"
 memchr = "2.8"
 notify = "9"
 p256 = { version = "0.14", default-features = false }
+phf = "0.13"
 png = "0.18"
 postcard = { version = "1.1", default-features = false }
 pulldown-cmark = { version = "0.12.2", default-features = false }
@@ -125,6 +127,7 @@ host = [
     "dep:croner",
     "dep:jiff",
     "dep:hmac",
+    "dep:ignore",
     "dep:image",
     "dep:ksni",
     "dep:memchr",
@@ -152,6 +155,7 @@ ui = [
     "dep:async-channel",
     "dep:blake3",
     "dep:croner",
+    "dep:ignore",
     "dep:jiff",
     "dep:rusqlite",
     "dep:tokio",
@@ -199,6 +203,8 @@ hmac = { version = "0.13", optional = true }
 # Finds what the daemon recognizes in a transcript it relays still encoded,
 # without decoding one that holds none. Daemon only.
 memchr = { workspace = true, optional = true }
+# Searches a folder's names, honoring its ignore files.
+ignore = { workspace = true, optional = true }
 image = { workspace = true, features = ["png"], optional = true }
 imara-diff.workspace = true
 libc.workspace = true

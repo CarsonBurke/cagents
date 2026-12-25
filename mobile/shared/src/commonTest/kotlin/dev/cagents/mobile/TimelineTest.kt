@@ -11,6 +11,8 @@ import dev.cagents.mobile.client.stepLine
 import dev.cagents.mobile.client.timeline
 import dev.cagents.mobile.protocol.ChangeKind
 import dev.cagents.mobile.protocol.CommandAction
+import dev.cagents.mobile.protocol.Activity
+import dev.cagents.mobile.protocol.AgentStanding
 import dev.cagents.mobile.protocol.ConversationState
 import dev.cagents.mobile.protocol.DeliveryKind
 import dev.cagents.mobile.protocol.FileChange
@@ -157,6 +159,18 @@ class TimelineTest {
     }
 
     @Test
+    fun aTurnThatStopsOrWaitsForTheBackgroundSaysThat() {
+        val said = rows(user("Go"), said("So far"))
+        val stopping = ConversationState(activity = Activity.Working, busy = true, standing = AgentStanding.Stopping)
+        assertEquals(TimelineRow.Working("Stopping"), conversationTimeline(said, stopping).last())
+        val waits = ConversationState(activity = Activity.Working, busy = true, standing = AgentStanding.Background, background = "Running cargo test")
+        assertEquals(TimelineRow.Working("Running cargo test"), conversationTimeline(said, waits).last())
+        // Nothing of its turn goes on.
+        val left = waits.copy(activity = Activity.Idle, busy = false, standing = AgentStanding.LeftRunning)
+        assertTrue(conversationTimeline(said, left).none { it is TimelineRow.Working })
+    }
+
+    @Test
     fun anErrorAndHowTheTurnEndedCloseTheConversation() {
         val state = ConversationState(error = "The model is overloaded", finished = TurnEnd(TurnOutcome.Failed, 5_000))
         val rows = conversationTimeline(rows(user("Go")), state)
@@ -259,6 +273,45 @@ class TimelineTest {
         val rows = conversationTimeline(rows(user("Go")), ConversationState(error = "Your message wasn't sent.", finished = TurnEnd(TurnOutcome.Finished, 1)))
         assertEquals(TimelineRow.Failure("Your message wasn't sent."), rows[rows.size - 2])
         assertEquals(TimelineRow.Ended(TurnOutcome.Finished, 1), rows.last())
+    }
+
+    private fun refused(body: String, from: String = "provider-error:codex") =
+        Item(id(), Role.System, ItemBody.Delivery(DeliveryKind.Notice, from = from, sender = "Codex", summary = "Provider request failed", body = body))
+
+    private fun kinds(state: ConversationState, vararg items: Item) =
+        conversationTimeline(rows(*items), state).map { it::class.simpleName }
+
+    @Test
+    fun aFailureIsSaidOnceWhetherItsItemOrTheErrorCameFirst() {
+        val ended = ConversationState(finished = TurnEnd(TurnOutcome.Failed, 1))
+        val standing = ended.copy(error = "Usage limit reached.")
+        val item = refused("Usage limit reached.")
+        assertEquals(listOf("Prompt", "Prose", "Ended"), kinds(ended, user("Go"), item))
+        assertEquals(listOf("Prompt", "Failure", "Ended"), kinds(standing, user("Go")))
+        val both = conversationTimeline(rows(user("Go"), said("On it."), item), standing)
+        assertEquals(listOf("Prompt", "Prose", "Failure", "Ended"), both.map { it::class.simpleName })
+        assertEquals("On it.", ((both[1] as TimelineRow.Prose).item.body as ItemBody.Text).text)
+    }
+
+    @Test
+    fun aFailureThatAlsoSaysWhatToDoKeepsThat() {
+        val error = "Claude sign-in expired. Sign in to the account on your computer to continue."
+        val rows = conversationTimeline(
+            rows(user("Go"), refused("Claude sign-in expired.", from = "provider-error:claude")),
+            ConversationState(error = error),
+        )
+        assertEquals(listOf("Prompt", "Failure"), rows.map { it::class.simpleName })
+        assertEquals(TimelineRow.Failure(error), rows.last())
+    }
+
+    @Test
+    fun anErrorHidesNoOtherFailureOrNotice() {
+        val state = ConversationState(error = "Usage limit reached.")
+        // Another failure of the same turn, and the same one of an earlier turn.
+        assertEquals(listOf("Prompt", "Prose", "Failure"), kinds(state, user("Go"), refused("Stream closed.")))
+        assertEquals(listOf("Prompt", "Prose", "Prompt", "Failure"), kinds(state, user("Go"), refused("Usage limit reached."), user("Again")))
+        // Words no provider reported as its failure.
+        assertEquals(listOf("Prompt", "Prose", "Failure"), kinds(state, user("Go"), refused("Usage limit reached.", from = "tests")))
     }
 
     @Test

@@ -3,6 +3,47 @@ use super::*;
 /// How long after an account's models could not be read to try again.
 const MODELS_RETRY_AFTER: Millis = 60_000;
 
+/// Applies `change` to the device's accounts, which this window last saw as
+/// `seen`. Nothing tells a window that they changed there since, and the
+/// device then refuses what was made of the old ones, so the change is made
+/// once more to those it has now.
+pub(super) fn save_on_device(
+    seen: Registry,
+    change: impl Fn(&mut Registry),
+    request: impl Fn(
+        crate::device_service::Operation,
+    ) -> Result<crate::device_service::Reply, RequestError>,
+) -> Result<Registry, RequestError> {
+    use crate::device_service::{AccountSnapshot, Operation, Reply};
+    let failed = |error: serde_json::Error| RequestError::Failed(error.to_string());
+    let save = |mut registry: Registry| {
+        let expected_revision = registry.revision();
+        change(&mut registry);
+        match request(Operation::AccountsUpdate {
+            expected_revision,
+            registry: serde_json::to_value(registry).map_err(failed)?,
+        })? {
+            Reply::AccountRegistry(value) => serde_json::from_value(value).map_err(failed),
+            _ => Err(RequestError::Failed(
+                "The device did not save account preferences".into(),
+            )),
+        }
+    };
+    let revision = seen.revision();
+    let error = match save(seen) {
+        Err(error @ RequestError::Failed(_)) => error,
+        settled => return settled,
+    };
+    let now = match request(Operation::AccountsRead) {
+        Ok(Reply::Accounts(value)) => serde_json::from_value::<AccountSnapshot>(value).ok(),
+        _ => None,
+    };
+    match now {
+        Some(now) if now.registry.revision() != revision => save(now.registry),
+        _ => Err(error),
+    }
+}
+
 impl Cagents {
     pub(in crate::app) fn resume_catalog_accounts(&self) -> Vec<Account> {
         let mut accounts = self
@@ -350,18 +391,6 @@ impl Cagents {
         self.locate_accounts_for(None)
     }
 
-    /// Looks whether an agent the person is installing is there yet, unless a
-    /// look is already under way: one begun over another would drop its
-    /// answer, and a slow device would never give one.
-    pub(in crate::app) fn watch_for_installed(&mut self) -> Task<Message> {
-        if self.account_ui.discovery_running.is_some() {
-            return Task::none();
-        }
-        let look = self.locate_accounts();
-        self.account_ui.discovery_running = Some(Discovery::Watching);
-        look
-    }
-
     pub(super) fn locate_accounts_for(
         &mut self,
         manual: Option<(AccountId, u64)>,
@@ -460,30 +489,13 @@ impl Cagents {
     pub(super) fn save_registry(
         &mut self,
         origin: RegistrySaveOrigin,
-        change: impl FnOnce(&mut Registry) + Send + 'static,
+        change: impl Fn(&mut Registry) + Send + 'static,
     ) -> Task<Message> {
         if crate::device::is_remote() {
-            let expected_revision = self.account_ui.registry.revision();
-            let mut registry = self.account_ui.registry.clone();
-            change(&mut registry);
+            let seen = self.account_ui.registry.clone();
             return cosmic::task::future(async move {
                 let result = tokio::task::spawn_blocking(move || {
-                    let registry = serde_json::to_value(registry)
-                        .map_err(|error| RequestError::Failed(error.to_string()))?;
-                    match crate::device_service::request_unless_busy(
-                        crate::device_service::Operation::AccountsUpdate {
-                            expected_revision,
-                            registry,
-                        },
-                    )? {
-                        crate::device_service::Reply::AccountRegistry(value) => {
-                            serde_json::from_value(value)
-                                .map_err(|error| RequestError::Failed(error.to_string()))
-                        }
-                        _ => Err(RequestError::Failed(
-                            "The device did not save account preferences".into(),
-                        )),
-                    }
+                    save_on_device(seen, change, crate::device_service::request_unless_busy)
                 })
                 .await
                 .map_err(|error| RequestError::Failed(error.to_string()))
@@ -1550,6 +1562,7 @@ impl Cagents {
                         created.recipe,
                         None,
                     );
+                    self.tell_left_out(created.key, &created.left_out);
                     Task::batch([task, self.reload_registry()])
                 }
                 // Refused before the home was made, so pressing Add again
@@ -1568,10 +1581,12 @@ impl Cagents {
                 Err(RequestError::Failed(error)) => {
                     self.status = Some(TransientNotice::failure(
                         Raised::Asked,
-                        format!(
-                            "Couldn't add the {} account on the device. Try again.",
-                            provider.label()
-                        ),
+                        settings_to_correct_first(&error).unwrap_or_else(|| {
+                            format!(
+                                "Couldn't add the {} account on the device. Try again.",
+                                provider.label()
+                            )
+                        }),
                         error,
                     ));
                     Task::none()
@@ -1581,18 +1596,14 @@ impl Cagents {
                 if generation != self.account_ui.discovery_generation {
                     return Task::none();
                 }
-                let watching =
-                    self.account_ui.discovery_running.take() == Some(Discovery::Watching);
+                self.account_ui.discovery_running = false;
                 let snapshot = match result {
                     Ok(snapshot) => *snapshot,
                     Err(error) => {
+                        self.account_ui.discovery_failed = true;
                         let requested = !self.account_ui.discovery_manual.is_empty();
                         self.account_ui.discovery_manual.clear();
                         self.account_ui.focus_discovery_pending = false;
-                        if watching && !requested {
-                            tracing::debug!(%error, "couldn't look for an agent on the device");
-                            return Task::none();
-                        }
                         self.status = Some(TransientNotice::failure(
                             Raised::asked_if(requested),
                             "Couldn't read the device's accounts. Try again.",
@@ -1707,13 +1718,14 @@ impl Cagents {
                 let now = now_ms();
                 let current_discovery = loaded.generation == self.account_ui.discovery_generation;
                 if current_discovery {
-                    self.account_ui.discovery_running = None;
+                    self.account_ui.discovery_running = false;
                     self.account_ui.installed = loaded.installed;
                     self.account_ui.installed_provisional = loaded.provisional;
                 }
                 let owners_before = self.account_ui.discovery_owners();
                 let was_ready = self.account_ui.registry_ready;
                 let mut migration = Task::none();
+                let mut recovery = Task::none();
                 match loaded.registry {
                     Ok(mut registry) => {
                         let projects = self
@@ -1731,7 +1743,7 @@ impl Cagents {
                             );
                         }
                         self.account_ui.set_registry(registry);
-                        self.recover_logins();
+                        recovery = self.recover_logins();
                     }
                     Err(error) if current_discovery => {
                         let message = if self.account_ui.registry_ready {
@@ -1770,7 +1782,13 @@ impl Cagents {
                 } else {
                     Task::none()
                 };
-                Task::batch([follow_up, migration, drafts, self.refresh_forecasts()])
+                Task::batch([
+                    follow_up,
+                    migration,
+                    recovery,
+                    drafts,
+                    self.refresh_forecasts(),
+                ])
             }
             Action::Located {
                 generation,
@@ -1782,7 +1800,7 @@ impl Cagents {
                     // A newer discovery is in flight and drains manual intent.
                     return Task::none();
                 }
-                self.account_ui.discovery_running = None;
+                self.account_ui.discovery_running = false;
                 if owners != self.account_ui.discovery_owners() {
                     // Accounts changed while this ran, so its result may
                     // describe a removed or replaced row. Ask again rather than
@@ -1905,6 +1923,9 @@ impl Cagents {
                 self.escape_account_popup(opener)
             }
             Action::Dismiss(opener) => {
+                let opened_for = self
+                    .popup_opened_for()
+                    .filter(|_| self.accounts_popup_is_open());
                 let open = self.close_account_popover()
                     | std::mem::take(&mut self.account_ui.table.add_menu)
                     | self.account_ui.table.menu.take().is_some()
@@ -1913,7 +1934,7 @@ impl Cagents {
                 if !open {
                     return Task::none();
                 }
-                crate::ui_controls::return_focus(opener).map(cosmic::Action::App)
+                self.leave_popup(opened_for, opener)
             }
             Action::Popover(id) => {
                 let shown = self.account_popover().map(|account| account.id.clone());
@@ -2211,8 +2232,20 @@ impl Cagents {
                 provider,
                 device,
                 recovery,
+                left_out,
                 result,
-            } => self.open_account_login(provider, device, recovery, result),
+            } => {
+                let key = result.as_ref().ok().map(|(key, ..)| *key);
+                let task = self.open_account_login(provider, device, recovery, result);
+                if let Some(key) = key {
+                    self.tell_left_out(key, &left_out);
+                }
+                task
+            }
+            Action::LoginLeftOut { key, left_out } => {
+                self.tell_left_out(key, &left_out);
+                Task::none()
+            }
             Action::LoginTick => self.check_logins(),
             Action::LoginRefusedBusy(key) => {
                 if let Some(login) = self
@@ -2428,9 +2461,8 @@ impl Cagents {
                 }
                 Task::none()
             }
-            Action::Install(provider) => self.open_clicked_link(
-                url::Url::parse(install_url(provider)).expect("fixed install URL"),
-            ),
+            Action::Install(provider) => self.install_agent(provider),
+            Action::Installed(card) => self.leave_install(card),
             Action::RenameCommit => {
                 // The field stays, with what was typed, and says why.
                 if let Some((id, draft)) = &self.account_ui.table.rename
@@ -2451,7 +2483,7 @@ impl Cagents {
                 };
                 let focus = crate::ui_controls::return_focus(table::menu_id(&id));
                 let save = self.save_registry(RegistrySaveOrigin::Requested, move |registry| {
-                    registry.set_label(&account, Some(draft))
+                    registry.set_label(&account, Some(draft.clone()))
                 });
                 Task::batch([save, focus.map(cosmic::Action::App)])
             }
@@ -3331,11 +3363,13 @@ impl Cagents {
     /// Takes up the sign-ins an earlier run left pending: one whose terminal
     /// this window restored carries on as if nothing happened, and one old
     /// enough that no window can still be running it is asked who it signed
-    /// in as, which registers or deletes it.
-    pub(super) fn recover_logins(&mut self) {
+    /// in as, which registers or deletes it. One that carries on says again
+    /// what its account was made without, which the reader may have missed.
+    pub(super) fn recover_logins(&mut self) -> Task<Message> {
         let Some(homes) = self.account_ui.homes.clone() else {
-            return;
+            return Task::none();
         };
+        let mut restored_homes = Vec::new();
         let now = now_ms();
         let pending: Vec<registry::Pending> = self.account_ui.registry.pending().to_vec();
         for pending in pending {
@@ -3351,6 +3385,9 @@ impl Cagents {
             let restored = self.sign_in_card(pending.provider, &home).is_some();
             if !restored && now.saturating_sub(pending.started_at) < RECOVER_AFTER {
                 continue;
+            }
+            if restored {
+                restored_homes.push((pending.provider, pending.key, home.clone()));
             }
             self.account_ui.logins.push(Login {
                 provider: pending.provider,
@@ -3368,6 +3405,15 @@ impl Cagents {
                 discard_cancelled_code: false,
             });
         }
+        // A device keeps its accounts' files to itself.
+        if crate::device::is_remote() {
+            return Task::none();
+        }
+        Task::batch(
+            restored_homes
+                .into_iter()
+                .map(|(provider, key, home)| read_left_out(provider, key, home)),
+        )
     }
 
     /// Links an existing provider home without copying, signing out, or
@@ -3589,18 +3635,54 @@ impl Cagents {
                     None => create(),
                 }
                 .map_err(|error| format!("Its home could not be created and recorded: {error}"))?;
-                Ok((key, home, program, search_path))
+                let left_out = left_out_names(provider, system.as_deref(), &home);
+                Ok((left_out, (key, home, program, search_path)))
             })
             .await
             .map_err(|error| error.to_string())
             .and_then(|result| result);
+            let (left_out, result) = match result {
+                Ok((left_out, ready)) => (left_out, Ok(ready)),
+                Err(error) => (Vec::new(), Err(error)),
+            };
             Message::AccountUi(Action::HomeReady {
                 provider,
                 device,
                 recovery,
+                left_out,
                 result,
             })
         })
+    }
+
+    /// Says which settings the account being added got its copy
+    /// without, once its sign-in is open. The reader would otherwise
+    /// expect them to go on working there. It stays until dismissed, since
+    /// they are looking at the sign-in when it appears.
+    pub(super) fn tell_left_out(&mut self, key: uuid::Uuid, left_out: &[String]) {
+        let Some(login) = self
+            .account_ui
+            .logins
+            .iter()
+            .find(|login| login.key == key)
+            // One cancelled while its home was made opens no sign-in.
+            .filter(|login| login.phase != LoginPhase::Discarding && !login.discard_cancelled_code)
+            .filter(|_| !left_out.is_empty())
+        else {
+            return;
+        };
+        let kinds = account::home::kinds_left_out(left_out);
+        let names = left_out.join(", ");
+        let message = match login.provider {
+            // Their other accounts go on reading the one file.
+            Provider::Codex => format!(
+                "This account has its own copy of your Codex configuration without {kinds} ({names}), so it uses the sign-in you choose. Later changes to your config.toml don't reach the copy."
+            ),
+            _ => format!(
+                "Your Claude settings were copied without {kinds} ({names}), so the account uses the sign-in you choose."
+            ),
+        };
+        self.status = Some(TransientNotice::success(Raised::Asked, message).until_dismissed());
     }
 
     pub(super) fn open_account_login(
@@ -3637,11 +3719,13 @@ impl Cagents {
             Err(error) => {
                 let notice = TransientNotice::failure(
                     Raised::Asked,
-                    format!(
-                        "Couldn't add {} {} account. Try again.",
-                        article(provider, false),
-                        provider.label()
-                    ),
+                    settings_to_correct_first(&error).unwrap_or_else(|| {
+                        format!(
+                            "Couldn't add {} {} account. Try again.",
+                            article(provider, false),
+                            provider.label()
+                        )
+                    }),
                     error,
                 );
                 self.account_home_failed(source, notice);
@@ -4751,9 +4835,8 @@ impl Cagents {
             .flat_map(|project| {
                 std::iter::once(project.repository.as_path())
                     .chain(
-                        project.repository.parent().filter(|parent| {
-                            sidebar::is_primary_worktree(&project.repository, parent)
-                        }),
+                        Some(project.primary_worktree())
+                            .filter(|primary| *primary != project.repository),
                     )
                     .chain(
                         project
@@ -4788,10 +4871,8 @@ impl Cagents {
             .find(|project| project.id == id)?;
         let roots = std::iter::once(project.repository.clone())
             .chain(
-                project
-                    .repository
-                    .parent()
-                    .filter(|parent| sidebar::is_primary_worktree(&project.repository, parent))
+                Some(project.primary_worktree())
+                    .filter(|primary| *primary != project.repository)
                     .map(Path::to_path_buf),
             )
             .chain(

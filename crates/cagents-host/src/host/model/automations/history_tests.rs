@@ -264,12 +264,11 @@ fn one_hundred_overlaps_keep_waiting_owner_and_one_exact_skip_group_after_reopen
         if let Some(told) = untold {
             assert_eq!(
                 told.missed,
-                Some(crate::host::model::automation_sign_ins::Missed::Skipped(
-                    crate::automations::SkipReason::Overlap
-                ))
+                Some(crate::host::model::automation_sign_ins::Missed::AwaitingAnswer)
             );
             registry.told_of_wait(&told).unwrap();
         }
+        assert!(claim.firing.awaited_answer());
         assert_eq!(
             claim.firing.name, original_name,
             "group retains first immutable presentation snapshot"
@@ -346,7 +345,7 @@ fn one_hundred_overlaps_keep_waiting_owner_and_one_exact_skip_group_after_reopen
             .is_err()
     );
     drop(registry);
-    let registry = Registry::at(&directory.path().join("model.sqlite3")).unwrap();
+    let mut registry = Registry::at(&directory.path().join("model.sqlite3")).unwrap();
     assert_eq!(
         registry
             .automation_history(Some(enabled.id), None, 100)
@@ -357,6 +356,17 @@ fn one_hundred_overlaps_keep_waiting_owner_and_one_exact_skip_group_after_reopen
         registry.agent_run(started.id).unwrap().state,
         crate::agent_execution::State::Waiting
     );
+    // Nor did the times missed altogether while it waited have another cause.
+    let missed = registry
+        .skip_automation_deadlines(
+            enabled.id,
+            enabled.execution_revision,
+            &history_occurrence(101),
+            history_occurrence(200),
+            199 * 60_000,
+        )
+        .unwrap();
+    assert!(missed.awaited_answer());
 }
 
 #[test]
@@ -533,12 +543,7 @@ fn a_precheck_launch_that_left_nothing_needs_no_retirement() {
         .unwrap();
     let (_, claim) = history_claim_manual(&mut registry, automation.id, 1, 2);
     registry
-        .fail_automation_start(
-            claim.firing.id,
-            "Cannot start the precheck".into(),
-            3,
-            false,
-        )
+        .fail_automation_start(claim.firing.id, "Cannot start the precheck".into(), 3, None)
         .unwrap();
     assert_eq!(
         registry
@@ -1443,8 +1448,9 @@ fn terminal_prelaunch_failure_and_dispatch_cancellation_prune_newly_eligible_his
         assert_eq!(history_count(&registry, automation.id), 501);
         if cancel_at_dispatch {
             let current = registry.automation(automation.id).unwrap();
+            let enabled = enable_fixture(&mut registry, &current);
             registry
-                .set_automation_enabled(automation.id, current.revision, None, false, 600)
+                .set_automation_enabled(automation.id, enabled.revision, None, false, 600)
                 .unwrap();
             assert!(!registry.claim_agent_dispatch(&accepted, 601).unwrap());
         } else {
@@ -1453,7 +1459,7 @@ fn terminal_prelaunch_failure_and_dispatch_cancellation_prune_newly_eligible_his
                     owner.firing.id,
                     "Fixture authority refused before dispatch".into(),
                     601,
-                    true,
+                    Some(crate::automations::StartProblem::Folder),
                 )
                 .unwrap();
         }
@@ -1531,6 +1537,7 @@ fn scoped_history_prune_work_does_not_grow_with_unrelated_inventory() {
                 skipped_occurrences: None,
                 account: None,
                 said: None,
+                stopped_by: None,
             };
             insert_firing(tx, &firing, &occurrence_key(1, &firing.trigger), None).unwrap();
         }

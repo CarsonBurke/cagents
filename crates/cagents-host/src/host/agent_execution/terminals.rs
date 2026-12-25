@@ -109,6 +109,8 @@ pub(in crate::host) enum Guardrail {
     /// The name the person gave a pane or channel, which shows over any an
     /// agent gives it.
     Names,
+    /// Approving the commands a project runs in each new worktree.
+    WorktreeSetup,
 }
 
 impl Guardrail {
@@ -165,6 +167,10 @@ impl Guardrail {
             Self::Names => (
                 "Only the person gives or changes their own name for a pane or channel",
                 "Name it with `cagents pane rename` or `cagents channel rename`, which give the agent's name; it shows unless the person names it.",
+            ),
+            Self::WorktreeSetup => (
+                "Only the person approves the setup commands of `.cagents/worktree.toml`",
+                "Ask the person to approve them from New worktree in cagents, or with `cagents work setup trust`.",
             ),
         };
         format!("{what}. This is a consent guardrail, not a security boundary. {instead}")

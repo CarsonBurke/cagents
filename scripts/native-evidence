@@ -941,8 +941,15 @@ seeded_home_identity() {
 save_seed() {
     require_task_path HOME "$fixture"
     require_fixture_environment
+    # Copied whole before it takes the place of the last one: a start restores
+    # whatever is there, so a copy cut short by a full disk must not be.
+    rm -rf -- "$seed.new"
+    cp -a --reflink=auto -- "$fixture" "$seed.new" || {
+        rm -rf -- "$seed.new"
+        die 'could not save the fixture; any seed saved before is still there'
+    }
     rm -rf -- "$seed" "$seed_home"
-    cp -a --reflink=auto -- "$fixture" "$seed"
+    mv -T -- "$seed.new" "$seed"
     seeded_home_identity >"$seed_home"
 }
 
@@ -1151,7 +1158,11 @@ try:
             record = {"source_path": str(source), "source_identity": identity(before),
                       "sha256": sha256, "snapshot_path": str(destination),
                       "snapshot_identity": identity(destination.stat())}
-        receipt.write_text(json.dumps(record, indent=2) + "\n")
+        # A reader waits for the receipt to appear, so it appears whole.
+        temporary = receipt.with_name(f".{receipt.name}.{os.getpid()}")
+        temporary.write_text(json.dumps(record, indent=2) + "\n")
+        os.replace(temporary, receipt)
+        temporary = None
 except (OSError, ValueError, KeyError) as error:
     print(f"native-evidence: {error}", file=sys.stderr)
     sys.exit(2)
@@ -2526,12 +2537,22 @@ cmd_drive() {
     current_side >/dev/null
     nested_session_env
     # Healing moves the pointer, which would disturb hover states between shots.
-    local status=0
-    timeout -k 5 300 niri-harness --no-heal --session "$session_name" "$@" || status=$?
+    local status=0 seen
     # What a steps file that stops here couldn't do. Looking is not a step.
     case " $* " in
-        *' observe '*) ;;
+        *' observe '*)
+            # Read whole before any is passed on: `drive observe | grep -q TEXT`
+            # stops reading at the first match, which would otherwise end the
+            # harness, and under pipefail say that the text it found is absent.
+            seen=$(timeout -k 5 300 niri-harness --no-heal --session "$session_name" "$@") || status=$?
+            if [ -n "$seen" ]; then
+                trap '' PIPE
+                printf '%s\n' "$seen" 2>/dev/null || :
+                trap - PIPE
+            fi
+            ;;
         *)
+            timeout -k 5 300 niri-harness --no-heal --session "$session_name" "$@" || status=$?
             # One the steps went on from is not where they stop.
             if [ "$status" -eq 0 ]; then
                 rm -f -- "$state/failed-drive"
@@ -2621,6 +2642,8 @@ print(width)
             "$(cat "$state/width")" "$(magick identify -format '%wx%h' "$task/raw/$side-$name.webp")"
     } >"$manifest.new"
     mv -- "$manifest.new" "$manifest"
+    # What `--remote pair`, which empties this first, says it took.
+    printf '%s\n' "$side-$name.webp" >>"$state/taken"
     # Early word of an identity in the capture, from this host's OCR; the
     # check that refuses it is the one before publishing.
     /usr/bin/python3 -I "$tool_root/scripts/pr-screenshots" scan --warn "$task/raw/$side-$name.webp" >&2 || true

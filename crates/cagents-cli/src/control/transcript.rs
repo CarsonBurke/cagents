@@ -24,10 +24,19 @@ pub(super) fn read(arguments: TranscriptArgs) -> Result<CommandOutput, AppError>
         return markdown::export(query, arguments.limit, |query| page(&mut client, query));
     }
     if arguments.follow {
-        return follow::print(query, &arguments.fields, |query| page(&mut client, query));
+        return follow::print(query, &arguments.fields, |query| {
+            patience::patiently(&mut client, None, |client| request(client, query))
+                .map_err(|error| refused(&mut client, error))
+                .and_then(answered)
+        });
     }
     let selected = arguments.fields;
-    let page = page(&mut client, &query)?;
+    let mut page = page(&mut client, &query)?;
+    sessions::tell_standings(
+        &mut None,
+        std::slice::from_mut(&mut page.session),
+        &sessions::standings(&mut client),
+    );
     Ok(format::listing_output(
         "transcript",
         &page,
@@ -38,34 +47,43 @@ pub(super) fn read(arguments: TranscriptArgs) -> Result<CommandOutput, AppError>
 }
 
 fn page(client: &mut ControlClient, query: &Query) -> Result<Page, AppError> {
-    let reply = match client.agent(
+    request(client, query)
+        .map_err(|error| refused(client, error))
+        .and_then(answered)
+}
+
+fn request(client: &mut ControlClient, query: &Query) -> Result<Reply, ControlError> {
+    client.agent(
         Authority::from_environment(),
         Operation::Transcript(query.clone()),
-    ) {
-        Ok(reply) => reply,
-        Err(error) => {
-            let refused = matches!(
-                error,
-                ControlError::Remote {
-                    code: ProtocolErrorCode::InvalidRequest,
-                    ..
-                }
-            );
-            let mut error = protocol_error(error);
-            // A daemon still running an earlier build may lack what this
-            // command expects of it, such as finding a conversation it can't.
-            if refused
-                && let Ok(daemon) = client.daemon_version()
-                && let Some(note) = daemon_mismatch(&daemon, cagents::version())
-            {
-                let message = &mut error.message;
-                let ended = message.ends_with(['.', '!', '?']);
-                message.push_str(if ended { " " } else { ". " });
-                message.push_str(&note);
-            }
-            return Err(error);
+    )
+}
+
+/// `error` as the command reports it. A daemon still running an earlier build
+/// may lack what this command expects of it, such as finding a conversation
+/// it can't.
+fn refused(client: &mut ControlClient, error: ControlError) -> AppError {
+    let invalid = matches!(
+        error,
+        ControlError::Remote {
+            code: ProtocolErrorCode::InvalidRequest,
+            ..
         }
-    };
+    );
+    let mut error = protocol_error(error);
+    if invalid
+        && let Ok(daemon) = client.daemon_version()
+        && let Some(note) = daemon_mismatch(&daemon, cagents::version())
+    {
+        let message = &mut error.message;
+        let ended = message.ends_with(['.', '!', '?']);
+        message.push_str(if ended { " " } else { ". " });
+        message.push_str(&note);
+    }
+    error
+}
+
+fn answered(reply: Reply) -> Result<Page, AppError> {
     match reply {
         Reply::Transcript(page) => Ok(page),
         _ => Err(AppError::new(
@@ -449,6 +467,7 @@ mod tests {
             context: None,
             request: None,
             background: None,
+            standing: None,
         }
     }
 

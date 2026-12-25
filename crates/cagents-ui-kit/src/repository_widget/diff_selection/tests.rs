@@ -7,6 +7,7 @@ use cosmic::iced::advanced::mouse;
 use cosmic::iced::keyboard::{self, key::Named};
 use cosmic::iced::runtime::{UserInterface, user_interface::Cache};
 use cosmic::iced::{Event, Point, Size};
+use iced_accessibility::accesskit::{Node, NodeId, Role};
 
 const SIZE: Size = Size::new(900.0, 400.0);
 
@@ -60,6 +61,10 @@ impl Pane {
     }
 
     fn send(&mut self, event: Event) {
+        drop(self.sent(event));
+    }
+
+    fn sent(&mut self, event: Event) -> Vec<RepositoryAction> {
         let mut ui: UserInterface<'_, _, cosmic::Theme, _> = UserInterface::build(
             diff_surface(self.card, &self.runtime, None),
             SIZE,
@@ -76,6 +81,7 @@ impl Pane {
         );
         self.messages += messages.len();
         self.cache = Some(ui.into_cache());
+        messages
     }
 
     pub(in crate::repository_widget) fn frame(&mut self) {
@@ -105,6 +111,19 @@ impl Pane {
             1.0,
             cosmic::iced::Color::TRANSPARENT,
         )
+    }
+
+    /// The pane as assistive technologies read it now.
+    fn nodes(&mut self) -> Vec<(NodeId, Node)> {
+        let ui: UserInterface<'_, _, cosmic::Theme, _> = UserInterface::build(
+            diff_surface(self.card, &self.runtime, None),
+            SIZE,
+            self.cache.take().expect("a cache between events"),
+            &mut self.renderer,
+        );
+        let nodes = ui.a11y_nodes(mouse::Cursor::Unavailable).into();
+        self.cache = Some(ui.into_cache());
+        nodes
     }
 
     fn typography(&self) -> DiffTypography {
@@ -156,7 +175,16 @@ impl Pane {
     }
 
     fn key(&mut self, key: keyboard::Key, modifiers: keyboard::Modifiers) {
-        self.send(Event::Keyboard(keyboard::Event::KeyPressed {
+        drop(self.pressed(key, modifiers, false));
+    }
+
+    fn pressed(
+        &mut self,
+        key: keyboard::Key,
+        modifiers: keyboard::Modifiers,
+        repeat: bool,
+    ) -> Vec<RepositoryAction> {
+        self.sent(Event::Keyboard(keyboard::Event::KeyPressed {
             key: key.clone(),
             modified_key: key,
             physical_key: keyboard::key::Physical::Unidentified(
@@ -165,8 +193,8 @@ impl Pane {
             location: keyboard::Location::Standard,
             modifiers,
             text: None,
-            repeat: false,
-        }));
+            repeat,
+        }))
     }
 
     fn named(&mut self, key: Named, modifiers: keyboard::Modifiers) {
@@ -487,7 +515,8 @@ fn asking_an_agent_quotes_the_selected_lines() {
     let quote = pane.runtime.diff_quote().unwrap();
     assert!(quote.contains(":2, in the unstaged changes:"), "{quote}");
     assert!(quote.contains("\n    let new = 2;\n"), "{quote}");
-    assert_eq!(pane.runtime.diff_text_menu(pane.card).len(), 9);
+    // Stage, Revert and a divider come before the nine that take nothing.
+    assert_eq!(pane.runtime.diff_text_menu(pane.card).len(), 12);
 }
 
 /// A comparison replaced under a double-click's drag moves the word it began
@@ -513,4 +542,144 @@ fn a_drag_goes_on_from_its_word_when_the_comparison_is_replaced() {
     let above = pane.at(UNIFIED, 1, 0.5);
     pane.move_to(above);
     assert_eq!(pane.copied().as_deref(), Some("fn main() {\n    let"));
+}
+
+/// The document names the caret's line by the node that line has, and by the
+/// same one each time, or a reader would lose it or hear it again.
+#[test]
+fn the_carets_line_is_one_node_from_read_to_read() {
+    let mut pane = Pane::new(BEFORE, AFTER);
+    let point = pane.at(UNIFIED, 0, 0.0);
+    pane.press(point);
+    let mut line = || {
+        let nodes = pane.nodes();
+        let (_, document) = nodes
+            .iter()
+            .find(|(_, node)| node.role() == Role::Document)
+            .expect("the diff is a document");
+        let id = document.active_descendant().expect("the caret has a line");
+        let (_, line) = nodes
+            .iter()
+            .find(|(node, _)| *node == id)
+            .expect("the line is in the tree");
+        (id, line.label().map(str::to_owned))
+    };
+    let first = line();
+    assert_eq!(first.1.as_deref(), Some("fn main() {"));
+    assert_eq!(line(), first);
+}
+
+/// Space stages the selected lines and Delete reverts them, once however long
+/// the key is held. A caret alone is no selection.
+#[test]
+fn space_stages_and_delete_reverts_the_selected_lines() {
+    let space = || keyboard::Key::Character(" ".into());
+    let delete = || keyboard::Key::Named(Named::Delete);
+    let none = keyboard::Modifiers::empty();
+    let mut pane = Pane::new(BEFORE, AFTER);
+    let at = pane.at(UNIFIED, 3, 2.0);
+    pane.drag(at, at);
+    assert!(pane.pressed(space(), none, false).is_empty());
+    assert!(pane.pressed(delete(), none, false).is_empty());
+
+    // Only the first added line.
+    let (from, to) = (pane.at(UNIFIED, 3, 0.0), pane.at(UNIFIED, 3, 8.0));
+    pane.drag(from, to);
+    assert!(pane.pressed(space(), none, true).is_empty());
+    let shift = keyboard::Modifiers::SHIFT;
+    assert!(pane.pressed(space(), shift, false).is_empty());
+    let staged = pane.pressed(space(), none, false);
+    let [RepositoryAction::StageLines { lines, stage, .. }] = &staged[..] else {
+        panic!("{staged:?}");
+    };
+    assert!(*stage);
+    let Some(HunkStaging::Patch(request)) = pane.runtime.line_staging(lines, true) else {
+        panic!("a patch");
+    };
+    assert_eq!(
+        request.hunks,
+        "@@ -1,4 +1,5 @@\n fn main() {\n     let old = 1;\n     print(old);\n+    let new = 2;\n }\n"
+    );
+    assert!(pane.runtime.line_staging(lines, false).is_none());
+
+    let mut reverted = pane.pressed(delete(), none, false);
+    let action = reverted.pop().expect("Delete reverts");
+    drop(pane.runtime.update(action));
+    assert_eq!(
+        pane.runtime.editor_text().unwrap(),
+        "fn main() {\n    print(new);\n}\n"
+    );
+    drop(
+        pane.runtime
+            .update(RepositoryAction::Undo { card: pane.card }),
+    );
+    assert_eq!(pane.runtime.editor_text().unwrap(), AFTER);
+}
+
+/// A selection whose lines an agent has changed names other lines than the
+/// reader chose, so it stages and reverts nothing until it is made again, and
+/// lines carried by an action name nothing in the comparison after.
+#[test]
+fn lines_that_changed_under_a_selection_are_neither_staged_nor_reverted() {
+    let mut pane = Pane::new(BEFORE, AFTER);
+    let (from, to) = (pane.at(UNIFIED, 0, 0.0), pane.at(UNIFIED, 5, 1.1));
+    pane.drag(from, to);
+    let earlier = pane.runtime.lines_ref().unwrap();
+    assert!(pane.runtime.line_staging(&earlier, true).is_some());
+    let refusals = |pane: &Pane| -> Vec<bool> {
+        let entries = pane.runtime.change_entries();
+        entries.iter().map(|(_, _, why)| why.is_some()).collect()
+    };
+    assert_eq!(refusals(&pane), [false, false]);
+    let show = |pane: &mut Pane, after: &str| {
+        let model = build_diff(BEFORE, after);
+        pane.runtime.set_diff_state(
+            DiffBasis::IndexToWorktree,
+            DiffState::ready(super::super::tests::staged_text_diff(model)),
+        );
+        pane.frame();
+    };
+    // Both ends are where they were; what is between them isn't.
+    show(&mut pane, &AFTER.replace("new = 2", "new = 3"));
+    assert!(!pane.runtime.selection().unwrap().is_empty());
+    assert!(pane.runtime.selection_altered());
+    assert_eq!(refusals(&pane), [true, true]);
+    assert!(pane.runtime.line_staging(&earlier, true).is_none());
+    let space = keyboard::Key::Character(" ".into());
+    let pressed = pane.pressed(space, keyboard::Modifiers::empty(), false);
+    assert!(
+        matches!(pressed[..], [RepositoryAction::LinesRefused { .. }]),
+        "{pressed:?}"
+    );
+
+    pane.drag(from, to);
+    assert!(!pane.runtime.selection_altered());
+    // The same lines further down are still the ones chosen.
+    let (from, to) = (pane.at(UNIFIED, 5, 0.0), pane.at(UNIFIED, 5, 1.1));
+    pane.drag(from, to);
+    show(
+        &mut pane,
+        &format!("// first\n{}", AFTER.replace("new = 2", "new = 3")),
+    );
+    assert!(!pane.runtime.selection_altered());
+}
+
+/// Once the selected lines are gone, as after staging them, the keyboard goes
+/// on from where they were.
+#[test]
+fn the_caret_stays_where_staged_lines_were() {
+    let mut pane = Pane::new(BEFORE, AFTER);
+    let (from, to) = (pane.at(UNIFIED, 4, 0.0), pane.at(UNIFIED, 4, 8.0));
+    pane.drag(from, to);
+    let model = build_diff(
+        &BEFORE.replace("    print(old);\n", "    print(new);\n"),
+        AFTER,
+    );
+    pane.runtime.set_diff_state(
+        DiffBasis::IndexToWorktree,
+        DiffState::ready(super::super::tests::staged_text_diff(model)),
+    );
+    let selection = pane.runtime.selection().unwrap();
+    assert!(selection.is_empty());
+    assert_eq!(selection.head, At { row: 4, byte: 0 });
 }

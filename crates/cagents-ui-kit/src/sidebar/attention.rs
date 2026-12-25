@@ -193,7 +193,7 @@ impl State {
     /// mark too, but tells of the reader and not of the agent.
     pub const fn of_standing(standing: Standing) -> Option<Self> {
         match standing {
-            Standing::Working => Some(Self::Working),
+            Standing::Working | Standing::Stopping => Some(Self::Working),
             Standing::Approval => Some(Self::Approval),
             Standing::Plan => Some(Self::Plan),
             Standing::Question => Some(Self::Question),
@@ -419,7 +419,12 @@ impl Summary {
     /// nothing the user has to act on. One that finished is done, whatever
     /// it left running.
     pub fn only_in_progress(self) -> bool {
-        (self.working != 0 || self.background > self.left_running) && !self.needs_attention()
+        self.in_progress() != 0 && !self.needs_attention()
+    }
+
+    /// How many agents work or wait for something in their background.
+    pub fn in_progress(self) -> usize {
+        self.working + self.background.saturating_sub(self.left_running)
     }
 
     pub fn activity(self) -> Option<ActivityState> {
@@ -1033,6 +1038,7 @@ mod tests {
         assert_eq!(background.state(), Some(State::Background));
         assert_eq!(background.activity(), Some(ActivityState::Background));
         assert!(!background.needs_attention() && background.only_in_progress());
+        assert_eq!(background.in_progress(), 1);
         assert_eq!(background.without_work(), Summary::default());
         // One that finished looks the same, and is not in progress.
         let left = Summary::card(Some(ActivityState::LeftRunning), false, None);
@@ -1043,6 +1049,7 @@ mod tests {
         let mut both = left;
         both.add(background);
         assert!(both.only_in_progress());
+        assert_eq!(both.in_progress(), 1);
         both.remove(background);
         assert_eq!(both, left);
         let unread = Summary::card(Some(ActivityState::Background), true, None);

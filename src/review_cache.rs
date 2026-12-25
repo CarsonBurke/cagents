@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     github::{PullRequest, PullRequestKey, ReviewDiffSide, pull_request_number},
-    repository::{DiffEntry, PullRequestRange, RepoPath},
+    repository::{DiffEntry, Oid, PullRequestRange, RepoPath},
 };
 
 pub const MAX_CACHED_REVIEWS: usize = 32;
@@ -100,6 +100,15 @@ pub struct File {
     pub unverified: bool,
 }
 
+/// Files that were at one version of the pull request when they were marked
+/// viewed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewedAt {
+    pub head: Oid,
+    pub merge_base: Oid,
+    pub paths: Vec<RepoPath>,
+}
+
 /// Local text is recovery data, never permission to mutate the remote review.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Draft {
@@ -131,6 +140,13 @@ pub struct Drafts {
     /// What is written in the comment box beneath the description.
     #[serde(default)]
     pub comment: String,
+    /// The account `summary` was written as, unless it was saved before that
+    /// was kept.
+    #[serde(default)]
+    pub summary_by: Option<String>,
+    /// The same of `comment`.
+    #[serde(default)]
+    pub comment_by: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -142,6 +158,12 @@ pub struct Snapshot {
     pub files: Vec<File>,
     #[serde(default)]
     pub unknown_paths: BTreeSet<RepoPath>,
+    /// What `viewer` saw of each file marked viewed, for a later comparison.
+    #[serde(default)]
+    pub viewed_at: Vec<ViewedAt>,
+    /// Files that changed since `viewer` marked them viewed.
+    #[serde(default)]
+    pub updated: BTreeSet<RepoPath>,
     pub selected: Option<RepoPath>,
     #[serde(default)]
     pub drafts: Option<Drafts>,
@@ -152,7 +174,8 @@ pub struct Snapshot {
     pub drafts_owner: Option<String>,
     #[serde(default)]
     pub drafts_version: Option<String>,
-    /// Version this window last loaded or successfully saved.
+    /// Version of the drafts this window's text comes from: the one it last
+    /// loaded or saved, if that held any.
     #[serde(skip)]
     pub drafts_basis: Option<String>,
     pub saved_ms: u64,
@@ -163,10 +186,13 @@ impl Snapshot {
     pub fn merge_drafts(&mut self, previous: &Self) -> Result<(), String> {
         if self.drafts_changed
             && self.drafts_owner != previous.drafts_owner
-            && (previous.drafts.is_some() || previous.drafts_version.is_some())
+            && (previous.drafts.is_some() || self.drafts_basis.is_some())
             && self.drafts_basis != previous.drafts_version
         {
             if self.drafts.is_some() {
+                if previous.drafts.is_none() {
+                    return Err("This draft was sent or cleared in another window, so it can't be sent from here too. Your text is still here; copy it, clear it, then write it again if it's still needed.".into());
+                }
                 return Err("Draft changed in another window. Your text is still here; copy it, then cancel and reopen this review to load the saved draft.".into());
             }
             // Cancelling local input must not erase another window's saved draft.
@@ -206,11 +232,21 @@ impl Snapshot {
                 .map_err(|error| error.to_string())?
                 != self.key.number
             || self.files.len() > MAX_CACHED_FILES
+            || self
+                .viewed_at
+                .iter()
+                .map(|at| at.paths.len())
+                .sum::<usize>()
+                > MAX_CACHED_FILES
         {
             return Err("Invalid cached pull request identity or range".into());
         }
         let paths: BTreeSet<_> = self.files.iter().map(|file| &file.entry.path).collect();
-        if self.unknown_paths.iter().any(|path| !paths.contains(path))
+        if self
+            .unknown_paths
+            .iter()
+            .chain(&self.updated)
+            .any(|path| !paths.contains(path))
             || paths.len() != self.files.len()
             || self
                 .selected
@@ -229,14 +265,16 @@ impl Snapshot {
 /// the same boot. Legacy epochs and earlier boots remain readable.
 pub trait Store: Send + Sync {
     fn load(&self, key: &PullRequestKey) -> Result<Option<Snapshot>, String>;
-    fn save(&self, snapshot: &Snapshot, order: &WriteOrder) -> Result<(), String>;
+    /// Whether what the snapshot changes in the drafts was kept. Clearing
+    /// them leaves those another window has saved since.
+    fn save(&self, snapshot: &Snapshot, order: &WriteOrder) -> Result<bool, String>;
 }
 
 /// A valid one-file snapshot of pull request 1 in `github.com/o/r`.
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub fn fixture() -> Snapshot {
-    use crate::repository::{ChangeKind, Oid, ValidatedBranchName, ValidatedRefName};
+    use crate::repository::{ChangeKind, ValidatedBranchName, ValidatedRefName};
     let entry = DiffEntry {
         path: RepoPath::parse("src/main.rs").unwrap(),
         old_path: None,
@@ -259,6 +297,8 @@ pub fn fixture() -> Snapshot {
             merge_base: Oid::parse("c".repeat(40)).unwrap(),
         },
         unknown_paths: BTreeSet::new(),
+        viewed_at: Vec::new(),
+        updated: BTreeSet::new(),
         drafts: None,
         drafts_changed: false,
         drafts_owner: None,
@@ -306,6 +346,28 @@ mod tests {
             "json" => Box::new(JsonStore::new(directory.join("review.json"))),
             _ => panic!("unknown cache lane"),
         }
+    }
+
+    #[test]
+    fn what_was_viewed_is_kept_in_both_stores_and_absent_from_older_records() {
+        for lane in ["sqlite", "json"] {
+            let directory = tempfile::tempdir().unwrap();
+            let store = store_for_lane(directory.path(), lane);
+            let mut snapshot = fixture();
+            snapshot.viewed_at = vec![ViewedAt {
+                head: Oid::parse("d".repeat(40)).unwrap(),
+                merge_base: snapshot.range.merge_base.clone(),
+                // Listed by an earlier head only, which a cache may hold.
+                paths: vec![RepoPath::parse("src/gone.rs").unwrap()],
+            }];
+            store.save(&snapshot, &WriteOrder::fixture(1)).unwrap();
+            let kept = store.load(&snapshot.key).unwrap().unwrap();
+            assert_eq!(kept.viewed_at, snapshot.viewed_at, "{lane}");
+        }
+        let mut older = serde_json::to_value(fixture()).unwrap();
+        older.as_object_mut().unwrap().remove("viewed_at").unwrap();
+        let older: Snapshot = serde_json::from_value(older).unwrap();
+        assert_eq!(older, fixture());
     }
 
     #[cfg(target_os = "linux")]
@@ -570,6 +632,8 @@ mod tests {
                 unknown: None,
                 sent: None,
                 comment: "a".repeat(length),
+                summary_by: None,
+                comment_by: None,
             });
             snapshot.validate()
         };
@@ -679,7 +743,7 @@ impl Store for JsonStore {
             .map(|record| record.snapshot))
     }
 
-    fn save(&self, snapshot: &Snapshot, order: &WriteOrder) -> Result<(), String> {
+    fn save(&self, snapshot: &Snapshot, order: &WriteOrder) -> Result<bool, String> {
         use std::{
             fs::{File, OpenOptions},
             io::Write,
@@ -705,7 +769,7 @@ impl Store for JsonStore {
             return if snapshot.drafts_changed {
                 Err("A newer local review save finished first. Your draft is not saved yet; retry saving it.".into())
             } else {
-                Ok(())
+                Ok(true)
             };
         }
         let mut effective = snapshot.clone();
@@ -713,6 +777,7 @@ impl Store for JsonStore {
             effective.merge_drafts(&previous.snapshot)?;
         }
         effective.drafts_basis = None;
+        let kept = effective.drafts_changed == snapshot.drafts_changed;
         document.version = 2;
         document.reviews.retain(|record| !same_key(record));
         document.reviews.insert(
@@ -756,7 +821,7 @@ impl Store for JsonStore {
         if result.is_err() {
             let _ = std::fs::remove_file(&temporary);
         }
-        result.map_err(|e| e.to_string())
+        result.map(|()| kept).map_err(|e| e.to_string())
     }
 }
 
@@ -771,6 +836,46 @@ mod draft_durability_tests {
         assert_draft_protection(&store);
     }
 
+    /// Once another window has sent its draft, what was written apart from it
+    /// can be saved, and a copy of it can't.
+    #[test]
+    fn a_draft_sent_elsewhere_refuses_only_its_copies() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = JsonStore::new(directory.path().join("review.json"));
+        let window = |owner: &str, version: &str, basis: Option<&str>, text: Option<&str>| {
+            let mut snapshot = cache::fixture();
+            snapshot.drafts = text.map(|text| cache::Drafts {
+                composer: None,
+                summary: String::new(),
+                event: crate::github::ReviewEvent::Comment,
+                unknown: None,
+                sent: None,
+                comment: text.into(),
+                summary_by: None,
+                comment_by: None,
+            });
+            snapshot.drafts_changed = true;
+            snapshot.drafts_owner = Some(owner.into());
+            snapshot.drafts_version = Some(version.into());
+            snapshot.drafts_basis = basis.map(str::to_owned);
+            snapshot
+        };
+        let save = |snapshot, tick| store.save(&snapshot, &cache::WriteOrder::fixture(tick));
+        save(window("a", "v1", None, Some("Reads well.")), 1).unwrap();
+        assert!(save(window("a", "v2", Some("v1"), None), 2).unwrap());
+
+        let copy = || window("b", "v3", Some("v1"), Some("Reads well."));
+        let refusal = save(copy(), 3).unwrap_err();
+        assert!(refusal.contains("sent or cleared"), "{refusal}");
+        // Clearing the copy doesn't make it this window's to send.
+        assert!(!save(window("b", "v4", Some("v1"), None), 4).unwrap());
+        assert!(save(copy(), 5).is_err());
+
+        save(window("b", "v5", None, Some("One more thing.")), 6).unwrap();
+        let saved = store.load(&cache::fixture().key).unwrap().unwrap();
+        assert_eq!(saved.drafts.unwrap().comment, "One more thing.");
+    }
+
     #[test]
     fn unrelated_snapshot_preserves_draft_but_explicit_local_cancel_clears_it() {
         let directory = tempfile::tempdir().unwrap();
@@ -783,6 +888,8 @@ mod draft_durability_tests {
             unknown: Some("unresolved receipt".into()),
             sent: None,
             comment: String::new(),
+            summary_by: None,
+            comment_by: None,
         });
         draft.drafts_changed = true;
         store.save(&draft, &cache::WriteOrder::fixture(1)).unwrap();
@@ -820,6 +927,8 @@ pub fn assert_draft_protection(store: &dyn Store) {
             unknown: Some("unresolved receipt".into()),
             sent: None,
             comment: String::new(),
+            summary_by: None,
+            comment_by: None,
         });
         snapshot.drafts_changed = true;
         snapshot.drafts_owner = Some(owner.into());

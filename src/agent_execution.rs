@@ -1152,11 +1152,17 @@ pub struct Interrupted {
     pub next: Option<RunId>,
 }
 
-/// The diagnostic of a follow-up accepted while its owner could have no agent
-/// slot more. It waits, unsent, holding none, and the diagnostic goes once it
-/// takes one. The daemon knows such a run by exactly this text.
+/// The diagnostic of a run accepted while every agent slot was taken. It
+/// waits, unsent, holding none, and the diagnostic goes once it takes one. The
+/// daemon knows such a run by exactly this text.
 pub const WAITS_FOR_SLOT: &str =
     "Not sent yet: no agent slot is free for its owner. It starts once one is.";
+
+/// How the diagnostic of an interrupted run begins once a person took its
+/// agent over, in what its owner reads: nothing else tells the owner that the
+/// run's work may go on, or be done, without them. A CLI knows such a run by
+/// this text.
+pub const TAKEN_OVER_AFTER_INTERRUPTION: &str = "A person took this agent over and may have had it carry on with this work. Check its chat before starting the work again.";
 
 /// What became of a prompt accepted for an existing agent.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

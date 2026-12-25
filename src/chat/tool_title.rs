@@ -96,7 +96,15 @@ fn asked(questions: &[Question<'_>]) -> Option<String> {
         .rfind('?')
         .map(|end| {
             let before = &first[..end];
-            let start = before.rfind(['.', '!', '?', '\n']).map_or(0, |at| at + 1);
+            // A mark inside a word, as in a file name, ends no sentence.
+            let start = before
+                .char_indices()
+                .rfind(|&(at, mark)| {
+                    mark == '\n'
+                        || matches!(mark, '.' | '!' | '?')
+                            && before[at + 1..].starts_with(char::is_whitespace)
+                })
+                .map_or(0, |(at, _)| at + 1);
             first[start..=end].trim()
         })
         .filter(|asking| !asking.is_empty())
@@ -661,10 +669,22 @@ impl Title {
                     .or_else(|| fields.command.as_deref().map(headline)),
             ),
             // Claude's, and Antigravity's of the same shape.
-            "AskUserQuestion" | "ask_question" => named(
-                verb("Asking", "Asked", "Tried to ask"),
-                fields.questions.as_deref().and_then(asked),
-            ),
+            "AskUserQuestion" | "ask_question" => {
+                match fields.questions.as_deref().and_then(asked) {
+                    Some(question) => {
+                        named(verb("Asking", "Asked", "Tried to ask"), Some(question))
+                    }
+                    // The call can be shown before what it asks has come.
+                    None => named(
+                        verb(
+                            "Asking a question",
+                            "Asked a question",
+                            "Tried to ask a question",
+                        ),
+                        None,
+                    ),
+                }
+            }
             // A plan the person kept in planning was still proposed; its
             // result says what they want changed.
             "ExitPlanMode" => named(
@@ -997,6 +1017,17 @@ mod tests {
                 "Asked “Where should I get them from?” (+2 more)",
             ),
             (
+                "AskUserQuestion",
+                json!({"questions":[{"question":"Should I delete src/app.rs?","options":[]}]}),
+                "Asked “Should I delete src/app.rs?”",
+            ),
+            (
+                "AskUserQuestion",
+                json!({"questions":[{"question":"Tests pass. Bump to 1.2?","options":[]}]}),
+                "Asked “Bump to 1.2?”",
+            ),
+            ("ask_question", json!({}), "Asked a question"),
+            (
                 "ExitPlanMode",
                 json!({"plan":"# Plan\n…"}),
                 "Proposed a plan",
@@ -1268,7 +1299,7 @@ mod tests {
         );
         assert_eq!(
             row("AskUserQuestion", json!({"questions":"Which one?"}), done),
-            "Asked"
+            "Asked a question"
         );
         assert_eq!(
             row("Skill", json!({"skill":"tab\tescaped","args":null}), done),

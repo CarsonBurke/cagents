@@ -2242,20 +2242,7 @@ fn an_omp_session_without_a_mode_works_in_its_settings_mode() {
              [ -n \"$OMP_PROFILE\" ] && file=\"$OMP_PROFILE\"\n\
              [ -n \"$PI_CONFIG_FILES\" ] && file=\"${PI_CONFIG_FILES##*:}\"\n\
              printf '{\"key\":\"tools.approvalMode\",\"value\":\"%s\"}' \"$(cat \"$file\")\"\n";
-    // A parallel test's fork can hold this process's writer open while
-    // the script runs, which fails with ETXTBSY; a short-lived shell owns
-    // the only one.
-    let installed = std::process::Command::new("/bin/sh")
-        .args([
-            "-c",
-            r#"umask 022; printf '%s' "$2" > "$1" && chmod 755 "$1""#,
-            "install",
-        ])
-        .arg(&omp)
-        .arg(script)
-        .status()
-        .unwrap();
-    assert!(installed.success());
+    crate::test_fixture::write_script(&omp, script).unwrap();
     let project = |name: &str, files: &[(&str, &str)]| {
         let project = directory.path().join(name);
         for (file, mode) in files {

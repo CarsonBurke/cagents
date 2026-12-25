@@ -20,6 +20,11 @@ impl FocusedControl {
     pub fn is(&self, id: &Id) -> bool {
         self.0.as_ref() == Some(id)
     }
+
+    /// The control's id, of one that has any.
+    pub(super) fn into_id(self) -> Option<Id> {
+        self.0
+    }
 }
 
 /// `content`, whose owner `report` tells which control inside has keyboard
@@ -44,7 +49,7 @@ struct FocusReported<'a, Message> {
 struct ReportTag;
 
 #[derive(Default)]
-struct FindFocused(Option<FocusedControl>);
+pub(super) struct FindFocused(pub(super) Option<FocusedControl>);
 
 impl Operation for FindFocused {
     fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {

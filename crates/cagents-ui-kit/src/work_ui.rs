@@ -19,7 +19,7 @@ use cosmic::{
 };
 
 use crate::{
-    agent::ActivityState,
+    agent::{ActivityState, standing::Standing},
     design::{self, space},
     model::{HostSessionProof, TerminalId},
     ui_controls::{
@@ -289,6 +289,8 @@ pub enum Effect {
         item: ItemKey,
         column: Option<Column>,
     },
+    /// Say why a card couldn't be pinned.
+    PinFailed(String),
     OpenWorktree {
         project: PathBuf,
         path: PathBuf,
@@ -373,8 +375,6 @@ pub struct State {
     /// rather than from its actions control.
     menu_from_card: bool,
     pins: HashMap<CardRef, Pin>,
-    /// The last pin that failed.
-    error: Option<String>,
     now_unix_ms: u64,
     /// The moment the pull requests' states were last held to (see
     /// [`State::hold_pull_requests`]), and when time alone next changes
@@ -815,8 +815,6 @@ impl State {
             Action::Pin(card, column) => {
                 self.item(&card)?;
                 self.close_card_menu(&card);
-                // A new choice supersedes the warning about an earlier one.
-                self.error = None;
                 let effect = if let Some(pin) = self
                     .pins
                     .get_mut(&card)
@@ -865,16 +863,17 @@ impl State {
                         {
                             self.pins.get_mut(&card).expect("validated pin").accepted =
                                 Some(through);
+                            None
                         }
                         (Some(_), Err(error)) => {
                             self.pins.remove(&card);
-                            self.error = Some(error);
+                            Some(Effect::PinFailed(error))
                         }
                         _ => {
                             self.pins.remove(&card);
+                            None
                         }
                     }
-                    None
                 };
                 self.apply_pins();
                 effect
@@ -1393,20 +1392,8 @@ impl State {
                 .wrapping(iced::widget::text::Wrapping::None)
                 .into(),
         ];
-        if let Some(error) = &self.error {
-            // A pin the user asked for, which they may make again.
-            parts.push(
-                widget::container(notice(error, design::warning_text))
-                    .width(Length::FillPortion(1))
-                    .into(),
-            );
-        }
         if let Some(problems) = self.unread(self.scope.as_deref()) {
-            parts.push(
-                widget::container(problems)
-                    .width(Length::FillPortion(2))
-                    .into(),
-            );
+            parts.push(widget::container(problems).width(Length::Fill).into());
         }
         Some(
             widget::row::with_children(parts)
@@ -1523,6 +1510,9 @@ impl State {
         for item in self.visible() {
             columns[column_index(item.column)].push(item);
         }
+        if self.filtering() && columns.iter().all(Vec::is_empty) {
+            return self.no_match();
+        }
         let gutter = space::L * 2.0 + space::S * 4.0;
         let fits = width - gutter >= COLUMN_MIN_WIDTH * Column::ALL.len() as f32;
         let column_width = if fits {
@@ -1579,8 +1569,14 @@ impl State {
         .padding([space::XS, CARD_LIST_INSET + space::S]);
         let body: Element<'a, Action> = if items.is_empty() {
             widget::container(
-                design::caption(empty_lane(column))
-                    .class(cosmic::theme::Text::Custom(design::muted_text)),
+                // Cards the filter hides are still there, so only an
+                // unfiltered lane can say what it is empty of.
+                design::caption(if self.filtering() {
+                    "No matches"
+                } else {
+                    empty_lane(column)
+                })
+                .class(cosmic::theme::Text::Custom(design::muted_text)),
             )
             // On the lane name's column.
             .padding(
@@ -1675,19 +1671,24 @@ impl State {
             .map(|card| card_key(&card.project, &card.key))
     }
 
+    /// Whether the filter holds words, which may hide cards.
+    fn filtering(&self) -> bool {
+        !self.filter.query().trim().is_empty()
+    }
+
     fn no_match(&self) -> Element<'_, Action> {
-        if self.filter.query().trim().is_empty() {
-            placeholder("No work in progress")
-                .icon(Icon::Branch.handle())
-                .detail("Worktrees, branches with commits and your open pull requests appear here.")
-                .into()
-        } else {
+        if self.filtering() {
             placeholder("No cards match")
                 .icon(Icon::Search.handle())
                 .detail(format!(
                     "Nothing in scope mentions “{}”.",
                     self.filter.query().trim()
                 ))
+                .into()
+        } else {
+            placeholder("No work in progress")
+                .icon(Icon::Branch.handle())
+                .detail("Worktrees, branches with commits and your open pull requests appear here.")
                 .into()
         }
     }
@@ -2058,13 +2059,8 @@ impl State {
         let first = urgent.first()?;
         let mut members = crate::sidebar::ChannelMembers::default();
         for (index, session) in urgent.iter().enumerate() {
-            let state = crate::sidebar::Evidence {
-                activity: Some(session.state),
-                ..Default::default()
-            }
-            .standing();
             let member = match session.provider {
-                Some(provider) => crate::sidebar::ChannelMember::Agent(provider, state),
+                Some(provider) => crate::sidebar::ChannelMember::Agent(provider, session.doing()),
                 None => crate::sidebar::ChannelMember::Terminal,
             };
             // The mark shows the session pressing it focuses.
@@ -2487,24 +2483,26 @@ impl<'a> Leading<'a> {
     /// An agent waiting on the user outranks one at work, as everywhere an
     /// agent's state is summarised.
     fn of(item: &'a Item) -> Self {
-        let most_urgent = item
-            .sessions
-            .iter()
-            .filter_map(|session| crate::sidebar::AttentionState::of_activity(session.state))
-            .max();
-        if let Some(state) = most_urgent.filter(|state| state.waits_on_user()) {
+        let states = || {
+            item.sessions
+                .iter()
+                .filter_map(|session| crate::sidebar::AttentionState::of_standing(session.doing()))
+        };
+        // One that failed or is out of usage is on the mark of the card's
+        // agents, and hides neither who is at work nor the pull request.
+        if let Some(state) = states().filter(|state| state.waits_on_user()).max() {
             Self::Waiting(state)
-        } else if most_urgent == Some(crate::sidebar::AttentionState::Working) {
+        } else if states().any(|state| state == crate::sidebar::AttentionState::Working) {
             Self::Working
         } else if item.sessions.iter().any(|session| {
             // One that finished, and only left something running, doesn't
             // stand in the way of what its work came to.
-            session.state == ActivityState::Background
+            session.state == ActivityState::Background && session.doing() == Standing::Background
         }) {
             Self::Background
         } else if let Some(pull_request) = &item.pull_request {
             Self::PullRequest(pull_request)
-        } else if most_urgent == Some(crate::sidebar::AttentionState::Background) {
+        } else if states().any(|state| state == crate::sidebar::AttentionState::Background) {
             Self::Background
         } else {
             Self::Branch
@@ -2577,12 +2575,12 @@ pub(crate) fn reading<'a, Message: Clone + 'a>() -> Element<'a, Message> {
 }
 
 /// A card's sessions, the one most in need of the user first: waiting for
-/// permission, an answer or input, then working, then the rest, each kind in
-/// the board's order.
+/// permission, an answer or input, then failed or out of usage, then working,
+/// then the rest, each kind in the board's order.
 pub(crate) fn urgent_sessions(item: &Item) -> Vec<&crate::work::Session> {
     let mut sessions = item.sessions.iter().collect::<Vec<_>>();
     sessions.sort_by_key(|session| {
-        std::cmp::Reverse(crate::sidebar::AttentionState::of_activity(session.state))
+        std::cmp::Reverse(crate::sidebar::AttentionState::of_standing(session.doing()))
     });
     sessions
 }
@@ -2607,11 +2605,22 @@ fn session_label(session: &crate::work::Session) -> &str {
 }
 
 /// What a session does, naming what an agent that does nothing itself left
-/// running, or when it runs again.
+/// running, or when it runs again. What runs in a terminal without an agent
+/// is not known.
 fn session_state(session: &crate::work::Session, now: u64) -> Cow<'static, str> {
+    if session.provider.is_none() && session.state == ActivityState::Unknown {
+        return "No agent seen".into();
+    }
+    if let Some(known) = session.corrected() {
+        return known.words().into();
+    }
     match &session.background {
         Some(background) => background.sentence(session.state, now).into(),
-        _ => session.state.words().unwrap_or("Idle").into(),
+        _ => session
+            .state
+            .words()
+            .unwrap_or_else(|| session.doing().words())
+            .into(),
     }
 }
 
@@ -3050,27 +3059,6 @@ fn warning_icon<'a>() -> Element<'a, Action> {
             }
         })))
         .into()
-}
-
-/// One line of the status, its icon marking it as a problem and its text
-/// in `ink`; it fades where the header runs out of room, and its tooltip
-/// holds the whole of it.
-/// A failure's sentence on one line, its whole text, with any report the
-/// sentence keeps beneath it, on hover.
-fn notice<'a>(failure: &str, ink: fn(&Theme) -> iced::widget::text::Style) -> Element<'a, Action> {
-    let (sentence, _) = design::failure_parts(failure);
-    crate::interaction::tooltip(
-        widget::row::with_children(vec![
-            warning_icon(),
-            crate::ui_controls::FadeText::caption(sentence.to_owned())
-                .class(cosmic::theme::Text::Custom(ink))
-                .width(Length::Fill)
-                .into(),
-        ])
-        .spacing(space::XS)
-        .align_y(Alignment::Center),
-        failure.to_owned(),
-    )
 }
 
 /// A raised card that lifts on hover and stays lifted while its menu is open.

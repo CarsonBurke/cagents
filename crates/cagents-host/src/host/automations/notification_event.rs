@@ -1,22 +1,33 @@
 //! Lifecycle identity never contains an automation's user-authored content.
 use crate::{
-    automations::{LifecycleActor, LifecycleCause, LifecycleEvent},
+    automations::{LifecycleActor, LifecycleCause, LifecycleEvent, StartProblem},
     host::model::{Registry, automation_notifications::Entry},
     notifications::{Content, Event, Evidence, Kind, Target, presentation},
 };
 
 pub(super) fn build(registry: &Registry, entry: &Entry) -> Result<Event, String> {
     // A removed/unavailable definition must not hold the oldest receipt at the
-    // head of delivery. Its exact historical identity still opens as history.
+    // head of delivery: its notice then goes without a name.
     let name = registry
         .automation(entry.event().automation)
         .ok()
         .map(|automation| automation.definition.name);
-    event(entry.event(), entry.evidence_key(), name.as_deref())
+    let stopped_by = entry
+        .event()
+        .firing
+        .and_then(|firing| registry.automation_firing(firing).ok())
+        .and_then(|firing| firing.stopped_by);
+    event(
+        entry.event(),
+        stopped_by,
+        entry.evidence_key(),
+        name.as_deref(),
+    )
 }
 
 fn event(
     lifecycle: &LifecycleEvent,
+    stopped_by: Option<StartProblem>,
     evidence_key: String,
     name: Option<&str>,
 ) -> Result<Event, String> {
@@ -47,9 +58,11 @@ fn event(
         .filter(|name| !name.is_empty())
         .map(|conversation| Content {
             conversation,
-            // This is a fixed cause, never the precheck's raw diagnostic,
-            // command, prompt, account, or execution directory.
-            preview: presentation::plain_preview(preview(lifecycle.cause)),
+            // This is fixed text, as the automation's page has it, never the
+            // precheck's raw diagnostic, command, prompt, account, or execution directory.
+            preview: presentation::plain_preview(
+                lifecycle.cause.why_paused(stopped_by).unwrap_or_default(),
+            ),
             request: None,
         });
     let event = Event {
@@ -73,17 +86,6 @@ fn event(
     };
     event.validate()?;
     Ok(event)
-}
-
-/// What the notice says: the cause, and what to do where the cause alone
-/// doesn't tell.
-fn preview(cause: LifecycleCause) -> &'static str {
-    match cause {
-        LifecycleCause::ReleaseBlocked => {
-            "Its last run is over, but the chat is still open. End that chat, then enable the automation again."
-        }
-        cause => cause.label(),
-    }
 }
 
 #[cfg(test)]
@@ -124,7 +126,7 @@ mod tests {
         ] {
             let lifecycle = receipt(cause, blocked);
             let name = format!("Private fixture\u{1b}\n{}", "長".repeat(300));
-            let built = event(&lifecycle, key(&lifecycle), Some(&name)).unwrap();
+            let built = event(&lifecycle, None, key(&lifecycle), Some(&name)).unwrap();
             assert_eq!(
                 built.target,
                 Target::Automation {
@@ -150,7 +152,8 @@ mod tests {
             let content = built.content.as_ref().unwrap();
             assert!(content.conversation.chars().count() <= presentation::TITLE_LIMIT);
             assert!(!content.conversation.chars().any(char::is_control));
-            assert_eq!(content.preview, preview(cause));
+            // Whole, so what to do about it is never cut off.
+            assert_eq!(content.preview, cause.why_paused(None).unwrap());
             assert!(content.request.is_none());
             // Mirror the existing journal preview opt-out boundary. This is a
             // payload privacy oracle, not a desktop-delivery assertion.
@@ -159,7 +162,7 @@ mod tests {
             let serialized = serde_json::to_string(&private).unwrap();
             assert!(!serialized.contains("Private fixture") && !serialized.contains('長'));
             assert_eq!(
-                event(&lifecycle, key(&lifecycle), None).unwrap(),
+                event(&lifecycle, None, key(&lifecycle), None).unwrap(),
                 private,
                 "missing definition names still produce generic exact history attention"
             );
@@ -169,6 +172,23 @@ mod tests {
     #[test]
     fn management_run_receipts_and_mismatched_or_unbounded_identity_cannot_become_no_run_attention()
     {
+        for problem in [
+            StartProblem::Folder,
+            StartProblem::FolderUnconfirmed,
+            StartProblem::FolderDifferent,
+            StartProblem::Account,
+            StartProblem::Permission,
+            StartProblem::Schedule,
+            StartProblem::Request,
+            StartProblem::Other,
+        ] {
+            let lifecycle = receipt(LifecycleCause::StartPaused, false);
+            let built = event(&lifecycle, Some(problem), key(&lifecycle), Some("Daily")).unwrap();
+            assert_eq!(
+                built.content.unwrap().preview,
+                lifecycle.cause.why_paused(Some(problem)).unwrap()
+            );
+        }
         let valid = receipt(LifecycleCause::ProjectClosed, false);
         for cause in [
             LifecycleCause::Disabled,
@@ -183,7 +203,7 @@ mod tests {
                 actor: cause.actor(),
                 ..valid.clone()
             };
-            assert!(event(&lifecycle, key(&lifecycle), None).is_err());
+            assert!(event(&lifecycle, None, key(&lifecycle), None).is_err());
         }
         for lifecycle in [
             LifecycleEvent {
@@ -207,15 +227,15 @@ mod tests {
                 ..valid.clone()
             },
         ] {
-            assert!(event(&lifecycle, key(&lifecycle), None).is_err());
+            assert!(event(&lifecycle, None, key(&lifecycle), None).is_err());
         }
-        assert!(event(&valid, "another receipt".into(), None).is_err());
+        assert!(event(&valid, None, "another receipt".into(), None).is_err());
         let next = LifecycleEvent {
             sequence: valid.sequence + 1,
             ..valid.clone()
         };
-        let before = event(&valid, key(&valid), None).unwrap();
-        let after = event(&next, key(&next), None).unwrap();
+        let before = event(&valid, None, key(&valid), None).unwrap();
+        let after = event(&next, None, key(&next), None).unwrap();
         assert_ne!(before.target, after.target);
         assert_ne!(before.evidence, after.evidence);
     }

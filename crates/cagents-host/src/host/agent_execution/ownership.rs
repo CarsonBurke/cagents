@@ -13,6 +13,9 @@ pub(in crate::host) enum Reconciliation {
     Idle,
     /// The exact owned provider is busy or changed before idle close; retain its slot.
     Busy,
+    /// The run is over, and subagents of it are still at work or being stopped.
+    /// Look again in a minute; nothing else need tell that they have ended.
+    LeftAtWork,
     /// The provider finished and its console still has time to print the result.
     AwaitingConsoleOutput,
     UserOwned,
@@ -158,12 +161,20 @@ pub(in crate::host) fn interactive_unless<R: From<ServerResponse>>(
         if let Some(refusal) = refusal {
             return Err(unavailable(refusal.into()));
         }
-        let detached = registry
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .claim_chat_interaction(&agent)
-            .map_err(unavailable)?;
-        if detached {
+        let withdraws = dispatch.is_some()
+            && matches!(
+                &request,
+                ClientRequest::ChatCommand {
+                    command: Command::Interrupt,
+                    ..
+                }
+            );
+        if withdraws {
+            // The person stops the run itself, so not even an answer its
+            // provider saved is how it ends.
+            keep_cut_turn_of(host, &registry, agent.id);
+        }
+        if claim_from_owner(host, &registry, &agent).map_err(unavailable)? {
             announce(host, &registry);
         }
         // Stopping a run whose provider is still starting withdraws its prompt;
@@ -171,12 +182,7 @@ pub(in crate::host) fn interactive_unless<R: From<ServerResponse>>(
         // The provider has no turn yet, so the interrupt stops there. That the
         // person stopped it is noted first: a message the withdrawn run was
         // made of goes back to the courier.
-        if let ClientRequest::ChatCommand {
-            command: Command::Interrupt,
-            ..
-        } = &request
-            && dispatch.is_some()
-        {
+        if withdraws {
             super::continuation::interrupted(host, id);
             withdraw_undelivered(host, &mut dispatch, None).map_err(unavailable)?;
             return Ok(ServerResponse::Accepted.into());
@@ -220,15 +226,49 @@ pub(in crate::host) fn take_over(
     let Some(agent) = agent()?.filter(|agent| agent.id == bound.id) else {
         return Err(unavailable(delivery::UNFOLLOWED_RESTART.into()));
     };
-    let detached = registry
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .claim_chat_interaction(&agent)
-        .map_err(unavailable)?;
-    if detached {
+    if claim_from_owner(host, &registry, &agent).map_err(unavailable)? {
         announce(host, &registry);
     }
     Ok(())
+}
+
+/// Gives the conversation of `agent` to the person who operates it, and says
+/// whether that took it from its automation. Requires the agent's gate, and
+/// neither the host's nor the registry's lock.
+///
+/// A run that waits to go on after it was cut off won't any more. What its
+/// turn did is read now, before what the person does: Claude's transcript
+/// doesn't say where the run's turn ends and theirs begins. Codex's does, so a
+/// turn its process is still at is left to be read once it is over. Where it
+/// can't be read, the person takes over all the same.
+pub(in crate::host) fn claim_from_owner(
+    host: &SharedHost,
+    registry: &SharedRegistry,
+    agent: &Agent,
+) -> Result<bool, String> {
+    let cut = registry
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .uncounted_cut_run(agent.id);
+    match cut {
+        Ok(Some(run)) => {
+            if let Some(chat) = hosted_chat(agent) {
+                let turn = match chat.launch.provider {
+                    crate::agent::Provider::Codex => CutTurn::MayGoOn,
+                    _ => CutTurn::Over,
+                };
+                settle_cut_turn(host, registry, run, chat, turn);
+            }
+        }
+        Ok(None) => {}
+        Err(error) => {
+            tracing::warn!(agent = %agent.id, %error, "cannot find a run that was cut off");
+        }
+    }
+    registry
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .claim_chat_interaction(agent)
 }
 
 fn chat_command_takes_control(host: &SharedHost, command: &Command) -> bool {
@@ -335,6 +375,38 @@ pub(in crate::host) enum AutomationRelease {
     Close,
     Fresh,
     Reuse,
+}
+
+/// What becomes of the subagents a run's turn left at work.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Lingering {
+    /// They end by themselves, and the run is let go of then.
+    Wait,
+    /// Nobody waits for what they make any more.
+    Stop,
+    /// They ought to have ended. The person is told what still runs.
+    GiveUp,
+}
+
+/// `held` is how long they have been there since the run ended, and `waiting`
+/// for how long each has only waited on background work of its own, such as a
+/// server it started, which may never end.
+fn lingering(ended: State, held: Duration, waiting: Option<Duration>) -> Lingering {
+    const MINUTE: Duration = Duration::from_secs(60);
+    /// How long one asked to stop has for it.
+    const STOPS: Duration = MINUTE.saturating_mul(5);
+    const WAITS: Duration = MINUTE.saturating_mul(60);
+    const WORKS: Duration = MINUTE.saturating_mul(6 * 60);
+    match (ended, waiting) {
+        (State::Succeeded, None) if held >= WORKS => Lingering::GiveUp,
+        (State::Succeeded, None) => Lingering::Wait,
+        (State::Succeeded, Some(waiting)) if waiting >= WAITS + STOPS => Lingering::GiveUp,
+        (State::Succeeded, Some(waiting)) if waiting >= WAITS => Lingering::Stop,
+        (State::Succeeded, Some(_)) => Lingering::Wait,
+        // Stopped or failed: they would go on changing files for no one.
+        _ if held >= STOPS => Lingering::GiveUp,
+        _ => Lingering::Stop,
+    }
 }
 
 /// Management RPC variant; its caller already holds the daemon control gate.
@@ -502,6 +574,30 @@ pub(in crate::host) fn reconcile_agent_run_under_control(
             }
             if !snapshot.ready || snapshot.waiting || !snapshot.requests.is_empty() {
                 return Err("The provider is not idle; automatic cleanup did not stop it".into());
+            }
+            // A turn can end with subagents still at work. A removal, or a run
+            // they hold for too long, is told of them by the close below.
+            if release == AutomationRelease::Fresh && snapshot.holds_work() {
+                let live = || snapshot.subagents.iter().filter(|agent| agent.is_live());
+                let waiting = live().all(|agent| agent.status == chat::ToolStatus::Waiting);
+                let execution = host.execution();
+                let (held, waiting) =
+                    execution.left_at_work(expected.id, waiting, std::time::Instant::now());
+                match lingering(expected.state, held, waiting) {
+                    Lingering::Stop if snapshot.capabilities.stop_subagent => {
+                        execution
+                            .stopped_at_work(expected.id, snapshot.work_hold().subagents().names());
+                        let subagents = live().map(|agent| agent.id.clone()).collect();
+                        // One may have ended since. Any that goes on is asked
+                        // again, until it is given up on.
+                        if let Err(error) = stop_subagents(&handle, subagents) {
+                            tracing::warn!(run = %expected.id, %error, "a subagent of a run that ended was not stopped");
+                        }
+                        return Ok(Reconciliation::LeftAtWork);
+                    }
+                    Lingering::Wait | Lingering::Stop => return Ok(Reconciliation::LeftAtWork),
+                    Lingering::GiveUp => {}
+                }
             }
             Some(snapshot.generation)
         } else if release == AutomationRelease::Reuse {
@@ -690,4 +786,31 @@ pub(in crate::host) fn cancel_agent_run_under_control(
         handle.interrupt_run(expected.id)
     })
     .map_err(String::from)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_a_run_left_at_work_is_waited_for_stopped_or_told_of() {
+        let hours = |hours: f32| Duration::from_secs_f32(hours * 3600.0);
+        for (ended, held, waiting, then) in [
+            (State::Succeeded, 5.0, None, Lingering::Wait),
+            (State::Succeeded, 6.0, None, Lingering::GiveUp),
+            // One that only waits may do so for ever, as on a server.
+            (State::Succeeded, 2.0, Some(0.0), Lingering::Wait),
+            (State::Succeeded, 7.0, Some(1.0), Lingering::Stop),
+            (State::Succeeded, 1.5, Some(1.5), Lingering::GiveUp),
+            (State::Cancelled, 0.0, None, Lingering::Stop),
+            (State::Failed, 0.0, Some(0.0), Lingering::Stop),
+            (State::Cancelled, 0.5, None, Lingering::GiveUp),
+        ] {
+            assert_eq!(
+                lingering(ended, hours(held), waiting.map(hours)),
+                then,
+                "{ended:?} {held} {waiting:?}"
+            );
+        }
+    }
 }

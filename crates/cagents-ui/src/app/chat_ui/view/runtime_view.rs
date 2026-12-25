@@ -148,6 +148,27 @@ impl Runtime {
         Some(self.snapshot.items[row].id.as_str())
     }
 
+    /// The message the agent has said last, once it is drawn and while
+    /// nothing follows it: neither more work nor a message to the agent. One
+    /// said in several parts is named by its first.
+    pub(in crate::app::chat_ui) fn newest_answer(&self) -> Option<&str> {
+        let turn = self.turns.last()?;
+        let worked = turn.steps.iter().map(|placed| placed.index).max();
+        let said = turn.prose.last().filter(|placed| {
+            placed.slot == turn::Slot::Prose && worked.is_none_or(|worked| placed.index > worked)
+        })?;
+        let mut first = said.index;
+        while first > 0 && self.prose_layout.continuations.contains_key(&first) {
+            first -= 1;
+        }
+        let item = self.snapshot.items.get(first)?;
+        let drawn = self
+            .cache
+            .get(row_cache_key(&self.parent_cache_keys, item))
+            .is_some_and(|cached| !cached.placeholder);
+        (drawn && matches!(item.content, ItemContent::Text { .. })).then_some(item.id.as_str())
+    }
+
     /// The row of `snapshot` that [`Self::landing_item`] is once it is shown.
     fn landing_row(&self, snapshot: &Snapshot) -> Option<usize> {
         let index = self.scroll_memory.landing()?;
@@ -1480,7 +1501,6 @@ impl Runtime {
                 severity,
                 body.into(),
                 notice_actions,
-                false,
             ))
             .max_width(super::super::layout::READING_COLUMN)
             .into(),
@@ -1739,6 +1759,22 @@ impl Runtime {
         })
     }
 
+    /// Reads what is selected in the transcript shown, for `purpose`.
+    pub(in crate::app::chat_ui) fn take_selection(
+        &self,
+        purpose: selection::Purpose,
+    ) -> Task<Message> {
+        // Notes that the document changed, where it has since it was shown.
+        drop(self.ready_selection_catalog());
+        let document = self.find_navigation.document_epoch();
+        let bookmark = *self.selection_bookmark().borrow();
+        if bookmark.unverified_in(document) {
+            return Task::none();
+        }
+        selection::CopyRequest::of(bookmark, document, purpose)
+            .map_or_else(Task::none, |request| self.request_selection_copy(request))
+    }
+
     pub(in crate::app::chat_ui) fn request_selection_copy(
         &self,
         request: selection::CopyRequest,
@@ -1749,7 +1785,7 @@ impl Runtime {
             return Task::none();
         }
         if let Some(catalog) = catalog {
-            return request.copy(move || catalog);
+            return request.copy(self.target, move || catalog);
         }
 
         let key = self.selection_key();
@@ -1765,7 +1801,7 @@ impl Runtime {
         // the current immutable source, even if the view changes again while
         // it waits for the clipboard.
         let source = self.selection_source();
-        request.copy(move || source.build(None))
+        request.copy(self.target, move || source.build(None))
     }
 
     pub(in crate::app::chat_ui) fn accept_selection_catalog(
@@ -1785,11 +1821,9 @@ impl Runtime {
         if self.visible.load(Ordering::Relaxed) && build.key == key {
             document.built = Some((build.key, catalog.clone()));
         }
-        Some(
-            build
-                .copy
-                .map_or_else(Task::none, |request| request.copy(move || catalog)),
-        )
+        Some(build.copy.map_or_else(Task::none, |request| {
+            request.copy(self.target, move || catalog)
+        }))
     }
 
     #[cfg(test)]
@@ -2739,6 +2773,7 @@ impl Runtime {
                         items: snapshot.items.len(),
                     });
                     let history_landing = self.landing_item().map(str::to_owned);
+                    let history_answer = self.newest_answer().map(str::to_owned);
                     let history_earlier_failure =
                         self.earlier_page_failed.then_some(snapshot.history);
                     let history_window_layout = Some(self.history_layout());
@@ -2767,6 +2802,7 @@ impl Runtime {
                         history_pivot,
                         history_unloaded: (unloaded.before.to_bits(), unloaded.after.to_bits()),
                         history_landing: history_landing.clone(),
+                        history_answer: history_answer.clone(),
                         history_earlier_failure,
                         history_window_layout,
                         history_awaiting_navigation,
@@ -2797,6 +2833,7 @@ impl Runtime {
                             pivot: history_pivot,
                             unloaded,
                             landing: history_landing.map(Cow::Owned),
+                            answer: history_answer.map(Cow::Owned),
                             earlier_failure: history_earlier_failure,
                             window_layout: history_window_layout,
                             awaiting_navigation: history_awaiting_navigation,
@@ -2876,28 +2913,32 @@ impl Runtime {
                     cagents_ui_kit::retained_subtree::live::<TranscriptSubtreeKey, Message>(
                         crate::ui_memory::gate(crate::context_tree::keep(
                             (target, self.selected_subagent.clone()),
-                            selection::transcript_virtualized(
-                                scroll::transcript_observed_with_aliases(
-                                    transcript,
+                            selection::with_menu(
+                                selection::transcript_virtualized(
+                                    scroll::transcript_observed_with_aliases(
+                                        transcript,
+                                        target,
+                                        self.selected_subagent.as_deref().map(Cow::Borrowed),
+                                        Vec::new(),
+                                        follow_end,
+                                        aliases,
+                                        self.observed_scroll.clone(),
+                                        self.scroll_memory.clone(),
+                                        restoration_pending,
+                                        preparing,
+                                        Some(self.find_navigation.guard()),
+                                        scroll::History {
+                                            covered,
+                                            ..scroll::History::default()
+                                        },
+                                    ),
                                     target,
                                     self.selected_subagent.as_deref().map(Cow::Borrowed),
-                                    Vec::new(),
-                                    follow_end,
-                                    aliases,
-                                    self.observed_scroll.clone(),
-                                    self.scroll_memory.clone(),
-                                    restoration_pending,
-                                    preparing,
-                                    Some(self.find_navigation.guard()),
-                                    scroll::History {
-                                        covered,
-                                        ..scroll::History::default()
-                                    },
+                                    catalog,
+                                    request_context,
+                                    bookmark.clone(),
                                 ),
                                 target,
-                                self.selected_subagent.as_deref().map(Cow::Borrowed),
-                                catalog,
-                                request_context,
                                 bookmark,
                             ),
                         )),
@@ -2959,9 +3000,9 @@ impl Runtime {
         // composer below doesn't move as it opens or closes.
         let transcript_layer = crate::interaction::exclusive_layer(
             transcript_layer,
-            self.image_viewer
-                .as_ref()
-                .map(|gallery| gallery.pane_view(target, transcript_clearance)),
+            self.image_viewer.as_ref().map(|gallery| {
+                gallery.pane_view(target, transcript_clearance, self.has_keyboard.get())
+            }),
         );
         // Keep the retained transcript subtree pinned at fixed sibling slot 1
         // so opening or closing optional chrome above it (Find, Changes, Plan,
@@ -3263,6 +3304,7 @@ impl Runtime {
             Length::Fill
         };
         let transcript_last = content.is_empty();
+        let transcript_slot_id = card_control_id(target.card, "chat-transcript-slot");
         let above_slot: Element<'_, Message> =
             widget::column::with_children(above.into_iter().enumerate().map(|(index, child)| {
                 let mut padding = iced::Padding::from([0.0, step::GAP_M]).top(if index == 0 {
@@ -3301,10 +3343,14 @@ impl Runtime {
             .width(Length::Fill)
             .into();
         let mut content = vec![
-            widget::column![above_slot, transcript_slot, below_slot]
-                .align_x(Alignment::Center)
-                .height(body_height)
-                .into(),
+            widget::column![
+                above_slot,
+                widget::container(transcript_slot).id(transcript_slot_id.clone()),
+                below_slot
+            ]
+            .align_x(Alignment::Center)
+            .height(body_height)
+            .into(),
         ];
         let has_draft = self.composer_has_draft();
         let modes = self.submit_modes();
@@ -3463,7 +3509,19 @@ impl Runtime {
                             target, mode,
                         ))));
                     }
+                    // These go between the messages of the conversation.
+                    if own_message_modifiers(press.modifiers)
+                        && matches!(
+                            press.key,
+                            keyboard::Key::Named(
+                                keyboard::key::Named::PageUp | keyboard::key::Named::PageDown
+                            )
+                        )
+                    {
+                        return None;
+                    }
                     text_editor::Binding::from_key_press(press)
+                        .map(|binding| noting_copy(target, binding))
                 })
                 .into()
         } else {
@@ -3476,11 +3534,11 @@ impl Runtime {
             // A press while one is already on its way back is still about
             // the queue, and is not left to fall through to that walk.
             let take_back =
-                !recall_newer && (self.newest_take_back().is_some() || !self.recalling.is_empty());
+                !recall_newer && (self.newest_take_back().is_some() || self.awaits_recall());
             let take_back_all = self.take_back_all_answers();
             let viewing = self.image_viewer.is_some();
             let side_question = self.side_question.is_some();
-            let answers_requests = available && self.request_for_keys().is_some();
+            let answers_requests = available && self.waiting_for_keys().is_some();
             let subagent_shown = self.selected_subagent.is_some();
             // Finishing counts too: an Escape pressed again while the last
             // words arrive must not fall through and interrupt the turn.
@@ -3568,10 +3626,7 @@ impl Runtime {
                             .composer_history(target, redo)
                             .map(text_editor::Binding::Custom);
                     }
-                    if !press.modifiers.shift()
-                        && !press.modifiers.control()
-                        && !press.modifiers.alt()
-                        && !press.modifiers.logo()
+                    if (press.modifiers.is_empty() || own_message_modifiers(press.modifiers))
                         && matches!(
                             press.key,
                             keyboard::Key::Named(
@@ -3709,24 +3764,14 @@ impl Runtime {
                             Action::HistoryNewer(target)
                         })));
                     }
-                    let binding =
-                        word_delete(&press).or_else(|| text_editor::Binding::from_key_press(press));
+                    let selected = self.composer.selection_span().selection.is_some();
+                    let binding = crate::repository_widget::text_editor::deletion(&press, selected)
+                        .or_else(|| text_editor::Binding::from_key_press(press));
                     match binding {
                         Some(text_editor::Binding::Paste) => {
                             Some(text_editor::Binding::Custom(action(Action::Paste(target))))
                         }
-                        // What is copied is noted first, with the images its
-                        // references name, so a paste into another draft
-                        // brings them along.
-                        Some(copy @ (text_editor::Binding::Copy | text_editor::Binding::Cut)) => {
-                            Some(text_editor::Binding::Sequence(vec![
-                                text_editor::Binding::Custom(action(Action::ComposerCopied(
-                                    target,
-                                ))),
-                                copy,
-                            ]))
-                        }
-                        binding => binding,
+                        binding => binding.map(|binding| noting_copy(target, binding)),
                     }
                 })
                 .into()
@@ -3878,7 +3923,7 @@ impl Runtime {
         // be toggled in Settings or from the bar's context menu.
         let fit = FooterFit::for_width(content_width);
         let mut status: Vec<Element<'_, Message>> = Vec::new();
-        // Where a pane shown in another project's channel works, at every
+        // Where a pane shown in another project works, at every
         // width: it says which files the conversation edits.
         if let Some(works_in) = &place.works_in {
             status.push(crate::interaction::tooltip_above(
@@ -3892,9 +3937,7 @@ impl Runtime {
                     .spacing(step::GAP_XS)
                     .align_y(Alignment::Center),
                 ),
-                format!(
-                    "{works_in}\nShown in this channel; its files and branch stay where it works"
-                ),
+                format!("{works_in}\nOnly shown here; its files and branch stay where it works"),
             ));
         } else if status_bar.branch
             && fit != FooterFit::Tight
@@ -4162,9 +4205,9 @@ impl Runtime {
             super::super::layout::pane
         };
         let pane_height = if fitted { Length::Shrink } else { Length::Fill };
-        let pane = widget::container(arrange(
-            // The first block holds the transcript, which runs on down to
-            // the next block when it ends that one: see `transcript` above.
+        // The first block holds the transcript, which runs on down to
+        // the next block when it ends that one: see `transcript` above.
+        let body: Element<'_, Message> =
             widget::column::with_children(content.into_iter().enumerate().map(|(index, child)| {
                 if index == 0 {
                     child
@@ -4185,7 +4228,27 @@ impl Runtime {
             .align_x(Alignment::Center)
             .height(body_height)
             .width(Length::Fill)
-            .into(),
+            .into();
+        // A request answered on another device, a queued message that was
+        // sent, Stop when the turn ends: whatever had the keyboard here and
+        // goes leaves it in the message box. The conversation's rows come and
+        // go as they scroll, and keep to themselves.
+        let body = crate::interaction::region_focus_fallback_beside(
+            body,
+            crate::interaction::Watch::Leaving,
+            card_control_id(target.card, "chat-composer"),
+            transcript_slot_id,
+            // The key that took the control away, pressed twice, sends no
+            // draft. Here rather than in what each control does, so that
+            // none that goes is left out.
+            move || {
+                self.rest_composer_keys();
+                self.composer_keys_rest()
+                    .then(|| action(Action::ComposerRests))
+            },
+        );
+        let pane = widget::container(arrange(
+            body,
             // Drawn a control's inset further out than the composer's glyphs,
             // which every footer item then restores: see `footer_cell`.
             // Right-clicking anywhere on the status bar opens its customization

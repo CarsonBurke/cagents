@@ -487,11 +487,25 @@ fn a_browsing_snapshot_names_the_devices_ignored_entries() {
     assert!(ignored.ignored.is_empty() && ignored.ignored_directories.is_empty());
 }
 
+/// One that waited for the worktree too long would be cut off half way.
+#[test]
+fn a_device_change_starts_only_with_most_of_its_time_left() {
+    let fetch = RepositoryRequest::Fetch {
+        worktree: "/srv/demo".into(),
+        remote: "origin".into(),
+    };
+    let mut limits = DeadlineExecutor::for_request(&fetch).unwrap();
+    assert!(!limits.waited_too_long());
+    limits.latest_start = std::time::Instant::now() - std::time::Duration::from_millis(1);
+    assert!(limits.waited_too_long());
+}
+
 #[test]
 fn an_expired_device_push_does_not_start_another_git_command() {
     use cagents::process::{CancellationToken, CommandSpec, ProcessExecutor, ProcessFailureKind};
     let executor = DeadlineExecutor {
         deadline: std::time::Instant::now(),
+        latest_start: std::time::Instant::now(),
         per_command: std::time::Duration::from_secs(30),
         review: false,
     };
@@ -509,6 +523,7 @@ fn a_device_pull_joins_nothing_it_would_have_no_time_to_undo() {
     use cagents::process::{CancellationToken, CommandSpec, ProcessExecutor, ProcessFailureKind};
     let executor = DeadlineExecutor {
         deadline: std::time::Instant::now() + UNDO_JOIN,
+        latest_start: std::time::Instant::now(),
         per_command: std::time::Duration::from_secs(60),
         review: false,
     };
@@ -636,6 +651,7 @@ fn a_device_github_request_runs_under_a_deadline() {
 
     let executor = DeadlineExecutor {
         deadline: std::time::Instant::now() + Duration::from_secs(60),
+        latest_start: std::time::Instant::now(),
         per_command: Duration::from_millis(200),
         review: false,
     };
@@ -705,6 +721,154 @@ fn a_device_github_read_runs_gh_through_the_requests_executor() {
         panic!("a GitHub read has a GitHub reply");
     };
     assert!(!executor.0.lock().unwrap().is_empty(), "{read:?}");
+}
+
+/// A repository's listing is a page of its latest pull requests. The device
+/// asks GitHub about the checked-out branches that page leaves out, and takes
+/// one that ended only for the commit it ended at.
+#[test]
+fn a_device_finds_the_pull_requests_its_listing_left_out() {
+    use cagents::github::{GitHubRepoKey, GitHubService, PullRequest};
+    use cagents::process::{
+        CancellationToken, CommandSpec, ProcessExecutor, ProcessFailure, ProcessOutput,
+    };
+    use cagents::repository::RepositoryService;
+    use std::sync::{Arc, Mutex};
+
+    /// Answers each branch asked about from `pull_requests`.
+    struct Forge {
+        pull_requests: Vec<serde_json::Value>,
+        asked: Mutex<Vec<String>>,
+        fail: bool,
+    }
+    impl ProcessExecutor for Forge {
+        fn execute(
+            &self,
+            command: &CommandSpec,
+            _: &CancellationToken,
+        ) -> Result<ProcessOutput, ProcessFailure> {
+            let mut repository = serde_json::Map::new();
+            for argument in &command.arguments {
+                let argument = argument.to_string_lossy();
+                if let Some((name, branch)) = argument.split_once('=')
+                    && let Some(index) = name.strip_prefix('b')
+                    && index.parse::<usize>().is_ok()
+                {
+                    self.asked.lock().unwrap().push(branch.to_owned());
+                    let nodes = self
+                        .pull_requests
+                        .iter()
+                        .filter(|pull_request| pull_request["headRefName"] == branch)
+                        .collect::<Vec<_>>();
+                    repository.insert(name.to_owned(), serde_json::json!({ "nodes": nodes }));
+                }
+            }
+            Ok(ProcessOutput {
+                success: !self.fail,
+                exit_code: Some(i32::from(self.fail)),
+                signal: None,
+                stdout: serde_json::json!({"data": {"repository": repository}})
+                    .to_string()
+                    .into_bytes(),
+                stderr: if self.fail {
+                    b"HTTP 502".to_vec()
+                } else {
+                    Vec::new()
+                },
+            })
+        }
+    }
+
+    let directory = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(directory.path()).unwrap();
+    git_output(&root, &["init", "-q", "--template=", "-b", "main"]);
+    git_output(
+        &root,
+        &[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "Start",
+        ],
+    );
+    for branch in ["open", "merged", "moved-on"] {
+        git_output(&root, &["branch", branch]);
+    }
+    let tip = String::from_utf8(git_output(&root, &["rev-parse", "HEAD"])).unwrap();
+    let tip = tip.trim();
+    let elsewhere = "a".repeat(40);
+    let pull_request = |number: u64, branch: &str, head: &str, state: &str| {
+        serde_json::json!({
+            "number": number, "title": format!("Change {number}"), "state": state,
+            "isDraft": false, "headRefName": branch, "headRefOid": head,
+            "baseRefName": "main", "updatedAt": "2026-01-01T00:00:00Z",
+            "url": format!("https://github.example.invalid/o/r/pull/{number}"),
+            "headRepository": {"name": "r", "owner": {"login": "o"}},
+            "headRef": null,
+        })
+    };
+    // A host of its own: a failure rests its host for the whole process.
+    let repository = GitHubRepoKey::new("github.example.invalid", None, "o", "r").unwrap();
+    let service = RepositoryService::system("git");
+    let read = |forge: &Arc<Forge>, listed: &[PullRequest], branches: &[&str]| {
+        crate::unlisted_pull_requests(
+            &service,
+            &GitHubService::new("gh", forge.clone()),
+            &root,
+            &repository,
+            listed.iter(),
+            branches.iter().map(|branch| (*branch, &repository)),
+            &CancellationToken::new(),
+        )
+    };
+    let forge = |fail| {
+        Arc::new(Forge {
+            pull_requests: vec![
+                pull_request(1, "open", &elsewhere, "OPEN"),
+                pull_request(2, "merged", tip, "MERGED"),
+                pull_request(3, "moved-on", &elsewhere, "MERGED"),
+            ],
+            asked: Mutex::default(),
+            fail,
+        })
+    };
+    let numbers =
+        |found: &[PullRequest]| found.iter().map(|found| found.number).collect::<Vec<_>>();
+
+    let answering = forge(false);
+    // Two checkouts of one branch ask once, and one Git doesn't have, never.
+    let branches = ["open", "merged", "moved-on", "open", "unborn"];
+    let found = read(&answering, &[], &branches);
+    assert_eq!(numbers(&found), [1, 2]);
+    assert_eq!(
+        *answering.asked.lock().unwrap(),
+        ["open", "merged", "moved-on"]
+    );
+
+    // What the listing shows isn't asked about again.
+    let quiet = forge(false);
+    assert!(read(&quiet, &found, &["open", "merged"]).is_empty());
+    assert!(read(&quiet, &found, &[]).is_empty());
+    assert!(quiet.asked.lock().unwrap().is_empty());
+
+    // A pull request GitHub no longer has for a branch is forgotten.
+    let gone = Arc::new(Forge {
+        pull_requests: Vec::new(),
+        asked: Mutex::default(),
+        fail: false,
+    });
+    assert!(read(&gone, &[], &["merged"]).is_empty());
+
+    // While GitHub doesn't answer, a branch keeps what was last found for it.
+    let failing = forge(true);
+    let kept = read(&failing, &[], &["open", "merged", "moved-on", "main"]);
+    assert_eq!(numbers(&kept), [1]);
+    assert!(!failing.asked.lock().unwrap().is_empty());
 }
 
 /// A device window's review is answered by the daemon's own Git in the
@@ -1074,4 +1238,100 @@ fn a_delayed_repository_save_cannot_replace_the_bytes_acknowledged_by_either_edi
         assert_ne!(next, committed);
         assert_eq!(std::fs::read_to_string(root.join(&path)).unwrap(), "next");
     }
+}
+
+/// A commit's hooks and a push hold the worktree for a while. A save only
+/// waits for another save of its file.
+#[test]
+fn a_save_does_not_wait_for_a_commit_in_its_worktree() {
+    use cagents::repository::editor_file::{
+        FileReadReply, FileReadRequest, FileWriteOutcome, FileWriteRequest, SaveExpectation,
+    };
+
+    let directory = tempfile::tempdir_in("/var/tmp").unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    std::fs::write(root.join("notes.txt"), "original").unwrap();
+    let ask = |request: RepositoryRequest| -> RepositoryReply {
+        let Reply::Repository(encoded) = execute_request_for_peer(request, None).unwrap() else {
+            panic!("expected a repository reply");
+        };
+        serde_json::from_str(&encoded).unwrap()
+    };
+    let RepositoryReply::File(FileReadReply::Part {
+        revision: Some(revision),
+        bytes,
+        ..
+    }) = ask(RepositoryRequest::ReadFile(FileReadRequest {
+        worktree: root.clone(),
+        path: "notes.txt".into(),
+        offset: 0,
+        expected: None,
+    }))
+    else {
+        panic!("expected the file");
+    };
+    let lock = mutation_lock(root.clone());
+    let commit = lock.lock().unwrap();
+    let (saved, save) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let reply = ask(RepositoryRequest::WriteFile(FileWriteRequest {
+                worktree: root.clone(),
+                path: "notes.txt".into(),
+                expected: SaveExpectation::Observed {
+                    revision,
+                    content_hash: Some(*blake3::hash(&bytes).as_bytes()),
+                },
+                content: "edited".into(),
+            }));
+            saved.send(reply).unwrap();
+        });
+        let reply = save.recv_timeout(std::time::Duration::from_secs(30));
+        // Lets a save that did wait finish, so the test fails rather than hangs.
+        drop(commit);
+        assert!(matches!(
+            reply,
+            Ok(RepositoryReply::FileWritten(
+                FileWriteOutcome::SavedObserved { .. }
+            ))
+        ));
+    });
+    assert_eq!(
+        std::fs::read_to_string(root.join("notes.txt")).unwrap(),
+        "edited"
+    );
+}
+
+#[test]
+fn a_device_reads_what_each_checkout_holds_and_leaves_out_one_it_cannot() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(directory.path()).unwrap();
+    let (changed, clean) = (root.join("changed"), root.join("clean"));
+    for checkout in [&changed, &clean] {
+        std::fs::create_dir(checkout).unwrap();
+        git_output(checkout, &["init", "-q", "--template=", "-b", "main"]);
+        std::fs::write(checkout.join("file"), "text").unwrap();
+    }
+    git_output(&changed, &["add", "file"]);
+    let Reply::Repository(encoded) = execute_request_for_peer(
+        RepositoryRequest::Statuses {
+            worktree: changed.clone(),
+            checkouts: vec![changed.clone(), root.join("removed"), clean.clone()],
+        },
+        None,
+    )
+    .unwrap() else {
+        panic!("expected a repository reply");
+    };
+    let mut statuses = serde_json::from_str::<RepositoryReply>(&encoded)
+        .unwrap()
+        .into_statuses()
+        .unwrap();
+    statuses.sort_by(|(left, _), (right, _)| left.cmp(right));
+    let held = statuses
+        .iter()
+        .map(|(path, status)| (path, status.dirty.staged, status.untracked_omitted))
+        .collect::<Vec<_>>();
+    assert_eq!(held, [(&changed, 1, true), (&clean, 0, true)]);
+    assert!(statuses.iter().all(|(_, status)| status.entries.is_empty()));
 }

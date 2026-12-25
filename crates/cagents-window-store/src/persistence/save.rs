@@ -142,28 +142,51 @@ pub(super) fn save_workspace_transaction(
         &format!("workspace:{workspace_id}:navigation:agent_updates"),
         &to_json(&state.agent_updates)?,
     )?;
+    let existing = existing_cards(transaction, &workspace_id)?;
+    let incoming_ids = state
+        .cards
+        .iter()
+        .map(|card| card.id)
+        .collect::<BTreeSet<_>>();
+    // A card the window could not restore was never in its snapshot to leave
+    // out, so its absence closes nothing and takes back nothing written in it.
+    let unrestored = existing
+        .iter()
+        .filter(|(id, stored)| {
+            !incoming_ids.contains(*id)
+                && offered_cards
+                    .unrestored
+                    .get(*id)
+                    .is_some_and(|unrestored| unrestored.holds(state.id, stored))
+        })
+        .map(|(id, _)| *id)
+        .collect::<BTreeSet<_>>();
     // Only an open chat can come back to show what its provider held.
     let open_chats = open_chat_sessions(&state.cards);
     let folded = held_queue::Folded::of(state, |id| open_chats.contains_key(id));
-    set_metadata(
+    set_chat_metadata(
         transaction,
         &format!("workspace:{workspace_id}:navigation:chat_drafts"),
-        &ordered_map_json(folded.drafts.as_ref())?,
+        folded.drafts.as_ref(),
+        &unrestored,
     )?;
-    set_metadata(
+    set_chat_metadata(
         transaction,
         &format!("workspace:{workspace_id}:navigation:chat_draft_attachments"),
-        &ordered_map_json(folded.attachments.as_ref())?,
+        folded.attachments.as_ref(),
+        &unrestored,
     )?;
-    set_metadata(
+    set_chat_metadata(
         transaction,
         &format!("workspace:{workspace_id}:navigation:chat_draft_deliveries"),
-        &ordered_map_json(folded.deliveries.as_ref())?,
+        folded.deliveries.as_ref(),
+        &unrestored,
     )?;
-    set_metadata(
+    set_chat_metadata(
         transaction,
         &format!("workspace:{workspace_id}:navigation:chat_drafts_sending"),
-        &ordered_map_json(folded.sending.as_ref())?,
+        folded.sending.as_ref(),
+        &unrestored,
     )?;
     let models = state
         .chat_draft_models
@@ -175,10 +198,11 @@ pub(super) fn save_workspace_transaction(
         })
         .map(|(id, model)| (*id, model.clone()))
         .collect::<HashMap<_, _>>();
-    set_metadata(
+    set_chat_metadata(
         transaction,
         &format!("workspace:{workspace_id}:navigation:chat_draft_models"),
-        &ordered_map_json(&models)?,
+        &models,
+        &unrestored,
     )?;
     let waiting = state
         .chat_waiting_messages
@@ -191,20 +215,23 @@ pub(super) fn save_workspace_transaction(
             (!queue.is_empty()).then(|| (*id, StoredWaitingQueue::for_save(queue)))
         })
         .collect::<HashMap<_, _>>();
-    set_metadata(
+    set_chat_metadata(
         transaction,
         &format!("workspace:{workspace_id}:navigation:chat_waiting_messages"),
-        &ordered_map_json(&waiting)?,
+        &waiting,
+        &unrestored,
     )?;
-    set_metadata(
+    set_chat_metadata(
         transaction,
         &format!("workspace:{workspace_id}:navigation:chat_update_held"),
-        &ordered_map_json(&folded.held)?,
+        &folded.held,
+        &unrestored,
     )?;
-    set_metadata(
+    set_chat_metadata(
         transaction,
         &format!("workspace:{workspace_id}:navigation:chat_reader_held"),
-        &ordered_map_json(&folded.reader_held)?,
+        &folded.reader_held,
+        &unrestored,
     )?;
     let unconfirmed = state
         .chat_unconfirmed
@@ -212,10 +239,11 @@ pub(super) fn save_workspace_transaction(
         .filter(|(id, messages)| open_chats.contains_key(*id) && !messages.is_empty())
         .map(|(id, messages)| (*id, messages.clone()))
         .collect::<HashMap<_, _>>();
-    set_metadata(
+    set_chat_metadata(
         transaction,
         &format!("workspace:{workspace_id}:navigation:chat_unconfirmed"),
-        &ordered_map_json(&unconfirmed)?,
+        &unconfirmed,
+        &unrestored,
     )?;
     set_metadata(
         transaction,
@@ -340,12 +368,6 @@ pub(super) fn save_workspace_transaction(
     )?;
     let mut changed = prior_changes || before_navigation != transaction.total_changes();
 
-    let existing = existing_cards(transaction, &workspace_id)?;
-    let incoming_ids = state
-        .cards
-        .iter()
-        .map(|card| card.id)
-        .collect::<BTreeSet<_>>();
     let mut card_generations = BTreeMap::new();
     let mut refused = Vec::new();
 
@@ -421,14 +443,9 @@ pub(super) fn save_workspace_transaction(
         if incoming_ids.contains(card_id) {
             continue;
         }
-        // A card the window could not restore was never in its snapshot to
-        // leave out, so its absence closes nothing. It keeps its row, open and
-        // unchanged, for a later offer of the card to replace.
-        if offered_cards
-            .unrestored
-            .get(card_id)
-            .is_some_and(|unrestored| unrestored.holds(state.id, stored))
-        {
+        // It keeps its row, open and unchanged, for a later offer of the card
+        // to replace.
+        if unrestored.contains(card_id) {
             card_generations.insert(*card_id, stored.generation);
             continue;
         }
@@ -520,6 +537,47 @@ pub(super) fn save_workspace_transaction(
         card_generations,
         refused,
     })
+}
+
+/// Stores what the window holds for each chat under `key`, and leaves what is
+/// stored there for the cards in `unrestored`, which the window never showed.
+fn set_chat_metadata<V: Serialize>(
+    transaction: &Transaction<'_>,
+    key: &str,
+    entries: &HashMap<CardId, V>,
+    unrestored: &BTreeSet<CardId>,
+) -> Result<()> {
+    #[derive(Serialize)]
+    #[serde(untagged)]
+    enum Entry<'a, V> {
+        Shown(&'a V),
+        Stored(Value),
+    }
+
+    if unrestored.is_empty() {
+        return set_metadata(transaction, key, &ordered_map_json(entries)?);
+    }
+    let stored = match metadata(transaction, key)? {
+        Some(value) => from_json::<HashMap<CardId, Value>>("chat navigation", &value)
+            .unwrap_or_else(|error| {
+                // Failing here would leave every other pane unsaved as well.
+                tracing::warn!(key, %error, "could not keep what is stored for unrestored chats");
+                HashMap::new()
+            }),
+        None => HashMap::new(),
+    };
+    let entries = entries
+        .iter()
+        .filter(|(id, _)| !unrestored.contains(*id))
+        .map(|(id, entry)| (*id, Entry::Shown(entry)))
+        .chain(
+            stored
+                .into_iter()
+                .filter(|(id, _)| unrestored.contains(id))
+                .map(|(id, entry)| (id, Entry::Stored(entry))),
+        )
+        .collect::<BTreeMap<_, _>>();
+    set_metadata(transaction, key, &to_json(&entries)?)
 }
 
 /// Runs a savepoint statement. Every card of every flush passes through one,
@@ -664,15 +722,29 @@ pub(super) fn save_card(
         }
     }
 
+    let resurrection = || {
+        StoreError::InvalidState(Violation::new(
+            CARD_RESURRECTION,
+            format!("tombstoned card {card_id} cannot be resurrected"),
+        ))
+    };
+    // A chat an earlier snapshot only left out, as the pane of an automation's
+    // finished run is when its next run takes the place, was closed by nobody,
+    // so the window can show it again.
+    let returns = stored.is_some_and(|stored| {
+        card.existence.is_open()
+            && stored.snapshot_absence
+            && !stored.unreadable
+            && stored.kind == PersistedCardKind::Chat
+            && kind == PersistedCardKind::Chat
+    });
     if let Some(stored) = stored {
         if stored.existence == StoredExistence::Closed
             && !matches!(card.existence, Existence::Closed { .. })
+            && !returns
             && !(card.existence.is_open() && stored.snapshot_absence && stored.unreadable)
         {
-            return Err(StoreError::InvalidState(Violation::new(
-                CARD_RESURRECTION,
-                format!("tombstoned card {card_id} cannot be resurrected"),
-            )));
+            return Err(resurrection());
         }
         if expected != stored.generation {
             return Err(StoreError::StaleGeneration {
@@ -703,7 +775,16 @@ pub(super) fn save_card(
     if let CardKind::Chat(session) = &card.kind {
         // A conversation offered exactly as stored cannot have changed its
         // identity, so only a changed one is compared with the stored row.
-        validate_chat_identity(transaction, card.id, session, stored.filter(|_| !unchanged))?;
+        validate_chat_identity(transaction, card.id, session, stored.filter(|_| !unchanged))
+            // One returning with another conversation stays closed, which
+            // fails no save barrier, rather than being refused as an edit.
+            .map_err(|error| {
+                if returns && error.refuses_content() {
+                    resurrection()
+                } else {
+                    error
+                }
+            })?;
     }
     if unchanged {
         return Ok(SavedCard {
@@ -821,13 +902,9 @@ fn save_closed_card(
                 "storage refused a closed card's final content; storing its tombstone alone"
             );
             let generation = match stored {
-                Some(stored)
-                    if stored.snapshot_absence
-                        && stored.unreadable
-                        && is_explicit_close(&card.existence) =>
-                {
-                    // The user closed the projection before it could repair
-                    // this row. A later offer must respect that close.
+                Some(stored) if stored.snapshot_absence && is_explicit_close(&card.existence) => {
+                    // The user closed the projection before it could repair or
+                    // reopen this row. A later offer must respect that close.
                     write_card_tombstone(transaction, card.id, stored, &card.existence, timestamp)?
                 }
                 Some(stored) => {
@@ -880,6 +957,12 @@ pub fn is_snapshot_absence(existence: &Existence) -> bool {
             if tombstone.operation_id.is_none()
                 && tombstone.reason.as_deref() == Some(SNAPSHOT_ABSENCE_REASON)
     )
+}
+
+/// Whether `card` is a chat the window left out of a snapshot. Nobody closed
+/// it, so it may be shown again under its own identity, and storage takes it.
+pub fn chat_may_return(card: &CardState) -> bool {
+    matches!(card.kind, CardKind::Chat(_)) && is_snapshot_absence(&card.existence)
 }
 
 pub(super) fn is_explicit_close(existence: &Existence) -> bool {
@@ -1256,7 +1339,7 @@ fn codex_cli_view(session: &crate::chat::Session, view: &TerminalSession) -> boo
     session.launch.provider == crate::agent::Provider::Codex
         && view.id == session.id
         && view.owned_codex_listener == session.owned_codex_listener
-        && exact_chat_resume(session).as_ref() == Some(&view.launch)
+        && session.launch.resumes_in_terminal(&view.launch)
         && proof.is_some()
         && proof == session.proof
 }

@@ -528,6 +528,7 @@ fn shell_toolbar_actions_stay_in_the_header_when_find_is_open() {
         ),
         &crate::shortcut_hints::EditorChords::default(),
         TabFocus::default(),
+        [false; 2],
         |_| ShellMessage::Repository,
     )
     .unwrap();
@@ -1316,6 +1317,353 @@ fn commit_only_paths_open_read_only_and_keep_rename_identity_for_retry() {
     assert_eq!(
         runtime.comparison_old_path(),
         Some(PathBuf::from("old-name.txt"))
+    );
+}
+
+/// Opens `path` as a push or a click does, and answers with what Git read.
+fn read_committed(
+    runtime: &mut RepositoryRuntime,
+    card: CardId,
+    path: &str,
+    basis: &DiffBasis,
+    (before, after): (&str, &str),
+) {
+    drop(runtime.update(RepositoryAction::OpenCommittedFile {
+        card,
+        path: RepoPath::parse(path).unwrap(),
+        old_path: None,
+        basis: basis.clone(),
+    }));
+    let model = crate::diff_view::build_diff(before, after);
+    runtime.set_diff_state(basis.clone(), DiffState::ready(staged_text_diff(model)));
+}
+
+pub(super) fn numbered(lines: std::ops::RangeInclusive<u32>) -> String {
+    lines.map(|line| format!("line {line}\n")).collect()
+}
+
+/// The text of the first row on screen.
+pub(super) fn top_text(runtime: &RepositoryRuntime) -> String {
+    let Some(diff_layout::Anchor::Row { row, .. }) = runtime.current_diff_viewport().row else {
+        panic!("a row is at the top");
+    };
+    let row = &runtime.diff_model().unwrap().inline_rows[row];
+    let line = row.new_line.expect("a line of the new side") as usize;
+    runtime
+        .diff_model()
+        .unwrap()
+        .after
+        .lines()
+        .nth(line - 1)
+        .unwrap()
+        .to_owned()
+}
+
+/// A push to a pull request opens the file being read against another head.
+/// The reader stays on their line, whose number the push may have changed.
+#[test]
+fn another_head_of_the_file_on_screen_keeps_the_line() {
+    let card = CardId::new();
+    let head = |head, merge_base| DiffBasis::PullRequest {
+        number: 12,
+        base_ref: ValidatedRefName::parse("refs/heads/main").unwrap(),
+        head: fixture_oid(head),
+        merge_base: fixture_oid(merge_base),
+    };
+    let new = numbered(1..=200);
+    let pushed = format!("pushed 1\npushed 2\n{new}");
+    let old = new.replace("line 90\n", "was 90\n");
+    let base = old.replace("line 10\n", "was 10\n");
+    // A new file, whose rows all are additions, a changed one, and ones whose
+    // base moved as well.
+    for (before, then) in [
+        ("", ""),
+        (&*old, &*old),
+        (&*old, &*base),
+        (&*old, "other\n"),
+    ] {
+        let (mut runtime, _) = diff_runtime(card);
+        read_committed(&mut runtime, card, "read.txt", &head(1, 9), (before, &new));
+        super::test_support::read_line(&mut runtime, card, 120);
+        assert_eq!(top_text(&runtime), "line 120");
+
+        drop(runtime.update(RepositoryAction::OpenCommittedFile {
+            card,
+            path: RepoPath::parse("read.txt").unwrap(),
+            old_path: None,
+            basis: head(2, 8),
+        }));
+        assert_eq!(top_text(&runtime), "line 120", "the rows stay meanwhile");
+        assert!(
+            !runtime.shows_comparison(),
+            "and do not pass for the new ones"
+        );
+        let model = crate::diff_view::build_diff(then, &pushed);
+        runtime.set_diff_state(head(2, 8), DiffState::ready(staged_text_diff(model)));
+        assert_eq!(top_text(&runtime), "line 120");
+        assert_eq!(
+            runtime.diff_model().unwrap().after.lines().next(),
+            Some("pushed 1")
+        );
+    }
+}
+
+#[test]
+fn another_file_of_a_comparison_opens_on_its_own_place() {
+    let card = CardId::new();
+    let basis = |head| DiffBasis::MergeBaseToHead {
+        base_ref: ValidatedRefName::parse("refs/heads/main").unwrap(),
+        head: fixture_oid(head),
+        merge_base: fixture_oid(9),
+    };
+    let new = numbered(1..=200);
+    let old = [90, 120, 160].iter().fold(new.clone(), |old, line| {
+        old.replace(&format!("line {line}\n"), &format!("was {line}\n"))
+    });
+    let (mut runtime, _) = diff_runtime(card);
+    read_committed(&mut runtime, card, "one.txt", &basis(1), (&old, &new));
+    let first = runtime.diff_viewport.offset;
+    super::test_support::read_line(&mut runtime, card, 120);
+    let read = runtime.diff_viewport.offset;
+    assert_ne!(first, read);
+
+    read_committed(&mut runtime, card, "two.txt", &basis(2), (&old, &new));
+    assert_eq!(
+        runtime.diff_viewport.offset, first,
+        "a file not read before opens at its first change"
+    );
+    read_committed(&mut runtime, card, "one.txt", &basis(2), (&old, &new));
+    assert_eq!(
+        top_text(&runtime),
+        "line 120",
+        "one read before where it was"
+    );
+}
+
+/// Where a comparison that was refused would have started is forgotten.
+#[test]
+fn a_refused_comparison_leaves_the_next_one_at_its_first_change() {
+    let card = CardId::new();
+    let basis = DiffBasis::CommitToParent {
+        oid: fixture_oid(1),
+        parent: None,
+    };
+    let new = numbered(1..=200);
+    let old = new
+        .replace("line 90\n", "was 90\n")
+        .replace("line 160\n", "was 160\n");
+    let (mut runtime, _) = diff_runtime(card);
+    runtime.open_at("one.txt".into(), DiffStart::LastChange);
+    drop(runtime.update(RepositoryAction::OpenCommittedFile {
+        card,
+        path: RepoPath::parse("one.txt").unwrap(),
+        old_path: None,
+        basis: DiffBasis::IndexToWorktree,
+    }));
+    assert_ne!(runtime.selected_path(), Some(Path::new("one.txt")));
+    read_committed(&mut runtime, card, "one.txt", &basis, (&old, &new));
+    assert_eq!((runtime.change_count(), runtime.diff_change), (2, 0));
+}
+
+/// A comparison starts where it was asked to, whatever place the file was left
+/// at, and a step from there goes to the change after or before it.
+#[test]
+fn a_comparison_opens_at_the_change_or_line_asked_for() {
+    let card = CardId::new();
+    let basis = DiffBasis::CommitToParent {
+        oid: fixture_oid(1),
+        parent: None,
+    };
+    let new = numbered(1..=200);
+    let old = [90, 120, 160].iter().fold(new.clone(), |old, line| {
+        old.replace(&format!("line {line}\n"), &format!("was {line}\n"))
+    });
+    let (mut runtime, _) = diff_runtime(card);
+    let mut open = |start: Option<DiffStart>, read: bool| {
+        if let Some(start) = start {
+            runtime.open_at("one.txt".into(), start);
+        }
+        if read {
+            read_committed(&mut runtime, card, "one.txt", &basis, (&old, &new));
+        } else {
+            drop(runtime.update(RepositoryAction::OpenCommittedFile {
+                card,
+                path: RepoPath::parse("one.txt").unwrap(),
+                old_path: None,
+                basis: basis.clone(),
+            }));
+        }
+        let ends = [false, true].map(|forward| runtime.ends_changes(forward));
+        let steps = [false, true].map(|forward| runtime.change_target(forward));
+        (runtime.diff_change, ends, steps)
+    };
+    let first = (0, [true, false], [None, Some(1)]);
+    assert_eq!(open(None, true), first);
+    let last = (2, [false, true], [Some(1), None]);
+    assert_eq!(open(Some(DiffStart::LastChange), true), last);
+    assert_eq!(open(Some(DiffStart::FirstChange), true), first);
+    assert_eq!(open(Some(DiffStart::Line(120)), true).0, 1);
+    assert_eq!(
+        open(Some(DiffStart::FirstChange), false).1,
+        [false; 2],
+        "one still loading may have more changes"
+    );
+}
+
+/// Threads measured, and lines wrapped, once a comparison is on screen move its
+/// rows, not the change it opened at.
+#[test]
+fn rows_that_move_leave_a_comparison_at_the_change_it_opened_at() {
+    let card = CardId::new();
+    let basis = DiffBasis::CommitToParent {
+        oid: fixture_oid(1),
+        parent: None,
+    };
+    let long = "word ".repeat(200);
+    let new = numbered(1..=200).replace("line 88\n", &format!("{long}\n"));
+    let old = [90, 120, 160].iter().fold(new.clone(), |old, line| {
+        old.replace(&format!("line {line}\n"), &format!("was {line}\n"))
+    });
+    let (mut runtime, _) = diff_runtime(card);
+    runtime.open_at("one.rs".into(), DiffStart::LastChange);
+    read_committed(&mut runtime, card, "one.rs", &basis, (&old, &new));
+    let at_last = |runtime: &RepositoryRuntime| {
+        assert_eq!(runtime.diff_change, 2);
+        assert_eq!(
+            [false, true].map(|forward| runtime.change_target(forward)),
+            [Some(1), None]
+        );
+    };
+    at_last(&runtime);
+    let opened = runtime.diff_viewport.offset;
+    drop(runtime.set_diff_annotation_heights(DiffMode::Inline, 60.0, &[(1, 90.0)]));
+    assert_ne!(runtime.diff_viewport.offset, opened);
+    at_last(&runtime);
+    drop(runtime.update(RepositoryAction::ToggleDiffWrap { card }));
+    wrap_diff_at(&mut runtime, card, 300.0);
+    at_last(&runtime);
+    drop(runtime.update(RepositoryAction::ToggleDiffWrap { card }));
+    at_last(&runtime);
+
+    // The reader's own scrolling goes by what is on screen again.
+    runtime.diff_viewport.offset = 0.0;
+    assert_eq!(runtime.change_target(true), Some(0));
+}
+
+/// A push while the file is still being read opens it again, where it was
+/// asked to start. Another file opens where it always does.
+#[test]
+fn a_push_before_the_first_rows_keeps_where_a_comparison_starts() {
+    let card = CardId::new();
+    let [before, after] = [1, 2].map(|head| DiffBasis::CommitToParent {
+        oid: fixture_oid(head),
+        parent: None,
+    });
+    let new = numbered(1..=200);
+    let old = [90, 160].iter().fold(new.clone(), |old, line| {
+        old.replace(&format!("line {line}\n"), &format!("was {line}\n"))
+    });
+    for (path, change) in [("one.txt", 1), ("two.txt", 0)] {
+        let (mut runtime, _) = diff_runtime(card);
+        runtime.open_at("one.txt".into(), DiffStart::LastChange);
+        drop(runtime.update(RepositoryAction::OpenCommittedFile {
+            card,
+            path: RepoPath::parse("one.txt").unwrap(),
+            old_path: None,
+            basis: before.clone(),
+        }));
+        read_committed(&mut runtime, card, path, &after, (&old, &new));
+        assert_eq!(runtime.diff_change, change, "{path}");
+    }
+}
+
+/// Only the new side of what changed since a file was viewed is the pull
+/// request's, so only its lines take a comment, and Git is asked for it as a
+/// comparison every device's cagents knows.
+#[test]
+fn a_comparison_since_viewed_takes_comments_on_new_lines_only() {
+    use crate::pull_request_review::{Action, test_support as review_support};
+    let card = CardId::new();
+    let (mut runtime, _) = diff_runtime(card);
+    let (mut review, _) = review_support::state();
+    drop(review.update(Action::Open(review_support::target(1))));
+    let loaded = review_support::loaded(
+        vec![review_support::entry("a.rs", ChangeKind::Modified)],
+        vec![],
+    );
+    let range = loaded.range.clone();
+    review_support::finish_load(&mut review, loaded);
+    let since = |head: &Oid| DiffBasis::PullRequestSince {
+        number: range.number,
+        head: head.clone(),
+        viewed: fixture_oid(2),
+    };
+    let model = crate::diff_view::build_diff("old\n", "new\n");
+    let offers = |runtime: &mut RepositoryRuntime, basis: DiffBasis| {
+        drop(runtime.update(RepositoryAction::OpenCommittedFile {
+            card,
+            path: RepoPath::parse("a.rs").unwrap(),
+            old_path: None,
+            basis,
+        }));
+        assert!(runtime.reviews_pull_request());
+        let context = DiffReviewContext::new(card, runtime, &review, "a.rs", &model);
+        [(Some(1), None), (None, Some(1))].map(|(old, new)| context.line_action(old, new).is_some())
+    };
+    assert_eq!(offers(&mut runtime, since(&range.head)), [false, true]);
+    assert_eq!(offers(&mut runtime, range.basis()), [true, true]);
+    assert_eq!(
+        offers(&mut runtime, since(&fixture_oid(3))),
+        [false, false],
+        "an earlier version's lines aren't the pull request's any more"
+    );
+    let since_viewed = since(&range.head);
+    let text = ("old\n", "new\n");
+    read_committed(&mut runtime, card, "a.rs", &since_viewed, text);
+    assert_eq!(
+        offers(&mut runtime, range.basis()),
+        [false, false],
+        "the rows are still those of the comparison before"
+    );
+    read_committed(&mut runtime, card, "a.rs", &range.basis(), text);
+    assert_eq!(offers(&mut runtime, range.basis()), [true, true]);
+
+    // So a comment being written on one stands above an earlier version.
+    drop(review.update(Action::SelectFile(RepoPath::parse("a.rs").unwrap())));
+    let begin = review.review_action(crate::pull_request_review::discussion_ui::Action::Begin(
+        crate::pull_request_review::discussion::Anchor {
+            path: "a.rs".into(),
+            side: crate::github::ReviewDiffSide::Right,
+            start_line: 1,
+            line: 1,
+        },
+    ));
+    drop(review.update(begin));
+    for (basis, above) in [(range.basis(), false), (since(&fixture_oid(3)), true)] {
+        drop(runtime.update(RepositoryAction::OpenCommittedFile {
+            card,
+            path: RepoPath::parse("a.rs").unwrap(),
+            old_path: None,
+            basis,
+        }));
+        let context = DiffReviewContext::new(card, &runtime, &review, "a.rs", &model);
+        assert_eq!(context.has_annotation(None, Some(1)), !above);
+        assert_eq!(context.has_leading_annotation(), above);
+    }
+
+    let request = crate::diff_view::diff_request(
+        Path::new("/repo"),
+        Path::new("a.rs"),
+        &since(&range.head),
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        request.basis,
+        DiffBasis::CommitToParent {
+            oid: range.head.clone(),
+            parent: Some(fixture_oid(2)),
+        }
     );
 }
 
@@ -2560,6 +2908,9 @@ fn conflicts_show_both_halves_of_their_code() {
             ("theirs", true, true, Some("UD"))
         ]
     );
+    assert!(files.iter().all(|file| file.conflicted
+        && file.has_basis(&DiffBasis::IndexToWorktree)
+        && !file.has_basis(&DiffBasis::HeadToIndex)));
 }
 
 #[test]
@@ -2629,6 +2980,7 @@ fn worktree_rename_uses_the_old_baseline_and_suppresses_the_source_row() {
             status: Some(" R".into()),
             directory: false,
             index_oid: None,
+            conflicted: false,
         }]
     );
 }
@@ -2663,6 +3015,7 @@ fn real_git_fixture_lists_tracked_and_changed_files() {
                 status: Some("??".into()),
                 directory: false,
                 index_oid: None,
+                conflicted: false,
             },
             RepositoryFile {
                 path: PathBuf::from("renamed.md"),
@@ -2674,6 +3027,7 @@ fn real_git_fixture_lists_tracked_and_changed_files() {
                 directory: false,
                 // The object Git stores for the staged contents.
                 index_oid: Some("4eea88a852fde1261c409090a7aae3f0d957e349".into()),
+                conflicted: false,
             },
             RepositoryFile {
                 path: PathBuf::from("tracked.md"),
@@ -2684,6 +3038,7 @@ fn real_git_fixture_lists_tracked_and_changed_files() {
                 status: Some(" M".into()),
                 directory: false,
                 index_oid: Some("9b0bc14618e153a36acf33348cda02d0082f4470".into()),
+                conflicted: false,
             },
         ]
     );
@@ -2782,6 +3137,7 @@ fn save_completion_keeps_edits_made_while_the_write_was_in_flight_dirty() {
         status: Some(" M".into()),
         directory: false,
         index_oid: None,
+        conflicted: false,
     });
     let mut document = EditorDocument::unlinked(
         path.clone(),
@@ -3590,6 +3946,7 @@ fn obsolete_save_completion_cannot_change_document_or_release_navigation_fence()
         status: Some(" M".into()),
         directory: false,
         index_oid: None,
+        conflicted: false,
     });
     let mut document = EditorDocument::unlinked(
         path.clone(),
@@ -3713,6 +4070,7 @@ fn active_save_rejects_open_reload_and_discard_transitions() {
         status: Some(" M".into()),
         directory: false,
         index_oid: None,
+        conflicted: false,
     });
     let identity = AsyncIdentity {
         card,
@@ -3933,6 +4291,7 @@ fn file_list_refresh_does_not_obsolete_a_pending_document_load() {
         status: Some(" M".into()),
         directory: false,
         index_oid: None,
+        conflicted: false,
     });
     runtime.document = DocumentState::Loading { predecessor: None };
 
@@ -3971,6 +4330,7 @@ fn file_list_refresh_does_not_obsolete_a_pending_document_load() {
             status: Some("M ".into()),
             directory: false,
             index_oid: None,
+            conflicted: false,
         }]),
     });
 
@@ -4009,6 +4369,7 @@ fn file_list_refresh_does_not_obsolete_an_active_save() {
         status: Some(" M".into()),
         directory: false,
         index_oid: None,
+        conflicted: false,
     });
     let identity = AsyncIdentity {
         card,
@@ -4415,6 +4776,7 @@ fn inspector_projection_tracks_loading_conflict_and_active_diff_facts() {
         status: Some("MM".into()),
         directory: false,
         index_oid: None,
+        conflicted: false,
     };
     runtime.files = FileListState::Ready(vec![file.clone()]);
     runtime.selected = Some(file);
@@ -4508,6 +4870,7 @@ fn direct_diff_basis_action_cannot_select_an_absent_basis() {
         status: Some(" M".into()),
         directory: false,
         index_oid: None,
+        conflicted: false,
     });
     runtime.diff_basis = DiffBasis::IndexToWorktree;
     let card = CardId::new();
@@ -4541,6 +4904,7 @@ fn successful_save_reads_fresh_changes_for_the_editor_markers_and_the_diff() {
             status: (!tracked).then(|| "??".into()),
             directory: false,
             index_oid: None,
+            conflicted: false,
         });
         let mut document = EditorDocument::unlinked(
             path.clone(),
@@ -4641,6 +5005,7 @@ fn diff_completions_are_fenced_per_basis_and_preserve_the_active_viewport() {
         status: Some("MM".into()),
         directory: false,
         index_oid: None,
+        conflicted: false,
     });
     runtime.diff_basis = DiffBasis::IndexToWorktree;
     runtime.diff_change = 2;
@@ -4718,6 +5083,7 @@ fn stale_file_completion_cannot_replace_current_selection() {
         status: Some(" M".into()),
         directory: false,
         index_oid: None,
+        conflicted: false,
     });
     runtime.document = DocumentState::Loading { predecessor: None };
     let stale = AsyncIdentity {
@@ -5025,20 +5391,14 @@ async fn cached_offline_gutter_waits_for_verified_review_authority() {
         basis: basis.clone(),
     }));
     let model = crate::diff_view::build_diff("old\n", "new\n");
-    let line_counts = model.line_counts;
     runtime.set_diff_state(basis.clone(), DiffState::ready(staged_text_diff(model)));
     assert_eq!(runtime.selected.as_ref().unwrap().path, path.as_path());
     assert_eq!(runtime.selected_diff_basis(), basis);
     assert_eq!(review.selected(), Some(path));
     let path = path.as_path().to_str().unwrap();
-    let action = DiffReviewContext {
-        card,
-        runtime: &runtime,
-        review: &review,
-        path,
-        line_counts,
-    }
-    .line_action(None, Some(1));
+    let action =
+        DiffReviewContext::new(card, &runtime, &review, path, runtime.diff_model().unwrap())
+            .line_action(None, Some(1));
     // Dispatch before asserting availability so the unfixed path reaches its panic.
     if let Some(action) = action.clone() {
         dispatch_gutter(&mut runtime, &mut review, action).await;
@@ -5059,27 +5419,23 @@ async fn cached_offline_gutter_waits_for_verified_review_authority() {
             vec![],
         ),
     );
-    let action = DiffReviewContext {
-        card,
-        runtime: &runtime,
-        review: &review,
-        path,
-        line_counts,
-    }
-    .line_action(None, Some(1))
-    .expect("verified review authority restores gutter comments");
+    let action =
+        DiffReviewContext::new(card, &runtime, &review, path, runtime.diff_model().unwrap())
+            .line_action(None, Some(1))
+            .expect("verified review authority restores gutter comments");
     dispatch_gutter(&mut runtime, &mut review, action).await;
     assert!(review.has_annotation(path, None, Some(1), false));
 
     // The line stays on screen for its draft when its change is hidden.
+    // The review says where its discussions are as it opens files.
+    drop(review.apply_repository_effects(card, &mut runtime));
+    assert_eq!(runtime.selected_path(), Some(Path::new(path)));
+    let basis = runtime.selected_diff_basis().clone();
     runtime.set_diff_state(
-        basis.clone(),
+        basis,
         DiffState::ready(staged_text_diff(unspaced_diff("old\n", "  old\n"))),
     );
-    for (review, lines) in [(Some(&review), true), (None, false)] {
-        drop(diff_surface(card, &runtime, review));
-        assert_eq!(runtime.diff_text_visible(), lines);
-    }
+    assert!(runtime.diff_text_visible());
 }
 
 #[test]
@@ -5263,17 +5619,26 @@ fn file_discussion_is_offered_only_where_the_diff_can_show_it() {
         !runtime.can_show_file_discussion(),
         "a pending comparison may fail and strand a new file draft"
     );
+    assert_eq!(runtime.comment_room(), CommentRoom::Shown, "it may not");
     runtime.set_diff_state(
         DiffBasis::IndexToWorktree,
         DiffState::ready(RenderedDiff::Error("unreadable".into())),
     );
     assert!(!runtime.can_show_file_discussion());
+    assert_eq!(runtime.comment_room(), CommentRoom::Failed);
     // Once a retry provides a renderable diff, a draft can be offered.
     runtime.set_diff_state(
         DiffBasis::IndexToWorktree,
         DiffState::ready(staged_text_diff(crate::diff_view::build_diff("", "line\n"))),
     );
     assert!(runtime.can_show_file_discussion());
+    assert_eq!(runtime.comment_room(), CommentRoom::Shown);
+    runtime.source_surface = SourceSurface::Editor;
+    assert_eq!(runtime.comment_room(), CommentRoom::Covered);
+    let selected = runtime.selected.take();
+    assert_eq!(runtime.comment_room(), CommentRoom::Elsewhere);
+    runtime.selected = selected;
+    runtime.source_surface = SourceSurface::Diff;
     runtime.set_diff_state(
         DiffBasis::IndexToWorktree,
         DiffState::ready(RenderedDiff::Error("unreadable".into())),
@@ -5284,6 +5649,61 @@ fn file_discussion_is_offered_only_where_the_diff_can_show_it() {
     );
     runtime.basis_resolution = Some(BasisResolution::NoCommits);
     assert!(!runtime.can_show_file_discussion());
+
+    // Pages that say there is nothing to compare have no comments either.
+    runtime.set_diff_state(
+        DiffBasis::IndexToWorktree,
+        DiffState::ready(staged_text_diff(crate::diff_view::build_diff("", "line\n"))),
+    );
+    for resolution in [
+        BasisResolution::NoCommits,
+        BasisResolution::NeedsBase(Vec::new()),
+        BasisResolution::Unavailable("No base.".into()),
+    ] {
+        runtime.basis_resolution = Some(resolution);
+        assert_eq!(runtime.comment_room(), CommentRoom::Failed);
+    }
+    runtime.basis_resolution = None;
+    assert_eq!(runtime.comment_room(), CommentRoom::Shown);
+    runtime.diffs.clear();
+    assert_eq!(runtime.comment_room(), CommentRoom::Failed);
+}
+
+/// A review can't open its file over edits that aren't saved, and says so when
+/// it is asked to.
+#[test]
+fn a_review_says_why_its_file_does_not_open_over_unsaved_edits() {
+    use crate::pull_request_review::{self, Action, Effect};
+
+    let card = CardId::new();
+    let (mut runtime, _) = RepositoryRuntime::open_fixture(card, "notes.md", "# Notes\n");
+    let DocumentState::Editable(document) = &mut runtime.document else {
+        panic!("the fixture opens a text file");
+    };
+    document.dirty = true;
+    let mut review = pull_request_review::discussion_ui::test_support::ready();
+    let path = RepoPath::parse("file.rs").unwrap();
+    let _ = review.apply_action(card, Action::SelectFile(path.clone()), &mut runtime);
+    assert_eq!(runtime.selected_path(), Some(Path::new("notes.md")));
+    let said = pull_request_review::test_support::notice_text(&review).map(str::to_owned);
+    assert!(said.unwrap().contains("Save or discard"));
+    assert!(!review.take_effects().iter().any(|effect| matches!(
+        effect,
+        Effect::OpenFile { .. }
+            | Effect::RevealFileDiscussion
+            | Effect::RevealLineDiscussion { .. }
+    )));
+
+    let DocumentState::Editable(document) = &mut runtime.document else {
+        unreachable!()
+    };
+    document.dirty = false;
+    let _ = review.apply_action(card, Action::SelectFile(path), &mut runtime);
+    assert_eq!(runtime.selected_path(), Some(Path::new("file.rs")));
+    assert_eq!(
+        pull_request_review::test_support::notice_text(&review),
+        None
+    );
 }
 
 #[test]
@@ -5307,6 +5727,52 @@ fn revealing_the_diff_top_survives_the_leading_block_being_measured() {
     drop(runtime.set_diff_annotation_heights(DiffMode::Inline, 180.0, &[]));
     assert_eq!(runtime.diff_viewport.offset, 0.0);
     assert!(runtime.pending_diff_anchor.is_none());
+}
+
+#[test]
+fn revealing_a_diff_line_waits_for_the_diff() {
+    let card = CardId::new();
+    let (mut runtime, _) = diff_runtime(card);
+    runtime.source_surface = SourceSurface::Editor;
+    let side = crate::github::ReviewDiffSide::Right;
+    let line = 80;
+    drop(runtime.update(RepositoryAction::RevealDiffLine { card, side, line }));
+    assert_eq!(runtime.source_surface, SourceSurface::Diff);
+    assert!(runtime.pending_diff_source.is_some());
+    runtime.set_diff_state(
+        DiffBasis::IndexToWorktree,
+        DiffState::ready(staged_text_diff(crate::diff_view::build_diff(
+            "",
+            &"line\n".repeat(200),
+        ))),
+    );
+    assert!(runtime.pending_diff_source.is_none());
+    assert_eq!(diff_source_line(&runtime), Some(80));
+}
+
+/// The old side can have lines the new one doesn't.
+#[test]
+fn revealing_a_line_of_the_old_side_goes_to_that_line() {
+    let card = CardId::new();
+    let (mut runtime, _) = diff_runtime(card);
+    let removed: String = (1..=200).map(|line| format!("line {line}\n")).collect();
+    runtime.set_diff_state(
+        DiffBasis::IndexToWorktree,
+        DiffState::ready(staged_text_diff(crate::diff_view::build_diff(
+            &removed, "line 1\n",
+        ))),
+    );
+    for mode in [DiffMode::Inline, DiffMode::Split] {
+        runtime.diff_mode = mode;
+        let side = crate::github::ReviewDiffSide::Left;
+        let line = 80;
+        drop(runtime.update(RepositoryAction::RevealDiffLine { card, side, line }));
+        let Some(diff_layout::Anchor::Row { row, .. }) = runtime.current_diff_viewport().row else {
+            panic!("a row is at the top");
+        };
+        let shown = diff_row_lines(runtime.diff_model().unwrap(), mode, row).0;
+        assert_eq!(shown, Some(80), "{mode:?}");
+    }
 }
 
 #[test]
@@ -6031,6 +6497,7 @@ fn diff_viewport_height_and_horizontal_survive_apply_and_realize_change() {
         status: Some(" M".into()),
         directory: false,
         index_oid: None,
+        conflicted: false,
     });
     let row = InlineDiffRow {
         old_line: Some(1),
@@ -6165,11 +6632,12 @@ fn actual_widget_trees_stay_bounded_at_top_middle_and_end_of_100k_rows() {
         status: Some(" M".into()),
         directory: false,
         index_oid: None,
+        conflicted: false,
     });
     runtime.set_diff_state(
         DiffBasis::IndexToWorktree,
         DiffState::ready(staged_text_diff(DiffModel {
-            line_counts: [0; 2],
+            line_counts: [100_000; 2],
             before: Arc::from(""),
             after: Arc::from(""),
             hunks: Vec::new(),
@@ -8272,6 +8740,40 @@ fn a_theme_change_while_the_first_page_rendered_is_reconciled_when_it_arrives() 
     assert_eq!(requested, Some(rendering_view(0, shell)));
 }
 
+/// The page still drawn is in the old theme's tone, so a failed page is
+/// followed by one in the new tone; that one failing too is the end of it.
+#[test]
+fn a_page_that_fails_in_the_new_theme_is_not_rendered_without_end() {
+    let card = CardId::new();
+    let mut runtime = document_runtime(card, 4);
+    let other = other_document_tone(runtime.document_tone);
+    runtime.document_tone = other;
+    drop(runtime.update(RepositoryAction::PdfPage {
+        card,
+        page: 2,
+        tone: other,
+        zoom: crate::editor::PdfZoom::default(),
+    }));
+    let fail = |runtime: &mut RepositoryRuntime| {
+        drop(runtime.update(RepositoryAction::PdfPageRendered {
+            card,
+            request: runtime.pdf_request,
+            result: Err("this page could not be rendered".into()),
+        }));
+    };
+    fail(&mut runtime);
+    assert_eq!(
+        document_view_state(&runtime).2,
+        Some(rendering_view(0, other))
+    );
+    let dispatched = runtime.pdf_request;
+    fail(&mut runtime);
+    let (page, _, requested, message) = document_view_state(&runtime);
+    assert_eq!((page, requested), (0, None));
+    assert_eq!(runtime.pdf_request, dispatched);
+    assert!(message.is_some());
+}
+
 /// A reader who turns a page back to its own colours did so to read it.
 /// The shell changing underneath is no reason to take that away, and it
 /// is the only thing that stops following the theme being right.
@@ -10118,6 +10620,7 @@ fn diff_runtime(card: CardId) -> (RepositoryRuntime, AsyncIdentity) {
         status: Some("MM".into()),
         directory: false,
         index_oid: None,
+        conflicted: false,
     };
     runtime.generation = 1;
     runtime.files = FileListState::Ready(vec![file.clone()]);
@@ -10139,6 +10642,234 @@ pub(super) fn staged_text_diff(model: DiffModel) -> RenderedDiff {
         old_label: "HEAD".into(),
         new_label: "Index".into(),
     }
+}
+
+/// `runtime`'s comparison of the worktree, between `old` and `new`.
+fn show_sides(
+    runtime: &mut RepositoryRuntime,
+    old: crate::repository::DiffSide,
+    new: crate::repository::DiffSide,
+) {
+    let rendered = RenderedDiff::from_content(
+        crate::repository::DiffContent::Comparison {
+            old,
+            new,
+            old_label: "HEAD".into(),
+            new_label: "Index".into(),
+        },
+        Path::new("notes.txt"),
+        crate::settings::SyntaxTheme::Auto,
+        Font::MONOSPACE,
+        &CancellationToken::new(),
+    );
+    let basis = runtime.diff_basis.clone();
+    runtime.set_diff_state(basis, DiffState::ready(rendered));
+}
+
+fn text_side(text: &str, executable: bool) -> crate::repository::DiffSide {
+    crate::repository::DiffSide::Text {
+        text: text.into(),
+        bytes: text.len() as u64,
+        executable,
+    }
+}
+
+fn pull_request_basis() -> DiffBasis {
+    DiffBasis::PullRequest {
+        number: 1,
+        base_ref: ValidatedRefName::parse("refs/heads/main").unwrap(),
+        head: fixture_oid(1),
+        merge_base: fixture_oid(2),
+    }
+}
+
+/// An empty file that was added or deleted has no line to say so, in a pull
+/// request either.
+#[test]
+fn an_empty_file_says_whether_it_was_added_or_deleted() {
+    use crate::repository::DiffSide;
+    let card = CardId::new();
+    let (review, _) = crate::pull_request_review::test_support::state();
+    for (old, new, title, detail) in [
+        (
+            DiffSide::Absent,
+            text_side("", false),
+            "Empty file added",
+            "The file is empty in Index.",
+        ),
+        (
+            text_side("", false),
+            DiffSide::Absent,
+            "Empty file deleted",
+            "The file was empty in HEAD.",
+        ),
+        (
+            text_side("", false),
+            text_side("", false),
+            "No content changes",
+            "HEAD and Index hold identical text.",
+        ),
+    ] {
+        let (mut runtime, _) = working_diff_runtime(card, "", "");
+        show_sides(&mut runtime, old.clone(), new.clone());
+        let labels = element_labels(diff_surface(card, &runtime, None));
+        assert!(labels.iter().any(|label| label == title), "{labels:?}");
+        assert!(labels.iter().any(|label| label == detail), "{labels:?}");
+
+        runtime.diff_basis = pull_request_basis();
+        show_sides(&mut runtime, old, new);
+        let labels = element_labels(diff_surface(card, &runtime, Some(&review)));
+        assert!(labels.iter().any(|label| label == title), "{labels:?}");
+        // It has no lines a discussion could keep there instead.
+        runtime.set_discussed_files(DiscussedFiles {
+            everywhere: true,
+            ..DiscussedFiles::default()
+        });
+        assert!(!runtime.shows_unchanged_lines(runtime.diff_model().unwrap()));
+    }
+}
+
+/// Writing about an empty file in a pull request doesn't hide what became of
+/// it.
+#[test]
+fn an_empty_file_under_discussion_still_says_it_was_added() {
+    use crate::pull_request_review::{
+        Action, discussion_ui::Action as Discuss, test_support as review_support,
+    };
+    use crate::repository::DiffSide;
+    let card = CardId::new();
+    let (mut runtime, _) = diff_runtime(card);
+    let (mut review, _) = review_support::state();
+    drop(review.update(Action::Open(review_support::target(1))));
+    let loaded = review_support::loaded(
+        vec![review_support::entry("a.rs", ChangeKind::Added)],
+        vec![],
+    );
+    let basis = loaded.range.basis();
+    review_support::finish_load(&mut review, loaded);
+    let path = RepoPath::parse("a.rs").unwrap();
+    drop(review.update(Action::SelectFile(path.clone())));
+    drop(runtime.update(RepositoryAction::OpenCommittedFile {
+        card,
+        path,
+        old_path: None,
+        basis,
+    }));
+    show_sides(&mut runtime, DiffSide::Absent, text_side("", false));
+    let says_added = |review: &crate::pull_request_review::State| {
+        element_labels(diff_surface(card, &runtime, Some(review)))
+            .iter()
+            .any(|label| label == "Empty file added")
+    };
+    assert!(says_added(&review));
+    let begin = review.review_action(Discuss::BeginFile("a.rs".into()));
+    drop(review.update(begin));
+    assert!(review.has_leading_annotation("a.rs", [0; 2]));
+    assert!(says_added(&review));
+}
+
+/// A file with the same text under another name says which, and calls only a
+/// rename one.
+#[test]
+fn a_file_with_the_same_text_names_where_it_came_from() {
+    let card = CardId::new();
+    let (mut runtime, _) = working_diff_runtime(card, "a\n", "a\n");
+    let says = |runtime: &RepositoryRuntime, title: &str, detail: &str| {
+        let labels = element_labels(diff_surface(card, runtime, None));
+        assert!(labels.iter().any(|label| label == title), "{labels:?}");
+        assert!(labels.iter().any(|label| label == detail), "{labels:?}");
+    };
+    let from = |runtime: &mut RepositoryRuntime, old: OldPath| {
+        runtime.selected.as_mut().unwrap().unstaged_old_path = Some(old);
+    };
+    from(&mut runtime, OldPath::Renamed("old.txt".into()));
+    says(&runtime, "Renamed", "Same text as old.txt.");
+    from(&mut runtime, OldPath::Copied("old.txt".into()));
+    says(&runtime, "No content changes", "Same text as old.txt.");
+
+    from(&mut runtime, OldPath::Renamed("old.txt".into()));
+    show_sides(
+        &mut runtime,
+        text_side("a\n", false),
+        text_side("a\n", true),
+    );
+    says(&runtime, "Renamed", "Same text as old.txt. Now executable.");
+
+    // A commit's own list of changes names the source.
+    let commit = DiffBasis::CommitToParent {
+        oid: fixture_oid(1),
+        parent: Some(fixture_oid(2)),
+    };
+    runtime.diff_basis = commit.clone();
+    runtime.committed_selection = Some((commit, Some("older.txt".into())));
+    show_sides(
+        &mut runtime,
+        text_side("a\n", false),
+        text_side("a\n", false),
+    );
+    says(&runtime, "Renamed", "Same text as older.txt.");
+}
+
+/// Changed lines don't hide that a file can now be run, in a pull request
+/// either.
+#[test]
+fn a_change_of_mode_is_noted_beside_changed_lines() {
+    let card = CardId::new();
+    let (mut runtime, _) = working_diff_runtime(card, "a\n", "b\n");
+    assert_eq!(super::view::mode_note(&runtime), None);
+    for basis in [DiffBasis::IndexToWorktree, pull_request_basis()] {
+        runtime.diff_basis = basis;
+        show_sides(
+            &mut runtime,
+            text_side("a\n", false),
+            text_side("b\n", true),
+        );
+        assert!(!runtime.diff_model().unwrap().is_empty());
+        assert_eq!(super::view::mode_note(&runtime), Some("Now executable"));
+        show_sides(
+            &mut runtime,
+            text_side("a\n", true),
+            text_side("b\n", false),
+        );
+        assert_eq!(
+            super::view::mode_note(&runtime),
+            Some("No longer executable")
+        );
+    }
+}
+
+/// A side without text is told together with what the other side is, so that
+/// an added file doesn't read like a changed one.
+#[test]
+fn a_comparison_without_text_says_what_both_sides_are() {
+    use crate::repository::{DiffContent, DiffSide};
+    let detail = |old, new| {
+        super::no_text_summary(&DiffContent::Comparison {
+            old,
+            new,
+            old_label: "HEAD".into(),
+            new_label: "Index".into(),
+        })
+        .1
+    };
+    let binary = DiffSide::Binary { bytes: 9 };
+    assert_eq!(
+        detail(DiffSide::Absent, binary.clone()),
+        "HEAD: not present\nIndex: binary, 9 bytes"
+    );
+    assert_eq!(
+        detail(binary, DiffSide::Absent),
+        "HEAD: binary, 9 bytes\nIndex: not present"
+    );
+    assert_eq!(
+        detail(
+            text_side("text\n", false),
+            DiffSide::Symlink {
+                target: "elsewhere".into()
+            }
+        ),
+        "HEAD: 5 bytes of text\nIndex: a symlink to elsewhere"
+    );
 }
 
 fn model_with(additions: u32) -> DiffModel {
@@ -10638,6 +11369,7 @@ fn opening_an_image_reconciles_the_mounted_file_list_and_renders_pixels() {
         status: Some("??".into()),
         directory: false,
         index_oid: None,
+        conflicted: false,
     };
     runtime.files = FileListState::Ready(vec![file.clone()]);
     let mut tree = Tree::new(view(card, &runtime).as_widget());
@@ -14861,7 +15593,7 @@ fn hidden_whitespace_withholds_one_change_and_not_the_file() {
         assert!(runtime.can_stage_hunks() && runtime.can_revert_hunks());
         ignore_whitespace(&mut runtime, card);
         let hunk = runtime.diff_model().unwrap().hunk_ref(0).unwrap();
-        assert_eq!(runtime.hunks_withheld().is_some(), withheld);
+        assert_eq!(runtime.hunks_withheld(), withheld);
         assert_eq!(runtime.can_stage_hunks(), !withheld, "{after:?}");
         assert_eq!(runtime.can_revert_hunks(), !withheld, "{after:?}");
         assert_eq!(runtime.hunk_staging(&hunk, true).is_none(), withheld);
@@ -14875,6 +15607,49 @@ fn hidden_whitespace_withholds_one_change_and_not_the_file() {
         );
         assert!(runtime.selected_staging_selection(true).is_some());
     }
+}
+
+/// A place in the comparison names a row, which another choice numbers
+/// differently, so none that was saved or is waiting outlives a change of it.
+#[test]
+fn toggling_whitespace_forgets_places_in_the_old_rows() {
+    let card = CardId::new();
+    let (mut runtime, _) = working_diff_runtime(card, "a\nb\n", "  a\nc\n");
+    // The reader has moved from where the comparison opened.
+    runtime.pending_diff_anchor = None;
+    let place = DiffViewportAnchor {
+        first_change: false,
+        row: Some(diff_layout::Anchor::Row {
+            row: 1,
+            fraction: 0.0,
+        }),
+        ..DiffViewportAnchor::FIRST_CHANGE
+    };
+    runtime.retained_viewports.push_back((
+        "other.txt".into(),
+        FileViewportAnchors {
+            preview: 12.0,
+            diff: [Some(place); 2],
+            ..FileViewportAnchors::default()
+        },
+    ));
+    drop(runtime.update(RepositoryAction::SetDiffIgnoreWhitespace { card, ignore: true }));
+    let (_, retained) = &runtime.retained_viewports[0];
+    assert!(retained.diff.iter().all(Option::is_none));
+    assert_eq!(retained.preview, 12.0, "the preview has no rows");
+
+    // The old rows are on screen until the comparison is built again. A
+    // reader who leaves them now comes back to other ones.
+    assert!(runtime.diff_model().unwrap().ignored_whitespace.is_none());
+    runtime.capture_diff_viewport();
+    assert!(runtime.viewports.diff.iter().all(Option::is_none));
+
+    // Without rows there is no line to follow to the next ones.
+    runtime.diffs.clear();
+    runtime.stale_diff = None;
+    runtime.pending_diff_anchor = Some(place);
+    runtime.set_diff_ignore_whitespace(false);
+    assert!(runtime.pending_diff_anchor.unwrap().first_change);
 }
 
 /// The editor marks the lines that were re-indented whatever the comparison
@@ -14899,7 +15674,13 @@ fn toggling_whitespace_keeps_the_readers_line_and_change() {
         .replace("line 21\n", "    line 21\n")
         .replace("line 100\n", "one hundred\n")
         .replace("line 180\n", "    line 180\n");
-    for mode in [DiffMode::Inline, DiffMode::Split] {
+    // The place can still be waiting for discussions to be measured above it.
+    for (mode, waiting) in [
+        (DiffMode::Inline, false),
+        (DiffMode::Split, false),
+        (DiffMode::Inline, true),
+        (DiffMode::Split, true),
+    ] {
         let card = CardId::new();
         let (mut runtime, _) = working_diff_runtime(card, &before, &after);
         runtime.diff_mode = mode;
@@ -14917,6 +15698,9 @@ fn toggling_whitespace_keeps_the_readers_line_and_change() {
             ..DiffViewportAnchor::FIRST_CHANGE
         });
         assert_eq!(diff_source_line(&runtime), Some(98), "{mode:?}");
+        if waiting {
+            runtime.pending_diff_anchor = Some(runtime.current_diff_viewport());
+        }
 
         ignore_whitespace(&mut runtime, card);
         assert_eq!(runtime.change_count(), 1);
@@ -15003,24 +15787,308 @@ fn a_file_with_only_hidden_changes_says_so() {
     assert!(says(&runtime, "Now executable"));
     assert!(!says(&runtime, "Only whitespace changed"));
 
-    runtime.diff_basis = DiffBasis::PullRequest {
-        number: 1,
-        base_ref: ValidatedRefName::parse("refs/heads/main").unwrap(),
-        head: fixture_oid(1),
-        merge_base: fixture_oid(2),
-    };
+    runtime.diff_basis = pull_request_basis();
     let basis = runtime.diff_basis.clone();
     runtime.set_diff_state(basis, DiffState::ready(staged_text_diff(model)));
+    // The page says it once, and has no lines to find.
+    assert_eq!(super::view::hidden_whitespace_note(&runtime), None);
+    assert_eq!(super::view::mode_note(&runtime), None);
+    assert!(offers(&runtime, Some(&review)));
+    assert!(!runtime.diff_text_visible());
+
+    // A discussion shows the lines, with the notes beside their controls.
+    runtime.set_discussed_files(DiscussedFiles {
+        everywhere: true,
+        ..DiscussedFiles::default()
+    });
     assert_eq!(
         super::view::hidden_whitespace_note(&runtime).as_deref(),
         Some("2 whitespace changes hidden")
     );
     assert_eq!(super::view::mode_note(&runtime), Some("Now executable"));
-    assert!(offers(&runtime, Some(&review)));
+    assert!(runtime.diff_text_visible());
+}
+
+/// Discarding the only draft in a file whose changes are all hidden leaves
+/// its lines on screen, until the reader goes to another file or asks again
+/// for whitespace to be ignored.
+#[test]
+fn lines_shown_for_a_discussion_stay_when_it_ends() {
+    let card = CardId::new();
+    let (mut runtime, _) = working_diff_runtime(card, "a\nb\n", "  a\n\tb\n");
+    ignore_whitespace(&mut runtime, card);
+    let model = runtime.diff_model().unwrap().clone();
+    let basis = pull_request_basis();
+    runtime.diff_basis = basis.clone();
+    runtime.set_diff_state(basis.clone(), DiffState::ready(staged_text_diff(model)));
+    let path = runtime.selected_path().unwrap().to_owned();
+    let discussed = || DiscussedFiles {
+        paths: [path.to_str().unwrap().to_owned()].into(),
+        everywhere: false,
+    };
+    runtime.set_discussed_files(DiscussedFiles::default());
+    assert!(!runtime.diff_text_visible(), "nothing was shown to keep");
+
+    runtime.set_discussed_files(discussed());
+    assert!(runtime.diff_text_visible());
+    for _ in 0..2 {
+        runtime.set_discussed_files(DiscussedFiles::default());
+        assert!(runtime.diff_text_visible());
+    }
+
+    // Another file, and another pull request's file of that name.
+    runtime.selected.as_mut().unwrap().path = "other.txt".into();
+    assert!(!runtime.diff_text_visible());
+    runtime.selected.as_mut().unwrap().path.clone_from(&path);
+    assert!(runtime.diff_text_visible());
+    let DiffBasis::PullRequest { number, .. } = &mut runtime.diff_basis else {
+        unreachable!()
+    };
+    *number = 2;
+    runtime.set_discussed_files(DiscussedFiles::default());
+    runtime.diff_basis = basis;
+    assert!(!runtime.diff_text_visible(), "the reader left them");
+
+    runtime.set_discussed_files(discussed());
+    runtime.set_discussed_files(DiscussedFiles::default());
+    assert!(runtime.diff_text_visible());
+    runtime.set_diff_ignore_whitespace(false);
+    runtime.set_discussed_files(DiscussedFiles::default());
     assert!(
-        !runtime.diff_text_visible(),
-        "the page has no lines to find"
+        runtime.diff_text_visible(),
+        "they stay until the exact comparison is there"
     );
+    runtime.set_diff_ignore_whitespace(true);
+    assert!(!runtime.diff_text_visible());
+}
+
+/// A push that changes a line of a file whose changes were all hidden opens at
+/// that change where the pane had no lines, and keeps the reader's line where
+/// a discussion had them there.
+#[test]
+fn a_push_to_a_file_with_only_hidden_changes_opens_at_its_change() {
+    let before = numbered(1..=200);
+    let after = before.replace("line 20\n", "    line 20\n");
+    let pushed = after.replace("line 150\n", "one hundred fifty\n");
+    for discussed in [false, true] {
+        let card = CardId::new();
+        let (mut runtime, _) = diff_runtime(card);
+        runtime.diff_viewport.height = 200.0;
+        drop(runtime.set_diff_hide_unchanged(false));
+        runtime.set_diff_ignore_whitespace(true);
+        runtime.set_discussed_files(DiscussedFiles {
+            everywhere: discussed,
+            ..DiscussedFiles::default()
+        });
+        let open = |runtime: &mut RepositoryRuntime, basis: &DiffBasis, after: &str| {
+            drop(runtime.update(RepositoryAction::OpenCommittedFile {
+                card,
+                path: RepoPath::parse("notes.txt").unwrap(),
+                old_path: None,
+                basis: basis.clone(),
+            }));
+            let model = unspaced_diff(before.as_str(), after);
+            runtime.set_diff_state(basis.clone(), DiffState::ready(staged_text_diff(model)));
+        };
+        open(&mut runtime, &pull_request_basis(), &after);
+        assert_eq!(runtime.diff_text_visible(), discussed);
+        if discussed {
+            super::test_support::read_line(&mut runtime, card, 50);
+        }
+
+        let mut head = pull_request_basis();
+        if let DiffBasis::PullRequest { head, .. } = &mut head {
+            *head = fixture_oid(3);
+        }
+        open(&mut runtime, &head, &pushed);
+        assert_eq!(runtime.change_count(), 1);
+        if discussed {
+            assert_eq!(top_text(&runtime), "line 50");
+        } else {
+            let change = runtime.first_change_offset().unwrap();
+            assert!(change > 0.0);
+            assert_eq!(runtime.diff_viewport.offset, change);
+        }
+    }
+}
+
+/// Discarding edits and undoing that, or an agent that restores a file and
+/// edits it again, takes every change away for a moment. The line the reader
+/// was at is still theirs.
+#[test]
+fn a_reader_keeps_their_line_when_the_changes_go_and_come_back() {
+    let card = CardId::new();
+    let before = numbered(1..=200);
+    let after = before
+        .replace("line 20\n", "was 20\n")
+        .replace("line 150\n", "was 150\n");
+    let (mut runtime, _) = working_diff_runtime(card, &before, &after);
+    drop(runtime.set_diff_hide_unchanged(false));
+    let show = |runtime: &mut RepositoryRuntime, after: &str| {
+        let model = unspaced_diff(before.as_str(), after);
+        runtime.set_diff_state(
+            DiffBasis::IndexToWorktree,
+            DiffState::ready(staged_text_diff(model)),
+        );
+    };
+    runtime.set_diff_ignore_whitespace(true);
+    show(&mut runtime, &after);
+    super::test_support::read_line(&mut runtime, card, 140);
+    assert_eq!(top_text(&runtime), "line 140");
+
+    show(&mut runtime, &before);
+    assert_eq!(runtime.change_count(), 0);
+    show(&mut runtime, &after);
+    assert_eq!(runtime.change_count(), 2);
+    assert_eq!(top_text(&runtime), "line 140");
+}
+
+/// Whitespace can be ignored while the rows from before a push still stand in
+/// for the new ones. Git is asked again, and the reader keeps their line.
+#[test]
+fn ignoring_whitespace_during_a_push_keeps_the_readers_line() {
+    let card = CardId::new();
+    let (mut runtime, _) = diff_runtime(card);
+    let new = numbered(1..=200);
+    let old = new
+        .replace("line 90\n", "was 90\n")
+        .replace("line 100\n", "    line 100\n");
+    let base = old.replace("line 10\n", "was 10\n");
+    let pushed = format!("pushed 1\npushed 2\n{new}");
+    read_committed(
+        &mut runtime,
+        card,
+        "notes.txt",
+        &pull_request_basis(),
+        (&old, &new),
+    );
+    super::test_support::read_line(&mut runtime, card, 120);
+
+    let mut head = pull_request_basis();
+    if let DiffBasis::PullRequest { head, .. } = &mut head {
+        *head = fixture_oid(3);
+    }
+    drop(runtime.update(RepositoryAction::OpenCommittedFile {
+        card,
+        path: RepoPath::parse("notes.txt").unwrap(),
+        old_path: None,
+        basis: head.clone(),
+    }));
+    drop(runtime.update(RepositoryAction::SetDiffIgnoreWhitespace { card, ignore: true }));
+    assert_eq!(top_text(&runtime), "line 120", "the rows stay meanwhile");
+    assert!(runtime.shows_earlier_rows() && runtime.requests_shown_diff());
+
+    let model = unspaced_diff(base, pushed);
+    runtime.set_diff_state(head, DiffState::ready(staged_text_diff(model)));
+    assert_eq!(runtime.diff_model().unwrap().hidden_whitespace(), 1);
+    assert_eq!(top_text(&runtime), "line 120");
+}
+
+/// A line of the new version is looked for in that version, not among the
+/// rows that stand in for it until it is read.
+#[test]
+fn revealing_a_diff_line_during_a_push_waits_for_the_new_rows() {
+    let card = CardId::new();
+    let (mut runtime, _) = diff_runtime(card);
+    let new = numbered(1..=200);
+    let old = new.replace("line 90\n", "was 90\n");
+    let pushed = format!("pushed 1\npushed 2\n{new}");
+    read_committed(
+        &mut runtime,
+        card,
+        "notes.txt",
+        &pull_request_basis(),
+        (&old, &new),
+    );
+    let mut head = pull_request_basis();
+    if let DiffBasis::PullRequest { head, .. } = &mut head {
+        *head = fixture_oid(3);
+    }
+    drop(runtime.update(RepositoryAction::OpenCommittedFile {
+        card,
+        path: RepoPath::parse("notes.txt").unwrap(),
+        old_path: None,
+        basis: head.clone(),
+    }));
+    assert!(runtime.shows_earlier_rows());
+    let side = crate::github::ReviewDiffSide::Right;
+    let line = 92;
+    drop(runtime.update(RepositoryAction::RevealDiffLine { card, side, line }));
+    let model = crate::diff_view::build_diff(&old, &pushed);
+    runtime.set_diff_state(head, DiffState::ready(staged_text_diff(model)));
+    assert!(runtime.pending_diff_source.is_none());
+    assert_eq!(diff_source_line(&runtime), Some(92));
+}
+
+/// A fold doesn't call lines unchanged whose whitespace changes are hidden.
+#[test]
+fn a_fold_says_how_many_whitespace_changes_it_hides() {
+    use super::view::folded_lines;
+    assert_eq!(folded_lines(43, 0), "43 unchanged lines");
+    assert_eq!(
+        folded_lines(43, 1),
+        "43 lines, 1 with a whitespace change hidden"
+    );
+    assert_eq!(
+        folded_lines(43, 3),
+        "43 lines, 3 with whitespace changes hidden"
+    );
+
+    let before: String = (1..=200).map(|line| format!("line {line}\n")).collect();
+    let after = before
+        .replace("line 100\n", "one hundred\n")
+        .replace("line 180\n", "    line 180\n");
+    let card = CardId::new();
+    let (mut runtime, _) = diff_runtime(card);
+    load_fresh_diff(&mut runtime, card, unspaced_diff(before, after));
+    for mode in [DiffMode::Inline, DiffMode::Split] {
+        runtime.diff_mode = mode;
+        let labels = element_labels(diff_surface(card, &runtime, None));
+        for ending in [
+            " unchanged lines",
+            " lines, 1 with a whitespace change hidden",
+        ] {
+            assert_eq!(
+                labels
+                    .iter()
+                    .filter(|label| label.starts_with("Show all ") && label.ends_with(ending))
+                    .count(),
+                1,
+                "{mode:?} {ending:?}: {labels:?}"
+            );
+        }
+    }
+}
+
+/// Pressing the note takes it away. The keyboard then goes to the choice in
+/// the header, or to the button whose menu holds it where there is none.
+#[test]
+fn the_whitespace_note_has_a_control_to_leave_the_keyboard_on() {
+    use super::view::{whitespace_note_id, whitespace_toggle_id};
+    let card = CardId::new();
+    let (mut runtime, _) = working_diff_runtime(card, "a\nb\n", "  a\nc\n");
+    ignore_whitespace(&mut runtime, card);
+    let mut ids = Vec::new();
+    collect_focusable_ids(selected_file_toolbar(card, &runtime).unwrap(), &mut ids);
+    assert!(ids.contains(&whitespace_note_id(card)), "{ids:?}");
+    assert!(ids.contains(&toolbar_overflow_id(card)), "{ids:?}");
+
+    let header = selected_file_chrome_mapped_with(
+        card,
+        &runtime,
+        None,
+        &crate::shortcut_hints::EditorChords::default(),
+        TabFocus::default(),
+        Some(DiffReview {
+            stepper: None,
+            action: None,
+        }),
+        std::convert::identity,
+    );
+    ids.clear();
+    collect_focusable_ids(header.unwrap(), &mut ids);
+    assert!(ids.contains(&whitespace_note_id(card)), "{ids:?}");
+    assert!(ids.contains(&whitespace_toggle_id(card)), "{ids:?}");
 }
 
 /// A pane whose diff has no header keeps its controls in the toolbar's
@@ -15056,7 +16124,7 @@ fn a_toolbar_says_that_whitespace_is_ignored_with_its_overflow_closed() {
 }
 
 /// Reverting one hunk edits the buffer, CR and missing final newline
-/// included, and one Undo in the editor brings the change back.
+/// included, and one Undo, there or in the editor, brings the change back.
 #[test]
 fn reverting_a_hunk_is_one_undoable_buffer_edit() {
     let card = CardId::new();
@@ -15081,8 +16149,60 @@ fn reverting_a_hunk_is_one_undoable_buffer_edit() {
         // The comparison now lags the buffer, so nothing else can revert
         // against it until it is rebuilt.
         assert!(!runtime.can_revert_hunks());
-        // History steps belong to the editor, where the revert is undone.
+        drop(runtime.update(RepositoryAction::Undo { card }));
+        assert_eq!(buffer_text(&runtime), after, "{after:?}");
+        assert!(!runtime.is_dirty());
+        drop(runtime.update(RepositoryAction::Redo { card }));
+        assert_eq!(buffer_text(&runtime), expected, "{after:?}");
+        // The staged comparison doesn't show the buffer a step would change.
+        runtime.diff_basis = DiffBasis::HeadToIndex;
+        drop(runtime.update(RepositoryAction::Undo { card }));
+        assert_eq!(buffer_text(&runtime), expected, "{after:?}");
+        runtime.diff_basis = DiffBasis::IndexToWorktree;
         runtime.source_surface = SourceSurface::Editor;
+        drop(runtime.update(RepositoryAction::Undo { card }));
+        assert_eq!(buffer_text(&runtime), after, "{after:?}");
+    }
+}
+
+/// Reverting puts back the old lines' own endings, and leaves those of the
+/// lines between two changes, in a file that mixes them.
+#[test]
+fn reverting_lines_keeps_every_line_ending() {
+    let card = CardId::new();
+    for (before, after) in [
+        ("a\r\nb\r\nmid\nc\nend\n", "a\r\nB\r\nmid\nC\nend\n"),
+        ("one\ntwo\r\nthree\n", "one\ntwo\nthree\n"),
+    ] {
+        let (mut runtime, _) = working_diff_runtime(card, before, after);
+        drop(runtime.diff_text_command(card, DiffTextCommand::SelectAll));
+        let delete = keyboard::Key::Named(keyboard::key::Named::Delete);
+        let action = runtime.diff_text_key(card, &delete).unwrap();
+        drop(runtime.update(action));
+        assert_eq!(buffer_text(&runtime), before);
+        drop(runtime.update(RepositoryAction::Undo { card }));
+        assert_eq!(buffer_text(&runtime), after);
+    }
+}
+
+/// Git compares a file it checks out with CRLF with the LF it stores, so every
+/// line differs. Reverting puts back the words, and the endings only where
+/// nothing else changed.
+#[test]
+fn reverting_a_file_with_converted_endings_keeps_them() {
+    let card = CardId::new();
+    for (before, after, reverted) in [
+        ("a\nb\nc\n", "a\r\nB\r\nc\r\n", "a\r\nb\r\nc\r\n"),
+        ("a\nb", "a\r\nB", "a\r\nb"),
+        ("a\r\nb\r\n", "a\nB\n", "a\nb\n"),
+        ("a\nb\n", "a\r\nb\r\n", "a\nb\n"),
+    ] {
+        let (mut runtime, _) = working_diff_runtime(card, before, after);
+        drop(runtime.diff_text_command(card, DiffTextCommand::SelectAll));
+        let delete = keyboard::Key::Named(keyboard::key::Named::Delete);
+        let action = runtime.diff_text_key(card, &delete).unwrap();
+        drop(runtime.update(action));
+        assert_eq!(buffer_text(&runtime), reverted, "{after:?}");
         drop(runtime.update(RepositoryAction::Undo { card }));
         assert_eq!(buffer_text(&runtime), after, "{after:?}");
     }
@@ -16953,7 +18073,7 @@ fn the_empty_file_hint_names_where_this_window_lists_files() {
     let (mut runtime, _) = RepositoryRuntime::selection_fixture(CardId::new(), "old.txt");
     assert_eq!(
         super::view::empty_file_hint(&runtime),
-        "Choose a file from Files in the inspector."
+        "Choose a file in the inspector."
     );
     runtime.set_standalone(true);
     assert_eq!(

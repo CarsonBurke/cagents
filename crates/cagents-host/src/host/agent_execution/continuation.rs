@@ -48,6 +48,7 @@ use crate::{
     host::{
         chat::Availability,
         model::{Cause, HeldRun, KeptSettings as Kept, LimitWait, Registry, WaitPhase, WaitsFor},
+        state::LinedUp,
         unfinished::{self, Who},
     },
     model::{AgentId, RunId, TerminalId},
@@ -65,10 +66,11 @@ use std::{
 };
 
 mod automation;
+pub(in crate::host) mod network;
 mod waits;
 pub(in crate::host) use automation::{Routed, route};
 use waits::{After, Begin, Followed};
-pub(in crate::host) use waits::{choosing_mode, plan, settings_chosen};
+pub(in crate::host) use waits::{choosing_mode, plan, settings_chosen, waits_for_usage_until};
 
 /// How old a stop may be and still be carried on where nobody was told that
 /// it will be. After longer, starting work again by itself would surprise the
@@ -109,6 +111,10 @@ const TURN_TO_MOVE: Duration = Duration::from_secs(30);
 /// while it was carried out, as one does that was just opened again, or whose
 /// subagents were stopped for the move.
 const TRIES: u8 = 3;
+/// How long the request to go on waits for a window to send what the person
+/// lined up, once nothing else keeps it. One that can't send it, as one whose
+/// person has to act first, doesn't keep the work stopped for good.
+const FOLLOW_UP_FIRST: Duration = Duration::from_secs(5 * 60);
 
 /// What the person is told where they chose an account for a conversation.
 const NOT_OPEN: &str = "This chat isn't open any more. Open it again, then try again.";
@@ -127,6 +133,8 @@ pub(in crate::host) const SETTINGS_ON_THE_WAY: &str =
 /// Why a permission mode is refused that a later start wouldn't know of.
 const MODE_NOT_SAVED: &str =
     "The permission mode could not be saved, so it stays as it was. Choose it again.";
+/// Why a send stays on the account whose usage is out.
+const SWITCH_MODE_NOT_SAVED: &str = "The permission mode of this chat could not be saved, so the chat stays on its account. Send again to try once more.";
 
 #[derive(Default)]
 pub(in crate::host) struct Continuations {
@@ -488,7 +496,8 @@ impl Continuations {
 
     /// Whether the person wrote to `chat` since `stop`. That message comes
     /// instead of what was stopped, even while their window can't send it yet.
-    /// One lined up before the stop was to follow the turn, and still does.
+    /// One lined up before the stop goes first too, but only for so long; see
+    /// [`Self::gives_way`].
     fn wrote_since(&self, chat: TerminalId, stop: &Stop) -> bool {
         self.state().wrote_since(chat, stop)
     }
@@ -676,6 +685,10 @@ impl Continuations {
                         Some(u64::MAX)
                     } else if now < sure {
                         Some(sure)
+                    } else if let Some(at) =
+                        self.run_gives_way(host, *chat, held.stopped_ms, now)
+                    {
+                        Some(at)
                     } else if handle.takes_courier() {
                         if !go_on(host, held.run, *chat, chat::CONTINUE_PAST_LIMIT) {
                             due = sooner(due, after(now, RETRY));
@@ -880,16 +893,15 @@ impl Continuations {
         Ok(Verdict::GoesOn)
     }
 
-    /// Whether `chat`, stopped at `stopped_ms`, can go on now. Otherwise when
-    /// to look again: at that time, or at the next edge. `limit` is the one
-    /// its account is known to be at.
+    /// Whether the conversation of `wait`, in `chat`, can go on now. Otherwise
+    /// when to look again: at that time, or at the next edge. `limit` is the
+    /// one its account is known to be at.
     fn ready(
         &self,
-        courier: &mailbox::Handle,
         host: &SharedHost,
+        wait: &LimitWait,
         chat: TerminalId,
         handle: &runtime::Handle,
-        stopped_ms: u64,
         limit: Option<&UsageLimit>,
         now: u64,
     ) -> Result<(), Option<u64>> {
@@ -904,7 +916,7 @@ impl Continuations {
         }
         if !handle.background_subagents().is_empty()
             || handle.background_tasks().is_some_and(|tasks| tasks > 0)
-                && now < after(stopped_ms, BACKGROUND_WORK)
+                && now < after(wait.stopped_ms, BACKGROUND_WORK)
         {
             return Err(Some(after(now, RETRY)));
         }
@@ -912,10 +924,7 @@ impl Continuations {
         // while the account has none there is nothing to let go first.
         let window_waits =
             limit.is_some_and(|limit| chat::failure::account_wide_limit(&limit.summary));
-        if !window_waits
-            && host.held_followups().is_held(chat)
-            && let Some(until) = courier.yields(chat, now)
-        {
+        if !window_waits && let Some(until) = self.gives_way(host, wait.lineage, chat, now) {
             return Err(Some(until));
         }
         Ok(())
@@ -1115,7 +1124,7 @@ fn carry(
     if begin.saved {
         // Before the next look, which would send a run still held on from
         // wherever its conversation is by then.
-        continuations.conclude(courier, host, begin.wait.lineage, chat, turn, &outcome);
+        continuations.conclude(courier, host, begin, chat, &outcome);
     }
     let mut closed = None;
     while let Some(successor) = continuations.finish(chat, &outcome, closed) {
@@ -1250,6 +1259,35 @@ impl Kept {
             commands.push(Command::SetPermissionMode { mode: mode.clone() });
         }
         commands
+    }
+
+    /// Gives the process in `handle` these settings once it is ready, and
+    /// waits until it shows them. False, giving it none, where they are no
+    /// longer `current` by then.
+    fn give(
+        &self,
+        handle: &runtime::Handle,
+        ready: Duration,
+        confirm: Duration,
+        current: impl FnOnce() -> Result<bool, String>,
+    ) -> Result<bool, String> {
+        let shown = until(ready, handle, |snapshot| snapshot.ready)
+            .ok_or("its provider did not become ready")?;
+        let commands = self.commands(&Self::of(&shown));
+        if !commands.is_empty() {
+            // Its provider can have taken long to start.
+            if !current()? {
+                return Ok(false);
+            }
+            for command in commands {
+                handle.try_command(command).map_err(String::from)?;
+            }
+            until(confirm, handle, |snapshot| {
+                self.commands(&Self::of(snapshot)).is_empty()
+            })
+            .ok_or("its provider did not confirm the settings the conversation had")?;
+        }
+        Ok(true)
     }
 }
 
@@ -1454,12 +1492,14 @@ impl<'a> Attempt<'a> {
             if self.has_room_here(&accounts, current.as_ref(), handle, model, effort) {
                 return Ok(Go::Here);
             }
+            let stays = self.wait.stays_on_account();
             let (others, barred) = current
                 .as_ref()
+                .filter(|_| !stays)
                 .map(|current| accounts.others(provider, &current.id(), &reach))
                 .unwrap_or_default();
             // One under an account cagents doesn't know has nothing to move
-            // away from.
+            // away from, and one that lost its connection nowhere to go.
             let own = others.is_empty();
             let limit = self.begin.limit.as_ref();
             let automation = self.wait.automation;
@@ -1527,7 +1567,7 @@ impl<'a> Attempt<'a> {
                     .flatten();
                 let here = current
                     .as_ref()
-                    .filter(|_| self.begin.reread || own_back.is_none())
+                    .filter(|_| !stays && (self.begin.reread || own_back.is_none()))
                     .and_then(|current| match automation {
                         Some(automation) if automation.cause == Cause::SignIn => {
                             accounts.prepare_login_refresh(self.host, current, self.wait.stopped_ms)
@@ -1764,6 +1804,13 @@ impl<'a> Attempt<'a> {
         }
         let ended_commands = original.background_tasks().unwrap_or(0);
         let successor = replacement.id;
+        // A window says again what it holds once it shows the next process,
+        // which it can from before this has it.
+        let followups = self.host.held_followups();
+        let lined_up = followups.lined_up(chat) == LinedUp::Held || followups.expects(chat);
+        if lined_up {
+            followups.expect(successor, PATIENCE + READY);
+        }
         // Mail for the conversation waits for the prompt that carries it on,
         // as it would for the person's own message.
         self.hold_mail(successor);
@@ -1780,6 +1827,9 @@ impl<'a> Attempt<'a> {
                 return *outcome;
             }
         };
+        if lined_up {
+            followups.expect(successor, READY);
+        }
         choice.reservation.bind_chat(successor);
         match registry(self.host) {
             Ok(registry) => {
@@ -1968,6 +2018,8 @@ impl<'a> Attempt<'a> {
                 until: Instant::now() + PATIENCE,
                 withdrawn: &withdrawn,
                 chosen: self.begin.pick.is_some(),
+                // This attempt gives them back before it asks it anything.
+                keeps_settings: false,
             }),
             // As for any conversation the daemon opens by itself. The original's
             // names the account it leaves.
@@ -2013,10 +2065,12 @@ impl<'a> Attempt<'a> {
             return Err(Outcome::after(After::Stays).into());
         }
         // The switch gave its admission up when it failed.
-        let reopened = mailbox::with_control(self.host, || {
+        let Some(reopened) = mailbox::with_control(self.host, || {
             resume::reopen(self.host, &source, resume::Basis::Prompt)
-        })
-        .unwrap_or_else(|| Err("the daemon is closing or updating".into()));
+        }) else {
+            // The next daemon opens it, or this one once its update ends.
+            return Err(Outcome::after(After::Look).into());
+        };
         match reopened {
             Ok(reopened) => {
                 let session = reopened.session;
@@ -2053,23 +2107,7 @@ impl<'a> Attempt<'a> {
     /// read. The permission mode, which this attempt holds, is still owed
     /// until something begins a turn there.
     fn restore(&self, handle: &runtime::Handle, kept: &Kept) -> Result<bool, String> {
-        let ready = until(READY, handle, |snapshot| snapshot.ready)
-            .ok_or("its provider did not become ready")?;
-        let commands = kept.commands(&Kept::of(&ready));
-        if !commands.is_empty() {
-            // Its provider can have taken long to start.
-            if !self.is_current()? {
-                return Ok(false);
-            }
-            for command in commands {
-                handle.try_command(command).map_err(String::from)?;
-            }
-            until(CONFIRM, handle, |snapshot| {
-                kept.commands(&Kept::of(snapshot)).is_empty()
-            })
-            .ok_or("its provider did not confirm the settings the conversation had")?;
-        }
-        Ok(true)
+        kept.give(handle, READY, CONFIRM, || self.is_current())
     }
 
     /// `session` has the mode in `kept` and is about to begin a turn, in which
@@ -2142,6 +2180,14 @@ impl<'a> Attempt<'a> {
         mailbox::with_open_control(self.host, || {
             if self.ended() || self.wrote() || handle.turn_generation() != turn {
                 return Ok(After::Over);
+            }
+            if !self.begin.pressed
+                && self
+                    .continuations
+                    .gives_way(self.host, self.wait.lineage, started.id, now())
+                    .is_some()
+            {
+                return self.give_way(started, turn, here);
             }
             if let Some(run) = self.wait.run {
                 if !self.is_current()? {
@@ -2414,8 +2460,9 @@ fn carry_picked(
             }
             // Someone went on with it, or it was put away.
             After::Over => Ok(withdrawn),
-            // Only an automation's run waits for a slot, and this is none.
-            After::Look | After::Refused | After::Stays | After::Slot => {
+            // Only an automation's run waits for a slot, and this is none. Nor
+            // does what the person chose give way to what they lined up.
+            After::Look | After::Refused | After::Stays | After::Slot | After::Holds => {
                 Err(COULD_NOT_MOVE.into())
             }
         };
@@ -2956,6 +3003,121 @@ pub(in crate::host) fn switched(host: &SharedHost, chat: TerminalId, successor: 
     }
 }
 
+/// The settings of a conversation the person moves to another account
+/// themselves, which its process there is to have too. That one starts in the
+/// permission mode the conversation was launched with, which can allow more
+/// than the one it has now. So the mode is owed from before the original
+/// closes, and no message begins a turn there without it. Nobody chooses
+/// another until this is dropped.
+pub(in crate::host) struct Carried {
+    held: owed_modes::Held,
+    kept: Kept,
+    /// The mode it was owed before.
+    before: Option<String>,
+}
+
+impl Carried {
+    /// Takes the settings of `source`, which runs in `original` and hasn't
+    /// been asked to close. A refusal leaves everything as it was.
+    pub(in crate::host) fn take(
+        host: &SharedHost,
+        source: &chat::Session,
+        original: &runtime::Handle,
+    ) -> Result<Self, ProtocolError> {
+        let refused =
+            |message: &str| ProtocolError::new(ProtocolErrorCode::NotAdmitted, message, true);
+        let modes = host.services().owed_modes();
+        let conversation = conversation_of(source);
+        let held = modes
+            .hold(&conversation, CONFIRM)
+            .ok_or_else(|| refused(super::CHANGING_ACCOUNTS))?;
+        let snapshot = original
+            .snapshot(None)
+            .ok_or_else(|| refused(super::CHANGING_ACCOUNTS))?;
+        let mut carried = Self {
+            held,
+            kept: Kept::of(&snapshot),
+            before: modes.get(&conversation),
+        };
+        let owed = carried.last_chosen(host, source.id).and_then(|chosen| {
+            if chosen.is_some() {
+                carried.kept.permission_mode = chosen;
+            }
+            if carried.kept.permission_mode.is_none() {
+                return Ok(());
+            }
+            carried.owe(host, carried.kept.permission_mode.as_deref())
+        });
+        if let Err(error) = owed {
+            tracing::warn!(chat = %source.id, %error, "a conversation keeps its account: its permission mode could not be saved");
+            carried.stays(host);
+            return Err(refused(SWITCH_MODE_NOT_SAVED));
+        }
+        Ok(carried)
+    }
+
+    /// The mode the person chose that the original doesn't have, or may not
+    /// have confirmed yet.
+    fn last_chosen(&self, host: &SharedHost, chat: TerminalId) -> Result<Option<String>, String> {
+        if self.before.is_some() {
+            return Ok(self.before.clone());
+        }
+        let Some(registry) = host.services().execution_registry() else {
+            return Ok(None);
+        };
+        let wait = registry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .limit_wait_of(chat)?;
+        Ok(wait
+            .filter(|wait| wait.mode_chosen)
+            .and_then(|wait| wait.kept.permission_mode))
+    }
+
+    fn owe(&self, host: &SharedHost, mode: Option<&str>) -> Result<(), String> {
+        self.held.owe(mode);
+        match host.services().execution_registry() {
+            Some(registry) => self
+                .held
+                .save(&mut registry.lock().unwrap_or_else(|p| p.into_inner())),
+            None => Ok(()),
+        }
+    }
+
+    /// The original goes on as it was.
+    pub(in crate::host) fn stays(self, host: &SharedHost) {
+        if let Err(error) = self.owe(host, self.before.as_deref()) {
+            // The courier's next pass saves it.
+            tracing::warn!(%error, "cannot save which permission mode a conversation is owed");
+        }
+    }
+
+    /// Gives the process in `handle` the settings, as far as its provider
+    /// takes them within `patience`. A mode it doesn't take stays owed, and
+    /// the window says which setting to look at.
+    pub(in crate::host) fn give(&self, handle: &runtime::Handle, patience: Duration) {
+        let by = Instant::now() + patience;
+        let left = |most: Duration| most.min(by.saturating_duration_since(Instant::now()));
+        let model = Kept {
+            permission_mode: None,
+            ..self.kept.clone()
+        };
+        let mode = Kept {
+            permission_mode: self.kept.permission_mode.clone(),
+            ..Kept::default()
+        };
+        // Apart, since the account may not offer the model.
+        for kept in [model, mode] {
+            if kept.commands(&Kept::default()).is_empty() {
+                continue;
+            }
+            if let Err(error) = kept.give(handle, left(READY), left(CONFIRM), || Ok(true)) {
+                tracing::warn!(%error, "a conversation doesn't have a setting it had on its last account");
+            }
+        }
+    }
+}
+
 /// Closes `session`, where a conversation arrived that was closed on its way.
 /// Returns whether it is closed.
 fn close_arrived(host: &SharedHost, session: &chat::Session) -> bool {
@@ -2989,6 +3151,24 @@ pub(in crate::host) fn wrote(host: &SharedHost, chat: TerminalId) -> bool {
     host.services()
         .mailbox()
         .is_some_and(|courier| courier.continuations().write(chat, Turn::of(host, chat)))
+}
+
+/// A window says that it holds what the person wrote for `chat`: from now on
+/// where that is `newly` so, or one message more. Written since a limit stopped
+/// the conversation, that comes instead of its turn.
+pub(in crate::host) fn lined_up(host: &SharedHost, chat: TerminalId, newly: bool) {
+    // A window that shows where the conversation moved to says again what it
+    // held before.
+    if newly && host.held_followups().expects(chat) {
+        return;
+    }
+    // Once the person has the turn go on now, what they line up follows it.
+    let pressed = host.services().mailbox().is_some_and(|courier| {
+        lineage_of(host, chat).is_ok_and(|lineage| courier.continuations().pressed(lineage))
+    });
+    if !pressed {
+        wrote(host, chat);
+    }
 }
 
 /// The provider in `chat` reported `update` of `run` at the end of `turn`, and
@@ -3148,8 +3328,10 @@ pub(super) fn owed_mode(
     }
     // It may change from here on. The courier saves that, since the caller
     // can hold the registry.
-    if moving.is_none_or(|moving| !moving.carries(chat)) {
-        modes.note(&conversation, None);
+    if !handle.is_completed()
+        && moving.is_none_or(|moving| !moving.carries(chat))
+        && modes.given(&conversation, &mode)
+    {
         drop(state);
         if let Some(courier) = &courier {
             courier.wake();
@@ -3369,6 +3551,9 @@ fn notice(
         Cause::SignIn => return format!("Continued on {to}. {from} is signed out."),
         Cause::Capacity => {
             return format!("Continued on {to}. {from} had no capacity for the model.");
+        }
+        Cause::Connection => {
+            return format!("Continued on {to}. {from} lost its connection.");
         }
     }
     let until = back

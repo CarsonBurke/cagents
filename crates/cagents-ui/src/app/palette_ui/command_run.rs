@@ -178,6 +178,8 @@ pub(in crate::app) struct Flow {
     /// Refused for want of a project, so the one chosen next is where it
     /// runs.
     seeks_project: bool,
+    /// It is on a link nobody typed, kept until its project is opened.
+    held_link: bool,
     /// The agent Open agent was pressed for before this window heard of it,
     /// to open as soon as it does.
     awaited: Option<AgentId>,
@@ -198,14 +200,22 @@ impl Flow {
     }
 
     /// Whether something was typed for it and it has not started, so that
-    /// leaving the palette must not lose what was typed. A link whose project
-    /// has to be opened first counts: the pane it came from may not be the
-    /// focused one by then.
+    /// leaving the palette must not lose what was typed.
     fn typed(&self) -> bool {
         !matches!(self.stage, Stage::Done(..))
             && (!self.input.is_empty()
                 || self.subject != Self::first_subject(&self.command, &self.context)
-                || self.lacks_project() && self.is_linked())
+                || self.holds_link())
+    }
+
+    /// Whether it is on a link that was open when it was chosen, and whose
+    /// project has to be opened first. It is kept as what was typed is: the
+    /// pane it came from may not be the focused one by then.
+    fn holds_link(&self) -> bool {
+        self.held_link
+            || self.lacks_project()
+                && self.is_linked()
+                && self.subject == Self::first_subject(&self.command, &self.context)
     }
 
     /// Whether it was refused for want of an open project.
@@ -224,12 +234,14 @@ impl Flow {
     /// What was typed for it, for the window to save and for a later run of
     /// its command to start from.
     fn unsent(&self) -> UnsentRun {
-        let subject = (self.subject != Self::first_subject(&self.command, &self.context))
-            .then(|| Some((self.subject_kind()?, self.subject.clone())))
-            .flatten();
+        let subject = (self.holds_link()
+            || self.subject != Self::first_subject(&self.command, &self.context))
+        .then(|| Some((self.subject_kind()?, self.subject.clone())))
+        .flatten();
         UnsentRun {
             subject,
             input: self.input.clone(),
+            held: self.holds_link(),
             project: self.context.numbers().cloned(),
             unconfirmed: match &self.stage {
                 // Its answer may never come to a window that closes.
@@ -243,19 +255,27 @@ impl Flow {
 
     /// Fills in what was typed for an earlier run of the command that never
     /// started, as far as the command, as it now is, still takes it. A bare
-    /// number names something else in another project. Returns what it
-    /// doesn't take, if anything.
+    /// number names something else in another project, and a link nobody typed
+    /// gives way to what is open here, which the command's row named. Returns
+    /// what it doesn't take, if anything.
     fn take_up(&mut self, mut unsent: UnsentRun) -> Option<UnsentRun> {
         if self.command.input_label.is_some() {
             self.input = std::mem::take(&mut unsent.input);
         }
         let here = unsent.project.as_ref() == self.context.numbers();
+        let gives_way = unsent.held && !self.subject.is_empty();
         if let Some((_, subject)) = unsent.subject.take_if(|(kind, subject)| {
-            self.subject_kind() == Some(*kind) && (here || !is_bare_number(subject))
+            self.subject_kind() == Some(*kind)
+                && (here || !is_bare_number(subject))
+                && (!gives_way || *subject == self.subject)
         }) {
+            self.held_link = unsent.held && subject != self.subject;
             self.subject = subject;
         }
-        self.unconfirmed = unsent.unconfirmed.take();
+        // A request goes with the subject it was for.
+        if unsent.subject.is_none() {
+            self.unconfirmed = unsent.unconfirmed.take();
+        }
         (unsent.subject.is_some() || !unsent.input.is_empty()).then_some(unsent)
     }
 
@@ -271,6 +291,7 @@ impl Flow {
     /// Goes back to what was typed for it, to run afresh: the account or
     /// project chosen to get past a refusal was for that attempt.
     fn ask_again(&mut self) {
+        self.held_link = self.holds_link();
         self.seeks_project = self.lacks_project();
         if matches!(
             self.stage,
@@ -295,10 +316,21 @@ impl Flow {
     /// and, for a command on a pull request or issue, with the same one at
     /// hand, whatever else, such as the worktree's label, changed since.
     fn still_applies(&self, now: &Context) -> bool {
-        self.seeks_project
-            || self.context.project == now.project
-                && self.context.subject_for(self.command.accepts)
-                    == now.subject_for(self.command.accepts)
+        self.context.project == now.project
+            && self.context.subject_for(self.command.accepts)
+                == now.subject_for(self.command.accepts)
+    }
+
+    /// Whether choosing its command in `now` goes on with it. One refused for
+    /// want of a project does in any other, but a link nobody typed doesn't
+    /// take the place of what is open there, which the command's row named.
+    fn goes_on_in(&self, now: &Context) -> bool {
+        if self.holds_link() {
+            now.subject_for(self.command.accepts)
+                .is_none_or(|open| typed_subject(open) == self.subject)
+        } else {
+            self.seeks_project || self.still_applies(now)
+        }
     }
 
     fn new(command: Chosen, context: Context) -> Self {
@@ -316,6 +348,7 @@ impl Flow {
             stage: Stage::Asking(None),
             unconfirmed: None,
             seeks_project: false,
+            held_link: false,
             awaited: None,
         }
     }
@@ -421,8 +454,9 @@ fn run_of(outcome: &RunOutcome) -> &crate::commands::RunSummary {
 }
 
 /// What the palette row says beside a saved command: what it will run on and
-/// what it will ask for, or else what it does.
-pub(super) fn detail(command: &Summary, context: &Context) -> String {
+/// what it will ask for, or else what it does. A pull request of another
+/// project than the one selected, `here`, is named with its project.
+pub(super) fn detail(command: &Summary, context: &Context, here: &Context) -> String {
     let target = match (command.accepts, context.subject_for(command.accepts)) {
         (_, Some(subject)) => {
             let kind = match subject.kind {
@@ -434,7 +468,13 @@ pub(super) fn detail(command: &Summary, context: &Context) -> String {
                 .as_ref()
                 .map(|repository| format!("{}/{}", repository.owner, repository.name))
                 .unwrap_or_default();
-            Some(format!("{kind} {repository}#{}", subject.number))
+            let target = format!("{kind} {repository}#{}", subject.number);
+            Some(match &context.label {
+                Some(label) if context.numbers() != here.numbers() => {
+                    format!("{target} · {label}")
+                }
+                _ => target,
+            })
         }
         (Accepts::PullRequest, None) => Some("Needs a pull request".into()),
         (Accepts::Issue, None) => Some("Needs an issue".into()),
@@ -588,9 +628,13 @@ fn refusal(
 /// take up.
 fn with_left(mut typed: UnsentRun, left: Option<&UnsentRun>) -> UnsentRun {
     if let Some(left) = left {
-        if typed.subject.is_none() && left.subject.is_some() {
+        // A link nobody typed doesn't cost what they did type.
+        let lacks = typed.subject.is_none() || typed.held && !left.held;
+        if lacks && left.subject.is_some() {
             typed.subject.clone_from(&left.subject);
+            typed.unconfirmed = typed.unconfirmed.or_else(|| left.unconfirmed.clone());
             typed.project.clone_from(&left.project);
+            typed.held = left.held;
         }
         if typed.input.is_empty() {
             typed.input.clone_from(&left.input);
@@ -772,6 +816,7 @@ impl Cagents {
         if self.modal_is_open() {
             return Task::none();
         }
+        let opens = !self.window_overlay_open();
         if self.palette.query.is_none() {
             self.chrome_ui.close();
             self.palette.open_page("/".into());
@@ -797,12 +842,14 @@ impl Cagents {
         self.palette.command_run = Some(flow);
         let next = if review && self.command_run_takes_subject() {
             let field = widget::Id::new(SUBJECT_FIELD);
-            iced::widget::operation::focus(field.clone())
-                .chain(iced::widget::operation::select_all(field))
-                .map(cosmic::Action::App)
+            self.focus_command_run(field.clone(), opens)
+                .chain(iced::widget::operation::select_all(field).map(cosmic::Action::App))
         } else if asking {
-            iced::widget::operation::focus(widget::Id::new(focus)).map(cosmic::Action::App)
+            self.focus_command_run(widget::Id::new(focus), opens)
         } else {
+            if opens {
+                self.enter_window_overlay_unfocused();
+            }
             self.submit_command_run()
         };
         Task::batch([next, save])
@@ -821,6 +868,16 @@ impl Cagents {
             .command_run
             .as_ref()
             .is_some_and(|flow| flow.subject_kind().is_some())
+    }
+
+    /// Gives the keyboard to `field` of the run on screen, noting where the
+    /// palette takes it from if it `opens` for the run.
+    fn focus_command_run(&mut self, field: widget::Id, opens: bool) -> Task<Message> {
+        if opens {
+            self.enter_window_overlay(field)
+        } else {
+            iced::widget::operation::focus(field).map(cosmic::Action::App)
+        }
     }
 
     /// Leaves the run on screen, if any: one with something typed for it
@@ -845,7 +902,8 @@ impl Cagents {
     /// Opens the palette on the run last set aside, of `command` when given,
     /// as it was left, while it still runs what it did: the same revision of
     /// the command, from the same project, and on the same pull request for
-    /// one that takes it. One that doesn't stays aside, for what was typed.
+    /// one that takes it, or once the project it waited for may be open. One
+    /// that doesn't stays aside, for what was typed.
     pub(super) fn resume_command_run(&mut self, command: Option<Uuid>) -> Option<Task<Message>> {
         let index = self.palette.runs_aside.iter().rposition(|flow| {
             command.is_none_or(|command| flow.command.id == command)
@@ -853,7 +911,13 @@ impl Cagents {
                     .commands
                     .find(flow.command.id)
                     .is_some_and(|current| current.revision == flow.command.revision)
-                && flow.still_applies(&self.command_context(flow.command.accepts))
+                && {
+                    let now = self.command_context(flow.command.accepts);
+                    match command {
+                        Some(_) => flow.goes_on_in(&now),
+                        None => flow.seeks_project || flow.still_applies(&now),
+                    }
+                }
         })?;
         let mut flow = self.palette.runs_aside.remove(index);
         let context = self.command_context(flow.command.accepts);
@@ -862,6 +926,7 @@ impl Cagents {
             flow.subject = Flow::first_subject(&flow.command, &context);
         }
         flow.context = context;
+        let opens = !self.window_overlay_open();
         self.chrome_ui.close();
         self.palette.open_page("/".into());
         self.palette.reset_mode();
@@ -869,9 +934,8 @@ impl Cagents {
         let field = widget::Id::new(flow.focus());
         self.palette.command_run = Some(flow);
         Some(
-            iced::widget::operation::focus(field.clone())
-                .chain(widget::text_input::move_cursor_to_end(field))
-                .map(cosmic::Action::App),
+            self.focus_command_run(field.clone(), opens)
+                .chain(widget::text_input::move_cursor_to_end(field).map(cosmic::Action::App)),
         )
     }
 
@@ -896,6 +960,7 @@ impl Cagents {
         if matches!(flow.stage, Stage::Asking(_)) {
             if flow.field() == SUBJECT_FIELD {
                 flow.subject.push_str(text);
+                flow.held_link = false;
             } else {
                 flow.input.push_str(text);
             }
@@ -993,6 +1058,7 @@ impl Cagents {
             Action::Subject(value) => {
                 if let Some(flow) = &mut self.palette.command_run {
                     flow.subject = value;
+                    flow.held_link = false;
                 }
                 Task::none()
             }

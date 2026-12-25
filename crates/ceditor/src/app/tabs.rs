@@ -2,6 +2,7 @@
 //! reopening closed tabs, stepping through the strip, jumping to a place in
 //! it, and leaving a file whose edits are still being saved.
 use super::*;
+use crate::preferences::TabView;
 use cagents::repository::ChangeArea;
 
 /// Closed tabs a window remembers for reopening.
@@ -22,15 +23,18 @@ pub struct Placement {
     /// Sidebar entry to focus (and fallback opener) once this tab's Files panel
     /// lists it, used when New File opens beside a tab holding unsaved edits.
     focus_sidebar: Option<(RepoPath, file_operations::FileDialogOpener)>,
+    /// How its file was left, when this reopens a closed tab.
+    view: TabView,
 }
 
-/// A tab as it was when closed: its folder, the file it showed, and its
-/// place in the strip.
+/// A tab as it was when closed: its folder, the file it showed and how it
+/// was left, and its place in the strip.
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct ClosedTab {
     root: PathBuf,
     file: Option<PathBuf>,
     language: Option<DocumentLanguage>,
+    view: TabView,
     index: usize,
 }
 
@@ -72,6 +76,7 @@ impl Editor {
             .or_else(|| tab.owned_file.clone());
         Some(ClosedTab {
             language: Self::tab_language(tab),
+            view: Self::saved_view(tab).unwrap_or_default(),
             index: self.tabs.iter().position(|tab| tab.id == id)?,
             root,
             file,
@@ -92,7 +97,7 @@ impl Editor {
         if self.modal_open() || self.exiting {
             return Task::none();
         }
-        let Some(closed) = self.closed_tabs.0.pop() else {
+        let Some(mut closed) = self.closed_tabs.0.pop() else {
             return Task::none();
         };
         self.selection_epoch = self.selection_epoch.wrapping_add(1);
@@ -103,6 +108,7 @@ impl Editor {
             change: None,
             line: None,
             focus_sidebar: None,
+            view: std::mem::take(&mut closed.view),
         };
         cosmic::task::future(async move {
             let ClosedTab {
@@ -157,7 +163,13 @@ impl Editor {
             return Task::none();
         }
         let count = self.tabs.len();
-        let task = self.add(opened, epoch == self.selection_epoch);
+        // Reopened on its folder, a tab has no file for the view to be of.
+        let view = if opened.file.is_some() {
+            placement.view
+        } else {
+            TabView::default()
+        };
+        let task = self.add_restored(opened, epoch == self.selection_epoch, view);
         if self.tabs.len() == count {
             // Another tab already showed the file and was focused instead.
             return task;
@@ -274,6 +286,7 @@ impl Editor {
             change: change.map(|area| (path, area)),
             line,
             focus_sidebar,
+            view: TabView::default(),
         };
         // A change opens on its folder; the file may be gone from disk.
         let file = placement.change.is_none().then_some(absolute);
@@ -305,6 +318,7 @@ impl Editor {
             change: None,
             line: Some(line),
             focus_sidebar: None,
+            view: TabView::default(),
         };
         cosmic::task::future(async move {
             let result = tokio::task::spawn_blocking(move || Self::resolve_open(file))
@@ -352,7 +366,8 @@ impl Editor {
         }
         let tab = self.tab_mut(id)?;
         tab.close_when_saved = true;
-        // An open waiting on the same save would load before the close.
+        // Anything else waiting on the same save would come before the close.
+        tab.leaving_for_folder = None;
         if tab
             .pending_file
             .as_ref()
@@ -363,12 +378,12 @@ impl Editor {
         Some(self.save_now(id))
     }
 
-    /// Finishes the close or open that waited on `id`'s save, once that save
-    /// has landed or could not start (`refused`). Edits typed while it ran
-    /// are saved straight away. A save error or conflict keeps the reader on
-    /// the file, told why; edits left unsaved otherwise stay in their tab and
-    /// the file opens beside it. An unblocked open is left to
-    /// [`Editor::resume_pending_files`].
+    /// Finishes the close, open or step to the folder that waited on `id`'s
+    /// save, once that save has landed or could not start (`refused`). Edits
+    /// typed while it ran are saved straight away. A save error or conflict
+    /// keeps the reader on the file, told why; edits left unsaved otherwise
+    /// stay in their tab and the file opens beside it. An unblocked open or
+    /// step is left to [`Editor::resume_pending_files`].
     pub(super) fn settle_awaited_save(&mut self, id: CardId, refused: bool) -> Task<Message> {
         let Some(tab) = self.tab(id) else {
             return Task::none();
@@ -377,7 +392,8 @@ impl Editor {
             .pending_file
             .as_ref()
             .is_some_and(|pending| pending.awaits_save);
-        if tab.runtime.is_saving() || !(tab.close_when_saved || opening) {
+        let leaving = self.leaves_for_folder(tab);
+        if tab.runtime.is_saving() || !(tab.close_when_saved || opening || leaving) {
             return Task::none();
         }
         let blocked = tab.runtime.blocks_navigation();
@@ -394,6 +410,22 @@ impl Editor {
         }
         let failed = tab.runtime.has_save_conflict() || tab.runtime.save_error().is_some();
         let title = tab.title.clone();
+        if !opening {
+            let tab = self.tab_mut(id).unwrap();
+            tab.leaving_for_folder = None;
+            let root = &tab.runtime.descriptor.worktree;
+            let folder = root
+                .file_name()
+                .unwrap_or(root.as_os_str())
+                .to_string_lossy()
+                .into_owned();
+            self.push_notice(if failed {
+                format!("{folder} wasn't opened because {title} couldn't be saved.")
+            } else {
+                format!("Save or discard changes in {title} before navigating.")
+            });
+            return Task::none();
+        }
         let pending = self
             .tab_mut(id)
             .and_then(|tab| tab.pending_file.take())
@@ -440,10 +472,45 @@ impl Editor {
     }
 
     pub(super) fn push_notice(&mut self, notice: String) {
-        self.notice = Some(match self.notice.take() {
-            Some(previous) => format!("{previous}\n{notice}"),
-            None => notice,
-        });
+        add_notice(&mut self.notice, notice);
+    }
+
+    /// Shows what `source` has to say now in place of its last notice, or
+    /// takes that back with `None`.
+    pub(super) fn set_notice(&mut self, source: NoticeSource, notice: Option<String>) {
+        match notice {
+            Some(text) => {
+                let dismissed = false;
+                self.sourced_notices
+                    .insert(source, SourcedNotice { text, dismissed });
+            }
+            None => {
+                self.sourced_notices.remove(&source);
+            }
+        }
+    }
+
+    /// [`Self::set_notice`] for a condition reported again for as long as it
+    /// lasts: told once, and not again after being dismissed.
+    pub(super) fn announce(&mut self, source: NoticeSource, text: String) {
+        if self
+            .sourced_notices
+            .get(&source)
+            .is_none_or(|told| told.text != text)
+        {
+            self.set_notice(source, Some(text));
+        }
+    }
+
+    /// Every notice still to be read, as the notices list shows them.
+    pub(super) fn notices_text(&self) -> Option<String> {
+        let mut shown = self.notice.clone();
+        for notice in self.sourced_notices.values() {
+            if !notice.dismissed {
+                add_notice(&mut shown, notice.text.clone());
+            }
+        }
+        shown
     }
 
     /// Focuses the next tab in the strip, or the previous one, wrapping at

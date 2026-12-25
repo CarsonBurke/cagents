@@ -22,6 +22,10 @@ use super::{
     status_for,
 };
 
+/// Why a check failed when Claude Code gave no reason: that it did is all
+/// this says.
+pub const USAGE_UNREAD: &str = "Claude Code could not read usage just now";
+
 const FIVE_HOURS: u64 = 5 * 3_600;
 const SEVEN_DAYS: u64 = 7 * 86_400;
 
@@ -506,7 +510,7 @@ pub(super) fn probe_usage(
         .iter()
         .any(|window| window.kind != WindowKind::Scoped && window.used.is_finite());
     if !ordinary_quota && response["rate_limits_available"].as_bool() != Some(false) {
-        Err("Claude Code could not read usage just now")
+        Err(USAGE_UNREAD)
     } else {
         Ok(snapshot)
     }

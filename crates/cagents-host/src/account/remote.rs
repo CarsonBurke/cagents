@@ -225,7 +225,17 @@ fn create(
             home.display()
         ))
     })?;
-    serde_json::to_value(Created { key, home, recipe }).map_err(|error| Failed(error.to_string()))
+    let left_out = super::home::left_out(provider, system.as_deref(), &home)
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    serde_json::to_value(Created {
+        key,
+        home,
+        recipe,
+        left_out,
+    })
+    .map_err(|error| Failed(error.to_string()))
 }
 
 fn change(

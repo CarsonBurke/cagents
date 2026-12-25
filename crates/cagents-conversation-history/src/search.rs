@@ -10,11 +10,13 @@ use crate::{
     chat,
     conversation_search::{self as wire, Hit, Search},
     model::TerminalId,
+    wire::{Heard, Passage},
 };
 use memchr::memmem;
 use std::path::Path;
 #[cfg(feature = "host")]
 use std::{
+    collections::HashMap,
     path::PathBuf,
     sync::{
         Arc, Mutex,
@@ -92,6 +94,8 @@ pub enum Fit {
     Named,
     /// What was said in it has the query as typed.
     Said,
+    /// One message has every word.
+    Together,
     /// Its title, place and what was said in it have every word.
     Words,
     /// Some word is only its agent, model, account, branch or folder.
@@ -121,8 +125,39 @@ impl Query {
         }
     }
 
+    /// Its words, lowercase.
+    #[cfg(feature = "host")]
+    pub(crate) fn words(&self) -> &[String] {
+        &self.words
+    }
+
+    /// Its words, one space between them.
+    pub fn text(&self) -> &str {
+        &self.whole
+    }
+
+    /// What of it is in `passages` of a conversation's messages.
+    pub fn told<'a>(&self, passages: impl IntoIterator<Item = &'a str>) -> Told {
+        let mut told = Told::default();
+        for passage in passages {
+            let passage = passage.to_lowercase();
+            told.whole |= passage.contains(&self.whole);
+            told.together |= self.words.iter().all(|word| passage.contains(word));
+            for (index, word) in self.words.iter().enumerate().take(64) {
+                told.words |= u64::from(passage.contains(word.as_str())) << index;
+            }
+        }
+        told
+    }
+
     /// How `keys` fit, or `None` when some word is nowhere in them.
     pub fn fit(&self, keys: &Keys) -> Option<Fit> {
+        self.fit_told(keys, Told::default())
+    }
+
+    /// How a conversation fits by its `keys` and by `more` that was said in it
+    /// than they keep.
+    pub fn fit_told(&self, keys: &Keys, more: Told) -> Option<Fit> {
         if self.words.is_empty() {
             return Some(Fit::Title);
         }
@@ -136,17 +171,24 @@ impl Query {
             return Some(Fit::Named);
         }
         let has = |key: &str, text: &str| memmem::find(key.as_bytes(), text.as_bytes()).is_some();
-        if has(&keys.said, &self.whole) {
+        if more.whole || has(&keys.said, &self.whole) {
             return Some(Fit::Said);
         }
-        let told = |word: &String| keys.name(word) || has(&keys.said, word);
-        if self.words.iter().all(told) {
+        let together = |message: &str| self.words.iter().all(|word| has(message, word));
+        if more.together || keys.said.lines().any(together) {
+            return Some(Fit::Together);
+        }
+        let told = |(index, word): (usize, &String)| {
+            keys.name(word) || has(&keys.said, word) || more.has(index)
+        };
+        if self.words.iter().enumerate().all(told) {
             return Some(Fit::Words);
         }
         if self
             .words
             .iter()
-            .all(|word| told(word) || has(&keys.facts, word))
+            .enumerate()
+            .all(|word| told(word) || has(&keys.facts, word.1))
         {
             return Some(Fit::Facts);
         }
@@ -170,6 +212,18 @@ impl Query {
         shown: &[&str],
         lead: usize,
     ) -> Option<String> {
+        self.passage_of(keys, said, shown, lead)
+            .map(|(_, passage)| passage)
+    }
+
+    /// A [`Self::passage`], and which of the messages in `said` it is from.
+    pub fn passage_of(
+        &self,
+        keys: &Keys,
+        said: &[&str],
+        shown: &[&str],
+        lead: usize,
+    ) -> Option<(usize, String)> {
         let mut lacking = self.words.iter().filter(|word| !keys.name(word)).peekable();
         lacking.peek()?;
         let shown: Vec<_> = shown
@@ -180,8 +234,47 @@ impl Query {
         if seen(&self.whole) {
             return None;
         }
-        let find = |text: &String| said.iter().find_map(|said| around(said, text, lead));
+        let find = |text: &String| {
+            let mut said = said.iter().enumerate();
+            said.find_map(|(index, said)| Some((index, around(said, text, lead)?)))
+        };
         find(&self.whole).or_else(|| lacking.filter(|word| !seen(word)).find_map(find))
+    }
+}
+
+/// Leaves out of `found` what has only the letters of the query's word, unless
+/// nothing has the word itself.
+pub fn keep_written<T>(found: &mut Vec<T>, fit: impl Fn(&T) -> Fit) {
+    let loose = |found: &T| fit(found) == Fit::Loose;
+    if !found.iter().all(loose) {
+        found.retain(|found| !loose(found));
+    }
+}
+
+/// What the messages of a conversation have of a query.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Told {
+    /// Which of its words, the first in the lowest bit.
+    pub words: u64,
+    /// Whether one has it as typed.
+    pub whole: bool,
+    /// Whether one has all of its words.
+    pub together: bool,
+}
+
+impl From<&crate::wire::Heard> for Told {
+    fn from(heard: &crate::wire::Heard) -> Self {
+        Self {
+            words: heard.words,
+            whole: heard.whole,
+            together: heard.together,
+        }
+    }
+}
+
+impl Told {
+    fn has(self, word: usize) -> bool {
+        word < 64 && (self.words >> word) & 1 == 1
     }
 }
 
@@ -202,7 +295,7 @@ pub fn said(summary: &Summary) -> impl Iterator<Item = &str> {
 
 /// The line of words around `found`, which is lowercase, in `text`: the first
 /// that starts a word, which is the one a reader sees marked, or the first.
-fn around(text: &str, found: &str, lead: usize) -> Option<String> {
+pub(crate) fn around(text: &str, found: &str, lead: usize) -> Option<String> {
     let line = one_line(text);
     // Lowercasing can change a character's length, so the match is placed by
     // counting characters rather than bytes.
@@ -337,8 +430,17 @@ impl Index {
         }
     }
 
-    fn search(&self, search: &Search) -> wire::Found {
+    /// `heard` is what was said of this search beyond what the listing keeps.
+    fn search(&self, search: &Search, heard: &[Heard]) -> wire::Found {
         let query = Query::new(&search.query);
+        let heard: HashMap<_, _> = heard
+            .iter()
+            .map(|heard| ((heard.provider, heard.conversation.as_str()), heard))
+            .collect();
+        let heard = |found: &Found| {
+            let provider = self.accounts.get(found.seed)?.provider;
+            heard.get(&(provider, found.id())).copied()
+        };
         let mut ranked: Vec<(Fit, &Found, Option<usize>, Keys)> = self
             .found
             .iter()
@@ -361,9 +463,11 @@ impl Index {
                     found.directory(),
                     Some(&found.summary),
                 );
-                Some((query.fit(&keys)?, found, place, keys))
+                let told = heard(found).map(Told::from).unwrap_or_default();
+                Some((query.fit_told(&keys, told)?, found, place, keys))
             })
             .collect();
+        keep_written(&mut ranked, |(fit, ..)| *fit);
         // Newest first among equally good matches. Transcripts are read
         // newest first by file, which a copied history can disagree with.
         ranked.sort_by_key(|(fit, found, ..)| (*fit, std::cmp::Reverse(found.updated_at_unix_ms)));
@@ -371,7 +475,10 @@ impl Index {
             .iter()
             .skip(search.from)
             .take(search.limit.min(wire::MAX_HITS))
-            .map(|(_, found, place, keys)| self.hit(found, *place, keys, &query))
+            .map(|(_, found, place, keys)| {
+                let passages = heard(found).map_or(&[][..], |heard| heard.passages.as_slice());
+                self.hit(found, *place, keys, &query, passages)
+            })
             .collect();
         wire::Found {
             hits,
@@ -380,10 +487,19 @@ impl Index {
         }
     }
 
-    fn hit(&self, found: &Found, place: Option<usize>, keys: &Keys, query: &Query) -> Hit {
+    fn hit(
+        &self,
+        found: &Found,
+        place: Option<usize>,
+        keys: &Keys,
+        query: &Query,
+        heard: &[Passage],
+    ) -> Hit {
         let account = &self.accounts[found.seed];
         let summary = &found.summary;
-        let said: Vec<_> = said(summary).collect();
+        let said: Vec<_> = said(summary)
+            .chain(heard.iter().map(|passage| passage.text.as_str()))
+            .collect();
         Hit {
             provider: account.provider,
             account: account.id(),
@@ -488,6 +604,13 @@ pub(crate) fn installation(search: Search, store: Option<PathBuf>) -> Result<wir
         index: Mutex::new(None),
         expiring: AtomicBool::new(false),
     };
+    // What was said is searched as far as it was read: a client takes
+    // `reading` to mean the listing, and waits for that.
+    let heard = match &search.exact {
+        Some(_) => Vec::new(),
+        None => crate::messages::installation(&search.query, store.as_deref())
+            .map_or_else(|_| Vec::new(), |messages| messages.heard),
+    };
     let mut index = KEPT
         .index
         .lock()
@@ -521,7 +644,7 @@ pub(crate) fn installation(search: Search, store: Option<PathBuf>) -> Result<wir
     index.used = now;
     KEPT.expire(IDLE);
     index.read_on(now + READING);
-    Ok(index.search(&search))
+    Ok(index.search(&search, &heard))
 }
 
 #[cfg(all(test, feature = "host"))]
@@ -552,6 +675,7 @@ mod tests {
             keys("Fix preinvoice rounding", "shop", ""),
             keys("Rounding of an invoice", "shop", ""),
             keys("Tidy up", "shop", "why is invoice rounding off"),
+            keys("Tidy up", "shop", "rounding of an invoice"),
             // One message ends as the next begins.
             keys("Tidy up", "shop", "check the invoice\nrounding is off"),
             Keys::new(
@@ -572,6 +696,7 @@ mod tests {
                 Fit::InTitle,
                 Fit::Named,
                 Fit::Said,
+                Fit::Together,
                 Fit::Words,
                 Fit::Facts
             ]
@@ -582,6 +707,51 @@ mod tests {
             Query::new("  ").fit(&keys("Anything", "", "")),
             Some(Fit::Title)
         );
+    }
+
+    /// The keys hold the start of what was asked and the last reply; a daemon
+    /// that keeps every message knows of the rest.
+    #[test]
+    fn what_was_said_beyond_the_keys_counts_as_said() {
+        let query = Query::new("invoice rounding");
+        let titled = keys("Invoice list", "shop", "tidy the list");
+        let told = |words, together, whole| {
+            let more = Told {
+                words,
+                whole,
+                together,
+            };
+            query.fit_told(&titled, more)
+        };
+        assert_eq!(told(0, false, false), None);
+        assert_eq!(told(0b01, false, false), None, "the title has that word");
+        assert_eq!(told(0b10, false, false), Some(Fit::Words));
+        assert_eq!(told(0b11, false, false), Some(Fit::Words));
+        assert_eq!(told(0b11, true, false), Some(Fit::Together));
+        assert_eq!(told(0b11, true, true), Some(Fit::Said));
+        // The title still says more.
+        let named = keys("Invoice rounding", "", "");
+        let all = Told {
+            words: 0b11,
+            whole: true,
+            together: true,
+        };
+        assert_eq!(query.fit_told(&named, all), Some(Fit::Title));
+
+        // What an answer to a shorter query told answers a longer one.
+        let longer = Query::new("Invoice rounding off");
+        assert_eq!(
+            longer.told(["the invoice\u{2026}", "ROUNDING offers"]),
+            Told {
+                words: 0b111,
+                whole: false,
+                together: false,
+            }
+        );
+        assert!(query.told(["an Invoice rounding"]).whole);
+        let apart = query.told(["rounding an invoice"]);
+        assert!(apart.together && !apart.whole);
+        assert_eq!(query.told([]), Told::default());
     }
 
     /// The letters of several words are in most long titles.
@@ -756,7 +926,7 @@ mod tests {
             limit: 10,
             ..Default::default()
         };
-        let found = index.search(&search("invoice", false));
+        let found = index.search(&search("invoice", false), &[]);
         let mut hits: Vec<_> = found
             .hits
             .iter()
@@ -766,7 +936,15 @@ mod tests {
         assert_eq!(hits, [ids[2], ids[0]]);
         assert_eq!(found.matched, 2);
 
-        let placed = index.search(&search("", true));
+        // "Rename the invoice module" has the letters of "rele" in order.
+        let written = index.search(&search("rele", false), &[]);
+        assert_eq!(written.matched, 1);
+        assert_eq!(written.hits[0].conversation, ids[1]);
+        let loose = index.search(&search("rnme", false), &[]);
+        assert_eq!(loose.matched, 1);
+        assert_eq!(loose.hits[0].conversation, ids[2]);
+
+        let placed = index.search(&search("", true), &[]);
         assert_eq!(placed.matched, 2);
         let linked = placed
             .hits
@@ -778,12 +956,13 @@ mod tests {
         // Leaving the inner project out doesn't make its conversations the
         // outer one's, while a directory that is both is still searched.
         let outer = |elsewhere: PathBuf, exact: Option<&str>| {
-            let found = index.search(&Search {
+            let outer = Search {
                 places: places[..1].to_vec(),
                 elsewhere: vec![elsewhere],
                 exact: exact.map(|exact| (id.clone(), exact.into())),
                 ..search("", true)
-            });
+            };
+            let found = index.search(&outer, &[]);
             assert_eq!(found.matched, found.hits.len());
             found
                 .hits
@@ -795,12 +974,33 @@ mod tests {
         assert!(outer(project.join("linked"), Some(ids[1])).is_empty());
         assert_eq!(outer(project.clone(), None).len(), 2);
 
-        let exact = index.search(&Search {
+        let exact = Search {
             exact: Some((id.clone(), ids[2].into())),
             ..search("", false)
-        });
+        };
+        let exact = index.search(&exact, &[]);
         assert_eq!(exact.hits.len(), 1);
         assert!(exact.hits[0].directory_gone);
         assert_eq!(exact.hits[0].account, id);
+
+        // Said in the middle, where the listing keeps nothing of it.
+        let heard = [Heard {
+            provider: Provider::Claude,
+            conversation: ids[1].into(),
+            words: 0b1,
+            whole: true,
+            together: true,
+            passages: vec![Passage {
+                by_reader: false,
+                text: "It is the marmalade clause".into(),
+            }],
+        }];
+        let found = index.search(&search("marmalade", true), &heard);
+        assert_eq!(found.matched, 1);
+        assert_eq!(found.hits[0].conversation, ids[1]);
+        assert_eq!(
+            found.hits[0].passage.as_deref(),
+            Some("It is the marmalade clause")
+        );
     }
 }

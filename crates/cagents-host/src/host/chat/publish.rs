@@ -370,7 +370,10 @@ pub(super) fn start_publishing(
             if fresh.is_some()
                 || restart.provider != session.launch.provider
                 || restart.session_id.as_deref() != Some(id.as_str())
-                || restart.terminal_recipe().as_ref() != Some(&recipe)
+                || (restart.terminal_recipe().as_ref() != Some(&recipe)
+                    // Its terminal leaves the thread its own permissions.
+                    && !(restart.provider == Provider::Codex
+                        && restart.resumes_in_terminal(&recipe)))
             {
                 return Err(error(
                     "Restored source differs from its exact confirmed restart recipe",
@@ -601,7 +604,7 @@ pub(super) fn start_publishing(
         && restart_launch.is_none()
         && !saved_history_only
         && session.launch.session_id.is_none()
-        && let Some(login_path) = crate::account::probe::shell_search_path()
+        && let Some(login_path) = crate::account::probe::current_search_path()
         && let Some(path) = combined_login_search_path(&process_launch.recipe, &login_path)
     {
         process_launch
@@ -824,7 +827,9 @@ pub(super) fn start_publishing(
             .map(|(_, opened)| opened.directory.as_ref()),
     )?;
     let mut initial = adapter.initialize_for_start().map_err(setup_error)?;
-    initial.events.extend(untrusted.map(chat::Event::Item));
+    initial
+        .events
+        .extend(untrusted.clone().map(chat::Event::Item));
     let store = chat::runtime::preflight_for_start(&spec, &mut initial).map_err(setup_error)?;
     if terminate_source && source.is_none() {
         return Err(error("Source termination requires an exact host proof"));
@@ -1319,13 +1324,15 @@ pub(super) fn start_publishing(
                 &session.launch.recipe,
             );
         let handle = if remote {
-            // The helper creates and owns the sole live reducer and Store.
+            // The helper creates and owns the sole live reducer and Store, so
+            // it is told of the row that only `initial` here has.
             drop((adapter, initial, store));
             Handle::start_remote_owned(
                 spec,
                 session.clone(),
                 prepared_identity,
                 recovery_environment,
+                untrusted,
                 notify,
             )
         } else {
@@ -1349,11 +1356,14 @@ pub(super) fn start_publishing(
                 .unwrap_or_else(|| retryable_unavailable(message))
         })?;
         if let Some(reconnect) = reconnect {
+            let patience = reconnect.patience;
+            #[cfg(test)]
+            let patience = codex_reconnect::confirming(patience);
             let confirmed = confirm_saved_conversation(
                 &handle,
                 reconnect.thread(),
                 true,
-                Instant::now() + crate::upgrade::handoff::CODEX_RECONNECT_CONFIRMATION,
+                Instant::now() + patience,
                 || {
                     crate::daemon::termination_requested()
                         || host
@@ -1384,7 +1394,7 @@ pub(super) fn start_publishing(
                 &handle,
                 session.launch.session_id.as_deref().expect("named source"),
                 true,
-                Instant::now() + Duration::from_secs(15),
+                Instant::now() + OPENING_SAVED,
                 || {
                     crate::daemon::termination_requested()
                         || host

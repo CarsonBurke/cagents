@@ -504,6 +504,94 @@ fn only_selecting_text_catalogs_the_transcript() {
     ));
 }
 
+/// What is selected in a transcript of two lines, `selected` at first, after
+/// its menu is opened at each of `points` in turn.
+fn menu_opened_at<const N: usize>(
+    selected: Option<Range<usize>>,
+    points: [(f32, f32); N],
+) -> [Option<&'static str>; N] {
+    let renderer = crate::app::tests::headless_renderer();
+    let target = Target {
+        card: CardId::new(),
+        generation: 0,
+    };
+    let text = "the first of them\nand the second";
+    let identity = logical_identity("quoted", &[0]);
+    let at = |byte| Endpoint { identity, byte };
+    let bookmark = Rc::new(RefCell::new(Bookmark {
+        anchor: selected.as_ref().map(|range| at(range.start)),
+        end: selected.as_ref().map(|range| at(range.end)),
+        ..Bookmark::default()
+    }));
+    let mut element = transcript_virtualized(
+        scroll::transcript(
+            selectable_prose::logical_text(
+                vec![iced::widget::text::Span::new(text.to_owned())].into(),
+                14.0.into(),
+                iced::Font::MONOSPACE,
+                target,
+                None,
+                selectable_prose::Logical::new(identity, 0),
+            ),
+            target,
+            None,
+            vec![],
+            true,
+            vec![],
+        ),
+        target,
+        None,
+        None,
+        Some(RequestContext {
+            document: find_navigation::State::default().document_epoch(),
+            building: false,
+        }),
+        bookmark.clone(),
+    );
+    let mut tree = Tree::new(&element);
+    let limits = layout::Limits::new(Size::ZERO, Size::new(300.0, 200.0));
+    let node = element
+        .as_widget_mut()
+        .layout(&mut tree, &renderer, &limits);
+    points.map(|(x, y)| {
+        element.as_widget_mut().update(
+            &mut tree,
+            &Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Right)),
+            Layout::new(&node),
+            mouse::Cursor::Available(Point::new(x, y)),
+            &renderer,
+            &mut ClipboardText::default(),
+            &mut Shell::new(&mut Vec::new()),
+            &Rectangle::with_size(Size::new(300.0, 400.0)),
+        );
+        let selected = *bookmark.borrow();
+        selected.range().is_some().then(|| {
+            let (anchor, end) = (selected.anchor.unwrap(), selected.end.unwrap());
+            &text[anchor.byte..end.byte]
+        })
+    })
+}
+
+#[test]
+fn a_menu_is_for_the_selection_it_opens_on_or_else_the_paragraph_there() {
+    let first = Some("the first of them");
+    let beside = (20.0, 150.0);
+    assert_eq!(
+        menu_opened_at(None, [beside, (20.0, 8.0), (60.0, 8.0), beside]),
+        [None, first, first, first]
+    );
+    // On a word selected, past the middle of its last letter, and elsewhere.
+    assert_eq!(
+        menu_opened_at(Some(0..3), [(4.0, 8.0), (23.0, 8.0), (100.0, 8.0)]),
+        [Some("the"), Some("the"), first]
+    );
+    // In the space after a shorter line's last letter.
+    assert_eq!(
+        menu_opened_at(Some(22..32), [(135.0, 26.0)]),
+        [Some("the second")]
+    );
+}
+
 #[test]
 fn a_saved_selection_over_changed_text_is_forgotten_at_layout() {
     let renderer = crate::app::tests::headless_renderer();
@@ -523,7 +611,7 @@ fn a_saved_selection_over_changed_text_is_forgotten_at_layout() {
         end: Some(end),
         anchor_prefix: saved.fingerprint(anchor),
         end_prefix: saved.fingerprint(end),
-        document: None,
+        ..Default::default()
     }));
     // The selection's end now falls inside different words.
     let current = catalog("other words now stand there instead");
@@ -1586,6 +1674,10 @@ fn word_and_paragraph_units_preserve_unicode_and_extend_in_both_directions() {
     let text = "cafe\u{301} naïve\nsecond line\n";
     assert_eq!(&text[Unit::Word.range(text, 2)], "cafe\u{301}");
     assert_eq!(&text[Unit::Paragraph.range(text, 2)], "cafe\u{301} naïve\n");
+    let inside = "cafe\u{301}".len() - 1;
+    for unit in [Unit::Character, Unit::Word, Unit::Paragraph] {
+        assert_eq!(unit.range(text, inside), unit.range(text, inside - 1));
+    }
     assert_eq!(
         &text[Unit::Paragraph.range(text, text.find("second").unwrap())],
         "second line\n"
@@ -1716,6 +1808,77 @@ fn native_link_release_accepts_equal_reparsed_uri_and_refuses_changed_destinatio
                 "equal destination bytes in a reparsed allocation preserve the actual native click and original shared payload"
             );
         }
+    }
+}
+
+/// Ctrl+Shift+click opens a link after an earlier click in the chat, where
+/// Shift+click alone selects up to it (#6548).
+#[test]
+fn a_link_gesture_opens_its_link_after_an_earlier_click() {
+    let renderer = crate::app::tests::headless_renderer();
+    let target = Target {
+        card: CardId::new(),
+        generation: 0,
+    };
+    let limits = layout::Limits::new(Size::ZERO, Size::new(300.0, 100.0));
+    let viewport = Rectangle::with_size(Size::new(300.0, 100.0));
+    for (modifiers, opens) in [
+        (keyboard::Modifiers::SHIFT, false),
+        (
+            keyboard::Modifiers::COMMAND | keyboard::Modifiers::SHIFT,
+            true,
+        ),
+    ] {
+        let mut element = surface(super::super::selectable_prose::text(
+            vec![
+                iced::widget::text::Span::new("before "),
+                iced::widget::text::Span::new("a long link").link(Arc::from("https://example.com")),
+            ]
+            .into(),
+            16.0.into(),
+            iced::Font::default(),
+            target,
+            None,
+        ));
+        let mut tree = Tree::new(&element);
+        let mut node = element
+            .as_widget_mut()
+            .layout(&mut tree, &renderer, &limits);
+        let mut messages = Vec::new();
+        let mut opened = Vec::new();
+        for (at, modifiers) in [
+            (Point::new(4.0, 8.0), keyboard::Modifiers::empty()),
+            (Point::new(90.0, 8.0), modifiers),
+        ] {
+            for event in [
+                Event::Keyboard(keyboard::Event::ModifiersChanged(modifiers)),
+                Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+                Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+            ] {
+                let mut shell = Shell::new(&mut messages);
+                element.as_widget_mut().update(
+                    &mut tree,
+                    &event,
+                    Layout::new(&node),
+                    mouse::Cursor::Available(at),
+                    &renderer,
+                    &mut ClipboardText::default(),
+                    &mut shell,
+                    &viewport,
+                );
+                if shell.is_layout_invalid() {
+                    node = element
+                        .as_widget_mut()
+                        .layout(&mut tree, &renderer, &limits);
+                }
+            }
+            opened.push(messages.iter().any(|message| {
+                matches!(message, Message::ChatUi(Action::OpenSharedDocument(found, _)) if *found == target)
+            }));
+        }
+        assert_eq!(opened, [false, opens], "{modifiers:?}");
+        let state = tree.state.downcast_ref::<State>();
+        assert_eq!(state.anchor == state.end, opens, "{modifiers:?}");
     }
 }
 

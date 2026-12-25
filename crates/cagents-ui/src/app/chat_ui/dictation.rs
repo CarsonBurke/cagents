@@ -186,6 +186,20 @@ impl Runtime {
         matches!(&self.dictation, Some(Pane::Session(session)) if session.send.is_some())
     }
 
+    /// Says that dictation ended because of `problem`, and that the Send
+    /// waiting for its last words, if one was, did not go.
+    fn note_dictation_failed(&mut self, problem: &str, sends: bool) {
+        self.note_attempt(if !sends {
+            problem.to_owned()
+        } else if problem.ends_with(['.', '!', '?']) {
+            format!("{problem} Your message wasn't sent.")
+        } else {
+            format!("{problem}. Your message wasn't sent.")
+        });
+        self.composer_notes.declined = sends;
+        let _ = self.present();
+    }
+
     pub(super) fn cancel_deferred_dictation_send(&mut self) {
         if let Some(Pane::Session(session)) = &mut self.dictation {
             session.send = None;
@@ -544,7 +558,7 @@ impl Runtime {
         self.revision = self.revision.wrapping_add(1);
         self.dismiss_suggestion();
         self.completion.restart(true);
-        self.end_history_walk();
+        self.adopt_recalled_prompt();
     }
 
     /// Follows an edit of the draft other than dictation's own.
@@ -1121,14 +1135,15 @@ impl Cagents {
         shared.pull_request = PullRequestDictation::default();
     }
 
-    fn pull_request_dictation_insert(&mut self, id: SessionId, text: &str) {
+    fn pull_request_dictation_insert(&mut self, id: SessionId, text: &str) -> Task<Message> {
         let Some(dialog) = &mut self.dialogs.pull_request else {
-            return;
+            return Task::none();
         };
         let Some(session) = self.chat_ui.dictation.pull_request.session_mut(id) else {
-            return;
+            return Task::none();
         };
         let _ = insert_dictated_utterance(&mut dialog.body.0, session, text);
+        self.pull_request_edited()
     }
 
     pub(in crate::app) fn pull_request_dictation_control(&self) -> Option<Element<'_, Message>> {
@@ -1452,6 +1467,7 @@ impl Cagents {
     }
 
     fn dictation_discard_target(&mut self, target: DictationTarget) -> Task<Message> {
+        let mut saved = Task::none();
         let id = match target {
             DictationTarget::Chat(chat) => {
                 let Some(runtime) = self.chat_runtime_mut(chat) else {
@@ -1484,6 +1500,7 @@ impl Cagents {
                         },
                     );
                     let _ = attachment_draft::edit(&mut dialog.body.0, text_editor::Edit::Delete);
+                    saved = self.pull_request_edited();
                 }
                 self.chat_ui.dictation.pull_request.pane = None;
                 id
@@ -1492,6 +1509,7 @@ impl Cagents {
         self.dictation_ended(id);
         self.chat_ui.dictation.client.cancel(id);
         Task::batch([
+            saved,
             self.dictation_idle_later(),
             Self::dictation_focus_composer(target),
         ])
@@ -1835,7 +1853,9 @@ impl Cagents {
                         return self.save_snapshot_soon();
                     }
                 }
-                DictationTarget::PullRequestBody => self.pull_request_dictation_insert(id, &text),
+                DictationTarget::PullRequestBody => {
+                    return self.pull_request_dictation_insert(id, &text);
+                }
             },
             Event::Stopped { .. } | Event::Cancelled { .. } | Event::Error { .. } => {
                 let send = self
@@ -1847,7 +1867,14 @@ impl Cagents {
                     *pane = None;
                 }
                 if let Event::Error { kind, message, .. } = &event {
-                    self.dictation_note(target, Some(problem(*kind, message)));
+                    let problem = problem(*kind, message);
+                    if let DictationTarget::Chat(chat) = target {
+                        if let Some(runtime) = self.chat_runtime_mut(chat) {
+                            runtime.note_dictation_failed(&problem, send.is_some());
+                        }
+                    } else {
+                        self.dictation_note(target, Some(problem));
+                    }
                 }
                 self.dictation_ended(id);
                 let idle = self.dictation_idle_later();
@@ -1877,15 +1904,9 @@ impl Cagents {
                     if let Some(runtime) = self.chat_runtime_mut(target)
                         && let Some(session) = runtime.session_mut(id)
                     {
-                        let note = if session.send.is_none() {
-                            problem.to_owned()
-                        } else if problem.ends_with(['.', '!', '?']) {
-                            format!("{problem} Your message wasn't sent.")
-                        } else {
-                            format!("{problem}. Your message wasn't sent.")
-                        };
+                        let sends = session.send.is_some();
                         runtime.dictation = None;
-                        runtime.note_attempt(note);
+                        runtime.note_dictation_failed(problem, sends);
                     }
                 }
                 DictationTarget::PullRequestBody => {
@@ -2639,6 +2660,32 @@ mod tests {
         assert_eq!(draft(&app, card), "");
     }
 
+    /// So does a microphone lost while a send waits for the last words, in the
+    /// chat and wherever the window speaks for one that isn't shown.
+    #[test]
+    fn a_send_that_dictation_failed_says_that_it_did_not_go() {
+        let (mut app, card, target) = dictating("Hello", 5);
+        drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
+        assert!(super::super::tests::chat_runtime(&app, card).send_under_way());
+        assert_eq!(app.refused_send_reason(card), None);
+        hear(
+            &mut app,
+            Event::Error {
+                session: Some(SESSION),
+                kind: ErrorKind::InputLost,
+                message: "gone".to_owned(),
+            },
+        );
+        assert_eq!(draft(&app, card), "Hello");
+        assert!(!super::super::tests::chat_runtime(&app, card).send_under_way());
+        let said =
+            "The microphone was disconnected, so dictation stopped. Your message wasn't sent.";
+        assert_eq!(
+            app.refused_send_reason(card),
+            Some((false, said.to_owned()))
+        );
+    }
+
     /// Enter while dictating into a draft that can't go now says why at
     /// once. The last words still land in the draft, which is kept unsent,
     /// and the reason is still there after them.
@@ -3007,11 +3054,13 @@ mod tests {
             worktree: None,
             base: "main".into(),
             head: "feat/dictate".into(),
+            branch: "feat/dictate".into(),
             title: "Add PR dictation".into(),
             body: crate::app::PullRequestDescription(text_editor::Content::with_text("Summary:")),
             draft: false,
             retry_confirmation: None,
             candidate: None,
+            edited: false,
         });
         // Put the caret at the end of "Summary:".
         let end = last_position(&app.dialogs.pull_request.as_ref().unwrap().body.0);

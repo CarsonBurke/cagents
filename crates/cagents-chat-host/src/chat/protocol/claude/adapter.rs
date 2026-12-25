@@ -18,7 +18,7 @@ impl Adapter for Claude {
             return None;
         }
         let mut line = approval_line(string(asked, "tool_name"), &asked["input"])?;
-        line.whole &= unnamed_path(asked).is_none();
+        line.whole &= unnamed_path(asked).is_none() && self.shell_place.unsaid(asked).is_none();
         Some(line)
     }
 
@@ -95,6 +95,11 @@ impl Adapter for Claude {
     }
     fn control_pending(&self) -> bool {
         !self.controls.is_empty()
+    }
+    fn mode_pending(&self) -> bool {
+        self.controls
+            .values()
+            .any(|request| request["subtype"] == "set_permission_mode")
     }
     fn outcome_deadline(&self) -> Option<Instant> {
         self.deferred_attention

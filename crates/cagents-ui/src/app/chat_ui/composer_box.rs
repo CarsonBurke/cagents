@@ -415,6 +415,9 @@ impl Cagents {
             self.owe_projection(OwedProjection::full());
             return Err(self.update_chrome(chrome_ui::Action::Launch(chrome_ui::NewTab::Thread)));
         };
+        if self.refuse_without_main_checkout(&directory) {
+            return Err(Task::none());
+        }
         let provider = self.preferred_chat_provider();
         let session = match self.new_draft_session(provider, directory) {
             Ok(session) => session,
@@ -516,8 +519,7 @@ impl Cagents {
         };
         if !runtime.is_draft()
             || !runtime.composer_has_draft()
-            || self.chat_ui.routing_sends.contains_key(&runtime.target)
-            || self.chat_ui.capacity_routes.contains_key(&runtime.target)
+            || runtime.send_under_way()
             || self.chat_start_pending(card)
         {
             return None;
@@ -525,13 +527,25 @@ impl Cagents {
         runtime
             .error
             .as_deref()
-            .or_else(|| {
-                runtime
-                    .send_was_declined()
-                    .then(|| runtime.composer_note())
-                    .flatten()
-            })
+            .or_else(|| runtime.declined_send_note())
             .map(str::to_owned)
+    }
+
+    /// Why the message last sent from `card` is still in its composer, and
+    /// whether that kept its chat from starting.
+    pub(in crate::app) fn refused_send_reason(&self, card: CardId) -> Option<(bool, String)> {
+        let Some(CardRuntime::Chat(runtime)) = self.cards.get(&card) else {
+            return None;
+        };
+        let starts = runtime.is_draft();
+        let reason = if let Some(caption) = runtime.attachment_inserts.kept_send_caption() {
+            caption
+        } else if starts {
+            return Some((starts, self.refused_start_reason(card)?));
+        } else {
+            runtime.declined_send_note()?.to_owned()
+        };
+        (!runtime.send_under_way() && !self.chat_start_pending(card)).then_some((starts, reason))
     }
 
     /// The folder a chat about where the person is starts in: the main

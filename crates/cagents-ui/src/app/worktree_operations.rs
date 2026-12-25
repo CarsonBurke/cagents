@@ -8,6 +8,10 @@ use crate::{
     sidebar::{WorktreeOperationPhase, WorktreeOperationRow},
 };
 
+mod device;
+
+pub(super) use device::DeviceCreations;
+
 pub(super) struct ActiveWorktreeOperation {
     project: ProjectId,
     generation: u64,
@@ -29,6 +33,19 @@ pub(super) struct ActiveWorktreeOperation {
     /// What the user typed to start it, when this session started it: a
     /// failure can then be reopened in the dialog instead of retyped.
     draft: Option<WorktreeDraft>,
+    /// The device running it stopped answering. It is followed again once
+    /// the device answers.
+    lost: bool,
+    /// How often in a row it was, without a word in between.
+    losses: u32,
+    /// The device is known to have taken it on.
+    taken_on: bool,
+    /// Another window, or this one before it was reopened, started it on the
+    /// device. That window opens what it makes; this one only shows it.
+    elsewhere: bool,
+    /// The pull request it was for, which changed while the device was lost.
+    /// Whoever asked for it is told so when it is ready.
+    outdated_origin: Option<super::pr_checkout_ui::PrCheckoutOrigin>,
 }
 
 impl ActiveWorktreeOperation {
@@ -37,14 +54,36 @@ impl ActiveWorktreeOperation {
         self.token.as_ref()
     }
 
+    #[cfg(test)]
+    pub(super) fn outdated_origin_for_test(
+        &self,
+    ) -> Option<&super::pr_checkout_ui::PrCheckoutOrigin> {
+        self.outdated_origin.as_ref()
+    }
+
+    /// One a device was lost during goes on there, and is found again without
+    /// the pane.
     pub(super) fn pr_creation_running(&self, card: CardId) -> bool {
-        !self.finished && self.pr_origin().is_some_and(|origin| origin.card == card)
+        !self.finished && !self.lost && self.pr_origin().is_some_and(|origin| origin.card == card)
     }
 
     pub(super) fn pr_origin(&self) -> Option<&super::pr_checkout_ui::PrCheckoutOrigin> {
         self.draft
             .as_ref()
             .and_then(|draft| draft.pr_checkout.as_ref())
+    }
+
+    /// Lets a creation the device was lost during go on without the pull
+    /// request it was for, now closed or, if `changed`, no longer as it was:
+    /// it becomes an ordinary new worktree. Returns whether it does.
+    pub(super) fn outlive_pull_request(&mut self, changed: bool) -> bool {
+        if self.lost {
+            // Trying it again would create it without the pull request's
+            // checks, so the whole draft goes.
+            let origin = self.draft.take().and_then(|draft| draft.pr_checkout);
+            self.outdated_origin = origin.filter(|_| changed);
+        }
+        self.lost
     }
 
     pub(super) fn project(&self) -> ProjectId {
@@ -93,7 +132,9 @@ impl ActiveWorktreeOperation {
         worktrees: &[crate::sidebar::SidebarWorktree],
     ) -> Option<(WorktreeOperationPhase, String)> {
         if !self.finished {
-            let detail = if self.termination_requested {
+            let detail = if self.lost {
+                self.detail.clone()
+            } else if self.termination_requested {
                 "Cancelling".to_owned()
             } else {
                 format!("{} ({}s)", self.detail, self.started.elapsed().as_secs())
@@ -156,9 +197,9 @@ fn elapsed_stream(_: &u8) -> Pin<Box<dyn cosmic::iced::futures::Stream<Item = ()
 }
 fn stage_label(stage: WorktreeProgressStage) -> &'static str {
     match stage {
-        WorktreeProgressStage::Validating => "Validating the request",
-        WorktreeProgressStage::ResolvingBase => "Resolving the base revision",
-        WorktreeProgressStage::RunningGit => "Running git worktree add",
+        WorktreeProgressStage::Validating => "Checking the name",
+        WorktreeProgressStage::ResolvingBase => "Getting the latest commit",
+        WorktreeProgressStage::RunningGit => "Making the copy",
         WorktreeProgressStage::Reconciling => "Checking the result",
         WorktreeProgressStage::Finished => "Recording the outcome",
     }
@@ -173,10 +214,16 @@ fn stage_order(stage: WorktreeProgressStage) -> u8 {
     }
 }
 impl Cagents {
-    pub(super) fn has_active_worktree_operations(&self) -> bool {
+    /// The name of a worktree this process is creating. One on a device goes
+    /// on without it.
+    pub(super) fn running_worktree_creation(&self) -> Option<&str> {
+        if crate::device::is_remote() {
+            return None;
+        }
         self.worktree_operations
             .values()
-            .any(|operation| !operation.finished)
+            .find(|operation| !operation.finished)
+            .map(|operation| operation.label.as_str())
     }
 
     pub(super) fn start_worktree_operation(
@@ -196,17 +243,22 @@ impl Cagents {
             ));
             return Task::none();
         }
-        let Some(session) = self.session.as_ref() else {
+        // A device keeps the journal of what is created there.
+        let store = if crate::device::is_remote() {
+            None
+        } else if let Some(session) = self.session.as_ref() {
+            Some(session.operation_store())
+        } else {
             self.status = Some(TransientNotice::error(
                 Raised::Asked,
                 "This window can't save what it does right now, so no worktree was made. Restart Cagents, then try again.",
             ));
             return Task::none();
         };
-        let store = session.operation_store();
         let issue = draft
             .as_ref()
-            .and_then(|draft| draft.found_issue().cloned());
+            .and_then(|draft| draft.found_issue())
+            .map(crate::worktree_creation::Issue::from);
         let token = CancellationToken::new();
         let (sender, receiver) = async_channel::bounded(8);
         let id = request.operation_id;
@@ -230,21 +282,41 @@ impl Cagents {
                 created_worktree: None,
                 state: None,
                 draft,
+                lost: false,
+                losses: 0,
+                taken_on: false,
+                elsewhere: false,
+                outdated_origin: None,
             },
         );
         self.sync_worktree_operation_rows();
+        let consent = origin.map(|origin| origin.consent);
+        let Some(store) = store else {
+            return device::run(id, generation, Duration::ZERO, move || {
+                crate::worktree_creation::create_on_device(
+                    &request,
+                    consent,
+                    issue,
+                    generation,
+                    &token,
+                    device::reporter(id, generation, sender),
+                )
+            });
+        };
         cosmic::task::future(async move {
             let result = tokio::task::spawn_blocking(move || {
+                // The checkout may run a hook or a filter such as Git LFS.
+                crate::account::probe::ask_shell();
                 let mut report = pull_request_review::checkout::create_with_progress(
                     store.as_ref(),
                     &request,
-                    origin.as_ref().map(|origin| &origin.consent),
+                    consent.as_ref(),
                     generation,
                     &token,
                     &sender,
                 );
                 if let Some(issue) = &issue {
-                    worktree_dialog::link_created(&mut report, issue);
+                    crate::worktree_creation::link(&mut report, issue);
                 }
                 report
             })
@@ -272,6 +344,8 @@ impl Cagents {
             return Task::none();
         }
         operation.stage = Some(event.stage);
+        operation.losses = 0;
+        operation.taken_on = true;
         operation.detail = stage_label(event.stage).into();
         self.sync_worktree_operation_rows();
         Task::none()
@@ -286,6 +360,7 @@ impl Cagents {
             .is_some_and(|operation| operation.finished && operation.created_worktree.is_none())
         {
             self.worktree_operations.remove(&id);
+            self.device_ui.creations.forget(id);
             self.sync_worktree_operation_rows();
         }
         Task::none()
@@ -294,12 +369,17 @@ impl Cagents {
     /// Its row waits for the checkout to list the worktree, which it never
     /// will again.
     pub(super) fn forget_worktree_creation(&mut self, path: &Path) {
-        self.worktree_operations.retain(|_, operation| {
-            !(operation.finished
+        let creations = &mut self.device_ui.creations;
+        self.worktree_operations.retain(|&id, operation| {
+            let forgotten = operation.finished
                 && operation
                     .created_worktree
                     .as_ref()
-                    .is_some_and(|(created, _)| created == path))
+                    .is_some_and(|(created, _)| created == path);
+            if forgotten {
+                creations.forget(id);
+            }
+            !forgotten
         });
         self.sync_worktree_operation_rows();
     }
@@ -314,6 +394,10 @@ impl Cagents {
         if let Some(token) = operation.token.as_ref() {
             token.cancel();
             operation.termination_requested = true;
+        } else if operation.lost {
+            // Passed on once the device answers and it is followed again.
+            operation.termination_requested = true;
+            operation.detail = device::lost_detail(operation.taken_on, true);
         }
         self.sync_worktree_operation_rows();
         Task::none()
@@ -337,11 +421,16 @@ impl Cagents {
             return Task::none();
         }
         operation.finished = true;
+        operation.lost = false;
         operation.completed_elapsed = Some(operation.started.elapsed());
         operation.token = None;
         operation.receiver = None;
         let project_id = operation.project;
-        let origin = operation.pr_origin().cloned();
+        let elsewhere = operation.elsewhere;
+        let origin = operation
+            .outdated_origin
+            .take()
+            .or_else(|| operation.pr_origin().cloned());
         let repository = operation
             .request
             .as_ref()
@@ -370,12 +459,43 @@ impl Cagents {
         };
         self.sync_worktree_operation_rows();
         let close = self.complete_closed_projects();
+        if elsewhere {
+            // Lists it, or shows that nothing was made. The request may have
+            // named another checkout of the project than the listed one.
+            let listed = self
+                .sidebar_model
+                .project(project_id)
+                .map(|project| project.repository.clone())
+                .or(repository);
+            let mut tasks = vec![close];
+            if let Some(repository) = listed {
+                tasks.push(self.repository_load_task(repository, Some(project_id), false));
+            }
+            if let (Some(WorktreeCreationOutcome::Created { worktree, .. }), Some(intent)) =
+                (&outcome, &setup_intent)
+            {
+                tasks.push(self.prepare_worktree_setup_task(
+                    id,
+                    worktree.path.clone(),
+                    intent,
+                    device::SETUP_GRACE,
+                ));
+            }
+            return Task::batch(tasks);
+        }
         if let (Some(repository), Some(WorktreeCreationOutcome::Created { worktree, warnings })) =
             (repository, outcome)
         {
             let setup = setup_intent
                 .as_ref()
-                .map(|intent| self.prepare_worktree_setup_task(worktree.path.clone(), intent))
+                .map(|intent| {
+                    self.prepare_worktree_setup_task(
+                        id,
+                        worktree.path.clone(),
+                        intent,
+                        Duration::ZERO,
+                    )
+                })
                 .unwrap_or_else(Task::none);
             if let Some(origin) = origin {
                 return Task::batch([
@@ -403,6 +523,10 @@ impl Cagents {
         close
     }
     pub(super) fn rehydrate_worktree_operations(&self) -> Task<Message> {
+        // A device's are asked for once it answers.
+        if crate::device::is_remote() {
+            return Task::none();
+        }
         let Some(session) = self.session.as_ref() else {
             return Task::none();
         };
@@ -418,6 +542,18 @@ impl Cagents {
             )
         })
     }
+    /// The listed project a creation asked for at `repository` belongs to: a
+    /// checkout of its own for a pull request reviewed there.
+    fn project_creating_in(&self, repository: &Path) -> Option<ProjectId> {
+        self.sidebar_model
+            .projects
+            .iter()
+            .find(|project| {
+                project.repository == repository
+                    || project.worktrees.iter().any(|row| row.path == repository)
+            })
+            .map(|project| project.id)
+    }
     pub(super) fn restore_worktree_operations(
         &mut self,
         result: Result<Vec<WorktreeOperationReport>, String>,
@@ -431,14 +567,12 @@ impl Cagents {
                     let project = report
                         .request
                         .as_ref()
-                        .and_then(|request| {
-                            self.sidebar_model
-                                .projects
-                                .iter()
-                                .find(|project| project.repository == request.repository)
-                        })
-                        .map(|project| project.id);
+                        .and_then(|request| self.project_creating_in(&request.repository));
                     let Some(project) = project else {
+                        // A device remembers what every window there made.
+                        if crate::device::is_remote() {
+                            continue;
+                        }
                         self.status = Some(TransientNotice::warning(
                             Raised::Background,
                             unowned_operation_notice(&report),
@@ -469,6 +603,11 @@ impl Cagents {
                             detail: report.detail,
                             state: Some(report.state),
                             draft: None,
+                            lost: false,
+                            losses: 0,
+                            taken_on: true,
+                            elsewhere: false,
+                            outdated_origin: None,
                         },
                     );
                 }
@@ -521,7 +660,7 @@ impl Cagents {
                         phase,
                         cancellable: !operation.finished
                             && !operation.termination_requested
-                            && operation.token.is_some(),
+                            && (operation.token.is_some() || operation.lost),
                         reopenable: operation.reopenable_draft().is_some(),
                     })
                 })
@@ -573,11 +712,16 @@ fn unowned_operation_notice(report: &WorktreeOperationReport) -> String {
     let subject = report.request.as_ref().map_or_else(
         || "A worktree for a project no longer in the sidebar".to_owned(),
         |request| {
-            format!(
-                "Worktree {} in {}",
-                request.branch.as_str(),
-                crate::workspace_model::primary_checkout(&request.repository).display()
-            )
+            let repository = request.repository.as_path();
+            let checkout = crate::workspace_model::primary_checkout(repository);
+            // A Git directory kept apart from its checkout, as a submodule's
+            // is, is no folder the person knows, so only its name is said.
+            let place = if checkout == repository {
+                crate::workspace_model::repository_display_name(repository, None)
+            } else {
+                checkout.display().to_string()
+            };
+            format!("Worktree {} in {place}", request.branch.as_str())
         },
     );
     let what = match report.state {
@@ -655,7 +799,18 @@ mod tests {
                     label: "review".into(),
                     state: None,
                     draft: None,
+                    lost: false,
+                    losses: 0,
+                    taken_on: false,
+                    elsewhere: false,
+                    outdated_origin: None,
                 },
+            );
+            assert_eq!(
+                app.window_update_blocker().as_deref(),
+                Some(
+                    "The worktree review is still being made. Wait for it, or cancel it in the sidebar, before updating."
+                )
             );
             let _ = app.cancel_worktree_operation(id);
             let _ = app.cancel_worktree_operation(id);
@@ -724,6 +879,11 @@ mod tests {
             label: path.into(),
             state: Some(WorktreeOperationState::Created),
             draft: None,
+            lost: false,
+            losses: 0,
+            taken_on: false,
+            elsewhere: false,
+            outdated_origin: None,
         };
         let deleted = OperationId::new();
         let other = OperationId::new();
@@ -760,17 +920,16 @@ mod tests {
             signal: None,
             stdout: Vec::new(),
             stderr: b"fatal: unable to access 'https://git.example.invalid/app.git/'\n".to_vec(),
-            message:
-                "Could not refresh refs/remotes/origin/topic; created from its last fetched commit"
-                    .into(),
+            message: "Couldn't fetch origin/topic, so this starts from the copy fetched earlier"
+                .into(),
             started: true,
         };
         let cached = created_worktree_notice(path, std::slice::from_ref(&warning));
         assert_eq!(cached.severity, NoticeSeverity::Warning);
         assert_eq!(
             cached.message,
-            "Created worktree /repo/.worktrees/topic. Could not refresh refs/remotes/origin/topic; \
-             created from its last fetched commit: fatal: unable to access \
+            "Created worktree /repo/.worktrees/topic. Couldn't fetch origin/topic, so this \
+             starts from the copy fetched earlier: fatal: unable to access \
              'https://git.example.invalid/app.git/'"
         );
         assert_eq!(cached.details, None);

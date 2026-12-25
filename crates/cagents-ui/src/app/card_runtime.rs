@@ -14,7 +14,7 @@ use crate::location::SanitizedLocation;
 use crate::model::{CardId, CardKind, ProjectId, WorkspaceDestination};
 use crate::pull_request_review;
 use crate::repository::CancellationToken;
-use crate::repository_widget::RepositoryRuntime;
+use crate::repository_widget::{AskedLines, RepositoryRuntime};
 use crate::sidebar::{self, SidebarAction};
 use crate::ui_controls::Icon;
 use crate::workspace_widget;
@@ -405,6 +405,8 @@ pub(super) struct PullRequestPane {
     /// The pull request that was opened from the candidates, whose list a
     /// step from it then goes through, until the pane leaves it.
     pub(super) from_candidates: Option<u64>,
+    /// Lines of it on their way to the chat of whoever made it.
+    pub(super) asking_about: Vec<AskedLines>,
 }
 
 impl PullRequestPane {
@@ -556,8 +558,8 @@ pub(super) struct CardChrome {
     pub(super) unfocused_name: String,
     pub(super) resize_name: String,
     pub(super) close_name: String,
-    /// Where a pane shown in another project's channel works, as "Works in
-    /// api · main" (#6630); `None` for one working where it is shown.
+    /// Where a pane shown in another project works, as "Works in api ·
+    /// main" (#6630, #6997); `None` for one working where it is shown.
     pub(super) works_in: Option<String>,
 }
 
@@ -624,7 +626,7 @@ impl CardChrome {
         self
     }
 
-    /// Names where the pane works, for one shown in another project's channel:
+    /// Names where the pane works, for one shown in another project:
     /// in its tooltip and both accessible names, which the tab's mark stands
     /// for.
     pub(super) fn with_works_in(mut self, works_in: Option<String>) -> Self {

@@ -1239,6 +1239,9 @@ fn open_projects(host: &SharedHost) -> Result<Vec<ModelProject>, String> {
 /// the person, and are not their work.
 fn live_sessions(host: &SharedHost) -> Vec<board::LiveSession> {
     let live = agent_execution::live_sessions(host);
+    let standings = agent_execution::standings(host)
+        .into_iter()
+        .collect::<HashMap<_, _>>();
     let (reviewers, mut names) = agent_execution::registry(host)
         .and_then(|registry| {
             let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
@@ -1266,6 +1269,7 @@ fn live_sessions(host: &SharedHost) -> Vec<board::LiveSession> {
             title: names.remove(&live.id),
             state: live.state,
             background: live.background,
+            standing: standings.get(&live.id).copied(),
             directory: std::fs::canonicalize(&live.directory).unwrap_or(live.directory),
         })
         .collect()
@@ -2137,6 +2141,7 @@ impl Handle {
         while let Some(job) = self.0.jobs.next() {
             let started = Instant::now();
             let result = super::service::attempt("Work board scan", || {
+                crate::worktree_cleanup::recover(&job.repository);
                 #[cfg(target_os = "linux")]
                 self.0
                     .dead_locks

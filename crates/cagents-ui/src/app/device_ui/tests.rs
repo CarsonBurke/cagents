@@ -734,6 +734,13 @@ fn saved_device_reload_failure_keeps_selection_and_allows_retry() {
     );
 }
 
+/// What the window last reported. An update files its report among the
+/// notices as it ends.
+fn last_notice(app: &Cagents) -> Option<&str> {
+    let entry = app.notices.recent().next()?;
+    Some(entry.notice.message.as_str())
+}
+
 /// A device window's Files lists the device's checkout with its Git
 /// status, keeps it current on the device timer, and opens its rows on
 /// the device rather than on this computer.
@@ -821,6 +828,7 @@ fn a_device_windows_files_lists_the_checkout_and_opens_rows_in_device_panes() {
         remote_heads: Vec::new(),
         operation: None,
         upstream_replaced: 0,
+        upstream_others: None,
         created_base: None,
     };
     let read = source_control_ui::source_control_read(
@@ -843,7 +851,7 @@ fn a_device_windows_files_lists_the_checkout_and_opens_rows_in_device_panes() {
     );
     assert!(
         app.refresh_ui.source_reload.due().is_some(),
-        "with no watcher on the device, shown Files are read again on a timer"
+        "until the device reports changes, shown Files are read again on a timer"
     );
 
     // A file opens in a pane that reads it on the device, at the
@@ -919,7 +927,6 @@ fn a_device_windows_files_lists_the_checkout_and_opens_rows_in_device_panes() {
     settle(&mut app);
 
     // No editor here reaches the device.
-    app.status = None;
     drop(
         app.update(Message::Sidebar(SidebarAction::OpenFileInEditor {
             key: key.clone(),
@@ -928,7 +935,10 @@ fn a_device_windows_files_lists_the_checkout_and_opens_rows_in_device_panes() {
         })),
     );
     assert!(!app.device_ui.open);
-    assert!(app.status.is_some());
+    assert_eq!(
+        last_notice(&app),
+        Some("The selected editor is no longer available.")
+    );
 
     // A folder project on the device is listed through the device too,
     // and a poll that finds it as it was leaves the rows alone.
@@ -1161,8 +1171,9 @@ fn remote_row_navigation_and_metadata_keep_daemon_paths() {
     );
     assert_eq!(*app.sidebar_model.external_editors, [editor]);
     drop(app.update(Message::ProjectUi(project_ui::Action::Finished(Ok(())))));
-    assert!(
-        app.status.is_none(),
+    assert_eq!(
+        last_notice(&app),
+        None,
         "Background local completions must not warn in a device window"
     );
     drop(
@@ -1170,10 +1181,7 @@ fn remote_row_navigation_and_metadata_keep_daemon_paths() {
             "code exited".into(),
         )))),
     );
-    assert_eq!(
-        app.status.take().unwrap().message,
-        "Couldn't open that app."
-    );
+    assert_eq!(last_notice(&app), Some("Couldn't open that app."));
     let root = tempfile::tempdir().unwrap();
     let local_target = root.path().join("unrelated-local");
     std::fs::create_dir(&local_target).unwrap();
@@ -1367,6 +1375,39 @@ fn remote_row_navigation_and_metadata_keep_daemon_paths() {
     ));
     assert!(!links.device_ui.open);
     assert!(links.device_ui.pending.is_none());
+    // A folder linked as a file is opened from its pane.
+    drop(links.open_document_link(Some(chat), "file:///remote/folder"));
+    let folder = links
+        .cards
+        .iter()
+        .find_map(|(card, runtime)| match runtime {
+            CardRuntime::Repository(runtime)
+                if runtime.descriptor.selected_file.as_deref() == Some(Path::new("folder")) =>
+            {
+                Some(*card)
+            }
+            _ => None,
+        })
+        .unwrap();
+    // Whatever the dialog last showed, the folder's files are shown.
+    links.device_ui.panel = Panel::Changes;
+    drop(
+        links.update(Message::Repository(RepositoryAction::OpenInDeviceFiles {
+            card: folder,
+            path: "/remote/folder".into(),
+        })),
+    );
+    assert!(links.device_ui.open);
+    assert_eq!(links.device_ui.path, "/remote/folder");
+    assert_eq!(links.device_ui.panel, Panel::Files);
+    // Searching text there isn't offered, and its shortcut says so.
+    drop(links.search_files());
+    assert!(
+        links
+            .status
+            .as_ref()
+            .is_some_and(|notice| notice.message.contains("can't be searched"))
+    );
 
     let mut navigation = super::super::tests::context_inspector_test_app(false);
     drop(
@@ -1515,7 +1556,7 @@ fn device_checkout_reads_verify_saved_paths_and_fall_back_to_the_key() {
 }
 
 #[test]
-fn picking_a_linked_checkout_does_not_replace_a_known_device_primary() {
+fn picking_a_linked_checkout_does_not_replace_a_known_primary() {
     use crate::device_service::{Navigation, NavigationWorktree};
     let external = Path::new("/device/external");
     let metadata = external.join(".git");
@@ -2350,29 +2391,21 @@ fn remote_sidebar_actions_run_use_their_device_equivalent_or_say_why() {
             })
         );
     }
+    // Creating one asks in this window's dialog and runs on the device; its
+    // row here cancels, edits or retries it.
     for action in [
         command(sidebar::ProjectCommand::NewWorktree),
+        command(sidebar::ProjectCommand::NewWorktreeFromBranch),
         SidebarAction::NewWorktree {
             project_id,
             repository: "/srv/demo/.git".into(),
         },
+        SidebarAction::CancelWorktreeOperation(crate::model::OperationId::new()),
+        SidebarAction::EditWorktreeOperation(crate::model::OperationId::new()),
+        SidebarAction::RetryWorktreeOperation(crate::model::OperationId::new()),
     ] {
-        assert_eq!(
-            sidebar_route(&action),
-            Some(SidebarRoute::DeviceWorktrees {
-                project_id,
-                from: None
-            }),
-            "{action:?}"
-        );
+        assert_eq!(sidebar_route(&action), None, "{action:?}");
     }
-    assert_eq!(
-        sidebar_route(&command(sidebar::ProjectCommand::NewWorktreeFromBranch)),
-        Some(SidebarRoute::DeviceWorktrees {
-            project_id,
-            from: Some(worktree_id)
-        }),
-    );
     // Deletion runs through the local confirmation, by the device's Git.
     for action in [
         command(sidebar::ProjectCommand::Delete),
@@ -2468,33 +2501,6 @@ fn remote_sidebar_actions_run_use_their_device_equivalent_or_say_why() {
         }),
         None
     );
-    let retry = SidebarAction::RetryWorktreeOperation(crate::model::OperationId::new());
-    assert!(
-        matches!(sidebar_route(&retry), Some(SidebarRoute::Unavailable(reason)) if !reason.is_empty())
-    );
-}
-
-#[test]
-fn a_device_window_menu_offers_nothing_its_routing_refuses() {
-    let project_id = ProjectId::new();
-    for worktree_id in [None, Some(crate::model::WorktreeId::new())] {
-        let editors = [sidebar::SidebarEditor {
-            id: "code".into(),
-            name: "VS Code".into(),
-            icon: "code".into(),
-        }];
-        for command in sidebar::device_menu_commands(project_id, worktree_id, "amd", &editors) {
-            let action = SidebarAction::ProjectCommand {
-                project_id,
-                worktree_id,
-                command,
-            };
-            assert!(
-                !matches!(sidebar_route(&action), Some(SidebarRoute::Unavailable(_))),
-                "{action:?} is offered but refused"
-            );
-        }
-    }
 }
 
 /// A device window keeps a pull request pane on screen current as a
@@ -2601,8 +2607,7 @@ fn a_device_windows_pull_request_pane_keeps_current() {
 
 /// A device window's pull request pane, opened or restored, reviews in
 /// place with the device's gh and Git: its file reads reach it, and
-/// Check out says how to check the pull request out on the device
-/// rather than preparing one on this computer.
+/// Check out prepares and opens the worktree on the device.
 #[test]
 fn a_device_window_reviews_pull_requests_in_its_pane() {
     const CHILD: &str = "CAGENTS_TEST_DEVICE_REVIEW";
@@ -2662,26 +2667,65 @@ fn a_device_window_reviews_pull_requests_in_its_pane() {
     let read = Message::Repository(RepositoryAction::BackToFiles { card });
     assert!(matches!(app.hold(read), ControlFlow::Continue(_)));
 
-    app.status = None;
-    let target = pull_request_review::CheckoutTarget::read_only(
-        repository,
-        41,
-        crate::repository::Oid::parse("a".repeat(40)).unwrap(),
-    );
-    drop(app.prepare_pr_checkout(card, project_id, target));
-    assert!(app.status.is_none(), "nothing prepared here");
-    assert!(!app.notices.has(super::super::NoticeKey::PrCheckout(card)));
-    assert!(app.worktree_operations.is_empty());
-    // The pane says how to check it out on the device, as information.
-    let Some(CardRuntime::PullRequests(pane)) = app.cards.get(&card) else {
+    // Checking out asks the device, and says why it can't when it is too old.
+    let mut loaded = pull_request_review::test_support::loaded(Vec::new(), Vec::new());
+    loaded.pull_request = pull_request_review::test_support::pull_request(41);
+    loaded.pull_request.head_repository =
+        Some(crate::github::GitHubHeadRepository { name: "r".into() });
+    loaded.pull_request.head_repository_owner = Some(crate::github::GitHubActor {
+        login: "o".into(),
+        name: None,
+        is_bot: false,
+    });
+    loaded.range.number = 41;
+    let target = pull_request_review::ReviewTarget {
+        pull_request: Arc::new(loaded.pull_request.clone()),
+        ..pull_request_review::test_support::target(41)
+    };
+    let Some(CardRuntime::PullRequests(pane)) = app.cards.get_mut(&card) else {
         panic!("the review stays open");
     };
-    let notice = pane.review.notice_text().unwrap_or_default();
+    drop(
+        pane.review
+            .update(pull_request_review::Action::Open(target)),
+    );
+    let generation = pane.review.selection_generation();
+    drop(pane.review.update(pull_request_review::Action::Loaded {
+        generation,
+        load: 1,
+        result: Ok(Arc::new(loaded)),
+    }));
+    drop(pane.review.take_effects());
+    drop(app.update(Message::PullRequestReview {
+        card,
+        action: pull_request_review::Action::Checkout,
+    }));
+    let preparation = app.preparing_pr_checkouts[&card];
+    assert!(app.notices.has(super::super::NoticeKey::PrCheckout(card)));
+    drop(app.update(Message::PullRequestCheckoutReady {
+        card,
+        preparation,
+        project: project_id,
+        generation,
+        target: Box::new(pull_request_review::CheckoutTarget::read_only(
+            repository.clone(),
+            41,
+            crate::repository::Oid::parse("a".repeat(40)).unwrap(),
+        )),
+        result: Err("review-test runs an older cagents.".into()),
+    }));
+    assert!(!app.notices.has(super::super::NoticeKey::PrCheckout(card)));
+    assert!(app.worktree_operations.is_empty());
+
+    // A checkout the device made since the project was listed opens once a
+    // fresh listing has it.
+    let checkout = repository.join(".worktrees/pr-41");
+    drop(app.open_device_pull_request_checkout(project_id, checkout.clone()));
     assert!(
-        notice.contains("\"gh pr checkout 41\"")
-            && notice.contains("on review-test")
-            && !notice.contains("Could not"),
-        "{notice}"
+        app.device_ui
+            .entering
+            .as_ref()
+            .is_some_and(|entry| entry.path == checkout)
     );
 }
 
@@ -3346,12 +3390,29 @@ fn remote_sidebar_commands_create_channels_and_open_the_matching_device_tool() {
     assert_eq!(app.device_ui.path, linked.display().to_string());
     settle(&mut app);
 
-    // New worktree uses the device's worktree tools at the main checkout.
+    // New worktree asks in the same dialog as on this computer. A device
+    // too old for it offers its own worktree tools, at the main checkout.
+    let outdated = |app: &mut Cagents| {
+        assert!(!app.device_ui.open);
+        let dialog = app.dialogs.worktree.as_ref().unwrap().id;
+        drop(app.update(Message::WorktreeProjectLoaded {
+            dialog,
+            result: Err(crate::device_service::Unanswered::Outdated(
+                "demo runs an older cagents.".into(),
+            )),
+        }));
+        assert!(app.dialogs.worktree.is_none());
+        assert!(app.device_ui.open);
+        assert_eq!(
+            app.device_ui.notice.as_deref(),
+            Some("demo runs an older cagents.")
+        );
+    };
     drop(app.update(Message::Sidebar(SidebarAction::NewWorktree {
         project_id,
         repository: main.join(".git"),
     })));
-    assert!(app.device_ui.open);
+    outdated(&mut app);
     assert_eq!(app.device_ui.panel, Panel::Worktrees);
     assert_eq!(app.device_ui.path, main.display().to_string());
     settle(&mut app);
@@ -3363,6 +3424,7 @@ fn remote_sidebar_commands_create_channels_and_open_the_matching_device_tool() {
         worktree_id: Some(linked_id),
         command: sidebar::ProjectCommand::NewWorktreeFromBranch,
     })));
+    outdated(&mut app);
     app.device_ui.directory = PathBuf::from("/unrelated");
     assert!(app.device_ui.open);
     drop(app.update_device(Action::WorktreeBranch("topic/derived".into())));
@@ -3438,7 +3500,12 @@ fn remote_sidebar_commands_create_channels_and_open_the_matching_device_tool() {
         worktree_id: None,
         command: sidebar::ProjectCommand::NewWorktree,
     })));
-    assert!(app.device_ui.open);
+    // The menu command asks for what the row's own button does.
+    drop(app.update(Message::Sidebar(SidebarAction::NewWorktree {
+        project_id,
+        repository: main.join(".git"),
+    })));
+    outdated(&mut app);
     assert!(app.device_ui.worktree_name.is_empty());
     settle(&mut app);
 
@@ -3482,6 +3549,7 @@ fn remote_sidebar_commands_create_channels_and_open_the_matching_device_tool() {
         command: sidebar::ProjectCommand::NewWorktree,
     })));
     assert_eq!(app.device_ui.panel, Panel::Files);
+    assert!(app.dialogs.worktree.is_none());
     settle(&mut app);
 
     // Before its checkouts load, a project's worktree tools still open in
@@ -3499,6 +3567,7 @@ fn remote_sidebar_commands_create_channels_and_open_the_matching_device_tool() {
         project_id: unloaded,
         repository: "/srv/device-only/other/.git".into(),
     })));
+    outdated(&mut app);
     assert_eq!(app.device_ui.path, "/srv/device-only/other");
     settle(&mut app);
 
@@ -4201,10 +4270,10 @@ fn files_opens_the_saved_file_in_this_computers_app() {
     let id = only(&app);
     drop(app.update(Message::DeviceFileFetched(
         id,
-        Ok(super::file_ui::Fetched {
+        Ok(Box::new(super::file_ui::Fetched {
             copy: "/cache/first".into(),
             save_back: Some(Err(super::file_ui::ReadOnly::Outdated)),
-        }),
+        })),
     )));
     assert_eq!(
         app.device_ui.notice.as_deref(),
@@ -4252,10 +4321,10 @@ fn files_opens_the_saved_file_in_this_computers_app() {
     let copy = test.copy.clone();
     drop(app.update(Message::DeviceFileFetched(
         id,
-        Ok(super::file_ui::Fetched {
+        Ok(Box::new(super::file_ui::Fetched {
             copy: copy.clone(),
             save_back: Some(Ok(test.writable.clone())),
-        }),
+        })),
     )));
     assert_eq!(
         app.device_ui.notice.as_deref(),
@@ -4393,17 +4462,17 @@ fn a_file_files_cannot_show_offers_this_computers_app() {
         let id = *app.external_opens.device_file_opens.keys().next().unwrap();
         drop(app.update(Message::DeviceFileFetched(
             id,
-            Ok(super::file_ui::Fetched {
+            Ok(Box::new(super::file_ui::Fetched {
                 copy: "/cache/report.pdf".into(),
                 save_back: Some(Err(super::file_ui::ReadOnly::NotText)),
-            }),
+            })),
         )));
         // Files can't save it either, so the notice offers no way back.
         assert_eq!(
             app.device_ui.notice.as_deref(),
             Some(
-                "Opened a read-only copy of report.pdf: only text files up to 512 KiB \
-                     save back to the device."
+                "Opened a read-only copy of report.pdf: the device runs an older cagents that \
+                     takes back only text files up to 512 KiB; update it from the device banner."
             )
         );
 
@@ -4457,10 +4526,10 @@ fn a_listed_files_menu_opens_it_in_this_computers_app() {
     let test = super::device_copy::tests::writable("/remote/project", "notes.txt", "notes");
     drop(app.update(Message::DeviceFileFetched(
         id,
-        Ok(super::file_ui::Fetched {
+        Ok(Box::new(super::file_ui::Fetched {
             copy: test.copy.clone(),
             save_back: Some(Ok(test.writable.clone())),
-        }),
+        })),
     )));
     assert_eq!(
         app.device_ui.notice.as_deref(),
@@ -4536,6 +4605,84 @@ fn a_failed_copy_withdraws_its_progress_from_the_window() {
         app.device_ui.notice.as_deref(),
         Some("report.pdf isn't on the device any more.")
     );
+}
+
+/// The process waits for a copy's read of the device, which can take half an
+/// hour for a large file, so closing the pane it was opened from ends that one
+/// and leaving the window ends them all.
+#[test]
+fn a_copy_ends_with_the_pane_that_asked_and_with_the_window() {
+    let mut app = super::super::tests::context_inspector_test_app(false);
+    drop(app.open_utility_card(CardKind::Automations));
+    let first = app.workspace.focused().unwrap();
+    drop(app.open_utility_card(CardKind::Work));
+    let second = app.workspace.focused().unwrap();
+    assert_ne!(first, second);
+    for (path, askers) in [
+        ("/remote/first.mkv", vec![first]),
+        ("/remote/both.mkv", vec![first, second]),
+        ("/remote/second.mkv", vec![second]),
+    ] {
+        for asker in askers {
+            drop(app.open_device_file_in_system(path.into(), Some(asker)));
+        }
+    }
+    let opened = |app: &Cagents, name: &str| {
+        let (id, open) = app
+            .external_opens
+            .device_file_opens
+            .iter()
+            .find(|(_, open)| open.source.path().ends_with(name))
+            .unwrap();
+        (*id, open.fetch.token())
+    };
+    let (closed, closed_read) = opened(&app, "first.mkv");
+    let (_, shared_read) = opened(&app, "both.mkv");
+    let (_, other_read) = opened(&app, "second.mkv");
+    let refresh = app.external_opens.copy_refreshes.token();
+
+    drop(app.update(Message::CloseCard(first)));
+    drop(app.update(Message::CommitClose(first)));
+    assert!(
+        !app.card_state(first)
+            .is_some_and(|state| state.existence.is_open())
+    );
+    assert!(closed_read.is_cancelled());
+    assert!(
+        !app.external_opens.device_file_opens.contains_key(&closed)
+            && !app.notices.has(NoticeKey::DeviceFileOpen(closed)),
+        "nothing says it is still on its way"
+    );
+    assert!(!shared_read.is_cancelled(), "the other pane asked too");
+    assert!(!other_read.is_cancelled() && !refresh.is_cancelled());
+
+    drop(app.close_application(None));
+    assert!(shared_read.is_cancelled() && other_read.is_cancelled());
+    assert!(refresh.is_cancelled());
+}
+
+/// A copy whose pane closes just as it arrives has nobody to open it, so it
+/// doesn't stay in the cache.
+#[tokio::test]
+async fn a_copy_that_arrives_after_its_pane_closed_is_removed() {
+    use cosmic::iced::futures::StreamExt as _;
+    let mut app = super::super::tests::context_inspector_test_app(false);
+    let cache = tempfile::tempdir().unwrap();
+    let folder = cache.path().join("copy");
+    std::fs::create_dir(&folder).unwrap();
+    let copy = folder.join("video.mkv");
+    std::fs::write(&copy, "video").unwrap();
+    let task = app.device_file_fetched(
+        uuid::Uuid::new_v4(),
+        Ok(Box::new(super::file_ui::Fetched {
+            copy,
+            save_back: None,
+        })),
+    );
+    let mut stream = iced::runtime::task::into_stream(task).expect("the copy is removed");
+    while stream.next().await.is_some() {}
+    assert!(!folder.exists());
+    assert!(cache.path().exists());
 }
 
 fn fail_device_save(app: &mut Cagents, message: &str, outcome_unknown: bool) {
@@ -5322,7 +5469,7 @@ impl ListedProject {
             Vec::new(),
             Vec::new(),
         );
-        project.device_primary = Some(main.clone());
+        project.primary = Some(main.clone());
         project.worktrees = vec![SidebarWorktree::from_repository(
             &WorktreeRecord {
                 id: crate::repository::stable_worktree_id(&main),
@@ -5577,10 +5724,7 @@ fn a_created_device_worktree_waits_for_its_own_listing() {
     ));
     assert!(app.device_ui.entering.is_some());
     assert_eq!(app.active_workspace, workspace_before);
-    assert!(!noticed(
-        &app,
-        "The device created the worktree but it is no longer in the checkout list."
-    ));
+    assert!(!noticed(&app, "The device no longer lists this worktree."));
 
     // The project's own listing names the new worktree: it opens.
     let generation = app.repository_load.generations[&project.id];

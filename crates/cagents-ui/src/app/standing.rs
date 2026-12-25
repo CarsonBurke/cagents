@@ -31,16 +31,23 @@ impl Cagents {
                     || known.activity == Some(ActivityState::Unknown)
                     || matches!(runtime, Some(CardRuntime::Chat(runtime))
                         if runtime.latest_snapshot().exited);
-                // One this window has yet to open says nothing either way.
+                // One this window has yet to open says nothing either way, and
+                // one it won't open by itself isn't starting.
                 let opening = !ended
-                    && (self.chat_awaiting_admission(card.id)
-                        || matches!(runtime, None | Some(CardRuntime::Loading)));
+                    && (matches!(runtime, None | Some(CardRuntime::Loading))
+                        || self.chat_awaiting_admission(card.id)
+                            && self.chat_opens_by_itself(card.id));
                 let starting = !lost && (opening || self.chat_start_pending(card.id));
                 let connected = matches!(runtime, Some(CardRuntime::Chat(runtime))
                     if runtime.is_connected_live());
+                // Only a chat on screen has a current snapshot: another's may
+                // tell of a stop that is long over.
+                let stopping = matches!(runtime, Some(CardRuntime::Chat(runtime))
+                    if runtime.is_hydrated_live() && runtime.stopping_turn());
                 (
                     session.launch.provider,
                     Evidence {
+                        stopping,
                         starting,
                         ended,
                         out_of_reach: lost || known.activity.is_none() && !ended && !connected,

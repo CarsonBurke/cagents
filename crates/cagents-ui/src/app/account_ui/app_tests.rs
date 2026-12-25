@@ -5501,6 +5501,7 @@ fn code_home_ready(recovery: BlockedCodeRecovery, key: uuid::Uuid) -> Message {
         provider: Provider::Codex,
         device: true,
         recovery: Some(recovery),
+        left_out: Vec::new(),
         result: Ok((
             key,
             PathBuf::from("/cagents-fixture/accounts/codex").join(key.to_string()),
@@ -5519,6 +5520,7 @@ fn blocked_code_preparation_belongs_to_one_click_and_one_completion() {
             provider: Provider::Codex,
             device: true,
             recovery: Some(recovery),
+            left_out: Vec::new(),
             result: Err("fixture preparation error".into()),
         })
     };
@@ -6015,7 +6017,7 @@ fn sign_ins_left_pending_are_taken_up_only_when_no_window_can_still_run_them() {
     registry.begin(Provider::Codex, young, now - 60_000);
     registry.begin(Provider::Claude, old, now - 2 * RECOVER_AFTER);
     app.account_ui.set_registry(registry);
-    app.recover_logins();
+    let _ = app.recover_logins();
     let keys: Vec<_> = app
         .account_ui
         .logins
@@ -7540,9 +7542,92 @@ fn offstrip_sign_in_transport_failure_answers_cancel_only() {
     }
 }
 
+/// A change made to accounts that have changed on the device since is made
+/// to those it has now, once, and undoes nothing there. One refused for
+/// anything else is not sent again.
+#[test]
+fn a_change_to_a_devices_accounts_is_made_to_those_it_has_now() {
+    use crate::device_service::{Operation, Reply};
+    use std::cell::Cell;
+
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::at(directory.path());
+    let (theirs, mine) = (
+        Account::system(Provider::Codex),
+        Account::system(Provider::Claude),
+    );
+    let seen = store.load().unwrap();
+    let updates = Cell::new(0);
+    let refuses = Cell::new(false);
+    let request = |operation| {
+        let failed = |error: std::io::Error| RequestError::Failed(error.to_string());
+        let now = store.load().map_err(failed)?;
+        match operation {
+            Operation::AccountsRead => {
+                let snapshot = accounts_snapshot(now, BTreeMap::new());
+                Ok(Reply::Accounts(serde_json::to_value(snapshot).unwrap()))
+            }
+            Operation::AccountsUpdate {
+                expected_revision,
+                registry,
+            } => {
+                updates.set(updates.get() + 1);
+                if refuses.get() || expected_revision != now.revision() {
+                    return Err(RequestError::Failed("not saved".into()));
+                }
+                let proposed: Registry = serde_json::from_value(registry).unwrap();
+                let (saved, ()) = store
+                    .update(|registry| *registry = proposed)
+                    .map_err(failed)?;
+                Ok(Reply::AccountRegistry(serde_json::to_value(saved).unwrap()))
+            }
+            _ => unreachable!(),
+        }
+    };
+    let change = |registry: &mut Registry| registry.set_label(&mine, Some("Work".into()));
+
+    store
+        .update(|registry| registry.set_label(&theirs, Some("Home".into())))
+        .unwrap();
+    let saved = actions::save_on_device(seen, change, request).unwrap();
+    assert_eq!(updates.get(), 2);
+    assert_eq!(saved.label(&mine), Some("Work"));
+    assert_eq!(saved.label(&theirs), Some("Home"));
+    assert_eq!(saved, store.load().unwrap());
+
+    refuses.set(true);
+    assert_eq!(
+        actions::save_on_device(saved, change, request).unwrap_err(),
+        RequestError::Failed("not saved".into())
+    );
+    assert_eq!(updates.get(), 3);
+}
+
+fn accounts_snapshot(
+    registry: Registry,
+    installed: BTreeMap<Provider, bool>,
+) -> crate::device_service::AccountSnapshot {
+    crate::device_service::AccountSnapshot {
+        registry,
+        homes: None,
+        system_homes: BTreeMap::new(),
+        entries: BTreeMap::new(),
+        cache_keys: BTreeMap::new(),
+        catalogs: BTreeMap::new(),
+        account_catalogs: BTreeMap::new(),
+        installed,
+        antigravity_bypass_accounts: Default::default(),
+        supports_antigravity_resume_policy: true,
+        new_agents: None,
+        signed_out: Default::default(),
+        turned_off: Default::default(),
+        proven: Default::default(),
+    }
+}
+
 #[test]
 fn device_discovery_updates_cached_presence_before_releasing_manual_usage() {
-    use crate::device_service::{AccountSnapshot, Operation};
+    use crate::device_service::Operation;
 
     let mut app = context_inspector_test_app(false);
     app.refresh_ui.focused = true;
@@ -7569,21 +7654,11 @@ fn device_discovery_updates_cached_presence_before_releasing_manual_usage() {
 
     drop(app.load_device_accounts(Operation::AccountsRefresh));
     let generation = app.account_ui.discovery_generation;
-    let snapshot = |installed| AccountSnapshot {
-        registry: Registry::default(),
-        homes: None,
-        system_homes: BTreeMap::new(),
-        entries: BTreeMap::new(),
-        cache_keys: BTreeMap::new(),
-        catalogs: BTreeMap::new(),
-        account_catalogs: BTreeMap::new(),
-        installed: BTreeMap::from([(provider, installed), (Provider::Claude, true)]),
-        antigravity_bypass_accounts: Default::default(),
-        supports_antigravity_resume_policy: true,
-        new_agents: None,
-        signed_out: Default::default(),
-        turned_off: Default::default(),
-        proven: Default::default(),
+    let snapshot = |installed| {
+        accounts_snapshot(
+            Registry::default(),
+            BTreeMap::from([(provider, installed), (Provider::Claude, true)]),
+        )
     };
     drop(app.update(Message::AccountUi(Action::RemoteLoaded(
         generation.wrapping_sub(1),
@@ -9952,4 +10027,162 @@ fn cancelling_an_existing_home_returns_the_keyboard_to_add_account() {
     keyboard.update(Message::AccountUi(Action::LinkCancel));
     assert!(keyboard.app.account_ui.table.link.is_none());
     assert_eq!(keyboard.focused(), Some(table::add_id()));
+}
+
+/// Pressed again, Install goes to the tab it runs in, which another project's
+/// page can't reach by focusing a pane of its own.
+#[tokio::test]
+async fn pressing_install_again_opens_the_install_wherever_it_is() {
+    use cosmic::iced::futures::StreamExt;
+    let mut app = context_inspector_test_app(false);
+    app.account_ui.installed.insert(Provider::Claude, false);
+    drop(app.update(Message::AccountUi(Action::Install(Provider::Claude))));
+    let install = app.workspace.focused().expect("the install's terminal");
+    let sent: Vec<_> = iced::runtime::task::into_stream(app.install_agent(Provider::Claude))
+        .expect("a second press goes to the tab")
+        .collect()
+        .await;
+    assert!(
+        matches!(
+            sent.as_slice(),
+            [iced::runtime::Action::Output(cosmic::Action::App(Message::Sidebar(
+                SidebarAction::OpenCard { card }
+            )))] if *card == install
+        ),
+        "{} messages",
+        sent.len()
+    );
+}
+
+#[test]
+fn an_account_added_without_a_key_from_the_settings_says_so() {
+    let ready = |provider: Provider, left_out: &[&str]| {
+        let key = uuid::Uuid::from_u128(901);
+        let home = PathBuf::from("/cagents-fixture/accounts/claude").join(key.to_string());
+        Message::AccountUi(Action::HomeReady {
+            provider,
+            device: false,
+            recovery: None,
+            left_out: left_out.iter().map(|name| (*name).to_owned()).collect(),
+            result: Ok((key, home, "/opt/bin/claude".into(), None)),
+        })
+    };
+    let mut app = context_inspector_test_app(false);
+    let _ = app.update(ready(
+        Provider::Claude,
+        &["ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL"],
+    ));
+    assert_eq!(app.account_ui.logins.len(), 1);
+    assert_eq!(
+        notice_messages(&app),
+        [
+            "Your Claude settings were copied without an API key and a gateway address (ANTHROPIC_API_KEY, ANTHROPIC_BASE_URL), so the account uses the sign-in you choose."
+        ]
+    );
+
+    let mut app = context_inspector_test_app(false);
+    let _ = app.update(ready(Provider::Claude, &[]));
+    assert_eq!(app.account_ui.logins.len(), 1);
+    assert!(notice_messages(&app).is_empty());
+
+    let mut app = context_inspector_test_app(false);
+    let _ = app.update(ready(Provider::Codex, &["model_provider"]));
+    assert_eq!(
+        notice_messages(&app),
+        [
+            "This account has its own copy of your Codex configuration without another model provider (model_provider), so it uses the sign-in you choose. Later changes to your config.toml don't reach the copy."
+        ]
+    );
+}
+
+#[test]
+fn a_sign_in_taken_up_again_says_what_its_account_was_made_without() {
+    let mut app = context_inspector_test_app(false);
+    let key = pending_login(&mut app, 15);
+    let _ = app.update(Message::AccountUi(Action::LoginLeftOut {
+        key,
+        left_out: vec!["ANTHROPIC_API_KEY".into()],
+    }));
+    let messages = notice_messages(&app);
+    assert_eq!(messages.len(), 1);
+    assert!(messages[0].contains("without an API key (ANTHROPIC_API_KEY)"));
+
+    // Its terminal came back with the window, so its files are read again,
+    // once.
+    let mut app = context_inspector_test_app(false);
+    let homes = Homes::at("/cagents-fixture/accounts");
+    let home = homes.path(Provider::Claude, key);
+    app.account_ui.homes = Some(homes);
+    let _ = app.update(Message::AccountUi(Action::HomeReady {
+        provider: Provider::Claude,
+        device: false,
+        recovery: None,
+        left_out: Vec::new(),
+        result: Ok((key, home, "/opt/bin/claude".into(), None)),
+    }));
+    app.account_ui.logins.clear();
+    let mut registry = app.account_ui.registry.clone();
+    registry.begin(Provider::Claude, key, now_ms());
+    app.account_ui.set_registry(registry);
+    assert_eq!(app.recover_logins().units(), 1);
+    assert_eq!(app.account_ui.logins.len(), 1);
+    assert!(!app.account_ui.logins[0].recovered);
+    assert_eq!(app.recover_logins().units(), 0);
+
+    // Settled while its files were being read.
+    let mut app = context_inspector_test_app(false);
+    let _ = app.update(Message::AccountUi(Action::LoginLeftOut {
+        key,
+        left_out: vec!["ANTHROPIC_API_KEY".into()],
+    }));
+    assert!(notice_messages(&app).is_empty());
+}
+
+#[test]
+fn a_cancelled_sign_in_says_nothing_of_what_its_account_was_made_without() {
+    let mut app = context_inspector_test_app(false);
+    let original = blocked_codex_login(&mut app);
+    let recovery = prepare_blocked_code(&mut app, original);
+    let _ = app.update(Message::AccountUi(Action::CancelLogin(original)));
+    let before = notice_messages(&app);
+    let key = uuid::Uuid::from_u128(621);
+    let _ = app.update(Message::AccountUi(Action::HomeReady {
+        provider: Provider::Codex,
+        device: true,
+        recovery: Some(recovery),
+        left_out: vec!["model_provider".into()],
+        result: Ok((
+            key,
+            PathBuf::from("/cagents-fixture/accounts/codex").join(key.to_string()),
+            "/tools/codex".into(),
+            None,
+        )),
+    }));
+    let login = app.account_ui.logins.last().unwrap();
+    assert_eq!((login.key, login.phase), (key, LoginPhase::Discarding));
+    assert_eq!(notice_messages(&app), before);
+}
+
+#[test]
+fn settings_that_keep_an_account_from_being_added_are_to_be_corrected_first() {
+    let error = "Codex's config.toml is not valid TOML, so it is refused";
+    let correct = "Correct your config.toml, then add the account again.";
+    let mut app = context_inspector_test_app(false);
+    let _ = app.update(Message::AccountUi(Action::HomeReady {
+        provider: Provider::Codex,
+        device: true,
+        recovery: None,
+        left_out: Vec::new(),
+        result: Err(format!(
+            "Its home could not be created and recorded: {error}"
+        )),
+    }));
+    assert_eq!(notice_messages(&app), [correct]);
+
+    let mut app = context_inspector_test_app(false);
+    let _ = app.update(Message::AccountUi(Action::RemoteHomeReady(
+        Provider::Codex,
+        Err(RequestError::Failed(error.into())),
+    )));
+    assert_eq!(notice_messages(&app), [correct]);
 }

@@ -319,6 +319,14 @@ pub(crate) fn local_handshake(stream: &UnixStream) -> Option<LocalHandshake> {
     (peer.as_pathname()? == local).then_some(LocalHandshake(()))
 }
 
+/// This computer's saved ID, or a new one where none was saved. A file whose
+/// bytes are no ID (cut short by a power loss, for example) cannot give the
+/// old one back: it is kept beside the new ID as `device-id.damaged`, and
+/// computers that saved the old ID refuse this one until they are set up again.
+///
+/// # Errors
+///
+/// Returns an error if the file is unsafe or cannot be read or written.
 #[cfg(feature = "host")]
 #[doc(hidden)]
 pub fn load_or_create(data: &std::path::Path) -> io::Result<DeviceId> {
@@ -344,6 +352,13 @@ pub fn load_or_create(data: &std::path::Path) -> io::Result<DeviceId> {
     match read() {
         Ok(id) => return Ok(id),
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) if error.kind() == io::ErrorKind::InvalidData => {
+            tracing::error!(
+                %error,
+                "this computer's saved device ID is damaged; it gets a new one, and computers that connect to it must be set up again"
+            );
+            fs::rename(&path, data.join("device-id.damaged"))?;
+        }
         Err(error) => return Err(error),
     }
     crate::secure_file::prepare_private_directory(data)?;
@@ -1129,11 +1144,40 @@ pub(super) mod tests {
         let id = load_or_create(data.path()).unwrap();
         assert_eq!(load_or_create(data.path()).unwrap(), id);
         assert_ne!(load_or_create(other.path()).unwrap(), id);
-        fs::write(data.path().join("device-id"), "corrupt").unwrap();
+    }
+
+    #[cfg(feature = "host")]
+    #[test]
+    fn a_damaged_daemon_id_is_kept_aside_and_replaced_once() {
+        let whole = Uuid::new_v4().to_string();
+        for damaged in [
+            &b""[..],
+            &b"corrupt"[..],
+            &[0; 37][..],
+            &whole.as_bytes()[..20],
+        ] {
+            let data = tempfile::tempdir().unwrap();
+            let old = load_or_create(data.path()).unwrap();
+            fs::write(data.path().join("device-id"), damaged).unwrap();
+            let new = load_or_create(data.path()).unwrap();
+            assert_ne!(new, old);
+            assert_eq!(load_or_create(data.path()).unwrap(), new);
+            assert_eq!(
+                fs::read(data.path().join("device-id.damaged")).unwrap(),
+                damaged
+            );
+        }
+    }
+
+    #[cfg(feature = "host")]
+    #[test]
+    fn an_unsafe_daemon_id_file_is_refused_and_left_alone() {
+        let data = tempfile::tempdir().unwrap();
+        let elsewhere = data.path().join("elsewhere");
+        fs::write(&elsewhere, "corrupt").unwrap();
+        std::os::unix::fs::symlink(&elsewhere, data.path().join("device-id")).unwrap();
         assert!(load_or_create(data.path()).is_err());
-        assert_eq!(
-            fs::read_to_string(data.path().join("device-id")).unwrap(),
-            "corrupt"
-        );
+        assert_eq!(fs::read_to_string(&elsewhere).unwrap(), "corrupt");
+        assert!(!data.path().join("device-id.damaged").exists());
     }
 }

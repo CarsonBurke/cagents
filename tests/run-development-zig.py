@@ -83,7 +83,7 @@ class ZigDiscovery(unittest.TestCase):
         self.runner = checkout / "scripts/run-development"
         shutil.copy2(SOURCE, self.runner)
         shutil.copy2(GATE, checkout / "scripts/cargo-gate")
-        for helper in ("cargo-gate-command.py", "build-host", "cargo-lane", "cargo_warnings.py",
+        for helper in ("cargo-gate-command.py", "build-host", "cargo-lane", "cargo_tests.py", "cargo_warnings.py",
                        "cargo_build_layout.py"):
             shutil.copy2(GATE.with_name(helper), checkout / "scripts" / helper)
         (checkout / "mise.toml").write_text('[tools]\nzig = "0.15.2"\n')
@@ -1652,6 +1652,30 @@ exit 1
         self.assertFalse(process_stopped(watcher))
         (self.sessions / "cagents-kept").unlink()
         wait_until(lambda: process_stopped(watcher), "the watcher outlived its session")
+
+    def test_a_launch_through_mise_belongs_to_whoever_ran_mise(self):
+        # In a plain terminal: these tests may themselves run in a session that
+        # a daemon hosts, whose process would be the owner.
+        readlink = self.root / "bin/readlink"
+        readlink.write_text(f"""#!/bin/sh
+target=$({shutil.which("readlink")} "$@") || exit
+case $target in */cagentsd*) exit 1 ;; esac
+printf '%s\\n' "$target"
+""")
+        readlink.chmod(0o755)
+        # Like mise, it waits for the task and ends with it.
+        mise = self.root / "bin/mise"
+        mise.write_text('#!/bin/sh\n"$@"\nexit $?\n')
+        mise.chmod(0o755)
+        shell = ["sh", "-c", '"$@"; exit $?', "sh"]
+        for name, through, owned in (("task", [str(mise)], True), ("task-shell", [str(mise), *shell], True),
+                                     ("nested", [str(mise), *shell, str(mise)], True), ("shell", shell, False)):
+            with self.subTest(name):
+                result = subprocess.run([*through, str(self.runner), "--instance", name, "--keep"], cwd=self.root,
+                                        env=self.env, capture_output=True, text=True, timeout=HANG_GUARD)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                record = (self.sessions / f"cagents-{name}.runtime/cagents-run-development.owner").read_text()
+                (self.assertIn if owned else self.assertNotIn)(f"owner={os.getpid()}\n", record)
 
     def test_watcher_has_stopped_when_its_stat_disappears(self):
         with patch.object(Path, "read_text", side_effect=FileNotFoundError):

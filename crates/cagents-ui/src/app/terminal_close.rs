@@ -882,6 +882,21 @@ impl Cagents {
             || self.chat_close_asked(card)
     }
 
+    /// Whether the person closed `card` here and it only has yet to go. One a
+    /// question is still open about may be kept, and nobody asked for a tidied
+    /// one to go.
+    pub(super) fn closing_as_asked(&self, card: CardId) -> bool {
+        let questioned = self
+            .terminal_close_state
+            .intent
+            .as_ref()
+            .is_some_and(|intent| intent.card == card && intent.shows_dialog() && !intent.pending)
+            || self.chat_close_asked(card);
+        self.pane_close_owned(card)
+            && !questioned
+            && self.terminal_close_state.tidying != Some(card)
+    }
+
     /// The title of the terminal close dialog on screen, if one is.
     #[cfg(test)]
     pub(super) fn terminal_close_dialog_title(&self) -> Option<String> {
@@ -1556,13 +1571,21 @@ impl Cagents {
         }
         let reservation = match self.workspace.pending_close() {
             Some(handoff) if handoff.unmounting == card => Ok(handoff),
-            // An application page such as Settings is a visit: closing it
-            // takes the user back to the pane they came to it from. A window
-            // a page opened gives way to that page.
+            // An application page such as Settings is a visit, and so is a
+            // file, a comparison or a pull request: closing it takes the user
+            // back to the pane they came to it from, not on to a chat they
+            // haven't asked for. A window a page opened gives way to that
+            // page.
             _ => {
                 let back = self
                     .card_state(card)
-                    .is_some_and(|state| state.kind.is_utility())
+                    .is_some_and(|state| {
+                        state.kind.is_utility()
+                            || matches!(
+                                state.kind,
+                                CardKind::Repository(_) | CardKind::PullRequests(_)
+                            )
+                    })
                     .then(|| self.workspace.arrived_from(card))
                     .flatten()
                     .or_else(|| self.page_opener(card));
@@ -1667,6 +1690,14 @@ impl Cagents {
                 return None;
             }
         };
+        let handed_to = handoff
+            .map(|handoff| handoff.target)
+            .filter(|target| !replacing && *target != crate::workspace::FocusTarget::Unchanged);
+        if handed_to.is_some() {
+            // Answered below, where a control chosen since the close began
+            // keeps the keyboard; the strip's own request would take it.
+            self.workspace.take_widget_focus_request();
+        }
         // Read before anything persists the scope, which prunes the
         // closed card from its channel's membership.
         let emptied = if replacing {
@@ -1684,6 +1715,12 @@ impl Cagents {
             (!replacing || kept)
                 && !self.terminal_close_state.proven_gone_cards.remove(&id)
                 && !self.reopen_superseded(id)
+                // Reopened, an install would download and run its script again.
+                && !matches!(
+                    &card.kind,
+                    CardKind::Terminal(session)
+                        if crate::account::install::installs(&session.launch).is_some()
+                )
                 && self.conversation_open_elsewhere(card).is_none()
         }) {
             // A pane closed again holding the same conversation, as one a
@@ -1764,18 +1801,9 @@ impl Cagents {
         } else {
             self.complete_closed_projects()
         };
-        let focus = if !replacing
-            && handoff
-                .is_some_and(|handoff| handoff.target != crate::workspace::FocusTarget::Unchanged)
-        {
-            match self.workspace.focused() {
-                Some(card) => self.focus_pane_keyboard(card),
-                None => iced::widget::operation::focus(widget::Id::new(TOOLBAR_FOCUS_ID))
-                    .map(cosmic::Action::App),
-            }
-        } else {
-            Task::none()
-        };
+        let focus = handed_to.map_or_else(Task::none, |target| {
+            self.focus_pane_keyboard_after_close(target)
+        });
         Some(
             Task::batch([
                 closed,

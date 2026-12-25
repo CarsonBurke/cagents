@@ -43,7 +43,7 @@ directories.workspace = true
 # already in the resolved graph through hashbrown.
 foldhash.workspace = true
 glob.workspace = true
-ignore = "0.4.25"
+ignore.workspace = true
 # Pure-Rust PDF rendering. The editor previews a PDF the same way it previews
 # an SVG, by rasterizing to RGBA off the UI thread, so a document in a
 # worktree opens in place instead of handing the reader to an external viewer.
@@ -65,13 +65,18 @@ libc.workspace = true
 # Pinned to the version `async-lsp` 0.2.4 depends on so protocol types unify.
 lsp-types = "0.95"
 notify.workspace = true
+# Named for its default features alone, which the transcript's math fonts turn
+# on. With them, and `wayland-client`'s below, every UI command compiles the
+# same Iced, libcosmic and kit; `check:isolation` compares the commands.
+phf.workspace = true
 pulldown-cmark.workspace = true
 # Draws the code a phone scans to pair. Without default features it has no
 # dependencies; only the UI resolves it.
 qrcode = { version = "0.15", default-features = false, features = ["std"] }
 mermaid-rs-renderer = { version = "0.3.1", default-features = false }
 resvg = { version = "0.45.1", default-features = false, features = ["text"] }
-roxmltree = "0.20"
+# 0.21.2 stopped recursing into each element, which overflowed the stack.
+roxmltree = "0.21.3"
 jiff.workspace = true
 serde = { workspace = true, features = ["derive", "rc"] }
 serde_json.workspace = true
@@ -93,6 +98,13 @@ libcosmic = { workspace = true, features = ["wayland", "x11"] }
 ashpd = { workspace = true, features = ["tokio", "wayland", "open_uri", "settings", "trash"] }
 # Reads the command line of a desktop entry; already in the lockfile through cc.
 shlex = "2.0.1"
+# Named for what the application turns on, as `phf` is.
+wayland-client = { workspace = true, features = ["system"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# Moves a file or folder to the Trash; winit already links these versions.
+objc2 = "0.6.4"
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSError", "NSFileManager", "NSString", "NSURL"] }
 
 [dev-dependencies]
 cagents-source-control = { path = "../cagents-source-control", features = ["ui"] }

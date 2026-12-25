@@ -260,7 +260,7 @@ fn conflict_markers_found_after_a_push_are_reported_and_not_asked_about() {
     let error = source_control(&app).error.as_ref().expect("it is reported");
     assert_eq!(
         error.cause,
-        "conflicted still has conflict markers. Stage it again to mark it resolved."
+        "conflicted still has conflict markers. Stage it in the Changes panel to mark it resolved."
     );
 
     click(&mut app, &key, "conflicted", true);

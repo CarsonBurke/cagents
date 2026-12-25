@@ -28,7 +28,10 @@ Pane membership has two writers:
   window's store (`SessionRuntime::initialize_window`), then saves
   independently. A reused slot restores the old copy, never a fresh one.
   Text typed outside chats and not sent (`unsent_text`) stays out of the
-  copy, and a stale device window's store that holds any is kept.
+  copy, and a stale device window's store that holds any is kept. Messages
+  waiting in a chat for its next turn or an update (`chat_update_held`,
+  `chat_reader_held`) stay out too, so only the window they were written in
+  sends them.
 
 The window's `cards` table carries the same descriptor the daemon's pane
 carries (`shared_kind` strips only browser scroll and the repository project),
@@ -105,6 +108,7 @@ pane JSON, in `pending_chat_admissions`, and in `.final` receipts.
 | Feedback on candidates, what was typed for saved commands and commit messages, until sent (`unsent_text`) | window | no | window store |
 | Filed candidates, and what the person did with the Work board's items: comments, last look | daemon | yes | `candidates.sqlite3` |
 | What every conversation used: counts by quarter of an hour, model, directory and account | daemon | yes | `usage.sqlite3` |
+| What was said in every conversation the providers keep, for searching | daemon | yes | `messages.sqlite3`, in the cache directory |
 | Which chats are at work, what stopped ones left unfinished, whose last turn failed, and which of those the person marked as done | daemon | yes | `chats.sqlite3` |
 | What each agent was last asked and how it last ended, a line each, with the times, until the chat is ended or 180 days pass | daemon | yes | `chats.sqlite3` |
 | Active channel/worktree, focused pane, per-worktree focus | window | no | window store |
@@ -134,6 +138,29 @@ Rules:
   an index.
 - `card_scopes` (which worktree a pane is filed under) is shared state today
   stored per window; it becomes the pane's `filing` column.
+
+## What was said
+
+`messages.sqlite3`, in the cache directory, holds the text of every message in
+the transcripts Resume lists, and which conversation it is from. Tool calls,
+tool output, thinking and subagents' messages are left out, which leaves about
+a hundredth of the transcripts.
+
+- It is a cache. A file of another version, or a damaged one, is made again
+  from the transcripts.
+- What was said in a deleted transcript is wiped from the file at the next look.
+  One only counts as deleted while the nearest folder left of its path is on the
+  file system it was on, so a disk that isn't mounted loses nothing.
+- The daemon's `cagents-messages` thread is its only writer. It runs only once
+  a window asks (`Request::Messages`), at idle priority, the latest
+  conversations first, in steps of about 16 MiB, and ends when nothing is left
+  to read. The place reached is saved with the messages before it, so later
+  reads take only what was added. A transcript that was replaced, or written to
+  without growing, is read again from its start.
+- A search looks through every message rather than keeping an index of words,
+  so any part of a word is found, as in the rest of the picker. It answers
+  with what has been read so far, and says how far that is. One search runs at a
+  time, for at most five seconds, and says when that wasn't enough.
 
 ## What conversations used
 
@@ -534,6 +561,44 @@ subject to the same retention limits after a downgrade. Each window converts
 claims from intermediate builds when it opens its store. Startup pruning also
 attempts to convert claims in other windows' stores.
 
+## Attached images
+
+Owned image assets persist separately from disposable preview caches. The
+physical-device store is bounded to 4096 images and 2 GiB; accepted images and
+persisted drafts are not silently removed to admit new images. Preview memory
+and provider-specific input limits still apply.
+
+Inspect the receipts of these images from the user's CLI on the device holding
+them. These commands work without a daemon and reject hosted-agent or
+remote-device authority:
+
+```sh
+cagents chat image-assets list
+cagents --json chat image-assets list
+cagents chat image-assets remove UUID --sha256 EXACT_SHA256 --acknowledge-history-loss
+```
+
+Use the exact UUID and SHA-256 shown by `list` to remove one image. Removal is
+explicit and can make that image unavailable in drafts and saved history; it
+does not delete the chat or reuse its image number. A stale digest is
+refused. The inventory prints labels, UUIDs, hashes and byte counts, without
+image bytes, original filenames or private source paths. Omit `--device`, or
+use `--device local`; the command always addresses this physical device.
+Provider history that does not retain verifiable image data cannot reconstruct
+a trusted reference from its label alone.
+
+## Worktree creation
+
+Worktree creation is journaled: a versioned request and an exclusive mutation
+identity are recorded before any directory or Git effects, and progress stays
+visible through validation, base resolution, Git, and reconciliation.
+**Cancel** requests termination once; it does not promise rollback. After a
+restart, journal records are rehydrated without replaying commands, and process
+leases, Git locks, checkout identity, and completion evidence are checked. Only
+a proven **NotCreated** outcome permits a fresh attempt; **OutcomeUnknown**
+requires manual inspection. The Git ownership lock is held through the durable
+Created commit, and a failure to release it is reported rather than hidden.
+
 ## Provider history index
 
 The daemon keeps a persistent index per provider transcript file in its data
@@ -559,7 +624,12 @@ not the whole file. The request and reply shapes do not change.
 ## Retiring closed device windows
 
 A fresh device window has its own saved layout on the computer showing the
-window. Retire a slot only after you have closed it and no longer need its
+window. Opening a window removes the layout of one closed over an hour ago. It
+keeps those of windows that wait to reconnect, that a failed update can still
+open again or that hold text typed outside chats and not sent, and for 30 days
+those that hold unsent chat text.
+
+Retire a slot only after you have closed it and no longer need its
 layout, drafts, or saved pane references. This operation archives the entire
 layout beside the data, outside the saved-window inventory.
 
