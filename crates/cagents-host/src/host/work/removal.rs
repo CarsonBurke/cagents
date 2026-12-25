@@ -43,7 +43,10 @@ pub(super) enum Care<'a> {
     /// agree.
     Unattended {
         allows: &'a dyn Fn() -> Result<(), String>,
-        /// Stops it until its files start to go.
+        /// The last word before its files start to go, which nothing stops
+        /// then.
+        begins: &'a dyn Fn() -> Result<(), String>,
+        /// Stops it until `begins` returned.
         cancellation: &'a CancellationToken,
     },
 }
@@ -133,10 +136,8 @@ impl Handle {
                             error => error.to_string(),
                         })
                 })?;
-                // From here it goes on to the end, so this is the last moment
-                // to stop it.
-                if matches!(care, Care::Unattended { .. }) && cancellation.is_cancelled() {
-                    return Err("the daemon is about to stop".into());
+                if let Care::Unattended { begins, .. } = care {
+                    begins()?;
                 }
                 checked
             },
@@ -294,7 +295,15 @@ impl Handle {
     fn fetch(&self, worktree: &Path) -> Result<(), String> {
         use crate::process::ProcessExecutor;
         let command = branch::git_command(worktree)
-            .args(["fetch", "--all", "--no-tags", "--quiet"])
+            // Maintenance could remove the unfinished record of a worktree that
+            // is made meanwhile.
+            .args([
+                "fetch",
+                "--all",
+                "--no-tags",
+                "--quiet",
+                "--no-auto-maintenance",
+            ])
             .timeout(FETCH_TIMEOUT)
             .output_limits(64 * 1024, 64 * 1024);
         crate::process::SystemProcessExecutor

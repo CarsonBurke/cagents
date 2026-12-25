@@ -347,6 +347,15 @@ fn a_peers_retained_resume_keeps_this_windows_unsent_draft() {
             unreachable!("the stopped chat attached");
         };
         runtime.replace_attachments(vec![Attachment::file(FILE)]);
+        runtime.restore_answers(vec![crate::model::UnsentAnswer {
+            chat: stopped.id,
+            request: "1".into(),
+            field: "report".into(),
+            asked: String::new(),
+            values: vec!["second".into()],
+            typed: None,
+            sent: false,
+        }]);
         let refused = moving.then(|| {
             let target = peer.app.chat_ui.next_target(peer.card);
             peer.app.chat_ui.phases.insert(
@@ -428,6 +437,11 @@ fn a_peers_retained_resume_keeps_this_windows_unsent_draft() {
                 .chat_pane_keeps_draft(peer.card, &ancestor, &resumed),
             proven
         );
+        if proven {
+            let answers = &peer.app.chat_ui.unsent_answers;
+            assert_eq!(answers.len(), 1);
+            assert_eq!(answers[0].chat, resumed.id);
+        }
         let attached = attempt_target(&peer);
         if let Some(refused) = refused {
             assert_ne!(attached, refused, "the chat that goes on is attached");
@@ -465,6 +479,309 @@ fn a_peers_retained_resume_keeps_this_windows_unsent_draft() {
                 vec![]
             }
         );
+    }
+}
+
+fn queued_message(text: &str) -> chat::QueuedMessage {
+    chat::QueuedMessage::new(format!("queued-{text}"), text.into())
+}
+
+/// Attaches the window to a conversation whose provider holds `queued`, with a
+/// draft written, and asks for each of them back as Up does.
+fn taking_back(
+    peer: &mut Peer,
+    queued: &[chat::QueuedMessage],
+) -> (chat::Session, Arc<ClientHandle>) {
+    let mut open = started(&peer.draft);
+    open.launch.session_id = Some(uuid::Uuid::new_v4().to_string());
+    let handle = Arc::new(ClientHandle::fixture(open.clone(), named(&open)));
+    open.proof = handle.proof();
+    drop(project(
+        &mut peer.app,
+        peer.channel,
+        peer.card,
+        CardKind::Chat(open.clone()),
+    ));
+    let target = attempt_target(peer);
+    connect(peer, &handle);
+    super::tests::publish(&mut peer.app, target, &handle, |snapshot| {
+        snapshot.capabilities.queue_remove = true;
+        snapshot.queued_messages = queued.to_vec();
+    });
+    write(&mut peer.app, peer.card, "draft");
+    for _ in queued {
+        drop(
+            peer.app
+                .handle_chat_ui(Action::TakeBackQueued(target, None)),
+        );
+    }
+    let runtime = super::tests::chat_runtime(&peer.app, peer.card);
+    assert!(
+        queued
+            .iter()
+            .all(|message| runtime.is_recalling(&message.id))
+    );
+    (open, handle)
+}
+
+/// What a provider that opened `session` first shows.
+fn named(session: &chat::Session) -> Snapshot {
+    Snapshot {
+        session_id: session.launch.session_id.clone(),
+        ready: true,
+        ..Snapshot::default()
+    }
+}
+
+/// Answers the attachment under way with `handle`.
+fn connect(peer: &mut Peer, handle: &Arc<ClientHandle>) {
+    let target = attempt_target(peer);
+    drop(peer.app.handle_chat_ui(Action::Ready(
+        target,
+        Ready(Arc::new(Mutex::new(Some(Ok(Arc::clone(handle)))))),
+    )));
+}
+
+/// The pane goes on from `previous` in another session, not attached here yet.
+fn goes_on(peer: &mut Peer, previous: &chat::Session) -> chat::Session {
+    let mut successor = previous.clone();
+    successor.id = TerminalId::new();
+    peer.app.workspace_model.views[0]
+        .chat_pane_successions
+        .push(crate::workspace_model::views::ChatPaneSuccession {
+            pane: peer.card,
+            previous: previous.id,
+            current: successor.id,
+        });
+    drop(project(
+        &mut peer.app,
+        peer.channel,
+        peer.card,
+        CardKind::Chat(successor.clone()),
+    ));
+    successor
+}
+
+/// A message on its way back as its chat goes on in another session, an account
+/// change say, comes back there once, and says that the agent may have it where
+/// nothing told. One that the other session still holds stays queued. That one
+/// may itself have ended, which says nothing of a message it never had.
+#[test]
+fn a_message_on_its_way_back_follows_its_chat_to_a_successor() {
+    use super::tests::{chat_runtime, republish};
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Last {
+        /// The connection went before the provider's answer.
+        Unanswered,
+        /// It let go of the message, which nothing here had looked at yet.
+        LetGo,
+        /// It ended with the message in its queue.
+        Ended,
+    }
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Successor {
+        Works,
+        /// It holds the message.
+        Holds,
+        /// It ended with nothing queued, heard before it attaches here.
+        EndedBefore,
+        /// The same, heard after.
+        EndedAfter,
+        /// It ended with the message in its queue.
+        EndedHolding,
+    }
+    let message = queued_message("still waiting");
+    for (last, next, text, doubted) in [
+        (
+            Last::Unanswered,
+            Successor::Works,
+            "still waiting\ndraft",
+            true,
+        ),
+        (Last::Unanswered, Successor::Holds, "draft", false),
+        (
+            Last::Unanswered,
+            Successor::EndedBefore,
+            "still waiting\ndraft",
+            true,
+        ),
+        (
+            Last::Unanswered,
+            Successor::EndedAfter,
+            "still waiting\ndraft",
+            true,
+        ),
+        (
+            Last::Unanswered,
+            Successor::EndedHolding,
+            "still waiting\ndraft",
+            true,
+        ),
+        (Last::LetGo, Successor::Works, "still waiting\ndraft", false),
+        (Last::Ended, Successor::Works, "still waiting\ndraft", true),
+    ] {
+        let case = format!("{last:?} {next:?}");
+        let mut peer = peer();
+        let (open, handle) = taking_back(&mut peer, std::slice::from_ref(&message));
+        match last {
+            Last::Unanswered => {}
+            Last::LetGo => republish(&handle, |snapshot| {
+                snapshot.queued_messages.clear();
+                snapshot.queue_removals.push(chat::QueueRemoval {
+                    id: message.id.clone(),
+                    removed: true,
+                });
+            }),
+            Last::Ended => republish(&handle, |snapshot| snapshot.exited = true),
+        }
+        handle.disconnect_for_test();
+
+        let successor = goes_on(&mut peer, &open);
+        let target = attempt_target(&peer);
+        let mut reopened = named(&successor);
+        if next == Successor::Holds {
+            reopened.queued_messages = vec![message.clone()];
+        }
+        let handle = Arc::new(ClientHandle::fixture(successor.clone(), reopened));
+        let ended = |messages| {
+            let mut source = successor.clone();
+            source.proof = handle.proof();
+            Action::Wake(
+                target,
+                Wake::CompletedQueue {
+                    source: Box::new(source),
+                    messages,
+                    current: true,
+                },
+            )
+        };
+        match next {
+            Successor::EndedBefore => drop(peer.app.handle_chat_ui(ended(Vec::new()))),
+            Successor::EndedHolding => {
+                drop(peer.app.handle_chat_ui(ended(vec![message.clone()])));
+            }
+            _ => {}
+        }
+        connect(&mut peer, &handle);
+        if next == Successor::EndedAfter {
+            drop(peer.app.handle_chat_ui(ended(Vec::new())));
+        }
+        let runtime = chat_runtime(&peer.app, peer.card);
+        assert_eq!(runtime.session.id, successor.id, "{case}");
+        assert_eq!(
+            runtime.complete_exit_queue,
+            !matches!(next, Successor::Works | Successor::Holds),
+            "{case}"
+        );
+        assert_eq!(runtime.composer.text().trim(), text, "{case}");
+        assert_eq!(
+            runtime
+                .restored_waiting
+                .map(|notice| (notice.count, notice.delivery)),
+            doubted.then_some((1, RecoveredDelivery::Uncertain)),
+            "{case}"
+        );
+    }
+}
+
+/// Up asks for the last one first, and they come back in the order they waited.
+#[test]
+fn messages_on_their_way_back_reach_a_successor_in_order() {
+    let mut peer = peer();
+    let queued = ["one", "two"].map(queued_message);
+    let (open, handle) = taking_back(&mut peer, &queued);
+    handle.disconnect_for_test();
+    let successor = goes_on(&mut peer, &open);
+    let shown = named(&successor);
+    connect(
+        &mut peer,
+        &Arc::new(ClientHandle::fixture(successor, shown)),
+    );
+    let runtime = super::tests::chat_runtime(&peer.app, peer.card);
+    assert_eq!(runtime.composer.text().trim(), "one\ntwo\ndraft");
+}
+
+/// The queue a chat ended with settles what was saved of it, but for a message
+/// that was asked back and that it doesn't name.
+#[test]
+fn an_ended_queue_settles_all_but_what_was_asked_back() {
+    let mut peer = peer();
+    let card = peer.card;
+    let mut session = started(&peer.draft);
+    session.proof = ClientHandle::fixture(session.clone(), named(&session)).proof();
+    peer.app.cards.remove(&card);
+    let messages = ["delivered", "asked back", "returned"].map(queued_message);
+    let returned = messages[2].clone();
+    peer.app.chat_ui.waiting.insert(
+        card,
+        SavedQueue {
+            returning: messages[1..].iter().map(|it| it.id.clone()).collect(),
+            messages: messages.to_vec(),
+            stopped: true,
+            ..SavedQueue::default()
+        },
+    );
+    let receipt = CompletedChatQueue::new(session, vec![returned], true).unwrap();
+    drop(
+        peer.app
+            .restore_completed_chat_queues(card, vec![receipt], true),
+    );
+    assert_eq!(
+        peer.app.chat_ui.waiting[&card].messages,
+        [queued_message("asked back")]
+    );
+    assert_eq!(peer.app.chat_ui.drafts[&card].trim(), "returned");
+}
+
+/// The queue goes with the chat to its terminal, a message on its way back
+/// with it, whether or not the provider had let go of it.
+#[test]
+fn a_message_on_its_way_back_waits_while_the_chat_is_a_terminal() {
+    for let_go in [false, true] {
+        let mut peer = peer();
+        let message = queued_message("still waiting");
+        let (open, handle) = taking_back(&mut peer, std::slice::from_ref(&message));
+        if let_go {
+            super::tests::republish(&handle, |snapshot| {
+                snapshot.queued_messages.clear();
+                snapshot.queue_removals.push(chat::QueueRemoval {
+                    id: message.id.clone(),
+                    removed: true,
+                });
+            });
+        }
+        handle.disconnect_for_test();
+        let CardKind::Terminal(mut terminal) = crate::app::tests::terminal_card_state().kind else {
+            unreachable!()
+        };
+        terminal.launch = open
+            .launch
+            .terminal_recipe()
+            .expect("the chat has a terminal");
+        drop(project(
+            &mut peer.app,
+            peer.channel,
+            peer.card,
+            CardKind::Terminal(terminal),
+        ));
+        let mut back = open.clone();
+        back.id = TerminalId::new();
+        back.proof = None;
+        drop(project(
+            &mut peer.app,
+            peer.channel,
+            peer.card,
+            CardKind::Chat(back.clone()),
+        ));
+        let shown = named(&back);
+        connect(&mut peer, &Arc::new(ClientHandle::fixture(back, shown)));
+        let runtime = super::tests::chat_runtime(&peer.app, peer.card);
+        assert_eq!(
+            runtime.composer.text().trim(),
+            "still waiting\ndraft",
+            "let_go={let_go}"
+        );
+        assert_eq!(runtime.restored_waiting.is_some(), !let_go);
     }
 }
 
