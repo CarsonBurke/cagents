@@ -449,14 +449,39 @@ impl Stager<'_> {
     /// if it still is. For a version that is about to take over: it was offered
     /// some time ago.
     pub fn taken_back(&self, tree: &Tree) -> Result<Option<String>> {
+        // Going back to the selected or previous version stays allowed even if
+        // that release was later withdrawn or superseded.
+        let is_selected = self
+            .install
+            .current()
+            .is_ok_and(|current| current.name() == tree.name());
+        let is_previous = self
+            .install
+            .previous()
+            .ok()
+            .flatten()
+            .is_some_and(|previous| previous.name() == tree.name());
+        if is_selected || is_previous {
+            return Ok(None);
+        }
+        let version = tree.version();
+        let withdrawn_reason = |state: &State| {
+            state
+                .withdrawn
+                .iter()
+                .find(|it| it.version == version)
+                .map(|it| format!("cagents {version} was taken back: {}", it.reason))
+        };
+        // Check what is already known on disk before asking the network, so an
+        // offline computer or slow response cannot let a withdrawn version take
+        // over.
+        if let Some(reason) = withdrawn_reason(&self.install.state()) {
+            return Ok(Some(reason));
+        }
         let mut patience = Patience::none();
         let state = self.read_status(&mut patience)?;
-        let version = tree.version();
-        if let Some(it) = state.withdrawn.iter().find(|it| it.version == version) {
-            return Ok(Some(format!(
-                "cagents {version} was taken back: {}",
-                it.reason
-            )));
+        if let Some(reason) = withdrawn_reason(&state) {
+            return Ok(Some(reason));
         }
         let latest = patience.persist(|| self.feed.latest())?;
         Ok(latest
