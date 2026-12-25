@@ -448,3 +448,22 @@ copies or map rebuilds. This guards against
 `accesskit_consumer::tree::State::update` panicking on duplicate child IDs.
 Covered by `a11y::tests` in `vendor/iced-winit/src/a11y.rs`. Remove this
 backport when the pinned dependency guarantees valid AccessKit snapshots.
+
+## Holding and replaying user input while a window stands still
+
+While an application holds input through `iced_runtime::window::hold_input`
+(used when a window stands still during a version hand-over and queues its
+application messages), `input_hold::InputHoldQueue` holds keyboard, pointer,
+touch, input-method, drag-and-drop, file-drop, focus/unfocus and accessibility
+events in arrival order with each event's cursor position (coalescing
+consecutive `CursorMoved` events per window) rather than dispatching them
+against frozen application state, and notifies the registered observer of each
+held event so the application can withdraw the hand-over at once. Non-input
+window lifecycle events (such as close, resize, move and occlusion) still pass
+through. Once `iced_runtime::window::release_input` is called, pending
+application messages settle first and each held event is replayed in order,
+running `update` and rebuilding the view between events that produce messages
+so controlled one-line text inputs keep every keystroke, edit and submission
+rather than overwriting earlier keys with the last one. Covered by
+`input_hold` in `crates/iced-contracts`. Remove this when the pinned dependency
+offers equivalent held-input replay.
