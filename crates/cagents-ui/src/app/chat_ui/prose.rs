@@ -47,13 +47,15 @@ pub(super) fn inks(style: &markdown::Style) -> impl std::hash::Hash + use<> {
 }
 
 /// Everything in `settings` that changes how retained prose rows paint or wrap:
-/// theme inks plus the active prose font family and text/code sizes.
+/// theme inks plus the active prose and interface font families and text/code sizes.
 pub(super) fn appearance(settings: &markdown::Settings) -> impl std::hash::Hash + use<> {
     (
         inks(&settings.style),
         settings.text_size.0.to_bits(),
         settings.code_size.0.to_bits(),
         settings.style.font,
+        design::interface_font(),
+        design::text_body().to_bits(),
     )
 }
 

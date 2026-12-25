@@ -149,7 +149,6 @@ fn release_notes_button<'a>(url: &str) -> Element<'a, Action> {
 
 const MISSING_FONT_WARNING: &str = "Not installed; using system monospace";
 const MISSING_INTERFACE_FONT_WARNING: &str = "Not installed; using system default";
-const MISSING_CHAT_FONT_WARNING: &str = "Not installed; using interface font";
 
 fn installed_all_fonts() -> &'static [String] {
     static FAMILIES: std::sync::LazyLock<Vec<String>> = std::sync::LazyLock::new(|| {
@@ -254,19 +253,13 @@ fn interface_font_setting<'a>(
 
 fn chat_font_setting<'a>(
     family: &'a str,
-    has_interface_override: bool,
     invalid: &'a HashMap<SettingsField, String>,
 ) -> Setting<'a, Action> {
-    let missing = if has_interface_override {
-        MISSING_CHAT_FONT_WARNING
-    } else {
-        MISSING_INTERFACE_FONT_WARNING
-    };
     font_setting_with_families(
         family,
         "Same as the interface",
         "Pick an installed font, or type any family name.",
-        missing,
+        MISSING_INTERFACE_FONT_WARNING,
         "chat markdown prose font family reading chat_font_family",
         SettingsField::ChatFontFamily,
         invalid,
@@ -595,7 +588,10 @@ fn chat_font_size_setting<'a>(
     let label = field.label();
     let interface_size = draft
         .interface_font_size
+        .trim()
         .parse::<f32>()
+        .ok()
+        .filter(|size| size.is_finite())
         .unwrap_or(settings::DEFAULT_INTERFACE_FONT_SIZE);
     let inherited = (interface_size + 1.0).clamp(
         *settings::CHAT_FONT_SIZE_RANGE.start(),
@@ -606,6 +602,8 @@ fn chat_font_size_setting<'a>(
         .chat_font_size
         .trim()
         .parse::<f32>()
+        .ok()
+        .filter(|size| size.is_finite())
         .unwrap_or(inherited);
     let detail = if explicit {
         ""
@@ -1545,11 +1543,7 @@ vec![settings_group("", "", fields),            settings_group(
                 "Text",
                 "",
                 vec![
-                    chat_font_setting(
-                        &draft.chat_font_family,
-                        !draft.interface_font_family.trim().is_empty(),
-                        invalid,
-                    ),
+                    chat_font_setting(&draft.chat_font_family, invalid),
                     chat_font_size_setting(draft, invalid),
                 ],
             );
@@ -5986,7 +5980,7 @@ mod keyboard_table_tests {
             (
                 SettingsField::ChatFontFamily,
                 "Same as the interface",
-                MISSING_CHAT_FONT_WARNING,
+                MISSING_INTERFACE_FONT_WARNING,
             ),
         ] {
             let warned = announced_in(

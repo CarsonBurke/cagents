@@ -704,6 +704,8 @@ mod tests {
     fn the_documentation_names_every_setting() {
         let mut settings = AppSettings {
             dictation_model: Some("model".into()),
+            chat_font_family: Some("family".into()),
+            chat_font_size: Some(14.0),
             editor_font_family: Some("family".into()),
             editor_font_size: Some(14.0),
             ..AppSettings::default()

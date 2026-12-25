@@ -226,6 +226,10 @@ Floating-point ranges include both ends. NaN and infinity are rejected.
 | `focus_follows_mouse` | boolean | `true` | Activates a pane, and puts the keyboard in its message input, terminal or editor, as soon as the pointer crosses into it. Passing over a pane does not mark it read. An open chat menu or picker, dialog or palette suppresses it. `false` activates panes only on click or keyboard navigation |
 | `app_theme` | string | `"system"` | `"system"`, `"dark"`, `"light"`, `"catppuccin_mocha"`, `"catppuccin_latte"`, `"dracula"`, `"nord"`, `"tokyo_night"`, `"gruvbox_dark"`, or `"solarized_light"`. Colors the application. Terminals and syntax colors left on `"auto"` use a named theme's own palette; for `"system"`, `"dark"` and `"light"`, terminals use the Dark or Light preset by tone, and syntax colors a dark palette or the Light preset's |
 | `ui_scale` | float | `1.0` | `0.8` through `1.5`. Multiplies display scaling |
+| `interface_font_family` | string | `""` | Empty for the system default font, or a font family of up to 128 bytes that is not only whitespace. Used for labels, menus, buttons, and inputs |
+| `interface_font_size` | float | `14.0` | `10.0` through `22.0` logical pixels. Base size for labels, headings, and captions |
+| `chat_font_family` | optional string | absent | Follows `interface_font_family` when absent; otherwise a font family of up to 128 bytes for chat messages and Markdown prose |
+| `chat_font_size` | optional float | absent | One logical pixel larger than `interface_font_size` when absent; otherwise `8.0` through `40.0` logical pixels for chat messages and Markdown prose |
 | `terminal_line_height` | float | `1.286` | `1.0` through `2.0`, relative to the font size |
 | `terminal_scroll_speed` | float | `1.0` | `0.25` through `4.0`. Multiplies wheel and trackpad scrolling. Mouse wheel events sent to applications that track the mouse are not scaled |
 | `terminal_scroll_on_input` | boolean | `true` | Typing in a terminal scrolled into its history returns it to the prompt |

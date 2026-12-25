@@ -5489,7 +5489,10 @@ fn interface_and_chat_font_settings_inherit_validate_and_round_trip() {
     assert_eq!(custom.chat_font_family(), "Source Serif 4");
     assert_eq!(custom.chat_font_size(), 18.0);
     let encoded = toml::to_string(&custom).unwrap();
-    let decoded: AppSettings = toml::from_str(&encoded).unwrap().validate().unwrap();
+    let decoded = toml::from_str::<AppSettings>(&encoded)
+        .unwrap()
+        .validate()
+        .unwrap();
     assert_eq!(decoded.interface_font_family, "Inter");
     assert_eq!(decoded.interface_font_size, 15.0);
     assert_eq!(decoded.chat_font_family.as_deref(), Some("Source Serif 4"));
