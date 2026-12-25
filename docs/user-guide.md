@@ -1911,10 +1911,13 @@ project does, and each run uses an account as the automation's other runs would.
 An item's row shows whether it is queued, running, finished, failed or needs you:
 because its run asks something, or was cut off and may have left work half done.
 One marked **Steward and merge** whose run finished without merging its pull
-request says **Finished · not merged**. Once it merges, its work leaves the list,
-and its pull request says **Merged**. Hovering over a finished row shows the
-last thing its agent said when the run ended, and what it had left running in the
-background, which stops when the run's chat closes.
+request says **Finished · not merged**, or **Finished · no pull request** where
+GitHub, read since, shows none. Once it merges, its work leaves the list, and its
+pull request says **Merged**. A run's chat closes when the run ends, which stops
+what its agent had left running in the background. The agent may have been waiting
+for that, so the row says **Finished · background work stopped**. Hovering over a
+row whose run ended shows what was stopped and the last thing its agent said, or
+the reason when the run failed with one.
 A run that waits for your answer doesn't count towards **At once**, so one
 question doesn't hold up the items after it; an automation still has at most 8
 runs open. Answer the question in its chat, or with `cagents agent requests` and

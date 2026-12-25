@@ -3151,6 +3151,43 @@ fn a_row_says_where_its_work_is_in_the_steward_queue() {
     assert!(!row_name(&state).contains("steward"));
 }
 
+/// Work that was to be merged and has no pull request says so once GitHub was
+/// read after its run ended.
+#[test]
+fn a_row_to_be_merged_says_that_github_has_no_pull_request_for_it() {
+    use crate::steward_ui::test_support::entry;
+    use steward::{Mode, Queue, State as Stage};
+    let item = branch("atlas", "a", "First", 1);
+    let mut done = entry(ItemRef::of(&item), Stage::Done);
+    done.mode = Mode::Merge;
+    done.finished_at_unix_ms = Some(NOW);
+    let queue = Arc::new(Queue {
+        entries: vec![done],
+    });
+    let name = |forge: work::Forge| {
+        let mut board = board(&["atlas"], vec![item.clone()]);
+        board.projects[0].forge = forge;
+        let mut state = viewing(board, Vec::new());
+        state.set_steward(Some(Arc::clone(&queue)));
+        row_name(&state)
+    };
+    let synced = |at_unix_ms| work::Forge::Synced {
+        at_unix_ms,
+        error: None,
+    };
+    let known = "Finished · no pull request in the steward queue";
+    let unknown = "Finished in the steward queue";
+    for (forge, said) in [
+        (synced(NOW + 5 * 60_000), known),
+        (synced(NOW), unknown),
+        (work::Forge::Pending, unknown),
+        (work::Forge::NotGitHub, unknown),
+    ] {
+        let name = name(forge);
+        assert!(name.contains(said), "{name}");
+    }
+}
+
 #[test]
 fn a_menu_opened_on_one_of_several_selected_rows_marks_them_all() {
     let items = [
