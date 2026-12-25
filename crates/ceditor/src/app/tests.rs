@@ -175,6 +175,86 @@ fn pr_checkout_confirms_a_pinned_commit_and_keeps_the_original_worktree() {
     assert_eq!(git(&destination, &["rev-parse", "HEAD"]), original);
 }
 
+/// Work committed in a pull request checkout is nothing to report at launch,
+/// but the checkout is no longer the reviewed one to open.
+#[test]
+fn a_recorded_pr_checkout_that_changed_is_silent_until_it_is_opened() {
+    use cagents::{
+        github::GitHubRepoKey,
+        model::{BootId, OperationId},
+        repository::{
+            BaseRevision, CreateWorktreeRequest, Oid, PendingOperationStatus,
+            PrWorktreeCreationConsent, ValidatedBranchName, WorktreeOperationState,
+            test_fixture::settled_setup_creation_fixture,
+        },
+    };
+    let repository = git_fixture();
+    let root = repository.path().canonicalize().unwrap();
+    let destination = root.join(".worktrees/topic");
+    git(
+        &root,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "topic",
+            destination.to_str().unwrap(),
+        ],
+    );
+    // The commit the record names, which the checkout isn't at.
+    let reviewed = "a".repeat(40);
+    let request = CreateWorktreeRequest {
+        repository: root.clone(),
+        managed_root: root.join(".worktrees"),
+        managed_ignore_root: None,
+        destination: destination.clone(),
+        branch: ValidatedBranchName::parse("topic").unwrap(),
+        base: BaseRevision::object_id(reviewed.clone()).unwrap(),
+        track: false,
+        operation_id: OperationId::new(),
+        setup_intent: None,
+        resolution_warnings: Vec::new(),
+        replaces_missing: false,
+    };
+    let consent = PrWorktreeCreationConsent::new(
+        GitHubRepoKey::new("github.com", None, "o", "r").unwrap(),
+        ValidatedBranchName::parse("topic").unwrap(),
+        Oid::parse(reviewed).unwrap(),
+        "origin".into(),
+        false,
+    )
+    .unwrap();
+    let mut row = settled_setup_creation_fixture(&request);
+    row.payload["pr_checkout"] = serde_json::to_value(consent).unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let store = cagents_window_store::StateStore::open(
+        data.path().join("worktree-operations.sqlite3"),
+        BootId::new("recorded-checkout"),
+    )
+    .unwrap();
+    store.begin_operation(&row).unwrap();
+    store
+        .resolve_operation(row.id, PendingOperationStatus::Applied)
+        .unwrap();
+    drop(store);
+
+    let mut app = editor();
+    app.settings_path = data.path().join("settings.toml");
+    let task = app.load_checkout_journal();
+    run_tasks(&mut app, task);
+    assert_eq!(app.notice, None);
+    assert_eq!(
+        app.checkout_history[0].state,
+        WorktreeOperationState::Created
+    );
+    drop(app.update(Message::Checkout(checkout::Action::History)));
+    let task = app.update(Message::Checkout(checkout::Action::OpenRecorded(row.id)));
+    run_tasks(&mut app, task);
+    assert!(app.tabs.is_empty());
+    let notice = app.notice.as_deref().expect("it says why");
+    assert!(notice.contains("no longer matches"), "{notice}");
+}
+
 // Like the shared checkout fixtures, isolate before Git/App state or a
 // native operation lease exists. CLOEXEC does not stop a parallel fork
 // from briefly inheriting that lease before its exec.

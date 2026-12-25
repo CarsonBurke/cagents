@@ -6,7 +6,7 @@ use crate::project_sessions::{
     ProjectSessionOwnership, ProjectSessionScope, shared_project_session_scope,
 };
 use crate::{
-    model::{ChannelId, WorktreeId},
+    model::{ChannelId, OperationId, WorktreeId},
     sidebar::ProjectCommand,
     worktree_cleanup::is_worktree_changed,
     worktree_content::SNAPSHOT_REFS,
@@ -117,6 +117,9 @@ pub struct State {
     deletions: HashMap<WorktreeId, Deletion>,
     held_worktree_deletions: HashMap<WorktreeId, HeldDeletion>,
     pub(super) acknowledged_merged_worktree_notices: BTreeMap<WorktreeId, String>,
+    /// Creations whose notices the person dismissed. A later start still reads
+    /// the unsettled ones from the journal and says nothing about them.
+    pub(super) dismissed_creations: BTreeSet<OperationId>,
     /// What the daemon says deleting each worktree would lose.
     deletion_checks: Checks,
     /// The finished deletions, for the notice that reports them, since the
@@ -854,17 +857,24 @@ impl Cagents {
         {
             changed |= !std::mem::replace(&mut self.device_ui.disk_notice.seen, true);
         }
+        // A device keeps the journal of what is created there, and a window on
+        // it reports none of it again.
+        let journals = !crate::device::is_remote();
         for entry in self
             .notices
             .recent()
             .filter(|entry| entry_id.is_none_or(|id| entry.id == id))
         {
             changed |= self.project_ui.finished.see(entry.notice.key.as_ref());
+            if journals && let Some(NoticeKey::WorktreeCreate(creation)) = entry.notice.key {
+                changed |= self.project_ui.dismissed_creations.insert(creation);
+            }
         }
+        let declined = self.decline_worktree_setups(entry_id);
         if changed && self.session.is_some() && !self.settings_write_blocked {
-            return self.save_settings_task(false);
+            return Task::batch([declined, self.save_settings_task(false)]);
         }
-        Task::none()
+        declined
     }
 
     pub(super) fn selected_project_removal_blocker(&self, project: ProjectId) -> Option<String> {

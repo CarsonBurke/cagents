@@ -1624,6 +1624,7 @@ impl<E: ProcessExecutor> RepositoryService<E> {
 
     /// Rehydrates all journaled rows, including durable terminal results. Only
     /// unresolved well-formed rows are inspected; nothing is ever replayed.
+    /// Open a settled one through [`Self::recorded_worktree_creation`].
     pub fn rehydrate_worktree_operations<S: WorktreeOperationStore>(
         &self,
         store: &S,
@@ -1662,10 +1663,7 @@ impl<E: ProcessExecutor> RepositoryService<E> {
                     &|_| {},
                 ));
             } else {
-                reports.push(self.guard_created_pr_checkout_report(
-                    &journal,
-                    journal.report(operation.created_at_unix_ms),
-                ));
+                reports.push(journal.report(operation.created_at_unix_ms));
             }
         }
         Ok(reports)

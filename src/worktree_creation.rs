@@ -21,7 +21,7 @@ use crate::{
         CancellationToken, CreateWorktreeRequest, ExistingPrCheckoutPlan, Oid,
         PrWorktreeCreationConsent, RepositoryError, RepositoryService, ValidationError,
         VerifiedPrCheckout, WorktreeCreationOutcome, WorktreeInput, WorktreeOperationReport,
-        WorktreeProgressStage, WorktreeRefs,
+        WorktreeOperationState, WorktreeOperationStore, WorktreeProgressStage, WorktreeRefs,
     },
     worktree_setup::{self, SetupPlan, SetupPreparation},
 };
@@ -352,6 +352,41 @@ pub fn prepare_setup(
 ) -> Result<SetupPreparation, String> {
     worktree_setup::prepare(primary, worktree, plan, false, cancel)
         .map_err(|error| error.to_string())
+}
+
+/// Prepares the setup of what the journal in `store` says `operation` created,
+/// and only while `worktree` still is that: a pull request's checkout as it was
+/// reviewed, in the folder the creation made.
+pub fn prepare_recorded_setup(
+    store: &impl WorktreeOperationStore,
+    operation: OperationId,
+    primary: &Path,
+    worktree: &Path,
+    plan: &SetupPlan,
+    cancel: &CancellationToken,
+) -> Result<SetupPreparation, String> {
+    let as_created = || -> Result<(), String> {
+        let report = RepositoryService::system("git")
+            .recorded_worktree_creation(store, operation)
+            .map_err(|error| error.to_string())?
+            .filter(|report| report.folder_stands() != Some(false));
+        match report {
+            None => Err("The worktree was deleted since.".into()),
+            Some(report) if report.state != WorktreeOperationState::Created => Err(report.detail),
+            Some(WorktreeOperationReport {
+                outcome: Some(WorktreeCreationOutcome::Created { worktree: made, .. }),
+                ..
+            }) if made.path == worktree => Ok(()),
+            Some(_) => Err("That isn't the worktree this creation made.".into()),
+        }
+    };
+    as_created()?;
+    let prepared = prepare_setup(primary, worktree, plan, cancel)?;
+    // Copying can take minutes, and the commands run next.
+    if prepared.command.is_some() {
+        as_created()?;
+    }
+    Ok(prepared)
 }
 
 pub fn reconcile_pull_request(

@@ -1090,6 +1090,9 @@ impl Cagents {
             self.project_ui
                 .acknowledged_merged_worktree_notices
                 .clone_from(&view.acknowledged_merged_worktree_notices);
+            self.project_ui
+                .dismissed_creations
+                .clone_from(&view.dismissed_creations);
             self.device_ui.disk_notice =
                 device_load_ui::DiskNotice::restored(view.saw_disk_is_full);
             // A window from before these were told of has seen none.

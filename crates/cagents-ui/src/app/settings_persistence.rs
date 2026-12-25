@@ -360,6 +360,7 @@ impl Cagents {
                 .project_ui
                 .acknowledged_merged_worktree_notices
                 .clone(),
+            dismissed_creations: self.project_ui.dismissed_creations.clone(),
             saw_disk_is_full: self.device_ui.disk_notice.seen,
             finished_worktrees_seen: self.project_ui.finished.known.clone(),
             slots: self.slots_ui.slots.clone(),

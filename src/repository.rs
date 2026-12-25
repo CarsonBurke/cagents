@@ -51,6 +51,8 @@ mod worktree_journal;
 pub use operation_store::{
     PendingOperation, PendingOperationStatus, WorktreeJournalViolation, WorktreeOperationStore,
 };
+#[cfg(any(feature = "test-support", all(test, feature = "ui")))]
+use worktree_journal::journal_identity;
 #[cfg(all(test, feature = "ui"))]
 use worktree_journal::worktree_lease;
 pub use worktree_journal::{
@@ -58,8 +60,7 @@ pub use worktree_journal::{
     WorktreeProgressEvent, WorktreeProgressStage, release_deleted_worktree_creations,
 };
 use worktree_journal::{
-    WorktreeJournal, canonical_future_path, canonical_managed_directory,
-    destination_within_managed_root, inherited_worktree_lease, journal_identity,
+    WorktreeJournal, canonical_future_path, canonical_managed_directory, inherited_worktree_lease,
 };
 #[cfg(feature = "ui")]
 use worktree_journal::{lease_file_identity, lock_worktree_lease, open_worktree_lease};
@@ -73,7 +74,9 @@ mod stashed_work;
 mod unchanged_copies;
 pub use unchanged_copies::UnchangedCopies;
 mod worktree_setup_intent;
-pub use worktree_setup_intent::{WorktreeSetupIntent, WorktreeSetupPlan};
+pub use worktree_setup_intent::{
+    WorktreeSetupIntent, WorktreeSetupPlan, mark_worktree_setup_handled,
+};
 mod worktree_preview;
 pub use worktree_preview::{LocalCopy, WorktreeOutcome, WorktreeRefs, WorktreeStart};
 

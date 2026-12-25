@@ -492,8 +492,7 @@ impl WorktreeDialog {
             primary: Some(primary.clone()),
             plan: Some(plan.clone()),
             skip: *skip,
-            run_id: None,
-            copy_done: false,
+            handled: Some(false),
         })
     }
 
@@ -935,11 +934,37 @@ impl Cagents {
         let (Some(primary), Some(plan)) = (intent.primary.clone(), intent.plan.clone()) else {
             return Task::none();
         };
+        // A device keeps the journal of what is created there.
+        let journal = self
+            .session
+            .as_ref()
+            .filter(|_| !crate::device::is_remote())
+            .map(|session| session.operation_store());
         cosmic::task::future(async move {
             tokio::time::sleep(delay).await;
             let target = worktree.clone();
             let result = tokio::task::spawn_blocking(move || {
-                worktree_creation::prepare_created_setup(operation, primary, target, plan)
+                let Some(journal) = journal else {
+                    return worktree_creation::prepare_created_setup(
+                        operation, primary, target, plan,
+                    );
+                };
+                let prepared = worktree_creation::prepare_recorded_setup(
+                    journal.as_ref(),
+                    operation,
+                    &primary,
+                    &target,
+                    &plan,
+                    &CancellationToken::new(),
+                );
+                // The person hears how it went, so a restart has nothing left
+                // to offer.
+                if let Err(error) =
+                    crate::repository::mark_worktree_setup_handled(journal.as_ref(), operation)
+                {
+                    tracing::warn!(%error, "couldn't record that a worktree's setup was handed over");
+                }
+                prepared
             })
             .await
             .map_err(|error| error.to_string())
@@ -971,10 +996,20 @@ impl Cagents {
                 Task::none()
             }
             Err(error) => {
+                let place = if crate::device::is_remote() {
+                    "a terminal on the device"
+                } else {
+                    "a terminal"
+                };
                 self.status = Some(
                     TransientNotice::warning(
                         Raised::Asked,
-                        "Created the worktree, but couldn't finish setting it up.",
+                        format!(
+                            "Created the worktree, but couldn't finish setting it up. If it's still there, you can run `cagents work setup prepare {}` in {place}: it copies the files and prints the setup command.",
+                            cagents::pull_request_signals::shell_quote(
+                                &worktree.display().to_string()
+                            ),
+                        ),
                     )
                     .with_cause(error),
                 );
@@ -4784,6 +4819,23 @@ mod tests {
         assert_eq!(many.severity, NoticeSeverity::Success);
     }
 
+    /// Setup isn't offered again after it failed, so the notice names the
+    /// command that does it, ready to paste.
+    #[test]
+    fn a_setup_that_failed_names_the_command_that_does_it() {
+        let mut app = fixture().app;
+        drop(app.update(Message::WorktreeSetupPrepared {
+            worktree: "/tmp/my worktree".into(),
+            result: Err("The disk is full.".into()),
+        }));
+        let notice = &app.notices.entries.back().expect("a notice").notice;
+        assert_eq!(
+            notice.message,
+            "Created the worktree, but couldn't finish setting it up. If it's still there, you can run `cagents work setup prepare '/tmp/my worktree'` in a terminal: it copies the files and prints the setup command."
+        );
+        assert_eq!(notice.details.as_deref(), Some("The disk is full."));
+    }
+
     /// Creating on a device is the same dialog and the same row: Create waits
     /// for the device to say how it is set up, a lost connection leaves the
     /// row in place, and the worktree opens once the device lists it.
@@ -4951,6 +5003,29 @@ mod tests {
             })),
         }));
         assert!(row(&app).detail.contains("Created"));
+
+        // The device keeps the journal, so a dismissal has nothing to outlast
+        // here, and nothing would forget it.
+        app.report_notice(
+            TransientNotice::warning(Raised::Background, "It couldn't be confirmed.")
+                .with_key(NoticeKey::WorktreeCreate(operation)),
+        );
+        assert!(app.notice_stands(NoticeKey::WorktreeCreate(operation)));
+        drop(app.acknowledge_notices(None));
+        assert!(app.project_ui.dismissed_creations.is_empty());
+
+        drop(app.update(Message::WorktreeSetupPrepared {
+            worktree: "/srv/trees/topic-one".into(),
+            result: Err("The disk is full.".into()),
+        }));
+        let notice = &app.notices.entries.back().expect("a notice").notice;
+        assert!(
+            notice.message.contains(
+                "`cagents work setup prepare /srv/trees/topic-one` in a terminal on the device:"
+            ),
+            "{}",
+            notice.message
+        );
     }
 
     #[test]

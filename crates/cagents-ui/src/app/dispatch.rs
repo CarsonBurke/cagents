@@ -2664,6 +2664,7 @@ impl Cagents {
                 self.finish_worktree_setup_trust(dialog, fingerprint, result);
                 Task::none()
             }
+            Message::RunWorktreeSetup(creation) => self.run_worktree_setup(creation),
             Message::WorktreeSetupPrepared { worktree, result } => {
                 self.finish_worktree_setup_prepare(worktree, result.map(|prep| *prep))
             }
@@ -2754,6 +2755,7 @@ impl Cagents {
                             .push(SidebarWorktree::from_repository(&worktree, None));
                     }
                 }
+                self.sync_worktree_operation_rows();
                 // The new row, its channel and that channel's first pane
                 // are projected after this update.
                 let terminal = if self.workspace_write_held() {

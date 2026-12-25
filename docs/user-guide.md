@@ -706,7 +706,9 @@ a worktree. Commits that you or an agent push from there go to that pull request
 If you can't push to it, or its branch was deleted, you get a local `pr/N` branch
 instead. If a worktree already has the branch, you can update it or keep your
 local work. The checkout you had stays as it is. In ceditor, **Worktrees** at the
-bottom says how recent checkouts went, with **Open worktree**.
+bottom says how recent checkouts went, with **Open worktree**. If the checkout's
+commit, branch or remote has changed since it was reviewed, it says so instead of
+opening it as the reviewed one.
 
 ## Worktrees
 
@@ -1214,7 +1216,9 @@ cagents work setup prepare .worktrees/fix-login   # copy approved files and prin
 
 Copy-only configurations need no trust; setup commands require explicit user
 approval tied to the file's SHA-256 fingerprint and are never executed
-implicitly. See [Worktree setup](worktree-setup.md) for the full configuration
+implicitly. If a worktree's setup never began, for example because the app closed
+first, Notices says at the next start that it may not have been set up and offers
+**Run setup**. See [Worktree setup](worktree-setup.md) for the full configuration
 format and safety guarantees.
 
 ## Removing a worktree

@@ -12,119 +12,58 @@ pub struct WorktreeSetupIntent {
     pub primary: Option<PathBuf>,
     pub plan: Option<WorktreeSetupPlan>,
     pub skip: bool,
-    pub run_id: Option<OperationId>,
-    pub copy_done: bool,
+    /// Whether a window has begun the setup, or the person declined it. Absent
+    /// in what versions before this one recorded, which can't say.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub handled: Option<bool>,
 }
 
-fn settled_setup_journal<S: WorktreeOperationStore>(
-    operation: &PendingOperation,
-) -> Result<WorktreeJournal, S::Error> {
-    let creation_id = operation.id;
-    let journal: WorktreeJournal = serde_json::from_value(operation.payload.clone())?;
-    let paths = [
-        &journal.common_dir,
-        &journal.request.managed_root,
-        &journal.request.destination,
-    ];
-    if operation.status != PendingOperationStatus::Applied
-        || operation.entity_kind != "worktree_creation"
-        || operation.action != "create"
-        || journal.version != 1
-        || journal.state != WorktreeOperationState::Created
-        || !matches!(
-            &journal.outcome,
-            Some(WorktreeCreationOutcome::Created { .. })
-        )
-        || journal.request.operation_id != creation_id
-        || journal.generation != operation.base_generation
-        || operation.entity_id != journal_identity(&journal.common_dir, &journal.request)
-        || journal.lease_path
-            != journal
-                .common_dir
-                .join(format!("cagents-operation-{creation_id}.lease"))
-        || !destination_within_managed_root(
-            &journal.request.destination,
-            &journal.request.managed_root,
-        )
-        || paths.iter().any(|path| {
-            !path.is_absolute()
-                || path
-                    .components()
-                    .any(|part| matches!(part, std::path::Component::ParentDir))
-        })
-        || journal.base_oid.as_ref().is_none_or(|oid| !is_hex_oid(oid))
-        || journal
-            .existing_branch_oid
-            .as_ref()
-            .is_some_and(|oid| !is_hex_oid(oid))
-        || !journal.effects_started
-        || ValidatedBranchName::parse(journal.request.branch.as_str()).is_err()
-        || journal.request.base.validate().is_err()
-        || !journal.valid_pr_checkout_evidence()
-    {
-        return Err(WorktreeJournalViolation {
-            check: "worktree creation {creation_id} is not a valid settled creation",
-            message: format!("worktree creation {creation_id} is not a valid settled creation"),
-        }
-        .into());
-    }
-    Ok(journal)
-}
-
-impl<E: ProcessExecutor> RepositoryService<E> {
-    /// Read one settled creation without reconciling or executing effects.
-    /// Missing rows return None; unsupported or identity-mismatched rows fail
-    /// closed. Callers still verify current checkout identity before resuming.
-    pub fn worktree_setup_creation<S: WorktreeOperationStore>(
-        &self,
-        store: &S,
-        creation_id: OperationId,
-    ) -> Result<Option<WorktreeOperationReport>, S::Error> {
-        let Some(operation) = store.journaled_worktree_operation(creation_id)? else {
-            return Ok(None);
+impl WorktreeOperationReport {
+    /// Whether the folder at the created worktree's path is the one this
+    /// creation made, rather than gone or made again since. None where the
+    /// filesystem doesn't say when a folder was made. An outcome other than
+    /// Created names no folder.
+    pub fn folder_stands(&self) -> Option<bool> {
+        let Some(WorktreeCreationOutcome::Created { worktree, .. }) = &self.outcome else {
+            return None;
         };
-        let journal = settled_setup_journal::<S>(&operation)?;
-        self.validate_created_pr_checkout(&journal)
-            .map_err(|error| WorktreeJournalViolation {
-                check: "created pull request checkout failed validation",
-                message: error.to_string(),
-            })?;
-        Ok(Some(journal.report(operation.created_at_unix_ms)))
-    }
-
-    /// Update metadata on a settled creation without reconciling or executing
-    /// any filesystem, Git or shell effects. The expected intent also rejects
-    /// callbacks from an older setup run after an explicit resume.
-    pub fn update_worktree_setup_intent<S: WorktreeOperationStore>(
-        &self,
-        store: &S,
-        creation_id: OperationId,
-        expected: Option<&WorktreeSetupIntent>,
-        updated: WorktreeSetupIntent,
-    ) -> Result<WorktreeOperationReport, S::Error> {
-        let operation = store
-            .journaled_worktree_operation(creation_id)?
-            .ok_or_else(|| WorktreeJournalViolation {
-                check: "worktree creation {creation_id} is missing",
-                message: format!("worktree creation {creation_id} is missing"),
-            })?;
-        let mut journal = settled_setup_journal::<S>(&operation)?;
-        self.validate_created_pr_checkout(&journal)
-            .map_err(|error| WorktreeJournalViolation {
-                check: "created pull request checkout failed validation",
-                message: error.to_string(),
-            })?;
-        if journal.request.setup_intent.as_ref() != expected {
-            return Err(WorktreeJournalViolation {
-                check: "stale setup intent for worktree creation {creation_id}",
-                message: format!("stale setup intent for worktree creation {creation_id}"),
+        match fs::metadata(&worktree.path) {
+            Ok(metadata) => {
+                worktree_birth_time(&metadata).map(|born| worktree.created_at_unix_ms == Some(born))
             }
-            .into());
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Some(false),
+            Err(_) => None,
         }
-        journal.request.setup_intent = Some(updated);
-        journal.persist(store, &operation.payload)?;
-        Ok(journal.report(operation.created_at_unix_ms))
     }
+}
+
+/// Records that the setup of what `creation` made was handed over, or that the
+/// person won't have it, so that a restart doesn't offer it again. It changes
+/// nothing else, and leaves a row alone that isn't a settled creation or
+/// carries no mark.
+pub fn mark_worktree_setup_handled<S: WorktreeOperationStore>(
+    store: &S,
+    creation: OperationId,
+) -> Result<(), S::Error> {
+    let Some(operation) = store.journaled_worktree_operation(creation)? else {
+        return Ok(());
+    };
+    let Some(mut journal) = WorktreeJournal::decode(&operation) else {
+        return Ok(());
+    };
+    if journal.state != WorktreeOperationState::Created {
+        return Ok(());
+    }
+    let Some(intent) = journal
+        .request
+        .setup_intent
+        .as_mut()
+        .filter(|intent| intent.handled == Some(false))
+    else {
+        return Ok(());
+    };
+    intent.handled = Some(true);
+    journal.persist(store, &operation.payload).map(drop)
 }
 
 /// Encodes a settled worktree creation for the window store's setup tests.
@@ -208,6 +147,62 @@ mod tests {
         assert_eq!(
             serde_json::from_str::<WorktreeSetupIntent>("{}").unwrap(),
             WorktreeSetupIntent::default()
+        );
+    }
+
+    /// A worktree made again at the same path is another creation's, or none's.
+    #[test]
+    fn a_creation_knows_the_folder_it_made_from_a_later_one() {
+        let directory = tempfile::tempdir().unwrap();
+        let request = CreateWorktreeRequest {
+            destination: directory.path().join("topic"),
+            ..request(directory.path())
+        };
+        let report = |created_at_unix_ms| WorktreeOperationReport {
+            operation_id: request.operation_id,
+            generation: 1,
+            request: Some(request.clone()),
+            state: WorktreeOperationState::Created,
+            outcome: Some(WorktreeCreationOutcome::Created {
+                worktree: WorktreeRecord {
+                    id: WorktreeId::new(),
+                    path: request.destination.clone(),
+                    created_at_unix_ms,
+                    head_oid: None,
+                    branch: None,
+                    detached: false,
+                    bare: false,
+                    lock: WorktreeLock::default(),
+                    prunable_reason: None,
+                },
+                warnings: Vec::new(),
+            }),
+            detail: String::new(),
+            created_at_unix_ms: 1,
+        };
+        assert_eq!(report(Some(1)).folder_stands(), Some(false), "gone");
+        fs::create_dir(&request.destination).unwrap();
+        let born = worktree_birth_time(&fs::metadata(&request.destination).unwrap());
+        assert_eq!(report(born).folder_stands(), born.map(|_| true));
+        assert_eq!(report(Some(1)).folder_stands(), born.map(|_| false));
+    }
+
+    /// Another version may open the journal next, or have written it.
+    #[test]
+    fn a_setup_mark_is_absent_unless_recorded_and_older_fields_are_ignored() {
+        let unmarked = serde_json::to_value(WorktreeSetupIntent::default()).unwrap();
+        assert!(!unmarked.as_object().unwrap().contains_key("handled"));
+        let older = serde_json::json!({
+            "primary": "/repo", "plan": null, "skip": true,
+            "run_id": null, "copy_done": false,
+        });
+        assert_eq!(
+            serde_json::from_value::<WorktreeSetupIntent>(older).unwrap(),
+            WorktreeSetupIntent {
+                primary: Some("/repo".into()),
+                skip: true,
+                ..Default::default()
+            }
         );
     }
 }

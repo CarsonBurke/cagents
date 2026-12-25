@@ -180,6 +180,7 @@ pub(super) fn user_workspace_message_blocked_while_modal(message: &Message) -> b
         Message::SavedTerminal(action) => action.is_user_action(),
         Message::TerminalTransfer(action) => action.is_user_action(),
         Message::NewTerminal
+        | Message::RunWorktreeSetup(_)
         | Message::NewEditor
         | Message::OpenRepository
         | Message::FocusCard(_)
