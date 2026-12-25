@@ -484,12 +484,7 @@ impl Actor {
             // outcome, even if it takes another pass to reach it.
             if !frames_ready {
                 let now = Instant::now();
-                for (_, _, reply) in self
-                    .task_stops
-                    .extract_if(.., |(_, until, _)| *until <= now)
-                {
-                    let _ = reply.send(Err(unacknowledged_command()));
-                }
+                self.expire_task_stops(now);
                 while let Some(step) = self.adapter.expire_outcome(now) {
                     self.provider_step(step)?;
                 }
@@ -693,7 +688,7 @@ impl Actor {
             let deadline = [
                 self.adapter.outcome_deadline(),
                 self.adapter.observation_deadline(),
-                self.task_stops.iter().map(|(_, until, _)| *until).min(),
+                self.task_stop_deadline(),
             ]
             .into_iter()
             .flatten()
@@ -936,6 +931,19 @@ impl Actor {
         for write in &mut self.pending {
             write.on_flush.clear();
         }
+    }
+
+    pub(super) fn expire_task_stops(&mut self, now: Instant) {
+        for (_, _, reply) in self
+            .task_stops
+            .extract_if(.., |(_, until, _)| *until <= now)
+        {
+            let _ = reply.send(Err(unacknowledged_command()));
+        }
+    }
+
+    pub(super) fn task_stop_deadline(&self) -> Option<Instant> {
+        self.task_stops.iter().map(|(_, until, _)| *until).min()
     }
     /// The provider read input or wrote more than text, so it may be about
     /// to start a command: move it to a leaf of its own soon.
