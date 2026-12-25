@@ -1653,9 +1653,8 @@ exit 1
         (self.sessions / "cagents-kept").unlink()
         wait_until(lambda: process_stopped(watcher), "the watcher outlived its session")
 
-    def test_a_launch_through_mise_belongs_to_whoever_ran_mise(self):
-        # In a plain terminal: these tests may themselves run in a session that
-        # a daemon hosts, whose process would be the owner.
+    def outside_a_hosted_session(self):
+        """These tests may themselves run in a session that a daemon hosts, whose process would be the owner."""
         readlink = self.root / "bin/readlink"
         readlink.write_text(f"""#!/bin/sh
 target=$({shutil.which("readlink")} "$@") || exit
@@ -1663,13 +1662,43 @@ case $target in */cagentsd*) exit 1 ;; esac
 printf '%s\\n' "$target"
 """)
         readlink.chmod(0o755)
-        # Like mise, it waits for the task and ends with it.
-        mise = self.root / "bin/mise"
-        mise.write_text('#!/bin/sh\n"$@"\nexit $?\n')
-        mise.chmod(0o755)
+
+    def named_parent(self, name):
+        """A program by that name that waits for the command it is given and ends with it, as mise does."""
+        program = self.root / "bin" / name
+        program.write_text('#!/bin/sh\n"$@"\nexit $?\n')
+        program.chmod(0o755)
+        return str(program)
+
+    def test_an_orphaned_launch_belongs_to_no_service_manager(self):
+        self.outside_a_hosted_session()
+        # What systemd --user adopts when the terminal it ran in is gone.
+        manager = self.named_parent("systemd")
+        for name, through in (("task", [manager, self.named_parent("mise")]), ("direct", [manager])):
+            with self.subTest(name):
+                environment = self.env | {"CAGENTS_INSTANCE_GRACE_SECONDS": "50"}
+                result = subprocess.run([*through, str(self.runner), "--instance", name], cwd=self.root,
+                                        env=environment, capture_output=True, text=True, timeout=HANG_GUARD)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn("it stops 50 seconds after it started, as it belongs to a service manager", result.stdout)
+                record = self.sessions / f"cagents-{name}.runtime/cagents-run-development.owner"
+                wait_until(lambda: "watcher_start=" in record.read_text(), "no watcher recorded itself")
+                text = record.read_text()
+                kill_watcher(int(text.split("watcher=", 1)[1].split()[0]))
+                self.assertNotIn("owner=", text.replace("lifetime=owner", ""))
+        # As such a launch records it, once its grace has passed.
+        runtime, process = self.session("orphaned", record={
+            "lifetime": "owner", "grace": 50, "started_at": int(time.time()) - 100})
+        result = self.run_runner("--gc")
+        self.assertIn("instance orphaned: stopped it because it started over 50 seconds ago", result.stderr)
+        self.assert_stopped(runtime, process)
+
+    def test_a_launch_through_mise_belongs_to_whoever_ran_mise(self):
+        self.outside_a_hosted_session()
+        mise = self.named_parent("mise")
         shell = ["sh", "-c", '"$@"; exit $?', "sh"]
-        for name, through, owned in (("task", [str(mise)], True), ("task-shell", [str(mise), *shell], True),
-                                     ("nested", [str(mise), *shell, str(mise)], True), ("shell", shell, False)):
+        for name, through, owned in (("task", [mise], True), ("task-shell", [mise, *shell], True),
+                                     ("nested", [mise, *shell, mise], True), ("shell", shell, False)):
             with self.subTest(name):
                 result = subprocess.run([*through, str(self.runner), "--instance", name, "--keep"], cwd=self.root,
                                         env=self.env, capture_output=True, text=True, timeout=HANG_GUARD)

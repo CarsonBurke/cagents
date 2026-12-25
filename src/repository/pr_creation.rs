@@ -325,6 +325,9 @@ impl<E: ProcessExecutor> RepositoryService<E> {
                     "--no-tags".into(),
                     "--no-recurse-submodules".into(),
                     "--no-write-fetch-head".into(),
+                    // It could remove the unfinished record of the worktree
+                    // that is made next.
+                    "--no-auto-maintenance".into(),
                     "--refmap=".into(),
                     "--end-of-options".into(),
                     alias.clone().into(),

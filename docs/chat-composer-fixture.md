@@ -329,7 +329,10 @@ cut short (`terminal_reason: aborted_streaming`) without stopping subagents,
 then replays every message still queued into one new turn that answers and
 completes them; `stopped` records the stop as an interrupt does, then starts
 the queue the same way; `nothing_waiting` leaves the turn running and the queue
-where it is. The second line is the seconds to wait after answering before the
+where it is; `lost` ends the turn as `delivering` does, then goes idle without
+starting what was queued and refuses to give it back, as when Claude Code loses
+a message. With a question or permission request open, `lost` becomes `stopped`,
+and during a compaction `delivering`; both then send the queue. The second line is the seconds to wait after answering before the
 turn makes way (default `0`), so the queue's "Sending now" state can be seen. A
 message taken back before the press is not sent. `python3
 tests/chat_composer_provider.py` checks each answer without the app.
@@ -522,6 +525,13 @@ Create `fixture-stop-before-queued-turn` to pause after a timed turn ends
 with messages queued. A Stop in that gap is acknowledged with the messages
 still queued. The fixture then starts the queued turn and keeps it running
 so a second Stop can end it.
+
+To see a background command that is slow to stop, write seconds to
+`fixture-stop-task-seconds`. A Stop for a task `fixture-frames.jsonl` started
+is answered at once, and that long after it the task is reported killed.
+Without the file that follows the answer at once. Either way, if the frames
+sent a `background_tasks_changed`, the fixture then sends the last one again
+without the stopped task.
 
 Create `fixture-keep-queued` to have Claude refuse every take-back, as Claude
 Code does when it has already picked the message up. The message stays

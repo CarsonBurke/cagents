@@ -71,17 +71,23 @@ fi
 # outputs or wait on each other's lock.
 key=$(printf '%s' "$root" | sha256sum | cut -c1-16)
 base=".cache/cagents-gradle/$key"
+# A host that vanishes ends each connection to it in a minute.
+keepalive=(-o ServerAliveInterval=15 -o ServerAliveCountMax=4)
+export RSYNC_RSH="${RSYNC_RSH:-ssh} ${keepalive[*]}"
 quoted() { printf '%q ' "$@"; }
 
 # Runs a Bash SCRIPT on the host. It goes to bash on standard input, so the
 # host's login shell, whatever it is, parses none of it. That input stays open
 # for as long as this shell runs, so its end tells the host that nobody waits
 # for the answer any more: `ending_with_caller COMMAND` there then ends the
-# command, with everything it started. The connection holds this checkout's lock
-# until the host is done.
+# command, with everything it started. The shell around ssh keeps this checkout's
+# lock until the connection ends, also when this script is killed: ssh itself
+# closes the descriptors it inherits. What Gradle still does on the host after
+# that is protected by .lock there, which the build holds and the next run
+# waits for.
 on_host() {
     local connection status=0
-    exec 8> >(exec ssh -o BatchMode=yes "$remote" bash -s)
+    exec 8> >(ssh -o BatchMode=yes "${keepalive[@]}" "$remote" bash -s; exit)
     connection=$!
     # A connection that fails at once is told by its status.
     trap '' PIPE
@@ -114,7 +120,7 @@ flock -n 9 || {
     echo "gradle-remote: waiting for this checkout's other build to finish" >&2
     flock 9
 }
-# On the host, only a build whose connection was lost can still hold its lock.
+# On the host, only a build whose command here is gone can still hold its lock.
 on_host "
     cd && mkdir -p $base/crates/mobile-api && cd $base || exit
     flock -n .lock true || {

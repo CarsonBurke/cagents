@@ -995,6 +995,27 @@ def refusal_preserved_processes(records):
         return [f'console refusal identity evidence missing: {exc}']
 
 
+def kept_current(root, old_version):
+    """What an update that installed nothing changed about the selected version."""
+    current = (root/'home/.local/share/cagents-install/current').resolve()
+    staged = root/'staged-candidate.json'
+    if staged.exists() and str(current) != json.loads(staged.read_text())['current']:
+        return ['refusal changed the installed current version']
+    if current.name == old_version:
+        return []
+    if not staged.exists():
+        return ['refusal changed the installed current version']
+    # Some installers record a deferred owner on the selected stage.
+    # Others leave the previous build selected until the worker commits.
+    try:
+        owner = json.loads((current/'.deferred-owner.json').read_text())
+    except (OSError, ValueError):
+        owner = {}
+    if owner.get('owner_version') != old_version:
+        return ['refusal lost the deferred owner of the running service']
+    return []
+
+
 def expected_refusal(root, kind, old_version):
     before, after = [json.loads((root/'records'/side/'snapshot.json').read_text())
                      for side in ('before','after')]
@@ -1011,23 +1032,7 @@ def expected_refusal(root, kind, old_version):
         errors.append('update did not report the interruption settlement bound')
     if kind=='window-startup' and 'could not present its first window frame' not in message:
         errors.append('update did not report the candidate first-frame failure')
-    current = root/'home/.local/share/cagents-install/current'
-    staged = root/'staged-candidate.json'
-    if staged.exists():
-        # Some installers record a deferred owner on the selected stage.
-        # Others leave the previous build selected until the worker commits.
-        binding = json.loads(staged.read_text())
-        if str(current.resolve()) != binding['current']:
-            errors.append('refusal changed the installed current version')
-        elif current.resolve().name != old_version:
-            try:
-                owner = json.loads((current.resolve()/'.deferred-owner.json').read_text())
-            except (OSError, ValueError):
-                owner = {}
-            if owner.get('owner_version') != old_version:
-                errors.append('refusal lost the deferred owner of the running service')
-    elif current.resolve().name != old_version:
-        errors.append('refusal changed the installed current version')
+    errors.extend(kept_current(root, old_version))
     executable = str(root/'home/.local/share/cagents-install/versions'/old_version/'bin/cagentsd')
     def daemons(snapshot):
         return {(row['pid'],row['start_ticks'],row.get('executable')) for row in snapshot['processes']

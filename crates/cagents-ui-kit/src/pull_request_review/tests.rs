@@ -3940,7 +3940,7 @@ fn going_on_from_a_half_written_comment_leads_back_to_it() {
         Action::Discussion(Discussion::Reanchored {
             generation: state.generation,
             composer_revision: state.discussion.composer_revision(),
-            context: state.context.clone().unwrap(),
+            context: Box::new(state.context.clone().unwrap()),
             result: Ok(discussion::Anchor {
                 path: "c.rs".into(),
                 side: crate::github::ReviewDiffSide::Right,

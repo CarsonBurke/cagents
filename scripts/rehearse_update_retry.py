@@ -22,6 +22,13 @@ import rehearse_update_pty as pty
 import rehearse_update_records as records
 import rehearse_update_restart as restart
 import rehearse_update_run as scenario
+import script_loader
+
+# The headings of the review's groups, as src/update/review.rs prints them.
+REVIEW_GROUPS = ('Keep running', 'Resumes', 'Unchanged', 'Working now', 'Input on its way',
+                 'Interrupted and resumed', 'Come back paused', 'Needs attention', 'Stops')
+# How an update's job says the new service failed to start (src/update/installed.rs).
+FAILED_START = 'The replacement background service did not confirm startup: '
 
 
 def write_json(path, value):
@@ -35,23 +42,10 @@ def sha256(path):
 
 def fixture_sources():
     repository = Path(__file__).resolve().parents[1]
-    names = ('scripts/rehearse-update', 'scripts/git-ancestry.sh',
-             'scripts/rehearse_update_retry.py', 'scripts/rehearse_update_pty.py',
-             'scripts/rehearse_update_run.py', 'scripts/rehearse_update_records.py', 'scripts/rehearse_update_restart.py',
-             'scripts/rehearse_update_reviewer.py',
-             'tests/fixtures/rehearsal-startup-bind.c', 'tests/fixtures/rehearsal-codex.py',
-             'tests/fixtures/codex-tool-rows.py', 'tests/fixtures/codex-permission-review.py',
-             'tests/fixtures/chat-composer-claude.sh',
-             'scripts/fixture_home.py', 'tests/fixtures/lib/fixture-home.sh')
+    contracts = script_loader.load_script('script_contracts', repository / 'scripts/script-contracts')
+    names = ('scripts/rehearse_update_retry.py', 'tests/fixtures/rehearsal-startup-bind.c',
+             *contracts.REHEARSAL_SCRIPTS, *contracts.REHEARSAL_FIXTURES)
     return {name: sha256(repository / name) for name in names}
-
-
-def printed_apply_command(output, candidate):
-    """Follow only the exact installed command the stage-only installer prints."""
-    commands = re.findall(r'Run "([^"\r\n]+)" daemon upgrade to apply it when ready\.', output)
-    if commands != [str(candidate)]:
-        raise RuntimeError('staging did not print exactly the selected candidate apply command')
-    return [commands[0], 'daemon', 'upgrade']
 
 
 def review_prompts(output, cancelled):
@@ -106,7 +100,7 @@ def reviewed_inventory(output, directory, baseline, from_version, to_version):
     expected = set(baseline['terminals']) | {row['id'] for row in baseline['sessions'].values()}
     if not expected <= ids:
         raise RuntimeError('review omitted original conversations or terminals')
-    counts = re.findall(r'^\s{2}(?:Keep running|Resumes|Unchanged|Working now|Interrupted and resumed|Come back paused|Needs attention|Stops) \((\d+)\)', body, re.M)
+    counts = re.findall(rf'^\s{{2}}(?:{"|".join(REVIEW_GROUPS)}) \((\d+)\)', body, re.M)
     if sum(map(int, counts)) != len(ids) or not ids:
         raise RuntimeError('visible review groups did not account for the reviewed inventory')
     windows = preview.get('windows', 0)
@@ -114,8 +108,9 @@ def reviewed_inventory(output, directory, baseline, from_version, to_version):
     if windows and f'{windows} {window_action}' not in body:
         raise RuntimeError('visible review omitted its window action')
     labels = preview.get('labels', {})
-    expanded = [row['label'] for row in preview.get('stopped', [])]
-    expanded += [labels.get(row['id'], row['title']) for row in sessions
+    titles = {row['id']: row['title'] for row in sessions}
+    expanded = [labels.get(row['pane'], titles.get(row['pane'], row['label'])) for row in preview.get('stopped', [])]
+    expanded += [labels.get(row['id'], titles[row['id']]) for row in sessions
                  if row['disposition'] in ('waits_for_idle', 'interrupted', 'resume_picker', 'blocked')]
     if any(label not in body for label in expanded):
         raise RuntimeError('visible review omitted an expanded work or recovery label')
@@ -207,7 +202,12 @@ def require_restored(root, before, after, old_version, cancelled):
     """No fault may be released until the real service and full workload qualify."""
     workload_preserved(before, after)
     prefix = root / 'home/.local/share/cagents-install'
-    if (prefix / 'current').resolve() != prefix / 'versions' / old_version:
+    # A cancelled update leaves the staged version selected, as staging did.
+    # One that failed after stopping the old service selects the old version again.
+    if cancelled:
+        if errors := scenario.kept_current(root, old_version):
+            raise RuntimeError('; '.join(errors))
+    elif (prefix / 'current').resolve() != prefix / 'versions' / old_version:
         raise RuntimeError('first attempt did not restore the old current')
     executable = prefix / 'versions' / old_version / 'bin/cagentsd'
     pid = restart.owned_daemon(root, executable, after['serving'])
@@ -243,6 +243,14 @@ def verify_bind_fixture(root):
     return manifest['library_sha256']
 
 
+def daemon_diagnostics(diagnostics):
+    products = diagnostics.get('data', {}).get('products', []) if diagnostics.get('ok') is True else []
+    daemon = next((row for row in products if row.get('product') == 'daemon'), {})
+    if daemon.get('readable') is not True:
+        raise RuntimeError('product startup diagnostics are unavailable')
+    return daemon
+
+
 def disarm_after_restore(root, before, after, old_version, original_activity, candidate, job_log, diagnostics):
     """Keep the fault armed if any independent recovery or workload check fails."""
     pid = require_restored(root, before, after, old_version, cancelled=False)
@@ -256,12 +264,9 @@ def disarm_after_restore(root, before, after, old_version, original_activity, ca
     restored = [row for row in decisions if row['pid'] == pid and row['socket'] == serving_socket
                 and row['executable'] == str(root / 'home/.local/share/cagents-install/versions' / old_version / 'bin/cagentsd')
                 and row['decision'] == 'pass-source']
-    if not failed or not restored or not re.search(r'daemon exited before becoming ready', job_log, re.I) or 'exit status: 1' not in job_log:
+    if not failed or not restored or FAILED_START not in job_log:
         raise RuntimeError('missing exact injected bind failure, product error or restored source bind')
-    products = diagnostics.get('data', {}).get('products', []) if diagnostics.get('ok') is True else []
-    daemon = next((row for row in products if row.get('product') == 'daemon'), {})
-    if daemon.get('readable') is not True:
-        raise RuntimeError('product startup diagnostics are unavailable')
+    daemon = daemon_diagnostics(diagnostics)
     for failure in failed:
         events = [row for row in daemon.get('records', [])
                   if row.get('pid') == failure['pid'] and row.get('version') == candidate.name]
@@ -285,7 +290,8 @@ def disarm_after_restore(root, before, after, old_version, original_activity, ca
     return len(decisions)
 
 
-def install_bind_fixture(rehearsal, candidate):
+def compile_bind_fixture(rehearsal, candidate):
+    """Build the injector beside the name `rehearse-update` loads, so nothing runs with it yet."""
     if socket.gethostname().split('.')[0] != 'fw16':
         raise RuntimeError('compile the startup bind fixture only in the supervised fw16 shell')
     directory = rehearsal.root / '.fixture'
@@ -298,20 +304,61 @@ def install_bind_fixture(rehearsal, candidate):
                    '-DRETRY_CANDIDATE=' + json.dumps(str(candidate / 'bin/cagentsd')),
                    directory / 'startup-bind.c', '-o', output, '-ldl', timeout=60)
     output.chmod(0o700)
-    output.rename(directory / 'startup-bind.so')
+    write_json(directory / 'manifest.json', {'source_sha256': sha256(source), 'library_sha256': sha256(output),
+                                           'candidate': str(candidate / 'bin/cagentsd')})
+
+
+def arm_bind_fixture(root, candidate):
+    directory = root / '.fixture'
+    (directory / 'startup-bind.next.so').rename(directory / 'startup-bind.so')
     sentinel = directory / 'fail-new-daemon.armed'
     with sentinel.open('x') as stream:
         stream.write(str(candidate / 'bin/cagentsd') + '\n')
     sentinel.chmod(0o600)
-    write_json(directory / 'manifest.json', {'source_sha256': sha256(source),
-                                           'library_sha256': sha256(directory / 'startup-bind.so'),
-                                           'candidate': str(candidate / 'bin/cagentsd')})
+    verify_bind_fixture(root)
 
 
 class RetryRehearsal(scenario.Rehearsal):
     def record(self, name):
         self.call('record', name, timeout=150)
         return records.read_json(self.root / 'records' / name / 'snapshot.json')
+
+    def stage(self, args, candidate):
+        """Stage NEW beside the running OLD, and return its receipt."""
+        self.call('stage', args.new_dir, self.version, args.new_installer, timeout=180)
+        if errors := scenario.kept_current(self.root, self.old_version):
+            raise RuntimeError('staging would not leave the old version running: ' + '; '.join(errors))
+        staged = records.read_json(self.root / 'staged-candidate.json')
+        if args.mode == 'startup':
+            if FAILED_START.encode() not in (candidate / 'bin/cagents').read_bytes():
+                raise RuntimeError(f'cagents {self.version} does not report a failed start as {FAILED_START!r}')
+            self.select(args, candidate)
+        return staged
+
+    def select(self, args, candidate):
+        """Serve the staged version again, as docs/installation.md says to after withdrawing it."""
+        self.call('install', args.new_dir, self.version, args.new_installer,
+                  '--select', self.version, '--stage-only', timeout=180)
+        if (self.root / 'home/.local/share/cagents-install/current').resolve() != candidate:
+            raise RuntimeError('the installer did not select the staged candidate')
+
+    def require_no_pending_recovery(self, candidate, evidence):
+        code, output = self.call('env', candidate / 'bin/cagents', '--no-start', '--json',
+                                 'daemon', 'inspect-pending-update-recovery',
+                                 '--candidate-cli', candidate / 'bin/cagents', check=False)
+        evidence.write_text(output)
+        if code:
+            raise RuntimeError(f'retained recovery is unresolved; follow the product command in {evidence.name}')
+        inspected = json.loads(output)
+        if inspected.get('ok') is not True or inspected.get('data', {}).get('pending') is not False:
+            raise RuntimeError('product did not confirm that retained recovery is resolved')
+
+    def diagnostics(self, candidate, evidence):
+        _, output = self.call('env', candidate / 'bin/cagents', '--no-start', '--json', 'diagnostics')
+        evidence.write_text(output)
+        diagnostics = json.loads(output)
+        daemon_diagnostics(diagnostics)
+        return diagnostics
 
     def attempt(self, name, command, cancelled, baseline):
         destination = self.root / 'retry' / name
@@ -346,11 +393,19 @@ class RetryRehearsal(scenario.Rehearsal):
             sources = fixture_sources()
             write_json(self.root / 'retry/source.json', sources)
             write_json(self.root / 'codex-fixture.json', {'pause': args.codex_pause})
+            prefix = self.root / 'home/.local/share/cagents-install'
+            candidate = prefix / 'versions' / self.version
+            # Whatever can be checked without a desktop is, before a native slot is held.
+            if args.mode == 'startup':
+                compile_bind_fixture(self, candidate)
             self.call('install', args.old_dir, args.old_version, args.old_installer, timeout=180)
+            staged = self.stage(args, candidate)
+            command, archive, archive_digest = staged['command'], Path(staged['archive']), staged['archive_sha256']
+            binaries = {name: sha256(candidate / 'bin' / name) for name in ('cagents', 'cagents-ui', 'cagentsd')}
+            self.require_no_pending_recovery(candidate, self.root / 'retry/pending-recovery-before.json')
+            self.diagnostics(candidate, self.root / 'retry/diagnostics-before.json')
             self.call('desktop', 'start', '--limit', '1200', timeout=None)
-            for slot in ('main', 'second'):
-                self.call('launch', slot)
-            self.wait_windows(['main', 'second'])
+            self.open_windows(['main', 'second'])
             self.call('seed', *(['--no-console'] if args.no_console else []), timeout=180)
             if args.ceditor:
                 self.call('ceditor', 'start', args.ceditor, timeout=60)
@@ -359,17 +414,8 @@ class RetryRehearsal(scenario.Rehearsal):
             self.capture_console('before')
             before = self.record('before')
             original_activity = activity(self.root)
-            prefix = self.root / 'home/.local/share/cagents-install'
-            candidate = prefix / 'versions' / self.version
-            archive = Path(args.new_dir) / f'cagents-{self.version}-x86_64-unknown-linux-gnu.tar.gz'
-            archive_digest = sha256(archive)
-            _, staged = self.call('install', args.new_dir, self.version, args.new_installer, '--stage-only', timeout=180)
-            command = printed_apply_command(staged, candidate / 'bin/cagents')
-            (self.root / 'retry/staging.txt').write_text(staged)
-            binaries = {name: sha256(candidate / 'bin' / name) for name in ('cagents', 'cagents-ui', 'cagentsd')}
             if args.mode == 'startup':
-                install_bind_fixture(self, candidate)
-                verify_bind_fixture(self.root)
+                arm_bind_fixture(self.root, candidate)
             cancelled = args.mode == 'cancel'
             code, first_dir, first_review = self.attempt('first', command, cancelled=cancelled, baseline=before)
             if code in (0, 124):
@@ -391,15 +437,7 @@ class RetryRehearsal(scenario.Rehearsal):
             require_restored(self.root, before, restored, args.old_version, cancelled=cancelled)
             require_no_replay(original_activity, activity(self.root))
             first_reattachments = reattachment_evidence(before, restored)
-            pending_code, pending_output = self.call('env', candidate / 'bin/cagents', '--no-start', '--json',
-                                                     'daemon', 'inspect-pending-update-recovery',
-                                                     '--candidate-cli', candidate / 'bin/cagents', check=False)
-            (first_dir / 'pending-recovery-inspection.json').write_text(pending_output)
-            if pending_code:
-                raise RuntimeError('retained recovery is unresolved; follow the product command in pending-recovery-inspection.json')
-            inspected = json.loads(pending_output)
-            if inspected.get('ok') is not True or inspected.get('data', {}).get('pending') is not False:
-                raise RuntimeError('product did not confirm that retained recovery is resolved')
+            self.require_no_pending_recovery(candidate, first_dir / 'pending-recovery-inspection.json')
             if binaries != {name: sha256(candidate / 'bin' / name) for name in binaries} or sha256(archive) != archive_digest:
                 raise RuntimeError('archive or candidate bytes changed before fault release')
             write_json(first_dir / 'qualification.json', {'job': first_job['id'], 'activity': original_activity,
@@ -407,11 +445,12 @@ class RetryRehearsal(scenario.Rehearsal):
                                                          'restored_serving': restored['serving'], 'candidate_sha256': binaries,
                                                          'archive_sha256': archive_digest, 'reattachments': first_reattachments})
             if not cancelled:
-                _, diagnostic_output = self.call('env', candidate / 'bin/cagents', '--no-start', '--json', 'diagnostics')
-                (first_dir / 'diagnostics.json').write_text(diagnostic_output)
+                diagnostics = self.diagnostics(candidate, first_dir / 'diagnostics.json')
                 released_at = disarm_after_restore(self.root, before, restored, args.old_version, original_activity, candidate,
-                                                   (first_dir / 'job' / f'{first_job["id"]}.log').read_text(), json.loads(diagnostic_output))
-            # The actual candidate command printed by staging is used unchanged.
+                                                   (first_dir / 'job' / f'{first_job["id"]}.log').read_text(), diagnostics)
+                # The rollback selected OLD again, for which the staged build's
+                # `daemon upgrade` would only say it is already running.
+                self.select(args, candidate)
             code, second_dir, second_review = self.attempt('second', command, cancelled=False, baseline=restored)
             if code:
                 raise RuntimeError(f'second attempt failed with exit {code}')
