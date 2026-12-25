@@ -205,7 +205,7 @@ cagents daemon stop --confirm
 | --- | --- |
 | `ui [--new-window \| --window NAME]` | Launch the UI, open another window, or open a named window |
 | `daemon start` | Start the background service if it is not already running; one that is still closing is waited for, up to 30 seconds |
-| `daemon status` | Report whether the background service runs, with `cli_version` and `daemon_version` |
+| `daemon status` | Report whether the background service runs, or is about to start again, with `cli_version` and `daemon_version` |
 | `daemon boot enable [--resume-sessions \| --no-resume-sessions]`, `disable`, `status` | Start the background service at boot through a systemd user unit, and optionally resume stopped chats and agents when this computer starts (Linux; see [Starting at boot](#starting-at-boot)) |
 | `daemon upgrade [--yes] [--wait-for-idle]` | Review a staged installation, save windows, replace the service when needed, and wait for completion |
 | `daemon stop` | Stop the background service and wait for exit (see below) |
@@ -590,6 +590,25 @@ Daemon startup waiting scales with the checkpoint inventory, including a
 provider-confirmation allowance for each native chat. A missing listening socket
 does not mean shutdown is complete while the daemon still holds its inventory
 lease.
+
+### While the daemon is away
+
+A daemon that is replaced is back within a moment, so whoever loses it asks
+again for up to 15 seconds instead of failing: a command, an agent's tool call,
+a terminal's hook or a bridge whose connection ends, or that is told that the
+daemon is stopping. One that finds no daemon waits only while another process
+holds the daemon's lock or an update is under way. Otherwise none is on its way,
+and a command that starts none says so at once. What only reads is simply asked
+again. What changes something is sent again only where the daemon refused it
+because it was stopping, or recognizes it from the first time. Otherwise the
+command says that it may have been carried out. None of them starts a daemon
+while another process holds the daemon's lock.
+
+A daemon that leaves says so on each connection, `host_shutting_down`, also in
+place of the greeting on a new one. It says that first and then finishes what it
+has begun, so a change it hasn't answered may still be made. While a supervisor
+is about to start a daemon that ended unasked, `cagents daemon status` says so
+instead of waiting for an answer, and has `restarting` in its JSON.
 
 ### When the daemon stops without an upgrade
 
