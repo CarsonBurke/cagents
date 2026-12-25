@@ -249,7 +249,7 @@ pub mod permission {
     /// An Antigravity conversation that came without the rules it had.
     pub const RULES_MISSING: &str =
         "Antigravity's chosen permission rules are missing. The conversation was not started.";
-    const CODEX_MODE_NOT_CHANGED: &str = "The permission mode wasn't changed.";
+    const MODE_NOT_CHANGED: &str = "The permission mode wasn't changed.";
     const OPENINGS: [&str; 16] = [
         CHANGE_FAILED,
         READ_FAILED,
@@ -266,7 +266,7 @@ pub mod permission {
         ACCOUNT_SETTINGS_UNREAD,
         NO_ACCOUNT_DIRECTORY,
         RULES_MISSING,
-        CODEX_MODE_NOT_CHANGED,
+        MODE_NOT_CHANGED,
     ];
 
     /// Claude refused a change to its settings, or one was no longer possible.
@@ -342,9 +342,9 @@ pub mod permission {
         format!("{ACCOUNT_SETTINGS_UNREAD}: {why}. The conversation was not started.")
     }
 
-    /// Codex didn't take a mode, and `why`.
-    pub fn codex_mode_not_changed(why: &str) -> String {
-        format!("{CODEX_MODE_NOT_CHANGED} {why}")
+    /// The conversation stays in the mode it was in, and `why`.
+    pub fn mode_not_changed(why: &str) -> String {
+        format!("{MODE_NOT_CHANGED} {why}")
     }
 
     /// `message` after `opening`, where that ends with a whole word of it:
@@ -1816,7 +1816,7 @@ mod tests {
             permission::account_settings_unread(why),
             permission::NO_ACCOUNT_DIRECTORY.to_owned(),
             permission::RULES_MISSING.to_owned(),
-            permission::codex_mode_not_changed(why),
+            permission::mode_not_changed(why),
         ];
         let mut of_others = vec![
             "Claude set_model: not now".to_owned(),

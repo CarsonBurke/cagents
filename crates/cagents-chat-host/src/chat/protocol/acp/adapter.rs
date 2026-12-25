@@ -1007,7 +1007,14 @@ impl Adapter for Acp {
             return None;
         }
         let target = self.restart_to.take()?;
-        let restarted = self.restarted(&target);
+        // The process goes on in its mode, whichever step of this failed.
+        let restarted = self.restarted(&target).map_err(|why| {
+            if permission::is_reported(&why) {
+                why
+            } else {
+                permission::mode_not_changed(&why)
+            }
+        });
         if restarted.is_err() && !self.queued.is_empty() && !self.queue_held {
             // The turn this change waited on held the queue back for it.
             self.activity.set_reserved(true);

@@ -10541,6 +10541,24 @@ fn a_prompt_left_unanswered_by_a_stop_does_not_hold_a_restart() {
     assert!(acp.take_restart().unwrap().is_ok());
 }
 
+/// A mode that needs a new process and doesn't get one is reported as one of
+/// permissions, whichever step failed.
+#[test]
+fn a_failed_restart_for_a_mode_is_reported_as_one_of_permissions() {
+    let (_directories, mut acp) = restartable();
+    ready(&mut acp);
+    acp.command(Command::SetPermissionMode {
+        mode: BYPASS.into(),
+    })
+    .unwrap();
+    acp.antigravity_launch = None;
+    let Some(Err(why)) = acp.take_restart() else {
+        panic!("the restart has nothing to start from");
+    };
+    assert!(chat::failure::permission::is_reported(&why), "{why}");
+    assert!(why.contains("cannot be restarted"), "{why}");
+}
+
 /// The process a permission mode needs starts what was queued behind the turn
 /// the change waited on, but not what a stop left to the reader, who may have
 /// chosen the mode that approves everything.
