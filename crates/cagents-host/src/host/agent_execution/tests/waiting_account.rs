@@ -39,8 +39,16 @@ fn home(account: &Account) -> PathBuf {
 
 impl Waiting {
     fn new(ask: impl FnOnce(&mut Spec, &Accounts)) -> Self {
+        Self::of(Provider::Claude, ask)
+    }
+
+    fn of(provider: Provider, ask: impl FnOnce(&mut Spec, &Accounts)) -> Self {
         let (host, mut request, path) = fixture();
-        let accounts = Accounts::of(Provider::Claude);
+        let Destination::New(spec) = &mut request.destination else {
+            unreachable!()
+        };
+        spec.provider = provider;
+        let accounts = Accounts::of(provider);
         accounts.keep(&accounts.default, UsageStatus::Ok, 0.1);
         accounts.keep(&accounts.other, UsageStatus::Ok, 0.1);
         take_the_only_slot(&host, &request);
@@ -306,7 +314,7 @@ fn a_waiting_agent_without_a_mode_gets_no_more_permission_elsewhere() {
     .unwrap();
     remove(&waiting.accounts, &waiting.accounts.default);
     let why = waiting.refused();
-    assert!(why.contains("Auto-accept edits"), "{why}");
+    assert!(why.contains("was removed"), "{why}");
 }
 
 #[test]
@@ -324,4 +332,98 @@ fn a_waiting_agent_does_not_start_where_the_model_it_named_is_missing() {
     chosen(&waiting.accounts, waiting.project(), other);
     let why = waiting.refused();
     assert!(why.contains("doesn't offer the model spark"), "{why}");
+}
+
+/// Codex reads the sandbox that `never` leaves out from its configuration, which
+/// says nothing of it here. The accounts have the same, so nothing changes.
+#[test]
+fn a_waiting_codex_agent_moves_between_accounts_configured_alike() {
+    if isolated(&name(
+        "a_waiting_codex_agent_moves_between_accounts_configured_alike",
+    ))
+    .is_some()
+    {
+        return;
+    }
+    let waiting = Waiting::of(Provider::Codex, |spec, _| {
+        spec.permission_mode = Some("never".into());
+    });
+    let accounts = &waiting.accounts;
+    for account in [&accounts.default, &accounts.other] {
+        std::fs::write(home(account).join("config.toml"), "model = \"a\"\n").unwrap();
+    }
+    chosen(accounts, waiting.project(), &accounts.other);
+    let store = registry(&waiting.host).unwrap();
+    let settle = |accepted: &Accepted| {
+        super::super::waiting_account::settle(&waiting.host, &store, accepted, |why| why).unwrap()
+    };
+    let settled = settle(&waiting.accepted).unwrap();
+    assert_eq!(
+        settled.agent.spec,
+        Spec {
+            account: Some(accounts.other.id()),
+            ..waiting.accepted.agent.spec.clone()
+        }
+    );
+    assert_eq!(
+        store.lock().unwrap().agent(settled.agent.id).unwrap(),
+        settled.agent
+    );
+    assert!(settle(&settled).is_none(), "it is settled already");
+}
+
+/// Its first message decides where the agent starts, and what waits behind it
+/// goes to the same conversation.
+#[test]
+fn a_follow_up_goes_where_the_waiting_agent_went() {
+    if isolated(&name("a_follow_up_goes_where_the_waiting_agent_went")).is_some() {
+        return;
+    }
+    let waiting = Waiting::new(|_, _| {});
+    let id = waiting.accepted.agent.id;
+    let (follow_up, start) = super::super::prompt(
+        &waiting.host,
+        &Authority::default(),
+        Submit {
+            destination: Destination::Existing(id),
+            idempotency_key: "follow-up".into(),
+            ..waiting.request.clone()
+        },
+        false,
+    )
+    .unwrap();
+    assert_eq!(
+        start,
+        Start::Queued {
+            behind: Some(waiting.accepted.run.id)
+        }
+    );
+    chosen(
+        &waiting.accounts,
+        waiting.project(),
+        &waiting.accounts.other,
+    );
+    let first = waiting.ran_on(&waiting.accounts.other);
+    eventually(
+        || {
+            super::super::start_queued(&waiting.host, |accepted| accepted.agent.id != id).unwrap();
+            let store = registry(&waiting.host).unwrap();
+            let run = store.lock().unwrap().agent_run(follow_up.run.id).unwrap();
+            run.state.is_terminal()
+        },
+        "the follow-up never ran",
+    );
+    let run = settled(&waiting.host, follow_up.run.id);
+    let agent = registry(&waiting.host)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .agent(id)
+        .unwrap();
+    started_on(&run, &agent, &waiting.accounts.other);
+    assert_eq!(
+        agent.session.map(|session| session.id()),
+        first.session.map(|session| session.id())
+    );
+    assert_eq!(prompts(&waiting.root), 2);
 }
