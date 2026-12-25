@@ -36791,6 +36791,35 @@ fn logical_message_copy_completion_survives_parent_window_eviction() {
 }
 
 #[test]
+fn copying_a_queued_message_listed_by_its_beginning_says_that_it_is_not_whole() {
+    let _context = text_copy::isolated_context();
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let beginning = "x".repeat(chat::QueuedMessage::PREVIEW_BYTES);
+    let ends_alike = format!("Why does it say{}", chat::QueuedMessage::CUT);
+    let (_, target, _handle) = provider_queue(
+        &mut app,
+        vec![
+            provider_message("long", &format!("{beginning} and the rest")),
+            provider_message("short", &ends_alike),
+        ],
+    );
+    app.chat_runtime_mut(target).unwrap().show(true);
+    for (id, copied, whole) in [("long", &beginning, false), ("short", &ends_alike, true)] {
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        let source = runtime
+            .provider_queue
+            .borrow_mut()
+            .get(&runtime.snapshot, id)
+            .unwrap();
+        let source = QueueCopy::Provider(Arc::downgrade(&source), id.into());
+        let task = app.handle_chat_ui(Action::CopyQueued(target, source));
+        assert_chat_copy_task_writes(task, copied);
+        let notice = app.status.take().unwrap().message;
+        assert_eq!(notice == "Copied queued message", whole, "{notice}");
+    }
+}
+
+#[test]
 fn provider_queued_copy_survives_unrelated_streaming_but_refuses_rewrite_removal_and_new_intent() {
     let _context = text_copy::isolated_context();
     let mut app = crate::app::tests::context_inspector_test_app(false);

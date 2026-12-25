@@ -4020,6 +4020,7 @@ impl Cagents {
                 let Some(runtime) = self.chat_runtime_mut(target) else {
                     return Task::none();
                 };
+                let mut cut = false;
                 let text: Option<Arc<str>> = match source {
                     QueueCopy::Initial(source) => runtime
                         .local_prompt_by_source(&source)
@@ -4035,7 +4036,16 @@ impl Cagents {
                         {
                             return Task::none();
                         }
-                        current.map(|current| Arc::from(current.source.text()))
+                        let beginning = runtime
+                            .snapshot
+                            .queued_messages
+                            .iter()
+                            .find(|message| message.id == id)
+                            .and_then(chat::QueuedMessage::cut_text);
+                        cut = beginning.is_some();
+                        beginning
+                            .map(Arc::from)
+                            .or_else(|| current.map(|current| Arc::from(current.source.text())))
                     }
                     QueueCopy::Local(id) => runtime
                         .followups
@@ -4046,10 +4056,14 @@ impl Cagents {
                 let Some(text) = text else {
                     return Task::none();
                 };
-                self.status = Some(TransientNotice::success(
-                    Raised::Asked,
-                    "Copied queued message",
-                ));
+                self.status = Some(if cut {
+                    TransientNotice::warning(
+                        Raised::Asked,
+                        "Copied only the beginning. This message is too long to copy whole while it waits.",
+                    )
+                } else {
+                    TransientNotice::success(Raised::Asked, "Copied queued message")
+                });
                 return text_copy::write_shared_literal(text);
             }
             Action::CopySharedCode(target, text) => {
