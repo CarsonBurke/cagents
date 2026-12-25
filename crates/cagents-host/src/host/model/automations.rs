@@ -1,6 +1,8 @@
 //! Schedule definitions, claims and history share execution's SQLite authority.
 //! No provider, filesystem or account I/O is performed inside a transaction.
 
+use std::borrow::Cow;
+
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::{Serialize, de::DeserializeOwned};
 use uuid::Uuid;
@@ -27,9 +29,9 @@ pub(super) fn migrate_history(tx: &Transaction<'_>) -> Result<(), String> {
 }
 use crate::automations::LifecycleCause;
 use crate::automations::{
-    AccountReason, Automation, Definition, Firing, FiringState, HistoryCursor, HistoryPage,
-    MAX_HISTORY_PAGE, Occurrence, PromptScope, RunAccount, SUBAGENTS_AT_WORK, SessionMode,
-    StartProblem, Summary, Visibility, WAITED_FOR_ANSWER, When,
+    AccountReason, Automation, CommandChoice, Definition, Firing, FiringState, HistoryCursor,
+    HistoryPage, MAX_HISTORY_PAGE, Occurrence, PromptScope, RunAccount, SUBAGENTS_AT_WORK,
+    SessionMode, StartProblem, Summary, Visibility, WAITED_FOR_ANSWER, When,
 };
 use crate::host::automations::target::Identity as TargetIdentity;
 
@@ -2153,6 +2155,8 @@ impl Registry {
             account: None,
             said: None,
             stopped_by: None,
+            command: None,
+            agreed_command: None,
         };
         insert_firing(&tx, &firing, &key, None)?;
         if automation.definition.precheck.is_some() {
@@ -2251,6 +2255,8 @@ impl Registry {
             account: None,
             said: None,
             stopped_by: None,
+            command: None,
+            agreed_command: None,
         };
         insert_firing(
             &tx,
@@ -2453,6 +2459,52 @@ impl Registry {
 
     pub(crate) fn automation(&self, id: Uuid) -> Result<Automation, String> {
         read_automation(&self.db, id)
+    }
+
+    /// The automation as a reply shows it: with what a saved command it runs
+    /// says now, as its next run would follow it, and why the system paused it.
+    pub(crate) fn shown_automation(&self, id: Uuid) -> Result<Automation, String> {
+        let mut automation = self.automation(id)?;
+        if let Some(choice) = &mut automation.definition.command
+            && let Ok(now) = command_instructions(
+                &self.db,
+                choice,
+                &automation.definition.agent.target.directory,
+            )?
+        {
+            choice.name = now.name;
+            choice.revision = Some(now.revision);
+            automation.definition.prompt = now.instructions;
+        }
+        self.explain_pause(&mut automation);
+        Ok(automation)
+    }
+
+    /// Refuses to go on where automation `id` runs a saved command that says
+    /// something other than what the person who agreed to it was `shown`: the
+    /// revision of the command they read. One that can't run at all is left
+    /// to say so itself. What is agreed to is taken up under the same hold of
+    /// the registry, so that no edit comes between.
+    pub(crate) fn require_shown_command(&self, id: Uuid, shown: Option<u64>) -> Result<(), String> {
+        let definition = self.automation(id)?.definition;
+        let Some(choice) = &definition.command else {
+            return Ok(());
+        };
+        let Ok(now) = command_instructions(&self.db, choice, &definition.agent.target.directory)?
+        else {
+            return Ok(());
+        };
+        match shown {
+            Some(shown) if shown == now.revision => Ok(()),
+            Some(_) => Err(format!(
+                "The saved command \"{}\" was changed after you read it here. Read what it says now, then try again.",
+                now.name
+            )),
+            None => Err(format!(
+                "This automation runs the saved command \"{}\", now at revision {}. Read what it says, then confirm with --command-revision {}. A cagents that doesn't know that option has to be updated first.",
+                now.name, now.revision, now.revision
+            )),
+        }
     }
 
     /// Adds to `automation`, read for a reply, why the system paused it.
@@ -2672,6 +2724,8 @@ impl Registry {
         require_revision(&automation, expected_revision)?;
         definition.visibility = definition.visibility.or(automation.definition.visibility);
         definition.settle_account(Some(&automation.definition));
+        settle_question(&tx, &mut definition, Some(&automation.definition));
+        fill_in_command(&tx, &mut definition, Some(&automation.definition))?;
         // A place saved earlier may have closed since; the next run replaces it.
         let (chosen, saved) = (
             &definition.agent.target,
@@ -2688,7 +2742,7 @@ impl Registry {
         // explicit refresh of that definition; it must pause for new consent.
         // A presentation edit never refreshes filesystem authority.
         let material = !definition.same_execution_as(&automation.definition)
-            || (definition == automation.definition && target_changed);
+            || (definition.saved_as(&automation.definition) && target_changed);
         let new_agent =
             !definition.same_launch_as(&automation.definition) || (material && target_changed);
         let new_target = definition.agent.target != automation.definition.agent.target;
@@ -2710,7 +2764,7 @@ impl Registry {
             .ok_or("Automation revision overflow")?;
         // A legacy record can gain boot evidence while its exact device
         // and inode still match. The execution revision and consent stay put.
-        let upgrade_identity = definition == automation.definition
+        let upgrade_identity = definition.saved_as(&automation.definition)
             && !target_changed
             && !previous_target.has_fingerprint()
             && target_identity.has_fingerprint();
@@ -3097,6 +3151,9 @@ pub(super) fn set_enabled_in(
         if automation.blocked.is_some() {
             return Err("Resolve the interrupted run before enabling this automation".into());
         }
+        // Kept with it for what can't follow a command, such as an older
+        // version. `require_shown_command` held it to what the person read.
+        fill_in_command(tx, &mut automation.definition, None)?;
     }
     // A start claimed while it was last enabled is void. A run started by hand
     // meanwhile isn't: what it may do is what is being enabled.
@@ -3160,6 +3217,8 @@ pub(super) fn create_automation_with_id(
     let target_identity = target_identity.into();
     definition.validate()?;
     crate::automations::builtin::check(&definition)?;
+    settle_question(tx, &mut definition, None);
+    fill_in_command(tx, &mut definition, None)?;
     definition
         .visibility
         .get_or_insert(crate::automations::Visibility::Headfull);
@@ -3711,6 +3770,14 @@ impl Registry {
         if attempt.is_some() && !project_open {
             return Err("The automation's project is closed".into());
         }
+        // Whoever starts one by hand was held to what the command says as it
+        // is claimed, under this same hold of the registry.
+        let agreed_command = match (&trigger, &automation.definition.command) {
+            (Trigger::Manual { .. }, Some(choice)) => super::commands::read_live(&tx, choice.id)
+                .ok()
+                .map(|record| record.command.revision),
+            _ => None,
+        };
         let mut firing = Firing {
             id: Uuid::new_v4(),
             automation: id,
@@ -3731,6 +3798,8 @@ impl Registry {
             account: None,
             said: None,
             stopped_by: None,
+            command: None,
+            agreed_command,
         };
         let definition = automation.definition.clone();
         let was_enabled = automation.enabled;
@@ -3972,6 +4041,112 @@ impl Registry {
         Ok(accepted)
     }
 
+    /// Settles or re-prepares a claimed precheck firing proved never to have
+    /// launched a helper (no lease, or only a discarded legacy synthetic
+    /// unknown-start record).
+    pub(crate) fn recover_unlaunched_automation_precheck(
+        &mut self,
+        firing_id: Uuid,
+        now_ms: u64,
+    ) -> Result<UnlaunchedPrecheck, String> {
+        use crate::automations::SkipReason;
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|error| error.to_string())?;
+        let mut firing = read_firing(&tx, firing_id)?;
+        if !matches!(
+            firing.state,
+            FiringState::Prechecking | FiringState::Interrupted
+        ) || firing.run.is_some()
+        {
+            return Ok(UnlaunchedPrecheck::Settled);
+        }
+        let mut automation = read_automation(&tx, firing.automation)?;
+        if !automation.holds(firing.id) {
+            return Ok(UnlaunchedPrecheck::Settled);
+        }
+        if firing.state == FiringState::Interrupted {
+            // An already-stuck unlaunched firing comes free without rebooting,
+            // matching reboot cleanup recovery: release ownership and clear the
+            // block while keeping enabled = false and never resurrecting it.
+            automation.release(firing.id);
+            automation.blocked = None;
+            automation.updated_ms = now_ms;
+            write_automation(&tx, &automation)?;
+            automation_audit::record(
+                &tx,
+                &automation,
+                LifecycleCause::PrecheckRecovered,
+                Some(firing.id),
+            )?;
+            automation_notifications::suppress_precheck(&tx, automation.id, firing.id)?;
+            history::record_never_launched_idempotent(&tx, &firing)?;
+            history::prune_with_cache(
+                &tx,
+                &self.validated_schema_cookie,
+                Some(automation.id),
+                now_ms,
+                crate::automations::HISTORY_RETAINED_ROWS,
+            )?;
+            tx.commit().map_err(|error| error.to_string())?;
+            return Ok(UnlaunchedPrecheck::Settled);
+        }
+        if firing.cancel_requested {
+            firing.state = FiringState::Cancelled;
+            firing.finished_ms = Some(now_ms);
+            firing.diagnostic = Some("Precheck cancelled".into());
+            automation.release(firing.id);
+            automation.updated_ms = now_ms;
+            write_firing(&tx, &firing)?;
+            write_automation(&tx, &automation)?;
+            history::record_never_launched_idempotent(&tx, &firing)?;
+            history::prune_with_cache(
+                &tx,
+                &self.validated_schema_cookie,
+                Some(automation.id),
+                now_ms,
+                crate::automations::HISTORY_RETAINED_ROWS,
+            )?;
+            tx.commit().map_err(|error| error.to_string())?;
+            return Ok(UnlaunchedPrecheck::Settled);
+        }
+        if !still_current(&automation, &firing) || automation.blocked.is_some() {
+            firing.state = FiringState::Skipped;
+            firing.skip = Some(SkipReason::DefinitionChanged);
+            firing.finished_ms = Some(now_ms);
+            firing.diagnostic = None;
+            automation.release(firing.id);
+            automation.updated_ms = now_ms;
+            write_firing(&tx, &firing)?;
+            write_automation(&tx, &automation)?;
+            history::record_never_launched_idempotent(&tx, &firing)?;
+            history::compact(&tx, &mut firing)?;
+            history::prune_with_cache(
+                &tx,
+                &self.validated_schema_cookie,
+                Some(automation.id),
+                now_ms,
+                crate::automations::HISTORY_RETAINED_ROWS,
+            )?;
+            tx.commit().map_err(|error| error.to_string())?;
+            return Ok(UnlaunchedPrecheck::Settled);
+        }
+        let definition = read_definition(&tx, firing.automation, firing.revision)?;
+        if definition.precheck.is_none() {
+            return Err("Precheck firing has no precheck command in its definition".into());
+        }
+        let target_identity = read_target_identity(&tx, firing.automation, firing.revision)?;
+        drop(tx);
+        Ok(UnlaunchedPrecheck::Launch(Box::new(Claimed {
+            firing,
+            definition,
+            target_identity,
+            accepted: None,
+            created: true,
+        })))
+    }
+
     /// Whether asking again for a waiting firing's agent slot would change
     /// it: a slot is free, or the firing no longer waits
     /// or is no longer its automation's to start. It reads only, so the
@@ -4098,6 +4273,14 @@ pub(crate) enum SlotRetry {
     Waiting,
     /// The firing ended without a run, or no longer waits.
     Settled,
+}
+
+/// Outcome of recovering a precheck firing proved never to have launched.
+pub(crate) enum UnlaunchedPrecheck {
+    /// Ownership was released (or already settled); nothing to launch.
+    Settled,
+    /// The claim is still current and ready to launch its precheck once.
+    Launch(Box<Claimed>),
 }
 
 /// The account an automation's new agent starts on.
@@ -4298,6 +4481,50 @@ fn accept_firing(
         }
         return Ok(None);
     }
+    // A saved command is read as it is now, in the transaction that accepts
+    // the run, whose request then keeps what it said.
+    //
+    // An older version saves an automation without its command, which only
+    // the revision claimed under then still has. What its page shows runs.
+    let followed = definition.command.as_ref().filter(|choice| {
+        let current = &automation.definition.command;
+        current
+            .as_ref()
+            .is_some_and(|current| current.same_run_as(choice))
+    });
+    let instructions = match followed {
+        Some(choice) => match command_instructions(tx, choice, &launch.target.directory)? {
+            Ok(now)
+                if matches!(firing.trigger, crate::automations::Trigger::Manual { .. })
+                    && firing.agreed_command != Some(now.revision) =>
+            {
+                let why = format!(
+                    "The saved command \"{}\" was changed while this run waited to start, so it didn't. Read what it says now, then run it again.",
+                    now.name
+                );
+                firing.command = Some(now.name);
+                refuse_start(tx, automation, firing, why, None, now_ms)?;
+                return Ok(None);
+            }
+            Ok(now) => {
+                firing.command = Some(now.name);
+                Cow::Owned(now.instructions)
+            }
+            Err(why) => {
+                firing.command = Some(choice.name.clone());
+                refuse_start(
+                    tx,
+                    automation,
+                    firing,
+                    why,
+                    Some(StartProblem::Command),
+                    now_ms,
+                )?;
+                return Ok(None);
+            }
+        },
+        None => Cow::Borrowed(definition.prompt.as_str()),
+    };
     // What the firing's event said follows the automation's own prompt.
     let input: Option<String> = tx
         .query_row(
@@ -4312,9 +4539,9 @@ fn accept_firing(
         // The prompt is all the person's own, naming what it wants of the item.
         _ if work.is_some() => work
             .as_ref()
-            .map_or_else(String::new, |work| work.prompt(&definition.prompt)),
-        Some(input) => format!("{}\n\n{input}", definition.prompt.trim_end()),
-        None => definition.prompt.clone(),
+            .map_or_else(String::new, |work| work.prompt(&instructions)),
+        Some(input) => format!("{}\n\n{input}", instructions.trim_end()),
+        None => instructions.to_string(),
     };
     let request = Submit {
         name: None,
@@ -4344,7 +4571,7 @@ fn accept_firing(
                 agent,
                 automation.channel.filter(|_| keeps_channel),
                 &launch,
-                &definition.prompt,
+                &instructions,
             )?,
             Destination::New(_) | Destination::Saved(..) => false,
         };
@@ -4434,6 +4661,107 @@ fn accept_firing(
             Ok(None)
         }
     }
+}
+
+/// A saved command as an automation's run would follow it now.
+struct CommandNow {
+    name: String,
+    revision: u64,
+    instructions: String,
+}
+
+/// What the saved command `choice` names is called and tells an agent in
+/// `directory` to do, or why no automation can run it as it is.
+fn command_instructions(
+    db: &Connection,
+    choice: &CommandChoice,
+    directory: &std::path::Path,
+) -> Result<Result<CommandNow, String>, String> {
+    use crate::commands::RunError;
+    let command = match super::commands::read_live(db, choice.id) {
+        Ok(record) => record.command,
+        Err(RunError::CommandUnavailable { .. }) => {
+            return Ok(Err(format!(
+                "The saved command \"{}\" was removed. Choose another for this automation.",
+                choice.name
+            )));
+        }
+        Err(error) => return Err(error.to_string()),
+    };
+    let (revision, definition) = (command.revision, command.definition);
+    Ok(
+        match definition.render_unattended(
+            directory,
+            choice.input.as_deref(),
+            choice.question.as_deref(),
+        ) {
+            Ok(instructions) => Ok(CommandNow {
+                name: definition.name,
+                revision,
+                instructions,
+            }),
+            Err(why) => Err(format!(
+                "The saved command \"{}\" can't run: {why}.",
+                definition.name
+            )),
+        },
+    )
+}
+
+/// Records which question of its command `definition`, as it is being saved,
+/// has an answer for, where whoever saves it doesn't say. An answer kept from
+/// `saved` stays the answer to what was asked then; any other is to what is
+/// asked now.
+fn settle_question(db: &Connection, definition: &mut Definition, saved: Option<&Definition>) {
+    let Some(choice) = &mut definition.command else {
+        return;
+    };
+    if choice.input.is_none() {
+        choice.question = None;
+    } else if choice.question.is_none() {
+        let kept = saved
+            .and_then(|saved| saved.command.as_ref())
+            .filter(|saved| saved.id == choice.id && saved.input == choice.input);
+        choice.question = match kept {
+            Some(kept) => kept.question.clone(),
+            // A command that can't be read is refused as it is filled in.
+            None => super::commands::read_live(db, choice.id)
+                .ok()
+                .and_then(|record| record.command.definition.input_label),
+        };
+    }
+}
+
+/// Has `definition` hold what the saved command it runs is called and says
+/// now, as it is saved in place of `saved`. One that can't run is refused,
+/// unless it is the one `saved` runs, so that anything else can be edited.
+fn fill_in_command(
+    db: &Connection,
+    definition: &mut Definition,
+    saved: Option<&Definition>,
+) -> Result<(), String> {
+    let Some(choice) = &mut definition.command else {
+        return Ok(());
+    };
+    match command_instructions(db, choice, &definition.agent.target.directory)? {
+        Ok(now) => {
+            choice.name = now.name;
+            choice.revision = Some(now.revision);
+            definition.prompt = now.instructions;
+        }
+        Err(why) => {
+            let Some((saved, prompt)) = saved
+                .and_then(|saved| Some((saved.command.as_ref()?, &saved.prompt)))
+                .filter(|(saved, _)| saved.same_run_as(choice))
+            else {
+                return Err(why);
+            };
+            choice.name.clone_from(&saved.name);
+            choice.revision = saved.revision;
+            definition.prompt.clone_from(prompt);
+        }
+    }
+    Ok(())
 }
 
 /// How `automation` starts an agent as `definition` has it now, once it has

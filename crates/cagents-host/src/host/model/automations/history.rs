@@ -217,6 +217,21 @@ pub(super) fn record_never_launched(tx: &Transaction<'_>, firing: &Firing) -> Re
     Ok(())
 }
 
+/// Idempotent equivalent of [`record_never_launched`] for post-crash recovery
+/// of a firing that never spawned a precheck helper.
+pub(super) fn record_never_launched_idempotent(
+    tx: &Transaction<'_>,
+    firing: &Firing,
+) -> Result<(), String> {
+    tx.execute(
+        "INSERT INTO automation_precheck_history_cleanup(firing,revision,evidence) VALUES(?1,?2,'not_launched')
+         ON CONFLICT(firing) DO UPDATE SET evidence=excluded.evidence WHERE revision=excluded.revision",
+        params![firing.id.to_string(), firing.revision],
+    )
+    .map_err(|error| error.to_string())?;
+    Ok(())
+}
+
 pub(super) fn insert_or_coalesce(
     tx: &Transaction<'_>,
     firing: &mut Firing,
@@ -248,7 +263,7 @@ pub(super) fn insert_or_coalesce(
 
 /// Coalesce only adjacent insertion-order rows after actual cleanup, including
 /// a newer consecutive group which could not merge while this owner was live.
-fn compact(tx: &Transaction<'_>, firing: &mut Firing) -> Result<(), String> {
+pub(super) fn compact(tx: &Transaction<'_>, firing: &mut Firing) -> Result<(), String> {
     let previous:Option<(String,String)>=tx.query_row(
         "SELECT id,record FROM automation_firings WHERE automation=?1 AND id=(SELECT previous_firing FROM automation_firings WHERE id=?2)",
         params![firing.automation.to_string(),firing.id.to_string()],|row|Ok((row.get(0)?,row.get(1)?)))

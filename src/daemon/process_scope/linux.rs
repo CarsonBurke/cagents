@@ -288,13 +288,21 @@ fn same_namespace(own: &str, own_pid: u32, peer: &str, peer_pid: i32) -> bool {
 }
 
 fn peer_alive(peer: &OwnedFd) -> bool {
-    let mut descriptor = libc::pollfd {
-        fd: peer.as_raw_fd(),
-        events: libc::POLLIN,
-        revents: 0,
-    };
-    // SAFETY: the owned pidfd and one initialized pollfd remain live.
-    unsafe { libc::poll(&mut descriptor, 1, 0) == 0 }
+    loop {
+        let mut descriptor = libc::pollfd {
+            fd: peer.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: the owned pidfd and one initialized pollfd remain live.
+        let ready = unsafe { libc::poll(&mut descriptor, 1, 0) };
+        if ready >= 0 {
+            return ready == 0;
+        }
+        if io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+            return false;
+        }
+    }
 }
 
 fn connect_nonblocking(path: &Path) -> io::Result<UnixStream> {

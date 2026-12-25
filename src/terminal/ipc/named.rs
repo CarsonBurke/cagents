@@ -650,13 +650,17 @@ mod automation_reply_json {
     }
 }
 
-/// [`automation_reply_json`] for a request, with the ID to create an
-/// automation under, which the positional layout has no place for.
+/// [`automation_reply_json`] for a request, carrying fields the positional
+/// layout has no place for: the ID to create an automation under, and the
+/// command revision the person was shown.
 mod automation_request_json {
-    use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
+    use serde::{Deserialize, Deserializer, Serialize, Serializer, de, ser};
+    use serde_json::Value;
     use uuid::Uuid;
 
     use crate::automations::{Definition, Request};
+
+    const SHOWN_COMMAND: &str = "shown_command";
 
     #[derive(Serialize)]
     enum WithId<'a> {
@@ -674,23 +678,36 @@ mod automation_request_json {
         },
     }
 
+    /// The fields of the request in `json`, which names its kind outside them.
+    fn fields(json: &mut Value) -> Option<&mut serde_json::Map<String, Value>> {
+        json.as_object_mut()?.values_mut().next()?.as_object_mut()
+    }
+
     pub(super) fn serialize<S: Serializer>(
         request: &Request,
         serializer: S,
     ) -> Result<S::Ok, S::Error> {
-        match request {
-            Request::Create {
-                id: Some(id),
-                definition,
-            } => super::automation_reply_json::serialize(
+        if let Request::Create {
+            id: Some(id),
+            definition,
+        } = request
+        {
+            return super::automation_reply_json::serialize(
                 &WithId::Create {
                     id: *id,
                     definition,
                 },
                 serializer,
-            ),
-            _ => super::automation_reply_json::serialize(request, serializer),
+            );
         }
+        let Some(shown) = request.shown_command() else {
+            return super::automation_reply_json::serialize(request, serializer);
+        };
+        let mut json = serde_json::to_value(request).map_err(ser::Error::custom)?;
+        if let Some(fields) = fields(&mut json) {
+            fields.insert(SHOWN_COMMAND.into(), shown.into());
+        }
+        json.to_string().serialize(serializer)
     }
 
     pub(super) fn deserialize<'de, D: Deserializer<'de>>(
@@ -702,6 +719,12 @@ mod automation_request_json {
             let IdOf::Create { id: sent } =
                 serde_json::from_str(&json).map_err(de::Error::custom)?;
             *id = sent;
+        }
+        if let Some(shown) = request.shown_command_mut() {
+            let mut json: Value = serde_json::from_str(&json).map_err(de::Error::custom)?;
+            *shown = fields(&mut json)
+                .and_then(|fields| fields.get(SHOWN_COMMAND))
+                .and_then(Value::as_u64);
         }
         Ok(request)
     }
@@ -900,6 +923,30 @@ pub struct ChatStopReply {
 impl Operation for ChatStop {
     const CAPABILITY: Capability = Capability::ChatStop;
     type Reply = ChatStopReply;
+}
+
+/// Stops one task an agent left running in a conversation the client has
+/// attached, and nothing else that runs there: neither a turn nor another
+/// task. A daemon without this capability is never asked, and its chats show
+/// no control for it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatTaskStop {
+    pub chat: TerminalId,
+    /// The [`Task::item`](crate::agent::background::Task::item) of the task.
+    /// None only asks whether this conversation's agent can stop one.
+    pub item: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ChatTaskStopReply {
+    /// Whether one task can be stopped here.
+    Able(bool),
+    Stop(crate::chat::TaskStop),
+}
+
+impl Operation for ChatTaskStop {
+    const CAPABILITY: Capability = Capability::ChatTaskStop;
+    type Reply = ChatTaskStopReply;
 }
 
 /// Lists the agents a conversation started through cagents: those whose
@@ -2235,7 +2282,7 @@ impl NamedEnvelope {
             request_id,
             proof,
             name: capability.name().to_owned(),
-            payload: postcard::to_stdvec(&payload)?,
+            payload: postcard::to_allocvec(&payload)?,
         })
     }
 
@@ -2883,6 +2930,18 @@ mod tests {
                     agent: crate::model::AgentId::from_uuid(uuid::Uuid::from_u128(3)),
                 }),
             }),
+        );
+    }
+
+    #[test]
+    fn chat_task_stop_frames_match_the_recording() {
+        exchange_matches_its_recording(
+            330,
+            &ChatTaskStop {
+                chat: TerminalId::from_uuid(uuid::Uuid::from_u128(1)),
+                item: Some("call".into()),
+            },
+            &ChatTaskStopReply::Stop(crate::chat::TaskStop::Refused("no".into())),
         );
     }
 
@@ -3754,6 +3813,7 @@ mod tests {
             paused_because: None,
             visibility: Visibility::Headfull,
             event: None,
+            command: None,
             builtin: None,
         }]);
         let request = NamedEnvelope::new(298, 41, proof.clone(), feature, request).unwrap();
@@ -3776,6 +3836,41 @@ mod tests {
             let mut bytes = Vec::new();
             write_frame(&mut bytes, &envelope.wire()).unwrap();
             assert_eq!(hex(&bytes), fixture[name].as_str().unwrap(), "{name}");
+        }
+    }
+
+    /// The command revision a person was shown travels with what they agreed
+    /// to, and only there.
+    #[test]
+    fn a_shown_command_travels_in_the_json_request_alone() {
+        use crate::automations::Request;
+        let run = |shown_command| Request::RunNow {
+            id: uuid::Uuid::from_u128(1),
+            execution_revision: 2,
+            request: uuid::Uuid::from_u128(3),
+            confirmed: true,
+            shown_command,
+        };
+        let enable = |shown_command| Request::SetEnabled {
+            id: uuid::Uuid::from_u128(1),
+            revision: 2,
+            enabled: true,
+            confirmed: true,
+            shown_command,
+        };
+        for (shown, plain) in [(run(Some(7)), run(None)), (enable(Some(7)), enable(None))] {
+            for operation in [&shown, &plain] {
+                let bytes = postcard::to_allocvec(&AutomationJson {
+                    authority: crate::agent_execution::Authority::default(),
+                    operation: operation.clone(),
+                })
+                .unwrap();
+                let read: AutomationJson = postcard::from_bytes(&bytes).unwrap();
+                assert_eq!(read.operation, *operation);
+            }
+            let bytes = postcard::to_allocvec(&shown).unwrap();
+            assert_eq!(bytes, postcard::to_allocvec(&plain).unwrap());
+            assert_eq!(postcard::from_bytes::<Request>(&bytes).unwrap(), plain);
         }
     }
 
@@ -3819,7 +3914,6 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn automation_json_frames_match_the_recording() {
         use crate::automations::{
@@ -4399,7 +4493,7 @@ mod tests {
             serde_json::to_value(&outcome).unwrap(),
             serde_json::json!({"Failed": "Claude Code could not read usage just now"})
         );
-        let sent = postcard::to_stdvec(&AccountCheckReply(AccountChecked::new(outcome.clone())));
+        let sent = postcard::to_allocvec(&AccountCheckReply(AccountChecked::new(outcome.clone())));
         let AccountCheckReply(read) = postcard::from_bytes(&sent.unwrap()).unwrap();
         assert_eq!(read.into_outcome(), outcome);
     }
@@ -4685,7 +4779,7 @@ mod tests {
             (crate::device_trust::RelayReach::Hooked, 3u8),
         ] {
             let reply = RelayReply::Replied { reach, waits: true };
-            let encoded = postcard::to_stdvec(&reply).unwrap();
+            let encoded = postcard::to_allocvec(&reply).unwrap();
             assert_eq!(encoded, vec![3, wire_index, 1]);
             assert_eq!(postcard::from_bytes::<RelayReply>(&encoded).unwrap(), reply);
         }
