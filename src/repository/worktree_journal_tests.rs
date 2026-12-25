@@ -2455,6 +2455,39 @@ fn intelligent_creation_rejects_checked_out_dirty_branch_without_reset() {
     assert!(!fixture.request.destination.exists());
 }
 
+/// Git lists a submodule's main checkout as the directory holding its data,
+/// where a person has nothing to open.
+#[test]
+fn a_branch_in_a_submodules_own_folder_names_that_folder() {
+    let mut fixture = Fixture::new();
+    let folder = fixture.request.repository.canonicalize().unwrap();
+    // As `git submodule add` leaves one.
+    fixture.git(&["init", "--separate-git-dir", "../data"]);
+    fixture.git(&["config", "core.worktree", "../repo"]);
+    fixture.request.repository = folder.parent().unwrap().join("data");
+    assert!(matches!(
+        fixture
+            .service
+            .resolve_worktree_request(&fixture.input("main"), &CancellationToken::new()),
+        Err(RepositoryError::Validation(
+            ValidationError::BranchCheckedOut { path, missing: false, .. }
+        )) if path == folder
+    ));
+    // The same for one checked out there after the name was accepted.
+    fixture.request.repository.clone_from(&folder);
+    fixture.git(&["branch", "topic"]);
+    fixture.resolve(fixture.input("topic"));
+    fixture.git(&["switch", "topic"]);
+    let report = fixture.run(&CancellationToken::new());
+    assert_eq!(
+        report.state,
+        WorktreeOperationState::NotCreated,
+        "{report:?}"
+    );
+    let place = format!("already checked out at {}", folder.display());
+    assert!(report.detail.contains(&place), "{report:?}");
+}
+
 #[test]
 fn intelligent_creation_disambiguates_remotes_before_fetching() {
     let mut fixture = Fixture::new();

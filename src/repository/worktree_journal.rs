@@ -828,7 +828,7 @@ impl<E: ProcessExecutor> RepositoryService<E> {
                 ).into());
             }
             if let Some(worktree) = self
-                .list_worktrees(&journal.request.repository, cancellation)?
+                .list_checkouts(&journal.request.repository, cancellation)?
                 .iter()
                 .find(|worktree| {
                     worktree.branch.as_deref() == Some(journal.request.branch.full_ref().as_str())

@@ -2566,6 +2566,35 @@ fn packed_nested_branches_repair_absent_tracking_and_can_fast_forward() {
     }
 }
 
+/// Git lists a submodule's main checkout as the directory holding its data.
+#[test]
+fn a_pull_request_is_checked_out_in_a_submodules_own_folder() {
+    if isolated_fixture_case(concat!(
+        module_path!(),
+        "::",
+        stringify!(a_pull_request_is_checked_out_in_a_submodules_own_folder)
+    )) {
+        return;
+    }
+    let mut fixture = Fixture::new(true);
+    fixture.root = fixture.root.canonicalize().unwrap();
+    // As `git submodule add` leaves one.
+    run_git(&fixture.root, &["init", "--separate-git-dir", "../data"]);
+    run_git(&fixture.root, &["config", "core.worktree", "../checkout"]);
+    let expected = fixture.advance(|root| fs::write(root.join("file"), "new\n").unwrap());
+    let verified = fixture
+        .apply(&fixture.prepare(&fixture.request(expected.clone())))
+        .unwrap();
+    assert_eq!(verified.path(), fixture.root);
+    assert_eq!(verified.head(), &expected);
+    assert_eq!(fs::read(fixture.root.join("file")).unwrap(), b"new\n");
+    assert_eq!(git_text(&fixture.root, &["status", "--porcelain"]), "");
+    assert_eq!(
+        git_text(&fixture.root, &["config", "core.worktree"]),
+        "../checkout"
+    );
+}
+
 #[test]
 fn missing_ref_namespace_never_follows_a_foreign_symlink_parent() {
     if isolated_fixture_case(concat!(
