@@ -746,7 +746,7 @@ fn a_full_agent_answers_a_persons_chat_and_closes_any_session_and_channel() {
     worker.idempotency_key = "worker".into();
     let worker = submit(&host, &limited, worker).unwrap();
     assert_eq!(settled(&host, worker.run.id).state, State::Succeeded);
-    let (worker, _) = status(&host, &Authority::default(), worker.agent.id).unwrap();
+    let (worker, _) = answerable_status(&host, &lead, worker.agent.id).unwrap();
     let Some(HostedSession::Chat(delegated)) = worker.session else {
         panic!("expected the agent's chat");
     };

@@ -3591,7 +3591,9 @@ fn committed_native_dispatch_is_idempotent_and_children_have_real_scoped_authori
     );
     assert_eq!(settled(&host, child.run.id).state, State::Succeeded);
     assert!(status(&host, &Authority::default(), child.agent.id).is_err());
-    assert!(close(&host, &Authority::default(), child.agent.id).is_err());
+    let limited = agent_authority(&host, child.agent.id);
+    let refused = close(&host, &limited, parent.id).unwrap_err();
+    assert!(refused.contains("does not own"), "{refused}");
     assert!(close(&host, &authority, child.agent.id).unwrap().closed);
 
     // An ordinary UI ChatClose must publish the pane tombstone in its first
@@ -5607,9 +5609,14 @@ fn directory_lists_live_sessions_with_relations_and_without_granting_control() {
         child.agent.channel()
     );
 
-    // Seeing a session confers no control over it.
+    // Seeing a session confers no control over it. Only the person, or an
+    // agent with Full approvals, closes one another started.
     assert!(status(&host, &child_authority, parent.agent.id).is_err());
-    assert!(close(&host, &Authority::default(), child.agent.id).is_err());
+    let refused = close(&host, &child_authority, parent.agent.id).unwrap_err();
+    assert!(refused.contains("does not own"), "{refused}");
+    let closed = close(&host, &Authority::default(), child.agent.id).unwrap();
+    assert!(closed.closed);
+    assert_eq!(closed.origin, child.agent.origin);
 }
 
 #[test]
@@ -6568,11 +6575,16 @@ fn the_person_answers_what_an_automations_run_asks() {
     let stopped = settled(&host, accepted.run.id);
     assert_eq!(stopped.state, State::Cancelled, "{stopped:?}");
     let registry = registry(&host).unwrap();
-    let registry = registry.lock().unwrap();
-    assert_eq!(
-        registry.automation_firing(firing).unwrap().state,
-        crate::automations::FiringState::Cancelled
-    );
+    let mut registry = registry.lock().unwrap();
+    // The scheduler, which this fixture runs without, copies how the run
+    // ended to its firing.
+    let ended = registry
+        .reconcile_automation_run(stopped.id, now())
+        .unwrap()
+        .unwrap();
+    assert_eq!(ended.id, firing);
+    assert_eq!(ended.state, crate::automations::FiringState::Cancelled);
+    assert!(ended.release_pending, "the scheduler lets go of its agent next");
     assert!(matches!(
         registry.agent(accepted.agent.id).unwrap().origin,
         Origin::Automation { .. }
