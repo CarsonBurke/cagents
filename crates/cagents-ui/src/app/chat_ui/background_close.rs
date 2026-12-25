@@ -3632,6 +3632,7 @@ mod tests {
         assert_eq!(app.stop_notices().len(), 1);
         drop(app.handle_chat_ui(Action::KeepRunningParkedStop(source.id)));
         assert!(app.chat_ui.background_closes[&target].parked);
+        assert!(app.status.take().is_some(), "it can't be taken back");
         drop(app.handle_chat_ui(Action::DismissParkedStop(source.id)));
         assert!(app.chat_ui.background_closes[&target].parked);
         assert_eq!(saved(&app), receipt);
