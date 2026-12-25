@@ -1746,6 +1746,44 @@ fn a_chat_shown_again_catches_up_with_what_it_missed() {
     }
 }
 
+/// The window follows what arrives, and would push out what a reader reads.
+/// One left at the first line of an answer takes it over with the first notch
+/// from there, whichever way, and further notches cost the model nothing.
+#[test]
+fn a_reader_left_at_an_answer_says_once_that_they_read_on() {
+    let long = "One line of a long answer.\n\n".repeat(80);
+    for (y, expected) in [(-40.0, Page::Newer), (40.0, Page::Earlier)] {
+        let mut reader = NativeReader::new(&[
+            said("before", chat::Role::Assistant, long.clone()),
+            said("prompt", chat::Role::User, "Why?"),
+            said("answer", chat::Role::Assistant, long.clone()),
+        ]);
+        reader.drain();
+        drop(reader.fresh_frame());
+        reader.lay_out();
+        let rest = reader.runtime().scroll_memory.resting();
+        assert_eq!(rest.expect("rests at its first line").message, "answer");
+
+        let mut frame = reader.frame();
+        let over = iced::mouse::Cursor::Available(frame.read().viewport.center());
+        let mut notch = || {
+            let wheel = iced::mouse::Event::WheelScrolled {
+                delta: iced::mouse::ScrollDelta::Pixels { x: 0.0, y },
+            };
+            let messages = frame.update(iced::Event::Mouse(wheel), over);
+            messages
+                .into_iter()
+                .filter_map(|message| match message {
+                    Message::ChatUi(Action::Scrolled(_, None, _, direction)) => direction,
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(notch(), [expected]);
+        assert!(notch().is_empty());
+    }
+}
+
 /// A reply or prompt shorter than its Copy and time keeps those on one line,
 /// as wide as they are drawn alone, rather than wrapping them into the
 /// message's own width over the message (#7686): a prompt's beneath it, at
@@ -7546,8 +7584,8 @@ fn fixture_accounts() -> ChatAccounts<'static> {
 }
 
 /// A draft says why it won't start on the reader's default only while Send
-/// may choose its account: one that names a skill or a command starts on the
-/// account it shows, and a started chat has its account already.
+/// may choose its account: one that is a command starts on the account it
+/// shows, and a started chat has its account already.
 #[test]
 fn a_draft_says_why_it_leaves_the_default_while_send_may_choose() {
     let (mut runtime, _handle) = furnished_runtime();
@@ -7566,7 +7604,7 @@ fn a_draft_says_why_it_leaves_the_default_while_send_may_choose() {
     for (draft, said) in [
         ("", accounts.rerouted),
         ("Fix the layout", accounts.rerouted),
-        ("/review the layout", None),
+        ("/review the layout", accounts.rerouted),
         ("/resume layout", None),
     ] {
         runtime.replace_draft(text_editor::Content::with_text(draft));

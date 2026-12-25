@@ -316,6 +316,9 @@ struct Tracked {
     /// Uncovered only because native registration failed, so registering
     /// the same plan again may restore coverage.
     watch_recoverable: bool,
+    /// The latest scan that followed a tracked directory coming into place,
+    /// which only a registration after it is sure to watch.
+    directories_scan: u64,
     hints: Arc<scan::ForgeHints>,
     forge: Forge,
     snapshot: Option<Arc<forge::Snapshot>>,
@@ -373,6 +376,7 @@ impl Tracked {
             covered: false,
             unwatched: None,
             watch_recoverable: false,
+            directories_scan: 0,
             hints: Arc::default(),
             forge: Forge::Pending,
             snapshot: None,
@@ -391,6 +395,23 @@ impl Tracked {
             read_at: None,
             conversation_watched: false,
         }
+    }
+
+    /// Whether edits to `worktree`'s files go unseen though Git's bookkeeping
+    /// is watched. While a checkout can't be planned the project keeps its
+    /// last plan, and nothing watches a worktree that came or moved since.
+    fn files_unwatched(&self, worktree: &scan::Worktree) -> bool {
+        self.unwatched
+            .as_ref()
+            .is_some_and(|unwatched| unwatched.contains(&worktree.id))
+            || self.local.as_ref().is_some_and(|local| {
+                local.plan_error.is_some()
+                    && !local
+                        .plan
+                        .iter()
+                        .flat_map(|plan| &plan.worktrees)
+                        .any(|planned| planned.id == worktree.id && planned.root == worktree.path)
+            })
     }
 
     /// Whether this project polls at the watched cadence: a window watches
@@ -744,8 +765,10 @@ impl Shared {
         let last = tracked.last_scan?;
         let worktrees = tracked.local.iter().flat_map(|local| &local.worktrees);
         match &tracked.unwatched {
-            Some(unwatched) => worktrees
-                .filter(|worktree| unwatched.contains(&worktree.id) && self.worktree_live(worktree))
+            Some(_) => worktrees
+                .filter(|worktree| {
+                    tracked.files_unwatched(worktree) && self.worktree_live(worktree)
+                })
                 .map(|worktree| worktree.status_read_at.unwrap_or(last) + ACTIVE_POLL)
                 .min(),
             None => std::iter::once(Self::list_due(tracked, last))
@@ -776,10 +799,10 @@ impl Shared {
         let worktrees = tracked.local.iter().flat_map(|local| &local.worktrees);
         Some(match &tracked.unwatched {
             // Every live worktree is due within one active poll.
-            Some(unwatched) => git_watch::Change {
+            Some(_) => git_watch::Change {
                 worktrees: worktrees
                     .filter(|worktree| {
-                        unwatched.contains(&worktree.id) && self.worktree_live(worktree)
+                        tracked.files_unwatched(worktree) && self.worktree_live(worktree)
                     })
                     .map(|worktree| worktree.id)
                     .collect(),
@@ -826,7 +849,7 @@ impl Shared {
     fn read_stale(&mut self, now: Instant) -> bool {
         let mut asked = false;
         for tracked in self.projects.values_mut() {
-            let (Some(unwatched), Some(local), Some(last)) =
+            let (Some(_), Some(local), Some(last)) =
                 (&tracked.unwatched, &tracked.local, tracked.last_scan)
             else {
                 continue;
@@ -835,7 +858,7 @@ impl Shared {
                 .worktrees
                 .iter()
                 .filter(|worktree| {
-                    unwatched.contains(&worktree.id)
+                    tracked.files_unwatched(worktree)
                         && now.saturating_duration_since(worktree.status_read_at.unwrap_or(last))
                             >= SHOWN_STALE
                 })
@@ -2248,7 +2271,19 @@ impl Handle {
                 // Conversations may have been told the project has no
                 // repository while it could not be read.
                 let recovered = tracked.scan_error.take().is_some();
+                // Each scan tries again, and mostly fails the same way.
+                if let Some(error) = &local.plan_error
+                    && tracked
+                        .local
+                        .as_ref()
+                        .is_none_or(|before| before.plan_error.as_ref() != Some(error))
+                {
+                    tracing::warn!(%error, project = %tracked.name, "the Work board could not plan which files to watch");
+                }
                 tracked.local = Some(Arc::new(local));
+                if job.change.directories {
+                    tracked.directories_scan = job.sequence;
+                }
                 if job.full {
                     tracked.last_full_scan = tracked.last_scan;
                 }
@@ -2944,6 +2979,7 @@ impl Scanner {
                     (
                         plan,
                         tracked.scans,
+                        tracked.directories_scan,
                         !tracked.covered
                             && tracked.watch_recoverable
                             && tracked.scan_error.is_none(),
@@ -2951,12 +2987,14 @@ impl Scanner {
                 ))
             })
             .collect::<BTreeMap<_, _>>();
-        // A plan read again the same asks for the same watches: the index
-        // identity it also carries only saves its next census read.
+        // A plan read again the same asks for the same watches, unless a
+        // directory it names has come into place since: the index identity it
+        // also carries only saves its next census read.
         let unchanged = plans.len() == self.configured.len()
-            && plans.iter().all(|(id, (plan, scan, retry))| {
+            && plans.iter().all(|(id, (plan, scan, directories, retry))| {
                 self.configured.get(id).is_some_and(|configured| {
                     (Arc::ptr_eq(&configured.plan, plan) || configured.plan == *plan)
+                        && *directories <= configured.scan
                         && (!retry
                             || *scan == configured.scan
                             || configured.attempted.elapsed() < ACTIVE_POLL)
@@ -2968,11 +3006,11 @@ impl Scanner {
             // retry no faster than active polling. Coverage acknowledgements
             // and idle coordinator wakes alone must not create a registration
             // loop, and a plan that is polled by design is never retried.
-            monitor.configure(plans.values().map(|(plan, _, _)| plan.clone()).collect());
+            monitor.configure(plans.values().map(|(plan, ..)| plan.clone()).collect());
             let attempted = Instant::now();
             self.configured = plans
                 .into_iter()
-                .map(|(id, (plan, scan, _))| {
+                .map(|(id, (plan, scan, ..))| {
                     (
                         id,
                         ConfiguredWatch {

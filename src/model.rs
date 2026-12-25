@@ -80,12 +80,6 @@ pub enum Residency {
     },
 }
 
-impl Residency {
-    pub fn is_renderable(&self) -> bool {
-        matches!(self, Self::Hot)
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CardState {
     pub id: CardId,
@@ -1382,10 +1376,6 @@ impl ChannelTitleSource {
     /// the channel's conversation.
     pub fn is_given(self) -> bool {
         matches!(self, Self::Manual | Self::Agent)
-    }
-
-    pub fn accepts(self, title: &str, suggested: Self) -> bool {
-        !suggested.is_given() && (title.is_empty() || suggested > self)
     }
 
     /// Refreshes from the same conversation only after its shared ownership has

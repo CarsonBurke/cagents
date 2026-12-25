@@ -1024,7 +1024,7 @@ impl Registry {
         version: u32,
     ) -> Result<(WorkspaceModel, Vec<crate::model::CardId>), String> {
         let model = self.model_snapshot(version)?;
-        let closed = views::store::closed_pane_ids(&self.db)?;
+        let closed = views::store::closed_pane_ids(&self.db, version)?;
         Ok((model, closed))
     }
 
@@ -2725,9 +2725,6 @@ mod tests {
             vec![second.clone(), chat.clone(), first.clone()]
         );
         assert!(!registry.apply(&edit).unwrap().changed);
-        let mut folded = WorkspaceModel::default();
-        folded.fold(applied.model.sequence, &edit);
-        assert_eq!(folded.navigation_orders, applied.model.navigation_orders);
         drop(registry);
         let mut registry = Registry::at(&database).unwrap();
         assert_eq!(
@@ -2763,7 +2760,7 @@ mod tests {
     }
 
     #[test]
-    fn a_noop_drag_keeps_new_channels_above_saved_order_in_fold_peers_and_restart() {
+    fn a_noop_drag_keeps_new_channels_above_saved_order_in_peers_and_restart() {
         use crate::workspace_model::NavigationItem;
         let directory = tempfile::tempdir().unwrap();
         let database = directory.path().join("navigation.sqlite3");
@@ -2811,10 +2808,6 @@ mod tests {
             applied.model.channels, created.channels,
             "drag changes no channel identity, title or rank"
         );
-        let mut folded = saved;
-        folded.fold(created.sequence, &create);
-        folded.fold(applied.model.sequence, &drag);
-        assert_eq!(folded.navigation_orders, applied.model.navigation_orders);
         let repeated = registry.apply(&drag).unwrap();
         assert!(!repeated.changed);
         assert_eq!(repeated.model.sequence, applied.model.sequence);
@@ -2842,8 +2835,6 @@ mod tests {
             moved.model.navigation_orders[0].items,
             vec![worktree, old, added_worktree, newest]
         );
-        folded.fold(moved.model.sequence, &move_newest);
-        assert_eq!(folded.navigation_orders, moved.model.navigation_orders);
         assert_eq!(
             peer.model().unwrap().navigation_orders,
             moved.model.navigation_orders
@@ -3220,17 +3211,17 @@ mod tests {
             .unwrap();
         drop(registry);
         let mut registry = Registry::at(&path).unwrap();
-        let mut observed = registry.model().unwrap();
-        assert_eq!(observed.projects[0].kind, ProjectKind::Folder);
+        assert_eq!(
+            registry.model().unwrap().projects[0].kind,
+            ProjectKind::Folder
+        );
         let repeat = ModelEdit::ReopenProject {
             repository: "/folder".into(),
             name: "Renamed".into(),
             kind: ProjectKind::Git,
         };
         let applied = registry.apply(&repeat).unwrap();
-        observed.fold(applied.model.sequence, &repeat);
         assert_eq!(applied.model.projects[0].kind, ProjectKind::Git);
-        assert_eq!(observed.projects, applied.model.projects);
         let stale = ModelEdit::ReopenProject {
             repository: "/folder".into(),
             name: "Renamed".into(),
@@ -3315,10 +3306,8 @@ mod tests {
         assert_eq!(before.navigation_orders.len(), 1);
         assert_eq!(before.views.iter().flat_map(|view| &view.panes).count(), 2);
         assert_eq!(before.project_order.first(), Some(&folder));
-        let mut observed = before.clone();
         let applied = registry.apply(&opened(ProjectKind::Git)).unwrap();
         assert!(applied.changed);
-        observed.fold(applied.model.sequence, &opened(ProjectKind::Git));
         let mut expected = before;
         expected.sequence = applied.model.sequence;
         expected
@@ -3328,7 +3317,6 @@ mod tests {
             .unwrap()
             .kind = ProjectKind::Git;
         assert_eq!(applied.model, expected);
-        assert_eq!(observed.projects, expected.projects);
 
         // A window that has yet to hear of it still publishes a folder.
         let stale = registry.apply(&opened(ProjectKind::Folder)).unwrap();
