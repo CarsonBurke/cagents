@@ -1105,6 +1105,21 @@ impl StateStore {
         metadata(&inner.connection, "window_view_v1")
     }
 
+    /// Keeps the saved window view, which this build can't read, beside the one
+    /// that will replace it. Only the latest such view is kept.
+    pub fn keep_unread_window_view(&self) -> Result<()> {
+        let mut inner = self.lock_inner()?;
+        ensure_open(&inner)?;
+        let transaction = inner
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some(value) = metadata(&transaction, "window_view_v1")? {
+            set_metadata(&transaction, "unread_window_view_v1", &value)?;
+        }
+        transaction.commit()?;
+        Ok(())
+    }
+
     pub fn load_dismissed_update(&self) -> Result<Option<String>> {
         let inner = self.lock_inner()?;
         ensure_open(&inner)?;

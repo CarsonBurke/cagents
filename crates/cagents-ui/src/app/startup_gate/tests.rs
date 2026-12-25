@@ -812,6 +812,24 @@ fn a_launched_window_opens_with_a_layout_it_cannot_use() {
             .iter()
             .any(|failure| failure.headline.contains("layout"))
     );
+
+    // Saving this window's own layout leaves the one it couldn't read.
+    let store = startup
+        .bootstrap
+        .session
+        .as_ref()
+        .unwrap()
+        .operation_store();
+    store.save_window_view("{}").unwrap();
+    let kept: String = rusqlite::Connection::open(SessionRuntime::default_database_path().unwrap())
+        .unwrap()
+        .query_row(
+            "SELECT value FROM metadata WHERE key = 'unread_window_view_v1'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(kept, "{\"sidebar_width\":\"wide\"}");
 }
 
 /// A window that opens although its store can't be opened says why its panes

@@ -1046,6 +1046,12 @@ impl Cagents {
         let window_view = match view {
             Ok(view) => view,
             Err(error) => {
+                // The next save replaces it, and another version may read it.
+                if let Some(session) = &bootstrap.session
+                    && let Err(error) = session.operation_store().keep_unread_window_view()
+                {
+                    tracing::warn!(%error, "could not keep a copy of the unread window layout");
+                }
                 bootstrap.status.push(StartupFailure {
                     headline: "Couldn't restore this window's layout, so it opened with the default one.",
                     cause: error,
