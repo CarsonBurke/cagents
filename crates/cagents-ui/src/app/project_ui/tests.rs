@@ -5036,58 +5036,66 @@ fn candidates_in(worktrees: &[SidebarWorktree; 2]) -> [crate::candidates::Candid
     })
 }
 
+/// A deletion's check, as the runtime runs it.
+type RunningCheck =
+    iced::futures::stream::BoxStream<'static, iced::runtime::Action<cosmic::Action<Message>>>;
+
+fn running(check: Task<Message>) -> RunningCheck {
+    iced::runtime::task::into_stream(check).expect("a check starts")
+}
+
+/// Whether `check`, which has no turn, still runs once it has nothing more
+/// to say.
+async fn still_runs(check: &mut RunningCheck) -> bool {
+    use cosmic::iced::futures::StreamExt;
+    loop {
+        match tokio::time::timeout(Duration::from_millis(100), check.next()).await {
+            Ok(Some(iced::runtime::Action::Output(cosmic::Action::App(Message::ProjectUi(
+                Action::DeletionChecked { .. },
+            ))))) => panic!("a check without a turn answered"),
+            Ok(Some(_)) => {}
+            Ok(None) => return false,
+            Err(_) => return true,
+        }
+    }
+}
+
 /// A check runs for as long as the question that asked is open. Closing the
 /// question ends it, also while it still waits for its turn, and so does
 /// asking again.
 #[tokio::test]
 async fn a_check_ends_with_its_question() {
     use candidates_selection_ui::Action as Dismissal;
-    use cosmic::iced::futures::{Stream, StreamExt};
-
-    /// Whether `check` still runs once it has nothing more to say.
-    async fn runs(
-        check: &mut (impl Stream<Item = iced::runtime::Action<cosmic::Action<Message>>> + Unpin),
-    ) -> bool {
-        loop {
-            match tokio::time::timeout(Duration::from_millis(100), check.next()).await {
-                Ok(Some(iced::runtime::Action::Output(cosmic::Action::App(
-                    Message::ProjectUi(Action::DeletionChecked { .. }),
-                )))) => panic!("a check without a turn answered"),
-                Ok(Some(_)) => {}
-                Ok(None) => return false,
-                Err(_) => return true,
-            }
-        }
-    }
-    let stream =
-        |check: Task<Message>| iced::runtime::task::into_stream(check).expect("a check starts");
     // No check gets a turn, so none ends by itself or asks a daemon.
     let _turns = worktree_deletion::every_review_turn().await;
-
     let (mut app, _directory, project, worktrees) = two_worktrees();
-    let mut first = stream(app.handle_project_action(Action::Command {
+    let mut first = running(app.handle_project_action(Action::Command {
         project_id: project,
         worktree_id: Some(worktrees[0].id),
         command: ProjectCommand::Delete,
     }));
-    assert!(runs(&mut first).await);
-    let mut again = stream(app.handle_project_action(Action::CheckDeletionAgain));
-    assert!(!runs(&mut first).await);
-    assert!(runs(&mut again).await);
+    assert!(still_runs(&mut first).await);
+    let mut again = running(app.handle_project_action(Action::CheckDeletionAgain));
+    assert!(!still_runs(&mut first).await);
+    assert!(still_runs(&mut again).await);
     drop(app.handle_project_action(Action::Dismiss));
-    assert!(!runs(&mut again).await);
+    assert!(!still_runs(&mut again).await);
 
     drop(app.ask_candidates_dismissal(candidates_in(&worktrees).into()));
-    let mut dismissal = stream(app.update_candidates_selection(Dismissal::DeleteWorktrees(true)));
-    assert!(runs(&mut dismissal).await);
+    let mut dismissal = running(app.update_candidates_selection(Dismissal::DeleteWorktrees(true)));
+    assert!(still_runs(&mut dismissal).await);
     drop(app.update_candidates_selection(Dismissal::Dismiss));
-    assert!(!runs(&mut dismissal).await);
+    assert!(!still_runs(&mut dismissal).await);
+}
 
+#[tokio::test]
+async fn a_groups_checks_end_with_its_question() {
+    let _turns = worktree_deletion::every_review_turn().await;
     let (mut app, _directory) = sidebar_selection_ui::tests::select_worktrees();
-    let mut group = stream(app.begin_sidebar_group_delete());
-    assert!(runs(&mut group).await);
+    let mut group = running(app.begin_sidebar_group_delete());
+    assert!(still_runs(&mut group).await);
     drop(app.update_sidebar_selection(sidebar_selection_ui::Action::Dismiss));
-    assert!(!runs(&mut group).await);
+    assert!(!still_runs(&mut group).await);
 }
 
 #[test]
