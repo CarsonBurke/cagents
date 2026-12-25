@@ -775,6 +775,106 @@ fn active_history_hydration_retains_clipping_window_without_replacing_live_owner
 }
 
 #[test]
+fn an_item_of_any_size_keeps_its_place_among_the_others() {
+    let long = format!(
+        "first line\n{}last line",
+        "middle\n".repeat(MAX_ITEM_BYTES / 6)
+    );
+    let data = format!(
+        "data:image/png;base64,{}",
+        "A".repeat(chat::MAX_INLINE_IMAGE_URL_BYTES + 1024)
+    );
+    let many = (0..=MAX_ITEM_BYTES / 1024)
+        .map(|index| json!({"title":format!("Result {index}"),"url":"https://example.test/","snippet":"x".repeat(1024)}))
+        .collect::<Vec<_>>();
+    let files = (0..MAX_ITEM_BYTES / 64)
+        .map(|index| json!({"path":format!("/work/{index:080}.rs"),"kind":{"type":"update"},"diff":""}))
+        .collect::<Vec<_>>();
+    let before = json!({"id":"before","type":"agentMessage","text":"Before"});
+    let after = json!({"id":"after","type":"agentMessage","text":"After"});
+    for mut large in [
+        json!({"type":"userMessage","content":[{"type":"text","text":long}]}),
+        json!({"type":"agentMessage","text":long}),
+        json!({"type":"plan","text":long}),
+        json!({"type":"reasoning","summary":[long],"content":[]}),
+        json!({"type":"dynamicToolCall","tool":"write","arguments":long,"contentItems":[{"type":"inputText","text":long}],"status":"completed"}),
+        json!({"type":"mcpToolCall","server":"files","tool":"write","arguments":{"text":long},"result":{"content":[]},"status":"completed"}),
+        json!({"type":"commandExecution","command":long,"cwd":"/work","commandActions":[{"type":"search","query":long}],"aggregatedOutput":long,"status":"completed"}),
+        json!({"type":"webSearch","query":"many","results":many}),
+        json!({"type":"fileChange","changes":files,"status":"completed"}),
+        json!({"type":"userMessage","content":[{"type":"image","url":data}]}),
+    ] {
+        large["id"] = "large".into();
+        let kind = large["type"].clone();
+        let mut opened = adapter();
+        let mut step = Step::default();
+        opened
+            .page(
+                &json!({"data":[{"id":"turn","status":"completed","items":[before, large, after]}],"nextCursor":null}),
+                &mut step,
+                false,
+            )
+            .unwrap_or_else(|error| panic!("{kind}: {error}"));
+        let items = step
+            .events
+            .iter()
+            .find_map(|event| match event {
+                Event::LatestHistory { items, .. } => Some(items),
+                _ => None,
+            })
+            .unwrap();
+        let texts = |item: &Item| match &item.content {
+            ItemContent::Text { text, .. } => text.clone(),
+            _ => String::new(),
+        };
+        assert_eq!(texts(&items[0]), "Before", "{kind}");
+        assert_eq!(texts(items.last().unwrap()), "After", "{kind}");
+        assert_eq!(items.len(), 3, "{kind}");
+        let ends = |text: &str, limit: usize| {
+            assert!(text.len() <= limit, "{kind}");
+            assert!(text.contains("first line"), "{kind}");
+            assert!(text.contains("last line"), "{kind}");
+            assert!(text.contains("bytes omitted"), "{kind}");
+        };
+        match &items[1].content {
+            // Nothing a person or an agent said is left out.
+            ItemContent::Text { text, .. } => assert!(*text == long, "{kind}"),
+            ItemContent::Tool { input, .. } => {
+                ends(input, MAX_ITEM_BYTES / 2);
+                assert!(items[1].content.byte_len() <= MAX_ITEM_BYTES, "{kind}");
+            }
+            ItemContent::Command {
+                label,
+                command,
+                output,
+                ..
+            } => {
+                ends(label, MAX_NAMED_BYTES / 4);
+                ends(command, MAX_NAMED_BYTES);
+                ends(output, MAX_ITEM_BYTES);
+            }
+            ItemContent::WebSearch { results, .. } => {
+                assert_eq!(results[0].title, "Result 0");
+                assert!(results.len() < many.len());
+            }
+            ItemContent::Changes { changes, .. } => assert_eq!(changes.len(), files.len()),
+            ItemContent::Image { description, .. } => {
+                assert_eq!(description, "This image is too large to show.");
+            }
+            other => panic!("{kind}: {other:?}"),
+        }
+
+        // The same item arriving while the chat is open leaves it open.
+        let mut live = adapter();
+        live.observe_scalar_busy(true);
+        for method in ["item/started", "item/completed"] {
+            live.receive(json!({"method":method,"params":{"threadId":"thread-exact","turnId":"turn","item":large}}))
+                .unwrap_or_else(|error| panic!("{kind} {method}: {error}"));
+        }
+    }
+}
+
+#[test]
 fn rolling_output_preserves_first_last_lines_and_exact_omission_bytes() {
     let source = (1..=200000)
         .map(|line| format!("{line}:🦀\n"))
@@ -10561,6 +10661,58 @@ fn changing_model_never_sends_control_to_a_turn_codex_has_not_started() {
             })
             .is_err()
     );
+}
+
+#[test]
+fn a_message_for_a_turn_codex_is_not_running_still_goes() {
+    let steer = || Command::Prompt {
+        text: "and the docs".into(),
+        attachments: vec![],
+        mode: PromptMode::Steer,
+    };
+    // The turn it was written for has ended: it starts the next one.
+    let mut idle = adapter();
+    let sent = idle.command(steer()).unwrap();
+    assert_eq!(sent.writes[0]["method"], "turn/start");
+    // Codex has yet to name the turn just begun: it waits for the next one.
+    assert_eq!(idle.turn(), None);
+    let sent = idle.command(steer()).unwrap();
+    assert_eq!(sent.writes[0]["method"], "thread/queue/add");
+    idle.queue_available = false;
+    assert!(idle.command(steer()).is_err());
+}
+
+/// Whoever steered the message waits for Codex's answer, and has it back if
+/// Codex refuses the turn it was to start.
+#[test]
+fn a_steer_that_starts_a_turn_is_answered_by_that_start() {
+    for refused in [false, true] {
+        let mut adapter = adapter();
+        let sent = adapter
+            .command(Command::Prompt {
+                text: "and the docs".into(),
+                attachments: vec![],
+                mode: PromptMode::Steer,
+            })
+            .unwrap();
+        assert_eq!(sent.writes[0]["method"], "turn/start");
+        let id = sent.writes[0]["id"].as_str().unwrap().to_owned();
+        assert!(matches!(
+            sent.prompt_acknowledgement,
+            Some(PromptAcknowledgement::Pending(request)) if request == id
+        ));
+        let answer = if refused {
+            json!({"id":id,"error":{"code":-32600,"message":"not now"}})
+        } else {
+            json!({"id":id,"result":{"turn":{"id":"next","status":"inProgress"}}})
+        };
+        let answered = adapter.receive(answer).unwrap();
+        assert!(matches!(
+            answered.prompt_acknowledgement,
+            Some(PromptAcknowledgement::Settled { request, result })
+                if request == id && result.is_err() == refused
+        ));
+    }
 }
 
 #[test]
