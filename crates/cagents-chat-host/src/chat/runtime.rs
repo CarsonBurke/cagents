@@ -816,6 +816,9 @@ struct Inner {
     native_installed: Arc<AtomicBool>,
     #[cfg(target_os = "linux")]
     native_exit_pending: Arc<AtomicBool>,
+    /// How often the holder a lost server left was asked to end.
+    #[cfg(target_os = "linux")]
+    holder_releases: std::sync::atomic::AtomicU8,
     history_only: bool,
     provider_process: Arc<Mutex<Option<crate::daemon::holder_registry::Process>>>,
     /// The running process's launch policy. A restart in a new permission

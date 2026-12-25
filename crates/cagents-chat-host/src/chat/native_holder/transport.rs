@@ -353,6 +353,12 @@ impl Holder {
         stops
     }
 
+    /// Whether the server that confirmed this conversation is known here. Its
+    /// launcher stands in for one that isn't, and can end while it runs on.
+    pub(in crate::chat) fn knows_server(&self) -> bool {
+        self.durable && self.identity.server_process.is_some()
+    }
+
     /// How this holder's server ended, or `None` while it runs on.
     pub(in crate::chat) fn provider_exit(&self) -> Option<super::ProviderExit> {
         let server = self
@@ -500,13 +506,14 @@ impl Holder {
             &Request::Confirm {
                 thread,
                 identity,
-                process,
+                process: process.clone(),
             },
             TIMEOUT,
         )
         .and_then(|()| receive(control, PERSIST_TIMEOUT));
         match report {
             Ok(Some(Report::Confirmed)) => {
+                self.identity.server_process = Some(process);
                 self.durable = true;
                 Ok(())
             }

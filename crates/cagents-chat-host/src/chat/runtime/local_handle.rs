@@ -394,6 +394,8 @@ impl LocalHandle {
             native_installed: native_installed.clone(),
             #[cfg(target_os = "linux")]
             native_exit_pending: native_exit_pending.clone(),
+            #[cfg(target_os = "linux")]
+            holder_releases: Default::default(),
             history_only: matches!(spec.transport, TransportSpec::History),
             provider_process: provider_process.clone(),
             provider_policy: provider_policy.clone(),
@@ -587,8 +589,11 @@ impl LocalHandle {
                 let held = actor.native_holder.as_ref().filter(|_| !cancelled);
                 let memory = held.is_some_and(Holder::memory_exit);
                 let exit = held.and_then(Holder::provider_exit);
-                // How a server ended changes what is said, not what becomes
-                // of its holder: that follows from the connection alone.
+                // A lost connection alone proves nothing about the server: a slow
+                // or handed over one keeps its holder. Only the end of the
+                // confirmed server itself does, never that of its launcher.
+                let server_ended =
+                    held.is_some_and(Holder::knows_server) && (memory || exit.is_some());
                 let unexpected_loss = !cancelled && (result.is_err() || memory);
                 let result = match exit {
                     // One that ended in order with nothing left to do.
@@ -637,16 +642,29 @@ impl LocalHandle {
                         || (unexpected_loss && native_installed.load(Ordering::Acquire)))
                         && !release_native.load(Ordering::Acquire)
                         || (adopted_native && !native_installed.load(Ordering::Acquire)));
-                #[cfg(target_os = "linux")]
                 let abandoned_holder = preserve_holder
                     && unexpected_loss
                     && native_installed.load(Ordering::Acquire)
                     && !preserve_native.load(Ordering::Acquire)
                     && actor.native_holder.as_mut().is_some_and(|holder| {
-                        matches!(holder.retire_after_transport_loss(), Ok(NativeExit::Exited))
+                        #[cfg(target_os = "linux")]
+                        if matches!(holder.retire_after_transport_loss(), Ok(NativeExit::Exited)) {
+                            return true;
+                        }
+                        // Everything the server sent has been read by now. A
+                        // holder that can't be released is kept, as for a
+                        // connection that was only lost.
+                        server_ended
+                            && match detached_work
+                                .release_ended(holder, retain_cleanup_receipt.load(Ordering::Acquire))
+                            {
+                                Ok(()) => true,
+                                Err(error) => {
+                                    tracing::warn!(%error, "could not release the holder of a server that ended");
+                                    false
+                                }
+                            }
                     });
-                #[cfg(target_os = "macos")]
-                let abandoned_holder = false;
                 let preserve_holder = preserve_holder && !abandoned_holder;
                 if let Err(error) = result {
                     // A lost local actor does not prove that the retained
@@ -1923,6 +1941,14 @@ impl LocalHandle {
                 self.0.native_exit_pending.store(false, Ordering::Release);
                 return NativeExit::Unobservable;
             }
+            Ok(NativeExit::HolderLeft(pin)) => {
+                if let Some(owner) = detached.as_ref()
+                    && self.release_left_holder(owner.clone())
+                {
+                    return NativeExit::Pending;
+                }
+                return NativeExit::Waiting(pin);
+            }
             Ok(exit) => return exit,
             Err(_) => return NativeExit::Pending,
         }
@@ -1953,6 +1979,47 @@ impl LocalHandle {
             (self.0.notify)(Update::Presentation);
         }
         NativeExit::Exited
+    }
+
+    /// Releases, off this thread, the exact holder left by a server that ended
+    /// after its connection was lost. The release holds the worker's lock, so
+    /// an explicit Close waits for it and settling again doesn't. Answers
+    /// whether a release was started; after a few that fail, the holder is
+    /// left to Close.
+    #[cfg(target_os = "linux")]
+    fn release_left_holder(&self, owner: super::super::native_holder::Detached) -> bool {
+        const ATTEMPTS: u8 = 3;
+        let attempts = &self.0.holder_releases;
+        if attempts.load(Ordering::Acquire) >= ATTEMPTS {
+            return false;
+        }
+        attempts.fetch_add(1, Ordering::AcqRel);
+        let handle = self.clone();
+        std::thread::Builder::new()
+            .name("cagents-holder-release".into())
+            .spawn(move || {
+                let worker = handle.0.worker.lock().unwrap_or_else(|p| p.into_inner());
+                // Closed, or handed to an update, in the meantime.
+                if !handle.native_exit_pending() {
+                    return;
+                }
+                let released = owner
+                    .close_with(
+                        handle.0.retain_cleanup_receipt.load(Ordering::Acquire),
+                        handle.0.detached_work.after_exit(),
+                    )
+                    .and_then(|()| {
+                        super::wait_for_exact_exit(&owner.record.holder, Duration::from_secs(5))
+                    });
+                drop(worker);
+                match released {
+                    Ok(_) => crate::daemon::wake(),
+                    Err(error) => {
+                        tracing::warn!(%error, "could not release the holder of a server that ended");
+                    }
+                }
+            })
+            .is_ok()
     }
 
     pub(super) fn exited_recovery_queue(&self) -> Option<Arc<[super::super::QueuedMessage]>> {

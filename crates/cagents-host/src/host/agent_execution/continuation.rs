@@ -3284,20 +3284,25 @@ pub(super) fn settings_on_the_way(host: &SharedHost, chat: TerminalId, command: 
     }
 }
 
-/// Whether a usage limit stopped the conversation of `lineage` and it is about
-/// to go on by itself. What starts another turn there first would keep it from
-/// that. One that hasn't gone on a while after its usage was back holds
-/// nothing up.
+/// Whether a limit stopped the conversation of `lineage` and it is about to go
+/// on by itself. What starts another turn there first would keep it from that.
+/// It holds that up for as long as it holds up messages: usage can be back for
+/// hours before there is a network to go on with. One that waits for something
+/// else and hasn't gone on a while after that was back holds nothing up.
 pub(in crate::host) fn goes_on_soon(host: &SharedHost, lineage: Lineage, now: u64) -> bool {
-    with_registry(host, |registry| registry.limit_wait(lineage))
-        .unwrap_or_else(|error| {
-            tracing::warn!(%lineage, %error, "cannot read whether a conversation goes on by itself");
-            None
-        })
-        .is_some_and(|wait| {
+    with_registry(host, |registry| {
+        if waits_for_usage_until(registry, lineage, now).is_some() {
+            return Ok(true);
+        }
+        Ok(registry.limit_wait(lineage)?.is_some_and(|wait| {
             wait.phase == WaitPhase::Waiting
                 && now <= after(wait.until_ms().unwrap_or(wait.stopped_ms), RECENT)
-        })
+        }))
+    })
+    .unwrap_or_else(|error| {
+        tracing::warn!(%lineage, %error, "cannot read whether a conversation goes on by itself");
+        false
+    })
 }
 
 /// The permission mode `chat` had before its process closed for another
@@ -3454,6 +3459,37 @@ pub(super) fn owe_chosen_mode(
         .hold(&conversation, CONFIRM)
         .ok_or(SETTINGS_ON_THE_WAY)?;
     owed_modes::owe(host, &conversation, Some(&mode))
+}
+
+/// Owes each Codex conversation whose server ended by itself the permission
+/// mode it last had. The next daemon opens it again without naming one.
+pub(in crate::host) fn owe_ended_modes(
+    host: &SharedHost,
+    chats: &[(chat::Session, runtime::Handle, uuid::Uuid)],
+) {
+    let modes = host.services().owed_modes();
+    let mut noted = false;
+    for (session, handle, _) in chats {
+        if session.launch.provider != crate::agent::Provider::Codex
+            || !session.owns_codex_listener()
+            || !handle.is_completed()
+            || handle.provider_parked()
+            || handle.failure().is_none()
+        {
+            continue;
+        }
+        if let Some(conversation) = handle.confirmed_session_id()
+            && let Some(mode) = handle.permission_mode()
+            // One it is still owed came first, and it never had that.
+            && modes.get(&conversation).is_none()
+        {
+            modes.note(&conversation, Some(&mode));
+            noted = true;
+        }
+    }
+    if noted && let Err(error) = owed_modes::save(host) {
+        tracing::warn!(%error, "cannot save the permission modes of chats whose provider ended");
+    }
 }
 
 /// The computer ends this daemon and the agents with it, as when it shuts
