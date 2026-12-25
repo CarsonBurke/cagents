@@ -962,6 +962,34 @@ pub struct Run {
     /// a provider session ID and need not be a provider-generated turn ID.
     pub provider_key: Option<String>,
     pub result: ResultSummary,
+    /// That it was cut off and went on by itself, or is about to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cut: Option<CutOff>,
+}
+
+/// How many times a run that was cut off goes on by itself, where each cut
+/// came within a day of the last.
+pub const MOST_CUTS: u32 = 3;
+
+/// A run whose turn ended with its process, because cagents or the computer
+/// stopped, and that cagents has go on without anyone asking.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CutOff {
+    /// Which time this is, of [`MOST_CUTS`].
+    pub times: u32,
+    /// When it went on. `None` while it has yet to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub went_on_ms: Option<u64>,
+    /// Whether the computer went down under it, without being shut down.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub went_down: bool,
+}
+
+impl CutOff {
+    /// Whether the run has yet to go on.
+    pub fn is_pending(&self) -> bool {
+        self.went_on_ms.is_none()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

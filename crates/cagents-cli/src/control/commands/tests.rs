@@ -119,6 +119,7 @@ fn accepted(id: Uuid, state: State) -> Run {
             started_ms: Some(124),
             finished_ms: state.is_terminal().then_some(125),
             provider_key: None,
+            cut: None,
             result: agent_execution::ResultSummary::default(),
         },
     }

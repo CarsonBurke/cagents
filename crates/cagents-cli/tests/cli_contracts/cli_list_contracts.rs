@@ -812,6 +812,7 @@ fn accepted_wait_output(
             started_ms: None,
             finished_ms: None,
             provider_key: None,
+            cut: None,
             result: ResultSummary::default(),
         },
         created: supplied_key.is_none(),

@@ -3478,6 +3478,7 @@ fn an_agent_cut_off_by_a_reboot_goes_on_with_what_it_had() {
     let prompts = agent.chat.prompts();
     assert_eq!(prompts.len(), 3, "{prompts:?}");
     assert!(prompts[2].contains(chat::CONTINUE_AFTER_CUT), "{prompts:?}");
+    assert!(prompts[2].contains("(attempt 1 of 3)"), "{prompts:?}");
     let opened = agent.chat.handle(session(&agent.chat.host, agent.agent));
     assert_eq!(opened.permission_mode().as_deref(), Some("plan"));
 }

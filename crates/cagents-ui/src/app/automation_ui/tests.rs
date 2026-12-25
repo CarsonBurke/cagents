@@ -30,6 +30,7 @@ fn receipt() -> RunDetail {
         started_ms: Some(2),
         finished_ms: None,
         provider_key: Some("provider-turn".into()),
+        cut: None,
         result: Default::default(),
     };
     RunDetail {

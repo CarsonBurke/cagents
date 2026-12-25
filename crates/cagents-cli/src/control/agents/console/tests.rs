@@ -166,6 +166,7 @@ fn console_run_outcomes_name_no_transport_identifier() {
         started_ms: None,
         finished_ms: None,
         provider_key: None,
+        cut: None,
         result: ResultSummary::default(),
     };
     assert_eq!(console_run_outcome(&run), None);

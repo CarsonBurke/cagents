@@ -52,6 +52,13 @@ impl Calendar {
         format!("{} at {}", self.day(at.date()), at.strftime("%H:%M"))
     }
 
+    /// `at` for a text that is read on any later day, as `15:03 on 24 December`.
+    pub fn dated(&self, at: Timestamp) -> String {
+        at.to_zoned(self.zone.clone())
+            .strftime("%H:%M on %-d %B")
+            .to_string()
+    }
+
     /// `at` as the end of something still going on, to follow "until": its
     /// time within the next hours, then `tomorrow`, a day in the coming week
     /// by its name, and any other by its date. None once it has passed.
@@ -425,6 +432,15 @@ mod tests {
 
     fn calendar(now: &str, name: &str) -> Calendar {
         Calendar::new(at(now), zone(name))
+    }
+
+    #[test]
+    fn a_dated_time_reads_the_same_on_any_later_day() {
+        let berlin = calendar("2026-12-24T09:00:00Z", "Europe/Berlin");
+        assert_eq!(
+            berlin.dated(at("2026-12-04T07:05:00Z")),
+            "08:05 on 4 December"
+        );
     }
 
     #[test]

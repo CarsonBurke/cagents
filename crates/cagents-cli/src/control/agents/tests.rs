@@ -436,6 +436,7 @@ fn running() -> (RunId, Reply) {
         started_ms: Some(1),
         finished_ms: None,
         provider_key: Some("exact-turn".into()),
+        cut: None,
         result: Default::default(),
     };
     (run.id, Reply::Status { agent, run })
@@ -969,6 +970,44 @@ fn live_activity_preserves_the_stored_result_and_status_headline() {
     assert_eq!(data["results"][0]["state"], "Running");
     assert_eq!(data["results"][0]["run"]["state"], "Failed");
     assert_eq!(data["outcome"], "timed_out");
+}
+
+#[test]
+fn a_run_that_was_cut_off_says_that_it_went_on_by_itself() {
+    let calendar = cagents::moment::Calendar::now();
+    let mut cut = cagents::agent_execution::CutOff {
+        times: 1,
+        went_on_ms: None,
+        went_down: false,
+    };
+    assert_eq!(
+        cut_line(&cut, State::Accepted, &calendar),
+        "It was cut off and goes on by itself soon (attempt 1 of 3)."
+    );
+    assert_eq!(
+        cut_line(&cut, State::Cancelled, &calendar),
+        "It was cut off and didn't go on."
+    );
+    cut.went_on_ms = Some(u64::try_from(calendar.at().as_millisecond()).unwrap());
+    assert_eq!(
+        cut_line(&cut, State::Succeeded, &calendar),
+        format!(
+            "It was cut off, and cagents had it go on by itself at {} (attempt 1 of 3).",
+            calendar.dated(calendar.at())
+        )
+    );
+
+    let (_, reply) = running();
+    let mut status = status_reply(reply).unwrap();
+    status.run.cut = Some(cut);
+    status.run.result.text = "Done.".into();
+    let show = ShowArgs {
+        full: false,
+        tail: 20,
+    };
+    let human = status.lines(false, show, Handles::default(), false);
+    assert!(human.contains("\nIt was cut off, and cagents had it go on"));
+    assert_eq!(read_run(&human).unwrap().result, "Done.");
 }
 
 #[test]
@@ -1665,6 +1704,7 @@ fn a_follow_up_says_whether_it_went_now_or_waits() {
         started_ms: None,
         finished_ms: None,
         provider_key: None,
+        cut: None,
         result: Default::default(),
     };
     assert_eq!(
@@ -2594,6 +2634,7 @@ fn several_runs_share_one_hint() {
                 started_ms: None,
                 finished_ms: None,
                 provider_key: None,
+                cut: None,
                 result: Default::default(),
             };
             ObservedStatus {

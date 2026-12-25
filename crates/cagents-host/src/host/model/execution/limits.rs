@@ -29,7 +29,8 @@ use super::{
 use crate::{
     agent::Provider,
     agent_execution::{
-        Agent, HostedSession, MAX_RESULT_BYTES, Origin, ResultSummary, Run, State, Update, truncate,
+        Agent, CutOff, HostedSession, MAX_RESULT_BYTES, MOST_CUTS, Origin, ResultSummary, Run,
+        State, Update, truncate,
     },
     chat::{
         CODEX_REFUSED_PREFIX, LAST_ERROR_OUTPUT, Usage,
@@ -62,12 +63,12 @@ pub(crate) const NOT_CARRIED_ON: &str =
 /// Cuts of one run closer together than this count as one trouble, such as
 /// work that takes the computer down with it.
 const CUT_AGAIN_WITHIN_MS: u64 = 24 * 60 * 60 * 1000;
-/// How many cuts in one trouble are carried on.
-const MOST_CUTS: u32 = 3;
 /// What a run says that was cut off and did not go on, followed by why where
 /// something kept it from going on.
 const CUT_OFF: &str = "The agent was cut off while it worked on this, so its last step may be incomplete. Inspect the conversation before sending more work";
 const CUT_NOT_CARRIED_ON: &str = "cagents could not carry it on";
+/// The same, where it could but leaves that to someone.
+const CUT_LEFT: &str = "cagents did not carry it on by itself again";
 
 /// What about its account, model or network stopped a run, which can go on once
 /// that has passed.
@@ -627,10 +628,11 @@ pub(super) fn hold(
 /// the work. The agent is told that it was cut off and looks at what it had
 /// done first, so asking it again after another cut repeats nothing. `None`
 /// where the daemon doesn't decide what the agent does next, or it was cut off
-/// too often.
+/// too often. `went_down` is whether [the computer did](went_down).
 pub(super) fn cut_off(
     tx: &Transaction<'_>,
     run: &Run,
+    went_down: bool,
     now_ms: u64,
 ) -> Result<Option<Run>, ExecutionError> {
     if run.provider_key.is_none() || continuation_forgone(tx, run.id)? || stop_asked(tx, run.id)? {
@@ -644,18 +646,19 @@ pub(super) fn cut_off(
         return Ok(None);
     }
     let last = left(tx, run.id)?;
-    let cuts = match &last {
-        Some(last) if last.cut && now_ms < last.stopped_ms.saturating_add(CUT_AGAIN_WITHIN_MS) => {
-            last.stops + 1
-        }
-        _ => 1,
-    };
-    if cuts > MOST_CUTS {
+    let cuts = cuts(last.as_ref(), now_ms);
+    if cut_too_often(run, cuts, went_down).is_some() {
         return Ok(None);
     }
     // One that had yet to go on from its last stop did nothing since.
     let counted = run.state == State::Accepted && last.as_ref().is_some_and(|last| last.counted);
-    let run = take_back_in(tx, run.clone(), true)?;
+    let mut run = run.clone();
+    run.cut = Some(CutOff {
+        times: cuts,
+        went_on_ms: None,
+        went_down: went_down || run.cut.is_some_and(|cut| cut.is_pending() && cut.went_down),
+    });
+    let run = take_back_in(tx, run, true)?;
     tx.execute(
         "INSERT OR REPLACE INTO agent_run_limits(run, session, stopped_ms, stops, result, prompt, cut)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
@@ -675,6 +678,51 @@ pub(super) fn cut_off(
     Ok(Some(run))
 }
 
+/// Which cut in one trouble the one at `now_ms` is, after `last`.
+fn cuts(last: Option<&Stopped>, now_ms: u64) -> u32 {
+    match last {
+        Some(last) if last.cut && now_ms < last.stopped_ms.saturating_add(CUT_AGAIN_WITHIN_MS) => {
+            last.stops + 1
+        }
+        _ => 1,
+    }
+}
+
+/// Why `run`, now cut off for the `cuts`th time in one trouble, is left to
+/// someone, if it is. The computer going down under it twice may be what it
+/// does itself, such as using up the memory, and would then happen each time.
+fn cut_too_often(run: &Run, cuts: u32, went_down: bool) -> Option<&'static str> {
+    if cuts > MOST_CUTS {
+        Some("it was cut off too often in one day")
+    } else if went_down && cuts > 1 && run.cut.is_some_and(|cut| cut.went_down) {
+        Some(
+            "the computer went down twice while the agent worked on this, which that work may cause",
+        )
+    } else {
+        None
+    }
+}
+
+/// Whether the computer went down since `run` last began or went on, for a run
+/// no daemon had time to cut off: it lost power, crashed or was reset.
+pub(super) fn went_down(run: &Run, now_ms: u64) -> bool {
+    // It did nothing since the last time.
+    if run.cut.is_some_and(|cut| cut.is_pending()) {
+        return false;
+    }
+    #[cfg(test)]
+    if WENT_DOWN.get() {
+        return true;
+    }
+    let began = run.cut.and_then(|cut| cut.went_on_ms).or(run.started_ms);
+    let booted = crate::process::clock::since_boot()
+        .ok()
+        .and_then(|up| now_ms.checked_sub(u64::try_from(up.as_millis()).ok()?));
+    booted
+        .zip(began)
+        .is_some_and(|(booted, began)| booted > began)
+}
+
 /// Cuts `run` off, whose provider says its turn ended short, where the
 /// computer ends the agents' processes along with this daemon: at a logout or
 /// a shutdown, one can be gone before the daemon has
@@ -691,7 +739,7 @@ pub(super) fn ended_with_computer(
     {
         return Ok(None);
     }
-    cut_off(tx, run, now_ms)
+    cut_off(tx, run, false, now_ms)
 }
 
 /// Whether the computer told this daemon to end.
@@ -707,6 +755,8 @@ fn told_to_end() -> bool {
 thread_local! {
     /// Has the registry of a test act as the computer's word to end would.
     static TOLD_TO_END: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Has what the registry of a test finds lost be lost to a power cut.
+    static WENT_DOWN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Whether someone asked that `run` stop, which it had not when last heard of.
@@ -758,8 +808,13 @@ pub(super) fn say_why_over(
 }
 
 /// What `run` says that was cut off, where its automation is what keeps it
-/// from going on.
-pub(super) fn cut_and_over(db: &Connection, run: &Run) -> Result<Option<String>, ExecutionError> {
+/// from going on, or how often that happened.
+pub(super) fn cut_and_over(
+    db: &Connection,
+    run: &Run,
+    went_down: bool,
+    now_ms: u64,
+) -> Result<Option<String>, ExecutionError> {
     if run.provider_key.is_none() || continuation_forgone(db, run.id)? || stop_asked(db, run.id)? {
         return Ok(None);
     }
@@ -767,7 +822,14 @@ pub(super) fn cut_and_over(db: &Connection, run: &Run) -> Result<Option<String>,
     if agent.closed {
         return Ok(None);
     }
-    Ok(why_over(db, &agent)?.map(|why| format!("{CUT_OFF}. {CUT_NOT_CARRIED_ON}: {why}")))
+    if let Some(why) = why_over(db, &agent)? {
+        return Ok(Some(format!("{CUT_OFF}. {CUT_NOT_CARRIED_ON}: {why}")));
+    }
+    if !may_go_on(db, &agent)? {
+        return Ok(None);
+    }
+    let cuts = cuts(left(db, run.id)?.as_ref(), now_ms);
+    Ok(cut_too_often(run, cuts, went_down).map(|why| format!("{CUT_OFF}. {CUT_LEFT}: {why}")))
 }
 
 /// What `run` did in the turns before the one it was to go on in, if it was
@@ -1135,10 +1197,12 @@ impl Registry {
         if !stopped(&tx, run)?.is_some_and(|stopped| stopped.cut && !stopped.counted) {
             return Ok(false);
         }
-        let run = super::read_agent_run(&tx, run)?;
+        let mut run = super::read_agent_run(&tx, run)?;
         if run.state != State::Accepted || run.provider_key.as_deref() != Some(key) {
             return Ok(false);
         }
+        // It wasn't cut off after all.
+        run.cut = None;
         let answered = super::Update::Finished {
             state: State::Succeeded,
             result: turn,
@@ -1169,7 +1233,7 @@ impl Registry {
             .map_err(|error| error.to_string())?;
         let mut cut = 0;
         for record in records {
-            cut += usize::from(cut_off(&tx, &decode(&record)?, now_ms)?.is_some());
+            cut += usize::from(cut_off(&tx, &decode(&record)?, false, now_ms)?.is_some());
         }
         tx.commit().map_err(|error| error.to_string())?;
         Ok(cut)

@@ -497,6 +497,7 @@ fn accepted(submit: Submit) -> Accepted {
         started_ms: None,
         finished_ms: None,
         provider_key: None,
+        cut: None,
         result: Default::default(),
     };
     Accepted {

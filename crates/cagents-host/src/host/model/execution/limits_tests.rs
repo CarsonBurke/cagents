@@ -779,6 +779,7 @@ fn a_run_whose_cut_turn_was_completed_ends_with_its_answer() {
     assert_eq!(ended.state, State::Succeeded);
     assert_eq!(ended.result.text, "Done.");
     assert_eq!(ended.result.diagnostic, None);
+    assert_eq!(ended.cut, None);
     assert!(stopped(&registry.db, run).unwrap().is_none());
     assert!(!registry.finish_cut_turn(run, &key, answer, 7).unwrap());
     assert_eq!(registry.run_ahead_of(queued).unwrap(), None);
@@ -990,6 +991,47 @@ fn cuts_close_together_are_carried_on_only_so_often() {
             start(&mut registry, run, now + 2);
         }
         assert_eq!(goes_on, carried);
+    }
+}
+
+/// Work under which the computer went down twice may be what does it, so the
+/// run is left to someone then. A daemon that was killed says nothing of that.
+#[test]
+fn a_run_the_computer_went_down_under_twice_is_left_to_someone() {
+    for second_down in [true, false] {
+        let (mut registry, _directory, spawn) = fixture();
+        let (run, _queued) = at_work(&mut registry, &spawn);
+        WENT_DOWN.set(true);
+        registry.interrupt_unproven_agent_runs(5).unwrap();
+        let cut = registry.agent_run(run).unwrap().cut.unwrap();
+        assert!(cut.went_down && cut.is_pending());
+        // Lost again before it went on, which its work can't have done.
+        assert!(claim(&mut registry, run, 6));
+        registry.interrupt_unproven_agent_runs(7).unwrap();
+        WENT_DOWN.set(false);
+        assert_eq!(
+            registry.agent_run(run).unwrap().cut,
+            Some(CutOff { times: 2, ..cut })
+        );
+
+        assert!(claim(&mut registry, run, 8));
+        start(&mut registry, run, 9);
+        let cut = registry.agent_run(run).unwrap().cut.unwrap();
+        assert_eq!(cut.went_on_ms, Some(9));
+        WENT_DOWN.set(second_down);
+        registry.interrupt_unproven_agent_runs(10).unwrap();
+        WENT_DOWN.set(false);
+        let after = registry.agent_run(run).unwrap();
+        if second_down {
+            assert_eq!(after.state, State::Interrupted);
+            let why = after.result.diagnostic.unwrap();
+            assert!(why.contains("the computer went down twice"), "{why}");
+            // It still says when it went on by itself.
+            assert_eq!(after.cut, Some(cut));
+        } else {
+            assert_eq!(after.state, State::Accepted);
+            assert_eq!(after.cut.map(|cut| cut.times), Some(3));
+        }
     }
 }
 

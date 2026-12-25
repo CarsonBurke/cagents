@@ -2162,6 +2162,7 @@ fn diagnostic_run(firing_diagnostic: Option<&str>, result_diagnostic: Option<&st
         started_ms: None,
         finished_ms: Some(200),
         provider_key: None,
+        cut: None,
         result: crate::agent_execution::ResultSummary {
             diagnostic: result_diagnostic.map(str::to_owned),
             ..Default::default()
@@ -7211,6 +7212,7 @@ fn cancellation_notice_retires_only_when_accepted_navigation_leaves_its_run() {
             started_ms: Some(100),
             finished_ms: None,
             provider_key: None,
+            cut: None,
             result: Default::default(),
         });
         value

@@ -161,6 +161,46 @@ fn a_move_to_another_account_reads_as_the_line_it_opens_with() {
     ));
 }
 
+/// The reader sees that cagents did it, when and how many times, and not the
+/// words meant for the agent.
+#[test]
+#[cfg(feature = "host")]
+fn going_on_after_a_cut_says_that_nobody_asked_for_it() {
+    use super::{
+        CARRY_ON, CUT_OFF_NOTICE, Item, ItemContent, Phase, Role, continue_after_cut,
+        internal_prompt, stop_explained_by,
+    };
+    for went_down in [false, true] {
+        let cut = crate::agent_execution::CutOff {
+            times: 2,
+            went_on_ms: None,
+            went_down,
+        };
+        let text = continue_after_cut("15:03 on 24 December", &cut);
+        assert!(text.contains(CARRY_ON));
+        assert_eq!(text.contains("went down"), went_down);
+        let asked = Item {
+            id: "prompt".into(),
+            role: Role::User,
+            content: ItemContent::Text {
+                text,
+                thinking: false,
+                phase: Phase::default(),
+            },
+            started_at: None,
+            at: None,
+        };
+        let Some(ItemContent::Delivery { summary, .. }) = internal_prompt(&asked) else {
+            panic!("it reads as the person's own message");
+        };
+        assert_eq!(
+            summary,
+            "Carried on after being cut off. cagents did this by itself at 15:03 on 24 December (attempt 2 of 3)."
+        );
+        assert_eq!(stop_explained_by(&asked), Some(CUT_OFF_NOTICE));
+    }
+}
+
 /// The prompt the daemon sends to carry on a turn an update stopped
 /// reads as cagents' note, its words on demand, and nothing else does.
 #[test]

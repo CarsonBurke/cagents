@@ -238,10 +238,34 @@ An agent that was cut off in the middle of a turn, because the daemon or the
 computer stopped, goes on by itself once cagents runs again, as the same run.
 cagents reopens its conversation with the permission mode it had, tells it that
 it was cut off, and asks it to find out what it had already done before it does
-anything again. Prompts queued behind the run still follow it. A run cut off
-more than three times, each within a day of the last, doesn't go on, nor does
-one of an automation, one whose prompt may never have reached the provider, one
-you had asked to stop, or one of an agent you took over by writing to it.
+anything again. Prompts queued behind the run still follow it.
+
+cagents never prompts an idle or finished agent, or a chat of your own, by
+itself. Only a run that was handed over with `cagents agent` or an automation
+and isn't finished goes on, since whoever handed it over may be waiting for it.
+A chat of yours that was cut off says so and waits: one press on its card, or
+your next message, [goes on with it](user-guide.md#a-chat-that-was-cut-off).
+
+You can tell that nobody asked for it. Where a run went on, the conversation
+says that cagents did that by itself, at what time, and which attempt it is, and
+so does `agent status` (`data.run.cut` with `--json`). To stop it, press Stop in
+the conversation, or run `cagents agent interrupt AGENT`, which also works before
+it has gone on. It then stays stopped, whatever happens to cagents or the
+computer.
+
+These runs don't go on by themselves:
+
+- one cut off more than three times, each within a day of the last
+- one under which the computer went down, without being shut down, twice within
+  a day, because its work may be what brings the computer down. After the first
+  time the agent is told of that too
+- one whose prompt may never have reached the provider
+- one you had asked to stop
+- one of an agent you took over by writing to it
+- one of an automation that was paused, changed or removed since
+
+After a restart they go on one after another, a few seconds apart, so that a
+computer that has just started doesn't open every conversation at once.
 
 If a daemon restart loses proof of a prompt's outcome and the run can't go on,
 as when its conversation can't be reopened or its earlier process may still be
