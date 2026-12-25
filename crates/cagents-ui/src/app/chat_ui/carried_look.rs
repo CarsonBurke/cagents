@@ -1,0 +1,761 @@
+//! How a conversation looks to its reader, for the window's next process:
+//! their place in each transcript, what is unfolded, the subagent whose
+//! transcript is shown, and Find.
+//!
+//! A conversation takes it up once its messages are there and it is on screen,
+//! before a frame shows them, so the reader sees what they saw. Until then what
+//! was carried stays as it is, however many processes come and go.
+//!
+//! Rows are known by their items' IDs. Those stay with a Codex or a Claude
+//! conversation; for any other agent they hold only as long as the background
+//! service does, as another one counts them anew.
+use super::*;
+use crate::model::TerminalId;
+use find_navigation::canonical;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+/// Which conversation a look belongs to.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub(in crate::app) struct Conversation {
+    session: Option<TerminalId>,
+    /// The provider's own name for it, once it has one.
+    thread: Option<String>,
+    /// The background service that had it.
+    host: Option<String>,
+}
+
+impl Conversation {
+    fn has_same_host(&self, now: &Self) -> bool {
+        self.host.is_some() && self.host == now.host
+    }
+
+    /// Whether what was left in this conversation can be found in the one
+    /// there is `now`.
+    fn continues_as(&self, now: &Self, provider: Provider) -> bool {
+        let same = match (&self.thread, &now.thread) {
+            (Some(left), Some(now)) => left == now,
+            _ => self.session.is_some() && self.session == now.session,
+        };
+        let keeps_ids = matches!(provider, Provider::Codex | Provider::Claude);
+        same && (keeps_ids || self.has_same_host(now))
+    }
+}
+
+/// Where the reader is, in the transcripts that wouldn't open there.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub(in crate::app) struct Places {
+    conversation: Conversation,
+    spots: Vec<scroll::Spot>,
+}
+
+/// The steps and card parts unfolded in one transcript.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+struct Folds {
+    items: Vec<String>,
+    parts: Vec<String>,
+}
+
+impl Folds {
+    /// Those of `items` and `parts` that Find opened, or that it didn't.
+    fn of(
+        items: Option<&Revised<HashSet<String>>>,
+        parts: Option<&Revised<HashSet<String>>>,
+        find: Option<&find::Disclosure>,
+        by_find: bool,
+    ) -> Self {
+        let sorted = |ids: Option<&Revised<HashSet<String>>>,
+                      opened: fn(&find::Disclosure, &str) -> bool| {
+            let mut ids: Vec<_> = ids
+                .into_iter()
+                .flat_map(|ids| ids.iter())
+                .filter(|id| find.is_some_and(|find| opened(find, id)) == by_find)
+                .cloned()
+                .collect();
+            ids.sort_unstable();
+            ids
+        };
+        Self {
+            items: sorted(items, find::Disclosure::opened_item),
+            parts: sorted(parts, find::Disclosure::opened_part),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.items.is_empty() && self.parts.is_empty()
+    }
+}
+
+/// What is unfolded in the conversation and open beside it.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub(in crate::app) struct Look {
+    conversation: Conversation,
+    /// The subagent whose transcript is shown.
+    agent: Option<String>,
+    /// What the open Find searches for.
+    find: Option<String>,
+    /// Its list was put away by taking a match from it.
+    find_list_away: bool,
+    /// What Find opened to show its match, which closes with it.
+    found: Folds,
+    found_turns: Vec<String>,
+    own: Folds,
+    /// The reader's choice for a group of steps or an exchange.
+    turns: BTreeMap<String, bool>,
+    previews: BTreeMap<String, String>,
+    edits: Vec<String>,
+    agents: BTreeMap<String, Folds>,
+    /// The exchanges that the turn numbered so leaves folded.
+    settled: Vec<String>,
+    settled_turn: u64,
+    /// Where the agent stopped to ask, and the requests that is known for.
+    asked_after: Vec<String>,
+    asked: Vec<String>,
+    finished_agents: bool,
+    agents_limit: Option<usize>,
+    automations: bool,
+    queue_folded: bool,
+    /// The background service holds its window where the reader is.
+    held: bool,
+}
+
+/// What one conversation has still to take up.
+pub(in crate::app) struct Owed {
+    places: Places,
+    look: Look,
+    begun: bool,
+}
+
+impl Owed {
+    /// `None` where nothing was carried.
+    pub(in crate::app) fn new(places: Option<Places>, look: Option<Look>) -> Option<Self> {
+        (places.is_some() || look.is_some()).then(|| Self {
+            places: places.unwrap_or_default(),
+            look: look.unwrap_or_default(),
+            begun: false,
+        })
+    }
+}
+
+fn sorted<'a>(ids: impl IntoIterator<Item = &'a String>) -> Vec<String> {
+    let mut ids: Vec<_> = ids.into_iter().cloned().collect();
+    ids.sort_unstable();
+    ids
+}
+
+/// Adds `more` to `ids`, which count as changed only if that adds any.
+fn add(ids: &mut Revised<HashSet<String>>, more: Vec<String>) {
+    if more.iter().any(|id| !ids.contains(id)) {
+        ids.edit().extend(more);
+    }
+}
+
+impl Runtime {
+    pub(in crate::app) fn conversation(&self) -> Conversation {
+        Conversation {
+            session: Some(self.session.id),
+            thread: self.snapshot.session_id.clone(),
+            host: self.session.proof.as_ref().map(|proof| {
+                [
+                    proof.host_session_id.as_str(),
+                    proof.boot_id.as_str(),
+                    proof.host_incarnation.as_str(),
+                ]
+                .join("/")
+            }),
+        }
+    }
+
+    /// Whether the reader has messages before them, or will in the next frame.
+    pub(in crate::app) fn has_a_look(&self) -> bool {
+        self.is_visible() && !self.presentation_evicted && !self.snapshot.items.is_empty()
+    }
+
+    /// Changes whenever [`Self::look`] may have, or whose it is.
+    pub(in crate::app) fn look_stamp(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut stamp = crate::fingerprint::hasher();
+        self.target.generation.hash(&mut stamp);
+        self.session.id.hash(&mut stamp);
+        self.snapshot.session_id.hash(&mut stamp);
+        if let Some(proof) = &self.session.proof {
+            proof.host_incarnation.as_str().hash(&mut stamp);
+        }
+        self.selected_subagent.hash(&mut stamp);
+        self.find.hash(&mut stamp);
+        self.find_navigation.lists_matches().hash(&mut stamp);
+        [
+            self.opened.stamp(),
+            self.kept_previews.stamp(),
+            self.expanded.stamp(),
+            self.unfolded.stamp(),
+            self.edits_unfolded.stamp(),
+        ]
+        .hash(&mut stamp);
+        for folds in [&self.child_expanded, &self.child_unfolded] {
+            // In no order, and each stamp is one of its own.
+            let children = folds.values().fold(0_u64, |all, folds| {
+                let mut stamp = crate::fingerprint::hasher();
+                folds.stamp().hash(&mut stamp);
+                all ^ stamp.finish()
+            });
+            children.hash(&mut stamp);
+        }
+        (self.settled_generation, self.settled_folds.len()).hash(&mut stamp);
+        (self.asked_after.len(), self.asked.len()).hash(&mut stamp);
+        (
+            self.finished_agents_shown,
+            self.agents_limit,
+            self.automations_unfolded,
+            self.queue_collapsed,
+            self.window_held,
+        )
+            .hash(&mut stamp);
+        stamp.finish()
+    }
+
+    /// `None` where it looks as it would opened anew.
+    pub(in crate::app) fn look(&self) -> Option<Look> {
+        let find = &self.find_disclosure;
+        let children: std::collections::BTreeSet<_> = (self.child_expanded.keys())
+            .chain(self.child_unfolded.keys())
+            .collect();
+        let folds_of = |child: &String, by_find| {
+            Folds::of(
+                self.child_expanded.get(child),
+                self.child_unfolded.get(child),
+                self.child_find_disclosure.get(child),
+                by_find,
+            )
+        };
+        let found = match &self.selected_subagent {
+            Some(child) => folds_of(child, true),
+            None => Folds::of(Some(&self.expanded), Some(&self.unfolded), Some(find), true),
+        };
+        let mut found_turns: Vec<_> = (self.opened.iter())
+            .filter(|(key, open)| **open && find.reader_turn(key, &self.opened) != Some(true))
+            .map(|(key, _)| key.clone())
+            .collect();
+        found_turns.sort_unstable();
+        let look = Look {
+            conversation: Conversation::default(),
+            agent: self.selected_subagent.clone(),
+            find: self.find.clone(),
+            find_list_away: self.find.is_some() && !self.find_navigation.lists_matches(),
+            found,
+            found_turns,
+            own: Folds::of(
+                Some(&self.expanded),
+                Some(&self.unfolded),
+                Some(find),
+                false,
+            ),
+            turns: (self.opened.keys())
+                .filter_map(|key| Some((key.clone(), find.reader_turn(key, &self.opened)?)))
+                .collect(),
+            previews: (self.kept_previews.iter())
+                .map(|(key, row)| (key.clone(), row.clone()))
+                .collect(),
+            edits: sorted(self.edits_unfolded.iter()),
+            agents: (children.into_iter())
+                .map(|child| (child.clone(), folds_of(child, false)))
+                .filter(|(_, folds)| !folds.is_empty())
+                .collect(),
+            settled: sorted(&self.settled_folds),
+            settled_turn: if self.settled_folds.is_empty() {
+                0
+            } else {
+                self.settled_generation
+            },
+            asked_after: sorted(&self.asked_after),
+            asked: sorted(&self.asked),
+            finished_agents: self.finished_agents_shown,
+            agents_limit: Some(self.agents_limit).filter(|limit| *limit != agents::PAGE),
+            automations: self.automations_unfolded,
+            queue_folded: self.queue_collapsed,
+            held: self.window_held,
+        };
+        (look != Look::default()).then(|| Look {
+            conversation: self.conversation(),
+            ..look
+        })
+    }
+
+    /// Has `tell` take the reader's places now and whenever they move, or that
+    /// there are none to come back to.
+    pub(in crate::app) fn watch_places(&self, tell: impl Fn(Option<Places>) + 'static) {
+        let conversation = self.conversation();
+        self.scroll_memory.watch(move |spots| {
+            tell((!spots.is_empty()).then(|| Places {
+                conversation: conversation.clone(),
+                spots,
+            }));
+        });
+    }
+
+    /// Whether `agent` has a transcript to show.
+    fn lists_agent(&self, agent: &str) -> bool {
+        (self.snapshot.subagents.iter())
+            .any(|listed| listed.id == agent && !listed.items.is_empty())
+    }
+
+    /// Unfolds the conversation's own transcript as it was, and brings the
+    /// reader back to their place in it if that is loaded.
+    fn take_up_own_look(&mut self, owed: &mut Owed) {
+        let look = &mut owed.look;
+        let now = self.conversation();
+        let same_host = self.connected() && look.conversation.has_same_host(&now);
+        if same_host && look.held {
+            self.window_held = true;
+        }
+        // The rows are grouped as they were before any choice for a group is
+        // put back, as grouping them anew hands choices on.
+        if same_host && look.settled_turn == self.settled_generation {
+            self.settled_folds.extend(look.settled.drain(..));
+        }
+        // A request that still waits has just been taken to come after the
+        // newest message, as nothing said where it came.
+        if (self.asked.iter()).all(|request| look.asked.contains(request)) {
+            self.asked_after.clear();
+        }
+        self.asked_after.extend(look.asked_after.drain(..));
+        self.regroup();
+        let own = std::mem::take(&mut look.own);
+        add(&mut self.expanded, own.items);
+        add(&mut self.unfolded, own.parts);
+        add(&mut self.edits_unfolded, std::mem::take(&mut look.edits));
+        if !look.turns.is_empty() {
+            self.opened.edit().extend(std::mem::take(&mut look.turns));
+        }
+        if !look.previews.is_empty() {
+            let previews = std::mem::take(&mut look.previews);
+            self.kept_previews.edit().extend(previews);
+        }
+        self.finished_agents_shown |= look.finished_agents;
+        if let Some(limit) = look.agents_limit {
+            self.agents_limit = limit.max(agents::PAGE);
+        }
+        self.automations_unfolded |= look.automations;
+        self.queue_collapsed |= look.queue_folded && !self.queue_is_empty();
+
+        let own = (owed.places.spots.iter()).position(|spot| spot.agent().is_none());
+        if let Some(spot) = own.map(|own| owed.places.spots.swap_remove(own)) {
+            let loaded: HashSet<&str> = (self.snapshot.items.iter())
+                .map(|item| canonical(&item.id))
+                .collect();
+            if spot.rows().any(|row| loaded.contains(canonical(row))) {
+                let behind = (owed.look.agent.as_deref()).is_some_and(|id| self.lists_agent(id));
+                self.scroll_memory.take_up(spot, !behind);
+                if !self.window_held {
+                    self.defer_history_hold();
+                }
+            }
+        }
+        self.prepare_again();
+    }
+
+    /// The same for the subagents. Says whether some may still be listed.
+    fn take_up_agents(&mut self, owed: &mut Owed) -> bool {
+        let waits = self.snapshot.history_loading;
+        let mut missing = false;
+        for (agent, folds) in std::mem::take(&mut owed.look.agents) {
+            if self.lists_agent(&agent) {
+                if !folds.items.is_empty() {
+                    add(
+                        self.child_expanded.entry(agent.clone()).or_default(),
+                        folds.items,
+                    );
+                }
+                if !folds.parts.is_empty() {
+                    add(self.child_unfolded.entry(agent).or_default(), folds.parts);
+                }
+            } else if waits {
+                missing = true;
+                owed.look.agents.insert(agent, folds);
+            }
+        }
+        let shown = owed.look.agent.clone();
+        owed.places.spots.retain(|spot| {
+            let Some(agent) = spot
+                .agent()
+                .filter(|agent| shown.as_deref() != Some(*agent))
+            else {
+                return true;
+            };
+            if self.lists_agent(agent) {
+                self.scroll_memory.take_up(spot.clone(), false);
+                return false;
+            }
+            missing |= waits;
+            waits
+        });
+        missing || waits && shown.is_some_and(|agent| !self.lists_agent(&agent))
+    }
+
+    /// Opens again what Find had opened to show its match.
+    fn take_up_found(&mut self, found: Folds, turns: Vec<String>) {
+        if found.is_empty() && turns.is_empty() {
+            return;
+        }
+        let (disclosure, items, parts) = match self.selected_subagent.clone() {
+            Some(child) => (
+                self.child_find_disclosure.entry(child.clone()).or_default(),
+                self.child_expanded.entry(child.clone()).or_default(),
+                self.child_unfolded.entry(child).or_default(),
+            ),
+            None => {
+                for turn in turns {
+                    self.find_disclosure.turn(&turn, &mut self.opened);
+                }
+                (
+                    &mut self.find_disclosure,
+                    &mut self.expanded,
+                    &mut self.unfolded,
+                )
+            }
+        };
+        for item in found.items {
+            disclosure.item(&item, items);
+        }
+        for part in found.parts {
+            disclosure.part(&part, parts);
+        }
+        self.prepare_again();
+    }
+}
+
+impl Cagents {
+    /// Has the conversation at `target` look as it was left, as far as it is
+    /// loaded. `true` once nothing more is owed to it.
+    pub(in crate::app) fn take_up_look(
+        &mut self,
+        target: Target,
+        owed: &mut Owed,
+    ) -> (bool, Task<Message>) {
+        let Some(runtime) = self.chat_runtime_mut(target) else {
+            return (true, Task::none());
+        };
+        if !owed.begun {
+            owed.begun = true;
+            let now = runtime.conversation();
+            let provider = runtime.session.launch.provider;
+            if !owed.places.conversation.continues_as(&now, provider) {
+                owed.places = Places::default();
+            }
+            if !owed.look.conversation.continues_as(&now, provider) {
+                owed.look = Look::default();
+            }
+            runtime.take_up_own_look(owed);
+        }
+        if runtime.take_up_agents(owed) {
+            return (false, Task::none());
+        }
+        let look = std::mem::take(&mut owed.look);
+        // What the reader has gone to meanwhile is theirs.
+        let agent = (look.agent)
+            .filter(|agent| runtime.selected_subagent.is_none() && runtime.lists_agent(agent));
+        let mut tasks = Vec::new();
+        if let Some(agent) = agent {
+            let spot =
+                (owed.places.spots.drain(..)).find(|spot| spot.agent() == Some(agent.as_str()));
+            tasks.push(self.show_subagent(target, Some(agent)));
+            if let Some((runtime, spot)) = self.chat_runtime_mut(target).zip(spot) {
+                runtime.scroll_memory.take_up(spot, true);
+            }
+        }
+        if let Some(query) = look.find
+            && let Some(reopened) = self.reopen_find(target, query, !look.find_list_away)
+        {
+            tasks.push(reopened);
+            if let Some(runtime) = self.chat_runtime_mut(target) {
+                runtime.take_up_found(look.found, look.found_turns);
+            }
+        }
+        (true, Task::batch(tasks))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::tests::{
+        KNOWN_THREAD, answer_start, chat_runtime, chat_runtime_attempt, chat_runtime_mut,
+        fixture_handle, history_app_for, presentation_text, publish, republish, subagent,
+    };
+    use super::*;
+    use crate::app::carried_state;
+    use crate::model::BootId;
+    use crate::workspace_widget::WorkspaceViewportEvent;
+    use cagents_window_store::{CarriedState, StateStore};
+
+    fn items(range: std::ops::Range<u32>) -> Vec<Arc<chat::Item>> {
+        range
+            .map(|index| presentation_text(&format!("turn/item-{index}"), &format!("{index}")))
+            .collect()
+    }
+
+    fn page(snapshot: &mut Snapshot) {
+        snapshot.items = items(0..40);
+        snapshot.history_loading = false;
+        snapshot.subagents = vec![subagent(
+            "worker",
+            chat::ToolStatus::Succeeded,
+            items(100..110),
+        )];
+    }
+
+    /// What the window that saves in `database` carries, as a process opens it.
+    fn carried(app: &Cagents, database: &Path) -> carried_state::State {
+        let store = StateStore::open(database, BootId::new("test")).unwrap();
+        carried_state::State::open(&store, app.durable.id)
+    }
+
+    /// A window with `database` that shows a chat of [`page`].
+    fn window(provider: Provider, database: &Path) -> (Cagents, CardId) {
+        let (mut app, card, target, handle) = history_app_for(provider);
+        // No pane is on screen until the window has a size.
+        drop(app.update(Message::Viewport {
+            generation: app.workspace_view_generation,
+            event: WorkspaceViewportEvent::Resized(1_600.0),
+        }));
+        app.carried = carried(&app, database);
+        publish(&mut app, target, &handle, page);
+        settle(&mut app);
+        (app, card)
+    }
+
+    /// An update that changes nothing, which hands over what did before it.
+    fn settle(app: &mut Cagents) {
+        drop(app.update(Message::Viewport {
+            generation: app.workspace_view_generation,
+            event: WorkspaceViewportEvent::Resized(1_600.0),
+        }));
+    }
+
+    /// The window is killed, and another process reads what it had on disk.
+    fn killed(app: &mut Cagents, card: CardId, database: &Path) -> chat::Session {
+        settle(app);
+        assert!(app.carried.flush());
+        std::mem::forget(std::mem::take(&mut app.carried));
+        let session = chat_runtime(app, card).session.clone();
+        app.cards.insert(card, CardRuntime::Loading);
+        app.carried = carried(app, database);
+        app.restore_looks();
+        settle(app);
+        session
+    }
+
+    /// The chat opens, and the daemon has what `edit` makes of it.
+    fn opened(
+        app: &mut Cagents,
+        card: CardId,
+        session: chat::Session,
+        edit: impl FnOnce(&mut Snapshot),
+    ) -> (Target, Arc<ClientHandle>) {
+        drop(app.start_chat(card, session, chat::Intent::Restore, None, false));
+        let target = chat_runtime_attempt(app, card);
+        let handle = fixture_handle(app, card, Some(KNOWN_THREAD));
+        republish(&handle, edit);
+        answer_start(app, target, Ok(handle.clone()));
+        (target, handle)
+    }
+
+    fn read_at(app: &Cagents, card: CardId, agent: Option<&str>, rows: &[&str]) {
+        let memory = &chat_runtime(app, card).scroll_memory;
+        memory.save_window(agent, rows);
+        memory.drawn();
+    }
+
+    fn place(app: &Cagents, card: CardId, agent: Option<&str>) -> Vec<(String, f32)> {
+        let reading = chat_runtime(app, card).scroll_memory.reading(agent);
+        reading.map_or_else(Vec::new, |reading| {
+            (reading.rows().map(|(id, at)| (id.to_owned(), at))).collect()
+        })
+    }
+
+    fn database() -> (tempfile::TempDir, PathBuf) {
+        let directory = tempfile::tempdir().unwrap();
+        let database = directory.path().join("sessions.sqlite3");
+        (directory, database)
+    }
+
+    #[test]
+    fn a_killed_windows_chat_opens_where_it_was_read_and_as_it_was_unfolded() {
+        let (_directory, database) = database();
+        let (mut app, card) = window(Provider::Codex, &database);
+        read_at(&app, card, None, &["turn/item-5", "turn/item-6"]);
+        let runtime = chat_runtime_mut(&mut app, card);
+        runtime.expanded.edit().insert("turn/item-6".into());
+        runtime.unfolded.edit().insert("turn/item-6#lines".into());
+        runtime.finished_agents_shown = true;
+        let left = place(&app, card, None);
+
+        let session = killed(&mut app, card, &database);
+        opened(&mut app, card, session, page);
+        let runtime = chat_runtime(&app, card);
+        assert_eq!(place(&app, card, None), left);
+        assert_eq!(left.len(), 2);
+        assert!(runtime.deferred_hold, "the window stays with the reader");
+        assert_eq!(runtime.expanded, HashSet::from(["turn/item-6".to_owned()]));
+        assert_eq!(
+            runtime.unfolded,
+            HashSet::from(["turn/item-6#lines".to_owned()])
+        );
+        assert!(runtime.finished_agents_shown);
+    }
+
+    #[test]
+    fn a_shown_subagent_opens_at_its_place_over_the_conversations_own() {
+        let (_directory, database) = database();
+        let (mut app, card) = window(Provider::Claude, &database);
+        read_at(&app, card, None, &["turn/item-5"]);
+        let target = chat_runtime(&app, card).target;
+        drop(app.show_subagent(target, Some("worker".into())));
+        chat_runtime_mut(&mut app, card)
+            .child_expanded
+            .entry("worker".into())
+            .or_default()
+            .edit()
+            .insert("turn/item-104".into());
+        settle(&mut app);
+        // At its top is where it would open by itself.
+        let memory = &chat_runtime(&app, card).scroll_memory;
+        memory.save_window_down(Some("worker"), &["turn/item-103"], 300.0);
+        memory.drawn();
+        let left = [None, Some("worker")].map(|agent| place(&app, card, agent));
+
+        let session = killed(&mut app, card, &database);
+        // Subagents are listed only once the conversation has been read back.
+        let (target, handle) = opened(&mut app, card, session, |snapshot| {
+            page(snapshot);
+            snapshot.subagents.clear();
+            snapshot.history_loading = true;
+        });
+        assert_eq!(chat_runtime(&app, card).selected_subagent, None);
+        publish(&mut app, target, &handle, page);
+        settle(&mut app);
+        let runtime = chat_runtime(&app, card);
+        assert_eq!(runtime.selected_subagent.as_deref(), Some("worker"));
+        assert_eq!(
+            [None, Some("worker")].map(|agent| place(&app, card, agent)),
+            left
+        );
+        assert!(runtime.child_expanded["worker"].contains("turn/item-104"));
+    }
+
+    #[test]
+    fn find_opens_with_its_text_and_what_it_unfolded_closes_with_it() {
+        let (_directory, database) = database();
+        let (mut app, card) = window(Provider::Codex, &database);
+        let target = chat_runtime(&app, card).target;
+        drop(app.open_find(target));
+        drop(app.find_typed(target, "needle".into()));
+        let runtime = chat_runtime_mut(&mut app, card);
+        (runtime.find_disclosure).item("turn/item-7", &mut runtime.expanded);
+        runtime.expanded.edit().insert("turn/item-8".into());
+
+        let session = killed(&mut app, card, &database);
+        opened(&mut app, card, session, page);
+        let runtime = chat_runtime_mut(&mut app, card);
+        assert_eq!(runtime.find.as_deref(), Some("needle"));
+        assert!(runtime.find_navigation.lists_matches());
+        assert!(runtime.expanded.contains("turn/item-7"));
+        runtime.restore_find_disclosures();
+        assert_eq!(runtime.expanded, HashSet::from(["turn/item-8".to_owned()]));
+    }
+
+    #[test]
+    fn nothing_comes_back_in_another_conversation() {
+        let (_directory, database) = database();
+        let (mut app, card) = window(Provider::Codex, &database);
+        read_at(&app, card, None, &["turn/item-5"]);
+        (chat_runtime_mut(&mut app, card).expanded.edit()).insert("turn/item-6".into());
+
+        let session = killed(&mut app, card, &database);
+        opened(&mut app, card, session, |snapshot| {
+            page(snapshot);
+            snapshot.session_id = Some("another".into());
+        });
+        let runtime = chat_runtime(&app, card);
+        assert!(runtime.expanded.is_empty());
+        assert!(runtime.scroll_memory.reading(None).is_none());
+    }
+
+    /// Its items are counted anew by each background service.
+    #[test]
+    fn an_agent_whose_items_are_counted_comes_back_only_to_the_same_service() {
+        for same in [true, false] {
+            let (_directory, database) = database();
+            let (mut app, card) = window(Provider::Omp, &database);
+            read_at(&app, card, None, &["turn/item-5"]);
+            if !same {
+                let runtime = chat_runtime_mut(&mut app, card);
+                let proof = runtime.session.proof.as_mut().unwrap();
+                proof.host_incarnation = "ended".to_owned().into();
+                settle(&mut app);
+                chat_runtime(&app, card).scroll_memory.drawn();
+            }
+            let session = killed(&mut app, card, &database);
+            opened(&mut app, card, session, page);
+            assert_eq!(place(&app, card, None).is_empty(), !same);
+        }
+    }
+
+    #[test]
+    fn a_chat_nobody_opened_keeps_its_look_for_the_process_after() {
+        let (_directory, database) = database();
+        let (mut app, card) = window(Provider::Codex, &database);
+        read_at(&app, card, None, &["turn/item-5"]);
+        let left = place(&app, card, None);
+        let session = killed(&mut app, card, &database);
+        assert!(app.carried.flush());
+        std::mem::forget(std::mem::take(&mut app.carried));
+        app.carried = carried(&app, &database);
+        app.restore_looks();
+        opened(&mut app, card, session, page);
+        assert_eq!(place(&app, card, None), left);
+    }
+
+    #[test]
+    fn a_reader_who_went_back_to_the_end_stays_there() {
+        let (_directory, database) = database();
+        let (mut app, card) = window(Provider::Codex, &database);
+        read_at(&app, card, None, &["turn/item-5"]);
+        let memory = &chat_runtime(&app, card).scroll_memory;
+        memory.clear();
+        memory.drawn();
+        let session = killed(&mut app, card, &database);
+        opened(&mut app, card, session, page);
+        assert!(
+            chat_runtime(&app, card)
+                .scroll_memory
+                .reading(None)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn a_closed_chat_leaves_nothing_behind() {
+        let (_directory, database) = database();
+        let (mut app, card) = window(Provider::Codex, &database);
+        read_at(&app, card, None, &["turn/item-5"]);
+        chat_runtime_mut(&mut app, card).finished_agents_shown = true;
+        settle(&mut app);
+        let on_disk = |app: &Cagents| {
+            assert!(app.carried.flush());
+            let state = CarriedState::read(&database).unwrap();
+            ["chat.places", "chat.look"].map(|facet| state.cards(facet))
+        };
+        assert_eq!(on_disk(&app), [vec![card], vec![card]]);
+
+        app.teardown_removed_card(card);
+        Arc::make_mut(&mut app.durable)
+            .cards
+            .retain(|pane| pane.id != card);
+        settle(&mut app);
+        assert_eq!(on_disk(&app), [vec![], vec![]]);
+    }
+}
