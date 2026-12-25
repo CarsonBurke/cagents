@@ -573,8 +573,6 @@ mod v1_pane {
     }
 }
 
-/// [`automation_reply_json`] for a request, with what its positional layout
-/// has no place for; see [`crate::automations::Request::shown_command`].
 mod automation_reply_json {
     use serde::{Deserialize, Deserializer, Serialize, Serializer, de, ser};
 

@@ -4828,7 +4828,7 @@ mod tests {
         host.services()
             .set_execution_registry(Some(Arc::clone(&shared_registry)));
         let enabled =
-            super::super::service::enabled(&host, created.id, created.revision, true, true)
+            super::super::service::enabled(&host, created.id, created.revision, true, true, None)
                 .unwrap();
 
         let answers = Arc::default();
