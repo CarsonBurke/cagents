@@ -16185,6 +16185,29 @@ fn reverting_lines_keeps_every_line_ending() {
     }
 }
 
+/// Git compares a file it checks out with CRLF with the LF it stores, so every
+/// line differs. Reverting puts back the words, and the endings only where
+/// nothing else changed.
+#[test]
+fn reverting_a_file_with_converted_endings_keeps_them() {
+    let card = CardId::new();
+    for (before, after, reverted) in [
+        ("a\nb\nc\n", "a\r\nB\r\nc\r\n", "a\r\nb\r\nc\r\n"),
+        ("a\nb", "a\r\nB", "a\r\nb"),
+        ("a\r\nb\r\n", "a\nB\n", "a\nb\n"),
+        ("a\nb\n", "a\r\nb\r\n", "a\nb\n"),
+    ] {
+        let (mut runtime, _) = working_diff_runtime(card, before, after);
+        drop(runtime.diff_text_command(card, DiffTextCommand::SelectAll));
+        let delete = keyboard::Key::Named(keyboard::key::Named::Delete);
+        let action = runtime.diff_text_key(card, &delete).unwrap();
+        drop(runtime.update(action));
+        assert_eq!(buffer_text(&runtime), reverted, "{after:?}");
+        drop(runtime.update(RepositoryAction::Undo { card }));
+        assert_eq!(buffer_text(&runtime), after, "{after:?}");
+    }
+}
+
 /// The staged comparison unstages against the index, its new side, and has
 /// no buffer to revert; a created file is one hunk staged as the file.
 #[test]
