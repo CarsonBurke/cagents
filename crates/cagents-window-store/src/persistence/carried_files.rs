@@ -11,11 +11,11 @@ use std::{
     fs, io,
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex, MutexGuard, Weak,
+        Arc, Condvar, Mutex, MutexGuard, Weak,
         atomic::{AtomicBool, Ordering},
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use rusqlite::OpenFlags;
@@ -46,6 +46,59 @@ struct Shared {
     held: Mutex<HashMap<String, Weak<Held>>>,
     /// Whether there may be one that nobody has any more.
     let_go: AtomicBool,
+    /// Coordinates clean-up threads with lending the window to another program.
+    cleanup: (Mutex<Cleanup>, Condvar),
+}
+
+#[derive(Default)]
+struct Cleanup {
+    /// How many clean-up threads are running now.
+    running: usize,
+    /// Whether another program may hold the window's files, so nothing here
+    /// removes any until they are taken back.
+    lent: bool,
+    /// Whether a clean-up was skipped or cut short while lent.
+    missed: bool,
+}
+
+/// Carried files lent to another program; see [`CarriedFiles::lend`].
+pub struct LentCarriedFiles(Arc<Shared>);
+
+impl std::fmt::Debug for LentCarriedFiles {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_tuple("LentCarriedFiles")
+            .field(&self.0.directory)
+            .finish()
+    }
+}
+
+impl LentCarriedFiles {
+    /// Allows clean-up again after this program keeps the window, re-arming
+    /// any clean-up that was skipped or cut short while lent.
+    pub fn take_back(self) {
+        let (lock, _) = &self.0.cleanup;
+        if let Ok(mut cleanup) = lock.lock() {
+            cleanup.lent = false;
+            if std::mem::take(&mut cleanup.missed) {
+                self.0.let_go.store(true, Ordering::Release);
+            }
+        }
+    }
+}
+
+struct FinishCleanup(Arc<Shared>);
+
+impl Drop for FinishCleanup {
+    fn drop(&mut self) {
+        let (lock, done) = &self.0.cleanup;
+        if let Ok(mut cleanup) = lock.lock() {
+            cleanup.running -= 1;
+            if cleanup.running == 0 {
+                done.notify_all();
+            }
+        }
+    }
 }
 
 /// One file, there for as long as a clone of this is.
@@ -85,6 +138,7 @@ impl CarriedFiles {
             database: store.path.clone(),
             directory,
             held: Mutex::default(),
+            cleanup: Default::default(),
         }))
     }
 
@@ -131,17 +185,61 @@ impl CarriedFiles {
         if !self.0.let_go.swap(false, Ordering::AcqRel) {
             return;
         }
+        {
+            let Ok(mut cleanup) = self.0.cleanup.0.lock() else {
+                return;
+            };
+            if cleanup.lent {
+                cleanup.missed = true;
+                return;
+            }
+            cleanup.running += 1;
+        }
+        let finish = FinishCleanup(Arc::clone(&self.0));
         let (files, carried) = (Arc::clone(&self.0), carried());
         let spawned = thread::Builder::new()
             .name("cagents-carried-files".into())
             .spawn(move || {
+                let _finish = finish;
                 if let Err(error) = files.clean_up(&carried) {
                     tracing::warn!(%error, "could not remove files that a window no longer carries");
                 }
             });
         if let Err(error) = spawned {
+            self.0.let_go.store(true, Ordering::Release);
             tracing::warn!(%error, "could not start removing files that a window no longer carries");
         }
+    }
+
+    /// Stops clean-up and waits up to `limit` for any clean-up thread in
+    /// flight to finish, before another program may hold files in the same
+    /// directory. Dropping the returned guard leaves clean-up stopped for the
+    /// rest of the process.
+    pub fn lend(&self, limit: Duration) -> Option<LentCarriedFiles> {
+        let deadline = Instant::now() + limit;
+        let (lock, done) = &self.0.cleanup;
+        let Ok(mut cleanup) = lock.lock() else {
+            return None;
+        };
+        if cleanup.lent {
+            return None;
+        }
+        cleanup.lent = true;
+        while cleanup.running > 0 {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                cleanup.lent = false;
+                if std::mem::take(&mut cleanup.missed) {
+                    self.0.let_go.store(true, Ordering::Release);
+                }
+                return None;
+            }
+            match done.wait_timeout(cleanup, left) {
+                Ok((next, _)) => cleanup = next,
+                Err(_) => return None,
+            }
+        }
+        Some(LentCarriedFiles(Arc::clone(&self.0)))
     }
 }
 
@@ -206,7 +304,21 @@ impl Shared {
         }
     }
 
+    fn mark_missed_if_lent(&self) -> bool {
+        let Ok(mut cleanup) = self.cleanup.0.lock() else {
+            return true;
+        };
+        if cleanup.lent {
+            cleanup.missed = true;
+            return true;
+        }
+        false
+    }
+
     fn clean_up(&self, carried: &CarriedBarrier) -> Result<()> {
+        if self.mark_missed_if_lent() {
+            return Ok(());
+        }
         let let_go = {
             let mut held = self.held()?;
             held.retain(|_, file| file.strong_count() > 0);
@@ -225,14 +337,21 @@ impl Shared {
             }
             names
         };
+        if let_go.is_empty() {
+            return Ok(());
+        }
         // Whatever named one of them did so while somebody still held it, so
         // it was handed over by now.
-        if let_go.is_empty() || !carried.flush(PATIENCE) {
+        if !carried.flush(PATIENCE) {
+            self.mark_missed_if_lent();
             return Ok(());
         }
         let named = carried_names(&self.database, &let_go)?;
         let held = self.held()?;
         for name in let_go {
+            if self.mark_missed_if_lent() {
+                return Ok(());
+            }
             // One that is held again, even if only for a moment, may be named
             // by what was handed over since.
             if named.contains(&name) || held.contains_key(&name) {
@@ -455,5 +574,75 @@ mod tests {
         assert!(!started());
         // What an earlier process left may be nobody's.
         assert!(window.files().0.let_go.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn lent_files_are_not_cleaned_up_until_taken_back() {
+        let window = Window::new();
+        let carried = window.carried(FACETS);
+        let old_files = window.files();
+        let orphan = old_files.keep(b"orphan").unwrap();
+        let orphan_name = orphan.name().to_owned();
+        drop(orphan);
+
+        let lent_files = old_files
+            .lend(Duration::from_secs(5))
+            .expect("lent carried files");
+        // The next program keeps a file of its own, held only in memory so far.
+        let next_files = window.files();
+        let next_held = next_files.keep(b"next program's picture").unwrap();
+        let next_name = next_held.name().to_owned();
+
+        // While lent, neither spawning clean_up nor running it directly deletes
+        // any file.
+        old_files.clean_up(|| carried.barrier());
+        old_files.0.clean_up(&carried.barrier()).unwrap();
+        let mut expected = vec![orphan_name, next_name];
+        expected.sort_unstable();
+        assert_eq!(window.names(), expected);
+
+        // Once the next program is gone and the old one takes the files back,
+        // the skipped clean-up is armed again and removes unreferenced files.
+        drop(next_held);
+        drop(next_files);
+        lent_files.take_back();
+        assert!(old_files.0.let_go.load(Ordering::Acquire));
+        old_files.0.clean_up(&carried.barrier()).unwrap();
+        assert!(window.names().is_empty());
+    }
+
+    #[test]
+    fn lending_waits_for_an_in_flight_clean_up_to_finish() {
+        let window = Window::new();
+        let carried = window.carried(FACETS);
+        let files = window.files();
+        drop(files.keep(b"in flight").unwrap());
+
+        // Hold carried writes so an in-flight clean-up blocks inside `flush`.
+        carried.hold();
+        carried.keep(CarriedKey::Window, "known", &"pending");
+        files.clean_up(|| carried.barrier());
+
+        // Wait until the clean-up thread is running.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while files.0.cleanup.0.lock().unwrap().running == 0 {
+            assert!(Instant::now() < deadline, "clean-up thread did not start");
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        // Releasing lets `carried.lend` flush and freeze, which unblocks the
+        // clean-up thread so `files.lend` returns with zero clean-up threads
+        // running.
+        carried.release();
+        let lent_carried = carried
+            .barrier()
+            .lend(Duration::from_secs(5))
+            .expect("carried lent");
+        let lent_files = files.lend(Duration::from_secs(5)).expect("files lent");
+        assert_eq!(files.0.cleanup.0.lock().unwrap().running, 0);
+        // Any file added by the next program after `lend` stays untouched.
+        let next = window.files().keep(b"after lend").unwrap();
+        assert!(window.names().contains(&next.name().to_owned()));
+        drop((lent_files, lent_carried));
     }
 }

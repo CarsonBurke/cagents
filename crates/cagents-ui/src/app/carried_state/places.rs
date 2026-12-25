@@ -230,4 +230,51 @@ mod tests {
             )
         );
     }
+
+    #[test]
+    fn scrolling_after_let_go_writes_nothing_until_taken_back() {
+        let directory = tempfile::tempdir().unwrap();
+        let database = directory.path().join("sessions.sqlite3");
+        let store = StateStore::open(&database, BootId::new("test")).unwrap();
+        let workspace = WorkspaceId::new();
+        let window = State::open(&store, workspace);
+        shown(&window, Some(100.0));
+        let lent = window
+            .barrier()
+            .expect("carried barrier")
+            .lend(Duration::from_secs(5))
+            .expect("lent carried state");
+
+        // The next program opens carried state, raising its change count and
+        // writing its own places.
+        let next = State::open(&store, workspace);
+        shown(&next, Some(300.0));
+        assert!(next.flush());
+        let next_changes = next.store.as_ref().unwrap().changes();
+        drop(next);
+
+        // Scrolling the old window while standing still must overwrite neither
+        // `window.places` nor the next program's change count.
+        shown(&window, Some(200.0));
+        std::thread::sleep(Duration::from_millis(200));
+        let mut on_disk = CarriedState::read(&database).unwrap();
+        let (places, missed) = on_disk
+            .take::<Places>(CarriedKey::Window, PLACES)
+            .expect("next program's places");
+        assert!(!missed);
+        assert_eq!(places.scrolled.get(INSPECTOR), Some(&300.0));
+        // `CarriedState::later` is `changes + 1` when no foreign facets exist.
+        assert_eq!(on_disk.later(), Some(next_changes + 1));
+
+        // If the handover fails and the old window takes back carried state,
+        // the scroll that happened while standing still reaches disk.
+        lent.take_back();
+        assert!(window.flush());
+        let mut on_disk = CarriedState::read(&database).unwrap();
+        let (places, missed) = on_disk
+            .take::<Places>(CarriedKey::Window, PLACES)
+            .expect("old program's places after take_back");
+        assert!(!missed);
+        assert_eq!(places.scrolled.get(INSPECTOR), Some(&200.0));
+    }
 }

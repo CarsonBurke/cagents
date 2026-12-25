@@ -361,6 +361,13 @@ struct Waiting {
     /// Whether more is about to be handed over that has to be written with
     /// what is here; see [`Carried::hold`].
     held: bool,
+    /// Whether the writer thread is currently writing to the file.
+    writing: bool,
+    /// Whether the sync thread is currently touching the file.
+    syncing: bool,
+    /// Whether another program may hold the file, so nothing here writes or
+    /// syncs until it is taken back.
+    lent: bool,
     /// Since when something is written that a power cut would still take.
     unsynced: Option<Instant>,
     over: bool,
@@ -606,7 +613,9 @@ impl Carried {
         // The writer sleeps out the wait of the first change by itself.
         if waiting.since.is_none() {
             waiting.since = Some(Instant::now());
-            changed.notify_all();
+            if !waiting.lent {
+                changed.notify_all();
+            }
         }
     }
 
@@ -688,10 +697,13 @@ impl CarriedBarrier {
         let Ok(mut waiting) = lock.lock() else {
             return false;
         };
+        if waiting.lent {
+            return false;
+        }
         let (wanted, failures) = (waiting.handed_over, waiting.failures);
         while waiting.written < wanted {
             let left = deadline.saturating_duration_since(Instant::now());
-            if left.is_zero() || waiting.failures != failures || waiting.ended {
+            if left.is_zero() || waiting.failures != failures || waiting.ended || waiting.lent {
                 return false;
             }
             waiting.flushing = true;
@@ -704,11 +716,107 @@ impl CarriedBarrier {
         true
     }
 
+    /// Writes everything handed over so far and stops writing or syncing until
+    /// the returned guard is taken back or resumed. Dropping the guard leaves
+    /// writes stopped for the rest of the process.
+    pub fn lend(&self, limit: Duration) -> Option<LentCarried> {
+        let deadline = Instant::now() + limit;
+        let (lock, changed) = &*self.0;
+        let Ok(mut waiting) = lock.lock() else {
+            return None;
+        };
+        if waiting.lent {
+            return None;
+        }
+        let (wanted, failures) = (waiting.handed_over, waiting.failures);
+        while waiting.written < wanted {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() || waiting.failures != failures || waiting.ended || waiting.lent {
+                return None;
+            }
+            waiting.flushing = true;
+            changed.notify_all();
+            match changed.wait_timeout(waiting, left) {
+                Ok((next, _)) => waiting = next,
+                Err(_) => return None,
+            }
+        }
+        if waiting.lent {
+            return None;
+        }
+        waiting.lent = true;
+        changed.notify_all();
+        while waiting.writing || waiting.syncing {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() || waiting.ended {
+                waiting.lent = false;
+                if waiting.since.is_some() || waiting.unsynced.is_some() {
+                    changed.notify_all();
+                }
+                return None;
+            }
+            match changed.wait_timeout(waiting, left) {
+                Ok((next, _)) => waiting = next,
+                Err(_) => return None,
+            }
+        }
+        // An in-flight write may have replaced a damaged file and reset
+        // `written` to 0, leaving an empty database on disk until rewritten.
+        if waiting.written < wanted {
+            waiting.lent = false;
+            if waiting.since.is_some() || waiting.unsynced.is_some() {
+                changed.notify_all();
+            }
+            return None;
+        }
+        Some(LentCarried(Arc::clone(&self.0)))
+    }
+
     /// Has all of it written once more, because another program had the file
     /// for a while: one of another version marks what it doesn't know.
     pub fn write_again(&self) {
         let (lock, changed) = &*self.0;
         if let Ok(mut waiting) = lock.lock() {
+            waiting.all_again();
+            waiting.written = 0;
+            waiting.since.get_or_insert_with(Instant::now);
+            waiting.flushing = true;
+            changed.notify_all();
+        }
+    }
+}
+
+/// Carried values lent to another program; see [`CarriedBarrier::lend`].
+pub struct LentCarried(Shared);
+
+impl std::fmt::Debug for LentCarried {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("LentCarried")
+            .finish_non_exhaustive()
+    }
+}
+
+impl LentCarried {
+    /// Resumes writing without rewriting everything, when no other program was
+    /// given the file.
+    pub fn resume(self) {
+        let (lock, changed) = &*self.0;
+        if let Ok(mut waiting) = lock.lock() {
+            waiting.lent = false;
+            if waiting.since.is_some() || waiting.unsynced.is_some() {
+                changed.notify_all();
+            }
+        }
+    }
+
+    /// Takes the file back after another program may have had it, writing
+    /// everything once more: a program of another version marks what it
+    /// doesn't know.
+    pub fn take_back(self) {
+        let (lock, changed) = &*self.0;
+        if let Ok(mut waiting) = lock.lock() {
+            waiting.lent = false;
             waiting.all_again();
             waiting.written = 0;
             waiting.since.get_or_insert_with(Instant::now);
@@ -922,13 +1030,16 @@ fn write_changes(
                 return;
             }
         }
-        let due = waiting.since.filter(|_| !waiting.held).map(|since| {
-            if waiting.over || waiting.flushing {
-                now
-            } else {
-                since + write_after(waiting.bytes)
-            }
-        });
+        let due = waiting
+            .since
+            .filter(|_| !waiting.held && !waiting.lent)
+            .map(|since| {
+                if waiting.over || waiting.flushing {
+                    now
+                } else {
+                    since + write_after(waiting.bytes)
+                }
+            });
         if due.is_none_or(|due| due > now) {
             // Ended while it changed something: half of that is worse than
             // none.
@@ -955,6 +1066,7 @@ fn write_changes(
         waiting.since = None;
         waiting.bytes = 0;
         waiting.flushing = false;
+        waiting.writing = true;
         drop(waiting);
         let mut written = write(&mut connection, &changes, handed_over);
         let mut emptied = false;
@@ -978,6 +1090,7 @@ fn write_changes(
             return;
         };
         waiting = next;
+        waiting.writing = false;
         match written {
             Ok(()) => {
                 replaced = false;
@@ -990,11 +1103,13 @@ fn write_changes(
                 waiting.all_again();
                 waiting.since = Some(now);
                 waiting.flushing = true;
+                changed.notify_all();
                 continue;
             }
             Err(error) => {
                 tracing::error!(%error, "could not write carried state");
                 if waiting.over {
+                    changed.notify_all();
                     return;
                 }
                 waiting.again(names);
@@ -1014,7 +1129,7 @@ fn sync_changes(path: &Path, shared: &(Mutex<Waiting>, Condvar), named: &Mutex<(
     };
     loop {
         let now = Instant::now();
-        let due = waiting.unsynced.map(|since| {
+        let due = waiting.unsynced.filter(|_| !waiting.lent).map(|since| {
             if waiting.ended {
                 now
             } else {
@@ -1038,6 +1153,7 @@ fn sync_changes(path: &Path, shared: &(Mutex<Waiting>, Condvar), named: &Mutex<(
             continue;
         }
         waiting.unsynced = None;
+        waiting.syncing = true;
         drop(waiting);
         let alone = named.lock();
         let synced = sync(path);
@@ -1046,6 +1162,8 @@ fn sync_changes(path: &Path, shared: &(Mutex<Waiting>, Condvar), named: &Mutex<(
             return;
         };
         waiting = next;
+        waiting.syncing = false;
+        changed.notify_all();
         if let Err(error) = synced {
             tracing::warn!(%error, "could not sync carried state");
             if waiting.ended {
@@ -1713,6 +1831,119 @@ mod tests {
         assert_eq!(
             state.take::<String>(CarriedKey::Window, "strip"),
             text("s1", true)
+        );
+    }
+
+    #[test]
+    fn lent_carried_state_writes_nothing_until_taken_back_or_resumed() {
+        let window = Window::new();
+        let (old, _) = window.open();
+        old.keep(CarriedKey::Window, "draft", &"before");
+        let lent = old
+            .barrier()
+            .lend(Duration::from_secs(5))
+            .expect("flushed and lent");
+        assert!(!old.barrier().flush(Duration::from_secs(5)));
+
+        // The next program raises the change count and writes its own value.
+        let (next, _) = window.open();
+        next.keep(CarriedKey::Window, "draft", &"next");
+        assert!(written(&next));
+        let next_changes = next.changes();
+        drop(next);
+
+        // Changes handed over to the old program while lent stay off disk.
+        old.keep(CarriedKey::Window, "draft", &"late");
+        thread::sleep(WRITE_AFTER * 2);
+        let mut on_disk = window.read();
+        assert_eq!(on_disk.changes, Some(next_changes));
+        assert_eq!(
+            on_disk.take::<String>(CarriedKey::Window, "draft"),
+            text("next", false)
+        );
+
+        // Dropping the guard leaves writes stopped even as `Carried` drops.
+        drop(lent);
+        drop(old);
+        let mut on_disk = window.read();
+        assert_eq!(on_disk.changes, Some(next_changes));
+        assert_eq!(
+            on_disk.take::<String>(CarriedKey::Window, "draft"),
+            text("next", false)
+        );
+    }
+
+    #[test]
+    fn taking_back_or_resuming_lent_carried_state_writes_what_waited() {
+        for take_back in [false, true] {
+            let window = Window::new();
+            let (carried, _) = window.open();
+            carried.keep(CarriedKey::Window, "draft", &"before");
+            let lent = carried
+                .barrier()
+                .lend(Duration::from_secs(5))
+                .expect("flushed and lent");
+            if take_back {
+                // Another version passed over a facet before failing.
+                drop(window.open_with(&["reading"]));
+            }
+            carried.keep(CarriedKey::Window, "draft", &"while still");
+            if take_back {
+                lent.take_back();
+            } else {
+                lent.resume();
+            }
+            assert!(written(&carried));
+            assert_eq!(
+                window.read().take::<String>(CarriedKey::Window, "draft"),
+                text("while still", false)
+            );
+        }
+    }
+
+    #[test]
+    fn lend_refuses_when_already_lent_or_when_an_in_flight_write_empties_the_file() {
+        let window = Window::new();
+        let (carried, _) = window.open();
+        carried.keep(CarriedKey::Window, "draft", &"before");
+        assert!(written(&carried));
+
+        let lent = carried
+            .barrier()
+            .lend(Duration::from_secs(5))
+            .expect("first lend succeeds");
+        assert!(carried.barrier().lend(Duration::from_millis(50)).is_none());
+        lent.resume();
+
+        // Simulate an in-flight write that hits a damaged file and replaces it
+        // (resetting `written` to 0 and scheduling a rewrite) while `lend`
+        // waits for `writing` to clear.
+        {
+            let mut waiting = carried.waiting.0.lock().unwrap();
+            waiting.writing = true;
+        }
+        let shared = Arc::clone(&carried.waiting);
+        let finish_write = thread::spawn(move || {
+            let (lock, changed) = &*shared;
+            let mut waiting = lock.lock().unwrap();
+            while !waiting.lent {
+                waiting = changed.wait(waiting).unwrap();
+            }
+            waiting.writing = false;
+            waiting.written = 0;
+            waiting.all_again();
+            waiting.since = Some(Instant::now());
+            waiting.flushing = true;
+            changed.notify_all();
+        });
+        assert!(carried.barrier().lend(Duration::from_secs(5)).is_none());
+        finish_write.join().unwrap();
+
+        // Writes resumed after the refused lend and flushed the rewrite.
+        assert!(written(&carried));
+        assert_eq!(
+            window.read().take::<String>(CarriedKey::Window, "draft"),
+            text("before", false)
         );
     }
 }

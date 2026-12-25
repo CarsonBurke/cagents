@@ -745,6 +745,7 @@ impl Cagents {
                 settings_matter,
                 store: session.operation_store(),
                 carried: self.carried.barrier(),
+                carried_files: self.carried.files(),
                 hold: Arc::clone(hold),
                 opening: succession.opening.clone(),
                 host: host.speaker.clone(),

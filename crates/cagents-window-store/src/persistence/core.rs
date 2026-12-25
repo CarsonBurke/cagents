@@ -38,7 +38,7 @@ use crate::{
 
 pub use crate::project_sessions::SavedSessionOwner;
 pub use crate::repository::{PendingOperation, PendingOperationStatus};
-pub use carried::{Carried, CarriedBarrier, CarriedKey, CarriedState};
+pub use carried::{Carried, CarriedBarrier, CarriedKey, CarriedState, LentCarried};
 #[cfg(feature = "ui")]
 pub(crate) use damaged::replace_damaged;
 pub use project_owners::{add_saved_owners, read_project_session_owners};

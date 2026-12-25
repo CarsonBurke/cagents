@@ -49,6 +49,8 @@ pub(super) enum Act {
 pub(super) enum Outcome {
     /// The new program has the window.
     Replaced,
+    /// The window was closed before the change finished.
+    Closed,
     /// The old one never let go. Why, in one sentence.
     Untouched(String),
     /// The old one had let go and takes the window back.
@@ -185,7 +187,12 @@ impl Swap {
                     },
                     Act::TellOld(Word::End),
                 ];
-                acts.extend(self.over(Outcome::Replaced));
+                let outcome = if self.closed {
+                    Outcome::Closed
+                } else {
+                    Outcome::Replaced
+                };
+                acts.extend(self.over(outcome));
                 acts
             }
             (Stage::LettingGo | Stage::Taking, Event::New(Word::Cant(why))) => {
@@ -241,13 +248,13 @@ impl Swap {
     /// The new program must have ended before the old one takes back what only
     /// one of them can hold. A window that was closed meanwhile is closed.
     fn back(&mut self, why: &str, crashed: bool) -> Vec<Act> {
-        let old = if self.closed {
-            Act::TellOld(Word::End)
+        let (old, outcome) = if self.closed {
+            (Act::TellOld(Word::End), Outcome::Closed)
         } else {
-            self.stay(why, crashed)
+            (self.stay(why, crashed), Outcome::Back(why.to_owned()))
         };
         let mut acts = vec![Act::EndNew, old];
-        acts.extend(self.over(Outcome::Back(why.to_owned())));
+        acts.extend(self.over(outcome));
         acts
     }
 
@@ -455,22 +462,25 @@ mod tests {
     fn closing_it_between_the_two_closes_the_new_one() {
         for closing in [Event::Old(Word::Closing), Event::New(Word::Closing)] {
             let mut host = Host::taking();
-            assert_eq!(host.sees(closing), []);
+            assert_eq!(host.sees(closing.clone()), []);
             assert_eq!(
                 host.sees(Event::New(Word::Show)),
                 [
                     Act::TellNew(Word::End),
                     Act::TellOld(Word::End),
-                    Act::Over(Outcome::Replaced)
+                    Act::Over(Outcome::Closed)
                 ]
             );
 
             let mut host = Host::taking();
-            host.sees(Event::New(Word::Closing));
-            let why = "its window ended before its first picture";
+            host.sees(closing);
             assert_eq!(
                 host.sees(Event::NewEnded),
-                [Act::EndNew, Act::TellOld(Word::End), back(why)]
+                [
+                    Act::EndNew,
+                    Act::TellOld(Word::End),
+                    Act::Over(Outcome::Closed)
+                ]
             );
         }
     }

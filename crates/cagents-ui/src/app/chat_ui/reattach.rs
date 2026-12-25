@@ -1974,6 +1974,50 @@ mod tests {
         }
     }
 
+    /// A permission mode or provider command chosen while a chat quietly
+    /// reconnects keeps the window from changing program until it goes.
+    #[test]
+    fn a_permission_mode_or_command_waiting_on_quiet_reconnect_holds_the_window() {
+        for pending in [
+            IdleResumeAction::PermissionMode {
+                mode: "plan".into(),
+                remember: false,
+            },
+            IdleResumeAction::Command(Command::Compact),
+        ] {
+            let mut app = test_app();
+            drop(app.update(Message::DaemonHealth(Health::Away {
+                since: std::time::SystemTime::now(),
+            })));
+            let card = working_chat_quietly_lost(&mut app, Instant::now());
+            let target = chat_runtime(&app, card).target;
+            drop(app.run_once_returned(target, pending, Instant::now()));
+            assert!(attempt(&app, card).is_none());
+
+            let runtime = chat_runtime(&app, card);
+            assert_eq!(runtime.rejoin, Rejoin::Quiet);
+            assert!(runtime.send_under_way());
+            assert!(!runtime.send_waits_for_provider());
+            assert_eq!(
+                runtime.unfinished_blocker(),
+                Some("Wait for the pending chat command to finish first.")
+            );
+            assert!(app.window_update_blocker().is_some());
+
+            // Changing the composer revision does not cancel a waiting
+            // permission mode or provider command (unlike a waiting message).
+            assert!(app.chat_composer_read_only(card));
+            chat_runtime_mut(&mut app, card).revision += 1;
+            assert!(chat_runtime(&app, card).send_under_way());
+
+            make_attempt(&mut app, card);
+            reconnect(&mut app, card);
+            let runtime = chat_runtime(&app, card);
+            assert!(runtime.idle_resume.is_none());
+            assert!(!runtime.send_under_way());
+        }
+    }
+
     /// A message that waited for a chat that didn't come back in that time is
     /// still in its box, and the pane says that it wasn't sent. One attempt
     /// may still be out by then, and takes it along or says so itself.

@@ -763,6 +763,23 @@ fn prepare_device(caller_reports_startup_failure: bool) -> std::io::Result<()> {
     .unwrap_or_else(|| Err(std::io::Error::other("connecting to the device panicked")))
 }
 
+/// Whether startup finishes a package upgrade before opening this window. A
+/// program taking a window over already follows its own version's service, and
+/// must not show a wait notice before it has the window.
+fn finishes_package_upgrade(
+    fixture: bool,
+    first_frame_probe: bool,
+    takes_over: bool,
+    remote: bool,
+    restore_policy: cagents::instance::WindowRestorePolicy,
+) -> bool {
+    !fixture
+        && !first_frame_probe
+        && !takes_over
+        && !remote
+        && restore_policy != cagents::instance::WindowRestorePolicy::ExistingOnly
+}
+
 /// Replaces a version that a package manager put this one over, whose service
 /// and windows may still be running.
 fn finish_package_upgrade() -> Result<(), Box<dyn std::error::Error>> {
@@ -950,11 +967,13 @@ fn open(
     let fixture =
         cfg!(feature = "latency-harness") && std::env::var_os("CAGENTS_LATENCY_OUTPUT").is_some();
     // Before this window is one of those that close for it.
-    if !fixture
-        && !first_frame_probe
-        && !cagents::device::is_remote()
-        && restore_policy != cagents::instance::WindowRestorePolicy::ExistingOnly
-    {
+    if finishes_package_upgrade(
+        fixture,
+        first_frame_probe,
+        takes_over,
+        cagents::device::is_remote(),
+        restore_policy,
+    ) {
         finish_package_upgrade()?;
     }
     #[cfg(target_os = "linux")]
@@ -1844,6 +1863,53 @@ mod startup_trouble_tests {
             StateInUse::by_process(Claimant::Daemon, 7),
         );
         assert_eq!(StartupTrouble::of(&daemon), StartupTrouble::OpenElsewhere);
+    }
+
+    #[test]
+    fn a_take_over_program_does_not_finish_a_package_upgrade() {
+        use cagents::instance::WindowRestorePolicy;
+        assert!(finishes_package_upgrade(
+            false,
+            false,
+            false,
+            false,
+            WindowRestorePolicy::Ordinary,
+        ));
+        assert!(!finishes_package_upgrade(
+            false,
+            false,
+            true,
+            false,
+            WindowRestorePolicy::Ordinary,
+        ));
+        assert!(!finishes_package_upgrade(
+            true,
+            false,
+            false,
+            false,
+            WindowRestorePolicy::Ordinary,
+        ));
+        assert!(!finishes_package_upgrade(
+            false,
+            true,
+            false,
+            false,
+            WindowRestorePolicy::Ordinary,
+        ));
+        assert!(!finishes_package_upgrade(
+            false,
+            false,
+            false,
+            true,
+            WindowRestorePolicy::Ordinary,
+        ));
+        assert!(!finishes_package_upgrade(
+            false,
+            false,
+            false,
+            false,
+            WindowRestorePolicy::ExistingOnly,
+        ));
     }
 }
 
