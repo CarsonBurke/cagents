@@ -14,7 +14,7 @@ pub(super) mod elsewhere;
 pub use elsewhere::{
     ElsewhereChannel, ElsewhereComputer, ElsewhereFocus, ElsewhereJoin, ElsewhereKey,
     ElsewhereProject, elsewhere_channel_focus_id, first_elsewhere_result, focused_elsewhere,
-    listed_for_elsewhere,
+    is_elsewhere_row, listed_for_elsewhere,
 };
 
 /// Whether opening search can reveal a focusable input. Compact navigation

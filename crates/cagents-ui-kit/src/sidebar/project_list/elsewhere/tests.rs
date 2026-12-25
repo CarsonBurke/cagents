@@ -106,11 +106,13 @@ fn device_id(number: u128) -> DeviceId {
 /// `here`.
 fn linked(here: Option<&str>, mut projects: Vec<ElsewhereProject>) -> Vec<ElsewhereProject> {
     let first = projects[0].key();
+    let shared = projects.len() > 1;
     for (index, project) in projects.iter_mut().enumerate() {
         project.link = Some(device_id(index as u128 + 1));
         project.joined = Some(ElsewhereJoin {
             here: here.map(Into::into),
             first: first.clone(),
+            shared,
         });
     }
     projects
@@ -371,7 +373,7 @@ fn two_other_computers_share_one_header() {
     let separations: Vec<_> = model
         .elsewhere
         .iter()
-        .map(|project| project.separation().unwrap())
+        .map(|project| project.separation(true).unwrap())
         .collect();
     assert_eq!(separations[0].0, "List studio’s copy separately");
     assert_eq!(

@@ -2,7 +2,6 @@ use super::*;
 use crate::{
     model::{ChannelId, RepositoryId},
     sidebar::{ElsewhereChannel, ElsewhereComputer},
-    workspace_widget::GlobalShortcut,
 };
 
 const HERE: &str = "b6fee368-3b3e-415a-b33b-5c271ed98ba6";
@@ -89,6 +88,7 @@ fn read(app: &mut Cagents, answers: bool, groups: Result<Vec<BTreeSet<Location>>
     drop(app.update_elsewhere_links(Event(Told::Read {
         watch,
         answers,
+        armed: true,
         groups,
     })));
     app.place_linked_projects();
@@ -104,15 +104,28 @@ fn beside_here(device: &str, target: &str) -> Change {
                 at: at(HERE, PATH),
                 name: "app".into(),
             },
-            place: "here".into(),
+            place: Some("here".into()),
+            listed: vec![PATH.into()],
         },
     }
+}
+
+/// studio's copy at `path`, to go with the project here while studio lists
+/// `listed`.
+fn moved(path: &str, listed: &[&str]) -> Change {
+    let mut change = beside_here(STUDIO, "studio");
+    change.location = at(STUDIO, path);
+    if let Wanted::With { listed: now, .. } = &mut change.to {
+        *now = listed.iter().map(Into::into).collect();
+    }
+    change
 }
 
 fn alone(device: &str, target: &str) -> Change {
     Change {
         to: Wanted::Alone {
             here: Some(id(HERE)),
+            shown: true,
         },
         ..beside_here(device, target)
     }
@@ -134,6 +147,7 @@ fn only_linked_projects_are_listed_together() {
     let join = ElsewhereJoin {
         here: Some("/srv/app".into()),
         first: projects[0].key(),
+        shared: false,
     };
     assert_eq!(
         joins(std::slice::from_ref(&with_here), here, &projects),
@@ -154,10 +168,23 @@ fn only_linked_projects_are_listed_together() {
     let join = Some(ElsewhereJoin {
         here: None,
         first: projects[0].key(),
+        shared: true,
     });
     assert_eq!(joins(&others, here, &projects), [join.clone(), None, join]);
-    // With one of them gone there is nothing to list the other with.
-    assert_eq!(joins(&others, here, &projects[2..]), [None]);
+    // With one of them gone, or this computer's ID another, the one left is
+    // listed by itself, and can still be separated.
+    let alone = |project: &ElsewhereProject| {
+        Some(ElsewhereJoin {
+            here: None,
+            first: project.key(),
+            shared: false,
+        })
+    };
+    assert_eq!(joins(&others, here, &projects[2..]), [alone(&projects[2])]);
+    assert_eq!(
+        joins(std::slice::from_ref(&with_here), None, &projects[..1]),
+        [alone(&projects[0])]
+    );
 }
 
 /// What the person joins and takes apart is what the next read lists, and
@@ -183,7 +210,8 @@ fn undoing_a_separation_joins_the_same_projects_again() {
     let undo = Change {
         to: Wanted::With {
             partner: from,
-            place: "here".into(),
+            place: Some("here".into()),
+            listed: vec![PATH.into()],
         },
         ..alone(STUDIO, "studio")
     };
@@ -200,14 +228,17 @@ fn a_copy_already_shown_is_named_before_another_takes_its_place() {
     save(&path, &beside_here(STUDIO, "studio")).unwrap();
     let before = std::fs::read(&path).unwrap();
 
-    let second = Change {
-        location: at(STUDIO, "/home/user/other"),
-        ..beside_here(STUDIO, "studio")
-    };
+    let second = moved("/home/user/other", &[PATH, "/home/user/other"]);
     let failure = save(&path, &second).unwrap_err();
     assert_eq!(
         refusal(&second, &failure).message,
         "app already shows a copy from studio. List that one separately first."
+    );
+    // Nor does it give way where the list isn't of the one that joins.
+    let unknown = moved("/home/user/other", &[]);
+    assert_eq!(
+        save(&path, &unknown),
+        Err(Failure::Refused(Taken::Computer))
     );
 
     let mut elsewhere = beside_here(STUDIO, "studio");
@@ -221,9 +252,120 @@ fn a_copy_already_shown_is_named_before_another_takes_its_place() {
     let failure = save(&path, &elsewhere).unwrap_err();
     assert_eq!(
         refusal(&elsewhere, &failure).message,
-        "app on studio is already shown with another project. List it separately first."
+        "app on studio is already joined with another project. Separate it first."
     );
     assert_eq!(std::fs::read(&path).unwrap(), before);
+}
+
+/// The copy a project was linked with was moved on its computer, or closed
+/// there. No row could separate it, so the one listed now takes its place,
+/// and the old one joins nothing by itself again.
+#[test]
+fn a_copy_no_longer_listed_gives_way_to_the_one_that_is() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("project-locations.json");
+    save(&path, &beside_here(STUDIO, "studio")).unwrap();
+    save(&path, &beside_here(ATTIC, "attic")).unwrap();
+
+    let new = "/home/user/new";
+    assert_eq!(save(&path, &moved(new, &[new])), Ok(None));
+    assert_eq!(
+        load(&path).unwrap(),
+        [BTreeSet::from([
+            at(HERE, PATH),
+            at(STUDIO, new),
+            at(ATTIC, PATH)
+        ])]
+    );
+    let catalog = project_catalog::load(&path).unwrap();
+    assert!(
+        catalog
+            .claimed(&at(STUDIO, PATH))
+            .is_none_or(|project| !project.spans_devices())
+    );
+
+    // Refused for another reason, it leaves the old one where it was.
+    let beside_other = |path: &str| {
+        let mut change = moved(path, &[path]);
+        if let Wanted::With { partner, .. } = &mut change.to {
+            partner.at = at(HERE, "/home/user/other");
+        }
+        change
+    };
+    save(&path, &beside_other("/home/user/older")).unwrap();
+    let before = std::fs::read(&path).unwrap();
+    assert_eq!(
+        save(&path, &beside_other(new)),
+        Err(Failure::Refused(Taken::Project))
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+}
+
+/// A link whose other copy isn't listed is ended from the row that is, and
+/// what is said of it and of its Undo claims no row that isn't there.
+#[test]
+fn a_copy_linked_with_nothing_listed_can_be_separated() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("project-locations.json");
+    let mut others = beside_here(STUDIO, "studio");
+    let Wanted::With { partner, .. } = &mut others.to else {
+        unreachable!()
+    };
+    partner.at = at(ATTIC, PATH);
+    save(&path, &others).unwrap();
+
+    let mut app = window(load(&path).unwrap());
+    app.sidebar_model.elsewhere = rows([row("studio", STUDIO, PATH)]).into();
+    app.place_linked_projects();
+    assert_eq!(joined(&app), [true]);
+    // It can go with no other project meanwhile.
+    assert_eq!(
+        save(&path, &beside_here(STUDIO, "studio")),
+        Err(Failure::Refused(Taken::Project))
+    );
+    assert!(app.separate_elsewhere(at(STUDIO, PATH)).units() > 0);
+
+    let mut change = alone(STUDIO, "studio");
+    change.to = Wanted::Alone {
+        here: Some(id(HERE)),
+        shown: false,
+    };
+    let from = save(&path, &change).unwrap();
+    assert_eq!(from.as_ref().unwrap().at, at(ATTIC, PATH));
+    assert!(load(&path).unwrap().is_empty());
+    drop(app.update_elsewhere_links(Event(Told::Saved(Box::new(change), Ok(from.clone())))));
+    assert_eq!(
+        said(&app),
+        "app on studio is no longer joined with another project."
+    );
+    let mut undone = others;
+    undone.to = Wanted::With {
+        partner: from.unwrap(),
+        place: None,
+        listed: vec![PATH.into()],
+    };
+    drop(app.update_elsewhere_links(Event(Told::Saved(Box::new(undone), Ok(None)))));
+    assert_eq!(
+        said(&app),
+        "app on studio is joined with app again, which isn’t listed now."
+    );
+}
+
+/// While nobody knows where the file is it can't be watched, so the next read
+/// tries again.
+#[test]
+fn a_read_without_a_place_to_watch_leaves_that_to_the_next() {
+    let directory = tempfile::tempdir().unwrap();
+    let watch = FileWatch::here();
+    let nowhere = Err(std::io::Error::other("no home directory"));
+    let (armed, groups) = arm_and_load(nowhere, false, &watch);
+    assert!(!armed && groups.is_err());
+    let path = directory.path().join("project-locations.json");
+    let (armed, groups) = arm_and_load(Ok(path), armed, &watch);
+    assert!(armed && groups.unwrap().is_empty());
+    // One that was watched stays so.
+    let nowhere = Err(std::io::Error::other("no home directory"));
+    assert!(arm_and_load(nowhere, armed, &watch).0);
 }
 
 /// A file cagents can't read joins nothing and is left as it is, and what was
@@ -293,7 +435,10 @@ fn rows_under_the_pointer_move_only_for_the_person() {
 fn a_change_shows_with_the_read_that_follows_it() {
     let mut app = window(Vec::new());
     app.elsewhere_links.reading = Reading::Yes;
-    drop(app.update_elsewhere_links(Event(Told::Saved(beside_here(STUDIO, "studio"), Ok(None)))));
+    drop(app.update_elsewhere_links(Event(Told::Saved(
+        Box::new(beside_here(STUDIO, "studio")),
+        Ok(None),
+    ))));
     assert_eq!(app.elsewhere_links.reading, Reading::Outrun);
     assert!(app.elsewhere_links.answers);
     assert_eq!(
@@ -339,9 +484,10 @@ fn a_separation_offers_its_undo_once() {
             at: at(HERE, PATH),
             name: "app".into(),
         };
-        drop(
-            app.update_elsewhere_links(Event(Told::Saved(alone(STUDIO, "studio"), Ok(Some(from))))),
-        );
+        drop(app.update_elsewhere_links(Event(Told::Saved(
+            Box::new(alone(STUDIO, "studio")),
+            Ok(Some(from)),
+        ))));
         assert_eq!(said(app), "app on studio has its own row again.");
         assert!(app.separation_undo().is_some());
     };
@@ -351,52 +497,95 @@ fn a_separation_offers_its_undo_once() {
     assert_eq!(app.update_elsewhere_links(Event(Told::Undo)).units(), 0);
 
     separated(&mut app);
-    drop(app.update_elsewhere_links(Event(Told::Saved(beside_here(STUDIO, "studio"), Ok(None)))));
+    drop(app.update_elsewhere_links(Event(Told::Saved(
+        Box::new(beside_here(STUDIO, "studio")),
+        Ok(None),
+    ))));
     assert!(app.separation_undo().is_none());
 }
 
 /// With another computer's row under the keyboard, a shortcut that would
-/// change this window's project says where that row is instead. The shortcut
-/// asks first only while such rows are listed.
+/// change this window's project says where that row is instead.
 #[test]
 fn a_keyboard_command_on_another_computers_row_changes_nothing_here() {
     let mut app = window(Vec::new());
     for (channel, expected) in [
-        (
-            true,
-            "This channel is on studio. Open it to change it there.",
-        ),
+        (true, "This channel is on studio. Open it to change it."),
         (
             false,
-            "This project is on studio. Open one of its channels to change it there.",
+            "This project is on studio. Open one of its channels to change it.",
         ),
     ] {
         let row = ElsewhereFocus {
             device: "studio".into(),
             channel,
         };
-        let task = app.shortcut_over_row(
-            GlobalShortcut::NewChannel,
-            keyboard::Modifiers::empty(),
-            Some(&row),
-        );
-        assert_eq!(task.units(), 0);
-        assert_eq!(said(&app), expected);
-        assert!(app.durable.channels.is_empty() && app.durable.cards.is_empty());
         app.refuse_elsewhere(&row);
         assert_eq!(said(&app), expected);
     }
+}
 
-    // The press itself only asks which row has the keyboard.
-    app.settings.keyboard_shortcuts.new_channel = vec!["Ctrl+Shift+N".into()];
-    let press = crate::app::tests::KeyPress::character("n")
-        .code(keyboard::key::Code::KeyN)
-        .modifiers(keyboard::Modifiers::CTRL | keyboard::Modifiers::SHIFT)
+/// On any row of this window's, a shortcut runs with the press while other
+/// computers are listed too, so what is typed next goes where it leads. On
+/// another computer's, it only asks which row that is.
+#[test]
+fn a_shortcut_waits_only_on_another_computers_row() {
+    let press = crate::app::tests::KeyPress::character("r")
+        .code(keyboard::key::Code::KeyR)
+        .modifiers(keyboard::Modifiers::CTRL | keyboard::Modifiers::ALT)
         .event();
-    let (task, projection) = app.answer_key(press, false, false);
-    assert_eq!(task.units(), 1);
-    assert_eq!(projection, Projection::Unchanged);
-    assert!(app.durable.channels.is_empty());
+    for there in [false, true] {
+        let mut app = crate::app::tests::context_inspector_test_app(true);
+        app.sidebar_model.elsewhere = rows([row("studio", STUDIO, PATH)]).into();
+        app.settings.keyboard_shortcuts.rename_pane = vec!["Ctrl+Alt+R".into()];
+        let id = if there {
+            let channel = app.sidebar_model.elsewhere[0].channels[0].id;
+            sidebar::elsewhere_channel_focus_id("studio", channel)
+        } else {
+            cosmic::widget::Id::new("sidebar.own")
+        };
+        press_on(&app, id, &press);
+        let (task, projection) = app.answer_key(press.clone(), false, false);
+        assert_eq!(app.chrome_ui.is_open(), !there);
+        if there {
+            assert_eq!(task.units(), 1);
+            assert_eq!(projection, Projection::Unchanged);
+        }
+    }
+}
+
+/// Delivers `press` to a window whose keyboard is on a row called `id`.
+fn press_on(app: &Cagents, id: cosmic::widget::Id, press: &keyboard::Event) {
+    use cosmic::iced::advanced::widget::{Tree, operation::focusable};
+    use cosmic::iced::advanced::{Layout, Shell, clipboard, layout};
+    let row = cosmic::widget::button::text("Row")
+        .id(id.clone())
+        .on_press(());
+    let mut window = crate::input_trace::observe(row, &app.input_focus.input_trace);
+    let renderer = crate::app::tests::headless_renderer();
+    let viewport = iced::Rectangle::with_size(iced::Size::new(300.0, 100.0));
+    let mut tree = Tree::new(&window);
+    let node = window.as_widget_mut().layout(
+        &mut tree,
+        &renderer,
+        &layout::Limits::new(iced::Size::ZERO, viewport.size()),
+    );
+    window.as_widget_mut().operate(
+        &mut tree,
+        Layout::new(&node),
+        &renderer,
+        &mut focusable::focus::<()>(id),
+    );
+    window.as_widget_mut().update(
+        &mut tree,
+        &iced::Event::Keyboard(press.clone()),
+        Layout::new(&node),
+        iced::mouse::Cursor::Unavailable,
+        &renderer,
+        &mut clipboard::Null,
+        &mut Shell::new(&mut Vec::new()),
+        &viewport,
+    );
 }
 
 /// Enter in the search opens the channel it found, not the header it is under.

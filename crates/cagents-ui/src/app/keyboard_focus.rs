@@ -154,8 +154,9 @@ const fn acts_on_pane(command: workspace_widget::GlobalShortcut) -> bool {
     )
 }
 
-/// Whether `command` makes, closes, moves or renames something of this
-/// window's. Pressed on a row, that is taken to mean what the row is about.
+/// Whether `command` makes, opens, closes, moves or renames a pane or a
+/// channel of this window's, or dictates into one. Pressed on a row, that is
+/// taken to mean what the row is about.
 const fn changes_something(command: workspace_widget::GlobalShortcut) -> bool {
     use workspace_widget::GlobalShortcut as Command;
     matches!(
@@ -168,6 +169,8 @@ const fn changes_something(command: workspace_widget::GlobalShortcut) -> bool {
             | Command::EndChat
             | Command::ClonePane
             | Command::CloseFocusedCard
+            | Command::ReopenPane
+            | Command::Dictate
             | Command::MovePaneLeft
             | Command::MovePaneRight
             | Command::AssignSlot1
@@ -1675,6 +1678,19 @@ impl Cagents {
         match self.offered_global_shortcut(&event).filter(|_| {
             !workspace_widget::deferred_shortcut_taken(&event, captured, focused, keyboard)
         }) {
+            // It would act on a pane or a project here, which the person isn't
+            // looking at. Only the refusal waits to hear which row it is, so
+            // on any other the command runs before the next key arrives.
+            Some(command)
+                if changes_something(command)
+                    && self.input_focus.input_trace.on_elsewhere_row(&event)
+                    && !self.workspace_inputs_blocked() =>
+            {
+                let refused = sidebar::focused_elsewhere(&self.sidebar_model).and_then(|row| {
+                    cosmic::task::message(Message::Sidebar(SidebarAction::RefuseElsewhere(row)))
+                });
+                (refused, Projection::Unchanged)
+            }
             // Find looks in what has the keyboard, not the pane behind it.
             Some(workspace_widget::GlobalShortcut::FindInPane)
                 if keyboard.in_field() && !self.workspace_inputs_blocked() =>
@@ -1726,18 +1742,6 @@ impl Cagents {
                     keyboard::Event::KeyPressed { modifiers, .. } => modifiers,
                     _ => keyboard::Modifiers::empty(),
                 };
-                // On another computer's row it would act on a project or pane
-                // here, which the person isn't looking at.
-                if changes_something(command) && !self.sidebar_model.elsewhere.is_empty() {
-                    let asked = sidebar::focused_elsewhere(&self.sidebar_model).map(move |row| {
-                        cosmic::Action::App(Message::ShortcutOverRow {
-                            command,
-                            modifiers,
-                            row,
-                        })
-                    });
-                    return (asked, Projection::Unchanged);
-                }
                 (
                     self.run_workspace_command(command, modifiers),
                     Projection::Full,

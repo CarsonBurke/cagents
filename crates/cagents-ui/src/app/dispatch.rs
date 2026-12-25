@@ -3388,11 +3388,6 @@ impl Cagents {
                 Task::none()
             }
             Message::ElsewhereLinks(event) => self.update_elsewhere_links(event),
-            Message::ShortcutOverRow {
-                command,
-                modifiers,
-                row,
-            } => self.shortcut_over_row(command, modifiers, row.as_ref()),
             Message::ElsewhereOpened(opened) => self.elsewhere_opened(opened),
             Message::ElsewhereShown { device, shown } => {
                 self.elsewhere_shown(&device, shown);

@@ -50,7 +50,8 @@ pub struct ElsewhereProject {
     /// while the project can't be linked: until its daemon and this window's
     /// have each said theirs.
     pub link: Option<DeviceId>,
-    /// What the project is listed with, if the person linked it.
+    /// What the project is listed with, if the person linked it: only itself
+    /// while none of the others is listed.
     pub joined: Option<ElsewhereJoin>,
 }
 
@@ -63,6 +64,8 @@ pub struct ElsewhereJoin {
     /// The first of the other computers' copies, which leads otherwise. It
     /// may be the project itself.
     pub first: ElsewhereKey,
+    /// Whether two or more of the other computers' copies are listed.
+    pub shared: bool,
 }
 
 /// A row of another computer that has the keyboard.
@@ -127,12 +130,15 @@ impl ElsewhereProject {
         })
     }
 
-    /// The menu line that gives a linked copy a row of its own again.
-    pub(in crate::sidebar) fn separation(&self) -> Option<(String, SidebarAction)> {
-        Some((
-            format!("List {}’s copy separately", self.owner()),
-            SidebarAction::SeparateElsewhere(self.location()?),
-        ))
+    /// The menu line that ends the project's link. It gives a copy `shown`
+    /// with another a row of its own again; one listed alone has that.
+    pub(in crate::sidebar) fn separation(&self, shown: bool) -> Option<(String, SidebarAction)> {
+        let label = if shown {
+            format!("List {}’s copy separately", self.owner())
+        } else {
+            "Separate from projects not listed now".into()
+        };
+        Some((label, SidebarAction::SeparateElsewhere(self.location()?)))
     }
 
     /// The computer's name inside a sentence.
@@ -448,7 +454,7 @@ pub(in crate::sidebar) fn rows_beside(
 pub(in crate::sidebar) fn separations(copies: &[ListedCopy<'_>]) -> Vec<(String, SidebarAction)> {
     copies
         .iter()
-        .filter_map(|copy| copy.project.separation())
+        .filter_map(|copy| copy.project.separation(true))
         .collect()
 }
 
@@ -488,7 +494,7 @@ fn choices(offers: &[Offer], name: &str, location: &Location) -> Vec<(String, Si
 
 /// What the menu of a header that isn't this window's offers.
 enum HeaderMenu {
-    /// To list each of several linked copies by itself.
+    /// To end the link of each copy under the header.
     Separate(Vec<(String, SidebarAction)>),
     /// To list the project, by its name and place, with one here.
     Link(String, Location, Rc<[Offer]>),
@@ -589,14 +595,24 @@ pub fn listed_for_elsewhere(
         .any(|own| own.project.id == project)
 }
 
+/// What the ids of other computers' rows, and of no others, begin with.
+const ROW: &str = "elsewhere.";
+
+/// Whether `id` is of a row of another computer.
+pub fn is_elsewhere_row(id: &Id) -> bool {
+    use cosmic::iced::core::id::Internal;
+    matches!(&id.0, Internal::Custom(_, name)
+        if name.strip_prefix(ID_PREFIX).is_some_and(|name| name.starts_with(ROW)))
+}
+
 /// The row of `channel` on the computer `target` opens.
 pub fn elsewhere_channel_focus_id(target: &str, channel: ChannelId) -> Id {
-    stable_id(format!("elsewhere.{target}.{channel}"))
+    stable_id(format!("{ROW}{target}.{channel}"))
 }
 
 /// The header of a project on the computer `target` opens.
 fn header_focus_id(target: &str, repository: &Path) -> Id {
-    stable_id(format!("elsewhere.{target}.{}", repository.display()))
+    stable_id(format!("{ROW}{target}.{}", repository.display()))
 }
 
 /// Which row of another computer has the keyboard, if one does.
@@ -888,14 +904,14 @@ fn header(
     if modal_open {
         return header;
     }
-    // One whose partner the window doesn't list now is linked all the same,
-    // so it is taken out of that before it goes with another.
-    let menu = if project.joined.is_some() {
+    // One whose partners the window doesn't list now is linked all the same,
+    // and goes with no other project until the person ends that.
+    let menu = if let Some(join) = &project.joined {
         HeaderMenu::Separate(
             block
                 .rows
                 .iter()
-                .filter_map(|row| row.project.separation())
+                .filter_map(|row| row.project.separation(join.shared))
                 .collect(),
         )
     } else if let Some(location) = project.location() {

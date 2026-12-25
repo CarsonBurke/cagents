@@ -1497,8 +1497,11 @@ pub(super) fn toggle_membership<T: Ord>(set: &mut BTreeSet<T>, value: T) {
     }
 }
 
+/// What every [`stable_id`] begins with.
+pub(super) const ID_PREFIX: &str = "sidebar.";
+
 pub(super) fn stable_id(value: impl Into<String>) -> Id {
-    Id::new(format!("sidebar.{}", value.into()))
+    Id::new(format!("{ID_PREFIX}{}", value.into()))
 }
 
 /// The worktree's or folder's directory name, or its whole path when it has

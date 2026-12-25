@@ -337,6 +337,7 @@ fn each_device_keeps_its_own_registry() {
     let join = Some(sidebar::ElsewhereJoin {
         here: Some("/home/user/repo".into()),
         first: app.sidebar_model.elsewhere[0].key(),
+        shared: false,
     });
     let mut linked = (*app.sidebar_model.elsewhere).clone();
     Arc::make_mut(&mut linked[0]).joined.clone_from(&join);

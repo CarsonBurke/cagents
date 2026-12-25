@@ -22666,6 +22666,7 @@ fn linked_model() -> SidebarModel {
         joined: Some(ElsewhereJoin {
             here: Some(own.repository.clone()),
             first: key,
+            shared: false,
         }),
     })]
     .into();
@@ -22718,7 +22719,7 @@ fn a_joined_header_lists_and_folds_both_copies() {
 fn commands_on_a_joined_header_reach_only_this_windows_copy() {
     let model = linked_model();
     let own = &model.projects[0];
-    let separate = model.elsewhere[0].separation().unwrap();
+    let separate = model.elsewhere[0].separation(true).unwrap();
     let menu = |separations| {
         context_controls_with_display(
             widget::Space::new().width(900).height(900),
@@ -22786,9 +22787,53 @@ fn commands_on_a_joined_header_reach_only_this_windows_copy() {
     assert_eq!(all, presses(&alone));
 }
 
+/// A copy whose partners aren't listed now is drawn as one that isn't linked,
+/// but its menu ends the link rather than offering a second one, which would
+/// be refused.
+#[test]
+fn a_copy_linked_with_nothing_listed_can_still_be_separated() {
+    const SEPARATE: &str = "Separate from projects not listed now";
+    const LINK: &str = "Show with a project here";
+    let mut plain = linked_model();
+    // A bare header, which the click in the middle hits.
+    Arc::make_mut(&mut plain.elsewhere[0]).channels.clear();
+    Arc::make_mut(&mut plain.elsewhere[0]).joined = None;
+    let state = SidebarState::default();
+    let blocks = |model: &SidebarModel| {
+        let blocks = elsewhere::Blocks::of(&model.elsewhere, &model.projects, &state.nav, false);
+        elsewhere::section(&blocks, &model.projects, &state.nav, false, false)
+    };
+    assert_eq!(chosen_in_menu(blocks(&plain), SEPARATE), None);
+    assert!(chosen_in_menu(blocks(&plain), LINK).is_some());
+
+    let renderer = headless_renderer();
+    for here in [None, Some(PathBuf::from("/home/user/closed"))] {
+        let mut linked = plain.clone();
+        let project = Arc::make_mut(&mut linked.elsewhere[0]);
+        project.joined = Some(ElsewhereJoin {
+            here,
+            first: project.key(),
+            shared: false,
+        });
+        let location = crate::project_catalog::Location {
+            device: project.link.unwrap(),
+            path: project.repository.clone(),
+        };
+        assert_eq!(
+            accessible_names(&renderer, blocks(&linked)),
+            accessible_names(&renderer, blocks(&plain))
+        );
+        assert_eq!(
+            chosen_in_menu(blocks(&linked), SEPARATE),
+            Some(vec![SidebarAction::SeparateElsewhere(location)])
+        );
+        assert_eq!(chosen_in_menu(blocks(&linked), LINK), None);
+    }
+}
+
 /// Delete on another computer's row deletes nothing here: it is refused by
-/// name, and the window finds out which row has the keyboard before it runs
-/// a command that would act on its own.
+/// name. The window tells such a row from its own by its id, and finds out
+/// which it is.
 #[test]
 fn keys_on_another_computers_row_change_nothing_here() {
     use cosmic::iced::{
@@ -22824,7 +22869,7 @@ fn keys_on_another_computers_row_change_nothing_here() {
             &mut tree,
             Layout::new(&node),
             &renderer,
-            &mut operation::focusable::focus::<()>(id),
+            &mut operation::focusable::focus::<()>(id.clone()),
         );
         let mut probe = elsewhere::focused_elsewhere_probe(&model);
         element.as_widget_mut().operate(
@@ -22837,6 +22882,7 @@ fn keys_on_another_computers_row_change_nothing_here() {
             panic!("the probe always answers")
         };
         assert_eq!(found, focused);
+        assert_eq!(is_elsewhere_row(&id), focused.is_some());
 
         let key = keyboard::Key::Named(keyboard::key::Named::Delete);
         let mut published = Vec::new();
