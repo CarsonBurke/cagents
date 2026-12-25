@@ -26,18 +26,14 @@ const HANDS: Duration = Duration::from_millis(20);
 const SETTLE: Duration = Duration::from_secs(10);
 
 /// A window's own host.
-pub struct OwnHost {
-    /// Whether the person drags, presses or composes something in the window.
-    /// A keeper sees that for itself.
-    pub hands: Arc<AtomicBool>,
-    thread: JoinHandle<()>,
-}
+pub struct OwnHost(JoinHandle<()>);
 
 /// Starts the host of this process's window. `watcher` is the program that
-/// calls [`watch`]. The socket is the window's end of the words.
-pub fn start(watcher: Program) -> io::Result<(UnixStream, OwnHost)> {
+/// calls [`watch`], and `hands` whether the person drags, presses or composes
+/// something in the window, which a keeper sees for itself. The socket is the
+/// window's end of the words.
+pub fn start(watcher: Program, hands: Arc<AtomicBool>) -> io::Result<(UnixStream, OwnHost)> {
     let (window, host) = window_words::pair()?;
-    let hands = Arc::new(AtomicBool::new(false));
     let (speaker, listener) = window_words::on(host)?;
     let (say, said) = channel();
     let mut host = Host {
@@ -47,21 +43,21 @@ pub fn start(watcher: Program) -> io::Result<(UnixStream, OwnHost)> {
         attempt: 0,
         watcher,
         follows: None,
-        hands: Arc::clone(&hands),
+        hands,
         say: say.clone(),
     };
     listen(listener, say, None)?;
     let thread = std::thread::Builder::new()
         .name("window-host".into())
         .spawn(move || host.run(&said))?;
-    Ok((window, OwnHost { hands, thread }))
+    Ok((window, OwnHost(thread)))
 }
 
 impl OwnHost {
     /// Waits until a program that was started for the window has ended or has
     /// it. The window has hung up before.
     pub fn wait(self) {
-        let _ = self.thread.join();
+        let _ = self.0.join();
     }
 }
 
@@ -377,7 +373,7 @@ mod tests {
         fn asks_for(part: &str) -> Self {
             let trace = tempfile::tempdir().unwrap();
             let again = trace.path().join("again");
-            let (socket, host) = start(program("watches", &again)).unwrap();
+            let (socket, host) = start(program("watches", &again), Arc::default()).unwrap();
             let (speaker, listener) = window_words::on(socket).unwrap();
             let named = Named {
                 follows: Some(5),
@@ -487,8 +483,8 @@ mod tests {
     /// Whatever the person holds in the old window is waited for.
     #[test]
     fn a_hand_on_the_window_is_waited_for() {
-        let (socket, host) = start(Program::default()).unwrap();
-        host.hands.store(true, Ordering::Relaxed);
+        let hands = Arc::new(AtomicBool::new(true));
+        let (socket, host) = start(Program::default(), hands).unwrap();
         let (speaker, mut listener) = window_words::on(socket).unwrap();
         let asked = Instant::now();
         speaker.say(Word::Replace(next("takes over"))).unwrap();
