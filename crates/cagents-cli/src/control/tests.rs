@@ -3494,9 +3494,10 @@ fn diagnostics_accepts_explicit_local_device_and_refuses_remotes() {
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(output.status.success(), "{stdout}\n{stderr}");
+        // The harness leaves its `test NAME ... ` on the first one's line.
         let successes = stdout
             .lines()
-            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .filter_map(|line| serde_json::from_str::<Value>(&line[line.find('{')?..]).ok())
             .collect::<Vec<_>>();
         assert_eq!(successes.len(), 2, "{stdout}");
         assert!(

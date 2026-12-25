@@ -1,0 +1,23 @@
+{
+  "client": {
+    "Container": "cagents::terminal::ipc::named::AgentsLost"
+  },
+  "server": {
+    "Container": "cagents::terminal::ipc::named::AgentsLostReply"
+  },
+  "containers": {
+    "cagents::terminal::ipc::named::AgentsLost": {
+      "Struct": [
+        [
+          "authority",
+          {
+            "Option": "Str"
+          }
+        ]
+      ]
+    },
+    "cagents::terminal::ipc::named::AgentsLostReply": {
+      "Newtype": "Str"
+    }
+  }
+}

@@ -194,13 +194,17 @@ esac''')
         return subprocess.run([str(self.app / LAUNCHER), *args], env=self.environment,
                               cwd=self.home, text=True, capture_output=True, timeout=30)
 
-    def select_installed(self, version, cli="exit 1"):
-        """An installation whose current selects versions/VERSION, as the installers make it."""
+    def select_installed(self, version, cli="exit 1", folder=None):
+        """An installation whose current selects versions/VERSION, as the installers make it,
+        or the other FOLDER in which Cagents prepared that version itself."""
         self.simulate_install()
         (self.prefix / "versions").mkdir()
-        (self.prefix / "current").rename(self.prefix / "versions" / version)
-        (self.prefix / "current").symlink_to(f"versions/{version}")
-        executable(self.prefix / "versions" / version / "bin/cagents", cli)
+        tree = (self.prefix / "current").rename(self.prefix / "versions" / (folder or version))
+        (self.prefix / "current").symlink_to(f"versions/{tree.name}")
+        if folder:
+            (tree / ".cagents-files.json").write_text(json.dumps(
+                {"schema": 1, "product": "cagents", "version": version, "files": []}, separators=(",", ":")))
+        executable(tree / "bin/cagents", cli)
         self.set_installer('touch "$HOME/installed"; exit 1')
 
     def desktop(self, session="Aqua", answer="", opens=True, window=False):
@@ -324,6 +328,31 @@ exit {0 if window else 1}''')
         self.assertEqual(command.returncode, 1)
         self.assertIn(f"cagents {VERSION} is installed, but the update reported a problem above.", command.stdout)
         self.assertNotIn("still installed", command.stdout)
+
+    def test_a_version_cagents_prepared_itself_is_known_by_its_version(self):
+        folder = "9.9.8-0123456789ab"
+        self.select_installed("9.9.8", cli="exit 1", folder=folder)
+        self.desktop(answer=f"Update to {VERSION}")
+        self.run_app()
+        [alert] = self.recorded_alerts()
+        self.assertIn(f"cagents 9.9.8 is installed. This copy of Cagents contains {VERSION}.", alert[1])
+        command = self.run_command()
+        self.assertIn(f"Updating cagents 9.9.8 to {VERSION}.", command.stdout)
+        self.assertIn("The update did not finish, and cagents 9.9.8 is still installed.", command.stdout)
+
+        # The update selected a version prepared before, and reported a problem.
+        self.run_app()
+        (self.prefix / "current").unlink()
+        (self.prefix / "current").symlink_to(f"versions/{VERSION}-ba9876543210")
+        command = self.run_command()
+        self.assertIn(f"cagents {VERSION} is installed, but the update reported a problem above.", command.stdout)
+        self.reset_installation()
+
+        self.select_installed(VERSION, folder=f"{VERSION}-0123456789ab")
+        self.desktop()
+        result = self.run_app("--version")
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "--version\n", ""))
+        self.assertEqual(self.recorded_alerts(), [])
 
     def test_release_that_cannot_update_itself_runs_this_apps_installer(self):
         self.select_installed("0.2.4+preview.1")

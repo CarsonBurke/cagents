@@ -21,8 +21,8 @@ use crate::{
     terminal::{
         self, TerminalSpawnOptions,
         ipc::{
-            ClientEnvelope, ClientRequest, FrameError, PROTOCOL_VERSION, ProtocolError,
-            ProtocolErrorCode, ResumeCursor, SHUTDOWN_VERSION, SUPPRESS_GRID_REPLAY,
+            ClientEnvelope, ClientRequest, FrameError, OLDEST_PROTOCOL, PROTOCOL_VERSION,
+            ProtocolError, ProtocolErrorCode, ResumeCursor, SHUTDOWN_VERSION, SUPPRESS_GRID_REPLAY,
             ServerEnvelope, ServerMessage, ServerResponse, ShutdownCapability, ShutdownOperation,
             ShutdownOutcome, ShutdownPreflight, TerminalDescriptor, TerminalSnapshot,
             TerminalVisibility,
@@ -450,7 +450,8 @@ impl RequestDeadline {
             Self::Request(end)
             | Self::TerminalList(end)
             | Self::TerminalAttachment(end)
-            | Self::WindowObservation(end) => Some(end),
+            | Self::WindowObservation(end)
+            | Self::DeviceProof(end) => Some(end),
             #[cfg(feature = "ui")]
             Self::DeviceRead(end) => Some(end),
         }
@@ -642,8 +643,8 @@ pub struct ControlClient {
     device_id: Option<crate::device::DeviceId>,
     stream: UnixStream,
     run: DaemonRun,
-    /// The envelope version this connection speaks: `PROTOCOL_VERSION`,
-    /// except for an update source admitted by `from_stream_at_source_protocol`.
+    /// The envelope version this connection speaks: the daemon's own when that
+    /// is older than `PROTOCOL_VERSION`.
     protocol: u16,
     capabilities: crate::terminal_ipc::capabilities::Capabilities,
     next_request_id: u64,
@@ -818,8 +819,9 @@ impl ControlClient {
     }
 
     /// The stream and daemon of a connection that has asked nothing since its
-    /// handshake, for a client that goes on in a protocol of its own, as a
-    /// native chat does, without connecting and handshaking again.
+    /// handshake, for a client that goes on in a way of its own, as a native
+    /// chat does, without connecting and handshaking again. It speaks
+    /// [`Self::protocol`].
     ///
     /// Panics if anything was asked on it: a reply or notification it read
     /// would be lost to the new owner.
@@ -833,12 +835,13 @@ impl ControlClient {
         (stream, DaemonRun { proof, turn })
     }
 
-    /// Hand over a current-protocol connection after ordinary round trips.
-    /// The new owner keeps the request sequence, and must subscribe itself.
+    /// Hand over a connection after ordinary round trips. The new owner keeps
+    /// the request sequence and speaks [`Self::protocol`] on it, and must
+    /// subscribe itself.
     #[doc(hidden)]
     pub fn into_unsubscribed_stream(self) -> (UnixStream, HostSessionProof, u64) {
         assert!(
-            self.protocol == PROTOCOL_VERSION
+            self.protocol >= OLDEST_PROTOCOL
                 && self.observed.is_empty()
                 && self.observed_model.is_empty()
                 && self.observed_notifications.is_empty()
@@ -847,7 +850,7 @@ impl ControlClient {
                 && self.observed_conversation.is_none()
                 && self.attached_chats.is_empty()
                 && self.terminal_streams.is_empty(),
-            "only an unsubscribed current-protocol connection can be handed over"
+            "only an unsubscribed connection to a daemon in this build's range can be handed over"
         );
         (self.stream, self.run.proof, self.next_request_id)
     }

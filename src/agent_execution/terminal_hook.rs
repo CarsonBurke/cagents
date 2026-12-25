@@ -7,7 +7,9 @@
 //! daemon for the messages waiting for the session its authority names, and
 //! answers the provider in its hook format. It is best effort: whatever
 //! fails, it prints nothing and succeeds, so the provider carries on as if no
-//! hook ran. It never starts a daemon.
+//! hook ran. It never starts a daemon. A terminal that outlived the daemon it
+//! began under keeps its `PATH`, so the hook goes on as the serving version's
+//! where the two no longer understand each other.
 
 #[cfg(feature = "host")]
 pub mod launch;
@@ -26,17 +28,24 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-/// The argument that runs [`entry`].
+/// The argument that runs [`entry`]. It stays valid for good, with a provider
+/// and an event after it; see [`crate::serving_version`].
 pub const HOOK_ARG: &str = "--terminal-hook";
 
 /// Tool hooks can include the tool's input and result. Retain only the fields
 /// used to route the event, with a separate bound on the wire payload.
 const MAX_INPUT_BYTES: u64 = 8 * 1024 * 1024;
 
-/// How long the hook waits for the daemon, connecting included. It runs
-/// before every model call, so a busy daemon must not slow the agent; the
-/// messages then wait for a later step.
+/// How long the hook waits for the daemon from its start on, connecting
+/// included. It runs before every model call, so a busy daemon must not slow
+/// the agent; the messages then wait for a later step.
 const ANSWER_WAIT: Duration = Duration::from_millis(1500);
+
+/// How much of that it waits for the daemon to say which version it is.
+/// Another version's hook then begins its own wait, and both have to end before
+/// the provider gives up on them (`launch::TIMEOUT_SECS`): the daemon counts
+/// what it handed over by then as delivered.
+const VERSION_WAIT: Duration = Duration::from_millis(300);
 
 /// Set in a cagents terminal's environment, and in no native chat's, whose
 /// messages the courier gives it: where the terminal's provider reports its
@@ -50,16 +59,20 @@ pub fn entry() -> bool {
     if arguments.next().as_deref() != Some(OsStr::new(HOOK_ARG)) {
         return false;
     }
+    let deadline = Instant::now() + ANSWER_WAIT;
     let provider = arguments
         .next()
         .and_then(|name| Provider::from_program(&name.to_string_lossy()));
     let event = arguments.next();
+    let hosted =
+        std::env::var_os(AUTHORITY_ENV).is_some() && std::env::var_os(TERMINAL_MARKER).is_some();
+    // Before the event is read, which the other version then finds untouched.
+    if hosted && let Some(cli) = crate::serving_version::cli(VERSION_WAIT) {
+        crate::serving_version::become_cli(&cli, std::env::args_os().skip(1));
+    }
     let mut stdin = io::stdin().lock();
     let input = match (provider, event) {
-        (Some(provider), Some(event))
-            if std::env::var_os(AUTHORITY_ENV).is_some()
-                && std::env::var_os(TERMINAL_MARKER).is_some() =>
-        {
+        (Some(provider), Some(event)) if hosted => {
             let mut bounded = (&mut stdin).take(MAX_INPUT_BYTES + 1);
             let input = serde_json::from_reader::<_, Input>(&mut bounded).ok();
             input
@@ -74,7 +87,6 @@ pub fn entry() -> bool {
     let Some((provider, event, input)) = input else {
         return true;
     };
-    let deadline = Instant::now() + ANSWER_WAIT;
     if let Some(answer) = answer(provider, &event.to_string_lossy(), &input, |take| {
         let working = match (provider, event.to_str()?) {
             (Provider::Antigravity, "PreInvocation") => Some(true),
