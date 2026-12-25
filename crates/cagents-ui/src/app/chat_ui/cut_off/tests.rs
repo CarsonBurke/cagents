@@ -125,8 +125,9 @@ fn a_key_that_has_it_go_on_leaves_the_keyboard_in_the_message_box() {
     }
 }
 
-/// After a restart of the computer, or a logout that ended everything, nothing the agent ran there is left, so it
-/// needn't look for it, and the reader learns why the chat stopped.
+/// After a restart of the computer, or a logout that ended everything, nothing
+/// the agent ran there is left, so it needn't look for it, and the reader
+/// learns why the chat stopped.
 #[test]
 fn a_chat_cut_off_by_its_computer_says_what_the_computer_did() {
     let (mut app, card, _, _handle) = answered();
