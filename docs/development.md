@@ -4894,8 +4894,10 @@ scripts/prove-update --install RELEASE_DIR --feed FEED --windows --back
   versions that know the question, which those up to 0.2.19 don't. `--strikes` then
   kills one of the processes at another point of every switch, and with `--unasked`
   no client is there that could start the service again: it has to come back by
-  itself. `--installer` has another installer begin during every switch and keep
-  services from starting for 2 s, so that the switch has to wait for it.
+  itself, or within 2 s of the first client where the strike left no process.
+  `--installer` has another installer begin during every switch and keep services
+  from starting for 2 s. The switch is asked for again when it was put off for that,
+  and fails when it gave up for another reason or was over before the installer came.
 - `--chats 80 --terminals 30 --providers codex,agy,muse,omp --other-chats 2` is a
   large workload, and `--past 1200` puts that many closed agents with their runs
   into the store.
