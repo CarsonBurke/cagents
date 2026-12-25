@@ -755,6 +755,26 @@ fn existing_daemon_is_preserved_before_launch_selection() {
 }
 
 #[test]
+#[cfg(target_os = "linux")]
+fn only_a_daemon_whose_program_was_replaced_where_it_was_is_ended() {
+    let programs = tempfile::tempdir().unwrap();
+    let binary = programs.path().canonicalize().unwrap().join("cagentsd");
+    std::fs::copy("/usr/bin/sleep", &binary).unwrap();
+    let mut child = Command::new(&binary).arg("60").spawn().unwrap();
+    let daemon = crate::pinned_process::PinnedProcess::open(child.id()).unwrap();
+
+    assert!(!end_if_replaced(&daemon, &binary).unwrap());
+    assert!(!end_if_replaced(&daemon, &programs.path().join("other/cagentsd")).unwrap());
+    assert!(child.try_wait().unwrap().is_none());
+
+    let next = programs.path().join("cagentsd.dpkg-new");
+    std::fs::copy("/usr/bin/true", &next).unwrap();
+    std::fs::rename(&next, &binary).unwrap();
+    assert!(end_if_replaced(&daemon, &binary).unwrap());
+    assert!(!child.wait().unwrap().success());
+}
+
+#[test]
 fn a_daemon_that_ends_as_it_is_reached_is_not_there_to_join() {
     let directory = tempfile::tempdir().unwrap();
     let socket = directory.path().join("daemon.sock");

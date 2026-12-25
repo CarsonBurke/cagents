@@ -90,9 +90,8 @@ again.
 
 For Debian and Ubuntu. APT installs the libraries cagents needs. The package
 doesn't update inside the app, and `apt upgrade` doesn't find new releases. **Settings →
-About** says when there is one: run the same command again to install it. If APT says
-the upgrade is deferred, finish your chats and terminals, run
-`cagents daemon stop --require-empty`, and try again.
+About** says when there is one: run the same command again to install it, then close
+and reopen your cagents windows. Chats and terminals go on.
 
 ```sh
 (

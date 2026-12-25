@@ -356,14 +356,18 @@ fn ensure_daemon_ready_at(
         Ok(Some(client)) => return Ok(client),
         Ok(None) => {}
         Err(error) => {
-            if application == crate::notifications::Application::Ceditor
-                && matches!(error, HostedTerminalStartError::HostIncompatible { .. })
-            {
-                let executable = crate::process::current_executable()
-                    .map_err(HostedTerminalStartError::CurrentExecutable)?;
-                validate_editor_daemon_installation(&executable)?;
+            if let HostedTerminalStartError::HostIncompatible { actual } = error {
+                if application == crate::notifications::Application::Ceditor {
+                    let executable = crate::process::current_executable()
+                        .map_err(HostedTerminalStartError::CurrentExecutable)?;
+                    validate_editor_daemon_installation(&executable)?;
+                }
+                if !end_replaced_daemon(socket, actual)? {
+                    return Err(error);
+                }
+            } else {
+                return Err(error);
             }
-            return Err(error);
         }
     }
 
@@ -374,12 +378,7 @@ fn ensure_daemon_ready_at(
     if application == crate::notifications::Application::Ceditor {
         validate_editor_daemon_installation(&current_exe)?;
     }
-    let daemon_binary = crate::companion::Product::Daemon
-        .beside(&current_exe)
-        .map_err(|_| HostedTerminalStartError::HostBinaryMissing(current_exe))?;
-    if !daemon_binary.is_file() {
-        return Err(HostedTerminalStartError::HostBinaryMissing(daemon_binary));
-    }
+    let daemon_binary = daemon_beside(current_exe)?;
     #[cfg(target_os = "macos")]
     let timeout = crate::upgrade::handoff::startup_timeout_for(&daemon_binary)
         .map_err(HostedTerminalStartError::HostStartup)?;
@@ -427,6 +426,85 @@ fn ensure_daemon_ready_at(
     match pause {
         Some(pause) => pause.launch(Instant::now(), launch),
         None => launch(),
+    }
+}
+
+fn daemon_beside(program: PathBuf) -> Result<PathBuf, HostedTerminalStartError> {
+    let daemon = crate::companion::Product::Daemon
+        .beside(&program)
+        .map_err(|_| HostedTerminalStartError::HostBinaryMissing(program))?;
+    if daemon.is_file() {
+        Ok(daemon)
+    } else {
+        Err(HostedTerminalStartError::HostBinaryMissing(daemon))
+    }
+}
+
+/// The protocol of 0.2.19, the first release whose chats and terminals outlive
+/// a daemon that is killed.
+#[cfg(target_os = "linux")]
+const OUTLIVED_SINCE: u16 = 318;
+
+/// Ends the daemon at `socket`, which speaks `actual`, if an update put this
+/// version where its programs were, as the Debian package does. Its own
+/// windows and commands are gone then, so nothing could reach what it hosts.
+/// All of that goes on, and the next daemon finds it again as after a crash.
+/// False leaves the daemon as it is.
+#[cfg(target_os = "linux")]
+fn end_replaced_daemon(socket: &Path, actual: u16) -> Result<bool, HostedTerminalStartError> {
+    if !(OUTLIVED_SINCE..PROTOCOL_VERSION).contains(&actual) {
+        return Ok(false);
+    }
+    refuse_update_launch(socket)?;
+    let paths = crate::daemon::RuntimePaths::discover().map_err(cannot_replace)?;
+    if paths.socket != socket {
+        return Ok(false);
+    }
+    let program = crate::process::current_executable()
+        .map_err(HostedTerminalStartError::CurrentExecutable)?;
+    let binary = daemon_beside(program)?;
+    let Some(daemon) = crate::daemon::running_process_at(&paths).map_err(cannot_replace)? else {
+        // It ended by itself.
+        return Ok(true);
+    };
+    match end_if_replaced(&daemon, &binary) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(true),
+        ended => ended.map_err(cannot_replace),
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn end_replaced_daemon(_: &Path, _: u16) -> Result<bool, HostedTerminalStartError> {
+    Ok(false)
+}
+
+#[cfg(target_os = "linux")]
+fn cannot_replace(error: impl std::fmt::Display) -> HostedTerminalStartError {
+    HostedTerminalStartError::HostStartup(format!(
+        "could not replace the previous version's daemon: {error}"
+    ))
+}
+
+/// Kills `daemon` if it runs from a file that `binary` has replaced.
+#[cfg(target_os = "linux")]
+fn end_if_replaced(
+    daemon: &crate::pinned_process::PinnedProcess,
+    binary: &Path,
+) -> io::Result<bool> {
+    let mut replaced = binary.as_os_str().to_owned();
+    replaced.push(" (deleted)");
+    if daemon.executable()?.as_os_str() != replaced {
+        return Ok(false);
+    }
+    tracing::info!(target: "cagents::terminal::hosted", pid = daemon.pid(), "an update replaced the running daemon's program; starting the new one");
+    daemon.signal(libc::SIGKILL)?;
+    if daemon.wait_for_exit(DAEMON_STOPPING_TIMEOUT)? {
+        Ok(true)
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "it did not end after it was killed",
+        ))
     }
 }
 
