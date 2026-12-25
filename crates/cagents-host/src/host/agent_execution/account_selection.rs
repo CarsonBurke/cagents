@@ -6,7 +6,7 @@ use std::{
 
 use crate::{
     account::{
-        Account, AccountId, Identity,
+        Account, AccountId, Identity, UsageStatus,
         cache::{Cache, RoutingEntry},
         capacity, forecasts,
         home::Homes,
@@ -650,10 +650,13 @@ pub(in crate::host) fn selected_account(spec: &Spec) -> Result<Account, String> 
     AccountSelection::installation()?.select(spec)
 }
 
-/// Where the conversation `chat` runs as can go on once its account is out.
-pub(in crate::host) fn reach(host: &SharedHost, chat: &chat::Session) -> Result<Reach, String> {
-    let accounts = AccountSelection::installation()?;
-    let (repository, asked) = match super::registry(host) {
+/// The project the conversation `chat` belongs to, if any, and how firmly it
+/// was asked to hold to its account.
+fn placed(
+    host: &SharedHost,
+    chat: &chat::Session,
+) -> Result<(Option<std::path::PathBuf>, Option<Hold>), String> {
+    Ok(match super::registry(host) {
         Ok(registry) => {
             let store = registry.lock().unwrap_or_else(|p| p.into_inner());
             // Its project may be closed by now, and its worktree gone.
@@ -671,7 +674,13 @@ pub(in crate::host) fn reach(host: &SharedHost, chat: &chat::Session) -> Result<
         // Conversations work without it. The window that asks has checked
         // the projects it shows.
         Err(_) => Default::default(),
-    };
+    })
+}
+
+/// Where the conversation `chat` runs as can go on once its account is out.
+pub(in crate::host) fn reach(host: &SharedHost, chat: &chat::Session) -> Result<Reach, String> {
+    let accounts = AccountSelection::installation()?;
+    let (repository, asked) = placed(host, chat)?;
     Ok(accounts.registry.reach(
         repository.as_deref(),
         chat.launch.provider,
@@ -682,6 +691,17 @@ pub(in crate::host) fn reach(host: &SharedHost, chat: &chat::Session) -> Result<
         Hold::recorded(&chat.launch.recipe).or(asked),
         accounts.homes.as_ref(),
     ))
+}
+
+/// Whether the project of the conversation `chat` chose `account`.
+pub(in crate::host) fn project_chose(
+    host: &SharedHost,
+    chat: &chat::Session,
+    account: &Account,
+) -> Result<bool, String> {
+    let (repository, _) = placed(host, chat)?;
+    let registry = AccountSelection::installation()?.registry;
+    Ok(repository.is_some_and(|repository| registry.is_project_default(&repository, account)))
 }
 
 /// The listed account the conversation `chat` runs on.
@@ -1082,30 +1102,94 @@ impl AccountSelection {
         )
     }
 
-    /// The account with the same login that was kept where `account` was
-    /// archived as a duplicate.
-    pub(in crate::host) fn kept_for(&self, account: &Account) -> Option<Account> {
-        let state = self.registry.archive_state(account.registry_key()?);
-        if state != Some(ArchiveState::Duplicate) {
-            return None;
-        }
-        let login = self.login(account)?;
-        self.of(account.provider)
-            .filter(|other| !other.is_brokered())
-            .find(|other| {
-                self.login(other)
-                    .is_some_and(|other| other.same_login(&login))
-            })
+    /// Whether the account `id`, which work stopped on, is no longer among the
+    /// accounts at all. Removing a linked one leaves nothing of it here. A
+    /// managed one whose files are still there was only lost with the list, and
+    /// comes back.
+    pub(in crate::host) fn is_gone(&self, provider: Provider, id: &AccountId) -> bool {
+        let key = id
+            .as_str()
+            .split_once('/')
+            .and_then(|(_, key)| uuid::Uuid::parse_str(key).ok());
+        let (Some(key), Some(homes)) = (key, &self.homes) else {
+            return false;
+        };
+        self.known_account(provider, id).is_none()
+            && (!homes.is_kept(provider, key)
+                || homes.sign_in_was_released(&self.registry, provider, key))
     }
 
-    /// Whose login `account` has. Only a reading says that of the system's.
-    fn login(&self, account: &Account) -> Option<Identity> {
+    pub(in crate::host) fn is_archived(&self, account: &Account) -> bool {
+        account
+            .registry_key()
+            .is_some_and(|key| self.registry.is_archived(key))
+    }
+
+    fn is_duplicate(&self, account: &Account) -> bool {
+        let state = account
+            .registry_key()
+            .and_then(|key| self.registry.archive_state(key));
+        state == Some(ArchiveState::Duplicate)
+    }
+
+    /// The account with the same login that was kept where `account` was
+    /// archived as a duplicate, by all that is known of it. The list doesn't
+    /// say which one that was, so there is none where several could be.
+    pub(in crate::host) fn entry_for(&self, account: &Account) -> Option<Account> {
+        if !self.is_duplicate(account) {
+            return None;
+        }
+        let login = self
+            .recorded_login(account)
+            .or_else(|| self.reading(account)?.identity().cloned())?;
+        let mut same = self
+            .of(account.provider)
+            .filter(|other| !other.is_brokered())
+            .filter(|other| {
+                self.last_login(other)
+                    .is_some_and(|other| other.same_login(&login))
+            });
+        let entry = same.next()?;
+        same.next().is_none().then_some(entry)
+    }
+
+    /// As [`Self::entry_for`], where a current reading proves that it is
+    /// signed in to that login. An API key names none, and is billed.
+    pub(in crate::host) fn kept_for(&self, account: &Account) -> Option<Account> {
+        self.entry_for(account).filter(|entry| {
+            self.reading(entry).is_some_and(|reading| {
+                let snapshot = reading.snapshot();
+                let identity = reading.identity();
+                routing::fresh(snapshot, self.now)
+                    && probe::confirms_login(identity, snapshot.status)
+                    && identity.is_some_and(|identity| identity.email.is_some())
+            })
+        })
+    }
+
+    /// Whether `account` was archived as a duplicate and nothing here has its
+    /// login now, so that signing in elsewhere doesn't bring it back.
+    pub(in crate::host) fn lacks_entry(&self, account: &Account) -> bool {
+        self.is_duplicate(account) && self.entry_for(account).is_none()
+    }
+
+    /// The login `account` was added with.
+    fn recorded_login(&self, account: &Account) -> Option<Identity> {
         account
             .registry_key()
             .and_then(|key| self.registry.find(key))
             .map(Registered::identity)
             .filter(|login| login.email.is_some())
-            .or_else(|| self.reading(account)?.identity().cloned())
+    }
+
+    /// The login `account` had when it was last read signed in, or else the
+    /// one it was added with. Only a reading says that of the system's.
+    fn last_login(&self, account: &Account) -> Option<Identity> {
+        self.reading(account)
+            .filter(|reading| reading.snapshot().status != UsageStatus::NeedsLogin)
+            .and_then(RoutingEntry::identity)
+            .cloned()
+            .or_else(|| self.recorded_login(account))
     }
 
     /// The account whose home `launch` opens its provider in, also while no
@@ -1194,6 +1278,11 @@ impl AccountSelection {
             })
             .map(|(account, _)| account)
             .collect()
+    }
+
+    /// Which list of accounts these are of. Each change to the list raises it.
+    pub(in crate::host) fn revision(&self) -> u64 {
+        self.registry.revision()
     }
 
     /// Provider reads that could show `account` itself to have room again.
@@ -1675,7 +1764,7 @@ impl RoutingRefresh {
 pub(in crate::host) mod tests {
     use super::*;
     use crate::{
-        account::{UsageSnapshot, UsageStatus, cache::Entry, registry::Registered},
+        account::{UsageSnapshot, cache::Entry},
         agent_execution::{Authority, Destination, Operation, Reply, Submit},
         host::{
             agent_execution::{
@@ -1747,6 +1836,28 @@ pub(in crate::host) mod tests {
             };
             accounts.edit(|registry| registry.set_default(&accounts.default));
             accounts
+        }
+
+        /// Has the list name the home of `account` as one the person linked,
+        /// which cagents doesn't own.
+        pub(in crate::host) fn link(&self, account: &Account) -> Account {
+            let key = account.registry_key().unwrap();
+            let home = account.resolved_home().unwrap();
+            let linked = uuid::Uuid::new_v4();
+            self.edit(|registry| {
+                let entry = registry.unregister(key).unwrap();
+                registry
+                    .register(
+                        Registered {
+                            key: linked,
+                            linked_home: Some(home.clone()),
+                            ..entry
+                        },
+                        &[],
+                    )
+                    .unwrap();
+            });
+            Account::linked(account.provider, linked, home)
         }
 
         /// One more account of the same provider.
@@ -1937,6 +2048,7 @@ pub(in crate::host) mod tests {
             assert!(registry.adopt_identity(key(default), &login));
             assert!(registry.archive_duplicate(key(default), other));
         });
+        accounts.keep(other, UsageStatus::Ok, 0.0);
         let selection = AccountSelection::installation().unwrap();
         assert_eq!(selection.account(provider, &id), None);
         assert_eq!(
@@ -1957,6 +2069,94 @@ pub(in crate::host) mod tests {
         assert_eq!(selection.kept_for(default), None);
         assert!(selection.is_removed(default));
         assert!(!selection.is_removed(other));
+    }
+
+    /// Work goes on under the entry that was kept only while a reading proves
+    /// that it still has the login the work had.
+    #[test]
+    fn a_duplicate_has_only_the_entry_that_proves_its_login() {
+        if isolated("a_duplicate_has_only_the_entry_that_proves_its_login").is_none() {
+            return;
+        }
+        let accounts = Accounts::new();
+        let Accounts { default, other, .. } = &accounts;
+        let key = |account: &Account| account.registry_key().unwrap();
+        let login = Identity {
+            email: Some(format!("{}@example.invalid", key(other))),
+            ..Default::default()
+        };
+        accounts.edit(|registry| {
+            assert!(registry.adopt_identity(key(default), &login));
+            assert!(registry.archive_duplicate(key(default), other));
+        });
+        let reads = |account: &Account, identity: Identity, status, after| {
+            Cache::installation()
+                .unwrap()
+                .store_account(
+                    account,
+                    Entry {
+                        identity: Some(identity),
+                        snapshot: UsageSnapshot::state(status, "", accounts.now + after),
+                        inventory_observed_at: None,
+                    },
+                )
+                .unwrap();
+        };
+        let kept = || {
+            let selection = AccountSelection::installation().unwrap();
+            (selection.kept_for(default), selection.lacks_entry(default))
+        };
+        assert_eq!(kept(), (None, false), "nothing has read it yet");
+        reads(other, login.clone(), UsageStatus::Ok, 1);
+        assert_eq!(kept(), (Some(other.clone()), false));
+        reads(other, Identity::default(), UsageStatus::NeedsLogin, 2);
+        assert_eq!(kept(), (None, false), "someone can sign in to it again");
+        reads(other, Identity::default(), UsageStatus::Unavailable, 3);
+        assert_eq!(kept(), (None, true), "an API key is no login");
+        let another = Identity {
+            email: Some("another@example.invalid".into()),
+            ..Default::default()
+        };
+        reads(other, another, UsageStatus::Ok, 4);
+        assert_eq!(kept(), (None, true), "it has another login now");
+
+        let of = |organization: &str| Identity {
+            organization: Some(organization.into()),
+            ..login.clone()
+        };
+        let third = accounts.another();
+        reads(other, of("Home"), UsageStatus::Ok, 5);
+        reads(&third, of("Team"), UsageStatus::Ok, 5);
+        assert_eq!(kept(), (None, true), "either could be the one kept");
+    }
+
+    /// Removing a linked account leaves nothing of it in the list. A managed
+    /// one whose files are still there was lost with the list, and comes back.
+    #[test]
+    fn an_account_is_gone_once_nothing_here_has_it() {
+        if isolated("an_account_is_gone_once_nothing_here_has_it").is_none() {
+            return;
+        }
+        let accounts = Accounts::new();
+        let provider = Accounts::PROVIDER;
+        let linked = accounts.link(&accounts.other);
+        let gone = |account: &Account| {
+            AccountSelection::installation()
+                .unwrap()
+                .is_gone(provider, &account.id())
+        };
+        let all = [
+            Account::system(provider),
+            accounts.default.clone(),
+            linked.clone(),
+        ];
+        assert_eq!(all.each_ref().map(gone), [false; 3]);
+        accounts.edit(|registry| {
+            for account in [&accounts.default, &linked] {
+                registry.unregister(account.registry_key().unwrap());
+            }
+        });
+        assert_eq!(all.each_ref().map(gone), [false, false, true]);
     }
 
     /// An automation held for its ChatGPT login doesn't go on by itself on an

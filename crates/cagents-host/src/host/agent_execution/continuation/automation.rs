@@ -360,12 +360,17 @@ impl AutomationWait {
 }
 
 impl LimitWait {
-    /// The account whose usage and sign-in the conversation waits for: its own,
-    /// or the one that was kept where its own was archived as a duplicate. The
-    /// `original` process, while it runs, keeps the login it has.
+    /// The account the conversation has, also where that was archived since.
+    pub(super) fn own(&self, accounts: &AccountSelection) -> Option<Account> {
+        accounts.known_account(self.session.launch.provider, self.on.as_ref()?)
+    }
+
+    /// The account to tell the person of: its own, or the entry that was kept
+    /// where its own was archived as a duplicate. The `original` process, while
+    /// it runs, keeps the login it has.
     pub(super) fn stands_on(&self, accounts: &AccountSelection, original: bool) -> Option<Account> {
-        let own = accounts.known_account(self.session.launch.provider, self.on.as_ref()?)?;
-        let kept = (!original).then(|| accounts.kept_for(&own)).flatten();
+        let own = self.own(accounts)?;
+        let kept = (!original).then(|| accounts.entry_for(&own)).flatten();
         Some(kept.unwrap_or(own))
     }
 

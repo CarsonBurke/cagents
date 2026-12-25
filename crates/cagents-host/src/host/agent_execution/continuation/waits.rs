@@ -1378,7 +1378,12 @@ fn sooner_than_known(
     let accounts = AccountSelection::current(host)?.unattended(wait.run.is_some());
     let model = super::super::settings::normalize_recorded_model(provider, wait.kept.model.clone());
     let (model, effort) = (model.as_deref(), wait.kept.reasoning.as_deref());
-    let own = wait.stands_on(&accounts, original);
+    let own = wait.own(&accounts);
+    let kept = own
+        .as_ref()
+        .filter(|_| !original)
+        .and_then(|own| accounts.kept_for(own));
+    let own = kept.or(own);
     let removed = own.as_ref().is_some_and(|own| accounts.is_removed(own));
     if removed && (waits.own || waits.account == wait.on) {
         // It was to go on there, and now goes elsewhere or ends.

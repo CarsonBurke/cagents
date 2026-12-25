@@ -1571,8 +1571,9 @@ impl<'a> Attempt<'a> {
     /// it just failed to move to is tried again only where no other has room.
     ///
     /// Its account can have been archived while it had no process. Where that
-    /// was as a duplicate, the entry kept for the same login takes its place.
-    /// Where it was removed, only the others count.
+    /// was as a duplicate, the entry kept for the same login takes its place,
+    /// once a current reading proves that login. Where it was removed, only the
+    /// others count.
     fn choose(
         &self,
         source: &chat::Session,
@@ -1596,6 +1597,7 @@ impl<'a> Attempt<'a> {
         };
         let mut refreshed = None;
         let mut closed = None;
+        let mut proved = false;
         loop {
             let accounts = AccountSelection::current(self.host)?.unattended(unattended);
             let on = match handle {
@@ -1607,10 +1609,16 @@ impl<'a> Attempt<'a> {
                     .and_then(|on| accounts.known_account(provider, on)),
             };
             let removed = handle.is_none() && on.as_ref().is_some_and(|on| accounts.is_removed(on));
-            let kept_entry = on
-                .as_ref()
-                .filter(|_| !self.begin.original)
-                .and_then(|on| accounts.kept_for(on));
+            let duplicate = on.as_ref().filter(|_| !self.begin.original);
+            let entry = duplicate.and_then(|on| accounts.entry_for(on));
+            let kept_entry = duplicate.and_then(|on| accounts.kept_for(on));
+            if let Some(entry) = entry.as_ref().filter(|_| kept_entry.is_none())
+                && !std::mem::replace(&mut proved, true)
+                && let Some(refresh) = accounts.prepare_refresh_of(self.host, entry)
+            {
+                self.read(refresh);
+                continue;
+            }
             let current = kept_entry.clone().or_else(|| on.clone());
             if !removed && self.has_room_here(&accounts, current.as_ref(), handle, model, effort) {
                 // Where it can't go to that entry, its own still takes it.
@@ -1712,14 +1720,16 @@ impl<'a> Attempt<'a> {
                 let elsewhere = (!own)
                     .then(|| accounts.prepare_refresh_elsewhere(self.host, provider, &left, since))
                     .flatten();
-                let here = current
+                // Someone signs in to the entry that was kept, not to this one.
+                let here = entry
                     .as_ref()
+                    .or(current.as_ref())
                     .filter(|_| !removed && (self.begin.reread || own_back.is_none()))
-                    .and_then(|current| match automation {
+                    .and_then(|here| match automation {
                         Some(automation) if automation.cause == Cause::SignIn => {
-                            accounts.prepare_login_refresh(self.host, current, self.wait.stopped_ms)
+                            accounts.prepare_login_refresh(self.host, here, self.wait.stopped_ms)
                         }
-                        _ => accounts.prepare_refresh_of(self.host, current),
+                        _ => accounts.prepare_refresh_of(self.host, here),
                     });
                 let refreshes: Vec<_> = elsewhere.into_iter().chain(here).collect();
                 if !refreshes.is_empty() {
@@ -1727,10 +1737,7 @@ impl<'a> Attempt<'a> {
                     drop(unread);
                     refreshed = Some(accounts.now());
                     for refresh in refreshes {
-                        // What is known stands until the next look.
-                        if let Err(error) = refresh.run(self.host) {
-                            tracing::info!(chat = %self.chat, error = %error.message, "cannot read the usage of an account a conversation could go on under");
-                        }
+                        self.read(refresh);
                     }
                     continue;
                 }
@@ -1787,6 +1794,14 @@ impl<'a> Attempt<'a> {
                 closed: closed.clone(),
             };
             return Ok(Go::Nowhere { waits_for, removed });
+        }
+    }
+
+    /// Reads accounts. What is known of them stands until the next look where
+    /// that fails.
+    fn read(&self, refresh: account_selection::RoutingRefresh) {
+        if let Err(error) = refresh.run(self.host) {
+            tracing::info!(chat = %self.chat, error = %error.message, "cannot read the usage of an account a conversation could go on under");
         }
     }
 
