@@ -1,4 +1,4 @@
-//! Bringing back worktrees whose deletion saved unsaved work, from the notice
+//! Bringing back worktrees whose deletion saved what they held, from the notice
 //! that said so. `cagents work restore` does the same from a terminal.
 use super::notice_row::NoticeAction;
 use super::worktree_deletion::{self, Saved};
@@ -6,7 +6,7 @@ use super::*;
 use crate::device_service::WorktreeDeletionError as Unrestored;
 use crate::work::{Restore, Restored};
 
-/// A deleted worktree that can be made again with its unsaved work.
+/// A deleted worktree that can be made again with what it held.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Deleted {
     pub(super) project: ProjectId,
@@ -69,6 +69,15 @@ fn named(deleted: &[Deleted]) -> String {
     }
 }
 
+/// Says that unsaved work comes back too, where any was saved.
+fn with_work(deleted: &[Deleted]) -> &'static str {
+    if deleted.iter().any(|deleted| deleted.saved.unsaved()) {
+        " with the unsaved work"
+    } else {
+        ""
+    }
+}
+
 /// What came back, what didn't, and what may still.
 fn report(results: &[(Deleted, Result<Restored, Unrestored>)]) -> TransientNotice {
     let (mut back, mut failed, mut unanswered) = (Vec::new(), Vec::new(), Vec::new());
@@ -79,6 +88,15 @@ fn report(results: &[(Deleted, Result<Restored, Unrestored>)]) -> TransientNotic
                 back.push(deleted.clone());
                 let note = restored.note.as_ref();
                 notes.extend(note.map(|note| format!("{}: {note}.", deleted.label)));
+                // Said of one that is alone in the message itself.
+                if results.len() > 1
+                    && let Some(ignored) = &deleted.saved.ignored
+                {
+                    notes.push(format!(
+                        "{}: its ignored files didn't come back: {ignored}.",
+                        deleted.label
+                    ));
+                }
                 continue;
             }
             Err(Unrestored::Unanswered(error)) => {
@@ -92,14 +110,34 @@ fn report(results: &[(Deleted, Result<Restored, Unrestored>)]) -> TransientNotic
         }
     }
     if reasons.is_empty() {
-        let notice = TransientNotice::success(
+        // No snapshot has them, so they are to be made or copied again.
+        let left_out = match &back[..] {
+            [one] => one
+                .saved
+                .ignored
+                .as_ref()
+                .map(|ignored| format!(", but not its ignored files: {ignored}")),
+            several => several
+                .iter()
+                .any(|deleted| deleted.saved.ignored.is_some())
+                .then(|| ", but not their ignored files".to_owned()),
+        };
+        let mut notice = TransientNotice::success(
             Raised::Asked,
-            format!("Restored {} with the unsaved work.", named(&back)),
+            format!(
+                "Restored {}{}{}.",
+                named(&back),
+                with_work(&back),
+                left_out.as_deref().unwrap_or_default()
+            ),
         );
+        if left_out.is_some() || !notes.is_empty() {
+            notice = notice.until_dismissed();
+        }
         return if notes.is_empty() {
             notice
         } else {
-            notice.with_details(notes.join("\n")).until_dismissed()
+            notice.with_details(notes.join("\n"))
         };
     }
     let mut message = match (&back[..], &failed[..]) {
@@ -175,7 +213,7 @@ impl Cagents {
             } else {
                 "Restore"
             },
-            format!("Restore {} with the unsaved work", named(deleted)),
+            format!("Restore {}{}", named(deleted), with_work(deleted)),
             id,
             Message::WorktreeRestore(Action::Restore(offer)),
         ))
@@ -192,6 +230,13 @@ impl Cagents {
                 self.project_ui
                     .saved_work
                     .retain(|saved| !deleted.contains(saved));
+                self.project_ui.deleted.retain(|gone| {
+                    !deleted.iter().any(|deleted| {
+                        deleted.project == gone.project
+                            && deleted.label == gone.label
+                            && deleted.saved.refname == gone.snapshot
+                    })
+                });
                 self.status = Some(TransientNotice::progress(
                     Raised::Asked,
                     NoticeKey::WorktreeRestore(offer),
