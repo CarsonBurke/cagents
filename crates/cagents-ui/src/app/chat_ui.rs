@@ -4603,6 +4603,11 @@ pub(super) struct Runtime {
     /// or this chat's next connection, with the start it waits for. `None` is
     /// whichever start brings back a chat that reconnects quietly.
     idle_resume: Option<(Option<Target>, IdleResumeAction)>,
+    /// Whether Stop was pressed while this chat reconnects quietly and waits
+    /// for its connection to come back. Kept apart from `idle_resume` so the
+    /// composer stays editable, a draft submitted meanwhile does not collide
+    /// with it, and ending the quiet window clears it without a refusal note.
+    stop_on_return: bool,
     /// The first message of a draft, while its conversation starts.
     queued: Option<Queued>,
     /// Messages held here for the next turn, oldest first.

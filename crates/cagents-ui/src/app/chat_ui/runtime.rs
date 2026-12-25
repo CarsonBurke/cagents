@@ -2478,6 +2478,7 @@ impl Runtime {
             close_refusal: None,
             resume_failed: false,
             idle_resume: None,
+            stop_on_return: false,
             terminal_handoff_stopped: false,
             start_blocked: None,
             update_wait: UpdateWait::default(),

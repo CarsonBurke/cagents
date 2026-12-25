@@ -142,6 +142,7 @@ impl Runtime {
             // Reconnecting comes before any other send.
             self.withdraw_send_answer();
             if !was_disconnected {
+                self.stop_on_return = false;
                 return self.abandon_waiting_commands();
             }
         } else {
@@ -301,6 +302,7 @@ impl Runtime {
             || !self.followups.is_empty()
             || self.awaits_recall()
             || self.idle_resume.is_some()
+            || self.stop_on_return
             || self.send_under_way()
     }
 
@@ -345,16 +347,20 @@ impl Runtime {
     /// Whether a Stop pressed while this chat reconnects quietly is waiting
     /// for its connection to come back.
     pub(in crate::app::chat_ui) fn stop_waits_for_return(&self) -> bool {
-        matches!(
-            self.idle_resume,
-            Some((_, IdleResumeAction::Command(Command::Interrupt)))
-        )
+        self.stop_on_return
     }
 
     /// Whether a Stop is on its way to the provider, either over the live
     /// connection or waiting for a quiet reconnect to finish.
     pub(in crate::app::chat_ui) fn stopping(&self) -> bool {
-        self.commands.stopping() || self.stop_waits_for_return()
+        self.commands.stopping() || self.stop_on_return
+    }
+
+    /// Clears a Stop waiting for quiet reconnect without raising a refusal note.
+    pub(in crate::app::chat_ui) fn clear_stop_on_return(&mut self) {
+        if std::mem::take(&mut self.stop_on_return) {
+            let _ = self.present();
+        }
     }
 
     /// Takes what waits for the start `attempted` to have its provider up.
@@ -955,7 +961,9 @@ impl Runtime {
     /// an unsent draft, and the text of one on its way back would be lost.
     pub(in crate::app) fn unfinished_blocker(&self) -> Option<&'static str> {
         self.pending_blocker().or_else(|| {
-            if self.send_under_way() {
+            if self.stop_on_return {
+                Some("Wait for the pending chat command to finish first.")
+            } else if self.send_under_way() {
                 Some(
                     if matches!(
                         self.idle_resume,

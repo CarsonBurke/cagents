@@ -1328,11 +1328,13 @@ impl Commands {
             })
     }
 
-    /// Whether the command in flight is not a prompt, so a Stop does not
-    /// risk overtaking a message whose turn has yet to begin.
+    /// Whether the command in flight is not a prompt, slash command, or
+    /// compact, so a Stop does not risk overtaking a command whose turn has
+    /// yet to begin.
     fn non_prompt_in_flight(&self) -> bool {
         self.in_flight.as_ref().is_some_and(|pending| {
-            pending.outgoing.is_none()
+            pending.repeat.is_some()
+                && pending.outgoing.is_none()
                 && pending.carried.is_none()
                 && pending.queued.is_none()
                 && !pending.stops_turn()
@@ -7141,6 +7143,50 @@ mod tests {
         );
         assert!(commands.ahead.is_none());
         assert_eq!(commands.waiting(), 1);
+
+        // Turn-starting commands without `outgoing`/`carried` (`Compact`,
+        // `Slash`, or `Carrying::Nothing` `Prompt` such as schedule stops) have
+        // `repeat == None` and must NOT be classified as non-prompt commands
+        // that `Interrupt` or `StopSubagent` can overtake.
+        let turn_starting = [
+            Command::Compact,
+            Command::Slash {
+                command: "/review".into(),
+            },
+            Command::Prompt {
+                text: "Cancel the scheduled run".into(),
+                attachments: Vec::new(),
+                mode: PromptMode::Send,
+            },
+        ];
+        for in_flight in turn_starting {
+            for stop in [
+                Command::Interrupt,
+                Command::StopSubagent { id: "child".into() },
+            ] {
+                let mut commands = Commands::default();
+                let busy = Snapshot {
+                    busy: true,
+                    turn_generation: 2,
+                    ..Snapshot::default()
+                };
+                assert_eq!(
+                    commands
+                        .push(PendingCommand::new(1, &in_flight), in_flight.clone(), &busy)
+                        .unwrap()
+                        .id,
+                    1
+                );
+                assert!(
+                    commands
+                        .push(PendingCommand::new(2, &stop), stop.clone(), &busy)
+                        .is_none(),
+                    "{stop:?} must not overtake {in_flight:?}"
+                );
+                assert!(commands.ahead.is_none());
+                assert_eq!(commands.waiting(), 1);
+            }
+        }
     }
 
     /// Through full app dispatch, pressing Stop while `Seek` or `LoadEarlier`
@@ -7184,11 +7230,7 @@ mod tests {
                     [first_id, stop_id]
                 };
                 for id in order {
-                    drop(app.update(Message::ChatUi(Action::CommandFinished(
-                        target,
-                        id,
-                        Ok(()),
-                    ))));
+                    drop(app.update(Message::ChatUi(Action::CommandFinished(target, id, Ok(())))));
                 }
                 let runtime = chat_runtime(&app, card);
                 assert!(runtime.commands.is_idle());

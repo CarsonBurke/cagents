@@ -810,24 +810,14 @@ impl Cagents {
                     // is taken back.
                     self.note_cancelled_account_send(target);
                 }
-                // A Stop queued while reconnecting quietly needs nothing once
-                // the reconnected chat is already idle, exited, or read-only.
-                if !disconnected
-                    && let Some(runtime) = self.chat_card_runtime_mut(target)
-                    && runtime.stop_waits_for_return()
-                    && (!runtime.snapshot.busy
-                        || runtime.provider_stopped()
-                        || runtime.snapshot.read_only_reason.is_some())
-                {
-                    let attempted = runtime
-                        .idle_resume
-                        .as_mut()
-                        .map(|(waits_for, _)| *waits_for.get_or_insert(target));
-                    if let Some(attempted) = attempted {
-                        let _ = runtime.take_idle_resume(attempted);
-                    }
-                }
                 let confirmed = (confirmed_idle_resume || confirmed_reconnect) && !disconnected;
+                let wants_stop = self.chat_card_runtime_mut(target).is_some_and(|runtime| {
+                    let wants = std::mem::take(&mut runtime.stop_on_return);
+                    if wants {
+                        let _ = runtime.present();
+                    }
+                    wants
+                });
                 if !confirmed {
                     self.end_idle_resume(target);
                 } else if let Some(runtime) = self.chat_card_runtime_mut(target) {
@@ -840,15 +830,23 @@ impl Cagents {
                     let attempted = *waits_for.get_or_insert(target);
                     if !confirmed || attempted != target {
                         self.end_idle_resume(attempted);
-                    } else if runtime.snapshot.ready
-                        || runtime.silently_parked()
-                        || runtime.stop_waits_for_return()
-                    {
+                    } else if runtime.snapshot.ready || runtime.silently_parked() {
                         idle_resume_action = runtime.take_idle_resume(target);
                     }
                     // Otherwise it waits for the resumed provider's first
                     // ready Wake::Changed.
                 }
+                let stop_returned = if wants_stop
+                    && confirmed
+                    && self.chat_runtime(target).is_some_and(|runtime| {
+                        !runtime.disconnected
+                            && !runtime.provider_stopped()
+                            && runtime.snapshot.busy
+                    }) {
+                    self.interrupt_live_turn(target)
+                } else {
+                    Task::none()
+                };
                 let automatic_mode = automatic_submit
                     .filter(|send| !disconnected && send.cancelled.is_none())
                     .and_then(|send| self.automatic_send_after_switch(target, send));
@@ -859,6 +857,7 @@ impl Cagents {
                 } else {
                     Task::none()
                 };
+                let submitted = Task::batch([stop_returned, submitted]);
                 // The focused pane's input takes the keyboard once it
                 // is drawn, unless the person chose another control
                 // while it attached. An attachment that finishes
@@ -1225,6 +1224,15 @@ impl Cagents {
                     }
                     runtime.retry_saved_view();
                     let quiet = runtime.reconnects_quietly();
+                    if !quiet
+                        || runtime.start_blocked.is_some()
+                        || runtime.resume_failed
+                        || runtime.capacity_refusal.is_some()
+                        || runtime.missing_cli_failure.is_some()
+                        || failure.recovery == chat::Recovery::Fresh
+                    {
+                        runtime.clear_stop_on_return();
+                    }
                     if restored_waiting {
                         self.persist();
                     }

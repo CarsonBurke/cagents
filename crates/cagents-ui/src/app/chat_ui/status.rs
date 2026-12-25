@@ -257,9 +257,7 @@ impl Runtime {
     /// so itself, and none does before the Stop reaches it.
     pub(in crate::app) fn stopping_turn(&self) -> bool {
         self.snapshot.busy
-            && (self.snapshot.stopping()
-                || self.stopping()
-                || self.stop_of_this_turn().is_some())
+            && (self.snapshot.stopping() || self.stopping() || self.stop_of_this_turn().is_some())
     }
 
     /// The Stop pressed here for the turn the snapshot shows.

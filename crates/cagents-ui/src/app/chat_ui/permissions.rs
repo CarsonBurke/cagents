@@ -426,8 +426,7 @@ impl Runtime {
                 let stop = crate::ui_controls::button::quiet("Stop this turn")
                     .id(card_control_id(target.card, STOP_TURN_CONTROL))
                     .on_press_maybe(
-                        (enabled && !self.stopping())
-                            .then(|| action(Action::Interrupt(target))),
+                        (enabled && !self.stopping()).then(|| action(Action::Interrupt(target))),
                     );
                 content.push(
                     widget::container(

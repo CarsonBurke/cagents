@@ -111,7 +111,10 @@ impl Runtime {
         if self.turn_under_way() {
             // A turn being stopped takes nothing steered into it; what is
             // written meanwhile waits for it to stop.
-            match self.snapshot.capabilities.steer && !self.snapshot.stopping() {
+            match self.snapshot.capabilities.steer
+                && !self.snapshot.stopping()
+                && !self.stop_on_return
+            {
                 // A message taken back from the queue goes back the way it
                 // was queued unless the other chord says otherwise.
                 true if self.resend == Some(PromptMode::Queue) => {
@@ -238,7 +241,7 @@ impl Runtime {
             "Your first message is still being sent.".into()
         } else if self.provider_stopped() {
             format!("{} isn't running.", self.session.launch.provider.label()).into()
-        } else if self.disconnected {
+        } else if self.disconnected && !self.reconnects_quietly() {
             if self.rejoin.follows() {
                 "Reconnecting to this chat. Stop is available once it's back.".into()
             } else {

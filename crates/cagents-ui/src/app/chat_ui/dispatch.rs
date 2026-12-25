@@ -676,8 +676,7 @@ impl Cagents {
         }
         // The keyboard goes where the text went, as when the queue
         // is taken back without a Stop.
-        let focus = if (returned || back.is_some())
-            && self.workspace.focused() == Some(target.card)
+        let focus = if (returned || back.is_some()) && self.workspace.focused() == Some(target.card)
         {
             dictation::focus_composer(target)
         } else {
@@ -2543,11 +2542,10 @@ impl Cagents {
                 if runtime.reconnects_quietly() {
                     runtime.interrupt_armed = None;
                     runtime.forget_late_stop();
-                    return self.run_once_returned(
-                        target,
-                        IdleResumeAction::Command(Command::Interrupt),
-                        Instant::now(),
-                    );
+                    if !runtime.turn_under_way() {
+                        return Task::none();
+                    }
+                    return self.stop_once_returned(target, Instant::now());
                 }
                 return self.interrupt_live_turn(target);
             }
