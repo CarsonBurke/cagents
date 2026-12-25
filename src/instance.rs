@@ -26,7 +26,10 @@ use std::{
 };
 #[cfg(feature = "ui")]
 use std::{
-    os::unix::{fs::FileTypeExt, net::UnixListener},
+    os::{
+        fd::{AsFd, BorrowedFd},
+        unix::{fs::FileTypeExt, net::UnixListener},
+    },
     thread::{self, JoinHandle},
 };
 
@@ -820,6 +823,34 @@ fn close_startup_wait_notice(mut notice: process::Child) {
 
 pub fn ui_launch_handshake_requested() -> bool {
     env::var_os(UI_LAUNCH_HANDSHAKE_ENV).as_deref() == Some("1".as_ref())
+}
+
+/// Whether the launcher that asked this window how its start went has gone
+/// away without waiting for the answer.
+#[cfg(feature = "ui")]
+pub fn ui_launcher_left() -> bool {
+    if !ui_launch_handshake_requested() {
+        return false;
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(left) = ui_startup::reader_left() {
+        return left;
+    }
+    reader_left(io::stdout().as_fd())
+}
+
+/// Whether nothing can read any more what is written to `writer`, a pipe or a
+/// socket.
+#[cfg(feature = "ui")]
+fn reader_left(writer: BorrowedFd<'_>) -> bool {
+    let mut watched = libc::pollfd {
+        fd: writer.as_raw_fd(),
+        events: libc::POLLOUT,
+        revents: 0,
+    };
+    // SAFETY: the descriptor is borrowed, and poll sees one live pollfd.
+    let ready = unsafe { libc::poll(&mut watched, 1, 0) };
+    ready > 0 && watched.revents & (libc::POLLHUP | libc::POLLERR) != 0
 }
 
 /// Advertise the saved-pane inventory before the final readiness acknowledgement.

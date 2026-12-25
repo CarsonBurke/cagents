@@ -359,10 +359,12 @@ impl State {
         self.worktree_source.is_some()
     }
 
-    /// A read can be abandoned; a write or Git change must be seen through.
+    /// A read or a connection can be abandoned; a write or Git change must be
+    /// seen through.
     pub(in crate::app) fn can_close(&self) -> bool {
         !self.busy
             || self.image.is_some()
+            || self.connecting.is_some()
             || matches!(
                 self.pending,
                 Some(Operation::List { .. } | Operation::Read { .. } | Operation::Discover { .. })
@@ -401,47 +403,70 @@ pub(super) fn window_origin() -> WindowOrigin {
 
 /// Opens the destination through the CLI. The source decides whether it can
 /// close and commit the replacement's placement once the destination is ready.
-pub(super) fn open_device_window(
-    name: &str,
+/// Dropped before that, it ends the CLI, and with it a window that hasn't
+/// reached its device.
+pub(super) async fn open_device_window(
+    name: String,
     target: Target,
 ) -> Result<Option<OpenedSwitch>, OpenFailure> {
+    let window;
+    let source;
     let mut open = vec![
         "--device",
-        name,
+        &name,
         "ui",
         crate::instance::CALLER_REPORTS_STARTUP_FAILURE_ARGUMENT,
     ];
-    let (result, opened_switch) = match target {
+    let opened_switch = match target {
         Target::Switch(origin) => {
-            let (window, opened) = OpenedSwitch::target(name, origin);
+            let switch = OpenedSwitch::target(&name, origin);
+            window = switch.0;
             open.extend(["--window", &window]);
-            (cli_json(&open), Some(opened))
+            Some(switch.1)
         }
-        Target::NewWindow { source } => {
+        Target::NewWindow { source: from } => {
+            source = from;
             open.push("--new-window");
             if let Some(source) = source.as_deref() {
                 open.extend(["--source", source]);
             }
-            (cli_json(&open), None)
+            None
         }
     };
-    let (opened, output) = result.map_err(|error| OpenFailure::Other(error.to_string()))?;
+    let failed = |error: std::io::Error| OpenFailure::Other(error.to_string());
+    let command = cli_command(&open).map_err(failed)?;
+    let (opened, output) = json_outcome(&output_while_wanted(command).await.map_err(failed)?);
     if opened {
         return Ok(opened_switch);
     }
-    Err(diagnose(
-        name,
-        device_update_ui::error_message(&output).as_deref(),
-        device_update_ui::reachability(&output),
-    ))
+    Err(tokio::task::spawn_blocking(move || {
+        diagnose(
+            &name,
+            device_update_ui::error_message(&output).as_deref(),
+            device_update_ui::reachability(&output),
+        )
+    })
+    .await
+    .unwrap_or_else(|error| OpenFailure::Other(error.to_string())))
+}
+
+/// Opens this window's counterpart on device `name`, or brings the one already
+/// open forward.
+pub(super) async fn open_switch(name: String) -> Result<Option<OpenedSwitch>, OpenFailure> {
+    let origin = tokio::task::spawn_blocking(window_origin)
+        .await
+        .map_err(|error| OpenFailure::Other(error.to_string()))?;
+    open_device_window(name, Target::Switch(origin)).await
 }
 
 /// Opens this window's counterpart on device `name`, leaving this window
 /// open, and answers with its slot. One already open is brought forward.
-pub(in crate::app) fn open_counterpart(name: &str) -> Result<String, OpenFailure> {
-    open_device_window(name, Target::Switch(window_origin()))?
+pub(in crate::app) async fn open_counterpart(name: String) -> Result<String, OpenFailure> {
+    let missing = format!("Could not find the window for {name}.");
+    open_switch(name)
+        .await?
         .map(|opened| opened.slot)
-        .ok_or_else(|| OpenFailure::Other(format!("Could not find the window for {name}.")))
+        .ok_or(OpenFailure::Other(missing))
 }
 
 /// Why device `name` did not open, given the reason its window reported:
@@ -518,19 +543,37 @@ pub(super) fn diagnose_with(
 /// Runs this computer's CLI with `--json`: whether it succeeded, and the
 /// JSON result it printed.
 pub(in crate::app) fn cli_json(arguments: &[&str]) -> std::io::Result<(bool, String)> {
+    Ok(json_outcome(&cli_command(arguments)?.output()?))
+}
+
+fn cli_command(arguments: &[&str]) -> std::io::Result<std::process::Command> {
     let executable = crate::companion::Product::Cli.beside_current()?;
-    let output = crate::descriptor_limit::companion(executable)
+    let mut command = crate::descriptor_limit::companion(executable);
+    command
         .arg("--json")
         .args(arguments)
         .env_remove(crate::instance::UI_LAUNCH_HANDSHAKE_ENV)
         .env_remove(crate::instance::UI_LAUNCH_RECOVERY_PROGRESS_ENV)
-        .stdin(std::process::Stdio::null())
-        .output()?;
+        .stdin(std::process::Stdio::null());
+    Ok(command)
+}
+
+/// What `command` printed once it ended. Dropped before that, it ends it.
+pub(super) async fn output_while_wanted(
+    command: std::process::Command,
+) -> std::io::Result<std::process::Output> {
+    tokio::process::Command::from(command)
+        .kill_on_drop(true)
+        .output()
+        .await
+}
+
+fn json_outcome(output: &std::process::Output) -> (bool, String) {
     let success = output.status.success();
-    Ok((
+    (
         success,
         json_result(success, &output.stdout, &output.stderr),
-    ))
+    )
 }
 
 /// The CLI prints a success to stdout, but a failure's JSON to stderr, last,

@@ -718,7 +718,7 @@ fn saved_device_reload_failure_keeps_selection_and_allows_retry() {
     app.device_ui.busy = true;
 
     std::fs::write(path, b"incomplete JSON").unwrap();
-    drop(app.update(Message::Device(Action::ConfigSaved(Ok(())))));
+    drop(app.update(Message::Device(Action::ConnectionSaved(Ok(true)))));
 
     assert!(!app.device_ui.busy);
     assert!(app.device_ui.open && app.device_ui.configure);
@@ -6706,6 +6706,149 @@ fn connecting_waits_for_an_address_and_a_name_the_device_list_takes() {
     enter("me@studio", "local");
     drop(app.update(Message::Device(Action::ConfigSave)));
     assert!(!app.device_ui.busy);
+}
+
+/// A computer that couldn't be reached leaves the Connect dialog as it was
+/// typed, with the reason, and the next try corrects what the first one saved.
+// ProjectDirs uses the isolated XDG config directory on Linux.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_failed_connection_keeps_what_was_typed_and_the_next_one_corrects_it() {
+    const CHILD: &str = "CAGENTS_TEST_CORRECT_CONNECTION";
+    const TEST: &str = "app::device_ui::tests::a_failed_connection_keeps_what_was_typed_and_the_next_one_corrects_it";
+    if std::env::var_os(CHILD).is_none() {
+        let root = tempfile::tempdir().unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", TEST, "--nocapture"])
+            .env(CHILD, "1")
+            .env("XDG_CONFIG_HOME", root.path().join("config"))
+            .env("XDG_DATA_HOME", root.path().join("data"))
+            .env("XDG_STATE_HOME", root.path().join("state"))
+            .env("XDG_CACHE_HOME", root.path().join("cache"))
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+        return;
+    }
+    let device = |name: &str, host: &str| crate::device::Device {
+        name: name.into(),
+        host: host.into(),
+        executable: DEFAULT_EXECUTABLE.into(),
+    };
+    let shown = |app: &Cagents| {
+        super::super::chat_ui::tests::texts(app.device_dialog(), iced::Size::new(1200.0, 800.0))
+    };
+    let answer = |result| {
+        Message::Device(Action::DeviceOpened {
+            device: "studio".into(),
+            result,
+            replace: true,
+            source_token: None,
+        })
+    };
+    let unreachable = || Err(OpenFailure::Other("SSH found no computer there.".into()));
+    let mut app = super::super::tests::context_inspector_test_app(false);
+    app.device_ui.set_devices(Vec::new());
+
+    drop(app.update(Message::Device(Action::Configure)));
+    drop(app.update(Message::Device(Action::ConfigHost("me@studoi".into()))));
+    drop(app.update(Message::Device(Action::ConfigName("studio".into()))));
+    let new = save_connection(None, device("studio", "me@studoi")).unwrap();
+    assert!(new);
+    drop(app.update(Message::Device(Action::ConnectionSaved(Ok(new)))));
+    assert!(app.device_ui.open && app.device_ui.busy);
+    assert_eq!(app.device_ui.switching.as_deref(), Some("studio"));
+
+    drop(app.update(answer(unreachable())));
+    assert!(app.device_ui.open && !app.device_ui.busy);
+    assert_eq!(app.device_ui.config_host, "me@studoi");
+    let texts = shown(&app);
+    assert!(
+        texts
+            .iter()
+            .any(|text| text == "SSH found no computer there."),
+        "{texts:?}"
+    );
+
+    // Under the same name, the address is corrected in place.
+    drop(app.update(Message::Device(Action::ConfigHost("me@studio".into()))));
+    drop(app.update(Message::Device(Action::ConfigSave)));
+    assert!(app.device_ui.busy && app.device_ui.notice.is_none());
+    let new = save_connection(app.device_ui.tried.clone(), device("studio", "me@studio")).unwrap();
+    assert!(new);
+    assert_eq!(
+        crate::device::list().unwrap(),
+        [device("studio", "me@studio")]
+    );
+    drop(app.update(Message::Device(Action::ConnectionSaved(Ok(new)))));
+
+    // Cancel ends the attempt, and then closes the dialog.
+    assert!(app.device_ui.can_close());
+    drop(app.update(Message::Device(Action::Close)));
+    assert!(app.device_ui.connecting.is_none());
+    assert!(app.device_ui.open && !app.device_ui.busy);
+    assert!(app.device_ui.switching.is_none());
+    drop(app.update(Message::Device(Action::Close)));
+    assert!(!app.device_ui.open);
+    drop(app.update(Message::Device(Action::Configure)));
+    assert_eq!(app.device_ui.config_host, "me@studio");
+
+    // Under another name, the one that never connected goes.
+    let renamed = device("atelier", "me@studio");
+    assert!(save_connection(app.device_ui.tried.clone(), renamed.clone()).unwrap());
+    assert_eq!(
+        crate::device::list().unwrap(),
+        std::slice::from_ref(&renamed)
+    );
+    // One saved before, or changed elsewhere since, isn't the dialog's.
+    assert!(!save_connection(None, renamed.clone()).unwrap());
+    let stale = device("atelier", "me@studoi");
+    assert!(save_connection(Some(stale), device("atelier", "me@other")).is_err());
+    assert_eq!(crate::device::list().unwrap(), [renamed]);
+
+    // One that connects closes the dialog, and the next starts empty.
+    drop(app.update(Message::Device(Action::ConfigName("atelier".into()))));
+    drop(app.update(Message::Device(Action::ConnectionSaved(Ok(true)))));
+    assert!(app.device_ui.open && app.device_ui.connecting.is_some());
+    drop(app.update(answer(Ok(None))));
+    assert!(!app.device_ui.open && !app.device_ui.busy);
+    drop(app.update(Message::Device(Action::Configure)));
+    assert!(app.device_ui.config_host.is_empty() && app.device_ui.config_name.is_empty());
+    assert!(app.device_ui.tried.is_none());
+}
+
+/// Cancelling a connection ends the command that makes it.
+#[tokio::test]
+async fn a_command_nobody_waits_for_ends() {
+    use std::io::{BufRead, BufReader, Read};
+    let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+    ours.set_read_timeout(Some(Duration::from_secs(30)))
+        .unwrap();
+    let mut command = std::process::Command::new("/bin/sh");
+    command
+        .args(["-c", "echo started >&0; read -r line"])
+        .stdin(std::os::fd::OwnedFd::from(theirs));
+    let running = tokio::spawn(output_while_wanted(command));
+    let mut ours = BufReader::new(ours);
+    let mut ours = tokio::task::spawn_blocking(move || {
+        let mut line = String::new();
+        ours.read_line(&mut line).unwrap();
+        assert_eq!(line, "started\n");
+        ours
+    })
+    .await
+    .unwrap();
+    running.abort();
+    let left = tokio::task::spawn_blocking(move || ours.read(&mut [0]).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(left, 0);
 }
 
 /// A saved device's address can be corrected and the device removed, except

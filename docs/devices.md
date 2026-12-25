@@ -26,9 +26,11 @@ window works on. Choose **Connect to a device…** below the list to
 enter its SSH address, which is `user@host` or a host alias from your SSH
 configuration, and a name to list it by. **Location of cagents on that device**
 stays `~/.local/bin/cagents`, where the installer links it, unless it was
-installed somewhere else. Then choose **Connect**. When SSH would have asked
-for a password or about a host key, the error names which and the command to
-run in a terminal.
+installed somewhere else. Then choose **Connect**. The dialog stays open until
+the device answers. If it can't be reached, the dialog says why and keeps what
+you typed, so you can correct it and connect again; **Cancel** ends an attempt
+that takes too long. When SSH would have asked for a password or about a host
+key, the error names which and the command to run in a terminal.
 
 The pencil beside a device changes its address, for example after it got another
 one, or the location of cagents on it. It stays the same device: cagents refuses

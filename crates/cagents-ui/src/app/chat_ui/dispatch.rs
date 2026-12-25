@@ -928,7 +928,7 @@ impl Cagents {
             }
             Action::ConnectDevice(target) => return self.connect_device_for_chat(target),
             Action::DeviceWindowOpened(target, device, window) => {
-                return self.hand_chat_to_window(target, device, window);
+                return self.device_window_answered(target, device, window);
             }
             Action::ChatHandedOver(target, device, sent, result) => {
                 return self.settle_handover(target, device, &sent, result);

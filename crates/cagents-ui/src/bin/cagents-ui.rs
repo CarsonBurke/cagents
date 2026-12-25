@@ -668,7 +668,7 @@ fn prepare_device(caller_reports_startup_failure: bool) -> std::io::Result<()> {
         return Ok(());
     };
     if caller_reports_startup_failure {
-        return cagents::device::prepare();
+        return prepare_device_for_caller();
     }
     std::thread::scope(|scope| {
         let (done, finished) = std::sync::mpsc::channel();
@@ -707,6 +707,39 @@ fn probe_first_frame() -> Result<(), Box<dyn std::error::Error>> {
     let options = parse(&[])?.expect("default window options");
     run(options, true)?;
     Err("UI exited before presenting its first frame".into())
+}
+
+/// How soon a window still connecting notices that nobody waits for it.
+const CALLER_LEFT_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// Connects to the selected device for the caller that explains a failure.
+/// Without that caller, such as once the person cancelled connecting, this
+/// window would open long after nobody wanted it, or fail with nobody to say
+/// why.
+fn prepare_device_for_caller() -> std::io::Result<()> {
+    use std::sync::mpsc::RecvTimeoutError;
+    let (done, finished) = std::sync::mpsc::channel();
+    // Not waited for once the caller left: ending this process ends it.
+    std::thread::Builder::new()
+        .name("cagents-ui-device".into())
+        .spawn(move || {
+            let _ = done.send(cagents::device::prepare());
+        })?;
+    loop {
+        match finished.recv_timeout(CALLER_LEFT_INTERVAL) {
+            Ok(result) => return result,
+            Err(RecvTimeoutError::Timeout) if cagents::instance::ui_launcher_left() => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::ConnectionAborted,
+                    "whoever opened this window stopped waiting for its device",
+                ));
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => {
+                return Err(std::io::Error::other("connecting to the device panicked"));
+            }
+        }
+    }
 }
 
 fn run(options: Options<'_>, first_frame_probe: bool) -> Result<(), Box<dyn std::error::Error>> {

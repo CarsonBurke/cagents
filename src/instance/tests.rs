@@ -2,6 +2,22 @@ use std::os::unix::fs::symlink;
 
 use tempfile::tempdir;
 
+/// A window still connecting finds out that its launcher is gone, whichever
+/// way the two talk.
+#[cfg(feature = "ui")]
+#[test]
+fn a_launcher_that_left_is_noticed() {
+    let (reader, writer) = io::pipe().unwrap();
+    assert!(!reader_left(writer.as_fd()));
+    drop(reader);
+    assert!(reader_left(writer.as_fd()));
+
+    let (launcher, window) = UnixStream::pair().unwrap();
+    assert!(!reader_left(window.as_fd()));
+    drop(launcher);
+    assert!(reader_left(window.as_fd()));
+}
+
 /// A process that holds a lease file's lock owns it; once it lets go of
 /// the lock it does not, though it keeps the file open, and a process
 /// that never opened the file never does. The processes are this test

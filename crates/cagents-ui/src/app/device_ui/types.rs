@@ -259,7 +259,10 @@ pub enum Action {
     ConfigHost(String),
     ConfigExecutable(String),
     ConfigSave,
+    /// The edited device was saved.
     ConfigSaved(Result<(), String>),
+    /// The device to connect to was saved, and whether it wasn't before.
+    ConnectionSaved(Result<bool, String>),
     Close,
     BackToFile,
     Panel(Panel),
@@ -333,6 +336,13 @@ pub enum Action {
         result: Result<bool, String>,
         source_token: Option<String>,
     },
+}
+
+/// A connection the Connect dialog waits for. Dropping it ends the attempt.
+pub(super) struct Connecting {
+    /// The new chat that goes to the device.
+    pub(super) chat: Option<chat_ui::Target>,
+    pub(super) _attempt: iced::task::Handle,
 }
 
 /// The exact window the opener found ready. `origin` is the slot whose device

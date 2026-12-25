@@ -571,6 +571,101 @@ fn a_chat_on_its_way_to_a_device_can_be_kept_here() {
     assert!(app.workspace.pending_close().is_none());
 }
 
+/// A new chat that a device was added for stays in the Connect dialog's care
+/// until the device answers, and goes along with the next try.
+// ProjectDirs uses the isolated XDG config directory on Linux.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_chat_waits_in_the_connect_dialog_until_its_device_is_reached() {
+    const CHILD: &str = "CAGENTS_TEST_CONNECT_FOR_CHAT";
+    const TEST: &str = "app::chat_ui::new_chat_scope_tests::a_chat_waits_in_the_connect_dialog_until_its_device_is_reached";
+    if std::env::var_os(CHILD).is_none() {
+        let root = tempfile::tempdir().unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", TEST, "--nocapture"])
+            .env(CHILD, "1")
+            .env("XDG_CONFIG_HOME", root.path().join("config"))
+            .env("XDG_DATA_HOME", root.path().join("data"))
+            .env("XDG_STATE_HOME", root.path().join("state"))
+            .env("XDG_CACHE_HOME", root.path().join("cache"))
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+        return;
+    }
+    let Fixture {
+        mut app,
+        card,
+        target,
+        ..
+    } = new_chat();
+    write(&mut app, card, "Run the build");
+    crate::device::save(crate::device::Device {
+        name: "build".into(),
+        host: "me@build".into(),
+        executable: "cagents".into(),
+    })
+    .unwrap();
+    let dialog =
+        |app: &Cagents| super::tests::texts(app.device_dialog(), iced::Size::new(1200.0, 800.0));
+    let saved = || Message::Device(device_ui::Action::ConnectionSaved(Ok(true)));
+    let placing = |app: &Cagents| chat_runtime(app, card).placing.is_some();
+    drop(app.handle_chat_ui(Action::ConnectDevice(target)));
+    drop(app.update(Message::Device(device_ui::Action::ConfigHost(
+        "me@build".into(),
+    ))));
+    drop(app.update(Message::Device(device_ui::Action::ConfigName(
+        "build".into(),
+    ))));
+
+    drop(app.update(saved()));
+    assert!(placing(&app));
+    drop(app.handle_chat_ui(Action::DeviceWindowOpened(
+        target,
+        "build".into(),
+        DeviceWindow(Err(device_ui::OpenFailure::Other(
+            "No answer from build.".into(),
+        ))),
+    )));
+    assert!(!placing(&app));
+    let texts = dialog(&app);
+    assert!(
+        texts.iter().any(|text| text == "No answer from build."),
+        "{texts:?}"
+    );
+    // Said once, where it can be corrected.
+    assert_eq!(note(&app, card), "");
+
+    // The next try takes the chat along, and Cancel keeps it.
+    drop(app.update(saved()));
+    assert!(placing(&app));
+    drop(app.update(Message::Device(device_ui::Action::Close)));
+    assert!(!placing(&app));
+    assert_eq!(
+        chat_runtime(&app, card).composer.text().trim_end(),
+        "Run the build"
+    );
+
+    drop(app.update(saved()));
+    drop(app.handle_chat_ui(Action::DeviceWindowOpened(
+        target,
+        "build".into(),
+        DeviceWindow(Ok("build".into())),
+    )));
+    assert!(
+        chat_runtime(&app, card)
+            .placing
+            .as_ref()
+            .is_some_and(|placing| placing.offered.is_some())
+    );
+}
+
 #[test]
 fn a_chat_being_placed_is_not_sent_or_moved_again() {
     let Fixture {
