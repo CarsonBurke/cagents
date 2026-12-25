@@ -3049,7 +3049,7 @@ impl Handle {
             ) {
                 Ok(AgentDelivery::Conversation(_)) => false,
                 Ok(AgentDelivery::Turn) => {
-                    return self.into_turn(message, recipient, chats, lineages, limits, waits);
+                    return self.to_turn(message, recipient, chats, lineages, limits, waits);
                 }
                 Ok(AgentDelivery::Returned(_)) => true,
                 Ok(AgentDelivery::Managed(Some(Handoff::Waiting { .. }))) => {
@@ -3057,7 +3057,7 @@ impl Handle {
                     // sent after it that the turn takes.
                     return match self.next_into_turn(host, recipient)? {
                         Some(next) => {
-                            self.into_turn(&next, recipient, chats, lineages, limits, waits)
+                            self.to_turn(&next, recipient, chats, lineages, limits, waits)
                         }
                         None => Ok(Delivered::Elsewhere),
                     };
@@ -3125,7 +3125,7 @@ impl Handle {
     /// Gives `message` to the turn its agent is at work on, if that takes it
     /// now. It waits otherwise: the turn taking messages again, or ending, is
     /// an edge.
-    fn into_turn(
+    fn to_turn(
         &self,
         message: &Message,
         recipient: Lineage,
