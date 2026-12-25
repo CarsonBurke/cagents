@@ -111,7 +111,7 @@ jobs:
 
       # `refuses` becomes `recovers` with the change that closes #4739.
       - name: Update with terminals and chats open
-        run: scripts/test-macos update "$RUNNER_TEMP/macos" refuses
+        run: scripts/test-macos update "$RUNNER_TEMP/macos" recovers
 
       - name: Keep the logs
         if: always()
