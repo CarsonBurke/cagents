@@ -567,6 +567,50 @@ impl Registry {
             .map(|accepted| Submitted { request, accepted }))
     }
 
+    /// The request that created `agent`, whoever made it, and the run it
+    /// became, if everything asked of the agent ended without being sent. Its
+    /// prompt is followed by those that waited behind it, in their order.
+    pub(crate) fn never_sent(&self, agent: AgentId) -> Result<Option<Submitted>, String> {
+        // An interrupted run may have reached its provider.
+        let runs = self
+            .db
+            .prepare(
+                "SELECT request, record FROM agent_runs WHERE agent = ?1
+                   AND NOT EXISTS(SELECT 1 FROM agent_runs o WHERE o.agent = ?1
+                       AND o.state NOT IN ('failed', 'cancelled'))
+                 ORDER BY rowid",
+            )
+            .and_then(|mut query| {
+                query
+                    .query_map([agent.to_string()], |row| {
+                        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()
+            })
+            .map_err(|error| error.to_string())?;
+        let Some(((request, run), behind)) = runs.split_first() else {
+            return Ok(None);
+        };
+        let agent = self.agent(agent)?;
+        if !self.agent_never_started(&agent)? {
+            return Ok(None);
+        }
+        let mut request: Submit = decode(request)?;
+        for (waited, _) in behind {
+            let waited: Submit = decode(waited)?;
+            request.prompt.push_str("\n\n");
+            request.prompt.push_str(&waited.prompt);
+        }
+        Ok(Some(Submitted {
+            request,
+            accepted: Accepted {
+                agent,
+                run: decode(run)?,
+                created: false,
+            },
+        }))
+    }
+
     pub(crate) fn submitted_request(
         &self,
         origin: &Origin,

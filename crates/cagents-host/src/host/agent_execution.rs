@@ -48,6 +48,7 @@ pub(super) use resume::{reopen_ended, resume_after_boot, stage_stopped_login_pro
 pub(super) use starting::Unnamed;
 pub(super) mod terminals;
 mod transcript;
+mod waiting_account;
 pub(super) use transcript::{Conversation, Rollouts, conversation, conversation_id, sessions};
 pub(super) mod working_directory;
 pub(super) use ownership::{
@@ -1238,6 +1239,13 @@ fn start_with_interrupt(
     }
     if resumes && host.execution().reopening_waits(agent.id, id, now()) {
         return Ok((Start::Queued { behind: None }, None));
+    }
+    // Asked at every start rather than when the account changes, which the
+    // daemon isn't told of. The gate above keeps a start under way apart, and
+    // one that had begun before is no longer queued.
+    if let Some(why) = waiting_account::refusal(&registry, &agent)? {
+        account_selection::release_run(host, id, false);
+        return Err(fail(why));
     }
     let provider = provider(host, &registry, &agent, interrupt)?;
     // One accepted without an agent slot takes one here, before anything of it
@@ -4223,8 +4231,20 @@ pub(in crate::host) fn account_report(
     authority: &Authority,
     query: crate::account::info::Query,
     archived: bool,
-) -> Result<crate::account::info::Report, String> {
-    account_info::read(host, authority, query, archived)
+) -> Result<crate::account::info::FullReport, String> {
+    let report = account_info::read(host, authority, query, archived)?;
+    // What the person's projects have waiting is theirs to see. Usage is told
+    // without it too, and then nothing is said of what waits.
+    let waiting = match origin(host, authority) {
+        Ok(Origin::User) => registry(host)
+            .and_then(|registry| waiting_account::waiting(&registry))
+            .inspect_err(|error| {
+                tracing::warn!(%error, "cannot count the agents that wait on their project's account");
+            })
+            .ok(),
+        _ => None,
+    };
+    Ok(crate::account::info::FullReport { report, waiting })
 }
 
 /// A session listing that says how many sessions of automations that answer
@@ -4287,9 +4307,14 @@ pub(super) fn process(
             let origin = origin(host, &authority)?;
             let registry = registry(host)?;
             let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
-            Ok(Reply::Submitted(
-                registry.submitted(&origin, &key)?.map(Box::new),
-            ))
+            let mut submitted = registry.submitted(&origin, &key)?;
+            if submitted.is_none()
+                && origin == Origin::User
+                && let Ok(agent) = key.parse()
+            {
+                submitted = registry.never_sent(agent)?;
+            }
+            Ok(Reply::Submitted(submitted.map(Box::new)))
         }
         Operation::List => {
             let origin = origin(host, &authority)?;

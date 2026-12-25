@@ -2814,6 +2814,22 @@ impl Registry {
         agent_hold(&self.db, agent)
     }
 
+    /// Whether nothing of `agent` was ever handed to its provider. A launch
+    /// that is under way, or that failed, counts as a start.
+    pub(crate) fn agent_never_started(&self, agent: &Agent) -> Result<bool, String> {
+        if agent.session.is_some() || agent.console.is_some() {
+            return Ok(false);
+        }
+        self.db
+            .query_row(
+                "SELECT NOT EXISTS(SELECT 1 FROM agent_runs r
+                     JOIN agent_dispatches d ON d.run = r.id WHERE r.agent = ?1)",
+                [agent.id.to_string()],
+                |row| row.get(0),
+            )
+            .map_err(|error| error.to_string())
+    }
+
     pub(crate) fn latest_agent_run(&self, agent: AgentId) -> Result<Run, String> {
         let record: String = self
             .db

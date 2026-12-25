@@ -1082,6 +1082,11 @@ pub enum Operation {
     /// whose answer was lost and that can't, or shouldn't, build the same
     /// request again. Answered with [`Reply::Submitted`]. Since protocol
     /// [`crate::terminal_ipc::SAVED_CONVERSATIONS`].
+    ///
+    /// The person can also give the ID of an agent, whoever started it. If
+    /// everything asked of it ended without being sent, that finds the
+    /// request that created it, its prompt followed by those that waited
+    /// behind it. Anything else, or an older daemon, finds nothing.
     Submitted(String),
 }
 

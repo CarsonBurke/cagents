@@ -963,7 +963,7 @@ impl AccountSelection {
                     }) {
                         released_sign_in(spec.provider)
                     } else {
-                        "The selected provider account was removed".into()
+                        "The selected provider account was removed. Start again with the account you want.".into()
                     }
                 }),
             None => {
@@ -980,6 +980,20 @@ impl AccountSelection {
                 ))
             }
         }
+    }
+
+    /// The account the project of a new agent, accepted with `spec`, was
+    /// given instead of the one it was accepted on. `None` where the project
+    /// has none that can be used, as when only the default changed.
+    pub(in crate::host) fn given_instead(&self, spec: &Spec) -> Option<Account> {
+        let accepted_on = spec.account.as_ref()?;
+        let project = &spec.target.repository;
+        self.registry
+            .fixed_account(project, spec.provider, self.homes.as_ref())
+            // A project whose own account is gone falls back on the default.
+            .filter(|given| {
+                self.registry.is_project_default(project, given) && given.id() != *accepted_on
+            })
     }
 
     /// Where new work nobody named an account for starts. The reader's

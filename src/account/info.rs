@@ -2,6 +2,7 @@
 use super::{AccountId, Credits, Identity, UsageSnapshot, UsageWindow};
 use crate::{agent::Provider, model::TerminalId};
 use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Query {
@@ -120,6 +121,28 @@ pub struct Report {
     pub caller: Option<Caller>,
     pub accounts: Vec<AccountInfo>,
     pub diagnostics: Vec<String>,
+}
+
+/// A [`Report`] with what its positional form can't carry.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FullReport {
+    #[serde(flatten)]
+    pub report: Report,
+    /// Told only to the person. `None` where they couldn't be counted, and
+    /// from a daemon that doesn't end these.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiting: Option<Vec<WaitingAgents>>,
+}
+
+/// New agents that wait to start in the project at `repository`, on `account`,
+/// which nobody named for them. They end unstarted once the project is given
+/// another account of `provider`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WaitingAgents {
+    pub repository: PathBuf,
+    pub provider: Provider,
+    pub account: AccountId,
+    pub agents: usize,
 }
 
 impl Report {
