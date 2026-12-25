@@ -2537,7 +2537,7 @@ fn find_input_debounces_keystrokes_and_flushes_on_clear_or_enter() {
 
     // The latest epoch commits the drafted query and runs the search.
     let committed = app.handle_chat_ui(Action::FindDebounced(target, second_epoch));
-    finish_raw_find_for_test(&mut app, target, committed);
+    drop(finish_raw_find_for_test(&mut app, target, committed));
     assert_eq!(
         app.chat_runtime(target).unwrap().find.as_deref(),
         Some("needle")
@@ -2571,7 +2571,7 @@ fn find_input_debounces_keystrokes_and_flushes_on_clear_or_enter() {
     let _third_wait = app.handle_chat_ui(Action::FindInput(target, "needle".into()));
     assert_eq!(app.chat_runtime(target).unwrap().find.as_deref(), Some(""));
     let entered = app.handle_chat_ui(Action::FindEnter(target));
-    finish_raw_find_for_test(&mut app, target, entered);
+    drop(finish_raw_find_for_test(&mut app, target, entered));
     let runtime = app.chat_runtime(target).unwrap();
     assert_eq!(runtime.find.as_deref(), Some("needle"));
     assert_eq!(runtime.find_navigation.list, List::Taken);
