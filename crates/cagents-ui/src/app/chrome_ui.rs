@@ -353,45 +353,16 @@ pub enum NewTab {
     Editor,
 }
 
-// Threads choose their model in the composer; backend details are automatic.
-const NEW_TAB_CHOICES: [(&str, &str, NewTab, &str); 5] = [
-    (
-        "New chat",
-        "Choose a model and start a chat",
-        NewTab::Thread,
-        "chrome.new-tab.thread",
-    ),
-    (
-        "Resume chat",
-        "Pick up an earlier chat in this project or another",
-        NewTab::Resume,
-        "chrome.new-tab.resume",
-    ),
-    (
-        "Terminal",
-        // The menu names the folder it opens in; see `new_tab_menu`.
-        "Shell in the current folder",
-        NewTab::Terminal,
-        "chrome.new-tab.terminal",
-    ),
-    (
-        "Editor",
-        // The menu names the folder it opens in, or what it needs; see `new_tab_menu`.
-        "Browse and edit files in the current folder",
-        NewTab::Editor,
-        "chrome.new-tab.editor",
-    ),
-    (
-        "Browser",
-        "Open a browser tab",
-        NewTab::Browser,
-        "chrome.new-tab.browser",
-    ),
+const NEW_TAB_CHOICES: [(&str, NewTab, &str); 5] = [
+    ("New chat", NewTab::Thread, "chrome.new-tab.thread"),
+    ("Resume chat", NewTab::Resume, "chrome.new-tab.resume"),
+    ("Terminal", NewTab::Terminal, "chrome.new-tab.terminal"),
+    ("Editor", NewTab::Editor, "chrome.new-tab.editor"),
+    ("Browser", NewTab::Browser, "chrome.new-tab.browser"),
 ];
 
 /// The new-tab menu's choices.
-pub(super) fn new_tab_choices()
--> impl Iterator<Item = (&'static str, &'static str, NewTab, &'static str)> {
+pub(super) fn new_tab_choices() -> impl Iterator<Item = (&'static str, NewTab, &'static str)> {
     NEW_TAB_CHOICES.into_iter()
 }
 
@@ -702,6 +673,12 @@ fn directory_label(path: &Path) -> Cow<'_, str> {
     path.file_name()
         .map_or_else(|| path.to_string_lossy(), std::ffi::OsStr::to_string_lossy)
 }
+
+/// Narrowest tab width that still shows a close control on hover for an
+/// unfocused tab: enough for the leading mark, a readable title prefix, and
+/// the compact close target without crowding out clicks to select the tab.
+/// The focused tab keeps its close control at every width.
+const COMPACT_HOVER_CLOSE_MIN_WIDTH: f32 = 84.0;
 
 fn command<'a>(
     icon: impl Into<widget::icon::Handle>,
@@ -1726,9 +1703,8 @@ impl Cagents {
         let tip = |action| {
             crate::interaction::RichTip::new(workspace_widget::shortcut_descriptor(action).label)
                 .shortcut_maybe(self.shortcut_here(action))
-                .into()
         };
-        let items = new_tab_choices().map(|(label, description, kind, id)| {
+        let items = new_tab_choices().map(|(label, kind, id)| {
             let icon = match kind {
                 NewTab::Terminal => Icon::Terminal.handle(),
                 NewTab::Thread | NewTab::Resume => Icon::Chat.handle(),
@@ -1736,25 +1712,29 @@ impl Cagents {
                 NewTab::Editor => Icon::TextFile.handle(),
             };
             let description: Cow<'static, str> = match kind {
+                // Threads choose their model in the composer; backend details are automatic.
+                NewTab::Thread => Cow::Borrowed("Choose a model and start a chat"),
+                NewTab::Resume => {
+                    Cow::Borrowed("Pick up an earlier chat in this project or another")
+                }
                 NewTab::Terminal => terminal.clone(),
                 NewTab::Editor => match &editor {
                     Some(description) => Cow::Owned(description.clone()),
                     None => {
-                        return crate::ui_controls::popover_item_unavailable(
-                            icon,
-                            label,
-                            self.editor_unavailable_reason(),
-                        )
-                        .id(widget::Id::new(id))
-                        .into();
+                        let reason = self.editor_unavailable_reason();
+                        return crate::interaction::disabled_tooltip(
+                            crate::ui_controls::popover_item_unavailable(icon, label, reason)
+                                .id(widget::Id::new(id)),
+                            tip(workspace_widget::GlobalShortcut::NewEditor).note(reason),
+                        );
                     }
                 },
-                _ => Cow::Borrowed(description),
+                NewTab::Browser => Cow::Borrowed("Open a browser tab"),
             };
             let tooltip: crate::interaction::TipBody<'_> = match kind {
-                NewTab::Thread => tip(workspace_widget::GlobalShortcut::NewThread),
-                NewTab::Terminal => tip(workspace_widget::GlobalShortcut::NewTerminal),
-                NewTab::Editor => tip(workspace_widget::GlobalShortcut::NewEditor),
+                NewTab::Thread => tip(workspace_widget::GlobalShortcut::NewThread).into(),
+                NewTab::Terminal => tip(workspace_widget::GlobalShortcut::NewTerminal).into(),
+                NewTab::Editor => tip(workspace_widget::GlobalShortcut::NewEditor).into(),
                 NewTab::Browser | NewTab::Resume => description.clone().into(),
             };
             crate::interaction::tooltip(
@@ -3352,7 +3332,13 @@ impl Cagents {
             name
         })
         .class(crate::tab_strip::title_style())
-        .padding([0.0, space::XS])
+        // A compact tab relies on the outer container's horizontal inset so
+        // its title does not pay double padding beside the close target.
+        .padding(if compact {
+            [0.0, 0.0]
+        } else {
+            [0.0, space::XS]
+        })
         .width(Length::Fill)
         .height(Length::Fill)
         .on_press(Message::FocusCard(id));
@@ -3468,39 +3454,42 @@ impl Cagents {
                 None => switch.into(),
             });
         }
-        if (focused || self.chrome_ui.hovered_tab == Some(id))
-            && width >= crate::tab_strip::SHRUNK_TAB_WIDTH
+        if focused
+            || (self.chrome_ui.hovered_tab == Some(id) && width >= COMPACT_HOVER_CLOSE_MIN_WIDTH)
         {
-            children.push(command(
-                Icon::Close,
-                {
-                    let label = if self.is_workspace_slot(id) {
-                        Cow::Owned(format!("Remove {title} from workspace"))
-                    } else {
-                        chrome.map_or_else(
-                            || Cow::Owned(card_close_name(labels.type_label, title)),
-                            |chrome| Cow::Borrowed(chrome.close_name.as_str()),
+            let close_label: crate::interaction::TipBody<'_> = {
+                let label = if self.is_workspace_slot(id) {
+                    Cow::Owned(format!("Remove {title} from workspace"))
+                } else {
+                    chrome.map_or_else(
+                        || Cow::Owned(card_close_name(labels.type_label, title)),
+                        |chrome| Cow::Borrowed(chrome.close_name.as_str()),
+                    )
+                };
+                if focused {
+                    crate::interaction::RichTip::new(label.into_owned())
+                        .shortcut_maybe(
+                            self.shortcut_here(workspace_widget::GlobalShortcut::CloseFocusedCard),
                         )
-                    };
-                    if focused {
-                        crate::interaction::RichTip::new(label.into_owned())
-                            .shortcut_maybe(
-                                self.shortcut_here(
-                                    workspace_widget::GlobalShortcut::CloseFocusedCard,
-                                ),
-                            )
-                            .into()
-                    } else {
-                        crate::interaction::TipBody::from(label)
-                    }
-                },
-                chrome.map_or_else(
+                        .into()
+                } else {
+                    crate::interaction::TipBody::from(label)
+                }
+            };
+            let close = crate::ui_controls::icon_button(Icon::Close, close_label)
+                .on_press_maybe(
+                    self.close_control_enabled(id)
+                        .then(|| self.close_control_message(id)),
+                )
+                .id(chrome.map_or_else(
                     || card_control_id(id, "close"),
                     |chrome| chrome.close_id.clone(),
-                ),
-                self.close_control_enabled(id)
-                    .then(|| self.close_control_message(id)),
-            ));
+                ));
+            children.push(if compact {
+                close.compact().into()
+            } else {
+                close.into()
+            });
         }
         let tab = crate::tab_strip::middle_click_close(
             widget::container(

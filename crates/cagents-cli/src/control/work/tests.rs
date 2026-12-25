@@ -382,6 +382,112 @@ fn board_human_fits_twenty_long_worktree_rows_within_width() {
 }
 
 #[test]
+fn conflicting_pull_requests_say_so_in_rows_and_json() {
+    let mut conflicting = item();
+    conflicting.pull_request.as_mut().unwrap().mergeable = Some(false);
+    assert_eq!(
+        row(&conflicting, None, None, Some(Path::new("/repo")), NOW)[5],
+        "#42 open, conflicts, checks fail, approved"
+    );
+    assert_eq!(
+        card_json(
+            &conflicting,
+            None,
+            None,
+            Some("origin/main"),
+            Detail::Sparse,
+            NOW
+        )["pull_request"]["conflicts"],
+        true
+    );
+    assert_eq!(
+        card_json(
+            &conflicting,
+            None,
+            None,
+            Some("origin/main"),
+            Detail::Complete,
+            NOW
+        )["pull_request"]["conflicts"],
+        true
+    );
+
+    let mut draft = conflicting.clone();
+    draft.pull_request.as_mut().unwrap().draft = true;
+    assert_eq!(
+        row(&draft, None, None, Some(Path::new("/repo")), NOW)[5],
+        "#42 draft, conflicts, checks fail, approved"
+    );
+    assert_eq!(
+        card_json(&draft, None, None, Some("origin/main"), Detail::Sparse, NOW)["pull_request"]["conflicts"],
+        true
+    );
+
+    // Clean or unknown open pull requests omit conflicts in sparse JSON;
+    // complete JSON reports false when clean and null while unknown.
+    for (mergeable, complete_expected) in [(Some(true), json!(false)), (None, Value::Null)] {
+        let mut clean = item();
+        clean.pull_request.as_mut().unwrap().mergeable = mergeable;
+        assert_eq!(
+            row(&clean, None, None, Some(Path::new("/repo")), NOW)[5],
+            "#42 open, checks fail, approved"
+        );
+        assert_eq!(
+            card_json(&clean, None, None, Some("origin/main"), Detail::Sparse, NOW)["pull_request"]
+                .get("conflicts"),
+            None
+        );
+        assert_eq!(
+            card_json(
+                &clean,
+                None,
+                None,
+                Some("origin/main"),
+                Detail::Complete,
+                NOW
+            )["pull_request"]["conflicts"],
+            complete_expected
+        );
+    }
+
+    // Closed or merged pull requests never report active merge conflicts.
+    for (state, label) in [
+        (PullRequestState::Closed, "closed"),
+        (PullRequestState::Merged, "merged"),
+    ] {
+        let mut finished = conflicting.clone();
+        finished.pull_request.as_mut().unwrap().state = state;
+        assert_eq!(
+            row(&finished, None, None, Some(Path::new("/repo")), NOW)[5],
+            format!("#42 {label}, checks fail, approved")
+        );
+        assert_eq!(
+            card_json(
+                &finished,
+                None,
+                None,
+                Some("origin/main"),
+                Detail::Sparse,
+                NOW
+            )["pull_request"]
+                .get("conflicts"),
+            None
+        );
+        assert_eq!(
+            card_json(
+                &finished,
+                None,
+                None,
+                Some("origin/main"),
+                Detail::Complete,
+                NOW
+            )["pull_request"]["conflicts"],
+            false
+        );
+    }
+}
+
+#[test]
 fn a_cards_sessions_are_counted_busiest_first() {
     use cagents::agent::ActivityState::{
         Background, Idle, LeftRunning, Scheduled, Unknown, Waiting, Working,
@@ -1372,6 +1478,7 @@ fn many_snapshots_list_in_a_bounded_page() {
         snapshots.clone(),
         None,
         "cagents work snapshots --project notes",
+        super::super::budget::LINE_WIDTH,
         1_800_000_000_000,
     );
     let lines: Vec<&str> = output.human.lines().collect();
@@ -1392,7 +1499,13 @@ fn many_snapshots_list_in_a_bounded_page() {
     assert_eq!(output.data["snapshots"][59]["refname"], "stash@{59}");
     assert!(output.data.get("omitted").is_none());
 
-    let output = snapshots_output(snapshots, Some(5), "cagents work snapshots", 0);
+    let output = snapshots_output(
+        snapshots,
+        Some(5),
+        "cagents work snapshots",
+        super::super::budget::LINE_WIDTH,
+        0,
+    );
     assert_eq!(output.data["snapshots"].as_array().unwrap().len(), 5);
     assert_eq!(output.data["snapshots"][0]["refname"], "stash@{0}");
     assert_eq!(output.data["omitted"], 55);

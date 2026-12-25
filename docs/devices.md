@@ -237,6 +237,14 @@ one while it runs. A session beyond that limit is refused by the connection
 and SSH connects it on its own, as before; raise `MaxSessions` on the device
 to share more.
 
+A session outlasts an update of the device. Its background service is replaced
+behind it, and what the window opens next reaches the new one. The device's end
+of the session then becomes the installed cagents too, with its connections
+open. It stays the version it was while the installed one can't take a session
+over, as 0.2.19 and older can't, and works with either. Such an older end starts
+no background service: where none runs, it has the window connect again, which
+starts the installed one.
+
 This covers the connection to the device itself. With `ProxyJump`, SSH
 connects to the jump host in a process of its own, by your configuration for
 that host, and cagents' options don't reach it: with `ControlMaster auto`
@@ -584,10 +592,14 @@ computer's own sessions do: in a chat as its next prompt, or in a
 terminal through its hook or `cagents inbox`. A chat sees each marked
 `sent from build-host`, and `cagents inbox` names the device before the
 sender's title. The session answers with `cagents reply`, as it would
-anything else, and its reply goes to the device at once. `cagents reply
---wait` waits for the answer as it does between sessions here, and an agent on
-the device can wait for this session's answer while this computer is
-connected. A reply whose answer was lost on the way is sent again, and the
+anything else, and its reply goes to the device at once. `cagents reply --wait` waits for the answer as it does between sessions here,
+and an agent on the device can wait for this session's answer while this
+computer is connected. If the link to the device drops or goes silent during a
+wait (`agent wait`, `terminal wait`, `reply --wait`, `command run --wait`), the
+command retries reconnecting until `--timeout` and re-reads the real state if
+the device answers again; if the device stays unreachable at `--timeout`, it
+fails with a connection error (exit **1**) rather than a stale exit-**3**
+timeout. A reply whose answer was lost on the way is sent again, and the
 device keeps it once. When the device cannot be reached, the reply fails with
 the reason; send it again once the device is back.
 

@@ -116,7 +116,9 @@ mod workspace_snapshot_tests;
 mod worktree_repair;
 pub(in crate::host) use worktree_repair::strip_checkout;
 
-const SCHEMA_VERSION: u32 = 72;
+/// The number this version leaves a store at: the oldest schema that may use it.
+/// Added tables [don't raise it](schema).
+const SCHEMA_VERSION: u32 = 73;
 #[cfg(test)]
 const COMMAND_RUNTIME_TABLES: &[&str] = &[
     "command_project_defaults",
@@ -155,6 +157,9 @@ const STEWARD_QUEUE_RETIRED_SCHEMA: u32 = 67;
 const STEWARD_QUEUE_SCHEMA: u32 = 71;
 /// An agent keeps its sandbox setting, and whether an agent started it.
 const AGENT_SANDBOX_SCHEMA: u32 = 72;
+/// A release leaves the tables it doesn't know as they are, so that a later one
+/// can add its own and still be followed by this one.
+const ADDITIONS_SCHEMA: u32 = 73;
 pub(in crate::host) use execution::live_agent_source;
 pub(in crate::host) use execution::sandbox::{Led, Sandbox, started_by_person};
 
@@ -357,6 +362,7 @@ pub(super) enum ChatSourceEdit<'a> {
 pub(crate) struct Registry {
     db: Connection,
     path: PathBuf,
+    validated_schema_cookie: schema::CookieCache,
     reserved_terminal_ids: std::collections::VecDeque<crate::model::TerminalId>,
     provisional_channels: HashMap<ChannelId, Weak<AtomicBool>>,
     /// The agent concurrency limit, shared by every connection opened from
@@ -373,6 +379,85 @@ pub(crate) struct Registry {
     /// Whether the daemon is closing its providers to exit, which is why a
     /// turn cancelled from then on ended.
     stopping: bool,
+}
+
+/// A read-only WAL snapshot verified to hold the current published schema.
+pub(in crate::host) struct ReadonlySnapshot<'a> {
+    db: &'a Connection,
+}
+
+impl ReadonlySnapshot<'_> {
+    pub(in crate::host) fn projects(&self) -> Result<Vec<ModelProject>, String> {
+        project_rows(self.db)
+    }
+
+    pub(in crate::host) fn conversations_ran(&self) -> Result<Vec<usage::Ran>, String> {
+        usage::conversations_ran(self.db)
+    }
+
+    pub(in crate::host) fn names_directory(&self, directories: &[&Path]) -> Result<bool, String> {
+        views::names_directory(self.db, directories)
+    }
+}
+
+/// A read-only handle to the workspace registry that validates the current
+/// published schema without taking a writer lock or writing WAL frames.
+pub(in crate::host) struct ReadonlyRegistry {
+    db: Connection,
+    validated_schema_cookie: schema::CookieCache,
+}
+
+impl ReadonlyRegistry {
+    pub(in crate::host) fn open(path: &Path) -> Result<Self, String> {
+        let db = schema::open_readonly(path)?;
+        let registry = Self {
+            db,
+            validated_schema_cookie: schema::CookieCache::new(None),
+        };
+        schema::require_current_with_cache(&registry.db, &registry.validated_schema_cookie)?;
+        Ok(registry)
+    }
+
+    pub(in crate::host) fn read_snapshot<T>(
+        path: &Path,
+        read: impl FnOnce(&ReadonlySnapshot<'_>) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let db = schema::open_readonly(path)?;
+        let tx = db
+            .unchecked_transaction()
+            .map_err(|error| error.to_string())?;
+        schema::validate_current(&tx)?;
+        let value = read(&ReadonlySnapshot { db: &tx })?;
+        tx.commit().map_err(|error| error.to_string())?;
+        Ok(value)
+    }
+
+    fn in_snapshot<T>(
+        &self,
+        read: impl FnOnce(&ReadonlySnapshot<'_>) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let tx = self
+            .db
+            .unchecked_transaction()
+            .map_err(|error| error.to_string())?;
+        schema::require_current_with_cache(&tx, &self.validated_schema_cookie)?;
+        let value = read(&ReadonlySnapshot { db: &tx })?;
+        tx.commit().map_err(|error| error.to_string())?;
+        Ok(value)
+    }
+
+    pub(in crate::host) fn saved_session_inventory_sequence(&self) -> Result<u64, String> {
+        self.in_snapshot(|snapshot| floor::saved_session_inventory_sequence(snapshot.db))
+    }
+
+    pub(in crate::host) fn saved_session_inventory(
+        &self,
+    ) -> Result<BTreeSet<crate::model::TerminalId>, String> {
+        let mut referenced =
+            self.in_snapshot(|snapshot| floor::session_inventory_from_db(snapshot.db, false))?;
+        floor::append_window_database_sessions(&mut referenced, false)?;
+        Ok(referenced)
+    }
 }
 
 /// An edit's precondition refusal survives the transaction boundary, while
@@ -459,12 +544,31 @@ impl Registry {
         &mut self,
         write: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<T, String>,
     ) -> Result<T, String> {
+        self.commit_without_sync_with(false, write)
+    }
+
+    fn commit_current_without_sync<T>(
+        &mut self,
+        write: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<T, String>,
+    ) -> Result<T, String> {
+        self.commit_without_sync_with(true, write)
+    }
+
+    fn commit_without_sync_with<T>(
+        &mut self,
+        check_schema: bool,
+        write: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<T, String>,
+    ) -> Result<T, String> {
         let mut db = PragmaOverride::set(&mut self.db, "synchronous", "NORMAL")
             .map_err(|error| error.to_string())?;
+        let validated_schema_cookie = &self.validated_schema_cookie;
         let committed = (|| {
             let tx = db
                 .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
                 .map_err(|error| error.to_string())?;
+            if check_schema {
+                schema::require_current_with_cache(&tx, validated_schema_cookie)?;
+            }
             let result = write(&tx)?;
             tx.commit().map_err(|error| error.to_string())?;
             Ok(result)
@@ -515,20 +619,21 @@ impl Registry {
 
     /// Opens or creates the registry at `path`.
     pub(crate) fn at(path: &Path) -> Result<Self, String> {
-        let db = schema::open(path)?;
+        let (db, cookie) = schema::open(path)?;
         execution_deltas::install(&db)?;
         automation_changes::watch(&db, AutomationsChanged::for_database(path))?;
         // Opening admits the schema in a write transaction. The daemon opens
         // its connections before it locks the host; watch what follows.
         #[cfg(debug_assertions)]
         crate::host::lock::write_order::watch(&db);
-        Ok(Self::with_connection(path, db))
+        Ok(Self::with_connection(path, db, Some(cookie)))
     }
 
-    fn with_connection(path: &Path, db: Connection) -> Self {
+    fn with_connection(path: &Path, db: Connection, validated_schema_cookie: Option<i64>) -> Self {
         Self {
             db,
             path: path.to_owned(),
+            validated_schema_cookie: schema::CookieCache::new(validated_schema_cookie),
             reserved_terminal_ids: Default::default(),
             stopping: false,
             provisional_channels: Default::default(),
@@ -558,7 +663,7 @@ impl Registry {
         path: &Path,
         read: impl FnOnce(&Self) -> Result<T, String>,
     ) -> Result<T, String> {
-        let registry = Self::with_connection(path, schema::open_readonly(path)?);
+        let registry = Self::with_connection(path, schema::open_readonly(path)?, None);
         registry
             .db
             .busy_timeout(Duration::from_millis(250))
@@ -601,6 +706,16 @@ impl Registry {
     /// [`schema::stored_version`].
     pub(crate) fn stored_schema() -> Result<Option<u32>, String> {
         schema::stored_version(&Self::installed_path()?)
+    }
+
+    /// The schema of this installation's store, if only a newer release can use
+    /// it.
+    pub(crate) fn newer_schema() -> Result<Option<u32>, String> {
+        Self::newer_schema_at(&Self::installed_path()?)
+    }
+
+    fn newer_schema_at(path: &Path) -> Result<Option<u32>, String> {
+        Ok(schema::stored_version(path)?.filter(|&stored| stored > SCHEMA_VERSION))
     }
 
     /// Converts this installation's store back to schema `target`; see
@@ -1221,7 +1336,7 @@ impl Registry {
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(|error| error.to_string())?;
         if check_schema {
-            schema::require_current(&transaction)?;
+            schema::require_current_with_cache(&transaction, &self.validated_schema_cookie)?;
         }
         let seen = match edit {
             ModelEdit::ChangeView { operation, .. } => {
@@ -2374,6 +2489,11 @@ fn migrate_through(
     if version < AGENT_SANDBOX_SCHEMA && target >= AGENT_SANDBOX_SCHEMA {
         execution::sandbox::migrate(tx)?;
         schema::migration_checkpoint(AGENT_SANDBOX_SCHEMA)?;
+    }
+    // Changes nothing the store has. An earlier release refuses one with any
+    // table it doesn't know.
+    if version < ADDITIONS_SCHEMA && target >= ADDITIONS_SCHEMA {
+        schema::migration_checkpoint(ADDITIONS_SCHEMA)?;
     }
     Ok(())
 }

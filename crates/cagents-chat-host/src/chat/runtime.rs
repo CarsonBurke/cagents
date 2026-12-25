@@ -47,8 +47,8 @@ mod local_handle;
 mod process;
 pub(super) use execution::STDERR_KEPT;
 use process::{
-    ChildGuard, DetachedDecision, QueuedPromptWrite, QueuedWrite, REMAINING_OUTPUT_WAIT,
-    limit_to_buffered_pipe_bytes, next_newline, nonblocking, spawn_provider,
+    ChildGuard, DetachedDecision, FlushedCommand, QueuedPromptWrite, QueuedWrite,
+    REMAINING_OUTPUT_WAIT, limit_to_buffered_pipe_bytes, next_newline, nonblocking, spawn_provider,
 };
 mod projection;
 mod request_ids;
@@ -418,6 +418,9 @@ pub enum Rejection {
 const RUN_BUSY: &str = "The provider is no longer idle for the accepted run";
 const COURIER_BUSY: &str = "The conversation is no longer idle for courier delivery, or the person's queued message goes first";
 const COURIER_NOT_STEERABLE: &str = "The conversation's turn no longer takes a message from another session, or what the person queued or must answer goes first";
+/// A helper has something of the input already: a daemon that stopped before
+/// it noted so gave it. [`Handle::already_taken`] says what.
+pub const ALREADY_TAKEN: &str = "The conversation already has part of this input";
 const COMPACT_UNSUPPORTED: &str = "This conversation does not support compaction";
 const COMPACTION_PENDING: &str = "A compaction request is still waiting for the provider";
 

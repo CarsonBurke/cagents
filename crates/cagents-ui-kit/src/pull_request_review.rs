@@ -677,6 +677,8 @@ impl ListedPullRequest {
         confirmed_at: u64,
     ) {
         let pr = Arc::make_mut(&mut self.pull_request);
+        let same_phase =
+            (pr.state.0 == "OPEN") == matches!(state, crate::work::PullRequestState::Open);
         pr.title = title.to_owned();
         pr.state = crate::github::RemoteValue(match state {
             crate::work::PullRequestState::Open => "OPEN".to_owned(),
@@ -688,6 +690,11 @@ impl ListedPullRequest {
         pr.updated_at = updated_at.to_owned();
         if !keep_checks {
             pr.status_check_rollup = None;
+            pr.mergeable = None;
+            pr.merge_state_status = None;
+        }
+        if !same_phase {
+            pr.review_decision = None;
         }
         self.updated_at = parsed_updated;
         self.confirmed_at = confirmed_at;
@@ -696,12 +703,14 @@ impl ListedPullRequest {
     fn lapses_at(&self, now: u64) -> Option<u64> {
         let state = WorktreePullRequestState::from_github(&self.pull_request)?;
         let state_until = state.holds_until(Some(self.confirmed_at));
-        let checks_until = (matches!(
+        let evidence_until = (matches!(
             state,
             WorktreePullRequestState::Open | WorktreePullRequestState::Draft
-        ) && CheckStatus::of(&self.pull_request) != CheckStatus::Unknown)
-            .then(|| state.holds_until(Some(self.read_at)));
-        [Some(state_until), checks_until]
+        ) && (CheckStatus::of(&self.pull_request) != CheckStatus::Unknown
+            || self.pull_request.work_review().is_some()
+            || pull_request_has_conflicts(&self.pull_request)))
+        .then(|| state.holds_until(Some(self.read_at)));
+        [Some(state_until), evidence_until]
             .into_iter()
             .flatten()
             .filter(|&at| at > now && at != u64::MAX)
@@ -1143,7 +1152,7 @@ impl State {
         {
             return;
         }
-        let restores = !self.discussion.has_local_work();
+        let restores = self.discussion.can_restore_drafts();
         self.restore_drafts(snapshot.drafts.clone(), snapshot.drafts_version.clone());
         if restores {
             self.claim_drafts(&snapshot.viewer);
@@ -1197,6 +1206,13 @@ impl State {
         review.drafts = self.local_drafts();
         review.drafts_basis = self.draft_cache_basis();
         Some(review)
+    }
+
+    /// Whether enough of the review is loaded to write a cache snapshot.
+    fn has_cache_snapshot(&self) -> bool {
+        self.target.is_some()
+            && self.range.is_some()
+            && (self.context.is_some() || self.cached_viewer.is_some())
     }
 
     fn snapshot_without_drafts(&self) -> Option<cache::Snapshot> {
@@ -1267,15 +1283,29 @@ impl State {
         if self.discussion.has_receipt() || !(self.cache_dirty || self.drafts_dirty) {
             return ActionTask::none();
         }
-        let review_changed = std::mem::take(&mut self.cache_dirty);
-        self.drafts_dirty = false;
-        let saved = self.saved_review.take().filter(|_| !review_changed);
-        let (Some(store), Some(review)) = (
-            self.cache.clone(),
-            saved.or_else(|| self.snapshot_without_drafts().map(Arc::new)),
-        ) else {
+        let Some(store) = self.cache.clone() else {
+            self.cache_dirty = false;
+            self.drafts_dirty = false;
+            self.saved_review = None;
             return ActionTask::none();
         };
+        let review = self
+            .saved_review
+            .as_ref()
+            .filter(|_| !self.cache_dirty)
+            .cloned()
+            .or_else(|| self.snapshot_without_drafts().map(Arc::new));
+        let Some(review) = review else {
+            // Keep dirty flags until `Cached` or `Loaded` supplies the range
+            // and viewer needed to build a cache snapshot.
+            if !self.waits_for_draft() {
+                self.drop_unsaved_notice();
+            }
+            return ActionTask::none();
+        };
+        self.cache_dirty = false;
+        self.drafts_dirty = false;
+        self.saved_review = None;
         let write_order = cache::WriteOrder::capture();
         self.forget_discarded_draft();
         if let Some(version) = self.saves.withdraw().and_then(|save| save.drafts_version) {
@@ -2141,6 +2171,9 @@ impl State {
                 // The button leaves with what it answered.
                 self.effects
                     .push(Effect::ReturnKeyboard(self.open_composer()));
+                if !self.has_cache_snapshot() {
+                    return self.refresh();
+                }
                 ActionTask::none()
             }
             Action::BrowserFenced { generation, action } => {
@@ -2375,6 +2408,7 @@ impl State {
                         }
                         if self.load == LoadState::Loading {
                             self.load = LoadState::Failed(message);
+                            self.settle_unloaded_draft_notice();
                         } else {
                             self.read_error = Some(message);
                         }
@@ -2543,6 +2577,7 @@ impl State {
                 };
                 if self.files[index].sync == ViewedSync::Unknown {
                     self.notice = Some("Viewed state is still loading. Wait for the remaining files, then try again.".into());
+                    self.pages.error = None;
                     self.pages.hydrate_all = true;
                     return ActionTask::none();
                 }
@@ -3034,6 +3069,7 @@ impl State {
         }) {
             self.discussion = self.parked_discussions.swap_remove(index).1;
             self.discussion.restyle(self.syntax_theme);
+            self.cache_dirty |= self.discussion.has_unwritten_drafts();
         }
         self.target = Some(target);
         self.last_opened = Some(number);
@@ -3199,6 +3235,7 @@ impl State {
                 self.discussion_unread(TIMED_OUT);
                 if self.load == LoadState::Loading {
                     self.load = LoadState::Failed(TIMED_OUT.into());
+                    self.settle_unloaded_draft_notice();
                 } else {
                     self.read_error = Some(TIMED_OUT.into());
                 }
@@ -3341,6 +3378,7 @@ impl State {
         self.discussion.loading = false;
         self.viewed_after_load.clear();
         self.pages.loading = false;
+        self.pages.revalidating = None;
         let generation = self.generation;
         let load = self.load_generation;
         let cancellation = self.cancellation.clone();
@@ -3384,16 +3422,7 @@ impl State {
             self.clear_answered_notice();
         }
         self.read_error = None;
-        let entries_changed = self
-            .files
-            .iter()
-            .map(|f| &f.entry)
-            .ne(loaded.entries.iter());
-        let previous: HashMap<RepoPath, (bool, ViewedSync)> = self
-            .files
-            .drain(..)
-            .map(|file| (file.entry.path, (file.viewed, file.sync)))
-            .collect();
+        let previous_files = std::mem::take(&mut self.files);
         // The open file compares against the whole basis, which the base
         // moving under the pull request changes as surely as a new head.
         let basis_changed = self
@@ -3431,6 +3460,7 @@ impl State {
             // revision. Later marks keep showing until demanded, then only
             // their own page is reread.
             self.pages.loading = false;
+            self.pages.revalidating = None;
             self.pages.revalidate.clear();
             self.pages.error = None;
         }
@@ -3447,6 +3477,31 @@ impl State {
             self.comparisons = viewed::Comparisons::default();
         }
         self.files = join_files(&loaded.entries, &loaded.files);
+        if !revision_changed && loaded.next_file_cursor.is_some() && !self.pages.origin.is_empty() {
+            for file in &loaded.files.files {
+                if let Ok(path) = RepoPath::parse(&file.path) {
+                    self.pages.origin.remove(&path);
+                }
+            }
+            if !self.pages.origin.is_empty() {
+                let listed: BTreeSet<RepoPath> = self
+                    .files
+                    .iter()
+                    .map(|file| file.entry.path.clone())
+                    .collect();
+                for file in &previous_files {
+                    if !listed.contains(&file.entry.path)
+                        && self.pages.origin.contains_key(&file.entry.path)
+                    {
+                        self.files.push(ReviewFile {
+                            entry: file.entry.clone(),
+                            viewed: false,
+                            sync: ViewedSync::Unknown,
+                        });
+                    }
+                }
+            }
+        }
         self.keep_seen_of(&loaded.context.viewer);
         self.put_back_refused();
         self.read_marks(&loaded.files.files, &loaded.range);
@@ -3464,6 +3519,10 @@ impl State {
                 }
             }
         }
+        let previous: HashMap<&RepoPath, (bool, ViewedSync)> = previous_files
+            .iter()
+            .map(|file| (&file.entry.path, (file.viewed, file.sync)))
+            .collect();
         let mut verify_later_marks = false;
         for file in &mut self.files {
             if let Some(viewed) = self.viewed.wanted(&file.entry.path) {
@@ -3502,12 +3561,7 @@ impl State {
             self.pages.error = None;
             self.pages.hydrate_all = true;
         }
-        self.cache_dirty |= authority_changed
-            || entries_changed
-            || self
-                .files
-                .iter()
-                .any(|file| previous.get(&file.entry.path) != Some(&(file.viewed, file.sync)));
+        self.cache_dirty |= authority_changed || previous_files != self.files;
         self.files_truncated = loaded.files.truncated;
         self.rebuild_rows();
         self.clear_answered_mark();
@@ -3588,6 +3642,7 @@ impl State {
         if self.files[index].sync == ViewedSync::Unknown {
             self.pages.wanted = Some(self.files[index].entry.path.clone());
             self.pages.seek_unviewed = true;
+            self.pages.error = None;
         } else {
             select(self, self.files[index].entry.path.clone());
         }
@@ -4871,7 +4926,7 @@ impl State {
     }
 
     pub fn browser<'a>(&'a self, modal_open: bool) -> Element<'a, Action> {
-        if self.source.is_none() {
+        let Some(source) = &self.source else {
             let reason = design::caption(self.unavailable_reason.as_deref().unwrap_or(NO_SOURCE))
                 .wrapping(iced::widget::text::Wrapping::Word)
                 .into();
@@ -4886,12 +4941,11 @@ impl State {
             return widget::container(widget::column::with_children(children).spacing(space::S))
                 .padding(space::M)
                 .into();
-        }
-        let host_limited = self.source.as_ref().is_some_and(|source| {
-            self.api
-                .polling_rate_limit(&source.repository.authority())
-                .is_some()
-        });
+        };
+        let host_limited = self
+            .api
+            .polling_rate_limit(&source.repository.authority())
+            .is_some();
         let query = self.browser_query.trim().to_lowercase();
         let search = self.current_search();
         let mut browser_count = 0;
@@ -4950,7 +5004,7 @@ impl State {
                         Holds::at(self.browser_held_at, Some(row.read_at)),
                         request_holds,
                         self.requests.label(pull_request.number),
-                        self.last_opened == Some(pull_request.number),
+                        self.shows(&source.repository, pull_request.number),
                         modal_open,
                     ))
                     .height(design::PULL_REQUEST_BROWSER_ROW_HEIGHT)
@@ -4982,7 +5036,7 @@ impl State {
             let row: Element<'a, Action> = widget::container(request_row(
                 entry,
                 self.requests.label(entry.number),
-                self.last_opened == Some(entry.number),
+                self.shows(&source.repository, entry.number),
                 modal_open,
             ))
             .height(design::PULL_REQUEST_BROWSER_ROW_HEIGHT)
@@ -5035,16 +5089,14 @@ impl State {
             windowed,
             |offset, height| Action::BrowserViewport { offset, height },
         );
-        let mut find =
+        let find = crate::ui_controls::field::clearable(
             crate::ui_controls::field::search("Search title, #123, @author", &self.browser_query)
-                .on_input(Action::BrowserQuery);
-        if !modal_open && !self.browser_query.is_empty() {
-            find = find.trailing_icon(crate::ui_controls::field::clear(Action::BrowserQuery(
-                String::new(),
-            )));
-        }
+                .on_input(Action::BrowserQuery),
+            &self.browser_query,
+            (!modal_open).then(|| Action::BrowserQuery(String::new())),
+        );
         let controls = widget::column::with_children(vec![
-            find.into(),
+            find,
             crate::ui_controls::field::select(
                 &BrowserFilter::ALL,
                 Some(self.browser_filter as usize),
@@ -5319,14 +5371,26 @@ fn merge_browser_rows(
     }
 }
 
-/// One pull request in the browser: state glyph, title, and number, author
-/// and check status beneath.
+type FactTone = fn(&cosmic::Theme) -> iced::widget::text::Style;
+
+/// Whether GitHub reports merge conflicts on `pull_request` through either its
+/// mergeability or merge-state status.
+fn pull_request_has_conflicts(pull_request: &PullRequest) -> bool {
+    pull_request.merges_cleanly() == Some(false)
+        || pull_request
+            .merge_state_status
+            .as_ref()
+            .is_some_and(|status| status.0 == "DIRTY")
+}
+
+/// One pull request in the browser: state glyph, title, and number, author,
+/// review/conflict status and checks beneath.
 fn browser_row<'a>(
     pull_request: &'a PullRequest,
     state_holds: Holds,
     checks_holds: Holds,
     request_holds: Holds,
-    review_request: Option<&str>,
+    review_request: Option<&'a str>,
     selected: bool,
     modal_open: bool,
 ) -> Element<'a, Action> {
@@ -5339,10 +5403,17 @@ fn browser_row<'a>(
     let status = state
         .map(|state| state.label_in_sentence().to_owned())
         .or_else(|| last_state.map(|state| state_holds.lapsed_words_in_sentence(Some(state))));
-    let checks = if open && checks_holds.shows(WorktreePullRequestState::Open) {
+    let evidence_holds = open && checks_holds.shows(WorktreePullRequestState::Open);
+    let checks = if evidence_holds {
         CheckStatus::of(pull_request)
     } else {
         CheckStatus::Unknown
+    };
+    let conflicts = evidence_holds && pull_request_has_conflicts(pull_request);
+    let review = if evidence_holds {
+        pull_request.work_review()
+    } else {
+        None
     };
     let glyph = crate::ui_controls::pull_request_state_glyph(state, ROW_ICON_SIZE);
     let glyph = if state.is_none()
@@ -5352,33 +5423,53 @@ fn browser_row<'a>(
     } else {
         glyph
     };
-    let mut detail = vec![format!("#{}", pull_request.number)];
+    let mut facts: Vec<(Cow<'a, str>, Option<FactTone>)> =
+        vec![(Cow::Owned(format!("#{}", pull_request.number)), None)];
     if let Some(author) = &pull_request.author {
-        detail.push(author.login.clone());
+        facts.push((Cow::Borrowed(author.login.as_str()), None));
     }
-    if open
-        && request_holds.shows(WorktreePullRequestState::Open)
-        && let Some(label) = review_request
+    if state == Some(WorktreePullRequestState::Draft) {
+        facts.push((Cow::Borrowed("Draft"), None));
+    }
+    if conflicts {
+        facts.push((Cow::Borrowed("Conflicts"), Some(design::destructive_text)));
+    }
+    let requested = if open && request_holds.shows(WorktreePullRequestState::Open) {
+        review_request
+    } else {
+        None
+    };
+    if let Some(label) = requested {
+        facts.push((Cow::Borrowed(label), Some(design::warning_text)));
+    }
+    if let Some(review) = review
+        && (requested.is_none() || review != crate::work::Review::Required)
     {
-        detail.push(label.into());
+        let tone: FactTone = match review {
+            crate::work::Review::Approved => design::success_text,
+            crate::work::Review::ChangesRequested => design::destructive_text,
+            crate::work::Review::Required => design::warning_text,
+        };
+        facts.push((
+            Cow::Borrowed(crate::ui_controls::review_label(review)),
+            Some(tone),
+        ));
     }
-    // The checks keep their tone on their words, now the glyph has the state.
-    let checks: Option<(
-        &'static str,
-        fn(&cosmic::Theme) -> iced::widget::text::Style,
-    )> = match checks {
-        CheckStatus::Passing => Some(("Checks passing", design::success_text)),
-        CheckStatus::Pending => Some(("Checks pending", design::muted_text)),
-        CheckStatus::Failing => Some(("Checks failing", design::destructive_text)),
+    let checks: Option<(&'static str, Option<FactTone>)> = match checks {
+        CheckStatus::Passing => Some(("Checks passing", Some(design::success_text))),
+        CheckStatus::Pending => Some(("Checks pending", None)),
+        CheckStatus::Failing => Some(("Checks failing", Some(design::destructive_text))),
         CheckStatus::Unknown => None,
     };
+    if let Some((label, tone)) = checks {
+        facts.push((Cow::Borrowed(label), tone));
+    }
     BrowserRow {
         number: pull_request.number,
         title: &pull_request.title,
         glyph,
         status,
-        detail,
-        checks,
+        facts,
         selected,
     }
     .view((!modal_open).then_some(Action::Select(pull_request.number)))
@@ -5388,7 +5479,7 @@ fn browser_row<'a>(
 /// loaded, which says what the request's own read does: not its checks.
 fn request_row<'a>(
     entry: &'a crate::github::review_requests::Entry,
-    review_request: Option<&str>,
+    review_request: Option<&'a str>,
     selected: bool,
     modal_open: bool,
 ) -> Element<'a, Action> {
@@ -5398,16 +5489,23 @@ fn request_row<'a>(
     } else {
         WorktreePullRequestState::Open
     };
-    let mut detail = vec![format!("#{}", entry.number)];
-    detail.extend(entry.author.as_ref().map(|author| author.login.clone()));
-    detail.extend(review_request.map(str::to_owned));
+    let mut facts: Vec<(Cow<'a, str>, Option<FactTone>)> =
+        vec![(Cow::Owned(format!("#{}", entry.number)), None)];
+    if let Some(author) = &entry.author {
+        facts.push((Cow::Borrowed(author.login.as_str()), None));
+    }
+    if entry.is_draft {
+        facts.push((Cow::Borrowed("Draft"), None));
+    }
+    if let Some(label) = review_request {
+        facts.push((Cow::Borrowed(label), Some(design::warning_text)));
+    }
     BrowserRow {
         number: entry.number,
         title: &entry.title,
         glyph: crate::ui_controls::pull_request_state_glyph(Some(state), ROW_ICON_SIZE),
         status: Some(state.label_in_sentence().to_owned()),
-        detail,
-        checks: None,
+        facts,
         selected,
     }
     .view((!modal_open).then_some(Action::OpenNumber(entry.number)))
@@ -5420,11 +5518,7 @@ struct BrowserRow<'a> {
     glyph: Element<'a, Action>,
     /// Its state in words, for its name.
     status: Option<String>,
-    detail: Vec<String>,
-    checks: Option<(
-        &'static str,
-        fn(&cosmic::Theme) -> iced::widget::text::Style,
-    )>,
+    facts: Vec<(Cow<'a, str>, Option<FactTone>)>,
     selected: bool,
 }
 
@@ -5435,18 +5529,27 @@ impl<'a> BrowserRow<'a> {
             title,
             glyph,
             status,
-            detail,
-            checks,
+            facts,
             selected,
         } = self;
-        let mut facts = vec![crate::ui_controls::FadeText::caption(detail.join(" · ")).into()];
-        if let Some((label, tone)) = checks {
-            facts.push(
-                crate::ui_controls::FadeText::caption(format!(" · {label}"))
-                    .class(cosmic::theme::Text::Custom(tone))
-                    .width(Length::Fill)
-                    .into(),
-            );
+        let mut line = String::new();
+        let mut tints = Vec::new();
+        for (label, tone) in facts {
+            if label.is_empty() {
+                continue;
+            }
+            if !line.is_empty() {
+                line.push_str(" · ");
+            }
+            let start = line.len();
+            line.push_str(&label);
+            if let Some(tone) = tone {
+                tints.push((start..line.len(), cosmic::theme::Text::Custom(tone)));
+            }
+        }
+        let mut caption = crate::ui_controls::FadeText::caption(line).width(Length::Fill);
+        for (range, class) in tints {
+            caption = caption.tint(range, class);
         }
         let content = widget::row::with_children(vec![
             widget::container(glyph)
@@ -5456,7 +5559,7 @@ impl<'a> BrowserRow<'a> {
                 crate::ui_controls::fade_text(title)
                     .width(Length::Fill)
                     .into(),
-                widget::row::with_children(facts).into(),
+                caption.into(),
             ])
             .width(Length::Fill)
             .into(),

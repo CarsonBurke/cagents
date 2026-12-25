@@ -614,9 +614,12 @@ impl Cagents {
             } => {
                 // It is what the user asked for last.
                 self.pull_request_inspector.unread_review = None;
-                match self.reviewable_project(&repository) {
-                    Some(project) => self.review_pull_request(project, number, changes),
-                    None => self.open_clicked_link(url),
+                if self.clicked_link_gesture().is_none()
+                    && let Some(project) = self.reviewable_project(&repository)
+                {
+                    self.review_pull_request(project, number, changes)
+                } else {
+                    self.open_clicked_link(url)
                 }
             }
         }
@@ -624,7 +627,7 @@ impl Cagents {
 
     /// The open project whose review pane opens `repository`'s pull requests,
     /// open or not, when the settings send them there and gh can read them.
-    fn reviewable_project(&self, repository: &GitHubRepoKey) -> Option<ProjectId> {
+    pub(super) fn reviewable_project(&self, repository: &GitHubRepoKey) -> Option<ProjectId> {
         if self.settings.pull_request_open_target != PullRequestOpenTarget::Review {
             return None;
         }
@@ -634,8 +637,10 @@ impl Cagents {
             .iter()
             .map(|project| project.id)
             .find(|project| {
-                load.read_repository(*project)
-                    .is_some_and(|own| own.same_repository(repository))
+                !self.project_elsewhere(*project)
+                    && load
+                        .read_repository(*project)
+                        .is_some_and(|own| own.same_repository(repository))
                     && !load.github_availability.get(project).is_some_and(|github| {
                         // A host gh isn't signed in to counts as not
                         // associated, whatever the remotes name. One gh
@@ -1215,15 +1220,23 @@ impl Cagents {
     pub(super) fn inspector_panel_pin(&self) -> Option<PathBuf> {
         // Another device's work isn't this computer's checkout, and while
         // another device's channel is open the panel shows none.
-        if self
-            .durable
-            .active_channel
-            .is_some_and(|channel| self.channel_elsewhere(channel))
+        if !self.slots_shown()
+            && self
+                .durable
+                .active_channel
+                .is_some_and(|channel| self.channel_elsewhere(channel))
         {
             return None;
         }
+        let slot_channel_elsewhere = |card: CardId| {
+            self.slots_shown()
+                && channels_holding(&self.durable.channels, card)
+                    .next()
+                    .is_some_and(|channel| self.channel_elsewhere(channel.id))
+        };
         if let Some(focused) = self.workspace.focused()
             && !self.card_elsewhere(focused)
+            && !slot_channel_elsewhere(focused)
             && matches!(
                 self.card_state(focused).map(|card| &card.kind),
                 Some(CardKind::Repository(_))
@@ -1238,7 +1251,7 @@ impl Cagents {
             return Some(directory.to_path_buf());
         }
         let owner = self.pane_inspectors.source_control()?;
-        if self.card_elsewhere(owner) {
+        if self.card_elsewhere(owner) || slot_channel_elsewhere(owner) {
             return None;
         }
         let editor = matches!(

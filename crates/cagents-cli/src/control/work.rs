@@ -723,6 +723,10 @@ fn remove(
     context: &ServiceRequestContext,
 ) -> Result<CommandOutput, AppError> {
     let mut daemon = Daemon::connect_to_remove(&arguments, context)?;
+    let named = arguments
+        .project
+        .as_ref()
+        .map(|project| project.display().to_string());
     let scope = daemon.scope(arguments.project)?;
     let item = item_argument(arguments.item.expect("clap requires one without --landed"));
     let request = Request::RemovalPlan {
@@ -792,7 +796,9 @@ fn remove(
         delete_branch: arguments.delete_branch,
     }));
     let Response::Removed(removed) =
-        Daemon::connect(context, true)?.send_with(request, REMOVE_TIMEOUT, unanswered)?
+        Daemon::connect(context, true)?.send_with(request, REMOVE_TIMEOUT, |error| {
+            unanswered(error, named.as_deref())
+        })?
     else {
         return Err(AppError::new("work", "Unexpected Work board response"));
     };
@@ -803,15 +809,23 @@ fn remove(
     })
 }
 
+/// `--project` as a hint appends it to a command: `=` before a value starting
+/// with `-` so clap does not read a flag, shell-quoted when needed.
+fn format_project(value: &str) -> String {
+    let separator = if value.starts_with('-') { '=' } else { ' ' };
+    format!(" --project{separator}{}", super::format::shell_word(value))
+}
+
 /// A removal's failed request. Without an answer it may still be running.
-fn unanswered(error: ControlError) -> AppError {
+fn unanswered(error: ControlError, project: Option<&str>) -> AppError {
     match error {
         error if error.may_have_been_carried_out() => {
             let program = super::format::program();
+            let project = project.map(format_project).unwrap_or_default();
             AppError::new(
                 "work_removal_unanswered",
                 format!(
-                    "{error}. The removal may still finish. Check `{program} work list` and look for saved changes in `{program} work snapshots`."
+                    "{error}. The removal may still finish. Check `{program} work list{project}` and look for saved changes in `{program} work snapshots{project}`."
                 ),
             )
         }
@@ -827,8 +841,7 @@ fn snapshots(
     let mut daemon = Daemon::connect(context, false)?;
     let mut again = format!("{} work snapshots", super::format::program());
     if let Some(project) = &project {
-        again.push_str(" --project ");
-        again.push_str(&super::format::shell_word(&project.display().to_string()));
+        again.push_str(&format_project(&project.display().to_string()));
     }
     let request = Request::Snapshots {
         scope: daemon.scope(project)?,
@@ -840,6 +853,7 @@ fn snapshots(
         snapshots,
         limit,
         &again,
+        super::budget::line_width(),
         cagents::chat::now_ms().unwrap_or_default(),
     ))
 }
@@ -851,11 +865,12 @@ fn snapshots_output(
     snapshots: Vec<SavedSnapshot>,
     limit: Option<usize>,
     again: &str,
+    width: usize,
     now_ms: u64,
 ) -> CommandOutput {
     let shown = super::budget::rows(limit).min(snapshots.len());
     let omitted = snapshots.len() - shown;
-    let mut human = snapshots_human(&snapshots[..shown], super::budget::line_width(), now_ms);
+    let mut human = snapshots_human(&snapshots[..shown], width, now_ms);
     if let Some(ending) = super::budget::ending(omitted, ["snapshot", "snapshots"], again) {
         human.push('\n');
         human.push_str(&ending);
@@ -1303,9 +1318,10 @@ fn unpushed(
 /// its worktree's path when the branch is another card's or there is none,
 /// and then `branch` names the branch it has. `base` appears only where it
 /// is not the project's. Its pull request carries its number, title, state
-/// unless open, check outcome and review, `unpushed` when the local head is
-/// not in it and, while it is open, `unpulled` when it has commits the
-/// local head lacks; neither is said while Git has not answered. Its
+/// unless open, `conflicts` when open with merge conflicts, check outcome
+/// and review, `unpushed` when the local head is not in it and, while it is
+/// open, `unpulled` when it has commits the local head lacks; neither is
+/// said while Git has not answered. Its
 /// `holder` is the session that last opened the pull request, pushed to its
 /// branch or edited files there, wherever it works; `sent_back` says what became
 /// of the pull request's problems, as the text listing does, and whether they
@@ -1338,6 +1354,10 @@ fn card_json(
                 pull.state == PullRequestState::Open,
             )
             .put("draft", pull.draft)
+            .put(
+                "conflicts",
+                pull_request_conflicts(pull.state, pull.mergeable),
+            )
             .put("checks", pull.checks.and_then(|checks| checks.outcome()))
             .put("review", pull.review)
             .put("unpushed", unpushed(pull, item.head_comparison))
@@ -1616,10 +1636,6 @@ fn board_human(board: &Board, listing: &Listing<'_>, now_ms: u64) -> String {
             None => format!("(project {name})"),
         });
     }
-    let format_project = |value: &str| {
-        let separator = if value.starts_with('-') { '=' } else { ' ' };
-        format!(" --project{separator}{}", super::format::shell_word(value))
-    };
     let program = listing.program;
     let projects = match (listing.project, listing.all) {
         (Some(project), _) => format_project(project),
@@ -1723,13 +1739,25 @@ fn board_human(board: &Board, listing: &Listing<'_>, now_ms: u64) -> String {
     human
 }
 
-/// How a pull request stands: "open, checks pass, review required".
+/// Whether a pull request has merge conflicts with its base branch:
+/// `Some(true)` / `Some(false)` when open and GitHub has answered, `None`
+/// while open and unknown, and `Some(false)` once closed or merged.
+fn pull_request_conflicts(state: PullRequestState, mergeable: Option<bool>) -> Option<bool> {
+    match state {
+        PullRequestState::Open => mergeable.map(|clean| !clean),
+        PullRequestState::Closed | PullRequestState::Merged => Some(false),
+    }
+}
+
+/// How a pull request stands: "open, conflicts, checks pass, review required".
 fn pull_request_standing(
     state: PullRequestState,
     draft: bool,
+    mergeable: Option<bool>,
     checks: Option<CheckOutcome>,
     review: Option<Review>,
 ) -> String {
+    let conflicts = (pull_request_conflicts(state, mergeable) == Some(true)).then_some("conflicts");
     let state = match (state, draft) {
         (PullRequestState::Open, true) => "draft",
         (PullRequestState::Open, false) => "open",
@@ -1750,6 +1778,7 @@ fn pull_request_standing(
         Review::Required => "review required",
     });
     std::iter::once(state)
+        .chain(conflicts)
         .chain(checks)
         .chain(review)
         .collect::<Vec<_>>()
@@ -1798,6 +1827,7 @@ fn row(
             let mut standing = pull_request_standing(
                 pull_request.state,
                 pull_request.draft,
+                pull_request.mergeable,
                 pull_request.checks.and_then(|checks| checks.outcome()),
                 pull_request.review,
             );
