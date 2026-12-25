@@ -32,6 +32,9 @@ pub(super) struct Submissions {
     unanswered: Vec<Left>,
     /// How the last turns ended, oldest first.
     over: VecDeque<Over>,
+    /// Turns Codex named in an answer before their `turn/started` arrived,
+    /// each consumed once its turn starts or ends.
+    awaited_starts: VecDeque<String>,
     /// Whether Codex names the messages it records. Until it has named one, a
     /// message it named nowhere may still have been read.
     names: bool,
@@ -401,12 +404,29 @@ impl Submissions {
         self.queued.retain(|queued| queued.id != id);
     }
 
-    /// Whether a message waits for `turn`, which Codex says it started.
-    pub(super) fn start_awaited(&self, turn: &str) -> bool {
-        self.turn
-            .taken
+    /// Remembers a turn Codex named in its answer before `turn/started`.
+    pub(super) fn await_start(&mut self, turn: &str) {
+        if self.awaited_starts.iter().any(|awaited| awaited == turn) {
+            return;
+        }
+        if self.awaited_starts.len() == OVER_KEPT {
+            self.awaited_starts.pop_front();
+        }
+        self.awaited_starts.push_back(turn.to_owned());
+    }
+
+    /// Consumes a remembered start for `turn`, returning whether one was
+    /// awaited.
+    pub(super) fn take_awaited_start(&mut self, turn: &str) -> bool {
+        let Some(index) = self
+            .awaited_starts
             .iter()
-            .any(|sent| sent.starts && sent.turn.as_deref() == Some(turn))
+            .position(|awaited| awaited == turn)
+        else {
+            return false;
+        };
+        self.awaited_starts.remove(index);
+        true
     }
 
     /// Whether only a listing of the queue asked for from now on can say what
@@ -426,6 +446,7 @@ impl Submissions {
     }
 
     fn turn_ended(&mut self, over: Over) {
+        self.take_awaited_start(&over.turn);
         self.remember(&over);
         let mut turn = std::mem::take(&mut self.turn);
         // One that starts a turn still to come waits for that.
@@ -1172,6 +1193,69 @@ mod tests {
                 "answered at {answered}"
             );
             assert!(codex.turn().is_none());
+        }
+    }
+
+    /// An awaited turn still starts even if `named_turn` timed out or a later
+    /// prompt's answer overwrote `named_turn`.
+    #[test]
+    fn a_named_turn_still_starts_after_named_turn_expires_or_is_superseded() {
+        // Case 1: `named_turn` expired (e.g. after MODE_REPORT_WAIT) before `turn/started`.
+        let mut codex = working(true);
+        ended(&mut codex, "completed", json!([]));
+        let next = send(&mut codex, "next", PromptMode::Send);
+        turn_is(&mut codex, "turn/started", "turn-2", "inProgress");
+        starts(&mut codex, &next, "turn-3");
+        turn_is(&mut codex, "turn/completed", "turn-2", "completed");
+        codex.named_turn = None;
+        turn_is(&mut codex, "turn/started", "turn-3", "inProgress");
+        assert_eq!(codex.turn(), Some("turn-3"));
+        turn_is(&mut codex, "turn/completed", "turn-3", "completed");
+
+        // Case 2: a second `turn/start` ACK overwrote `named_turn` before `"turn-3"` began.
+        let mut codex = working(true);
+        ended(&mut codex, "completed", json!([]));
+        let first = send(&mut codex, "first", PromptMode::Send);
+        turn_is(&mut codex, "turn/started", "turn-2", "inProgress");
+        starts(&mut codex, &first, "turn-3");
+        turn_is(&mut codex, "turn/completed", "turn-2", "completed");
+        let second = send(&mut codex, "second", PromptMode::Send);
+        starts(&mut codex, &second, "turn-4");
+        turn_is(&mut codex, "turn/started", "turn-3", "inProgress");
+        assert_eq!(codex.turn(), Some("turn-3"));
+        turn_is(&mut codex, "turn/completed", "turn-3", "completed");
+        turn_is(&mut codex, "turn/started", "turn-4", "inProgress");
+        assert_eq!(codex.turn(), Some("turn-4"));
+    }
+
+    /// A duplicate `turn/started` after `systemError` or `notLoaded` is still
+    /// suppressed once the turn has already started.
+    #[test]
+    fn a_duplicate_turn_started_after_system_error_or_not_loaded_is_suppressed() {
+        for status_type in ["systemError", "notLoaded"] {
+            let mut codex = adapter();
+            let req = send(&mut codex, "hello", PromptMode::Send);
+            starts(&mut codex, &req, "turn-1");
+            turn_is(&mut codex, "turn/started", "turn-1", "inProgress");
+            assert_eq!(codex.turn(), Some("turn-1"));
+            codex
+                .receive(json!({
+                    "method": "thread/status/changed",
+                    "params": {"threadId": "thread-exact", "status": {"type": status_type}}
+                }))
+                .unwrap();
+            assert!(codex.turn().is_none(), "{status_type}");
+            let duplicate = codex
+                .receive(json!({
+                    "method": "turn/started",
+                    "params": {
+                        "threadId": "thread-exact",
+                        "turn": {"id": "turn-1", "status": "inProgress", "items": []}
+                    }
+                }))
+                .unwrap();
+            assert!(duplicate.suppress_current_notification, "{status_type}");
+            assert!(codex.turn().is_none(), "{status_type}");
         }
     }
 

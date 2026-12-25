@@ -1148,6 +1148,9 @@ impl Codex {
                             .as_ref()
                             .is_some_and(|early| early.terminal_observed);
                     self.named_turn = (!seen).then(|| (id.to_owned(), std::time::Instant::now()));
+                    if !seen {
+                        self.submissions.await_start(id);
+                    }
                     // Only this answer binds the held Stop to our submitted
                     // request. A shared connection can announce another
                     // client's start before the answer names our turn. The
@@ -1870,9 +1873,17 @@ impl Codex {
                 let named = self
                     .named_turn
                     .take_if(|(named, _)| named.as_str() == turn_id)
-                    .is_some()
-                    // While another turn is current it can't take over.
-                    && self.turn_boundary.current().is_none();
+                    .is_some();
+                // While another turn is current it can't take over.
+                let no_current = self.turn_boundary.current().is_none();
+                let awaited = if method == "turn/started" && no_current {
+                    self.submissions.take_awaited_start(turn_id)
+                } else {
+                    if method == "turn/completed" {
+                        self.submissions.take_awaited_start(turn_id);
+                    }
+                    false
+                };
                 if method == "turn/started" {
                     self.live_turns.insert(turn_id.to_owned());
                     self.idle_retirement.refresh_goal();
@@ -1880,10 +1891,8 @@ impl Codex {
                     // One that Codex named for a message can start only after
                     // another it began by itself; even if `named_turn` timed
                     // out or was superseded by another prompt, `submissions`
-                    // still remembers that this turn's start is awaited.
-                    let answered_before = named
-                        || (self.turn_boundary.current().is_none()
-                            && self.submissions.start_awaited(turn_id));
+                    // still remembers that this turn's start is awaited once.
+                    let answered_before = (named && no_current) || awaited;
                     if !answered_before
                         && ((self.recent_model_turns.iter().any(|id| id == turn_id)
                             && !same_model_turn)
