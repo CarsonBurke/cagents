@@ -44,25 +44,28 @@ impl Cagents {
             let secondary = self.sync_inspector_sources();
             return Task::batch([history, self.load_deferred_files(), secondary]);
         }
+        // What the worktree left behind is still owed, if it stays on screen.
+        let owed = self.refresh_ui.source_cancel.is_some()
+            || self.refresh_ui.source_missed
+            || self.refresh_ui.source_reload.owes_bound();
         self.cancel_source_read();
         self.reset_device_source_poll();
         self.cancel_branch_changes();
         self.history_ui.cancel();
         self.history_ui.next_page_request();
-        let previous_primary = self.sidebar_model.source_control.take();
-        let Some(key) = self.sidebar_state.active_worktree().cloned() else {
-            if let Some(previous) = previous_primary {
-                self.inspector_sources
-                    .store_demoted(previous.key.clone(), previous);
+        let key = self.sidebar_state.active_worktree().cloned();
+        if let Some(previous) = self.sidebar_model.source_control.take()
+            && key.as_ref() != Some(&previous.key)
+        {
+            let left = previous.key.clone();
+            self.inspector_sources.store_demoted(left.clone(), previous);
+            if let Some(entry) = self.inspector_sources.entries.get_mut(&left) {
+                entry.dirty |= owed;
             }
+        }
+        let Some(key) = key else {
             return self.sync_inspector_sources();
         };
-        if let Some(previous) = previous_primary
-            && previous.key != key
-        {
-            self.inspector_sources
-                .store_demoted(previous.key.clone(), previous);
-        }
         let primary_task =
             if let Some((mut promoted, needs_reload)) = self.inspector_sources.take_model(&key) {
                 show_mutation_in(
