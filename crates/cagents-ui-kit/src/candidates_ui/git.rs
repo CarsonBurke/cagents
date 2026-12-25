@@ -276,7 +276,9 @@ pub fn describe(project: &Path, oids: &[String]) -> HashMap<String, Commit> {
 #[derive(Debug, Clone)]
 pub struct Comparison {
     pub head: String,
-    pub merge_base: String,
+    /// `None` for a branch that shares no history with its base, of which
+    /// only what isn't committed is listed.
+    pub merge_base: Option<String>,
     pub base_ref: String,
     /// Where its commits are read, which outlasts its worktree.
     pub directory: PathBuf,
@@ -296,6 +298,8 @@ pub struct Comparison {
 /// Something a branch changes, or may, that its comparison doesn't have.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Gap {
+    /// Nothing says what its commits change.
+    NoSharedHistory,
     /// Git couldn't say what isn't committed.
     Uncommitted,
     /// There are more untracked files than Git's answer may hold.
@@ -305,6 +309,7 @@ pub enum Gap {
 impl Gap {
     pub fn words(self) -> &'static str {
         match self {
+            Self::NoSharedHistory => "The branch shares no history with its base",
             Self::Uncommitted => "Uncommitted changes couldn’t be read",
             Self::Untracked => "Too many untracked files to list, so none of them are shown",
         }
@@ -344,7 +349,7 @@ impl Uncommitted {
 impl Comparison {
     /// Whether this is what the candidate changes at these tips.
     pub fn is_at(&self, tips: &Tips) -> bool {
-        self.head == tips.head && tips.merge_base.as_ref() == Some(&self.merge_base)
+        self.head == tips.head && self.merge_base == tips.merge_base
     }
 
     /// Whether the two are between the same commits.
@@ -402,12 +407,12 @@ impl Comparison {
             Some(_) => return Ok(DiffBasis::IndexToWorktree),
             None => {}
         }
+        let merge_base = (self.merge_base.clone()).ok_or(Gap::NoSharedHistory.words())?;
         Ok(DiffBasis::MergeBaseToHead {
             base_ref: ValidatedRefName::parse(self.base_ref.clone())
                 .map_err(|error| error.to_string())?,
             head: Oid::parse_object(self.head.clone()).map_err(|error| error.to_string())?,
-            merge_base: Oid::parse_object(self.merge_base.clone())
-                .map_err(|error| error.to_string())?,
+            merge_base: Oid::parse_object(merge_base).map_err(|error| error.to_string())?,
         })
     }
 }
@@ -415,6 +420,16 @@ impl Comparison {
 /// The candidate's changed files and the comparison they belong to, with no
 /// file's diff read yet.
 pub fn compare(candidate: &Candidate) -> Result<Comparison, String> {
+    let comparison = compare_commits(candidate)?;
+    if comparison.merge_base.is_none() {
+        return Err(Gap::NoSharedHistory.words().to_owned());
+    }
+    Ok(comparison)
+}
+
+/// What the candidate's commits change, which is nothing where they share no
+/// history with its base.
+fn compare_commits(candidate: &Candidate) -> Result<Comparison, String> {
     let git = service();
     let cancellation = CancellationToken::new();
     // Not in its worktree, whose folder may be gone while the branch is not.
@@ -424,21 +439,24 @@ pub fn compare(candidate: &Candidate) -> Result<Comparison, String> {
         base_ref,
         ..
     } = resolve(&git, &directory, candidate, &cancellation)?;
-    let merge_base = merge_base.ok_or("The branch shares no history with its base")?;
-    let old = Oid::parse_object(merge_base.clone()).map_err(|error| error.to_string())?;
-    let new = Oid::parse_object(head.clone()).map_err(|error| error.to_string())?;
-    let mut entries = git
-        .range_diff_entries(&directory, &old, &new, &cancellation)
-        .map_err(|error| error.to_string())?;
-    let omitted = entries.len().saturating_sub(MAX_FILES);
-    entries.truncate(MAX_FILES);
+    let mut files = match &merge_base {
+        Some(merge_base) => {
+            let old = Oid::parse_object(merge_base.clone()).map_err(|error| error.to_string())?;
+            let new = Oid::parse_object(head.clone()).map_err(|error| error.to_string())?;
+            git.range_diff_entries(&directory, &old, &new, &cancellation)
+                .map_err(|error| error.to_string())?
+        }
+        None => Vec::new(),
+    };
+    let omitted = files.len().saturating_sub(MAX_FILES);
+    files.truncate(MAX_FILES);
     Ok(Comparison {
         head,
         merge_base,
         base_ref,
         directory,
         worktree: candidate.worktree.clone(),
-        files: entries,
+        files,
         uncommitted: Vec::new(),
         omitted,
         gaps: Vec::new(),
@@ -446,9 +464,13 @@ pub fn compare(candidate: &Candidate) -> Result<Comparison, String> {
 }
 
 /// What a branch nothing was filed from changes: as [`compare`], and then
-/// what its worktree holds that isn't committed.
+/// what its worktree holds that isn't committed, which is all there is to
+/// list of one that shares no history with its base.
 pub fn compare_branch(candidate: &Candidate) -> Result<Comparison, String> {
-    let mut comparison = compare(candidate)?;
+    let mut comparison = compare_commits(candidate)?;
+    if comparison.merge_base.is_none() {
+        comparison.gaps.push(Gap::NoSharedHistory);
+    }
     if candidate.worktree_gone {
         return Ok(comparison);
     }
@@ -633,6 +655,16 @@ mod tests {
         candidate.branch = "unrelated".into();
         assert_eq!(tips(&candidate).unwrap().merge_base, None);
         assert!(compare(&candidate).is_err());
+        // Nothing was filed from this one, which has a file of its own.
+        std::fs::write(root.path().join("new.txt"), "one\n").unwrap();
+        let alone = compare_branch(&candidate).unwrap();
+        assert_eq!(alone.gaps, [Gap::NoSharedHistory]);
+        assert_eq!((alone.files.len(), alone.uncommitted.len()), (1, 1));
+        let rendered = render(&alone, &[0], SyntaxTheme::default());
+        assert!(
+            matches!(rendered[0].1.as_ref(), RenderedDiff::Text { .. }),
+            "{rendered:?}"
+        );
     }
 
     /// A branch nothing was filed from has what its worktree holds after what

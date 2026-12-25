@@ -1700,7 +1700,11 @@ fn a_branch_says_which_changes_it_does_not_show() {
     let mut state = viewing(board(&["atlas"], vec![item.clone()]), Vec::new());
     state.set_local(true);
     let (mut page, _) = state.open_branch(&CardRef::of(&item)).unwrap();
-    for gap in [git::Gap::Uncommitted, git::Gap::Untracked] {
+    for gap in [
+        git::Gap::NoSharedHistory,
+        git::Gap::Uncommitted,
+        git::Gap::Untracked,
+    ] {
         let some = git::Comparison {
             gaps: vec![gap],
             ..one_changed_file()
@@ -2096,7 +2100,7 @@ fn a_failure_report_goes_beneath_the_notice_not_into_its_line() {
 fn one_changed_file() -> git::Comparison {
     git::Comparison {
         head: "a".repeat(40),
-        merge_base: "b".repeat(40),
+        merge_base: Some("b".repeat(40)),
         base_ref: "main".into(),
         directory: "/src/acme/.git".into(),
         worktree: "/src/acme-1".into(),
