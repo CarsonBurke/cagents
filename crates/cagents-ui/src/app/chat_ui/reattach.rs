@@ -319,8 +319,13 @@ impl Cagents {
             returning: false,
         });
         match lost.step {
-            // The attempt that is out, or the one to come, answers this loss.
-            Step::Waiting(_) | Step::Attaching(_) | Step::GaveUp { .. } => {}
+            // This is how the attempt went, which `reattach_answered` hears of
+            // next. Its start is already over, so looking for what is due here
+            // would take it for one that lost its card, and make the next
+            // attempt at once, however many went before.
+            Step::Attaching(_) => return Task::none(),
+            // The attempt to come answers this loss.
+            Step::Waiting(_) | Step::GaveUp { .. } => {}
             Step::Held(since) => {
                 lost.returning = false;
                 lost.coming_up = coming_up;
@@ -1294,12 +1299,32 @@ mod tests {
             let target = attempt(&app, card).expect("an attempt is out");
             let refusal = format!("{} fixture: only attaches", chat::OWNERSHIP_CHANGING);
             answer_start(&mut app, target, Err(chat::StartFailure::retry(refusal)));
+            assert!(attempt(&app, card).is_none(), "each attempt waits its turn");
         }
         assert!(app.chat_ui.reattach.gave_up(card));
         assert_eq!(
             chat_runtime(&app, card).stopped(false, false).primary,
             Some(("Reconnect", stopped::Press::Reconnect, true))
         );
+    }
+
+    /// A connection already closed as its answer arrives is a failed attempt,
+    /// so the next one waits as after a refusal.
+    #[test]
+    fn a_connection_closed_as_it_arrives_waits_for_the_next_attempt() {
+        let mut app = test_app();
+        let card = live_chat(&mut app, Some("thread"));
+        lose(&mut app, card, Instant::now());
+        make_attempt(&mut app, card);
+        let target = attempt(&app, card).expect("an attempt is out");
+        let handle = fixture_handle(&app, card, Some("thread"));
+        handle.disconnect_for_test();
+        let before = Instant::now();
+        answer_start(&mut app, target, Ok(handle));
+        assert!(attempt(&app, card).is_none(), "nothing starts at once");
+        assert_eq!(app.chat_ui.reattach.attempts(card), Some(1));
+        let due = app.chat_ui.reattach.due(card).expect("another attempt");
+        assert!(before + DELAYS[1] <= due && due <= Instant::now() + DELAYS[1]);
     }
 
     /// Any other refusal of a first attach stays the reader's to answer.
