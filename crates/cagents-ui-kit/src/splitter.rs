@@ -1126,7 +1126,7 @@ mod tests {
     #[test]
     fn dragging_leaves_the_arrow_keys_to_the_pane() {
         let renderer = headless_renderer();
-        let mut tree = Tree::new(&element(Edge::Trailing));
+        let mut tree = Tree::new(element(Edge::Trailing));
         // Reached with Tab, a press lets go of it too.
         tree.state.downcast_mut::<SplitterState>().is_focused = true;
         let cursor = mouse::Cursor::Available(Point::new(2.0, 120.0));
