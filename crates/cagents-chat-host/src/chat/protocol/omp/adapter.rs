@@ -1169,6 +1169,7 @@ impl Adapter for Omp {
                                 saved.history_item(message, &key);
                             }
                             let items = self.message_items(message, &key);
+                            self.observe_history_steps(&items);
                             if let Some(opening) = &mut self.history_opening {
                                 for item in &items {
                                     chat::OpeningTitle::observe(opening, item);
@@ -1180,6 +1181,7 @@ impl Adapter for Omp {
                             step.writes.push(self.history_page(Some(cursor)));
                         } else {
                             self.history_messages = MessageOccurrences::default();
+                            self.stop_history_steps(&mut step);
                             if self.history_recovery_deadline.take().is_some() {
                                 step.events.push(Event::HistoryRecovered);
                             }
