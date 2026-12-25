@@ -284,7 +284,8 @@ pub fn invalid(what: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, what.into())
 }
 
-/// Room for the most descriptors Linux passes at once.
+/// The most descriptors Linux passes at once, and room for them.
+const MOST_FDS: usize = 253;
 const CONTROL: usize = 1040;
 
 /// Reads bytes and the descriptors beside them, which nothing started later inherits.
@@ -344,6 +345,9 @@ pub fn receive(
 
 /// Sends bytes with descriptors beside the first of them.
 pub fn send(stream: &UnixStream, bytes: &[u8], fds: &[RawFd]) -> io::Result<usize> {
+    if fds.len() > MOST_FDS {
+        return Err(invalid("more descriptors at once than fit"));
+    }
     let mut control = [0u64; CONTROL / 8];
     let mut part = libc::iovec {
         iov_base: bytes.as_ptr().cast_mut().cast(),
@@ -356,7 +360,7 @@ pub fn send(stream: &UnixStream, bytes: &[u8], fds: &[RawFd]) -> io::Result<usiz
     if !fds.is_empty() {
         let size = size_of_val(fds) as u32;
         header.msg_control = control.as_mut_ptr().cast();
-        // SAFETY: `control` has room for the FDS_AT_ONCE descriptors a caller passes at most.
+        // SAFETY: `control` has room for MOST_FDS descriptors.
         unsafe {
             header.msg_controllen = libc::CMSG_SPACE(size) as _;
             let first = libc::CMSG_FIRSTHDR(&raw const header);

@@ -184,10 +184,56 @@ fn a_drag_or_a_half_typed_word_is_waited_for_but_not_for_ever() {
 }
 
 #[test]
-fn before_the_old_program_lets_go_it_hears_of_no_failure() {
+fn a_new_program_is_shown_only_once_it_wants_to_be() {
     let now = Instant::now();
+    let (mut course, view) = given(now);
+    // It has drawn, but without what the old one said last.
+    assert_eq!(course.turn(&view, now), []);
+    assert_eq!(course.turn(&view, now + UNASKED), []);
+    assert_eq!(course.next_turn(), Some(now + TO_SHOW));
+    assert_eq!(course.turn(&view, now + TO_SHOW), [Do::Kill(2)]);
+    assert_eq!(course.ended(2, CRASH, &view, now + TO_SHOW), stay());
+}
+
+#[test]
+fn the_old_program_gets_the_window_back_once_the_new_one_is_dead() {
+    let now = Instant::now();
+    for (id, word) in [
+        (2, json!({"cant": "no data"})),
+        (1, json!({"withdraw": true})),
+    ] {
+        let (mut course, view) = given(now);
+        assert_eq!(say(&mut course, id, word, now), [Do::Kill(2)]);
+        assert_eq!(course.turn(&view, now), []);
+        assert_eq!(course.next_turn(), Some(now + TO_GONE));
+        assert_eq!(course.ended(2, CRASH, &view, now), stay());
+        assert_eq!(course.next_turn(), None);
+    }
+}
+
+#[test]
+fn a_program_that_cant_follow_a_crashed_one_is_followed_itself() {
+    let now = Instant::now();
+    // The old one crashed while the new one was on its way.
     let (mut course, view) = asked(now);
-    assert_eq!(course.ended(2, CRASH, &view, now), []);
+    assert_eq!(course.ended(1, CRASH, &view, now), []);
+    for id in 2..=3 {
+        let cant = json!({"cant": "no data"});
+        assert_eq!(say(&mut course, id, cant, now), [Do::Kill(id)]);
+        // Ending without an error is no success then.
+        assert_eq!(course.ended(id, CLOSED, &view, now), [comes_back()]);
+        course.started(id + 1, now);
+    }
+    say(&mut course, 4, json!({"cant": "no data"}), now);
+    assert_eq!(course.ended(4, CLOSED, &view, now), [Do::End(0)]);
+}
+
+#[test]
+fn before_the_old_program_lets_go_a_failure_changes_nothing() {
+    let now = Instant::now();
+    let nothing = [Do::Say(1, json!({"stay": true}))];
+    let (mut course, view) = asked(now);
+    assert_eq!(course.ended(2, CRASH, &view, now), nothing);
     // And another one can be asked for.
     let replace = json!({"replace": {"program": "new"}});
     assert_eq!(
@@ -196,7 +242,7 @@ fn before_the_old_program_lets_go_it_hears_of_no_failure() {
     );
     course.started(3, now);
     let cant = say(&mut course, 3, json!({"cant": "no fonts"}), now);
-    assert_eq!(cant, [Do::Kill(3)]);
+    assert_eq!(cant, [Do::Kill(3), Do::Say(1, json!({"stay": true}))]);
     assert_eq!(course.ended(3, CRASH, &view, now), []);
 
     say(&mut course, 1, json!({"replace": {"program": "new"}}), now);
@@ -204,7 +250,16 @@ fn before_the_old_program_lets_go_it_hears_of_no_failure() {
     let late = course.next_turn().unwrap();
     assert_eq!(late, now + TO_READY);
     assert_eq!(course.turn(&view, late), [Do::Kill(4)]);
-    assert_eq!(course.ended(4, CRASH, &view, late), []);
+    assert_eq!(course.ended(4, CRASH, &view, late), nothing);
+
+    say(&mut course, 1, json!({"replace": {"program": "new"}}), now);
+    assert_eq!(course.not_started(), nothing);
+
+    // What it takes back itself is no news to it.
+    say(&mut course, 1, json!({"replace": {"program": "new"}}), now);
+    course.started(5, now);
+    let withdraw = json!({"withdraw": true});
+    assert_eq!(say(&mut course, 1, withdraw, now), [Do::Kill(5)]);
 }
 
 #[test]
@@ -301,7 +356,13 @@ fn what_the_compositor_refuses_again_and_again_runs_without_a_keeper() {
     course.begin(start("old", &[]));
     let mut last = Vec::new();
     for id in 1..=3 {
-        course.started(id, now);
+        // It may have been started to wait for the window of another.
+        let told = if id == 1 {
+            Vec::new()
+        } else {
+            vec![Do::Say(id, json!({"yours": {}}))]
+        };
+        assert_eq!(course.started(id, now), told);
         last = course.lost(now);
         assert_eq!(last[0], Do::Kill(id));
     }
@@ -325,7 +386,7 @@ impl Dice {
 #[test]
 fn whatever_happens_there_is_one_program_for_the_window() {
     for seed in 1..=20_000 {
-        let dice = RefCell::new(Dice(seed * 0x9e37_79b9_7f4a_7c15 | 1));
+        let dice = RefCell::new(Dice(0x9e37_79b9_7f4a_7c15_u64.wrapping_mul(seed) | 1));
         let roll = |sides| dice.borrow_mut().roll(sides);
         let mut now = Instant::now();
         let mut course = Course::default();
@@ -348,6 +409,7 @@ fn whatever_happens_there_is_one_program_for_the_window() {
                     world.end(id);
                     let todo = course.ended(id, how, &world.view, now);
                     world.obey(&mut course, todo, now);
+                    world.bury(&mut course, now);
                     continue;
                 }
                 1 => json!({"replace": {"program": "b"}}),
@@ -375,6 +437,7 @@ fn whatever_happens_there_is_one_program_for_the_window() {
                 let todo = course.turn(&world.view, now);
                 world.obey(&mut course, todo, now);
             }
+            world.bury(&mut course, now);
             world.check(seed);
         }
         // Left alone, it settles: nobody waits for something that never comes.
@@ -388,6 +451,7 @@ fn whatever_happens_there_is_one_program_for_the_window() {
             now = now.max(next);
             let todo = course.turn(&world.view, now);
             world.obey(&mut course, todo, now);
+            world.bury(&mut course, now);
         }
         assert!(
             world.over || course.next_turn().is_none(),
@@ -412,6 +476,8 @@ struct Running {
 struct World {
     view: View,
     running: BTreeMap<Id, Running>,
+    /// Killed, which takes a moment.
+    dying: Vec<Id>,
     started: Id,
     held: bool,
     over: bool,
@@ -421,6 +487,16 @@ impl World {
     fn end(&mut self, id: Id) {
         self.running.remove(&id);
         self.view.pictures.remove(&id);
+    }
+
+    fn bury(&mut self, course: &mut Course, now: Instant) {
+        while let Some(id) = self.dying.pop() {
+            if self.running.contains_key(&id) {
+                self.end(id);
+                let todo = course.ended(id, CRASH, &self.view, now);
+                self.obey(course, todo, now);
+            }
+        }
     }
 
     fn obey(&mut self, course: &mut Course, todo: Vec<Do>, now: Instant) {
@@ -442,24 +518,24 @@ impl World {
                     self.obey(course, todo, now);
                 }
                 Do::Say(id, word) | Do::Pass(id, word) => {
+                    let gives = word.get("yours").is_some() || word.get("stay").is_some();
+                    let mut others = self.running.iter().filter(|(other, _)| **other != id);
+                    assert!(
+                        !gives || others.all(|(_, other)| !other.writes),
+                        "{id} has the window's data while another one may still write them"
+                    );
                     let Some(running) = self.running.get_mut(&id) else {
                         continue;
                     };
                     if word.get("let_go").is_some() {
                         running.let_go = true;
                     }
-                    if word.get("yours").is_some() || word.get("stay").is_some() {
+                    if gives {
                         running.writes = true;
                         running.let_go = false;
                     }
                 }
-                Do::Kill(id) => {
-                    if self.running.contains_key(&id) {
-                        self.end(id);
-                        let todo = course.ended(id, CRASH, &self.view, now);
-                        self.obey(course, todo, now);
-                    }
-                }
+                Do::Kill(id) => self.dying.push(id),
                 Do::Hold => self.held = true,
                 Do::LetThrough => self.held = false,
                 Do::Show(id) => {
