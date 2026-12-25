@@ -1190,7 +1190,10 @@ impl Cagents {
                     .and_then(|source| source.error.as_ref())
                     .and_then(|problem| problem.output.clone());
                 match output {
-                    Some(output) => iced::clipboard::write(output).map(cosmic::Action::App),
+                    Some(output) => {
+                        chat_ui::invalidate_copy_intent();
+                        iced::clipboard::write(output).map(cosmic::Action::App)
+                    }
                     None => Task::none(),
                 }
             }
