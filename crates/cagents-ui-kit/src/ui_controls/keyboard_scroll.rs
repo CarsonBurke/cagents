@@ -405,6 +405,81 @@ mod tests {
         assert_eq!(Motion::of(&Key::Character("j".into()), none), None);
     }
 
+    /// Text pressed to select it takes the keyboard for its selection to be
+    /// copied, and leaves the document the keys that scroll.
+    #[test]
+    fn a_document_pages_once_its_text_is_pressed() {
+        use cosmic::iced::advanced::clipboard;
+        use cosmic::iced::runtime::{UserInterface, user_interface::Cache};
+        use cosmic::iced::{Point, widget};
+        use std::cell::Cell;
+
+        /// Whether text has the keyboard.
+        #[derive(Default)]
+        struct TextFocused(bool);
+
+        impl Operation for TextFocused {
+            fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+                operate(self);
+            }
+
+            fn focusable(
+                &mut self,
+                _id: Option<&Id>,
+                _bounds: Rectangle,
+                state: &mut dyn operation::Focusable,
+            ) {
+                self.0 |= !state.is_control() && state.is_focused();
+            }
+        }
+
+        let mut renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+        let seen = Cell::new(None);
+        let content: Element<'_, ()> = cosmic::widget::column::with_children(vec![
+            cosmic::widget::selectable_text("Words to copy").into(),
+            widget::Space::new().width(200).height(1000).into(),
+        ])
+        .into();
+        let mut ui = UserInterface::build(
+            crate::interaction::track_scroll_y(
+                keyboard_scroll(widget::scrollable(content).height(100), Id::new("document")),
+                &seen,
+            ),
+            Size::new(200.0, 100.0),
+            Cache::new(),
+            &mut renderer,
+        );
+        // Of the keys that scroll, a control has a use for Space.
+        let space = Key::Character(" ".into());
+        for event in [
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+            Event::Keyboard(keyboard::Event::KeyPressed {
+                modified_key: space.clone(),
+                key: space,
+                physical_key: keyboard::key::Physical::Unidentified(
+                    keyboard::key::NativeCode::Unidentified,
+                ),
+                location: keyboard::Location::Standard,
+                modifiers: Modifiers::empty(),
+                text: None,
+                repeat: false,
+            }),
+        ] {
+            let _ = ui.update(
+                &[event],
+                mouse::Cursor::Available(Point::new(5.0, 5.0)),
+                &mut renderer,
+                &mut clipboard::Null,
+                &mut Vec::new(),
+            );
+        }
+        let mut text = TextFocused::default();
+        ui.operate(&renderer, &mut text);
+        assert!(text.0, "the text has the keyboard");
+        assert_eq!(seen.get(), Some(100.0 - LINE_STEP));
+    }
+
     /// Drives a focused document through the keys a reader pages with, and
     /// checks it ignores them once a press elsewhere has taken focus away.
     #[test]
