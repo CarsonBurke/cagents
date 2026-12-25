@@ -6098,7 +6098,7 @@ fn any_one_caller_may_have_every_slot_with_uncertain_or_active_runs() {
                 state: [
                     State::Accepted,
                     State::Running,
-                    State::Waiting,
+                    State::Running, // Asked something and was answered.
                     State::Interrupted,
                 ][index % 4],
             });
@@ -6116,8 +6116,11 @@ fn any_one_caller_may_have_every_slot_with_uncertain_or_active_runs() {
                         )
                         .unwrap();
                     if index % 4 == 2 {
-                        registry
+                        let asked = registry
                             .update_agent_run(run.id, run.revision, Update::Waiting, 12)
+                            .unwrap();
+                        registry
+                            .update_agent_run(run.id, asked.revision, Update::Resumed, 13)
                             .unwrap();
                     }
                 }
@@ -6174,6 +6177,74 @@ fn source_since_boot() -> HostedSession {
     };
     chat.proof.as_mut().unwrap().boot_id = crate::model::current_boot_id().unwrap();
     session
+}
+
+/// With every slot taken by agents that wait for an answer, their idle owner
+/// still gets the question and can answer it. The answered run goes on at
+/// once, and nothing else starts until the count is below the limit again.
+#[test]
+fn agents_that_wait_for_an_answer_leave_their_slots_to_whoever_answers() {
+    let (mut registry, _directory, mut request) = fixture();
+    registry.use_concurrency(concurrency::Setting::fixed(2));
+    let (owner, source) = agent_in_a_turn(&mut registry, &request);
+    let run = registry.agent_run(owner.run.id).unwrap();
+    registry
+        .update_agent_run(
+            run.id,
+            run.revision,
+            Update::Finished {
+                state: State::Succeeded,
+                result: Default::default(),
+            },
+            2,
+        )
+        .unwrap();
+
+    let asking: Vec<_> = (0..2)
+        .map(|index| {
+            request.idempotency_key = format!("asking-{index}");
+            let accepted = registry.submit_agent(&Origin::User, &request, 3).unwrap();
+            let started = Update::Started {
+                provider_key: format!("asking-{index}"),
+            };
+            registry
+                .update_agent_run(accepted.run.id, accepted.run.revision, started, 4)
+                .unwrap()
+        })
+        .collect();
+    let question = pending_message(&mut registry, &source, "May I?", 5);
+    assert!(matches!(
+        hand_message(&mut registry, &owner.agent, &source, &question, 6),
+        MessageHandoff::NoSlot
+    ));
+
+    let asked: Vec<_> = asking
+        .iter()
+        .map(|run| {
+            registry
+                .update_agent_run(run.id, run.revision, Update::Waiting, 7)
+                .unwrap()
+        })
+        .collect();
+    assert!(matches!(
+        hand_message(&mut registry, &owner.agent, &source, &question, 8),
+        MessageHandoff::Accepted(_)
+    ));
+    for run in &asked {
+        let run = registry
+            .update_agent_run(run.id, run.revision, Update::Resumed, 9)
+            .unwrap();
+        assert_eq!(run.state, State::Running);
+    }
+
+    request.idempotency_key = "one-more".into();
+    let AcceptanceError::LimitReached(refusal) = registry
+        .submit_agent(&Origin::User, &request, 10)
+        .unwrap_err()
+    else {
+        panic!("answered runs hold their slots again");
+    };
+    assert_eq!((refusal.running, refusal.limit), (3, 2));
 }
 
 /// `count` agents of one caller, each cut off in the process `session` makes.
