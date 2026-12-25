@@ -930,27 +930,42 @@ fn observe_records(
     Ok(records)
 }
 
-/// The holders this boot's records under `runtime` name, of every kind and
-/// version. A record that can't be read is passed over: no daemon can adopt a
-/// session by it either.
+/// The holders this boot's records name, and the root of each that has died,
+/// which its daemon's successor still has to account for.
 #[cfg(feature = "host")]
-pub(super) fn holders(runtime: &Path) -> io::Result<Vec<Process>> {
+#[derive(Debug, Default)]
+pub(super) struct Registered {
+    pub processes: Vec<Process>,
+    /// A record could not be read. No daemon can adopt a session by it, but
+    /// its holder can still run.
+    pub unread: bool,
+}
+
+/// What the records under `runtime` name, of every kind and version.
+#[cfg(feature = "host")]
+pub(super) fn holders(runtime: &Path) -> io::Result<Registered> {
     let boot = crate::daemon::read_boot_id()?;
-    let mut holders = Vec::new();
+    let mut registered = Registered::default();
     for kind in [Kind::Terminal, Kind::Native] {
         let Some(entries) = observed_directory(&runtime.join(kind.directory_name()))? else {
             continue;
         };
         for path in discovery_paths(entries) {
-            let Ok(record) = read(&path?) else {
-                continue;
-            };
-            if record.boot == boot {
-                holders.push(record.holder);
+            match read(&path?) {
+                Ok(record) if record.boot == boot => {
+                    if record.holder.exited() {
+                        registered.processes.push(record.root);
+                    }
+                    registered.processes.push(record.holder);
+                }
+                Ok(_) => {}
+                // Its holder removed it meanwhile.
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(_) => registered.unread = true,
             }
         }
     }
-    Ok(holders)
+    Ok(registered)
 }
 
 /// The running process that holds a record for this terminal, for a caller

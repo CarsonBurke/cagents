@@ -493,27 +493,21 @@ impl Tracker {
         // A daemon this root's work started, and the sessions that daemon
         // hosts, are nobody's descendants to stop. Read after the table: a
         // session is registered before its command starts.
-        match HostedWork::read() {
-            Ok(hosted) => {
-                let table: Vec<_> = records
-                    .iter()
-                    .map(|record| Row {
-                        pid: record.bsd.pbsi_pid as i32,
-                        parent: record.bsd.pbsi_ppid as i32,
-                        group: record.bsd.pbsi_pgid as i32,
-                        session: record.session,
-                        start: record.start,
-                    })
-                    .collect();
-                let apart = hosted.apart(&table, [self_pid, self.root.pid]);
-                records.retain(|record| !apart.contains(&(record.bsd.pbsi_pid as i32)));
-                self.tracked.retain(|pid, _| !apart.contains(pid));
-                self.hosted_apart = true;
-            }
-            Err(error) => {
-                failure.get_or_insert(error);
-            }
-        }
+        let table: Vec<_> = records
+            .iter()
+            .map(|record| Row {
+                pid: record.bsd.pbsi_pid as i32,
+                parent: record.bsd.pbsi_ppid as i32,
+                group: record.bsd.pbsi_pgid as i32,
+                session: record.session,
+                // Only this user's processes can be hosted.
+                start: record.start.filter(|_| record.bsd.pbsi_ruid == owner),
+            })
+            .collect();
+        let apart = HostedWork::read().apart(&table, [self_pid, self.root.pid]);
+        records.retain(|record| !apart.contains(&(record.bsd.pbsi_pid as i32)));
+        self.tracked.retain(|pid, _| !apart.contains(pid));
+        self.hosted_apart = true;
         let mut boundaries = self.tracked.clone();
         boundaries.insert(self.root.pid, self.root.clone());
         boundaries.retain(|_, process| process.is_current());
