@@ -359,11 +359,9 @@ fn hand(event: &iced::Event) -> Option<bool> {
     }
 }
 
-impl Succession {
-    /// The window as the program before showed it.
-    pub(super) fn window(&self) -> Option<WindowNow> {
-        serde_json::from_value(self.facts.get(WINDOW)?.clone()).ok()
-    }
+/// The window as the program before showed it, from what that said of it.
+pub fn window_of(facts: &Facts) -> Option<WindowNow> {
+    serde_json::from_value(facts.get(WINDOW)?.clone()).ok()
 }
 
 impl Cagents {

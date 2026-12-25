@@ -1024,6 +1024,9 @@ fn open(
             let _ = host.say(Word::Show);
         });
     }
+    if cagents_ui::app::window_of(&facts).is_some_and(|window| !window.focused) {
+        iced::window::open_in_background();
+    }
     if !first_frame_probe && !fixture {
         restored.succession = Some(Succession::of(
             std::sync::Arc::clone(&hold),
