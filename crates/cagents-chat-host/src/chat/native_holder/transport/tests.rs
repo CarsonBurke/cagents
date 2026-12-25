@@ -2321,7 +2321,7 @@ fn timed_park_requires_the_holder_capability_and_survives_a_lost_reply() {
     let mut holder = spawn(spec, source.clone()).unwrap();
     let server = holder.identity.record.root.clone();
     let identity = super::super::tests::server_identity();
-    let provider_version = super::super::verified_codex_version(&identity.user_agent)
+    let provider_version = super::super::codex_version(&identity.user_agent)
         .unwrap()
         .to_owned();
     holder
