@@ -152,6 +152,13 @@ any computer that shares the data directory. A claim is rewritten in place, in
 one write that keeps the file's length, and synced. That makes a record cut
 short unlikely, though a power failure can still tear the write.
 
+The claim also records a fingerprint of the computer, which is hashed for this
+use alone and appears nowhere else, and the boot and computer that served the
+data before. A start that fails, a refused daemon and offline maintenance pass
+that earlier entry on; a daemon drops it once it serves. It is how a later start
+tells its own computer's restart from another computer that shares the data
+directory.
+
 A window claims its own saved window the same way, so a window in another
 session cannot open it twice; a new window there takes the next free one.
 Closed fresh device windows can be [archived during offline

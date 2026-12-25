@@ -36,8 +36,10 @@ use super::*;
 use serde::{Deserialize, Serialize};
 use std::os::unix::fs::FileExt;
 
+mod computer;
 #[cfg(any(target_os = "macos", test))]
 mod saved_owner;
+use computer::Computer;
 
 /// How a claim is recorded. Unknown fields are ignored so that a later version
 /// can add some without an earlier one reading its claim as missing.
@@ -55,6 +57,50 @@ struct Record {
     boot: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     hostname: Option<String>,
+    /// The holder's computer. Claims on a window's layout omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    computer: Option<Computer>,
+    /// Who served the data before the holder, until the holder serves it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    earlier: Option<Earlier>,
+}
+
+/// The boot, and the computer that ran it, of whoever last served the data.
+/// A claimant that doesn't get to serve passes this on unchanged, so starts
+/// that fail, store maintenance and another computer's refused daemon don't
+/// hide whose unfinished update the data holds.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+struct Earlier {
+    boot: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    computer: Option<Computer>,
+}
+
+impl Record {
+    /// What `next`, a claimant that replaces this record, passes on.
+    fn into_earlier(self, next: &Self) -> Option<Earlier> {
+        let own = self.boot.map(|boot| Earlier {
+            boot,
+            computer: self.computer,
+        });
+        let earlier = match (self.earlier, own) {
+            // The same boot is the same computer. A version that records its
+            // computer can say so for one before it that didn't.
+            (Some(earlier), Some(own))
+                if earlier.computer.is_none() && earlier.boot == own.boot =>
+            {
+                Some(own)
+            }
+            (Some(earlier), _) => Some(earlier),
+            (None, own) => own,
+        };
+        // For the same reason, the claimant's own fields say it all when this
+        // is its boot.
+        earlier.filter(|earlier| {
+            next.boot.as_ref() != Some(&earlier.boot)
+                || next.computer.is_none() && earlier.computer.is_some()
+        })
+    }
 }
 
 const FORMAT: u64 = 1;
@@ -245,7 +291,36 @@ pub fn state_in_use<'a>(error: &'a (dyn std::error::Error + 'static)) -> Option<
 /// already free.
 #[derive(Debug)]
 pub struct StateClaim {
-    _lock: OwnedLock,
+    lock: OwnedLock,
+    /// Who served the data before this claim.
+    earlier: Option<Earlier>,
+    /// What the claim records once its holder serves, if that differs.
+    serving: Option<Record>,
+}
+
+impl StateClaim {
+    /// Whether this computer ran `boot`, as far as the claims on this data can
+    /// show. Computers can share a data directory, so another boot than the
+    /// current one needn't be an earlier one of this computer. False when it
+    /// can't be told, as after a version that didn't record its computer.
+    pub fn earlier_boot_was_here(&self, boot: &crate::model::BootId) -> bool {
+        Computer::this().is_some_and(|this| self.earlier_boot_was_on(&this, boot.as_str()))
+    }
+
+    fn earlier_boot_was_on(&self, computer: &Computer, boot: &str) -> bool {
+        self.earlier.as_ref().is_some_and(|earlier| {
+            earlier.boot == boot && earlier.computer.as_ref() == Some(computer)
+        })
+    }
+
+    /// The holder now serves the data: it has settled what an earlier daemon
+    /// left there, and the next claimant needs to know only about the holder.
+    pub fn serving(&self) -> io::Result<()> {
+        let Some(record) = &self.serving else {
+            return Ok(());
+        };
+        write(&self.lock, record)
+    }
 }
 
 /// This instance's claims, beside its saved state.
@@ -294,7 +369,7 @@ pub(crate) fn claim_daemon_state_from(
 ) -> io::Result<StateClaim> {
     let claims = claims_directory()?;
     prepare_claim_directory(&claims, Claimant::Daemon)?;
-    let ours = record(lock, Some(host_session))?;
+    let ours = daemon_record(lock, Some(host_session))?;
     saved_owner::acquire(
         &claims.join(DAEMON_CLAIM),
         &ours,
@@ -331,7 +406,7 @@ pub(crate) fn claim_daemon_state_in(
     prepare_claim_directory(claims, claimant)?;
     acquire(
         &claims.join(DAEMON_CLAIM),
-        record(lock, host_session)?,
+        daemon_record(lock, host_session)?,
         claimant,
         DAEMON_PATIENCE,
     )
@@ -521,6 +596,15 @@ fn record(guard: &Path, host_session: Option<&str>) -> io::Result<Record> {
         host_session: host_session.map(str::to_owned),
         boot: local_boot(),
         hostname: crate::mobile::host_name(),
+        computer: None,
+        earlier: None,
+    })
+}
+
+fn daemon_record(guard: &Path, host_session: Option<&str>) -> io::Result<Record> {
+    Ok(Record {
+        computer: Computer::this(),
+        ..record(guard, host_session)?
     })
 }
 
@@ -577,8 +661,22 @@ fn acquire(
     claimant: Claimant,
     patience: Duration,
 ) -> io::Result<StateClaim> {
-    acquire_with(path, &ours, claimant, patience, true, |file, _, _| {
-        write(file, &ours).map_err(|error| storage_unavailable(claimant, &error))
+    let mut earlier = None;
+    let lock = acquire_with(path, &ours, claimant, patience, true, |file, last, _| {
+        // Nothing asks who had a window's layout before.
+        if claimant != Claimant::Window {
+            earlier = last.into_earlier(&ours);
+        }
+        let claimed = Record {
+            earlier: earlier.clone(),
+            ..ours.clone()
+        };
+        write(file, &claimed).map_err(|error| storage_unavailable(claimant, &error))
+    })?;
+    Ok(StateClaim {
+        lock,
+        serving: earlier.is_some().then_some(ours),
+        earlier,
     })
 }
 
@@ -589,7 +687,7 @@ fn acquire_with(
     patience: Duration,
     allow_takeover: bool,
     publish_owner: impl FnOnce(&mut File, Record, &[u8]) -> io::Result<()>,
-) -> io::Result<StateClaim> {
+) -> io::Result<OwnedLock> {
     let started = std::time::Instant::now();
     let unreadable = || io::Error::other(unreadable_claim(claimant, path));
     loop {
@@ -602,7 +700,7 @@ fn acquire_with(
                     ));
                 }
                 match create_claim(path, ours) {
-                    Ok(lock) => return Ok(StateClaim { _lock: lock }),
+                    Ok(lock) => return Ok(lock),
                     Err(error)
                         if error.kind() == io::ErrorKind::AlreadyExists
                             && started.elapsed() < patience =>
@@ -645,7 +743,7 @@ fn acquire_with(
                     )));
                 }
                 publish_owner(lock.file_mut(), last, &bytes)?;
-                return Ok(StateClaim { _lock: lock });
+                return Ok(lock);
             }
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => match read_path(path) {
                 Ok(found) => found,
@@ -1066,6 +1164,8 @@ mod tests {
             host_session: None,
             boot: None,
             hostname: None,
+            computer: None,
+            earlier: None,
         };
         assert_eq!(
             refusal(Claimant::Daemon, Some(&record(gone)), false).pid,
@@ -1286,6 +1386,14 @@ mod tests {
         };
         drop(claim().unwrap());
         assert_eq!(fs::metadata(&path).unwrap().len(), RECORD_ROOM as u64);
+        let ours = read_path(&path).unwrap().unwrap();
+        assert_eq!(ours.computer, Computer::this());
+        let mut earlier = ours.clone();
+        earlier.earlier = Some(Earlier {
+            boot: "earlier-boot".into(),
+            computer: ours.computer,
+        });
+        write(&open_claim(&path, true).unwrap(), &earlier).unwrap();
         let mut old = Record0219::read(&path);
         assert_eq!(old.guard, canonical_guard(&runtime.lock));
         assert_eq!(old.pid, process::id());
@@ -1303,6 +1411,114 @@ mod tests {
             Record0219::read(&path).host_session.as_deref(),
             Some("session")
         );
+    }
+
+    /// Starts on one shared data directory, by `(computer, boot)`.
+    struct Starts {
+        _claims: tempfile::TempDir,
+        _lease: OwnedLock,
+        path: PathBuf,
+        runtime: Runtime,
+    }
+
+    impl Starts {
+        fn new() -> Self {
+            let (claims, path, runtime) = claim_fixture();
+            Self {
+                _claims: claims,
+                _lease: runtime.hold(),
+                path,
+                runtime,
+            }
+        }
+
+        fn claim(&self, claimant: Claimant, computer: Option<&str>, boot: &str) -> StateClaim {
+            let ours = Record {
+                boot: Some(boot.to_owned()),
+                computer: computer.map(Computer::from_identity),
+                ..record(&self.runtime.lock, None).unwrap()
+            };
+            acquire(&self.path, ours, claimant, Duration::ZERO).unwrap()
+        }
+
+        fn start(&self, computer: &str, boot: &str) -> StateClaim {
+            self.claim(Claimant::Daemon, Some(computer), boot)
+        }
+
+        fn version_0_2_19_starts(&self, boot: &str) {
+            let mut record = Record0219::read(&self.path);
+            record.boot = Some(boot.to_owned());
+            record.write(&self.path);
+        }
+    }
+
+    fn shows(claim: &StateClaim, computer: &str, boot: &str) -> bool {
+        claim.earlier_boot_was_on(&Computer::from_identity(computer), boot)
+    }
+
+    #[test]
+    fn a_start_that_fails_passes_on_who_served_last() {
+        let starts = Starts::new();
+        starts.start("a", "one").serving().unwrap();
+        for _failed in 0..2 {
+            assert!(shows(&starts.start("a", "two"), "a", "one"));
+        }
+        drop(starts.claim(Claimant::Maintenance, Some("a"), "two"));
+        assert!(shows(&starts.start("a", "three"), "a", "one"));
+        let size = fs::metadata(&starts.path).unwrap().len();
+        assert_eq!(size, RECORD_ROOM as u64, "the record doesn't grow");
+
+        // Only the boot it is asked about counts, and only until one serves.
+        let claim = starts.start("a", "three");
+        assert!(!shows(&claim, "a", "two") && !shows(&claim, "b", "one"));
+        claim.serving().unwrap();
+        assert_eq!(read_path(&starts.path).unwrap().unwrap().earlier, None);
+        drop(claim);
+        let claim = starts.start("a", "four");
+        assert!(shows(&claim, "a", "three") && !shows(&claim, "a", "one"));
+    }
+
+    #[test]
+    fn another_computers_refused_starts_leave_the_first_recognizable() {
+        let starts = Starts::new();
+        starts.start("a", "one").serving().unwrap();
+        for boot in ["b-one", "b-one", "b-two"] {
+            let claim = starts.start("b", boot);
+            assert!(!shows(&claim, "b", "one"), "it was another computer's boot");
+            assert!(shows(&claim, "a", "one"));
+        }
+        assert!(shows(&starts.start("a", "two"), "a", "one"));
+    }
+
+    #[test]
+    fn a_claim_that_names_no_computer_shows_nothing() {
+        let starts = Starts::new();
+        starts.start("a", "one").serving().unwrap();
+        // 0.2.19 serves, and then its computer restarts.
+        starts.version_0_2_19_starts("two");
+        let claim = starts.start("a", "three");
+        assert_eq!(claim.earlier.as_ref().unwrap().computer, None);
+        assert!(!shows(&claim, "a", "two") && !shows(&claim, "a", "one"));
+        claim.serving().unwrap();
+        drop(claim);
+
+        // Its failed start replaces what this version recorded, too.
+        drop(starts.start("a", "four"));
+        starts.version_0_2_19_starts("four");
+        assert!(!shows(&starts.start("a", "four"), "a", "three"));
+
+        // A daemon of this version that follows it in the same boot can tell.
+        starts.version_0_2_19_starts("five");
+        drop(starts.claim(Claimant::Maintenance, Some("a"), "five"));
+        assert!(shows(&starts.start("a", "six"), "a", "five"));
+
+        // Neither can a computer that has no identity.
+        let starts = Starts::new();
+        starts
+            .claim(Claimant::Daemon, None, "one")
+            .serving()
+            .unwrap();
+        assert!(!shows(&starts.start("a", "two"), "a", "one"));
     }
 
     #[test]

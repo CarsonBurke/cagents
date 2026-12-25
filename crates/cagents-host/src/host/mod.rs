@@ -1910,6 +1910,13 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
     #[cfg(all(test, target_os = "linux"))]
     observe_fixture_startup("admission released", None);
     crate::diagnostics::record(crate::diagnostics::Event::Ready);
+    // No checkpoint from an earlier boot is left, so the claim needs to name
+    // only this one. Until here, a start that ended passed the earlier on.
+    if let Some(claim) = &saved_state_claim
+        && let Err(error) = claim.serving()
+    {
+        tracing::warn!(%error, "could not record that this daemon serves the saved data; if this computer restarts during the next update, cagents may refuse to start");
+    }
     // Only once this daemon holds its lease and serves: a start that failed
     // must not leave a later one from a login thinking it started at boot.
     match crate::instance::record_daemon_started_at_boot(&paths.directory) {
