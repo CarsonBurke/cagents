@@ -371,8 +371,8 @@ class ParallelFrontend(unittest.TestCase):
                                  ([f"-Zthreads={threads}", "-Zallow-features="], "fixture"))
 
     def test_an_incremental_compile_keeps_each_modules_code_apart(self):
-        """Rustc merges units above its default count by size, so any edit
-        would rename most of a large crate's and discard their code."""
+        """Rustc merges units above its default count by size, so an edit
+        can rename a large crate's other units and discard their code."""
         incremental = ("-C", f"incremental={self.build / 'debug/incremental'}")
         link = "--emit=dep-info,metadata,link"
         added = ["-Zthreads=8", "-Zallow-features=", "-Ccodegen-units=8192"]
