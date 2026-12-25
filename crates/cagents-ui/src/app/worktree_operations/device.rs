@@ -313,6 +313,7 @@ impl Cagents {
                 taken_on: true,
                 elsewhere: true,
                 setup_waits: false,
+                ready_setup: None,
                 outdated_origin: None,
             });
             followed.push(self.follow_device_worktree(id));

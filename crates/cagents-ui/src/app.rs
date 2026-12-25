@@ -643,7 +643,9 @@ pub struct Cagents {
     terminal_recovery: terminal_rejoin::RecoveryState,
     worktree_operations:
         HashMap<crate::model::OperationId, worktree_operations::ActiveWorktreeOperation>,
-    preparing_pr_checkouts: HashMap<CardId, crate::model::OperationId>,
+    preparing_pr_checkouts: HashMap<CardId, pr_checkout_ui::Preparation>,
+    /// Prepared pull request checkouts whose person went on to something else.
+    prepared_pr_checkouts: HashMap<CardId, pr_checkout_ui::PreparedPrCheckout>,
     /// Tab moves focus out of the file editors rather than indenting, for
     /// this session, as the reader chose.
     tab_moves_focus: bool,
@@ -1809,6 +1811,7 @@ impl Application for Cagents {
             terminal_recovery: terminal_rejoin::RecoveryState::default(),
             worktree_operations: HashMap::new(),
             preparing_pr_checkouts: HashMap::new(),
+            prepared_pr_checkouts: HashMap::new(),
             tab_moves_focus: false,
             pending_panel_open: None,
             stage_after_save: HashMap::new(),

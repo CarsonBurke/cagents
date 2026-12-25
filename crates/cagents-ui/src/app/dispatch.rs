@@ -2669,11 +2669,15 @@ impl Cagents {
             Message::OpenCreatedWorktree(creation) => self.open_created_worktree(creation),
             Message::WorktreeSetupPrepared {
                 creation,
+                asked,
                 worktree,
                 result,
-            } => {
-                self.finish_worktree_setup_prepare(creation, worktree, result.map(|prep| *prep))
-            }
+            } => self.finish_worktree_setup_prepare(
+                creation,
+                asked,
+                worktree,
+                result.map(|prep| *prep),
+            ),
             Message::WorktreeInputResolved {
                 project_id,
                 operation_id,
@@ -3066,6 +3070,7 @@ impl Cagents {
                 self.chat_activity_read(read);
                 Task::none()
             }
+            Message::OpenPreparedPrCheckout(card) => self.open_prepared_pr_checkout(card),
             Message::PullRequestCheckoutReady {
                 card,
                 preparation,

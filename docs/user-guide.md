@@ -707,7 +707,9 @@ menu.
 a worktree. Commits that you or an agent push from there go to that pull request.
 If you can't push to it, or its branch was deleted, you get a local `pr/N` branch
 instead. If a worktree already has the branch, you can update it or keep your
-local work. The checkout you had stays as it is. In ceditor, **Worktrees** at the
+local work. The checkout you had stays as it is. If you have gone on to something
+else by the time it is ready to create, nothing opens over it: a notice has
+**Check out…**, which opens the question. In ceditor, **Worktrees** at the
 bottom says how recent checkouts went, with **Open worktree**. If the checkout's
 commit, branch or remote has changed since it was reviewed, it says so instead of
 opening it as the reviewed one.
@@ -722,8 +724,8 @@ Worktrees pane with `Ctrl+Shift+E` and choose **New worktree…**. Name it, choo
 **Create worktree**, and start a chat or terminal there. The project needs at least
 one commit first. The window opens the new worktree when it is ready. If you have
 gone on to something else by then, you stay where you are, and a notice has **Open
-worktree**. The project's setup, if it has one, then runs when you open it. To
-delete one, open the
+worktree**. The project's setup, if it has one, then runs when you open it. If you go
+on while its files are being copied, a notice has **Run setup**. To delete one, open the
 **⋯** menu on its row in the Worktrees pane and choose **Delete worktree…**.
 Its uncommitted changes are saved first, and you can
 [restore them](#restore-what-a-removal-kept).

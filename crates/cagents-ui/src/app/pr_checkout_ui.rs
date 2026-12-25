@@ -12,6 +12,30 @@ pub struct PrCheckoutOrigin {
     pub(super) notice: String,
 }
 
+/// A checkout being prepared, and when it was asked for.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Preparation {
+    pub(super) id: crate::model::OperationId,
+    asked: Instant,
+}
+
+impl Preparation {
+    pub(super) fn new(id: crate::model::OperationId) -> Self {
+        Self {
+            id,
+            asked: Instant::now(),
+        }
+    }
+}
+
+/// What the dialog that checks a pull request out opens with.
+pub(super) struct PreparedPrCheckout {
+    origin: PrCheckoutOrigin,
+    repository: PathBuf,
+    branch: String,
+    base: String,
+}
+
 impl Cagents {
     pub(super) fn has_review_checkout_blocker(&self, card: CardId) -> bool {
         matches!(self.cards.get(&card), Some(CardRuntime::PullRequests(pane)) if pane.review.restart_blocker().is_some())
@@ -49,6 +73,7 @@ impl Cagents {
     }
 
     pub(super) fn cancel_stale_pr_creations(&mut self) {
+        self.withdraw_stale_pr_checkouts();
         let stale = self
             .worktree_operations
             .iter()
@@ -68,6 +93,78 @@ impl Cagents {
                 drop(self.cancel_worktree_operation(id));
             }
         }
+    }
+
+    /// Forgets the prepared checkouts whose notice is gone, and withdraws
+    /// those of a pull request that is no longer as it was prepared. Under an
+    /// update none is as it was, but the update can still be cancelled.
+    fn withdraw_stale_pr_checkouts(&mut self) {
+        if self.window_exit.update_prepared {
+            return;
+        }
+        let stale = self
+            .prepared_pr_checkouts
+            .iter()
+            .filter(|(card, prepared)| {
+                !self.notice_stands(NoticeKey::PrCheckout(**card))
+                    || !self.pr_creation_origin_is_current(&prepared.origin)
+            })
+            .map(|(card, _)| *card)
+            .collect::<Vec<_>>();
+        for card in stale {
+            self.prepared_pr_checkouts.remove(&card);
+            self.resolve_notice(NoticeKey::PrCheckout(card));
+        }
+    }
+
+    /// The way to a checkout prepared for someone who had gone on.
+    pub(super) fn prepared_pr_checkout_action(
+        &self,
+        card: CardId,
+        control: String,
+    ) -> Option<notice_row::NoticeAction> {
+        let prepared = self.prepared_pr_checkouts.get(&card)?;
+        Some(notice_row::NoticeAction::new(
+            "Check out…",
+            format!("Check out pull request #{}", prepared.origin.target.number),
+            control,
+            Message::OpenPreparedPrCheckout(card),
+        ))
+    }
+
+    /// Opens the dialog for the checkout prepared from `card`, from its notice.
+    pub(super) fn open_prepared_pr_checkout(&mut self, card: CardId) -> Task<Message> {
+        let Some(prepared) = self.prepared_pr_checkouts.remove(&card) else {
+            return Task::none();
+        };
+        self.resolve_notice(NoticeKey::PrCheckout(card));
+        self.open_pr_checkout_dialog(prepared)
+    }
+
+    fn open_pr_checkout_dialog(&mut self, prepared: PreparedPrCheckout) -> Task<Message> {
+        let PreparedPrCheckout {
+            origin,
+            repository,
+            branch,
+            base,
+        } = prepared;
+        let notice = origin.notice.clone();
+        let task = self.open_worktree_dialog(
+            origin.project,
+            repository,
+            WorktreeDraft {
+                branch,
+                base,
+                destination: String::new(),
+                pr_checkout: Some(origin),
+                ..WorktreeDraft::default()
+            },
+            None,
+        );
+        if let Some(dialog) = &mut self.dialogs.worktree {
+            dialog.set_checkout_notice(notice);
+        }
+        task
     }
 
     pub(super) fn prepare_pr_checkout(
@@ -91,7 +188,10 @@ impl Cagents {
             return Task::none();
         }
         let preparation = crate::model::OperationId::new();
-        self.preparing_pr_checkouts.insert(card, preparation);
+        self.preparing_pr_checkouts
+            .insert(card, Preparation::new(preparation));
+        // The progress notice takes the place of an earlier one's offer.
+        self.prepared_pr_checkouts.remove(&card);
         self.status = Some(TransientNotice::progress(
             Raised::Asked,
             NoticeKey::PrCheckout(card),
@@ -125,9 +225,14 @@ impl Cagents {
         target: pull_request_review::CheckoutTarget,
         result: Result<pull_request_review::checkout::PreparedCheckout, String>,
     ) -> Task<Message> {
-        if self.preparing_pr_checkouts.get(&card) != Some(&preparation) {
+        let Some(asked) = self
+            .preparing_pr_checkouts
+            .get(&card)
+            .filter(|preparing| preparing.id == preparation)
+            .map(|preparing| preparing.asked)
+        else {
             return Task::none();
-        }
+        };
         self.preparing_pr_checkouts.remove(&card);
         self.resolve_notice(NoticeKey::PrCheckout(card));
         // A close owns the pane before the focus handoff retires its runtime.
@@ -197,24 +302,32 @@ impl Cagents {
                     generation,
                     target,
                     consent,
-                    notice: notice.clone(),
+                    notice,
                 };
-                let task = self.open_worktree_dialog(
-                    project,
+                let prepared = PreparedPrCheckout {
+                    origin,
                     repository,
-                    WorktreeDraft {
-                        branch: branch_input,
-                        base,
-                        destination: String::new(),
-                        pr_checkout: Some(origin),
-                        ..WorktreeDraft::default()
-                    },
-                    None,
-                );
-                if let Some(dialog) = &mut self.dialogs.worktree {
-                    dialog.set_checkout_notice(notice);
+                    branch: branch_input,
+                    base,
+                };
+                // The dialog would take the keyboard from whatever they went
+                // on to.
+                if self.input_focus.input_trace.pressed_since(asked) {
+                    self.status = Some(
+                        TransientNotice::success(
+                            Raised::Asked,
+                            format!(
+                                "Pull request #{} is ready to check out.",
+                                prepared.origin.target.number
+                            ),
+                        )
+                        .with_key(NoticeKey::PrCheckout(card))
+                        .until_dismissed(),
+                    );
+                    self.prepared_pr_checkouts.insert(card, prepared);
+                    return Task::none();
                 }
-                task
+                self.open_pr_checkout_dialog(prepared)
             }
             Err(error) => {
                 if let Some(CardRuntime::PullRequests(pane)) = self.cards.get_mut(&card) {
@@ -290,24 +403,24 @@ mod tests {
 
         let first_generation = review(&mut app, 1);
         drop(app.update(checkout()));
-        let first = app.preparing_pr_checkouts[&card];
+        let first = app.preparing_pr_checkouts[&card].id;
         assert!(app.notices.has(NoticeKey::PrCheckout(card)));
         drop(app.update(checkout()));
-        assert_eq!(app.preparing_pr_checkouts[&card], first);
+        assert_eq!(app.preparing_pr_checkouts[&card].id, first);
 
         let second_generation = review(&mut app, 2);
         drop(app.update(checkout()));
-        assert_eq!(app.preparing_pr_checkouts[&card], first);
+        assert_eq!(app.preparing_pr_checkouts[&card].id, first);
         drop(app.update(finished(first, first_generation, 1)));
         assert!(!app.notices.has(NoticeKey::PrCheckout(card)));
         assert_eq!(notice(&app), None, "it was for the review left behind");
 
         drop(app.update(checkout()));
-        let second = app.preparing_pr_checkouts[&card];
+        let second = app.preparing_pr_checkouts[&card].id;
         assert_ne!(second, first);
         assert!(app.notices.has(NoticeKey::PrCheckout(card)));
         drop(app.update(finished(first, first_generation, 1)));
-        assert_eq!(app.preparing_pr_checkouts[&card], second);
+        assert_eq!(app.preparing_pr_checkouts[&card].id, second);
         assert!(app.notices.has(NoticeKey::PrCheckout(card)));
         drop(app.update(finished(second, second_generation, 2)));
         assert!(!app.preparing_pr_checkouts.contains_key(&card));
@@ -340,7 +453,8 @@ mod tests {
             crate::repository::Oid::parse("a".repeat(40)).unwrap(),
         );
         let preparation = OperationId::new();
-        app.preparing_pr_checkouts.insert(card, preparation);
+        app.preparing_pr_checkouts
+            .insert(card, Preparation::new(preparation));
         drop(app.pr_checkout_ready(
             card,
             preparation,

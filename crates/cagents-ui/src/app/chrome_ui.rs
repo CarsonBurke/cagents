@@ -662,6 +662,10 @@ pub(super) fn notice_edit_creation_id(id: u64) -> String {
     format!("chrome.notices.edit-creation.{id}")
 }
 
+pub(super) fn notice_check_out_id(id: u64) -> String {
+    format!("chrome.notices.check-out.{id}")
+}
+
 pub(super) fn notice_run_setup_id(id: u64) -> String {
     format!("chrome.notices.run-setup.{id}")
 }

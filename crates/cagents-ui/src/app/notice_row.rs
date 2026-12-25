@@ -532,6 +532,10 @@ impl Cagents {
                 .worktree_creation_action(*creation, chrome_ui::notice_edit_creation_id(entry.id))
                 .into_iter()
                 .collect(),
+            Some(NoticeKey::PrCheckout(card)) => self
+                .prepared_pr_checkout_action(*card, chrome_ui::notice_check_out_id(entry.id))
+                .into_iter()
+                .collect(),
             Some(NoticeKey::WorktreeSetup(creation)) => self
                 .worktree_setup_action(*creation, chrome_ui::notice_run_setup_id(entry.id))
                 .into_iter()

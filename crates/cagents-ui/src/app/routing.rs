@@ -181,6 +181,7 @@ pub(super) fn user_workspace_message_blocked_while_modal(message: &Message) -> b
         Message::TerminalTransfer(action) => action.is_user_action(),
         Message::NewTerminal
         | Message::RunWorktreeSetup(_)
+        | Message::OpenPreparedPrCheckout(_)
         | Message::OpenCreatedWorktree(_)
         | Message::NewEditor
         | Message::OpenRepository

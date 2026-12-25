@@ -746,6 +746,8 @@ pub enum Message {
     OpenCreatedWorktree(crate::model::OperationId),
     WorktreeSetupPrepared {
         creation: crate::model::OperationId,
+        /// When it began, for someone who waited for it then.
+        asked: std::time::Instant,
         worktree: PathBuf,
         result: Result<Box<crate::worktree_setup::SetupPreparation>, String>,
     },
@@ -864,6 +866,7 @@ pub enum Message {
     /// A mounted inspector's conversation's agents and automations, read
     /// again; see [`chat_activity`].
     ChatActivity(chat_activity::Read),
+    OpenPreparedPrCheckout(CardId),
     PullRequestCheckoutReady {
         card: CardId,
         preparation: crate::model::OperationId,

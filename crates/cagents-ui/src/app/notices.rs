@@ -92,8 +92,9 @@ pub(super) enum NoticeKey {
     /// typed, and opening or deleting what it made withdraw this.
     WorktreeCreate(crate::model::OperationId),
     /// Setting up what this creation made, which nothing is known to have
-    /// begun. Dismissing it is remembered; running it, and making another
-    /// worktree in its place, withdraw it.
+    /// begun, or whose commands wait for someone who went on. Dismissing it is
+    /// remembered; running it, and making another worktree in its place,
+    /// withdraw it.
     WorktreeSetup(crate::model::OperationId),
     /// Deleting this worktree, which is still there. Deleting it again, and
     /// keeping it, withdraw this.
@@ -193,7 +194,8 @@ pub(super) enum NoticeKey {
     MergedWorktree(crate::model::WorktreeId),
     /// The device's home disk is almost full, said once until it has room.
     DiskNearlyFull,
-    /// Preparing to check out the pull request reviewed in this card.
+    /// Preparing to check out the pull request reviewed in this card, or what
+    /// was prepared, for someone who went on.
     PrCheckout(CardId),
     /// Finding the chat to ask about the lines selected in this card.
     AskedLines(CardId),

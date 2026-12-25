@@ -1486,7 +1486,8 @@ fn termination_can_commit_exit_with_a_retained_file_operation() {
 
 #[test]
 fn prepared_pr_checkout_rechecks_original_branch_source_and_update_admission() {
-    for changed in ["none", "branch", "source", "update", "closing"] {
+    for changed in ["none", "went on", "branch", "source", "update", "closing"] {
+        let went_on = changed == "went on";
         let (mut app, project) = pull_request_test_app(&[]);
         let (card, task) = app.add_pull_requests_card("/repo".into());
         drop(task);
@@ -1563,7 +1564,13 @@ fn prepared_pr_checkout_rechecks_original_branch_source_and_update_admission() {
         );
         app.window_exit.update_prepared = changed == "update";
         let preparation = crate::model::OperationId::new();
-        app.preparing_pr_checkouts.insert(card, preparation);
+        app.preparing_pr_checkouts
+            .insert(card, pr_checkout_ui::Preparation::new(preparation));
+        if went_on {
+            app.input_focus.input_trace.record(&iced::Event::Mouse(
+                iced::mouse::Event::ButtonPressed(iced::mouse::Button::Left),
+            ));
+        }
         app.report_notice(TransientNotice::progress(
             Raised::Background,
             NoticeKey::PrCheckout(card),
@@ -1580,6 +1587,7 @@ fn prepared_pr_checkout_rechecks_original_branch_source_and_update_admission() {
                 Some(CardRuntime::PullRequests(_))
             ));
         }
+        let number = target.number;
         drop(app.update(Message::PullRequestCheckoutReady {
             card,
             preparation,
@@ -1588,13 +1596,34 @@ fn prepared_pr_checkout_rechecks_original_branch_source_and_update_admission() {
             target: Box::new(target),
             result: Ok(Box::new(prepared)),
         }));
-        assert!(!app.notices.has(NoticeKey::PrCheckout(card)));
+        assert_eq!(app.notices.has(NoticeKey::PrCheckout(card)), went_on);
         assert!(!app.preparing_pr_checkouts.contains_key(&card));
         assert_eq!(
             app.dialogs.worktree.is_some(),
             changed == "none",
             "{changed}"
         );
+        if went_on {
+            // It asks nothing over what they do now, and waits to be opened.
+            let entry = app
+                .notices
+                .recent()
+                .find(|entry| entry.notice.key == Some(NoticeKey::PrCheckout(card)))
+                .expect("the offer");
+            assert_eq!(
+                entry.notice.message,
+                format!("Pull request #{number} is ready to check out.")
+            );
+            let ways = app.logged_actions(entry);
+            assert_eq!(ways.len(), 1);
+            assert_eq!(ways[0].label, "Check out…");
+            let open = ways[0].message.clone();
+            drop(app.update(open));
+            let draft = &app.dialogs.worktree.as_ref().expect("the dialog").draft;
+            assert_eq!(draft.branch, "origin/feature");
+            assert!(draft.pr_checkout.is_some());
+            assert!(!app.notices.has(NoticeKey::PrCheckout(card)));
+        }
     }
 }
 
@@ -17454,6 +17483,7 @@ pub(super) fn context_inspector_test_app(with_focused_card: bool) -> Cagents {
         slots_ui: slots::State::default(),
         worktree_operations: HashMap::new(),
         preparing_pr_checkouts: HashMap::new(),
+        prepared_pr_checkouts: HashMap::new(),
         tab_moves_focus: false,
         pending_panel_open: None,
         stage_after_save: HashMap::new(),
@@ -23461,8 +23491,10 @@ fn teardown_removed_card_clears_all_per_card_side_tables() {
     app.terminal_close_state
         .uncertain_proofs
         .insert(card, proof);
-    app.preparing_pr_checkouts
-        .insert(card, crate::model::OperationId::new());
+    app.preparing_pr_checkouts.insert(
+        card,
+        pr_checkout_ui::Preparation::new(crate::model::OperationId::new()),
+    );
     app.terminal_close_state.hidden.insert(card);
     app.terminal_close_state.closed_cards.insert(card);
     app.terminal_close_state.proven_gone_cards.insert(card);

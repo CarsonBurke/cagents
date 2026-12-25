@@ -939,6 +939,7 @@ impl Cagents {
             .as_ref()
             .filter(|_| !crate::device::is_remote())
             .map(|session| session.operation_store());
+        let asked = Instant::now();
         cosmic::task::future(async move {
             let target = worktree.clone();
             let result = tokio::task::spawn_blocking(move || {
@@ -955,10 +956,15 @@ impl Cagents {
                     &plan,
                     &CancellationToken::new(),
                 );
-                // The person hears how it went, so a restart has nothing left
-                // to offer.
-                if let Err(error) =
-                    crate::repository::mark_worktree_setup_handled(journal.as_ref(), operation)
+                // Commands are marked once they start: a restart offers again
+                // what never did. Otherwise the person hears how it went, so
+                // there is nothing left to offer.
+                let has_commands = prepared
+                    .as_ref()
+                    .is_ok_and(|prepared| prepared.command.is_some());
+                if !has_commands
+                    && let Err(error) =
+                        crate::repository::mark_worktree_setup_handled(journal.as_ref(), operation)
                 {
                     tracing::warn!(%error, "couldn't record that a worktree's setup was handed over");
                 }
@@ -969,6 +975,7 @@ impl Cagents {
             .and_then(|result| result);
             Message::WorktreeSetupPrepared {
                 creation: operation,
+                asked,
                 worktree,
                 result: result.map(Box::new),
             }
@@ -978,6 +985,7 @@ impl Cagents {
     pub(super) fn finish_worktree_setup_prepare(
         &mut self,
         creation: OperationId,
+        asked: Instant,
         worktree: PathBuf,
         result: Result<crate::worktree_setup::SetupPreparation, String>,
     ) -> Task<Message> {
@@ -990,8 +998,14 @@ impl Cagents {
                     self.status = Some(notice);
                 }
                 if let Some(command) = prepared.command {
-                    return self
-                        .add_terminal_recipe(worktree_setup_launch_recipe(worktree, command));
+                    // Its terminal would take the keyboard from someone who
+                    // went on while the files were copied.
+                    if self.input_focus.input_trace.pressed_since(asked)
+                        && self.offer_ready_setup(creation, &command)
+                    {
+                        return Task::none();
+                    }
+                    return self.start_worktree_setup(creation, worktree, command);
                 }
                 Task::none()
             }
@@ -4794,6 +4808,7 @@ mod tests {
         let terminals = app.cards.len();
         drop(app.update(Message::WorktreeSetupPrepared {
             creation: OperationId::new(),
+            asked: Instant::now(),
             worktree: "/tmp/worktree".into(),
             result: Ok(Box::new(prepared)),
         }));
@@ -4838,6 +4853,7 @@ mod tests {
         let mut app = fixture().app;
         drop(app.update(Message::WorktreeSetupPrepared {
             creation: OperationId::new(),
+            asked: Instant::now(),
             worktree: "/tmp/my worktree".into(),
             result: Err("The disk is full.".into()),
         }));
@@ -5029,6 +5045,7 @@ mod tests {
 
         drop(app.update(Message::WorktreeSetupPrepared {
             creation: OperationId::new(),
+            asked: Instant::now(),
             worktree: "/srv/trees/topic-one".into(),
             result: Err("The disk is full.".into()),
         }));
