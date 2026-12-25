@@ -158,7 +158,7 @@ impl Claude {
             // starts from a fresh read.
             self.permissions = None;
             step.events.push(Event::Error {
-                message: "Claude didn't confirm the permission settings change; the panel shows the settings it reports now".into(),
+                message: chat::failure::permission::change_unconfirmed(),
                 fatal: false,
             });
         }
@@ -193,7 +193,7 @@ impl Claude {
                 .extend(sent_permission_change(request));
         }
         step.events.push(Event::Error {
-            message: format!("{}: {reason}", permission_failure(request)),
+            message: permission_failure(request, reason),
             fatal: false,
         });
         if changes_permissions(request) || !self.unconfirmed_permissions.is_empty() {

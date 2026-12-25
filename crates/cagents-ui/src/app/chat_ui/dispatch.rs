@@ -3487,6 +3487,7 @@ impl Cagents {
                         // unconnected as it was, for the reason it was, and
                         // one cut short by a new start is superseded by it.
                         } else if !(unasked || reading && (runtime.disconnected || starting)) {
+                            runtime.commands.failed_with(&pending, &error);
                             if Runtime::access_failure_kind(provider, &error).is_some() {
                                 runtime.followups_go = None;
                             }
