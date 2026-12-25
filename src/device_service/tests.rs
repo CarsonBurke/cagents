@@ -976,13 +976,14 @@ fn worktree_creation_uses_the_exact_device_branch_tip() {
     assert_eq!(git(&["branch", "--show-current"]), "main\n");
 }
 
-/// A hook can start a watcher or a server that holds Git's output open.
+/// A hook or a filter can start a watcher or a server that holds Git's output
+/// open. These fixtures run no hooks, so a filter does it here.
 #[cfg(feature = "host")]
 #[test]
-fn a_worktree_is_made_when_git_is_done_not_what_its_hook_left_running() {
+fn a_worktree_is_made_when_git_is_done_not_what_it_left_running() {
     let Some(_git_fixture) = crate::repository::isolated_git_test(concat!(
         module_path!(),
-        "::a_worktree_is_made_when_git_is_done_not_what_its_hook_left_running"
+        "::a_worktree_is_made_when_git_is_done_not_what_it_left_running"
     )) else {
         return;
     };
@@ -992,12 +993,20 @@ fn a_worktree_is_made_when_git_is_done_not_what_its_hook_left_running() {
     git_output(&root, &["config", "user.name", "Test"]);
     git_output(&root, &["config", "user.email", "test@example.invalid"]);
     git_output(&root, &["commit", "--allow-empty", "-m", "initial"]);
-    let hook = root.join(".git/hooks/post-checkout");
-    std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
-    std::fs::write(&hook, "#!/bin/sh\nsleep 60 &\n").unwrap();
-    std::fs::set_permissions(&hook, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    std::fs::write(root.join(".gitattributes"), "watched filter=watch\n").unwrap();
+    std::fs::write(root.join("watched"), "content\n").unwrap();
+    git_output(&root, &["add", "."]);
+    git_output(&root, &["commit", "-m", "watched"]);
+    let go = root.join(".git/go");
+    let survived = root.join(".git/survived");
+    let smudge = format!(
+        "(tries=0; while [ ! -e '{}' ] && [ $tries -lt 1200 ]; do sleep 0.05; \
+         tries=$((tries + 1)); done; : > '{}') >/dev/null & cat",
+        go.display(),
+        survived.display()
+    );
+    git_output(&root, &["config", "filter.watch.smudge", &smudge]);
 
-    let started = std::time::Instant::now();
     execute(Operation::Git {
         root: root.clone(),
         operation: GitOperation::CreateWorktree {
@@ -1006,8 +1015,21 @@ fn a_worktree_is_made_when_git_is_done_not_what_its_hook_left_running() {
         },
     })
     .unwrap();
-    assert!(started.elapsed() < std::time::Duration::from_secs(30));
-    assert!(root.join(".worktrees/topic/.git").is_file());
+    assert!(!survived.exists(), "the creation waited for it");
+    assert_eq!(
+        std::fs::read_to_string(root.join(".worktrees/topic/watched")).unwrap(),
+        "content\n"
+    );
+
+    std::fs::write(&go, b"").unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !survived.exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the creation stopped it"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
 }
 
 /// Git keeps a worktree whose files are written when it is stopped in a hook.
