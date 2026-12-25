@@ -593,6 +593,30 @@ class ReleaseMetadata(unittest.TestCase):
         printed = run("notes", "--repository", str(repository), "--to", "HEAD", "--version", "0.2.14").stdout
         self.assertEqual(printed, "### Changed\n- Show edits as cards (#2)\n- Attach any file to a chat (#1)\n")
 
+    def test_an_abandoned_version_is_listed_and_its_summary_goes_to_the_next(self):
+        entry = {"tag": "v0.9.1", "date": "2026-12-26", "headline": "One.", "new": ["A.", "B.", "C.", "D."]}
+        following = {"tag": "v0.9.2", "date": "2026-12-27", "headline": "Two.", "new": ["E.", "F."], "fixed": ["G."]}
+        for name, before, after in (
+            ("alone", [entry], [entry | {"tag": "v0.9.2"}]),
+            ("beside the next one's", [following, entry], [following | {"new": ["E.", "F.", "A.", "B.", "C."]}]),
+            ("without one", [], []),
+        ):
+            with self.subTest(name), tempfile.TemporaryDirectory(dir=self.root) as directory:
+                repository = Path(directory)
+                (repository / "scripts").mkdir()
+                (repository / "website").mkdir()
+                script = repository / "scripts/release-metadata"
+                shutil.copy2(SCRIPT, script)
+                releases = repository / "website/releases.json"
+                releases.write_text(json.dumps(before))
+                give_up = ("abandon", "--repository", str(repository), "--version", "0.9.1", "--next", "0.9.2",
+                           "--reason", "a canary could not update to it " * 5)
+                for _ in range(2):
+                    self.assertEqual(run(*give_up).returncode, 0)
+                    self.assertEqual(json.loads(releases.read_text()), after)
+                    listed = script_loader.load_script("abandoned_release_metadata", script).ABANDONED_TAGS
+                    self.assertEqual(listed, metadata.ABANDONED_TAGS | {"v0.9.1"})
+
     def summaries(self, entries) -> Path:
         path = self.root / "releases.json"
         path.write_text(json.dumps(entries))

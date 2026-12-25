@@ -1,0 +1,311 @@
+# `release ship`, sourced by scripts/release and made of the steps of its other
+# commands: from a commit main has built and tested to a release everybody is
+# offered. Where a release stands is read from GitHub each time, so a ship that
+# was interrupted goes on from there, on any computer.
+
+CANARY_WORKFLOW=release-canary.yml
+SHIP_POLL_SECONDS=${CAGENTS_RELEASE_POLL_SECONDS:-15}
+# How often in a row GitHub may show no run, or not answer, before ship gives up.
+SHIP_POLL_LIMIT=12
+STEP_STARTED=0
+
+duration() {
+    if (($1 < 60)); then printf '%d s' "$1"; else printf '%d min %02d s' $(($1 / 60)) $(($1 % 60)); fi
+}
+
+# Says that a step is done, and how long it took.
+step() {
+    printf '%s (%s)\n' "$1" "$(duration $((SECONDS - STEP_STARTED)))"
+    STEP_STARTED=$SECONDS
+}
+
+# One ship at a time on a computer, run with main's release tooling: from a
+# checkout whose own differs, it goes on in a worktree of main it keeps for this.
+prepare_ship() {
+    local changed main repository worktree
+    if [[ -z ${CAGENTS_SHIP_RELAUNCHED:-} ]]; then
+        mkdir -p -- "$BUNDLES"
+        # The lock stays with the process through the exec below.
+        exec 8>"$BUNDLES/.ship.lock"
+        flock -n 8 || fail 'another release ship is running on this computer'
+        main=$(main_on_origin) || exit 1
+        changed=$(tooling_changes "$main") || exit 1
+        if [[ -n $changed ]]; then
+            repository=$(main_worktree)
+            worktree=$repository/.worktrees/ship
+            printf 'Going on with the release tooling of main, in %s.\n' "$worktree"
+            if [[ -e $worktree ]]; then
+                git -C "$worktree" checkout --quiet --detach "$main"
+            else
+                repository_git worktree add --quiet --detach "$worktree" "$main"
+            fi || fail "cannot check out main in $worktree"
+            CAGENTS_SHIP_RELAUNCHED=1 exec "$worktree/scripts/release" "${ARGUMENTS[@]}"
+        fi
+    fi
+    require_current_tooling
+}
+
+# Why the newest candidates that main got after CHOSEN, or at all when that is
+# empty, are not taken. Those of a tagged version count only by name.
+print_passed_over() {
+    local rows=$1 verdicts=$2 chosen=$3 sha state reason shown=0
+    while IFS=$'\t' read -r sha state reason; do
+        [[ $sha =~ ^[0-9a-f]{40}$ ]] || continue
+        repository_git merge-base --is-ancestor "$sha" "$MAIN" 2>/dev/null || continue
+        if [[ -n $chosen ]] && repository_git merge-base --is-ancestor "$sha" "$chosen"; then continue; fi
+        case $state in
+            unchecked) ;;
+            false) reason='it has no Apple Silicon bundle yet' ;;
+            *)
+                case $(jq -r --arg sha "$sha" '.verdicts[$sha]' <<< "$verdicts") in
+                    true)
+                        [[ -n $COMMIT ]] || continue
+                        reason="its version, $(version_at "$sha"), is tagged already"
+                        ;;
+                    false) reason='its tests failed' ;;
+                    *) reason='its tests have not finished' ;;
+                esac
+                ;;
+        esac
+        printf 'Not taken: %s, as %s.\n' "$(repository_git log -1 --format='%h %s' "$sha")" "$reason"
+        (((shown += 1) < 5)) || break
+    done <<< "$rows"
+}
+
+# The commits whose files GitHub is building, or about to.
+print_being_built() {
+    local runs title url
+    runs=$(gh run list -R "$GITHUB_REPOSITORY" --workflow release.yml --branch main --event workflow_dispatch --limit 20 \
+        --json status,displayTitle,url | jq -r '.[] | select(.status != "completed") | "\(.displayTitle)\t\(.url)"') || return 0
+    while IFS=$'\t' read -r title url; do
+        [[ $title =~ ^Qualify\ ([0-9a-f]{40})$ ]] || continue
+        printf 'Being built: %s (%s)\n' \
+            "$(repository_git log -1 --format='%h %s' "${BASH_REMATCH[1]}" 2>/dev/null || echo "${BASH_REMATCH[1]}")" "$url"
+    done <<< "$runs"
+}
+
+# Sets SHIP_SHA to the commit to release: COMMIT, or the newest of main whose
+# tests passed and whose files for Linux, Apple Silicon and updates are complete.
+choose_shipped() {
+    local rows verdicts released selected behind only=
+    local -a complete=()
+    [[ -z $COMMIT ]] || only=$(commit_on_main "$COMMIT") || exit 1
+    rows=$(CAGENTS_RELEASE_GITHUB_REPOSITORY=$GITHUB_REPOSITORY \
+        "$ROOT_DIR/scripts/release-actions" qualified-commits ${only:+"$only"}) \
+        || fail 'cannot read what GitHub Actions has built of main'
+    mapfile -t complete < <(awk -F '\t' '$2 == "true" {print $1}' <<< "$rows")
+    verdicts='{"verdicts": {}}'
+    ((${#complete[@]} == 0)) || verdicts=$(tested_commits "${complete[@]}") || fail 'cannot read which commits passed their tests'
+    released=$(sed -n 's#.*refs/tags/v##p' <<< "$RELEASE_TAGS" | jq -R . | jq -sc .)
+    if ! selected=$(newest_qualified_actions "$(printf '%s\ttrue\n' "${complete[@]}")" "$verdicts" "$released"); then
+        print_passed_over "$rows" "$verdicts" ''
+        print_being_built
+        [[ -n $only ]] || fail "no commit of main can be released yet: each needs passing tests and a finished qualification run (https://github.com/$GITHUB_REPOSITORY/actions/workflows/release.yml). Run ship again once one has both"
+        [[ -n $rows ]] || fail "GitHub has built no bundles of $only; start that: gh workflow run release.yml -R $GITHUB_REPOSITORY --ref main -f commit=$only -f verify_macos=true"
+        fail "$only cannot be released yet"
+    fi
+    read -r SHIP_SHA behind _ <<< "$selected"
+    VERSION=$(version_at "$SHIP_SHA") || exit 1
+    TAG=v$VERSION
+    printf '%s would be %s\n' "$TAG" "$(repository_git log -1 --format='%H (%s)' "$SHIP_SHA")"
+    if ((behind > 0)); then
+        printf 'It is %s commit(s) behind main and leaves out:\n' "$behind"
+        repository_git log --oneline --first-parent -20 "$SHIP_SHA..$MAIN" | sed 's/^/  /'
+        ((behind <= 20)) || printf '  and %s older\n' $((behind - 20))
+    fi
+    [[ -n $only ]] || print_passed_over "$rows" "$verdicts" "$SHIP_SHA"
+}
+
+# What people will read about SHA before they update, without Markdown's escapes.
+print_shipped_notes() {
+    local notes summary changes
+    notes=$(cut_notes "$1" "$RELEASE_TAGS") || exit 1
+    if grep -qx '## Every change' <<< "$notes"; then
+        summary=$(sed -e '/^## Every change$/,$d' -e 's/\\\([[:punct:]]\)/\1/g' -e 's/^./  &/' <<< "$notes")
+        changes=$(sed '1,/^## Every change$/d' <<< "$notes" | grep -c '^- ' || :)
+        printf '\nIts notes, over the list of its %s changes:\n\n%s\n\n' "$changes" "$summary"
+    else
+        printf '\nwebsite/releases.json has no summary of %s at that commit, so people see only the list of its %s changes.\n\n' \
+            "$TAG" "$(grep -c '^- ' <<< "$notes" || :)"
+    fi
+}
+
+# Tags the chosen commit and pushes the tag, which starts the workflow that
+# signs its files.
+start_shipped() {
+    local answer sha=$1
+    if [[ $YES == false ]]; then
+        printf 'Its tag cannot be moved. Two fresh machines then update to it, and if that works everybody is offered it.\n'
+        read -r -p "Type $VERSION to release it: " answer || :
+        [[ $answer == "$VERSION" ]] || fail 'nothing released'
+    fi
+    STEP_STARTED=$SECONDS
+    tag_commit "$sha"
+    require_admission "$sha"
+    record_fw16_tests "$sha"
+    repository_git push --quiet origin "refs/tags/$TAG" || fail "cannot push $TAG to origin"
+    step "Tagged $TAG"
+}
+
+# The newest run of WORKFLOW on BRANCH that EVENT started, named TITLE if that is
+# given, as "ID ATTEMPT STATUS URL"; nothing without one.
+newest_run() {
+    gh run list -R "$GITHUB_REPOSITORY" --workflow "$1" --branch "$2" --event "$3" --limit 50 \
+        --json databaseId,attempt,status,url,displayTitle \
+        | jq -r --arg title "$4" 'map(select($title == "" or .displayTitle == $title))
+            | select(length > 0) | max_by(.databaseId) | "\(.databaseId) \(.attempt) \(.status) \(.url)"'
+}
+
+# Waits until that run has ended, and sets RUN_ID, RUN_ATTEMPT and RUN_URL. Fails
+# if GitHub starts none, or none but AFTER, an "ID ATTEMPT" that ended before.
+await_run() {
+    local workflow=$1 branch=$2 event=$3 title=$4 after=$5 row status shown='' missing=0 failures=0
+    while :; do
+        if row=$(newest_run "$workflow" "$branch" "$event" "$title"); then
+            failures=0
+            read -r RUN_ID RUN_ATTEMPT status RUN_URL <<< "$row"
+            if [[ -n $row && "$RUN_ID $RUN_ATTEMPT" != "$after" ]]; then
+                [[ $status != completed ]] || return 0
+                [[ -n $shown ]] || printf '  %s\n' "$RUN_URL"
+                shown=true
+            elif (((missing += 1) >= SHIP_POLL_LIMIT)); then
+                return 1
+            fi
+        elif (((failures += 1) >= SHIP_POLL_LIMIT)); then
+            fail "cannot read the runs of $workflow on GitHub; run ship again to go on"
+        fi
+        sleep "$SHIP_POLL_SECONDS"
+    done
+}
+
+# Waits for the workflow's signed draft, whose failed jobs it runs again once,
+# and publishes it as a prerelease, which nobody is offered.
+ship_draft() {
+    local reason digest
+    local -a run=(release.yml "$TAG" push '')
+    await_run "${run[@]}" '' \
+        || fail "GitHub has started no release workflow run for $TAG: https://github.com/$GITHUB_REPOSITORY/actions/workflows/release.yml"
+    reason=$(draft_not_ready)
+    if [[ -n $reason ]]; then
+        gh run rerun "$RUN_ID" --failed -R "$GITHUB_REPOSITORY" >/dev/null || fail "$reason"
+        printf 'Running the failed jobs of the release workflow again.\n'
+        await_run "${run[@]}" "$RUN_ID $RUN_ATTEMPT" || fail "$reason"
+        reason=$(draft_not_ready)
+        [[ -z $reason ]] || fail "$reason. If the fault is in $TAG itself, give it up, and ship releases the next version: scripts/release abandon $VERSION --reason TEXT"
+    fi
+    step "Signed $TAG and left it as a draft"
+    digest=$(published_metadata) || exit 1
+    summaries_arguments
+    "$ROOT_DIR/scripts/publish-release" --version "$VERSION" --promote "$digest" --summaries "$SUMMARIES_FILE" >/dev/null \
+        || fail "$TAG is not published; once the cause is fixed, run ship again"
+    step "Published $TAG as a prerelease, which nobody is offered"
+}
+
+# What FILE says the canaries of the metadata DIGEST showed: passed, failed, or
+# unfinished, which says nothing about the release. A failed one counts whatever
+# it could read of the release.
+canary_outcome() {
+    jq -rs --arg version "$VERSION" --arg digest "$2" '
+        if length != 1 or (.[0] | (type != "object") or .version != $version) then "unfinished"
+        else .[0] | (try [.canaries[] | {platform, to_this, from_this}] catch []) as $canaries
+            | if any($canaries[]; .to_this == "failed" or .from_this == "failed") then "failed"
+            elif .metadata_sha256 == $digest
+                and ([$canaries[].platform] | sort) == ["aarch64-apple-darwin", "x86_64-unknown-linux-gnu"]
+                and all($canaries[]; .to_this == "passed") then "passed"
+            else "unfinished" end
+        end' "$1" 2>/dev/null || echo unfinished
+}
+
+# Sets CANARIES to a file which says that a Linux computer and a Mac updated to
+# the prerelease. Gives the release up if one of them could not.
+ship_canaries() {
+    local digest outcome row after='' started=false
+    local -a run=("$CANARY_WORKFLOW" main workflow_dispatch "Canary $VERSION")
+    digest=$(published_metadata) || exit 1
+    if [[ -n $CANARIES ]]; then
+        [[ -f $CANARIES ]] || fail "there is no $CANARIES"
+        outcome=$(canary_outcome "$CANARIES" "$digest")
+        [[ $outcome != failed ]] || give_up_shipped "a canary could not update to it"
+        [[ $outcome == passed ]] || fail "$CANARIES does not say that both canaries updated to $TAG with metadata $digest; see docs/releasing.md#canaries"
+        return
+    fi
+    if ! repository_git cat-file -e "$MAIN:.github/workflows/$CANARY_WORKFLOW" 2>/dev/null; then
+        print_canary_steps
+        exit 1
+    fi
+    SHIP_DIR=$(mktemp -d "${TMPDIR:-/var/tmp}/cagents-ship.XXXXXX")
+    row=$(newest_run "${run[@]}") || fail "cannot read the runs of $CANARY_WORKFLOW on GitHub; run ship again to go on"
+    while :; do
+        if [[ -z $row ]]; then
+            gh workflow run "$CANARY_WORKFLOW" -R "$GITHUB_REPOSITORY" --ref main -f "version=$VERSION" >/dev/null \
+                || fail "cannot start the canaries of $TAG; run ship again to go on"
+            started=true
+        fi
+        await_run "${run[@]}" "$after" || fail "GitHub has not started the canaries of $TAG; run ship again to go on"
+        CANARIES=$SHIP_DIR/$RUN_ID-$RUN_ATTEMPT/canaries.json
+        outcome=unfinished
+        if gh run download "$RUN_ID" -R "$GITHUB_REPOSITORY" -n canaries -D "${CANARIES%/*}" >/dev/null 2>&1; then
+            outcome=$(canary_outcome "$CANARIES" "$digest")
+        fi
+        case $outcome in
+            passed) step "A fresh Linux and a fresh Mac machine updated to $TAG"; return ;;
+            failed) give_up_shipped "a canary could not update to it ($RUN_URL)" ;;
+        esac
+        # Machines that never ran or broke off say nothing about the release.
+        [[ $started == false ]] || fail "the canaries of $TAG did not finish, so it stays a prerelease: $RUN_URL. Run ship again to start them anew"
+        after="$RUN_ID $RUN_ATTEMPT" row=
+    done
+}
+
+# Gives up the shipped version for REASON: main starts the next one.
+give_up_shipped() {
+    ABANDON_REASON=$1
+    start_next_version
+    step "Gave up $TAG"
+    fail "$TAG stays a prerelease that nobody is offered: $1. Once main has the repair, ship again: it releases the next version"
+}
+
+ship() {
+    local state sha chosen
+    trap remove_scratch EXIT
+    trap 'exit 1' HUP INT TERM
+    AGAIN='scripts/release ship'
+    read_origin
+    VERSION=$(version_at "$MAIN") || exit 1
+    TAG=v$VERSION
+    sha=$(pushed_commit) || exit 1
+    if [[ -z $sha ]]; then
+        choose_shipped
+        sha=$SHIP_SHA
+        "$ROOT_DIR/scripts/release-actions" require-desktop-source "$sha" "$VERSION" || exit 1
+        require_update_sources "$sha"
+        print_shipped_notes "$sha"
+        [[ $DRY_RUN == false ]] || return 0
+        start_shipped "$sha"
+        state=none
+    else
+        # Main declares a version whose tag is pushed until that release is done.
+        if [[ -n $COMMIT ]]; then
+            chosen=$(commit_on_main "$COMMIT") || exit 1
+            [[ $chosen == "$sha" ]] || fail "$TAG is on its way, from $sha: finish it first, without --commit"
+        fi
+        state=$(release_state) || exit 1
+        case $state in
+            none) printf '%s is tagged, and not signed yet.\n' "$TAG" ;;
+            published) printf '%s is offered to everybody already.\n' "$TAG" ;;
+            *) printf '%s is a %s.\n' "$TAG" "$state" ;;
+        esac
+        [[ $DRY_RUN == false ]] || return 0
+        # Origin's release tags never move, so they win over any made here.
+        repository_git fetch --quiet --no-tags origin '+refs/tags/v*:refs/tags/v*' || fail 'cannot fetch the release tags from origin'
+    fi
+    if [[ $state == none || $state == draft ]]; then
+        ship_draft
+        state=prerelease
+    fi
+    [[ $state != prerelease ]] || ship_canaries
+    YES=true
+    offer_release
+    step "Offered $TAG to everybody"
+    printf '%s is out, %s after ship began.\n' "$TAG" "$(duration "$SECONDS")"
+}

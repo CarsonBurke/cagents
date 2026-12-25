@@ -59,6 +59,7 @@ import string
 import subprocess
 import sys
 import tempfile
+import textwrap
 from pathlib import Path
 
 SCHEMA = 2
@@ -461,14 +462,70 @@ UNSHIPPED = re.compile(
     r"|(^|/)tests(/|\.rs$)|_tests?\.rs$")
 # Tags pushed for a release that was never published. The release tag ruleset
 # forbids deleting or moving them, so notes for the next release must not start
-# there. v0.2.5's Linux build ran Ghostty code compiled for the build host's CPU
-# and crashed with SIGILL on the draft job's runner.
-ABANDONED_TAGS = frozenset({"v0.2.5", "v0.2.7", "v0.2.10", "v0.2.11", "v0.2.13", "v0.2.14", "v0.2.16", "v0.2.17"})
+# there; nor at a prerelease nobody was offered. `abandon` adds one, with its reason.
+ABANDONED_TAGS = frozenset({
+    # Its Linux build ran Ghostty code compiled for the build host's CPU and
+    # crashed with SIGILL on CPUs that lack its instructions.
+    "v0.2.5",
+    # hdiutil sized its Apple Silicon disk image too small for the payload.
+    "v0.2.7",
+    # Apple's linker on the macOS runner image of December 7 could not link its
+    # daemon, which referenced the address of an initializer entry that linker gives none.
+    "v0.2.10",
+    # Its source retired protocol 283, which 0.2.9 serves, so 0.2.9 could not
+    # have updated to it live.
+    "v0.2.11",
+    # Its source retired protocol 304, which 0.2.12 serves, so 0.2.12 could not
+    # have updated to it live.
+    "v0.2.13",
+    # Updating a 0.2.12 install with the Permission reviewer on failed its
+    # recovery check: the update closed the reviewer's chat it still expected.
+    "v0.2.14",
+    # scripts/release-actions used an associative array, which macOS's Bash 3.2 lacks.
+    "v0.2.16",
+    # packaging/macos/smoke expected the message of a refused second update in its old words.
+    "v0.2.17",
+})
 # The curated summaries, read from the released source itself: its metadata is
 # signed before main could be consulted.
 RELEASES_PATH = "website/releases.json"
 # Between a curated summary and the commit notes, as in the release body.
 EVERY_CHANGE = "## Every change"
+
+
+def abandon(repository: Path, version: str, following: str, reason: str) -> None:
+    """List VERSION's tag as abandoned for REASON in REPOSITORY, and give its
+    curated summary to the version FOLLOWING it. If that has one, its headline
+    stays, and its lists are filled up from the other's."""
+    tag, next_tag = f"v{version}", f"v{following}"
+    if version_key(version) is None or version_key(following) is None or version_key(following) <= version_key(version):
+        raise Refused(f"{following} does not follow {version}")
+    if not reason.strip() or "\n" in reason or not reason.isprintable():
+        raise Refused("the reason must be one line of text")
+    script = repository / "scripts/release-metadata"
+    source = script.read_text(encoding="utf-8")
+    listed = re.search(r"^ABANDONED_TAGS = frozenset\(\{\n(.*?)^\}\)$", source, re.MULTILINE | re.DOTALL)
+    if listed is None:
+        raise Refused(f"{script} has no list of abandoned tags")
+    if f'"{tag}"' not in listed[1]:
+        comment = textwrap.fill(reason.strip(), 96, initial_indent="    # ", subsequent_indent="    # ")
+        script.write_text(f'{source[:listed.end(1)]}{comment}\n    "{tag}",\n{source[listed.end(1):]}', encoding="utf-8")
+    path = repository / RELEASES_PATH
+    if not path.exists():
+        return
+    releases = json.loads(path.read_text(encoding="utf-8"))
+    given_up = next((entry for entry in releases if entry["tag"] == tag), None)
+    if given_up is None:
+        return
+    successor = next((entry for entry in releases if entry["tag"] == next_tag), None)
+    if successor is None:
+        given_up["tag"] = next_tag
+    else:
+        for name, _, _, most in SUMMARY_LISTS:
+            if lines := [*successor.get(name, []), *given_up.get(name, [])]:
+                successor[name] = lines[:most]
+        releases.remove(given_up)
+    path.write_text(json.dumps(releases, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
 
 def previous_release(repository: Path, version: str, advertised_tags: str | None) -> str | None:
@@ -828,6 +885,11 @@ def main() -> int:
     commit_notes_parser = commands.add_parser("commit-notes")
     commit_notes_parser.add_argument("--metadata", type=Path, required=True)
     commit_notes_parser.add_argument("--version", required=True)
+    abandon_parser = commands.add_parser("abandon")
+    abandon_parser.add_argument("--repository", type=Path, required=True)
+    abandon_parser.add_argument("--version", required=True)
+    abandon_parser.add_argument("--next", dest="following", required=True)
+    abandon_parser.add_argument("--reason", required=True)
     feed_parser = commands.add_parser("feed")
     feed_parser.add_argument("--dir", type=Path, required=True)
     feed_parser.add_argument("--feed", type=Path, required=True)
@@ -862,6 +924,8 @@ def main() -> int:
             sys.stdout.write(notes(arguments.repository, start, arguments.to, arguments.version))
         elif arguments.command == "summary":
             sys.stdout.write(summary(arguments.releases, arguments.version))
+        elif arguments.command == "abandon":
+            abandon(arguments.repository, arguments.version, arguments.following, arguments.reason)
         elif arguments.command == "commit-notes":
             if version_key(arguments.version) is None:
                 raise Refused("version must be a stable semantic version")

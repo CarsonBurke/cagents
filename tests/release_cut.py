@@ -101,10 +101,37 @@ case "$1 $2" in
                 prerelease) json='{"isDraft": false, "isPrerelease": true}' ;;
                 published) json='{"isDraft": false, "isPrerelease": false}' ;;
             esac
-            jq -r "${@: -1}" <<< "$json"
+            # The files with GitHub's digests: the draft's, or a local cut's.
+            files=$FIXTURE/drafts/$3
+            [[ -d $files ]] || files=$FIXTURE/bundles/${3#v}
+            assets=$(cd "$files" 2>/dev/null && sha256sum -- * | jq -R 'split("  ") | {name: .[1], digest: "sha256:\(.[0])"}' | jq -s .)
+            jq -r "${@: -1}" <<< "$(jq --argjson assets "${assets:-[]}" '.assets = $assets' <<< "$json")"
         fi ;;
-    "run list") cat "$FIXTURE/runs" 2>/dev/null \
-        || echo '[{"databaseId": 1, "status": "completed", "conclusion": "success", "url": "https://github.com/CarsonBurke/cagents/actions/runs/1"}]' ;;
+    "run list")
+        # The canaries' runs, each of which ends after one look at it.
+        if [[ " $* " == *" release-canary.yml "* ]]; then
+            runs=$FIXTURE/canary-runs
+            [[ -e $runs ]] || { echo '[]'; exit 0; }
+            cat "$runs"
+            jq '.[0].status = "completed"' "$runs" > "$runs.next" && mv "$runs.next" "$runs"
+            exit 0
+        fi
+        # The tag's run, which leaves the draft its files were prepared for.
+        [[ ! -e $FIXTURE/release-state && -e $FIXTURE/signs ]] && echo draft > "$FIXTURE/release-state"
+        cat "$FIXTURE/runs" 2>/dev/null \
+        || echo '[{"databaseId": 1, "status": "completed", "conclusion": "success", "attempt": 1, "displayTitle": "Release", "url": "https://github.com/CarsonBurke/cagents/actions/runs/1"}]' ;;
+    "run rerun")
+        [[ -e $FIXTURE/rerun-runs ]] || exit 1
+        mv "$FIXTURE/rerun-runs" "$FIXTURE/runs" ;;
+    "workflow run")
+        # Starts the next run of the canaries, whose result is canaries-ID.json.
+        id=$(($(jq '.[0].databaseId' "$FIXTURE/canary-runs" 2>/dev/null || echo 500) + 1))
+        input=${@: -1}
+        jq -n --argjson id "$id" --arg title "Canary ${input#version=}" '[{databaseId: $id, attempt: 1, status: "in_progress",
+            displayTitle: $title, url: "https://github.com/CarsonBurke/cagents/actions/runs/\($id)"}]' > "$FIXTURE/canary-runs" ;;
+    "run download")
+        [[ -e $FIXTURE/canaries-$3.json ]] || { echo "no artifact matches any of the names" >&2; exit 1; }
+        mkdir -p "${@: -1}" && cp "$FIXTURE/canaries-$3.json" "${@: -1}/canaries.json" ;;
     "release download")
         version=${3#v} patterns=()
         while (($#)); do [[ $1 == -D ]] && directory=$2; [[ $1 == -p ]] && patterns+=("$2"); shift; done
@@ -347,7 +374,7 @@ class ReleaseCut(unittest.TestCase):
         self.tool(self.host / "repo/scripts/main-build-sentinel", SENTINEL)
         # The repository: the release scripts under test, and stand-ins for
         # what they hand on to.
-        for name in ("release", "release-github-tags.sh", "release-metadata", "check-update-sources",
+        for name in ("release", "release-ship.sh", "release-github-tags.sh", "release-metadata", "check-update-sources",
                      "protocol_contract_source.py"):
             shutil.copy2(ROOT / "scripts" / name, self.repo / "scripts" / name)
         shutil.copy2(ROOT / "scripts/release-actions", self.repo / "scripts/real-release-actions")
@@ -397,6 +424,7 @@ class ReleaseCut(unittest.TestCase):
         self.env = {key: value for key, value in os.environ.items() if not key.startswith(("CAGENTS_", "GIT_", "GITHUB_"))} | {
             "HOME": str(self.home), "FIXTURE": str(self.root), "PATH": f"{self.bin}:/usr/bin:/bin",
             "CAGENTS_RELEASE_BUNDLES": str(self.root / "bundles"), "XDG_STATE_HOME": str(self.home / ".state"),
+            "CAGENTS_RELEASE_POLL_SECONDS": "0",
             "CAGENTS_RELEASE_REHEARSAL_ROOT": str(self.root / "cr")}
 
     def tool(self, path, text):
@@ -1322,15 +1350,6 @@ exec /usr/bin/git "$@"
         self.assertIn("the latest release is v0.2.3, not v0.2.4", self.release("offer", "0.2.4").stderr)
         self.assertFalse(any(line.startswith("pr ") for line in self.log("gh.log")))
         self.assertEqual(sum("--offer" in line for line in self.log("calls.log")), 1)
-
-    def test_an_offer_whose_records_are_lost_names_the_way_that_needs_none(self):
-        self.prereleased()
-        shutil.rmtree(self.root / "bundles/0.2.4")
-        lost = self.release("offer", "0.2.4", "--canaries", "passed.json", "--yes")
-        self.assertEqual(lost.returncode, 1)
-        self.assertIn("If the record was lost, and FILE has the metadata_sha256 that publish printed: "
-                      "scripts/publish-release --version 0.2.4 --offer METADATA_SHA256 --canaries FILE, "
-                      "then scripts/release offer 0.2.4\n", lost.stderr)
 
     def test_offer_makes_it_the_latest_then_lands_the_next_versions_bump(self):
         digest = self.prereleased()
@@ -2361,6 +2380,201 @@ exec /usr/bin/git "$@"
         ]}))
         accepted = self.release("rehearse", "0.2.4", "--from-draft")
         self.assertEqual(accepted.returncode, 0, accepted.stderr)
+
+    def shippable(self, *, canaries=True):
+        """Main has a commit GitHub has built for both platforms and whose tests
+        passed; its tag's workflow signs a draft. Returns it and the digest of its metadata."""
+        workflow = self.repo / ".github/workflows/release-canary.yml"
+        if canaries:
+            workflow.parent.mkdir(parents=True)
+            workflow.write_text("name: Canary\n")
+        website = self.repo / "website/releases.json"
+        website.parent.mkdir()
+        website.write_text(json.dumps([
+            {"tag": "v0.2.4", "date": "2026-12-26", "headline": "It asks before it closes.", "new": ["One thing."]},
+        ], indent=2) + "\n")
+        sha = self.commit("feat(chat): ask before closing")
+        self.git("push", "-q", "origin", "main")
+        self.qualified({sha: True})
+        draft = self.root / "drafts/v0.2.4"
+        draft.mkdir(parents=True)
+        (draft / "release-metadata.json").write_text('{"version": "0.2.4"}\n')
+        (self.root / "signs").touch()
+        return sha, hashlib.sha256((draft / "release-metadata.json").read_bytes()).hexdigest()
+
+    def qualified(self, commits, platforms=("linux", "macos")):
+        """GitHub has built `commits`, oldest first, for `platforms`; each maps to whether its tests passed."""
+        runs = [self.qualification(100 + idx, sha, platforms) for idx, sha in enumerate(commits)]
+        (self.root / "qualified-runs").write_text(json.dumps({"workflow_runs": runs}))
+        for sha, passed in commits.items():
+            if passed is not None:
+                self.verdict(sha, passed)
+
+    def canaries(self, digest, run_id=None, linux="passed", mac="passed"):
+        """What the canaries showed: the result of the workflow's run `run_id`, or a file."""
+        path = self.root / (f"canaries-{run_id}.json" if run_id else "canaries.json")
+        path.write_text(json.dumps({"version": "0.2.4", "metadata_sha256": digest, "canaries": [
+            {"platform": TARGET, "to_this": linux, "from_this": "not run"},
+            {"platform": "aarch64-apple-darwin", "to_this": mac, "from_this": "not run"}]}))
+        return str(path)
+
+    def publications(self):
+        return [line for line in self.log("calls.log") if line.startswith("publish-release")]
+
+    def test_a_dry_run_of_ship_names_the_newest_complete_commit_and_what_it_leaves_out(self):
+        self.qualified({self.bump: True, self.feature: True, self.fix: False})
+        result = self.release("ship", "--dry-run")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(f"v0.2.4 would be {self.feature} (feat(chat): something people asked for)\n"
+                      f"It is 1 commit(s) behind main and leaves out:\n  {self.fix[:7]}", result.stdout)
+        self.assertRegex(result.stdout, r"Not taken: \w+ fix\(terminal\): something that broke, as its tests failed\.")
+        self.assertIn("has no summary of v0.2.4 at that commit", result.stdout)
+        # One that lacks its Mac bundle or its tests is no candidate, by name either.
+        self.qualified({self.fix: True}, platforms=("linux",))
+        refused = self.release("ship", "--dry-run", "--commit", self.fix)
+        self.assertIn("it has no Apple Silicon bundle yet", refused.stdout)
+        self.assertIn(f"{self.fix} cannot be released yet", refused.stderr)
+        self.assertIn("GitHub has built no bundles of", self.release("ship", "--commit", self.feature).stderr)
+        self.qualified({self.feature: None})
+        shutil.rmtree(self.host / ".local/state/cagents-main-sentinel")
+        (self.root / "runs").write_text(json.dumps([{"status": "in_progress", "displayTitle": f"Qualify {self.fix}", "url": "its page"}]))
+        refused = self.release("ship", "--dry-run")
+        self.assertIn("its tests have not finished", refused.stdout)
+        self.assertRegex(refused.stdout, r"Being built: \w+ fix\(terminal\): something that broke \(its page\)")
+        self.assertIn("no commit of main can be released yet", refused.stderr)
+        self.assertEqual(self.git("tag", "--list", "v0.2.4"), "")
+        self.assertEqual(self.git("tag", "--list", "v0.2.4", cwd=self.origin), "")
+
+    def test_ship_takes_a_commit_of_main_to_everybody(self):
+        sha, digest = self.shippable()
+        self.canaries(digest, 501)
+        self.assertIn("nothing released", self.release("ship", stdin="0.2.3\n").stderr)
+        self.assertEqual(self.git("tag", "--list", "v0.2.4", cwd=self.origin), "")
+        result = self.release("ship", stdin="0.2.4\n")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("  It asks before it closes.", result.stdout)
+        self.assertEqual(self.git("rev-parse", "v0.2.4^{commit}", cwd=self.origin), sha)
+        self.assertIn("release-actions admit v0.2.4 public=ssh-ed25519 FIXTURE", self.log("calls.log"))
+        promoted, offered = self.publications()
+        self.assertEqual(promoted, f"publish-release --version 0.2.4 --promote {digest}")
+        self.assertRegex(offered, f"publish-release --version 0.2.4 --offer {digest} --canaries /.*/501-1/canaries.json")
+        self.assertIn("workflow run release-canary.yml -R CarsonBurke/cagents --ref main -f version=0.2.4", self.log("gh.log"))
+        self.assertLess(self.log("calls.log").index(offered), self.log("calls.log").index("land-pr 77 -R CarsonBurke/cagents"))
+        self.assertRegex(result.stdout, r"v0\.2\.4 is out, \d+ s after ship began\.\n$")
+        # The draft was not rehearsed, and nothing asks for that.
+        self.assertFalse((self.root / "rehearse.log").exists())
+        self.assertNotIn("rehearse", result.stdout)
+
+    def test_ship_goes_on_from_where_the_release_stands(self):
+        sha, digest = self.shippable()
+        self.git("tag", "-a", "v0.2.4", "-m", "v0.2.4", sha)
+        self.git("push", "-q", "origin", "v0.2.4")
+        self.git("tag", "-d", "v0.2.4")
+        self.assertIn(f"v0.2.4 is on its way, from {sha}", self.release("ship", "--commit", self.fix).stderr)
+        self.assertEqual(self.release("ship", "--dry-run").stdout, "v0.2.4 is tagged, and not signed yet.\n")
+        # The canaries of an earlier ship have passed since: they are not run again.
+        self.state("prerelease")
+        self.canaries(digest, 400)
+        (self.root / "canary-runs").write_text(json.dumps([{
+            "databaseId": 400, "attempt": 1, "status": "in_progress", "displayTitle": "Canary 0.2.4", "url": "fixture"}]))
+        result = self.release("ship")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual([line.split()[3] for line in self.publications()], ["--offer"])
+        self.assertFalse(any(line.startswith("workflow run") for line in self.log("gh.log")))
+        # Offered, with main's next version still to come: only that is left.
+        result = self.release("ship")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len(self.publications()), 1)
+        self.assertEqual(sum(line.startswith("land-pr") for line in self.log("calls.log")), 2)
+
+    def test_ship_runs_the_workflows_failed_jobs_again_once(self):
+        self.shippable()
+        (self.root / "signs").unlink()
+        run = {"databaseId": 7, "attempt": 1, "status": "completed", "conclusion": "failure", "displayTitle": "Release",
+               "url": "https://github.com/CarsonBurke/cagents/actions/runs/7"}
+        (self.root / "runs").write_text(json.dumps([run]))
+        (self.root / "rerun-runs").write_text(json.dumps([run | {"attempt": 2}]))
+        refused = self.release("ship", "--yes")
+        self.assertEqual(refused.returncode, 1)
+        self.assertIn("ended failure", refused.stderr)
+        self.assertIn("scripts/release abandon 0.2.4 --reason TEXT", refused.stderr)
+        self.assertEqual(sum(line.startswith("run rerun 7 --failed") for line in self.log("gh.log")), 1)
+        self.assertEqual(self.publications(), [])
+
+    def test_a_canary_that_cannot_update_has_ship_give_the_version_up(self):
+        _, digest = self.shippable()
+        # It says nothing of the metadata if it could not even read that.
+        self.canaries(None, 501, mac="failed", linux="not run")
+        result = self.release("ship", "--yes")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("v0.2.4 stays a prerelease that nobody is offered: a canary could not update to it "
+                      "(https://github.com/CarsonBurke/cagents/actions/runs/501)", result.stderr)
+        self.assertEqual([line.split()[3] for line in self.publications()], ["--promote"])
+        create = next(line for line in self.log("gh.log") if line.startswith("pr create"))
+        self.assertIn("--title chore(release): start 0.2.5, abandoning v0.2.4", create)
+        self.assertIn("land-pr 77 -R CarsonBurke/cagents", self.log("calls.log"))
+        show = lambda path: self.git("show", f"release/bump-0.2.5:{path}", cwd=self.origin)
+        self.assertIn('version = "0.2.5"', show("Cargo.toml"))
+        self.assertRegex(show("scripts/release-metadata"), r'# a canary could not update to it[^"]*"v0\.2\.4",\n}\)')
+        self.assertEqual([entry["tag"] for entry in json.loads(show("website/releases.json"))], ["v0.2.5"])
+
+    def test_canaries_that_did_not_finish_say_nothing_about_the_release(self):
+        _, digest = self.shippable()
+        # The first run left nothing, and so does the one ship starts next.
+        (self.root / "canary-runs").write_text(json.dumps([{
+            "databaseId": 500, "attempt": 1, "status": "completed", "displayTitle": "Canary 0.2.4", "url": "fixture"}]))
+        self.canaries(digest, 501, mac="not run")
+        refused = self.release("ship", "--yes")
+        self.assertEqual(refused.returncode, 1)
+        self.assertIn("the canaries of v0.2.4 did not finish, so it stays a prerelease", refused.stderr)
+        self.assertEqual(sum(line.startswith("workflow run") for line in self.log("gh.log")), 1)
+        self.assertFalse(any(line.startswith("land-pr") for line in self.log("calls.log")))
+        # Another build's canaries don't count either.
+        self.canaries("0" * 64, 502)
+        self.assertIn("did not finish", self.release("ship").stderr)
+        self.canaries(digest, 503)
+        result = self.release("ship")
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_ship_takes_canaries_run_by_hand_while_main_has_no_workflow_for_them(self):
+        _, digest = self.shippable(canaries=False)
+        waiting = self.release("ship", "--yes")
+        self.assertEqual(waiting.returncode, 1, waiting.stderr)
+        self.assertIn(f'"metadata_sha256": "{digest}"', waiting.stdout)
+        self.assertIn("does not say that both canaries updated",
+                      self.release("ship", "--canaries", self.canaries(digest, mac="not run")).stderr)
+        passed = self.canaries(digest)
+        result = self.release("ship", "--canaries", passed)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(f"publish-release --version 0.2.4 --offer {digest} --canaries {passed}", self.log("calls.log"))
+
+    def test_ship_from_an_old_checkout_goes_on_with_mains_tooling(self):
+        self.shippable()
+        self.git("checkout", "-q", "--detach")
+        (self.repo / "scripts/land-pr").write_text("#!/bin/sh\nexit 9\n")
+        for _ in range(2):
+            result = self.release("ship", "--dry-run")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn(f"Going on with the release tooling of main, in {self.repo}/.worktrees/ship.", result.stdout)
+            self.assertIn("v0.2.4 would be", result.stdout)
+        (self.root / "bundles").mkdir(exist_ok=True)
+        with (self.root / "bundles/.ship.lock").open("w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self.assertIn("another release ship is running", self.release("ship", "--dry-run").stderr)
+
+    def test_abandon_gives_up_only_a_tag_that_was_never_offered(self):
+        self.shippable()
+        self.assertIn("needs --reason TEXT", self.release("abandon", "0.2.4", "--yes").stderr)
+        give_up = ("abandon", "0.2.4", "--reason", "Its draft could not be signed.")
+        self.assertIn("its number is still free", self.release(*give_up).stderr)
+        self.git("push", "-q", "origin", "main:refs/tags/v0.2.4")
+        self.assertIn("not given up", self.release(*give_up, stdin="0.2.5\n").stderr)
+        self.state("published")
+        self.assertIn("is offered to everybody", self.release(*give_up, "--yes").stderr)
+        (self.root / "release-state").unlink()
+        result = self.release(*give_up, stdin="0.2.4\n")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("land-pr 77 -R CarsonBurke/cagents", self.log("calls.log"))
 
 
 if __name__ == "__main__":
