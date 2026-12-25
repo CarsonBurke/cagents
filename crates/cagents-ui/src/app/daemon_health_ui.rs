@@ -67,6 +67,41 @@ impl State {
 }
 
 impl Cagents {
+    /// The daemon answers after an outage, or another one took its place:
+    /// asks it now for what the window lost, apart from its conversations
+    /// and the panes that keep themselves current.
+    pub(super) fn daemon_returned(&mut self) -> Task<Message> {
+        // A device's lost projects are read now, rather than at the probe's
+        // next turn.
+        self.device_ui.probe.returned(Instant::now());
+        self.device_transcripts_returned();
+        Task::batch([
+            // The terminals that lost their connection to it.
+            self.terminal_daemon_health_changed(true),
+            // The closed panes' terminals it still owes a release, and the
+            // saved ones it couldn't be asked about.
+            self.release_owed_terminals(),
+            self.recheck_unavailable_saved_terminals(),
+        ])
+    }
+
+    /// Another daemon took the place of the one the window was bound to. If
+    /// no request happened to fail in between, health never said that one was
+    /// gone, so what its return brings about is done here.
+    pub(super) fn daemon_replaced(&mut self) -> Task<Message> {
+        let chats = self.chat_daemon_replaced(Instant::now());
+        if self.daemon_health_ui.health.unavailable() {
+            // The answer that ends the outage brings the rest.
+            return chats;
+        }
+        Task::batch([
+            chats,
+            self.daemon_returned(),
+            self.update_update_ui(update_ui::Action::InspectInstallation),
+            self.recheck_device_release(),
+        ])
+    }
+
     pub(super) fn update_daemon_health_ui(&mut self, action: Action) -> Task<Message> {
         match action {
             Action::Open

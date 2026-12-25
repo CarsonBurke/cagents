@@ -353,6 +353,23 @@ impl Cagents {
         task
     }
 
+    /// Whether the daemon could not be reached since it last answered, so
+    /// that its return asks for the conversations that lost it.
+    pub(in crate::app) fn chats_lost_the_daemon(&self) -> bool {
+        self.chat_ui.reattach.away
+    }
+
+    /// Another daemon took the place of the one the window knew, so every
+    /// connection to that one is gone, whatever its health said.
+    pub(in crate::app) fn chat_daemon_replaced(&mut self, now: Instant) -> Task<Message> {
+        if self.daemon_health_ui.health.unavailable() {
+            // Asked for once it answers, even if it only seemed slow.
+            self.chat_ui.reattach.away = true;
+            return Task::none();
+        }
+        self.daemon_reachable_again(now)
+    }
+
     /// This computer woke from sleep. Whatever lost its connection while it
     /// slept, or gave up because the network had not come back yet, is asked
     /// again now, with its attempts restored.
@@ -1515,6 +1532,78 @@ mod tests {
         drop(app.update(Message::DaemonHealth(Health::Responsive)));
         assert!(app.chat_ui.reattach.due(card).is_some());
         assert!(chat_runtime(&app, card).rejoin != Rejoin::DaemonStopped);
+    }
+
+    fn bind(app: &mut Cagents, id: &str) {
+        use crate::app::notification_ui::Action;
+        drop(app.update_notifications(Action::HostDisconnected));
+        drop(
+            app.update_notifications(Action::HostBound(HostSessionProof {
+                host_session_id: crate::model::HostSessionId::new(id),
+                boot_id: crate::model::BootId::new("boot"),
+                host_incarnation: crate::model::HostIncarnation::new(id),
+            })),
+        );
+    }
+
+    /// The daemon was replaced between two requests, so its health never
+    /// said it was gone. The one that took its place is asked, once, for a
+    /// chat given up on meanwhile; the first one bound, or the same one
+    /// again, is not.
+    #[test]
+    fn a_daemon_replaced_unseen_is_asked_once_for_a_chat_given_up_on() {
+        let mut app = test_app();
+        let card = live_chat(&mut app, Some("thread"));
+        attach_only(&mut app, card);
+        lose(&mut app, card, Instant::now());
+        make_attempt(&mut app, card);
+        refuse(&mut app, card, chat::Recovery::DaemonStopped);
+        for _ in 0..2 {
+            bind(&mut app, "first");
+            assert!(app.chat_ui.reattach.gave_up(card));
+        }
+        bind(&mut app, "second");
+        assert_eq!(chat_runtime(&app, card).rejoin, Rejoin::Rejoining);
+        make_attempt(&mut app, card);
+        refuse(&mut app, card, chat::Recovery::DaemonStopped);
+        bind(&mut app, "second");
+        assert!(app.chat_ui.reattach.gave_up(card), "asked once");
+    }
+
+    /// An outage the window did see, ended by another daemon, asks once for
+    /// what was lost, whichever of the two it hears of first.
+    #[test]
+    fn an_outage_ended_by_another_daemon_asks_for_chats_once() {
+        for bound_first in [false, true] {
+            let mut app = test_app();
+            let card = live_chat(&mut app, Some("thread"));
+            attach_only(&mut app, card);
+            bind(&mut app, "first");
+            // Only slow, as far as the window could tell.
+            let gone = if bound_first {
+                Health::Unresponsive {
+                    since: std::time::SystemTime::now(),
+                    timeout: Duration::from_secs(5),
+                    disk: false,
+                }
+            } else {
+                away()
+            };
+            drop(app.update(Message::DaemonHealth(gone)));
+            lose(&mut app, card, Instant::now());
+            make_attempt(&mut app, card);
+            refuse(&mut app, card, chat::Recovery::DaemonStopped);
+            if bound_first {
+                bind(&mut app, "second");
+                assert!(app.chat_ui.reattach.gave_up(card), "the answer asks");
+            }
+            drop(app.update(Message::DaemonHealth(Health::Responsive)));
+            assert!(app.chat_ui.reattach.due(card).is_some());
+            make_attempt(&mut app, card);
+            refuse(&mut app, card, chat::Recovery::DaemonStopped);
+            bind(&mut app, "second");
+            assert!(app.chat_ui.reattach.gave_up(card), "asked once");
+        }
     }
 
     /// Once the window gave up rejoining a device's chat because the device

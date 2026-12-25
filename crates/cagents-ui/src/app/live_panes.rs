@@ -12,7 +12,7 @@ use super::*;
 /// Window during which a `HostDisconnected` arriving right after
 /// `DaemonHealth(Responsive)` is treated as the lagged disconnect from that
 /// same outage rather than a fresh disconnect.
-const LAGGED_DISCONNECT_WINDOW: Duration = Duration::from_secs(5);
+pub(super) const LAGGED_DISCONNECT_WINDOW: Duration = Duration::from_secs(5);
 
 /// Shared recovery state for live panes so a single outage or disconnect owes
 /// one catch-up read when the daemon or notification stream returns, rather
