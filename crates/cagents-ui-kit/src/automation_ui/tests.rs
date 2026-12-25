@@ -7771,7 +7771,7 @@ fn not_made(state: &mut State) {
     };
     state.update(Action::Received {
         sequence,
-        result: std::sync::Arc::new(Err("Automation was removed or does not exist".into())),
+        result: std::sync::Arc::new(refusal(crate::automations::NOT_FOUND)),
     });
 }
 
@@ -7862,6 +7862,48 @@ fn a_new_automation_whose_reply_was_lost_is_made_once() {
     ));
 }
 
+/// A new automation is only said not to be saved when it was looked for and
+/// isn't there.
+#[test]
+fn a_new_automation_that_may_have_been_saved_says_so() {
+    let mut state = writing_new();
+    lose_the_reply_to_a_new_one(&mut state);
+    assert_eq!(answer(&mut state, refusal("Still starting")), None);
+    let error = state.error.as_deref().unwrap();
+    assert_eq!(error, format!("{SAVE_UNKNOWN}\nConnection lost"));
+    assert_eq!(state.draft.as_ref().unwrap().name, "Daily review");
+
+    lose_the_reply_to_a_new_one(&mut state);
+    not_made(&mut state);
+    assert_eq!(state.error.as_deref(), Some("Connection lost"));
+}
+
+/// One that was saved, then removed from elsewhere before that was known, is
+/// made anew only when the person saves again after reading so.
+#[test]
+fn a_new_automation_removed_since_its_save_can_be_saved_as_another() {
+    let mut state = writing_new();
+    let (first, _) = lose_the_reply_to_a_new_one(&mut state);
+    assert_eq!(answer(&mut state, refusal("Still starting")), None);
+
+    state.update(Action::Save);
+    let removed = crate::automations::REMOVED_SINCE;
+    assert!(matches!(
+        answer(&mut state, refusal(removed)),
+        Some(Request::Show { id }) if id == first.id
+    ));
+    assert_eq!(
+        answer(&mut state, refusal(crate::automations::NOT_FOUND)),
+        None
+    );
+    assert!(state.pending.is_none(), "nothing is made unasked");
+    assert!(state.error.as_deref().unwrap().contains(removed));
+
+    let (second, _) = lose_the_reply_to_a_new_one(&mut state);
+    assert_ne!(second.id, first.id);
+    assert_eq!(second.definition, first.definition);
+}
+
 /// An automation opened from elsewhere in the window during a save opens once
 /// that is done; a save that fails keeps what was written, and says why.
 #[test]
@@ -7896,7 +7938,7 @@ fn an_automation_chosen_during_a_save_opens_after_it() {
         result: std::sync::Arc::new(Err("Connection lost".into())),
     });
     assert_eq!(state.draft.as_ref().unwrap().name, "Daily review");
-    assert_eq!(state.error.as_deref(), Some("Connection lost"));
+    assert!(state.error.is_some());
     // Saved later, it is the one shown.
     let (_, sequence) = lose_the_reply_to_a_new_one(&mut state);
     state.update(Action::Received {
@@ -7904,6 +7946,63 @@ fn an_automation_chosen_during_a_save_opens_after_it() {
         result: std::sync::Arc::new(Ok(Response::Automation(made.clone().into()))),
     });
     assert_eq!(state.selected.as_ref().unwrap().id, made.id);
+}
+
+/// So does one opened while the open automation is changed in another way.
+#[test]
+fn an_automation_chosen_during_a_command_opens_after_it() {
+    let other = Uuid::new_v4();
+    let opens = |next| matches!(next, Some(Request::Show { id }) if id == other);
+    let pausing = || {
+        let mut state = State {
+            selected: Some(automation()),
+            ..State::default()
+        };
+        let id = state.selected.as_ref().unwrap().id;
+        assert!(state.update(Action::Pause(id)).is_some());
+        assert!(state.update(Action::Select(other)).is_none());
+        (state, id)
+    };
+    let (mut state, _) = pausing();
+    let off = saved(&state, false);
+    assert!(opens(answer(
+        &mut state,
+        Ok(Response::Automation(off.into()))
+    )));
+
+    let (mut state, id) = pausing();
+    assert_eq!(answer(&mut state, refusal("Its run is starting")), None);
+    assert!(state.error.is_some());
+    assert_eq!(state.selected.as_ref().unwrap().id, id);
+
+    // The one shown was asked for last, and is still shown.
+    let (mut state, id) = pausing();
+    assert!(state.update(Action::Select(id)).is_none());
+    let off = saved(&state, false);
+    let next = answer(&mut state, Ok(Response::Automation(off.into())));
+    assert!(matches!(next, Some(Request::History { id: Some(read), .. }) if read == id));
+
+    // Confirming a folder takes several requests, and is done after the last.
+    let doubt = StartProblem::FolderUnconfirmed;
+    let mut state = paused_by_folder(doubt);
+    use_folder(&mut state).unwrap();
+    assert!(state.update(Action::Select(other)).is_none());
+    answer(&mut state, refusal(doubt.why_paused())).unwrap();
+    let off = saved(&state, false);
+    let next = answer(&mut state, Ok(Response::Automation(off.into())));
+    assert!(matches!(next, Some(Request::SetEnabled { .. })));
+    let on = saved(&state, true);
+    assert!(opens(answer(
+        &mut state,
+        Ok(Response::Automation(on.into()))
+    )));
+
+    // Reading a run to open its chat changes nothing, so it isn't waited for.
+    let mut state = State {
+        pending: Some((1, Pending::OpenRun)),
+        ..State::default()
+    };
+    assert!(opens(sent(state.update(Action::Select(other)))));
 }
 
 /// An automation read behind the saved commands is seen once they are left.

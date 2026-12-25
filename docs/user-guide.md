@@ -1522,8 +1522,10 @@ chosen or still has to be.
 
 If cagents can't tell whether a save went through, the form stays open with what
 you wrote. Choose **Save** again: an automation that was already made is not made
-a second time. An automation you open from a chat during a save opens once the
-save is done.
+a second time, unless the background service is still an older version. If it was
+removed in the meantime, the form says so, and saving once more adds it as a new
+one. An automation you open from a chat while another is being saved or changed
+opens once that is done.
 
 The account starts as **Auto**: cagents picks each run's account by the usage
 each has left. Your default account, if you set one, comes first until it is out

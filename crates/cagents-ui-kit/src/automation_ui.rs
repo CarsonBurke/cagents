@@ -51,6 +51,9 @@ const CANCELLATION_REQUESTED: &str =
     "Cancellation requested. The run updates when the cancellation is confirmed.";
 /// Said after saving an automation that is paused, and only while it is.
 const SAVED_PAUSED: &str = "Saved. It’s paused until you enable it.";
+/// Leads why a new automation's save failed when it couldn't be read either.
+const SAVE_UNKNOWN: &str =
+    "Couldn’t tell whether this automation was saved. What you wrote is still here.";
 /// Leads the refusal to turn an automation on again once its folder was
 /// confirmed, until it is on.
 const FOLDER_STILL_PAUSED: &str = "Folder confirmed, but it's still paused.";
@@ -1538,9 +1541,9 @@ pub struct State {
     launch_settings_open: Option<Uuid>,
     draft: Option<Draft>,
     discard_draft: Option<(u64, Action)>,
-    /// The automation asked for while a save was under way, which opens once
-    /// that is done. A save that fails keeps its form open instead.
-    open_after_save: Option<Uuid>,
+    /// The automation asked for while a command was under way, which opens
+    /// once that is done. One that fails stays on screen with why instead.
+    open_after_command: Option<Uuid>,
     /// The list is to be read by the next background read, behind an
     /// automation opened from elsewhere before it; see
     /// [`State::read_list_later`].
@@ -2240,11 +2243,14 @@ impl State {
     /// only turned on, paused or run since is saved over at once: the draft
     /// was written against the same definition. So is a new one an earlier
     /// try had made after all. Another edit is not replaced unasked, but the
-    /// next save does. Anything else is why it was refused.
+    /// next save does. Anything else is why it was refused, unless a new one
+    /// may have been made without that being known.
     fn read_after_refusal(&mut self, result: Result<Response, String>) -> Option<Effect> {
         let draft = self.draft.as_mut()?;
         let refusal = draft.refusal.take().unwrap_or_default();
         let (id, revision) = draft.base.unwrap_or((draft.new_id, 0));
+        let unknown = draft.base.is_none()
+            && !matches!(&result, Err(error) if error.contains(crate::automations::NOT_FOUND));
         let changed = match result {
             Ok(Response::Automation(current)) if current.id == id => {
                 let changed = current.revision != revision;
@@ -2264,6 +2270,18 @@ impl State {
             Some(false) => return self.save(),
             // The form says so until it is saved or closed.
             Some(true) => draft.replaces = true,
+            None if refusal.contains(crate::automations::REMOVED_SINCE) => {
+                // What was written is a new one from here, once the person
+                // has read that and saves again.
+                draft.new_id = Uuid::new_v4();
+                self.set_error(refusal, true);
+            }
+            None if unknown => {
+                // An earlier daemon doesn't know a new one sent again, so
+                // this doesn't promise that saving again makes no second.
+                let why = crate::design::failure_cause(&refusal);
+                self.set_error(format!("{SAVE_UNKNOWN}\n{why}"), true);
+            }
             None => {
                 // The daemon doesn't say which field it refused, and the
                 // visible ones passed here: show the rest beside it.
@@ -3008,9 +3026,22 @@ impl State {
             self.pass_failed = true;
             self.changed = true;
         }
-        let effect = self.apply(action);
-        if !self.saving() {
-            self.open_after_save = None;
+        let succeeded = matches!(
+            (&action, self.pending),
+            (Action::Received { sequence, result }, Some((expected, _)))
+                if *sequence == expected && result.is_ok()
+        );
+        let mut effect = self.apply(action);
+        if !self.pending.is_some_and(|(_, pending)| pending.command())
+            && let Some(next) = self.open_after_command.take()
+            && succeeded
+            && self.draft.is_none()
+            && !self.shows_commands()
+        {
+            // The page the command was given on is left, so what it goes on
+            // to read for that page is not needed.
+            self.clear_error();
+            effect = self.apply(Action::Select(next)).or(effect);
         }
         // A reply the view refused leaves its error to be read, not
         // replaced by a read of its own.
@@ -3506,12 +3537,6 @@ impl State {
                         let enabled = self.selected.as_ref().is_some_and(|saved| saved.enabled);
                         self.requested_run = None;
                         self.notice = Some(if enabled { "Saved." } else { SAVED_PAUSED }.into());
-                        let next = self.open_after_save.take().filter(|next| *next != id);
-                        if let Some(next) = next
-                            && !self.shows_commands()
-                        {
-                            return self.apply(Action::Select(next));
-                        }
                     } else if let (Pending::SaveFolder(press), Some(saved)) =
                         (pending, &self.selected)
                     {
@@ -3789,13 +3814,20 @@ impl State {
             return None;
         }
         if let Some((_, pending)) = self.pending {
-            let chooses_another = self.fills_page()
-                && matches!(&action, Action::Select(id) if self.current_row() != Some(*id));
+            // Opening a run's chat changes nothing, so it gives way as well.
+            let chooses_another = match &action {
+                Action::Select(id) => {
+                    matches!(pending, Pending::OpenRun)
+                        || (self.fills_page() && self.current_row() != Some(*id))
+                }
+                _ => false,
+            };
             if !(pending.background_read() || chooses_another) || matches!(action, Action::Tick) {
                 if let Action::Select(id) = action
-                    && self.saving()
+                    && pending.command()
                 {
-                    self.open_after_save = Some(id);
+                    let shown = self.run.is_none() && self.current_row() == Some(id);
+                    self.open_after_command = (!shown).then_some(id);
                 }
                 return None;
             }

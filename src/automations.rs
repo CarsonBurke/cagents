@@ -243,6 +243,14 @@ const TARGET_REPLACED: &str =
 /// the one the automation was saved with.
 pub const CONFIRM_ENABLING: &str = "Confirm unattended execution before enabling this automation";
 
+/// The refusal to read or change an automation that isn't there.
+pub const NOT_FOUND: &str = "Automation was removed or does not exist";
+
+/// The refusal to create an automation again under an ID whose automation has
+/// been removed. The app then saves what was written under another.
+pub const REMOVED_SINCE: &str =
+    "This automation was saved, and has been removed since. Save again to add it as a new one.";
+
 impl StartProblem {
     /// The doubts about a folder that the person settles by confirming it.
     const FOLDER_DOUBTS: [Self; 2] = [Self::FolderUnconfirmed, Self::FolderDifferent];

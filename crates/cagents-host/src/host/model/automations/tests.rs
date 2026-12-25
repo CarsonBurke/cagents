@@ -146,7 +146,11 @@ fn an_automation_sent_again_under_its_id_is_the_one_already_made() {
     let refusal = registry
         .create_automation_as(id, definition, 400, test_identity())
         .unwrap_err();
-    assert!(refusal.contains("removed since"), "{refusal}");
+    assert_eq!(refusal, crate::automations::REMOVED_SINCE);
+    assert_eq!(
+        registry.automation(id).unwrap_err(),
+        crate::automations::NOT_FOUND
+    );
     assert!(registry.automations(None, 10).unwrap().is_empty());
 }
 

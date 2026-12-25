@@ -2636,10 +2636,7 @@ fn made_as(
         return Ok(None);
     };
     if removed {
-        return Err(
-            "This automation was saved, and has been removed since. Start a new one to add it again."
-                .into(),
-        );
+        return Err(crate::automations::REMOVED_SINCE.into());
     }
     let made: Automation = decode(&record)?;
     if made.definition != *definition {
@@ -2816,7 +2813,7 @@ pub(super) fn create_automation_with_id(
 }
 
 fn read_automation(db: &Connection, id: Uuid) -> Result<Automation, String> {
-    find_automation(db, id)?.ok_or_else(|| "Automation was removed or does not exist".into())
+    find_automation(db, id)?.ok_or_else(|| crate::automations::NOT_FOUND.into())
 }
 
 fn find_automation(db: &Connection, id: Uuid) -> Result<Option<Automation>, String> {
