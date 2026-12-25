@@ -1853,6 +1853,7 @@ mod action_tests {
         // The page's window went to that server, and is sent on.
         let taken = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let there = taken.local_addr().unwrap().port();
+        drop(app.update(Message::FocusCard(page)));
         let _carried = app.update(popup(at(there)));
         let here = last().port().unwrap();
         assert_ne!(here, there);
@@ -1864,6 +1865,7 @@ mod action_tests {
         );
 
         // A window that is at the device already keeps what it loaded.
+        drop(app.update(Message::FocusCard(page)));
         drop(app.update(popup(at(here))));
         assert_eq!(last(), at(here));
         assert!(sent(&app).is_empty());
@@ -1906,6 +1908,7 @@ mod action_tests {
                 asked,
                 window: Some(crate::browser::PageWindow::fixture()),
             };
+        drop(app.update(Message::FocusCard(page)));
         drop(app.update(window(page, at(port), false, Instant::now())));
         assert_eq!(last(), at(port));
         assert!(sent(&app).is_empty());
@@ -1923,14 +1926,17 @@ mod action_tests {
         drop(free);
         let any = Url::parse(&format!("http://0.0.0.0:{port}/app")).unwrap();
         let asked = Instant::now();
+        drop(app.update(Message::FocusCard(page)));
         let _carried_too = app.update(window(page, any.clone(), true, asked));
         // Free a moment ago, so most likely the port itself. Where another
         // program took it since, one stands for it, and no window that names
         // the port is there already.
         let shown = last();
         assert_eq!(sent(&app), [shown.clone()]);
+        drop(app.update(Message::FocusCard(page)));
         drop(app.update(window(page, any.clone(), true, asked)));
         assert_eq!(sent(&app), [shown.clone()]);
+        drop(app.update(Message::FocusCard(page)));
         drop(app.update(window(page, any, true, Instant::now())));
         assert_eq!(last(), shown);
         assert_eq!(sent(&app).is_empty(), shown == at(port));
@@ -1950,6 +1956,7 @@ mod action_tests {
 
         // Other addresses are left as they are.
         let elsewhere = Url::parse("https://example.test/docs").unwrap();
+        drop(app.update(Message::FocusCard(page)));
         drop(app.update(popup(elsewhere.clone())));
         assert_eq!(last(), elsewhere);
         assert!(sent(&app).is_empty());
