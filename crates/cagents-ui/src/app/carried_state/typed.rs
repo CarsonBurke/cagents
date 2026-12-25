@@ -8,6 +8,9 @@ use crate::model::UnsentText;
 
 /// What is typed outside the chats.
 pub(super) const UNSENT: &str = "window.unsent";
+/// The last of [`UNSENT`] that gave way to something written later although
+/// nothing else had it. Nothing shows it, but it isn't gone.
+pub(super) const UNSENT_ASIDE: &str = "window.unsent.aside";
 
 /// What was handed over last, to hand over only what changed.
 #[derive(Default)]
@@ -23,50 +26,58 @@ struct Outside<'a> {
     /// See [`cagents_window_store::Carried`].
     unsent: bool,
     text: &'a UnsentText,
+    /// The [`digest`] of what the window was last saved with.
+    saved: String,
 }
 
 #[derive(Default, serde::Deserialize)]
 #[serde(default)]
 struct FoundOutside {
     text: UnsentText,
+    saved: String,
+}
+
+fn digest(value: &impl serde::Serialize) -> String {
+    let json = serde_json::to_vec(value).unwrap_or_default();
+    crate::digest::sha256_hex(json)
 }
 
 impl State {
     /// Has `workspace`, as the window's store has it, say what was carried.
     pub(in crate::app) fn put_back_typed(&mut self, workspace: &mut WorkspaceState) {
         let was_saved = self.found.was_saved(CarriedKey::Window, UNSENT);
-        match self
-            .found
-            .take::<FoundOutside>(CarriedKey::Window, UNSENT)
-        {
+        match self.found.take::<FoundOutside>(CarriedKey::Window, UNSENT) {
             Some((found, false)) => {
                 workspace.unsent_text = found.text;
                 self.typed.unsent = Some(workspace.unsent_text.clone());
             }
-            // A version without this file had the window since. What it never
-            // saw is still unsent; of the rest, the store knows better. All of
-            // it is handed over anew.
+            // What the store has instead was written later. Either way it is
+            // handed over anew.
+            Some((_, true)) if was_saved => {}
+            Some((found, true)) if found.saved == digest(&workspace.unsent_text) => {
+                workspace.unsent_text = found.text;
+            }
             Some((found, true)) => {
-                if !was_saved {
-                    workspace.unsent_text.add_missing(found.text);
-                }
+                tracing::warn!("text typed outside the chats gave way to later text");
+                self.set(CarriedKey::Window, UNSENT_ASIDE, Some(&found.text));
             }
             None => self.typed.unsent = Some(workspace.unsent_text.clone()),
         }
     }
 
-    /// Hands over what a snapshot of the window being made has of it, so that
-    /// the snapshot can say so.
-    pub(in crate::app) fn carry_snapshot(&mut self, snapshot: &WorkspaceState) {
+    /// Hands over what the snapshot of the window being made has of it, so
+    /// that the snapshot can say so. `saved` is the one before.
+    pub(in crate::app) fn carry_snapshot(&mut self, unsent: &UnsentText, saved: &WorkspaceState) {
         self.typed.looked_at = None;
-        self.carry_unsent(&snapshot.unsent_text);
+        self.carry_unsent(unsent, saved);
     }
 
-    fn carry_unsent(&mut self, text: &UnsentText) {
+    fn carry_unsent(&mut self, text: &UnsentText, saved: &WorkspaceState) {
         if self.typed.unsent.as_ref() != Some(text) {
             let outside = Outside {
                 unsent: !text.is_empty(),
                 text,
+                saved: digest(&saved.unsent_text),
             };
             self.set(CarriedKey::Window, UNSENT, Some(&outside));
             self.typed.unsent = Some(text.clone());
@@ -77,7 +88,7 @@ impl State {
 impl Cagents {
     pub(super) fn carry_typed(&mut self) {
         if let Some(text) = self.carried.typed.looked_at.take() {
-            self.carried.carry_unsent(&text);
+            self.carried.carry_unsent(&text, &self.durable);
         }
     }
 
@@ -102,7 +113,7 @@ mod tests {
     struct Window {
         store: StateStore,
         saved: WorkspaceState,
-        _directory: tempfile::TempDir,
+        directory: tempfile::TempDir,
     }
 
     impl Window {
@@ -112,7 +123,7 @@ mod tests {
             Self {
                 store: StateStore::open(database, BootId::new("test")).unwrap(),
                 saved: WorkspaceState::default(),
-                _directory: directory,
+                directory,
             }
         }
 
@@ -141,6 +152,14 @@ mod tests {
         }
     }
 
+    /// What the window last typed that gave way.
+    fn aside(window: &Window) -> Option<UnsentText> {
+        let database = window.directory.path().join("sessions.sqlite3");
+        let mut read = CarriedState::read(&database).unwrap();
+        let (aside, _) = read.take(CarriedKey::Window, UNSENT_ASIDE)?;
+        aside
+    }
+
     /// The process is killed once what it handed over is on disk.
     fn kill(carried: State) {
         assert!(carried.flush());
@@ -164,10 +183,9 @@ mod tests {
         }
     }
 
-    fn messages(workspace: &WorkspaceState) -> Vec<(&str, &str)> {
-        (workspace.unsent_text.commits.iter())
-            .map(|(checkout, commit)| (checkout.to_str().unwrap(), commit.message.as_str()))
-            .collect()
+    fn message(workspace: &WorkspaceState) -> &str {
+        (workspace.unsent_text.commits.get(Path::new("/repo")))
+            .map_or("", |commit| commit.message.as_str())
     }
 
     #[test]
@@ -209,41 +227,68 @@ mod tests {
         assert!(window.open().1.unsent_text.is_empty());
     }
 
-    #[test]
-    fn what_a_version_that_carries_nothing_saved_since_wins() {
-        let mut window = Window::new();
+    /// `carried` hands over what `workspace` has and is killed; before that,
+    /// the window was saved with `saved`.
+    fn typed(window: &mut Window, saved: &str, last: &str) {
         let (mut carried, mut workspace) = window.open();
-        for (checkout, message) in [("/edited", "old"), ("/sent", "old")] {
-            write(&mut workspace, checkout, message);
-        }
-        carried.carry_snapshot(&workspace);
+        let before = workspace.clone();
+        write(&mut workspace, "/repo", saved);
+        carried.carry_snapshot(&workspace.unsent_text, &before);
         let mut snapshot = Arc::new(workspace);
         carried.mark(&mut snapshot);
         window.save(&snapshot);
-        // Typed too late for the store.
-        let mut workspace = Arc::unwrap_or_clone(snapshot);
-        write(&mut workspace, "/late", "never saved");
-        write(&mut workspace, "/edited", "old, and a bit");
-        carried.carry_unsent(&workspace.unsent_text);
+        let mut workspace = WorkspaceState::clone(&snapshot);
+        write(&mut workspace, "/repo", last);
+        carried.carry_unsent(&workspace.unsent_text, &snapshot);
         kill(carried);
+    }
 
-        // It doesn't show the late one, and saves without a mark.
-        let mut older = window.saved.clone();
-        older.carried = None;
-        write(&mut older, "/edited", "newer");
-        write(&mut older, "/sent", "");
-        window.save(&older);
+    /// Another version, one without this file, has the window next.
+    fn older(window: &mut Window, message: &str) {
+        let mut workspace = window.saved.clone();
+        workspace.carried = None;
+        workspace.active_worktree = Some("/elsewhere".into());
+        write(&mut workspace, "/repo", message);
+        window.save(&workspace);
+    }
+
+    #[test]
+    fn text_an_older_version_wrote_since_wins() {
+        for later in ["newer", ""] {
+            let mut window = Window::new();
+            typed(&mut window, "old", "old");
+            older(&mut window, later);
+            for _ in 0..2 {
+                let (carried, workspace) = window.open();
+                assert_eq!(message(&workspace), later);
+                kill(carried);
+            }
+            assert_eq!(aside(&window), None);
+        }
+    }
+
+    #[test]
+    fn text_that_was_never_saved_outlives_an_older_version() {
+        // It showed the text as it was saved, and nobody touched it.
+        let mut window = Window::new();
+        typed(&mut window, "old", "old, and more");
+        older(&mut window, "old");
         for _ in 0..2 {
             let (carried, workspace) = window.open();
-            assert_eq!(
-                messages(&workspace),
-                [
-                    ("/edited", "newer"),
-                    ("/late", "never saved"),
-                    ("/sent", "old")
-                ]
-            );
+            assert_eq!(message(&workspace), "old, and more");
             kill(carried);
+        }
+
+        // Somebody went on writing there.
+        let mut window = Window::new();
+        typed(&mut window, "old", "old, and more");
+        older(&mut window, "newer");
+        for _ in 0..2 {
+            let (carried, workspace) = window.open();
+            assert_eq!(message(&workspace), "newer");
+            kill(carried);
+            let aside = aside(&window).unwrap();
+            assert_eq!(aside.commits[Path::new("/repo")].message, "old, and more");
         }
     }
 }

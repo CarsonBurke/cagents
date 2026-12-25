@@ -62,6 +62,11 @@ const SYNC_AFTER: Duration = Duration::from_secs(1);
 const FOLD_LOG_AT: u64 = 1 << 20;
 const RETRY_AFTER: Duration = Duration::from_secs(2);
 
+/// What the file says of a value that a process missed: whether the window's
+/// store had it by then. Later saves count changes it has nothing to do with.
+const MISSED_AS_SAVED: i64 = 1;
+const MISSED_UNSAVED: i64 = 2;
+
 /// What a value belongs to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum CarriedKey {
@@ -99,9 +104,12 @@ pub struct CarriedState(HashMap<(CarriedKey, String), Found>);
 
 impl CarriedState {
     /// Takes a value out, and whether it was missed: a process that doesn't
-    /// keep this facet, or this file, has had the window open since, so what
-    /// the window's store holds of the same thing may be newer. A value that
-    /// this version can't read counts as none.
+    /// keep this facet, or this file, has had the window open since.
+    ///
+    /// **A missed value loses to what the window's store has of the same
+    /// thing**, which was saved later.
+    ///
+    /// A value that this version can't read counts as none.
     pub fn take<T: DeserializeOwned>(
         &mut self,
         key: CarriedKey,
@@ -118,7 +126,8 @@ impl CarriedState {
     }
 
     /// Whether the window's store has held what this value says of the same
-    /// thing. If the store now holds something else, that replaced it.
+    /// thing. If it now holds something else, that replaced this knowingly. A
+    /// missed value that it never held is nowhere else.
     pub fn was_saved(&self, key: CarriedKey, facet: &'static str) -> bool {
         self.0
             .get(&(key, facet.to_owned()))
@@ -201,12 +210,16 @@ impl CarriedState {
             let Some(key) = CarriedKey::parse(&row.get::<_, String>(0)?) else {
                 continue;
             };
+            let missed_before: i64 = row.get(3)?;
             state.insert(
                 (key, row.get(1)?),
                 Found {
                     json: row.get(2)?,
-                    missed: missed || row.get(3)?,
-                    saved: i64_to_u64(row.get(4)?, "carried changes")? <= saved_to,
+                    missed: missed || missed_before != 0,
+                    saved: match missed_before {
+                        0 => i64_to_u64(row.get(4)?, "carried changes")? <= saved_to,
+                        missed => missed == MISSED_AS_SAVED,
+                    },
                 },
             );
         }
@@ -341,7 +354,7 @@ impl Carried {
         let missed = saved.missed(written);
         // What is counted from here has to be ahead of what the store counted.
         let written = written.max(saved.changes());
-        mark_missed(&mut connection, facets, missed, written)?;
+        mark_missed(&mut connection, facets, missed, saved.changes(), written)?;
         if saved.mark.is_none() || missed {
             // Only now that this file says so itself. Failing leaves it all to
             // be missed again.
@@ -604,19 +617,27 @@ fn open(path: &Path) -> Result<Connection> {
 }
 
 /// Has values count as missed until they are written again: `all`, or those of
-/// facets that aren't in `known`.
+/// facets that aren't in `known`. The window's store has the changes up to
+/// `saved`.
 fn mark_missed(
     connection: &mut Connection,
     known: &[&'static str],
     all: bool,
+    saved: u64,
     changes: u64,
 ) -> Result<()> {
     let known = serde_json::to_string(known).expect("facets are strings");
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     transaction.execute(
-        "UPDATE carried SET missed = 1
-         WHERE missed = 0 AND (?1 OR facet NOT IN (SELECT value FROM json_each(?2)))",
-        params![all, known],
+        "UPDATE carried SET missed = CASE WHEN change <= ?1 THEN ?2 ELSE ?3 END
+         WHERE missed = 0 AND (?4 OR facet NOT IN (SELECT value FROM json_each(?5)))",
+        params![
+            u64_to_i64(saved, "carried changes")?,
+            MISSED_AS_SAVED,
+            MISSED_UNSAVED,
+            all,
+            known
+        ],
     )?;
     set_progress(&transaction, changes)?;
     transaction.commit()?;
@@ -963,16 +984,26 @@ mod tests {
 
     #[test]
     fn a_facet_this_version_does_not_know_stays_and_says_it_was_missed() {
-        let window = Window::new();
+        let mut window = Window::new();
         let card = CardId::new();
         let later = &["draft", "later"];
         let (newer, _) = window.open_with(later);
+        newer.keep(CarriedKey::Window, "later", &0);
+        window.save(Some(newer.changes()));
         newer.keep(CarriedKey::Card(card), "later", &1);
         newer.keep(CarriedKey::Card(card), "draft", &"text");
         drop(newer);
-        drop(window.open());
+        // What this version saves counts more changes, none of them these.
+        let (carried, _) = window.open();
+        carried.keep(CarriedKey::Window, "draft", &"more");
+        carried.keep(CarriedKey::Window, "draft", &"and more");
+        carried.keep(CarriedKey::Window, "draft", &"and yet more");
+        window.save(Some(carried.changes()));
+        drop(carried);
         let (newer, mut state) = window.open_with(later);
         let key = CarriedKey::Card(card);
+        assert!(state.was_saved(CarriedKey::Window, "later"));
+        assert!(!state.was_saved(key, "later"));
         assert_eq!(state.take::<u32>(key, "later"), Some((1, true)));
         assert_eq!(draft(&mut state, card), text("text", false));
         // Written again by a version that knows it, it counts again.

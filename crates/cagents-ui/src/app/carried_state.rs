@@ -11,15 +11,14 @@
 //! the disk together.
 
 use super::*;
-use cagents_window_store::{Carried, CarriedBarrier, CarriedKey, CarriedState, StateStore};
+use cagents_window_store::{Carried, CarriedKey, CarriedState, StateStore};
 use std::{rc::Rc, sync::Weak};
 
-mod looks;
 mod typed;
 
 /// Every facet this version keeps up to date. A facet that isn't listed is
 /// marked as missed when this version opens the window.
-const FACETS: &[&str] = &[typed::DRAFT, typed::PANE, typed::KEPT, typed::UNSENT];
+const FACETS: &[&str] = &[typed::UNSENT, typed::UNSENT_ASIDE];
 
 #[derive(Default)]
 pub(super) struct State {
@@ -47,6 +46,16 @@ impl State {
         }
     }
 
+    /// Hands `value` over, or that there is none any more.
+    fn set<T: serde::Serialize>(&self, key: CarriedKey, facet: &'static str, value: Option<&T>) {
+        if let Some(store) = &self.store {
+            match value {
+                Some(value) => store.keep(key, facet, value),
+                None => store.forget(key, facet),
+            }
+        }
+    }
+
     /// Has `snapshot`, about to be saved, say which changes it has: all that
     /// were handed over. One that nothing changed keeps what it said, as
     /// saying more would only copy it.
@@ -59,11 +68,9 @@ impl State {
         }
     }
 
-    /// What a task waits with for what was handed over by then to be on disk.
-    /// A task that an update returns starts after its
-    /// [`Cagents::carry_changes`].
-    pub(super) fn barrier(&self) -> Option<CarriedBarrier> {
-        self.store.as_ref().map(|store| store.barrier())
+    #[cfg(test)]
+    fn flush(&self) -> bool {
+        (self.store.as_ref()).is_some_and(|store| store.flush(Duration::from_secs(5)))
     }
 }
 
@@ -76,7 +83,6 @@ impl Cagents {
         };
         store.hold();
         self.carry_typed();
-        self.carry_looks();
         store.release();
     }
 }
