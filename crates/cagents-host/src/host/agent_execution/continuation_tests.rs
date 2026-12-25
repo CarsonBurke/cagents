@@ -4097,6 +4097,7 @@ fn an_agent_cut_off_by_a_reboot_goes_on_with_what_it_had() {
     let prompts = agent.chat.prompts();
     assert_eq!(prompts.len(), 3, "{prompts:?}");
     assert!(prompts[2].contains(chat::CONTINUE_AFTER_CUT), "{prompts:?}");
+    assert!(prompts[2].contains("(attempt 1 of 3)"), "{prompts:?}");
     let opened = agent.chat.handle(session(&agent.chat.host, agent.agent));
     assert_eq!(opened.permission_mode().as_deref(), Some("plan"));
 }
@@ -5150,8 +5151,10 @@ fn a_conversation_about_to_go_on_comes_before_its_schedule() {
     let lineage = Lineage(chat.chat.id);
     let back = chat.wait().unwrap().until_ms().unwrap();
     assert!(goes_on_soon(&chat.host, lineage, back));
-    assert!(goes_on_soon(&chat.host, lineage, after(back, RECENT)));
-    assert!(!goes_on_soon(&chat.host, lineage, after(back, RECENT) + 1));
+    // As after a night without a network, which it needs to go on.
+    let day = Duration::from_secs(24 * 60 * 60);
+    assert!(goes_on_soon(&chat.host, lineage, after(back, day)));
+    assert!(!goes_on_soon(&chat.host, lineage, after(back, day) + 1));
     assert!(!goes_on_soon(&chat.host, Lineage(TerminalId::new()), back));
     chat.plan(Some(LimitWaitChange::Stop));
     assert!(!goes_on_soon(&chat.host, lineage, back));
