@@ -12,8 +12,8 @@ use std::path::Path;
 
 /// How much of a selection a message quotes; an agent reads the rest from the
 /// file, whose lines the quote names.
-const QUOTED_LINES: usize = 200;
-const QUOTED_BYTES: usize = 16 * 1024;
+pub(crate) const QUOTED_LINES: usize = 200;
+pub(crate) const QUOTED_BYTES: usize = 16 * 1024;
 
 /// The 1-based old and new line of a selected row, and whether it changes them.
 pub type Numbers = (Option<u32>, Option<u32>, bool);

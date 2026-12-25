@@ -49,6 +49,9 @@ const RECURS_WITHIN_MS: u64 = 10 * 60 * 1000;
 /// The same of lost connections. An agent whose requests vanish, as behind a
 /// network that wants a sign-in, tries for many minutes before it gives up.
 const CONNECTION_RECURS_WITHIN_MS: u64 = 60 * 60 * 1000;
+/// How long what a provider saves without flushing it can take to be on disk.
+/// Btrfs, the slowest that was measured, writes everything out twice a minute.
+const WRITTEN_OUT_WITHIN_MS: u64 = 2 * 60 * 1000;
 /// How many stops in one trouble are carried on.
 const MOST_STOPS: u32 = 4;
 /// How many times in a row a provider that has no capacity, or can't be
@@ -824,7 +827,10 @@ pub(super) fn cut_off(
     lost: Lost,
     now_ms: u64,
 ) -> Result<Option<Run>, ExecutionError> {
-    if run.provider_key.is_none() || continuation_forgone(tx, run.id)? || stop_asked(tx, run.id)? {
+    if run.provider_key.is_none()
+        || continuation_forgone(tx, run.id)?
+        || stop_not_ruled_out(tx, run.id)?
+    {
         return Ok(None);
     }
     let agent = read_agent(tx, run.agent)?;
@@ -1006,11 +1012,20 @@ thread_local! {
     static WENT_DOWN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Whether someone asked that `run` stop, or [may have](STOP_NOT_KNOWN), which
-/// it had not when last heard of.
+/// Whether someone is known to have asked that `run` stop, which it had not
+/// when last heard of.
 pub(super) fn stop_asked(db: &Connection, run: RunId) -> Result<bool, ExecutionError> {
     Ok(db.query_row(
-        "SELECT stop_asked FROM agent_runs WHERE id = ?1",
+        "SELECT stop_asked = 1 FROM agent_runs WHERE id = ?1",
+        [run.to_string()],
+        |row| row.get(0),
+    )?)
+}
+
+/// Whether someone asked that `run` stop, or [may have](STOP_NOT_KNOWN).
+fn stop_not_ruled_out(db: &Connection, run: RunId) -> Result<bool, ExecutionError> {
+    Ok(db.query_row(
+        "SELECT stop_asked != 0 FROM agent_runs WHERE id = ?1",
         [run.to_string()],
         |row| row.get(0),
     )?)
@@ -1111,7 +1126,10 @@ pub(super) fn cut_and_over(
     lost: Lost,
     now_ms: u64,
 ) -> Result<Option<String>, ExecutionError> {
-    if run.provider_key.is_none() || continuation_forgone(db, run.id)? || stop_asked(db, run.id)? {
+    if run.provider_key.is_none()
+        || continuation_forgone(db, run.id)?
+        || stop_not_ruled_out(db, run.id)?
+    {
         return Ok(None);
     }
     let agent = read_agent(db, run.agent)?;
@@ -1473,6 +1491,22 @@ impl Registry {
     /// The runs that were cut off and that the daemon has go on by themselves,
     /// this one or a later version once it is back.
     pub(in crate::host) fn cut_off_runs_going_on(&self) -> Result<Vec<CutRun>, String> {
+        self.cut_off_runs(false)
+    }
+
+    /// Every unfinished run that was cut off and may still go on by itself,
+    /// including one already running again in the same session ID.
+    pub(in crate::host) fn cut_off_runs_active(&self) -> Result<Vec<CutRun>, String> {
+        self.cut_off_runs(true)
+    }
+
+    fn cut_off_runs(&self, include_same_session: bool) -> Result<Vec<CutRun>, String> {
+        let active = if include_same_session {
+            "r.state IN ('accepted', 'running', 'waiting')"
+        } else {
+            "(r.state = 'accepted'
+              OR r.state IN ('running', 'waiting') AND a.session_id IS NOT l.session)"
+        };
         let rows = self
             .db
             .prepare_cached(&format!(
@@ -1480,8 +1514,7 @@ impl Registry {
                         r.state = 'accepted' AND {newer}, a.id FROM agent_run_limits l
                  JOIN agent_runs r ON r.id = l.run JOIN live_agents a ON a.id = r.agent
                  WHERE l.cut IN ({CUT}, {CUT_COUNTED})
-                   AND (r.state = 'accepted'
-                        OR r.state IN ('running', 'waiting') AND a.session_id IS NOT l.session)",
+                   AND {active}",
                 newer = holds::WAITS_FOR_NEWER,
             ))
             .map_err(|error| error.to_string())?
@@ -1792,6 +1825,61 @@ impl Registry {
             return Ok(None);
         }
         Ok(prompt_key(&run, left.as_ref()).map(|key| PromptAtRisk { key, went_down }))
+    }
+
+    /// Whether nothing of the conversation of `agent` may have been written out
+    /// before the computer went down: a run is yet to go on whose prompt is [at
+    /// risk](Self::agent_run_prompt_at_risk), and the conversation isn't known to
+    /// have been there for longer than that takes, as one from its provider's
+    /// history is.
+    pub(in crate::host) fn agent_conversation_at_risk(
+        &self,
+        agent: AgentId,
+        now_ms: u64,
+    ) -> Result<bool, String> {
+        if self.agent_saved_conversation(agent)?.is_some() {
+            return Ok(false);
+        }
+        let runs = self
+            .db
+            .prepare(
+                // An agent can have hundreds, and seldom one that is to go on.
+                "WITH started(id, state) AS (
+                     SELECT id, state FROM agent_runs
+                     WHERE agent = ?1 AND json_extract(record, '$.started_ms') IS NOT NULL
+                 )
+                 SELECT id FROM started
+                 WHERE EXISTS(SELECT 1 FROM started WHERE state = 'accepted')",
+            )
+            .and_then(|mut query| {
+                query
+                    .query_map([agent.to_string()], |row| row.get::<_, String>(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()
+            })
+            .map_err(|error| error.to_string())?;
+        let mut began = None;
+        let mut last_seen = None;
+        let mut at_risk = false;
+        for run in runs {
+            let run: RunId = run.parse().map_err(|_| "A run has no valid ID")?;
+            let record = super::read_agent_run(&self.db, run)?;
+            // Of one that the computer went down under, only that is known.
+            let ended_ms = left(&self.db, run)?
+                .and_then(|left| left.trouble)
+                .filter(|trouble| !trouble.last.went_down)
+                .and_then(|trouble| trouble.ended_ms);
+            began = [began, record.started_ms].into_iter().flatten().min();
+            last_seen = last_seen
+                .max(record.started_ms)
+                .max(record.finished_ms)
+                .max(ended_ms);
+            at_risk |= record.state == State::Accepted
+                && self.agent_run_prompt_at_risk(run, now_ms)?.is_some();
+        }
+        Ok(at_risk
+            && began.zip(last_seen).is_some_and(|(began, last_seen)| {
+                last_seen <= began.saturating_add(WRITTEN_OUT_WITHIN_MS)
+            }))
     }
 
     /// Notes that `run` is about to give its conversation its prompt again, so

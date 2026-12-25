@@ -190,6 +190,18 @@ impl Window {
             .map(|(value, _)| value)
     }
 
+    /// Removes `facet` for `key` directly from `carried.sqlite3`.
+    pub(in crate::app::carried_state) fn forget_carried(
+        &self,
+        key: CarriedKey,
+        facet: &'static str,
+    ) {
+        let (carried, _) = Carried::open(&self.store, self.id, &[facet]);
+        let carried = carried.unwrap();
+        carried.forget(key, facet);
+        assert!(carried.flush(std::time::Duration::from_secs(5)));
+    }
+
     /// What gave way in `card`.
     fn aside(&self, card: CardId) -> Option<String> {
         let database = self.directory.path().join("sessions.sqlite3");

@@ -246,6 +246,25 @@ class PersistenceTests(unittest.TestCase):
                 self.assertEqual(resumed["thread"]["status"]["type"], "idle")
                 self.assertEqual(resumed["initialTurnsPage"]["data"][0]["status"], "completed")
 
+    def test_a_request_that_changes_nothing_saves_nothing(self):
+        with tempfile.TemporaryDirectory(dir="/var/tmp") as directory:
+            Path(directory, ".cagents-fixture-root").touch()
+            storage = Path(directory) / "state"
+            scenario = adapter.scenario_class(peer, storage, Path("/first/control.sock"))()
+            scenario.request({"id": 1, "method": "thread/start"}, directory)
+
+            def files():
+                return {path.name: path.stat().st_ino for path in storage.iterdir()}
+
+            saved = files()
+            scenario.request({"id": 2, "method": "model/list"}, directory)
+            self.assertEqual(files(), saved)
+            scenario.request({"id": 3, "method": "turn/start",
+                              "params": {"threadId": scenario.thread}}, directory)
+            # Each file against its own number: one that was freed is used again.
+            now = files()
+            self.assertEqual([name for name in saved if now[name] == saved[name]], [])
+
     def test_retained_playback_finishes_when_the_original_connection_is_lost(self):
         with tempfile.TemporaryDirectory() as directory:
             storage = Path(directory) / "state"

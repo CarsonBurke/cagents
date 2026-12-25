@@ -1106,13 +1106,17 @@ impl Cagents {
         (self.window_geometry.height - 2.0 * MARGIN).max(0.0)
     }
 
+    fn quick_chat_kept_empty(&self, card: CardId, runtime: &chat_ui::Runtime) -> bool {
+        let (text, attachments) = runtime.persistent_draft();
+        self.chat_draft_is_empty(card) || (text.is_empty() && attachments.is_empty())
+    }
+
     /// The open box, for the window's next process. A message with something
     /// in it is kept by [`Self::unsent_quick_chat`].
     pub(in crate::app) fn kept_quick_chat(&self) -> Option<KeptQuickChat> {
         let card = self.quick_chat.shown_card()?;
         let runtime = self.chat_runtime(self.quick_chat_target()?)?;
-        let (text, attachments) = runtime.persistent_draft();
-        let empty = self.chat_draft_is_empty(card) || (text.is_empty() && attachments.is_empty());
+        let empty = self.quick_chat_kept_empty(card, runtime);
         Some(KeptQuickChat {
             empty: empty.then(|| runtime.session.clone()),
         })
@@ -1146,7 +1150,7 @@ impl Cagents {
             return;
         };
         true.hash(state);
-        let empty = self.chat_draft_is_empty(card);
+        let empty = self.quick_chat_kept_empty(card, runtime);
         empty.hash(state);
         if empty {
             let ok = serde_json::to_writer(HashWriter(state), &runtime.session).is_ok();

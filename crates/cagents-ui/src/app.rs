@@ -91,6 +91,7 @@ mod file_search;
 mod file_ui;
 #[cfg(any(debug_assertions, feature = "development"))]
 mod fixture_seed;
+mod folder_projects;
 mod git_ui;
 mod held_key;
 mod history_ui;
@@ -2165,6 +2166,7 @@ impl Application for Cagents {
             part!("refresh", self.refresh_subscription()),
             part!("review request", self.review_request_subscription()),
             part!("git", self.git_subscription()),
+            part!("project folders", self.folder_subscription()),
             part!("account", self.account_subscription()),
             part!("automation", self.automation_subscription()),
             part!("prompt answering", self.prompt_answering_subscription()),
@@ -2838,8 +2840,19 @@ impl Application for Cagents {
             Some(catch_up) => Task::batch([task, catch_up]),
             None => task,
         };
+        let task = match (self.dispatching == 0)
+            .then(|| self.catch_up_shown_changes())
+            .flatten()
+        {
+            Some(catch_up) => Task::batch([task, catch_up]),
+            None => task,
+        };
         let task = match self.commit_box_due() {
             Some(focus) => Task::batch([task, focus]),
+            None => task,
+        };
+        let task = match self.held_edit_due() {
+            Some(open) => Task::batch([task, open]),
             None => task,
         };
         self.explain_first_send_holds();

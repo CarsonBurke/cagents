@@ -6283,6 +6283,120 @@ fn muse_modes_are_offered_in_the_order_of_claude_s_equivalents() {
     );
 }
 
+/// Muse has running everything unasked as a mode of the session, so it is set
+/// like the others, in the process that runs.
+#[test]
+fn every_mode_muse_offers_can_be_chosen_in_an_open_conversation() {
+    let mut acp = Acp {
+        cwd: "/work/project".into(),
+        ..Acp::new(&muse::PROFILE)
+    };
+    let initialize = acp.initialize().unwrap();
+    let opened = acp
+        .receive(reply(only_write(&initialize), muse_initialize()))
+        .unwrap();
+    acp.receive(reply(only_write(&opened), muse_new())).unwrap();
+    assert_eq!(mode_choices(&acp), ["auto", "bypassPermissions"]);
+
+    for (mode, own) in [("bypassPermissions", "allowAll"), ("auto", "onRequest")] {
+        let step = acp
+            .command(Command::SetPermissionMode { mode: mode.into() })
+            .unwrap();
+        let request = only_write(&step).clone();
+        assert_eq!(request["method"], "session/set_config_option");
+        assert_eq!(
+            (&request["params"]["configId"], &request["params"]["value"]),
+            (&json!("mode"), &json!(own))
+        );
+        let mut options = muse_new()["configOptions"].clone();
+        options[0]["currentValue"] = json!(own);
+        let step = acp
+            .receive(reply(&request, json!({"configOptions": options})))
+            .unwrap();
+        assert!(
+            step.events
+                .contains(&Event::PermissionMode(Some(mode.into()))),
+            "{:?}",
+            step.events
+        );
+        assert!(acp.stage == Stage::Ready);
+    }
+
+    // One this session doesn't list is still refused.
+    let error = acp
+        .command(Command::SetPermissionMode {
+            mode: "dontAsk".into(),
+        })
+        .unwrap_err();
+    assert!(error.contains("does not offer the mode"), "{error}");
+}
+
+/// A choice Muse refuses, or answers without making, is told as an error, and
+/// the conversation goes on in the mode it had.
+#[test]
+fn a_mode_muse_does_not_take_is_told_and_leaves_the_one_in_force() {
+    let mut acp = Acp {
+        cwd: "/work/project".into(),
+        ..Acp::new(&muse::PROFILE)
+    };
+    let initialize = acp.initialize().unwrap();
+    let opened = acp
+        .receive(reply(only_write(&initialize), muse_initialize()))
+        .unwrap();
+    acp.receive(reply(only_write(&opened), muse_new())).unwrap();
+
+    let unchanged = json!({"configOptions": muse_new()["configOptions"]});
+    for (refuses, told) in [
+        (
+            true,
+            "Muse did not change its mode to \"allowAll\": Not allowed here",
+        ),
+        (false, "Muse did not confirm permission mode \"allowAll\"."),
+    ] {
+        let step = acp
+            .command(Command::SetPermissionMode {
+                mode: "bypassPermissions".into(),
+            })
+            .unwrap();
+        // Asked for is not in force.
+        assert!(
+            !step
+                .events
+                .iter()
+                .any(|event| matches!(event, Event::PermissionMode(_))),
+            "{:?}",
+            step.events
+        );
+        let request = only_write(&step);
+        let answer = if refuses {
+            refusal(request, -32602, "Not allowed here")
+        } else {
+            reply(request, unchanged.clone())
+        };
+        let step = acp.receive(answer).unwrap();
+        let errors: Vec<_> = step
+            .events
+            .iter()
+            .filter_map(|event| match event {
+                Event::Error { message, fatal } => Some((message.as_str(), *fatal)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(errors, [(told, false)]);
+        assert!(
+            !step.events.iter().any(|event| matches!(
+                event,
+                Event::PermissionMode(Some(mode)) if mode == "bypassPermissions"
+            )),
+            "{:?}",
+            step.events
+        );
+        assert_eq!(acp.config.current_mode(), Some("onRequest"));
+        assert!(acp.stage == Stage::Ready);
+        assert!(acp.accepts_turn().is_ok());
+    }
+}
+
 // Antigravity 1.5.17's subagents, in the frames it sent for one started
 // alone, two started together and one stopped mid-command.
 const CHILD: &str = "8b1b5963-48e3-438e-8d6f-318ff25b3c04";
@@ -9656,6 +9770,47 @@ fn the_actor_handle_observes_the_records_pin_when_it_becomes_available() {
     assert_eq!(roster_home.scope(id), Some(original));
 }
 
+/// What is chosen in cagents is compared with it, by the millisecond.
+#[test]
+fn a_saved_mode_is_told_with_when_it_was_saved() {
+    use crate::chat::protocol::RecordedMode;
+    use std::time::{Duration, UNIX_EPOCH};
+
+    const SAVED: Duration = Duration::from_millis(1_767_312_000_000);
+    let data = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let records = antigravity_records(data.path(), home.path());
+    let id = "4590b66d-d8d1-47f1-87ce-9c3dad11817f";
+    assert_eq!(records.recorded_mode(id), None);
+
+    records
+        .save_permission_mode(id, "acceptEdits", true)
+        .unwrap();
+    let scope = data
+        .path()
+        .join("antigravity-permission-modes")
+        .join(records.scope(id).unwrap());
+    let record = std::fs::read_dir(scope)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| {
+            path.extension()
+                .is_some_and(|extension| extension == "json")
+        })
+        .unwrap();
+    // Rounded up, so that it doesn't pass for earlier than it was.
+    for (after, told) in [(0, 0), (1, 1), (1_000_000, 1), (1_000_001, 2)] {
+        let file = std::fs::File::options().write(true).open(&record).unwrap();
+        file.set_modified(UNIX_EPOCH + SAVED + Duration::from_nanos(after))
+            .unwrap();
+        let recorded = RecordedMode {
+            mode: Some("acceptEdits".into()),
+            at: Some(u64::try_from(SAVED.as_millis()).unwrap() + told),
+        };
+        assert_eq!(records.recorded_mode(id), Some(recorded), "{after}");
+    }
+}
+
 #[test]
 fn an_answer_to_a_field_marked_secret_is_not_saved() {
     let data = tempfile::tempdir().unwrap();
@@ -10429,10 +10584,10 @@ fn an_adapter_made_from_what_was_prepared_decides_nothing_again() {
     account("always-proceed");
     let (mut made, mut helper) = create_prepared(prepared.clone()).unwrap();
     assert_eq!(made.arguments, spec.arguments);
-    assert!(!adapter.delegation_restrictions().is_empty());
+    assert!(!adapter.delegation_restrictions(&spec).is_empty());
     assert_eq!(
-        helper.delegation_restrictions(),
-        adapter.delegation_restrictions()
+        helper.delegation_restrictions(&made),
+        adapter.delegation_restrictions(&spec)
     );
     helper.place_private_files(&mut made.arguments).unwrap();
     let settings = crate::agent::antigravity::settings_path(None, home.path());
@@ -10833,6 +10988,141 @@ fn a_choice_to_ask_again_is_kept_while_the_turn_still_runs() {
         ))
         .unwrap();
     assert_eq!(reopened(), (false, Some("plan".into())));
+}
+
+/// An Antigravity conversation as its launch opens it, and what is saved of its
+/// permission mode.
+struct SavedMode {
+    data: tempfile::TempDir,
+    home: tempfile::TempDir,
+    launch: Launch,
+    records: antigravity_records::Records,
+}
+
+impl SavedMode {
+    fn launched(arguments: &[&str]) -> Self {
+        let data = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        Self {
+            launch: antigravity_launch(home.path(), arguments),
+            records: antigravity_records(data.path(), home.path()),
+            data,
+            home,
+        }
+    }
+
+    /// The conversation was opened before, and left this saved.
+    fn left_in(&mut self, mode: &str, chosen: bool) {
+        let session = agy_new()["sessionId"].as_str().unwrap().to_owned();
+        self.records
+            .save_permission_mode(&session, mode, chosen)
+            .unwrap();
+        self.launch.session_id = Some(session);
+    }
+
+    fn saved(&self) -> Option<(String, bool)> {
+        self.records
+            .permission_choice(agy_new()["sessionId"].as_str().unwrap())
+    }
+
+    /// Whether the next process approves everything, and the mode it opens in
+    /// where not. One that takes over a live terminal follows nothing saved.
+    fn opens(&self, follows_choice: bool) -> (bool, Option<String>) {
+        let records = Some(&self.records);
+        let startup =
+            antigravity::startup_following_choice(&self.launch, records, false, follows_choice)
+                .unwrap();
+        (startup.bypass, startup.settings.mode)
+    }
+
+    /// That process, and the request for its mode that it has yet to answer.
+    fn asked_for_its_mode(&self, follows_choice: bool) -> (Acp, Value) {
+        let records = antigravity_records(self.data.path(), self.home.path());
+        let startup = antigravity::startup_following_choice(
+            &self.launch,
+            Some(&records),
+            false,
+            follows_choice,
+        )
+        .unwrap();
+        let (_, mut acp) =
+            prepare_startup(&antigravity::PROFILE, &self.launch, startup, Some(records)).unwrap();
+        let initialize = acp.initialize().unwrap();
+        let opening = acp
+            .receive(reply(only_write(&initialize), agy_initialize()))
+            .unwrap();
+        let mut step = acp.receive(reply(only_write(&opening), agy_new())).unwrap();
+        // A reopened conversation also asks for its saved title.
+        step.writes
+            .retain(|write| write["method"] != "session/list");
+        let setting = only_write(&step).clone();
+        assert_eq!(setting["params"]["configId"], "mode");
+        (acp, setting)
+    }
+}
+
+/// A conversation reopens in the mode it went on in since it was launched where
+/// that allows less, and in what its launch named where it allows more.
+#[test]
+fn a_narrower_mode_the_agent_moved_to_is_there_when_its_chat_reopens() {
+    let mut chat = SavedMode::launched(&["--mode", "accept-edits"]);
+    let (mut acp, setting) = chat.asked_for_its_mode(true);
+    let mut options = agy_new()["configOptions"].clone();
+    options[2]["currentValue"] = json!("accept-edits");
+    let opened = acp
+        .receive(reply(&setting, json!({"configOptions": options})))
+        .unwrap();
+    assert!(opened.events.contains(&Event::Ready(true)));
+    let session = acp.session.clone().unwrap();
+    chat.launch.session_id = Some(session.clone());
+    let mut moves_to = |mode: &str| {
+        let moved = json!({"sessionUpdate": "current_mode_update", "currentModeId": mode});
+        acp.receive(update(&session, moved)).unwrap();
+    };
+    let named = |mode: &str| (false, Some(mode.to_owned()));
+    assert_eq!(chat.opens(true), named("accept-edits"));
+
+    moves_to("plan");
+    assert_eq!(chat.saved(), Some(("plan".into(), false)));
+    assert_eq!(chat.opens(true), named("plan"));
+    assert_eq!(chat.opens(false), named("accept-edits"), "the terminal's");
+    moves_to("auto");
+    assert_eq!(chat.saved(), Some(("auto".into(), false)));
+    assert_eq!(chat.opens(true), named("accept-edits"));
+
+    // The agent went on from asking, which the reader chose, by itself. That
+    // doesn't bring back a launch that approved everything.
+    chat.launch.recipe.arguments = vec![crate::agent::antigravity::BYPASS_SWITCH.into()];
+    chat.left_in("acceptEdits", false);
+    assert_eq!(chat.opens(true), named("accept-edits"));
+    chat.left_in(BYPASS, false);
+    assert_eq!(chat.opens(true), (true, None));
+}
+
+/// A conversation whose process ends while it is given its mode again goes on in
+/// that, and asks where the agent no longer takes it.
+#[test]
+fn a_chat_keeps_its_mode_while_it_reopens() {
+    for (launched, chosen) in [("accept-edits", false), ("default", true)] {
+        let mut chat = SavedMode::launched(&["--mode", launched]);
+        chat.left_in("acceptEdits", chosen);
+        let (mut acp, setting) = chat.asked_for_its_mode(true);
+        assert_eq!(setting["params"]["value"], "accept-edits");
+        assert_eq!(chat.saved(), Some(("acceptEdits".into(), chosen)));
+
+        acp.receive(refusal(&setting, -32602, "Not allowed here"))
+            .unwrap();
+        assert!(acp.stage == Stage::Failed);
+        assert_eq!(chat.saved(), Some(("default".into(), chosen)));
+        assert_eq!(chat.opens(true), (false, Some("default".into())));
+    }
+
+    // One that opens in another mode than the one saved has none to go on in.
+    let mut chat = SavedMode::launched(&["--mode", "accept-edits"]);
+    chat.left_in("auto", true);
+    let (_, setting) = chat.asked_for_its_mode(false);
+    assert_eq!(setting["params"]["value"], "accept-edits");
+    assert_eq!(chat.saved(), Some(("default".into(), false)));
 }
 
 /// An Antigravity chat that asks, and the directories it keeps records in.

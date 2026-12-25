@@ -470,6 +470,7 @@ fn editing_an_open_chat_keeps_unreadable_entries_from_a_newer_version() {
     // Adding a picture in the open chat keeps the unreadable entry alongside
     // the readable ones.
     let mut app = window.open();
+    attach_start(&mut app, card, Some("a thread"));
     let on_disk = picture(&app, "a picture");
     app.owe_device_for_test(card, vec![on_disk], false);
     window = window.killed(&mut app);
@@ -503,6 +504,7 @@ fn editing_an_open_chat_keeps_unreadable_entries_from_a_newer_version() {
     // Adding a new picture to a chat that only had an unreadable foreign entry
     // merges the new picture with the foreign entry instead of dropping it.
     let mut app = window.open();
+    attach_start(&mut app, card, Some("a thread"));
     assert!(offered(&app, card).is_empty());
     let second = picture(&app, "second picture");
     app.owe_device_for_test(card, vec![second], false);
@@ -764,6 +766,7 @@ fn open_chat_with_expired_close_time_keeps_unread_entries() {
 
     // Adding a readable picture later still merges with the preserved entry.
     let mut app = window.open();
+    attach_start(&mut app, card, Some("a thread"));
     let on_disk = picture(&app, "a picture");
     app.owe_device_for_test(card, vec![on_disk], false);
     window = window.killed(&mut app);
@@ -866,18 +869,17 @@ fn what_a_chat_owed_that_became_a_terminal_stays_with_its_kept_draft() {
 fn what_was_left_for_a_gone_chat_without_a_close_time_expires() {
     let mut window = Window::new();
     let mut app = window.open();
+    // Initialize sessions.sqlite3 without `card` so the card has no place in
+    // the window's store once `chats::PANE` is gone.
+    window.save(&mut app);
     let card = live_chat(&mut app, Some("a thread"));
     write(&mut app, card, "Look at this");
     let on_disk = picture(&app, "a picture");
     app.owe_device_for_test(card, vec![on_disk], true);
     let target = chat_runtime(&app, card).target;
     drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Send))));
-    window.save(&mut app);
-    // The process in which the chat started carries its pane too, which would
-    // open again. The next one finds the chat in the window's store.
     window = window.killed(&mut app);
-    let mut app = window.open();
-    window = window.killed(&mut app);
+    window.forget_carried(CarriedKey::Card(card), chats::PANE);
     assert!(window.carried_cards(chats::PANE).is_empty());
     assert_eq!(window.pictures().len(), 1);
     let before = window
@@ -886,7 +888,8 @@ fn what_was_left_for_a_gone_chat_without_a_close_time_expires() {
     assert!(before["closed_at_unix_ms"].is_null());
     assert!(before.get("send").is_some_and(|value| !value.is_null()));
 
-    // An older version removes the chat from the window's store.
+    // An older version saves the window without `card` ever having been in its
+    // store, so `card` has no place in the window and `missed` is true.
     window.remove_card(card);
     let mut app = window.open();
     assert!(app.owed_to_devices().next().is_none());

@@ -70,6 +70,9 @@ WORKFLOWS = {
 TITLES = {path: f"Main GitHub sentinel: {name} failed" for path, name in WORKFLOWS.items()}
 QUIET_TITLE = "Main GitHub sentinel: no word on main"
 RUST, COMPILES = ".github/workflows/rust.yml", ".github/workflows/rust-compile.yml"
+MACOS = ".github/workflows/macos.yml"
+# Narrow manual runs of macOS behavior check only a slice and never clear main's daily run.
+MACOS_NARROW = "macOS behavior [narrow:"
 # What a job of theirs is called before its lane.
 LANE_JOBS = {RUST: "Rust ", COMPILES: "Compile "}
 # What starts the runs on main that count, where that isn't a push alone. The
@@ -547,7 +550,8 @@ def tested(run):
 def on_main(repository, runs, path):
     """The RUNS of main's own workflow at PATH: a branch can hold any version of one."""
     return [run for run in runs if run["path"] == path and run["event"] in EVENTS.get(path, ("push",)) and run["head_branch"] == "main"
-            and (run.get("head_repository") or {}).get("full_name") == repository]
+            and (run.get("head_repository") or {}).get("full_name") == repository
+            and not (path == MACOS and (run.get("display_title") or "").startswith(MACOS_NARROW))]
 
 
 def note_rust(repository, runs, noted):

@@ -530,6 +530,11 @@ impl Cagents {
                 terminal,
                 result,
             } => self.terminal_started(card, intent, terminal, result),
+            Message::TerminalAlreadyClosed {
+                card,
+                terminal,
+                directory,
+            } => self.terminal_already_closed(card, terminal, directory),
             Message::RetainedTerminalAttached {
                 card,
                 terminal,
@@ -3385,6 +3390,10 @@ impl Cagents {
                 }
                 self.start_git_reads()
             }
+            Message::GitUi(git_ui::Action::FolderGitChanged) => {
+                projection = Projection::Unchanged;
+                self.update_git(git_ui::Action::FolderGitChanged)
+            }
             Message::GitUi(action) => self.update_git(action),
             Message::NotificationUi(notification_ui::Action::Activated(target)) => {
                 self.open_clicked_notice(target)
@@ -3703,21 +3712,19 @@ impl Cagents {
                 let changed = match result {
                     Ok(None) => {
                         if let Some(source) = self.sidebar_model.source_control.as_mut() {
-                            source.set_reloading(false);
+                            source.read_unchanged(None);
                         }
-                        false
+                        Some(false)
                     }
                     Ok(Some(source)) => {
                         self.sidebar_model.source_control = Some(*source);
-                        true
+                        Some(true)
                     }
                     Err(error) => {
-                        let source = SourceControlModel::failed_folder(key, error);
-                        let changed = self.sidebar_model.source_control.as_ref() != Some(&source);
-                        if changed {
-                            self.sidebar_model.source_control = Some(source);
+                        if let Some(source) = self.sidebar_model.source_control.as_mut() {
+                            source.read_failed(error);
                         }
-                        changed
+                        None
                     }
                 };
                 self.device_folder_read(changed)
