@@ -94,13 +94,14 @@ use project_list::{
     worktree_indicator, worktree_status, worktree_view,
 };
 pub use project_list::{
-    ChatRow, ElsewhereChannel, ElsewhereComputer, ElsewhereKey, ElsewhereProject, PanelScope,
-    ProjectCommand, RowInk, WindowControls, WindowControlsEdge, WindowCorner, WorkspaceMark,
-    WorktreeIndicators, attention_filter_focus_id, attention_indicator, attention_mark,
-    checkouts_toggle_focus_id, clamp_expanded_width, commit_message_focus_id_for, effective_width,
-    elsewhere_channel_focus_id, files_block_id, files_block_id_for, files_filter_focus_id,
-    files_filter_focus_id_for, files_scroll_id, files_scroll_id_for, first_elsewhere_result,
-    focused_row, in_progress_focus_id, in_progress_holds_focus, opaque_row_fill,
+    ChatRow, ElsewhereChannel, ElsewhereComputer, ElsewhereFocus, ElsewhereJoin, ElsewhereKey,
+    ElsewhereProject, PanelScope, ProjectCommand, RowInk, WindowControls, WindowControlsEdge,
+    WindowCorner, WorkspaceMark, WorktreeIndicators, attention_filter_focus_id,
+    attention_indicator, attention_mark, checkouts_toggle_focus_id, clamp_expanded_width,
+    commit_message_focus_id_for, effective_width, elsewhere_channel_focus_id, files_block_id,
+    files_block_id_for, files_filter_focus_id, files_filter_focus_id_for, files_scroll_id,
+    files_scroll_id_for, first_elsewhere_result, focused_elsewhere, focused_row,
+    in_progress_focus_id, in_progress_holds_focus, listed_for_elsewhere, opaque_row_fill,
     publish_branch_focus_id, publish_branch_focus_id_for, pull_choice_focus_id, pull_focus_id,
     resize_handle_id, search_focus_id, search_is_reachable, search_toggle_focus_id,
     selected_project, status_glyph, view, view_in_window, workspace_mark, worktree_indicators,
@@ -4584,6 +4585,17 @@ pub enum SidebarAction {
         channel: ChannelId,
     },
     ToggleElsewhere(ElsewhereKey),
+    /// Lists another computer's project with the one of this window's at
+    /// `project`.
+    LinkElsewhere {
+        location: crate::project_catalog::Location,
+        project: PathBuf,
+    },
+    /// Gives another computer's project, listed with others, its own row.
+    SeparateElsewhere(crate::project_catalog::Location),
+    /// A key that would change this window's row was pressed on another
+    /// computer's.
+    RefuseElsewhere(ElsewhereFocus),
     CreatePullRequest {
         project_id: ProjectId,
         worktree: Option<PathBuf>,

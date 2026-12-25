@@ -189,6 +189,10 @@ pub(super) fn sidebar_reach(action: &SidebarAction) -> Reach {
         // this window's own.
         | A::OpenElsewhere { .. }
         | A::ToggleElsewhere(_)
+        // Which rows are listed together is kept on this computer.
+        | A::LinkElsewhere { .. }
+        | A::SeparateElsewhere(_)
+        | A::RefuseElsewhere(_)
         | A::SearchChanged(_)
         | A::SetFilter(_)
         | A::HideReadAttention

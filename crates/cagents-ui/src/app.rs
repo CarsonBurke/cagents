@@ -60,6 +60,7 @@ pub(crate) mod dialog_ui;
 mod dispatch;
 #[cfg(test)]
 mod dispatch_tests;
+mod elsewhere_links;
 mod elsewhere_ui;
 mod github_avatar;
 mod index_changes;
@@ -509,6 +510,8 @@ pub struct Cagents {
     /// Other devices' registries, in a window that shows several.
     device_mirrors: device_mirrors::State,
     elsewhere_ui: elsewhere_ui::State,
+    /// Which of their projects are listed together.
+    elsewhere_links: elsewhere_links::Links,
     session: Option<SessionRuntime>,
     save_health: Option<SaveHealthState>,
     session_recovery: session_recovery::State,
@@ -1685,6 +1688,7 @@ impl Application for Cagents {
             daemon_health_ui: daemon_health_ui::State::default(),
             device_mirrors: device_mirrors::State::for_window(startup.first_frame_probe),
             elsewhere_ui: Default::default(),
+            elsewhere_links: Default::default(),
             session,
             save_health,
             session_recovery: session_recovery::State::default(),
@@ -2199,6 +2203,7 @@ impl Application for Cagents {
         }
         subscriptions.extend(self.device_health_subscription());
         subscriptions.extend(part!("device mirrors", self.device_mirror_subscription()));
+        subscriptions.extend(self.elsewhere_links_subscription());
         if let Some(session) = &self.session {
             subscriptions.push(
                 Subscription::run_with(

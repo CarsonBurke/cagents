@@ -3387,6 +3387,12 @@ impl Cagents {
                 self.device_activity_arrived(arrived);
                 Task::none()
             }
+            Message::ElsewhereLinks(event) => self.update_elsewhere_links(event),
+            Message::ShortcutOverRow {
+                command,
+                modifiers,
+                row,
+            } => self.shortcut_over_row(command, modifiers, row.as_ref()),
             Message::ElsewhereOpened(opened) => self.elsewhere_opened(opened),
             Message::ElsewhereShown { device, shown } => {
                 self.elsewhere_shown(&device, shown);
@@ -3898,6 +3904,7 @@ impl Cagents {
             self.device_mirrors.forget_activity();
             self.sync_elsewhere();
         }
+        let elsewhere_links = self.settle_elsewhere_links();
         let activation = Task::batch([
             self.retry_notification_activation(),
             self.show_awaited_channel(),
@@ -3932,6 +3939,7 @@ impl Cagents {
         Task::batch([
             settled_projection,
             task,
+            elsewhere_links,
             activation,
             visibility,
             keyboard,

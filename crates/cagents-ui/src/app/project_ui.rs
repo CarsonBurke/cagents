@@ -2829,6 +2829,24 @@ impl Cagents {
 
     /// What removing the project leaves where it is.
     fn project_removal_kept(&self, removal: &ProjectRemoval) -> String {
+        let mut kept = self.project_files_kept(removal);
+        let elsewhere = self.sidebar_model.elsewhere.iter().filter(|project| {
+            project
+                .joined
+                .as_ref()
+                .is_some_and(|join| join.here.as_ref() == Some(&removal.repository))
+        });
+        for project in elsewhere {
+            // Both are under the header the person is removing.
+            kept.push_str(&format!(
+                " The copy on {} isn’t removed.",
+                elsewhere_ui::mentioned(&project.computer.target)
+            ));
+        }
+        kept
+    }
+
+    fn project_files_kept(&self, removal: &ProjectRemoval) -> String {
         // A project that could not be read may have no folder left to
         // keep, so its dialog says why it could not be read and promises
         // only that removing it touches nothing on disk.

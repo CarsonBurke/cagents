@@ -12,8 +12,9 @@ use super::context_menus::{RowOffers, RunAction, context_controls_with_display};
 
 pub(super) mod elsewhere;
 pub use elsewhere::{
-    ElsewhereChannel, ElsewhereComputer, ElsewhereKey, ElsewhereProject,
-    elsewhere_channel_focus_id, first_elsewhere_result,
+    ElsewhereChannel, ElsewhereComputer, ElsewhereFocus, ElsewhereJoin, ElsewhereKey,
+    ElsewhereProject, elsewhere_channel_focus_id, first_elsewhere_result, focused_elsewhere,
+    listed_for_elsewhere,
 };
 
 /// Whether opening search can reveal a focusable input. Compact navigation
@@ -1168,14 +1169,20 @@ pub(super) fn build_project_list(props: &SidebarProjectsProps) -> Element<'stati
     let nav = &props.nav;
     let compact = props.compact;
     let modal_open = props.modal_open;
+    let mut blocks =
+        elsewhere::Blocks::of(&props.elsewhere, &props.projects.projects, nav, compact);
     let mut projects = filtered_projects(
         &props.projects.projects,
         props.project_menus(),
         nav,
         props.drawn_followed_card,
         compact,
+        &blocks.kept(),
     );
+    let elsewhere = (!blocks.rest().is_empty())
+        .then(|| elsewhere::section(&blocks, &props.projects.projects, nav, compact, modal_open));
     for project in &mut projects {
+        project.joined = blocks.take(project.project.id);
         if props.names_alike.contains(&project.project.id) {
             project.name_edge = crate::ui_controls::FadeEdge::Middle;
         }
@@ -1201,9 +1208,6 @@ pub(super) fn build_project_list(props: &SidebarProjectsProps) -> Element<'stati
             modal_open,
         )
     });
-    let elsewhere = elsewhere::listed(&props.elsewhere, nav, compact);
-    let elsewhere =
-        (!elsewhere.is_empty()).then(|| elsewhere::section(&elsewhere, nav, compact, modal_open));
     let sticky_viewport = row_interaction::StickyViewport::default();
     let titles = long_titles::RowLog::default();
     if projects.is_empty()
@@ -1908,6 +1912,8 @@ pub(super) struct ProjectIdentityDetails<'a> {
     unfinished: Option<&'a Unfinished>,
     /// What the chats it speaks for left running.
     background: Option<&'a str>,
+    /// What it says of other computers' copies listed under it.
+    joined: &'a [String],
     /// Where its name gives way when it does not fit.
     name_edge: crate::ui_controls::FadeEdge,
 }
@@ -1958,9 +1964,9 @@ pub(super) fn project_identity_row(
         name.push_str(&scheduled_line(scheduled));
     }
     let failure = project.read_failure().map(unreadable_caption);
-    if let Some(failure) = &failure {
+    for line in failure.iter().chain(details.joined) {
         name.push_str(". ");
-        name.push_str(failure);
+        name.push_str(line);
     }
     let control = grid
         .control(
@@ -1991,6 +1997,7 @@ pub(super) fn project_identity_row(
         .into_iter()
         .chain(details.unfinished.map(|left| &*left.described))
         .chain(details.background)
+        .chain(details.joined.iter().map(String::as_str))
     {
         tip.push('\n');
         tip.push_str(line);
@@ -2886,7 +2893,16 @@ pub(super) fn project_view<'a>(
     let chrome = &entity.chrome;
     let project_id = entity.id;
     if let Some(stand_in) = entity.stand_in() {
-        return unreachable_project(entity, nav, stand_in, compact, modal_open, sticky_viewport);
+        let row = unreachable_project(entity, nav, stand_in, compact, modal_open, sticky_viewport);
+        if project.joined.is_empty() {
+            return row;
+        }
+        // The copies don't wait for this one to be read, and none of them
+        // is folded: this header has no control that would open it again.
+        let rows = elsewhere::rows_beside(&project.joined, nav, compact, modal_open);
+        return widget::column::with_children(std::iter::once(row).chain(rows))
+            .width(Length::Fill)
+            .into();
     }
     let selection = header_selection(entity, nav, project.drawn_followed_card, selection);
     if compact {
@@ -2894,8 +2910,10 @@ pub(super) fn project_view<'a>(
     }
 
     let worktree_count = project.worktrees.len();
-    let has_children =
-        worktree_count > 0 || !project.channels.is_empty() || !project.cards.is_empty();
+    let has_children = worktree_count > 0
+        || !project.channels.is_empty()
+        || !project.cards.is_empty()
+        || !project.joined.is_empty();
     let attention_list = nav.filter == SidebarFilter::Attention;
     // Collapsed headers keep the aggregate over all children. The Attention
     // list gives every pane and channel it counts a row of its own, so an
@@ -2905,7 +2923,9 @@ pub(super) fn project_view<'a>(
     // display, and for hidden checkouts news of a pane a search leaves out
     // or of no pane at all.
     let header_attention = if !expanded {
-        nav.shown_attention(nav.project_attention(project_id))
+        let mut all = nav.shown_attention(nav.project_attention(project_id));
+        all.add(elsewhere::news(&project.joined));
+        all
     } else if attention_list {
         AttentionSummary::default()
     } else if nav.lists_panes(entity) || entity.kind == ProjectKind::Folder {
@@ -2943,6 +2963,7 @@ pub(super) fn project_view<'a>(
         };
         folded_contents(entity.channels.len(), others, noun)
     });
+    let joined = elsewhere::described(&project.joined, !expanded);
     let project_identity = project_identity_row(
         entity,
         selection == Some(SidebarSelection::Project(project_id)),
@@ -2956,6 +2977,7 @@ pub(super) fn project_view<'a>(
             attention: header_attention,
             unfinished,
             background,
+            joined: &joined,
             name_edge: project.name_edge,
         },
     );
@@ -3139,6 +3161,11 @@ pub(super) fn project_view<'a>(
         } else {
             column = column.push(member_rows(members, entity, nav, modal_open));
         }
+        // Outside the rows a drag can reorder: these keep their own
+        // computer's order.
+        for row in elsewhere::rows_beside(&project.joined, nav, false, modal_open) {
+            column = column.push(row);
+        }
     }
 
     RowInteraction::group(header, column.into(), sticky_viewport)
@@ -3172,6 +3199,7 @@ fn project_menu(
         nav.rows.group_size(SelectionRow::Project(entity.id)),
         nav.checkout_choices(entity.id),
         root_offers(entity, nav),
+        elsewhere::separations(&project.joined),
     )
 }
 
@@ -3235,6 +3263,8 @@ pub(super) fn compact_project_identity(
     nav: &NavigationListState,
     badge: Option<AttentionSummary>,
     speaks_for: Option<ChatRow>,
+    joined: &[elsewhere::ListedCopy<'_>],
+    folded: bool,
 ) -> Element<'static, SidebarAction> {
     let unfinished = speaks_for.and_then(|row| nav.row_unfinished(row));
     let background = speaks_for.and_then(|row| nav.row_background(row));
@@ -3291,6 +3321,7 @@ pub(super) fn compact_project_identity(
         .chain(unfinished.map(|left| left.described.to_string()))
         .chain(background.map(str::to_owned))
         .chain(scheduled.map(scheduled_line))
+        .chain(elsewhere::described(joined, folded))
     {
         description.push('\n');
         description.push_str(&line);
@@ -3423,7 +3454,15 @@ fn compact_project<'a>(
         let ranks = navigation_search_ranks(entity, &fold(nav.query.trim()));
         members.sort_by_cached_key(|(row, _)| ranks.get(row).copied().unwrap_or(usize::MAX));
     }
-    let has_children = !members.is_empty() || !entity.operations.is_empty() || !requests.is_empty();
+    let joined = if expanded {
+        elsewhere::rows_beside(&project.joined, nav, true, modal_open)
+    } else {
+        Vec::new()
+    };
+    let has_children = !members.is_empty()
+        || !entity.operations.is_empty()
+        || !requests.is_empty()
+        || !joined.is_empty();
     // Drawn children carry their own badges, so only an empty group needs
     // the full project aggregate. In All, a Folder root has no row of its
     // own and hidden checkouts leave their panes' rows, so the chip keeps
@@ -3444,6 +3483,12 @@ fn compact_project<'a>(
     } else {
         None
     };
+    let badge = badge.map(|mut badge| {
+        if !expanded {
+            badge.add(elsewhere::news(&project.joined));
+        }
+        badge
+    });
     // A chip with nothing under it speaks for every row it folds, and a
     // Folder's in All for its root.
     let speaks_for = if members.is_empty() {
@@ -3454,7 +3499,16 @@ fn compact_project<'a>(
         None
     };
     let header = project_menu(
-        compact_project_identity(entity, selected, modal_open, nav, badge, speaks_for),
+        compact_project_identity(
+            entity,
+            selected,
+            modal_open,
+            nav,
+            badge,
+            speaks_for,
+            &project.joined,
+            !expanded,
+        ),
         project,
         modal_open,
     );
@@ -3474,6 +3528,9 @@ fn compact_project<'a>(
     }
     if group_pending {
         column = column.push(worktree_group_row(entity, nav, true, modal_open));
+    }
+    for row in joined {
+        column = column.push(row);
     }
     rail::group(
         RowInteraction::group(header, column.into(), sticky_viewport),

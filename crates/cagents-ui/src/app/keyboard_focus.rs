@@ -154,6 +154,34 @@ const fn acts_on_pane(command: workspace_widget::GlobalShortcut) -> bool {
     )
 }
 
+/// Whether `command` makes, closes, moves or renames something of this
+/// window's. Pressed on a row, that is taken to mean what the row is about.
+const fn changes_something(command: workspace_widget::GlobalShortcut) -> bool {
+    use workspace_widget::GlobalShortcut as Command;
+    matches!(
+        command,
+        Command::NewThread
+            | Command::NewTerminal
+            | Command::NewEditor
+            | Command::NewChannel
+            | Command::RenamePane
+            | Command::EndChat
+            | Command::ClonePane
+            | Command::CloseFocusedCard
+            | Command::MovePaneLeft
+            | Command::MovePaneRight
+            | Command::AssignSlot1
+            | Command::AssignSlot2
+            | Command::AssignSlot3
+            | Command::AssignSlot4
+            | Command::AssignSlot5
+            | Command::AssignSlot6
+            | Command::AssignSlot7
+            | Command::AssignSlot8
+            | Command::AssignSlot9
+    )
+}
+
 /// Whether `command` changes the window around the panes and nothing else.
 const fn acts_on_window(command: workspace_widget::GlobalShortcut) -> bool {
     use workspace_widget::GlobalShortcut as Command;
@@ -1698,6 +1726,18 @@ impl Cagents {
                     keyboard::Event::KeyPressed { modifiers, .. } => modifiers,
                     _ => keyboard::Modifiers::empty(),
                 };
+                // On another computer's row it would act on a project or pane
+                // here, which the person isn't looking at.
+                if changes_something(command) && !self.sidebar_model.elsewhere.is_empty() {
+                    let asked = sidebar::focused_elsewhere(&self.sidebar_model).map(move |row| {
+                        cosmic::Action::App(Message::ShortcutOverRow {
+                            command,
+                            modifiers,
+                            row,
+                        })
+                    });
+                    return (asked, Projection::Unchanged);
+                }
                 (
                     self.run_workspace_command(command, modifiers),
                     Projection::Full,

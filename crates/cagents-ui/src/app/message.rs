@@ -918,6 +918,15 @@ pub enum Message {
     DeviceModelArrived(device_mirrors::Arrived),
     /// What another device's agents are doing changed (#5592).
     DeviceActivityArrived(device_activity::Arrived),
+    /// The projects the person lists together, or a change to them.
+    ElsewhereLinks(elsewhere_links::Event),
+    /// A shortcut that changes something here was pressed, and `row` of
+    /// another computer had the keyboard.
+    ShortcutOverRow {
+        command: workspace_widget::GlobalShortcut,
+        modifiers: keyboard::Modifiers,
+        row: Option<sidebar::ElsewhereFocus>,
+    },
     /// The window of the computer a row is on opened, or couldn't.
     ElsewhereOpened(elsewhere_ui::Opened),
     /// That window was asked to show the row's channel, or couldn't be.

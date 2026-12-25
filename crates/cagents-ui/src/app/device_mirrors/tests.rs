@@ -323,6 +323,35 @@ fn each_device_keeps_its_own_registry() {
     let shown = &app.sidebar_model.elsewhere[0].computer;
     assert!(shown.device_id.is_some() && shown.device_id == studio.device_id());
 
+    // A link names both computers, so nothing here can be linked until this
+    // one has an ID too.
+    assert_eq!(app.sidebar_model.elsewhere[0].link, None);
+    crate::device::test_support::record_local_device_id(
+        "b6fee368-3b3e-415a-b33b-5c271ed98ba6".parse().unwrap(),
+    );
+    drop(app.settle_elsewhere_links());
+    assert_eq!(app.sidebar_model.elsewhere[0].link, studio.device_id());
+
+    // A linked project keeps its place while its computer is away, and when
+    // it answers with other channels.
+    let join = Some(sidebar::ElsewhereJoin {
+        here: Some("/home/user/repo".into()),
+        first: app.sidebar_model.elsewhere[0].key(),
+    });
+    let mut linked = (*app.sidebar_model.elsewhere).clone();
+    Arc::make_mut(&mut linked[0]).joined.clone_from(&join);
+    app.sidebar_model.elsewhere = linked.into();
+    app.device_activity_arrived(lost(studio));
+    assert_eq!(app.sidebar_model.elsewhere[0].joined, join);
+    let renewed = ChannelId::new();
+    let _ = app.device_model_arrived(arrived(
+        studio,
+        vec![connected(registry(identity, 6, renewed))],
+    ));
+    let shown = &app.sidebar_model.elsewhere[0];
+    assert_eq!(shown.channels[0].id, renewed);
+    assert_eq!(shown.joined, join);
+
     // Hidden behind the experiment, and kept across a failed read.
     app.settings
         .set_experiment(crate::settings::Experiment::MultiDeviceWindow, false);
