@@ -99,6 +99,7 @@ pub(super) fn serve(
     } else {
         None
     };
+    let peer_request = super::super::device_trust::begin_request(host, client_id, delivery);
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         dispatch(
             host,
@@ -117,7 +118,7 @@ pub(super) fn serve(
             false,
         ))
     });
-    match result {
+    let keep_open = match result {
         Ok((reply, extras)) => {
             #[cfg(feature = "development")]
             if capability == Some(AutomationOpenPane::CAPABILITY) {
@@ -126,7 +127,7 @@ pub(super) fn serve(
                 reply_fixture::delay_open_pane_reply(|| host.client_standing().peer_pid(client_id));
             }
             let reply = super::super::delivery::Outbound::named(reply);
-            if let Some(replay) = replay {
+            if let Some(replay) = &replay {
                 replay.push(reply).is_ok()
                     && extras.into_iter().all(|message| {
                         replay
@@ -144,7 +145,10 @@ pub(super) fn serve(
             }
         }
         Err(error) => push_error(delivery, host, frame.request_id, error).is_ok(),
-    }
+    };
+    drop(replay);
+    let lapsed = peer_request.is_some_and(super::super::device_trust::InFlightRequest::finish);
+    keep_open && !lapsed
 }
 
 /// Whether a connection that relays a linked computer's mail may ask this: it
