@@ -208,6 +208,14 @@ pub struct UpdateFailed {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
+pub struct UpdateFailed {
+    pub to: PathBuf,
+    /// One clause for a person, such as "it wasn't ready in time".
+    pub why: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Work {
     pub sessions: Vec<Session>,
     /// How many more there are than fit in one answer.

@@ -18,16 +18,20 @@ use std::{
     time::{Duration, Instant},
 };
 
-const SOON: Duration = Duration::from_secs(30);
+pub(crate) const SOON: Duration = Duration::from_secs(30);
 
 /// A daemon with its supervisor, and whatever takes the place of either.
-struct Service {
-    fixture: PrivateHostFixture,
-    first: Child,
+pub(crate) struct Service {
+    pub fixture: PrivateHostFixture,
+    pub first: Child,
 }
 
 impl Service {
-    fn start() -> Self {
+    pub fn start() -> Self {
+        Self::start_with(|_| {})
+    }
+
+    pub fn start_with(configure: impl FnOnce(&mut Command)) -> Self {
         let fixture = PrivateHostFixture::new_unstarted(crate::host_fixture::Options {
             daemon_environment: DEFAULT_CLI_ENVIRONMENT,
             cli_environment: DEFAULT_CLI_ENVIRONMENT,
@@ -35,7 +39,9 @@ impl Service {
             command_timeout: SOON,
             close_timeout: SOON,
         });
-        let first = Self::daemon(&fixture).spawn().unwrap();
+        let mut daemon = Self::daemon(&fixture);
+        configure(&mut daemon);
+        let first = daemon.spawn().unwrap();
         let service = Self { fixture, first };
         service.served_by_another_than(0);
         service.supervisor();
@@ -57,12 +63,12 @@ impl Service {
         command
     }
 
-    fn socket(&self) -> PathBuf {
+    pub fn socket(&self) -> PathBuf {
         self.fixture.socket_path()
     }
 
     /// The daemon that answers at the socket, once it isn't `earlier`.
-    fn served_by_another_than(&self, earlier: u32) -> u32 {
+    pub fn served_by_another_than(&self, earlier: u32) -> u32 {
         let deadline = Instant::now() + SOON;
         loop {
             if ControlClient::connect(&self.socket()).is_ok()
@@ -101,7 +107,7 @@ impl Service {
     }
 
     /// The supervisor, once it holds what the next daemon needs.
-    fn supervisor(&self) -> u32 {
+    pub fn supervisor(&self) -> u32 {
         let lease = self.socket().with_file_name("cagentsd.lock");
         let holds_lease = |pid: u32| {
             fs::read_dir(format!("/proc/{pid}/fd")).is_ok_and(|held| {
@@ -130,11 +136,11 @@ impl Service {
         record["pid"].as_u64()?.try_into().ok()
     }
 
-    fn log(&self) -> String {
+    pub fn log(&self) -> String {
         fs::read_to_string(self.fixture.root.path().join("daemon.log")).unwrap_or_default()
     }
 
-    fn assert_stays_away(&mut self) {
+    pub fn assert_stays_away(&mut self) {
         let deadline = Instant::now() + SOON;
         loop {
             // The first daemon is this process's child, which has to reap it.
@@ -178,7 +184,7 @@ fn send(pid: u32, signal: libc::c_int) {
     unsafe { libc::kill(pid as libc::pid_t, signal) };
 }
 
-fn kill_and_see_it_gone(pid: u32) {
+pub(crate) fn kill_and_see_it_gone(pid: u32) {
     let process = PinnedProcess::open_unreaped(pid).unwrap();
     send(pid, libc::SIGKILL);
     assert!(
@@ -191,7 +197,7 @@ fn kill_and_see_it_gone(pid: u32) {
     );
 }
 
-fn identity(path: &Path) -> (u64, u64) {
+pub(crate) fn identity(path: &Path) -> (u64, u64) {
     let metadata = fs::symlink_metadata(path).unwrap();
     (metadata.dev(), metadata.ino())
 }

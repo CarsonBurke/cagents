@@ -14,6 +14,9 @@ use std::{
 /// Set to `off`, nobody starts the daemon again. For fixtures that kill it and
 /// look at what is left, or start the next one themselves.
 pub const SUPERVISOR_ENV: &str = "CAGENTS_DAEMON_SUPERVISOR";
+/// For how many seconds a version that took another's place is on trial. For
+/// fixtures that can't wait a minute after each update.
+pub const TRIAL_ENV: &str = "CAGENTS_DAEMON_TRIAL_SECONDS";
 
 /// `{"leaving":true}` as a frame of the channel to the supervisor. A signal
 /// handler can't encode one.

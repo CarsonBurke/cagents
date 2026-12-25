@@ -2,6 +2,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     io,
     sync::{Arc, Condvar, Mutex, OnceLock},
+    time::Instant,
 };
 
 use crate::{
@@ -589,6 +590,14 @@ struct QueueState {
     aborted: bool,
     /// Nothing is queued any more, while the connection stays open.
     mute: bool,
+    /// Requests of this connection that were read and not answered yet.
+    in_hand: usize,
+    /// No further request is read: another daemon takes this one's place.
+    parted: bool,
+    /// What the client is told once no request is in hand.
+    last_word: Option<Outbound>,
+    /// The writer has written all it ever will.
+    written: bool,
 }
 
 impl QueueState {
@@ -601,6 +610,11 @@ impl QueueState {
             discarded.append(&mut held.pending.messages);
         }
         discarded
+    }
+
+    /// Whether the client has everything, or never will.
+    fn is_settled(&self) -> bool {
+        self.written || self.aborted
     }
 
     /// Messages queued or held, which together are bounded by the capacity.
@@ -637,12 +651,27 @@ impl Drop for ReplayHold<'_> {
     }
 }
 
+/// A request that was read and not answered yet. While there is one, its
+/// client isn't told that everything it hasn't heard of was left undone.
+#[derive(Debug)]
+#[must_use = "the request counts as answered once this is dropped"]
+pub(crate) struct InHand(Arc<DeliveryQueue>);
+
+impl Drop for InHand {
+    fn drop(&mut self) {
+        let mut state = self.0.lock();
+        state.in_hand -= 1;
+        self.0.say_last_word(&mut state);
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct DeliveryQueue {
     client_id: ClientId,
     capacity: usize,
     state: Mutex<QueueState>,
     available: Condvar,
+    settled: Condvar,
     /// Set when the client opened the connection at an older protocol that
     /// this daemon serves; every frame it is sent is then adapted to it.
     older: OnceLock<OlderClient>,
@@ -655,6 +684,7 @@ impl DeliveryQueue {
             capacity: capacity.max(1),
             state: Mutex::new(QueueState::default()),
             available: Condvar::new(),
+            settled: Condvar::new(),
             older: OnceLock::new(),
         }
     }
@@ -867,6 +897,68 @@ impl DeliveryQueue {
         self.lock().backlog()
     }
 
+    /// Takes a request in hand that was just read, or `None` if this daemon
+    /// is to leave it to the next one.
+    pub(crate) fn take(self: &Arc<Self>) -> Option<InHand> {
+        let mut state = self.lock();
+        if state.parted {
+            return None;
+        }
+        state.in_hand += 1;
+        Some(InHand(Arc::clone(self)))
+    }
+
+    /// Reads no further request, and closes the connection with `last_word`
+    /// once no request is in hand. A client that hears it knows that this
+    /// daemon did nothing of what it hadn't answered before.
+    pub(crate) fn part(&self, last_word: impl Into<Outbound>) {
+        let mut state = self.lock();
+        if state.aborted || state.close_after_drain {
+            return;
+        }
+        state.parted = true;
+        if state.mute {
+            // Whoever asks in words of any version asks again when the
+            // connection ends without an answer.
+            state.close_after_drain = true;
+            self.available.notify_all();
+            return;
+        }
+        state.last_word = Some(last_word.into());
+        self.say_last_word(&mut state);
+    }
+
+    fn say_last_word(&self, state: &mut QueueState) {
+        if state.in_hand == 0
+            && !state.close_after_drain
+            && let Some(last_word) = state.last_word.take()
+        {
+            state.ready.enqueue(last_word);
+            state.close_after_drain = true;
+            self.available.notify_all();
+        }
+    }
+
+    /// The writer has written all it ever will.
+    pub(crate) fn finish_writing(&self) {
+        self.lock().written = true;
+        self.settled.notify_all();
+    }
+
+    /// Waits until the client has everything queued for it, but only until
+    /// `deadline`. Says whether it does, or never will.
+    pub(crate) fn settled_by(&self, deadline: Instant) -> bool {
+        self.settled
+            .wait_timeout_while(
+                self.lock(),
+                deadline.saturating_duration_since(Instant::now()),
+                |state| !state.is_settled(),
+            )
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .0
+            .is_settled()
+    }
+
     pub(crate) fn close_after_drain(&self) {
         let mut state = self.lock();
         self.release_hold(&mut state);
@@ -893,6 +985,7 @@ impl DeliveryQueue {
         state.aborted = true;
         discarded.append(&mut state.discard());
         self.available.notify_all();
+        self.settled.notify_all();
         // A pop after this returns at once, so nothing is left for it to free.
         drop(state);
         drop(discarded);

@@ -40,6 +40,7 @@ mod lifecycle;
 mod lock;
 mod model;
 mod notifications;
+mod parting;
 mod phone_access;
 mod private_store;
 #[cfg(all(test, target_os = "linux"))]
@@ -2403,7 +2404,30 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
     } else {
         Vec::new()
     };
-    let _supervised = supervision.serve(&listener, &lease, arguments);
+    let line = host.services().supervisor();
+    let replaces = supervision
+        .successor()
+        .filter(|successor| successor.on_trial())
+        .map(|successor| successor.replaces().cloned().unwrap_or_default());
+    let _supervised = supervision.serve(
+        &listener,
+        &lease,
+        supervisor::Duties {
+            arguments,
+            line: Arc::clone(&line),
+            part: Box::new({
+                let host = Arc::clone(&host);
+                move || parting::let_go(&host)
+            }),
+            kept: Box::new(|| tracing::info!("this version stays")),
+        },
+    );
+    if let Some(note) = replaces
+        && let Err(error) = parting::watch_health(&host, note, line)
+    {
+        // The supervisor hears nothing, and has the version from before back.
+        tracing::error!(%error, "this version can't be watched during its trial");
+    }
     // The settlement thread authenticates the serving socket. Start it only
     // when synchronous startup work is done and the accept loop can answer.
     #[cfg(not(target_os = "macos"))]
@@ -2643,6 +2667,10 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
             }
             continue;
         }
+        // Whoever connects from now on waits at the socket for the next daemon.
+        if host.control_gate().is_closed() {
+            parting::shut_out();
+        }
         let fatal = match accept_client(
             &listener,
             &host,
@@ -2849,18 +2877,10 @@ fn begin_ordinary_exit(host: &SharedHost, listener_available: bool) -> OrdinaryE
 }
 
 fn close_shutdown_deliveries(host: &SharedHost, deliveries: &[Arc<delivery::DeliveryQueue>]) {
-    let proof = host
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .proof()
-        .clone();
     for delivery in deliveries {
-        let _ = delivery.push(ServerEnvelope {
-            version: PROTOCOL_VERSION,
-            request_id: None,
-            proof: proof.clone(),
-            message: ServerMessage::HostShuttingDown,
-        });
+        // A client with a request still in hand doesn't hear that it was left
+        // undone.
+        delivery.part(parting::last_word(host.proof()));
         delivery.close_after_drain();
     }
 }
