@@ -5679,6 +5679,83 @@ fn unnamed_claude_card_resumes_only_what_its_ended_actor_confirmed() {
         None
     );
 
+    // A daemon that ends before it installs a start's helper leaves only a
+    // pending entry. It refuses the conversation while that helper runs, and
+    // no longer once the helper has left with its daemon.
+    let mut lost = session.clone();
+    lost.id = TerminalId::new();
+    let current = successor.lock().unwrap().proof().clone();
+    lost.proof = Some(current.clone());
+    let context =
+        Arc::new(chat::protocol::ExecutionContext::capture(&root.join("project")).unwrap());
+    let (mut spec, adapter) = chat::protocol::create(&lost.launch).unwrap();
+    spec.execution = Some(context.clone());
+    let environment = spec.environment.clone();
+    let uninstalled = Handle::start_remote_owned(
+        spec,
+        lost.clone(),
+        adapter.provider_metadata().prepared_claude_identity(),
+        environment,
+        None,
+        |_| {},
+    )
+    .unwrap();
+    let helper = uninstalled.actor_identity().unwrap();
+    let _uninstalled_cleanup = Cleanup(helper.record.clone());
+    registry
+        .lock()
+        .unwrap()
+        .register_pending_native_actor_ownership(
+            helper.instance,
+            &helper.record,
+            &lost,
+            uninstalled.launch_account_scope(),
+        )
+        .unwrap();
+    let mut elsewhere = unrecorded.clone();
+    elsewhere.id = TerminalId::new();
+    let refused = process_inner(
+        &successor,
+        24,
+        ClientRequest::ChatPrepareResume {
+            source: elsewhere.clone(),
+        },
+    )
+    .expect_err("a helper that still runs keeps its conversation");
+    assert!(
+        refused
+            .message
+            .contains("may still be writing to this Claude conversation"),
+        "{}",
+        refused.message
+    );
+    context.request_startup_cancel();
+    drop(uninstalled);
+    drop(context);
+    wait_until(
+        || Handle::inspect_abandoned_actor(&helper.record, &current).is_ok_and(|ended| ended),
+        "the uninstalled helper never left",
+    );
+    let ServerResponse::ChatResumePrepared { session: released } = process_inner(
+        &successor,
+        25,
+        ClientRequest::ChatPrepareResume {
+            source: elsewhere.clone(),
+        },
+    )
+    .unwrap() else {
+        panic!("a start that was never installed must release its conversation");
+    };
+    assert_eq!(released.launch.session_id, elsewhere.launch.session_id);
+    assert!(
+        registry
+            .lock()
+            .unwrap()
+            .native_actor_ownership(helper.instance)
+            .unwrap()
+            .is_none()
+    );
+
     // While any process runs a conversation, no successor of it is
     // prepared, whether or not it holds work: that would be a second writer.
     let fresh = chat::fresh_session(

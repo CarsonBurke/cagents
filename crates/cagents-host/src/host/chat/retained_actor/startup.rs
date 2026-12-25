@@ -404,6 +404,85 @@ pub(in crate::host) fn release_ended_startups(
     Ok(())
 }
 
+/// Lets go of starts of `source`, or of its conversation, whose daemon ended
+/// before it installed their helper. The helper leaves with that daemon and
+/// has no retirement to give, so its pending census entry would hold the
+/// conversation until this computer restarts.
+///
+/// Promotion precedes any input, so an entry still pending never ran a turn.
+/// Its helper, its provider and everything in their process groups and
+/// sessions must be gone; while anything is left, or that cannot be read, the
+/// entry stays and the checks that follow refuse as before.
+pub(in crate::host::chat) fn forget_lost_startups(
+    host: &SharedHost,
+    source: &Session,
+) -> Result<(), String> {
+    let proof = {
+        let state = host.lock().unwrap_or_else(|p| p.into_inner());
+        if state.shutting_down() {
+            return Ok(());
+        }
+        state.proof().clone()
+    };
+    let registry = crate::host::agent_execution::registry(host)?;
+    let mut after = None;
+    loop {
+        let page = registry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .native_actor_ownerships_in(after, 128, ActorCensus::Boot(&proof.boot_id))?;
+        if page.is_empty() {
+            return Ok(());
+        }
+        for ownership in page {
+            after = Some(ownership.actor());
+            let id = ownership.source().id;
+            if !ownership.is_pending()
+                || ownership.owner().boot != proof.boot_id
+                || !(id == source.id
+                    || same_conversation(&ownership.source().launch, &source.launch))
+            {
+                continue;
+            }
+            {
+                // A start this daemon knows of settles itself.
+                let state = host.lock().unwrap_or_else(|p| p.into_inner());
+                if state.native_actor_startups.contains_key(&id)
+                    || state.chat_spawning.contains_key(&id)
+                    || state.chats.contains_key(&id)
+                {
+                    continue;
+                }
+            }
+            match Handle::inspect_abandoned_actor(ownership.owner(), &proof) {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(error) => {
+                    tracing::warn!(actor = %ownership.actor(), %error, "Whether an uninstalled helper ended is unknown; its start stays recorded");
+                    continue;
+                }
+            }
+            // This keeps an entry that has a journal or a retirement.
+            if let Err(error) = registry
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .forget_uninstalled_native_actor(
+                    &chat::runtime::ActorIdentity {
+                        instance: ownership.actor(),
+                        record: ownership.owner().clone(),
+                    },
+                    ownership.source(),
+                )
+            {
+                tracing::warn!(actor = %ownership.actor(), %error, "An uninstalled helper's start was not released");
+                continue;
+            }
+            // Its record would otherwise read as an owner to reconnect to.
+            chat::native_holder::retire_abandoned(ownership.owner())?;
+        }
+    }
+}
+
 /// Lets go of starts in the directories `within` names whose helper ended or
 /// was killed and that no agent, launch or pane names. A start that was to
 /// reopen a conversation is one once it fails: opening the conversation again
