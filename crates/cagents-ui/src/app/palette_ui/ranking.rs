@@ -16,7 +16,7 @@ pub(super) enum Quality {
     /// Every word typed begins a word of the result's.
     Words,
     /// As above, though some word typed only begins one of where the result
-    /// is, such as a pane's channel or project.
+    /// is, such as a pane's channel or project, or of a choice it leads to.
     Placed,
     /// Some word typed is only found inside one of the result's.
     Inside,
@@ -77,9 +77,10 @@ impl<'a> Query<'a> {
     }
 
     /// How the result called `name`, or by any of `also`, answers the query,
-    /// if it does. All of them are lowercased; a pane's or channel's name
-    /// ends with where it is, after " · ".
-    pub(super) fn rate(&self, name: &str, also: &[&str]) -> Option<Rating> {
+    /// if it does. The name of one of the `choices` it leads to counts in full
+    /// only when all of it is typed. All of them are lowercased; a pane's or
+    /// channel's name ends with where it is, after " · ".
+    pub(super) fn rate(&self, name: &str, also: &[&str], choices: &[&str]) -> Option<Rating> {
         if self.text.is_empty() {
             return Some((Quality::Named, 0));
         }
@@ -87,7 +88,7 @@ impl<'a> Query<'a> {
         if title == self.text {
             return Some((Quality::Named, 0));
         }
-        if also.contains(&self.text) {
+        if also.contains(&self.text) || choices.contains(&self.text) {
             return Some((Quality::Named, 1));
         }
         if title.starts_with(self.text) {
@@ -101,13 +102,18 @@ impl<'a> Query<'a> {
         if begins_word(&self.whole, title) == Some(true) {
             return Some((Quality::Words, 1));
         }
+        let begins_any = |word: &PreparedQuery<'_>, names: &[&str]| {
+            names
+                .iter()
+                .any(|name| begins_word(word, name) == Some(true))
+        };
         let mut quality = Quality::Words;
         let found = self.words.iter().all(|word| {
-            if begins_word(word, title) == Some(true)
-                || also
-                    .iter()
-                    .any(|also| begins_word(word, also) == Some(true))
-            {
+            if begins_word(word, title) == Some(true) || begins_any(word, also) {
+                return true;
+            }
+            if begins_any(word, choices) {
+                quality = quality.max(Quality::Placed);
                 return true;
             }
             // Of the whole name, where it is most likely to begin a word.
@@ -194,18 +200,19 @@ pub(super) fn other_names(message: &Message) -> &'static [&'static str] {
     }
 }
 
+/// The permission mode that allows only what is already allowed, by its name
+/// here and by Claude Code's, however that is typed.
+pub(super) const ALLOWED_ONLY_NAMES: &[&str] = &[
+    "allowed actions only",
+    "don't ask",
+    "don’t ask",
+    "dont ask",
+    "dontask",
+];
+
 fn command_names(command: Command) -> &'static [&'static str] {
     match command {
-        Command::ChatPermissions => &[
-            "permissions",
-            "permission mode",
-            "approvals",
-            // A mode chosen there, and Claude Code's names for it.
-            "allowed actions only",
-            "don't ask",
-            "don’t ask",
-            "dontask",
-        ],
+        Command::ChatPermissions => &["permissions", "permission mode", "approvals"],
         Command::ChatModel => &["model", "change model", "switch model"],
         Command::ChatAccount => &["account", "change account", "switch account"],
         Command::Dictate => &["voice", "microphone", "speak"],

@@ -143,6 +143,9 @@ struct Entry {
     search: String,
     /// Other words that find it, lowercased; see [`ranking::other_names`].
     also: &'static [&'static str],
+    /// The names of what can be chosen where it leads, lowercased; see
+    /// [`Cagents::palette_choices`].
+    choices: &'static [&'static str],
     kind: ranking::Kind,
     detail: Detail,
     message: Message,
@@ -2025,6 +2028,7 @@ impl Cagents {
         Entry {
             search: matching::lowercase(search_label(&label, moving)),
             also: ranking::other_names(&message),
+            choices: self.palette_choices(&message),
             kind: ranking::Kind::of(&message),
             label,
             detail: match message {
@@ -2045,6 +2049,19 @@ impl Cagents {
                 _ => (recent, common),
             },
             message,
+        }
+    }
+
+    /// The names of a choice `message` leads to, for one people know by
+    /// another name than the command's, while the chat in front offers it.
+    fn palette_choices(&self, message: &Message) -> &'static [&'static str] {
+        match message {
+            Message::RunCommand(Command::ChatPermissions)
+                if self.composing_chat_offers_allowed_only() =>
+            {
+                ranking::ALLOWED_ONLY_NAMES
+            }
+            _ => &[],
         }
     }
 
@@ -2087,7 +2104,10 @@ impl Cagents {
                 } else {
                     #[cfg(test)]
                     SCORES.with(|scores| scores.set(scores.get() + 1));
-                    (ranked.rate(&entry.search, entry.also)?, entry.kind)
+                    (
+                        ranked.rate(&entry.search, entry.also, entry.choices)?,
+                        entry.kind,
+                    )
                 };
                 // Of two that answer alike, the shorter is the closer.
                 let length = if query.is_empty() || moving {
