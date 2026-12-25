@@ -768,27 +768,20 @@ impl State {
                 if let Some(ask) = self.ask_before_leaving(&action) {
                     return ask;
                 }
-                self.draft = None;
-                let Open::Command(command) = &self.open else {
-                    return None;
-                };
-                let (id, revision) = (command.id, command.revision);
-                let current = |row: &Summary| row.id == id && row.revision == revision;
-                if self.catalog == Catalog::Read && !self.rows.iter().any(current) {
-                    // It changed elsewhere while its editor was open.
-                    return self.read(id, false);
-                }
-                // Its editor can open before its page is ever shown.
-                self.reread_history()
+                let draft = self.draft.take();
+                self.finish_cancel_edit(draft)
             }
             Action::KeepDraft => {
                 self.discarding = None;
                 Some(Effect::Focus(name_id()))
             }
             Action::DiscardDraft => {
-                self.draft = None;
+                let draft = self.draft.take();
                 // Then where the reader was going.
                 let next = self.discarding.take()?;
+                if matches!(*next, Action::CancelEdit) {
+                    return self.finish_cancel_edit(draft);
+                }
                 self.update(*next)
             }
             Action::SaveOver => {
@@ -1100,6 +1093,12 @@ fn optional(value: &str) -> Option<String> {
 pub fn name_id() -> widget::Id {
     widget::Id::new("commands.draft.name")
 }
+fn new_id() -> widget::Id {
+    widget::Id::new("commands.new")
+}
+fn edit_id() -> widget::Id {
+    widget::Id::new("commands.edit")
+}
 fn remove_id() -> widget::Id {
     widget::Id::new("commands.remove")
 }
@@ -1261,16 +1260,38 @@ impl State {
         self.draft.is_some() || !matches!(self.open, Open::Nothing)
     }
 
+    fn finish_cancel_edit(&mut self, draft: Option<Draft>) -> Option<Effect> {
+        let draft = draft?;
+        let Open::Command(command) = &self.open else {
+            return Some(Effect::Focus(new_id()));
+        };
+        let (id, revision) = (command.id, command.revision);
+        let current = |row: &Summary| row.id == id && row.revision == revision;
+        if self.catalog == Catalog::Read && !self.rows.iter().any(current) {
+            // It changed elsewhere while its editor was open.
+            return self.read(id, false);
+        }
+        let opener = if draft.base.is_some() {
+            edit_id()
+        } else {
+            new_id()
+        };
+        // Its editor can open before its page is ever shown.
+        self.reread_history().or(Some(Effect::Focus(opener)))
+    }
+
     fn header(&self, width: f32) -> Element<'_, Action> {
         let compact = width < COMPACT_HEADER_WIDTH;
         let busy = self.busy();
         let new = (!busy && self.draft.is_none()).then_some(Action::New);
         let button: Element<'_, Action> = if compact {
             crate::ui_controls::icon_button(crate::ui_controls::Icon::Plus, "New command")
+                .id(new_id())
                 .on_press_maybe(new)
                 .into()
         } else {
             crate::ui_controls::button::primary("New command")
+                .id(new_id())
                 .on_press_maybe(new)
                 .into()
         };
@@ -1638,6 +1659,7 @@ impl State {
                         .on_press_maybe((!busy).then_some(Action::Run))
                         .into(),
                     crate::ui_controls::button::secondary("Edit")
+                        .id(edit_id())
                         .on_press_maybe((!busy).then_some(Action::Edit))
                         .into(),
                     crate::ui_controls::button::secondary("Remove")

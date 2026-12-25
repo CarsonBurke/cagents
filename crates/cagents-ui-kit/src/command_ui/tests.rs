@@ -1042,3 +1042,42 @@ fn the_form_that_was_open_opens_again_with_what_was_written() {
     state.update(step);
     assert_eq!(state.draft.as_ref().unwrap().name, "Triage");
 }
+
+#[test]
+fn cancelling_a_command_draft_returns_focus_to_the_control_that_opened_it() {
+    // Cancelling a new command with nothing open behind it returns to New command.
+    let mut state = State::default();
+    state.start_new();
+    assert_eq!(
+        state.update(Action::CancelEdit),
+        Some(Effect::Focus(new_id()))
+    );
+
+    // Cancelling an edit of an open saved command returns to its Edit button.
+    let mut state = State::default();
+    open(&mut state, command("Review PR", 3));
+    assert_eq!(state.update(Action::Edit), Some(Effect::Focus(name_id())));
+    assert_eq!(
+        state.update(Action::CancelEdit),
+        Some(Effect::Focus(edit_id()))
+    );
+
+    // Discarding a dirty edit through the confirmation prompt also returns to Edit.
+    assert_eq!(state.update(Action::Edit), Some(Effect::Focus(name_id())));
+    type_name(&mut state, "Changed");
+    assert_eq!(
+        state.update(Action::CancelEdit),
+        Some(Effect::Focus(keep_editing_id()))
+    );
+    assert_eq!(
+        state.update(Action::DiscardDraft),
+        Some(Effect::Focus(edit_id()))
+    );
+
+    // Cancelling a new command opened while a saved command is open returns to New command.
+    assert_eq!(state.update(Action::New), Some(Effect::Focus(name_id())));
+    assert_eq!(
+        state.update(Action::CancelEdit),
+        Some(Effect::Focus(new_id()))
+    );
+}
