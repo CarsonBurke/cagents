@@ -2493,6 +2493,13 @@ managed images explains when an attached image's inline reference is missing
 before sending. Text may also refer to earlier images by label; a label alone
 does not select or attach an image.
 
+Opening an image shows it over the chat. An outline shows that a key brought the
+keyboard to it, and the line below the image says which keys act there. **Left**
+and **Right** go through the images beside it, and **Tab** goes on to the
+commands above it. **Escape** closes it, from the message box too. Closed with a
+key, it returns the keyboard to the thumbnail a key opened it from, and brings
+that back into view.
+
 Owned image assets persist separately from disposable preview caches. The
 physical-device store is bounded to 4096 images and 2 GiB; accepted images and
 persisted drafts are not silently removed to admit new images. Preview memory
