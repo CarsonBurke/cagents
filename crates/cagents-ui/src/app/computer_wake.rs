@@ -11,7 +11,7 @@
 //! The tick only runs while something could be waiting on a wake: in a
 //! window on another device, whose link a sleep cuts, or while a
 //! conversation or a terminal waits to rejoin, the daemon can't be
-//! reached, or a live pane is open.
+//! reached, a live pane is open, or this window checks for releases by itself.
 use super::*;
 use crate::process::clock::SleepWatch;
 use std::time::Duration;
@@ -36,12 +36,19 @@ fn wakes() -> impl cosmic::iced::futures::Stream<Item = Duration> {
 
 impl Cagents {
     pub(super) fn computer_wake_subscription(&self) -> Subscription<Message> {
+        self.computer_wake_subscription_for(
+            crate::instance::NAME != "development" && cfg!(not(test)),
+        )
+    }
+
+    pub(super) fn computer_wake_subscription_for(&self, installed: bool) -> Subscription<Message> {
         if crate::device::is_remote()
             || self.daemon_health_ui.health.unavailable()
             || self.chat_reattach_follows_any()
             || !self.terminal_close_state.uncertain_proofs.is_empty()
             || self.terminal_releases_owed()
             || self.live_panes_active()
+            || self.watches_release_checks(installed)
             || self
                 .cards
                 .values()
@@ -79,6 +86,7 @@ impl Cagents {
             // minute after it slept would still be a minute away.
             self.live_panes_owed(),
             self.catch_up_pull_requests(None),
+            self.update_check_computer_woke(slept),
         ])
     }
 }

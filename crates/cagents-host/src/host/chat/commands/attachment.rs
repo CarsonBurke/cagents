@@ -10,6 +10,21 @@ pub(super) fn attach(
     if let Some(response) = upgrade_resolution::attach(host, client, &session)? {
         return Ok(response);
     }
+    // Until a client's change of account has ended, the conversation's new
+    // process is closed again if it doesn't open it, and may lack the settings
+    // it had. Moves the service makes itself stay attachable so a window can
+    // line up input while the new process initializes.
+    let moving = {
+        let state = host.lock().unwrap_or_else(|p| p.into_inner());
+        state.account_moves.iter().any(|(original, moved)| {
+            *moved == session.id && state.account_move_deadlines.contains_key(original)
+        })
+    };
+    if moving {
+        return Err(retryable_unavailable(
+            "Native chat ownership is changing; retry its normal attach after the transition finishes",
+        ));
+    }
     native_recovery::reconnect_held_agent(host, session.id)?;
     validate_proof(session.proof.as_ref(), host.proof())?;
     if host.chat_presentation().is_close_only(session.id) {

@@ -135,7 +135,7 @@ What the project forbids still holds where the agent has a way to be told, and c
 - While the project's `.codex/config.toml` or your own Codex configuration can't be read, a Codex chat starts read-only and asks before most commands. A sandbox mode or approval policy chosen when the chat was started stays, and the chat says that what the project forbids doesn't hold. If Codex doesn't take a limit, the chat says so.
 - A Codex chat with a goal or a waiting message can go on by itself as soon as it is resumed. In a project that is off, cagents pauses the goal first, and it goes on once the chat has its limits. If the goal can't be paused, or a message waits, the chat opens reading only, unless its limits already are that strict, and says so. Choose other permissions in it to let it do more. Any other chat gets its limits right after it is resumed, and nothing is sent to it before Codex confirms them. The chat's subagents get them the same way when cagents opens them again, until you give the chat permissions that allow more. A turn that a subagent begins before that may still have the permissions it was left in.
 - A Codex chat resumed in a project that is off also loses what else the project's file allowed its sandbox: commands use the network only if your own Codex configuration or the chat's launch options let them, and the project's or your own limits on temporary folders hold. A chat that goes by a permission profile gets that profile as your configuration has it now. If the project may have chosen the profile, or added folders the chat can write to in a mode that lets it write files, the chat says so. It is never given more than the sandbox mode named when the chat was started. If Codex would still open a paused chat with more than it had, or with another model, the chat stays closed and says so. Copy your draft, close the chat and open it again from Resume. If a message was to open an agent's chat, the agent that started it is told, or else whoever sent the message.
-- A permission mode you picked in a chat holds in a project that is off too: when the chat moves to another account, when cagents opens an agent's chat again after a restart, and when you resume a Codex chat. A Claude Code chat you resume starts in the mode it was launched with, or in the one you picked if that allows less, as in any project. The same goes for one picked by an agent that may change the chat's mode. A Codex chat resumes in the mode Codex saved with it, and is never given a looser one because you picked that before. So one you made stricter in your own terminal stays stricter, and one with a goal or a waiting message opens reading only, as above. The picked mode falls away once the chat is seen in another mode that nobody picked. Planning doesn't change it, but approving a plan into another mode does. After the chat was open in a terminal, it counts again once the chat is seen in that mode.
+- A permission mode you picked in a chat holds in a project that is off too: when the chat moves to another account, when cagents opens an agent's chat again after a restart, and when you resume a Codex chat. The same goes for one picked by an agent that may change the chat's mode. A Claude Code chat you resume starts in the mode it was launched with, or in the one it was in last if that allows less, as in any project. A Codex chat resumes in the mode Codex saved with it, and is never given a looser one because you picked that before. So one you made stricter in your own terminal stays stricter, and one with a goal or a waiting message opens reading only, as above. The picked mode falls away once the chat is seen in another mode that nobody picked. Planning doesn't change it, but approving a plan into another mode does. After the chat was open in a terminal, it counts again once the chat is seen in that mode.
 - cagents only knows of a mode picked since it began keeping track. If an older Codex chat resumes in a mode that allows more than your own configuration, and the project's files don't say so, the mode stays and the chat says that it may come from the project.
 - For a mode nobody is known to have picked, the following holds. If a chat moves to another account, or cagents opens an agent's chat again after a restart, it gives back the permissions the chat had only as far as the project's limits allow, since the project itself may have set them while it was on. If nobody chose a mode when the chat was started and the project's files set one that allows more than your own, it goes no further than your own. The chat then says so, and choosing a mode in it changes that. In a Claude Code chat, a mode that allows more than the project's is given back, since it can't have come from the project's files. The same goes for the mode an agent passes on to a chat it starts. It is never held to less than the mode named when the chat was started. One you choose while the chat waits for an account comes back in full. One it still had to give back from before you turned the project off comes back in full once a message opens the chat.
 - A chat that joins a Codex server that was already running says that the project may still be used there.
@@ -515,11 +515,13 @@ has changed since is left alone. Unstage a staged file with its **−** before y
 discard it.
 
 To put every change aside for later, new files too, choose **Stash changes** at the
-top of the panel. Ignored files stay. **Stashes**, below the changes, lists what was
-put aside, by you or by an agent, in any worktree of the repository. **Restore**
-brings one back into the worktree you are in and takes it off the list. If you have
-changes to the same files, commit or stash those first. If it conflicts with what
-was committed since, it stays on the list until you delete it.
+top of the panel. While **Untracked** is folded, open it first: stashing and
+committing every change wait until your new files are listed. Ignored files stay.
+**Stashes**, below the changes, lists what was put aside, by you or by an agent, in
+any worktree of the repository. **Restore** brings one back into the worktree you are
+in and takes it off the list. If you have changes to the same files, commit or stash
+those first. If it conflicts with what was committed since, it stays on the list until
+you delete it.
 
 To read each change before staging it, click a file. Above its diff are where it
 is in the list, arrows to the files before and after it, and **Stage file**, or
@@ -589,8 +591,10 @@ The Source control, Files and Search views:
   history. Its views are **Uncommitted** (staged, unstaged, and untracked files),
   **Branch** (everything changed since the merge base with the default branch), and
   **History** (commits, their changed files, and diffs against the first parent, or
-  the empty tree for an initial commit). Uncommitted and Branch show their file
-  counts. The commit form has separate subject and optional description fields.
+  the empty tree for an initial commit). Right-click a commit in History to copy
+  its ID or its whole message, or to open the **New worktree** dialog with that
+  commit as the base. Uncommitted and Branch show their file counts. The commit
+  form has separate subject and optional description fields.
   Drafts stay with their worktree when you navigate elsewhere. You can edit the next
   draft while a commit runs; success clears only the submitted draft. **Amend**
   fills an empty message with the last commit's. If the last commit changes after
@@ -600,8 +604,8 @@ The Source control, Files and Search views:
   rebase or merge. When a push is refused because the remote has commits you don't,
   the same choice appears under the error. Files both sides changed show as
   conflicts, with **Continue** and **Abort**. Pulling never stashes: Git won't
-  rebase until your changes are committed, and won't merge over a file you have
-  changed. Pull also stops before replacing a file Git ignores here with one the
+  rebase until your changes are committed or stashed, and won't merge over a file you
+  have changed. Pull also stops before replacing a file Git ignores here with one the
   remote has started tracking. If you amended or rebased commits that were already
   pushed, pulling would bring the old ones back, so it isn't offered. The panel
   gives a command to copy into a terminal instead, which keeps commits from
@@ -624,9 +628,11 @@ The Source control, Files and Search views:
 
 File lists support **Tree** and **Flat** modes, and filters open from their
 search icons. Change rows color their status and line counts and swap them for
-action buttons on hover. **Untracked** leaves out ignored files. Lists and
-counts update by themselves; where cagents can't watch the files, as on a
-network drive, they can be a minute behind.
+action buttons on hover. **Untracked** leaves out ignored files. **Add to
+.gitignore**, in an untracked file's right-click menu, adds that one file or folder
+to the `.gitignore` at the top of the checkout. If another rule still includes it, a
+notice names that rule. Lists and counts update by themselves; where cagents can't
+watch the files, as on a network drive, they can be a minute behind.
 
 ### Create a pull request
 
@@ -1635,6 +1641,19 @@ typed as `9`, `9:30`, `21:30` or `9:30 pm`. The timezone starts as the system's,
 and typing a city or region searches the known ones. The form shows when the
 schedule as entered runs next, in its timezone and, if that differs, in yours.
 
+Under **Instructions** you can choose a [saved command](#saved-commands) instead
+of writing them. Each run then follows the command as it is when the run starts,
+and the run's page names it. Only the instructions come from the command: the
+agent, its account and its permissions are the automation's own, so editing the
+command never lets the automation do more. **Enable** and **Run now** agree to
+the command as the page shows it: if it was changed since, nothing starts until
+you have read what it says now. That also goes for a run you started that is
+still waiting to begin. An answer to what a command asks counts only for
+that question. A command that runs on a pull request
+or an issue, or whose instructions name `{{repo}}`, can't run this way. If the
+command is removed or starts asking for something the automation doesn't give it,
+the next run doesn't start, and the automation pauses and says why.
+
 **Permissions** lists what the chosen agent can be allowed, and says what
 becomes of a run that has to ask: nobody may be there, so it stops until you
 answer it, and later scheduled runs are skipped until then. Changing the agent
@@ -1839,11 +1858,15 @@ cagents automation create --definition automation.json
 cagents automation show AUTOMATION_ID
 cagents automation enable AUTOMATION_ID --revision REVISION --confirm
 cagents automation run-now AUTOMATION_ID --execution-revision EXECUTION_REVISION --request-id REQUEST_UUID --confirm
+cagents automation enable AUTOMATION_ID --revision REVISION --command-revision COMMAND_REVISION --confirm
 cagents automation history
 cagents automation history AUTOMATION_ID --limit 50
 cagents automation audit AUTOMATION_ID --limit 50
 cagents automation run FIRING_ID
 ```
+
+For an automation that runs a saved command, `enable` and `run-now` also take the
+command's revision that `show` gave, so that what you agree to is what you read.
 
 **Show changes** in an automation's details, or `automation audit`, lists each
 change, pause and recovery, with when and why it happened and whether it was you or
@@ -2114,7 +2137,9 @@ then picks among those. An account whose usage for the command's model is used
 up is passed over, and so is one that would charge you beyond its plan, that
 doesn't offer the model, or that is signed in as someone else than when you
 added it. When that leaves none for an agent, the command tries the next agent.
-A command's page lists its recent runs; press one to open its agent.
+A command's page lists its recent runs; press one to open its agent. It also
+names the [automations](#scheduled-automations) that run it, as does the
+question before it is removed.
 Commands an agent asks to save wait under **Waiting for approval** until you
 approve or decline them.
 
@@ -3008,7 +3033,8 @@ message box; ones that allow more can be chosen once the turn ends.
 A goal stopped by a usage limit goes on when its chat carries on by itself on
 the same account.
 A goal belongs to the account it was set on: after moving the chat to another
-account, send the whole goal again.
+account, send the whole goal again. The chat says so, with the goal, when it
+moves without one that was still unfinished.
 Goals need a Codex version that has them, and the chat says so when it doesn't.
 
 ### Files and images in an agent's answers
@@ -3302,6 +3328,12 @@ dropped, a notice says how many. Closing the terminal deletes its output.
   while its answer waits for that, and **A background command is still
   running: npm run dev** once it has finished what you asked. A Claude Code agent in
   a terminal says only that something runs in the background.
+- In a Claude Code or Codex chat, each command left running has its own
+  **Stop** on the line that closes the chat. It ends that command alone: the
+  turn, other commands and subagents carry on. The line says when the command
+  is stopping and when it was stopped, or that it couldn't be stopped or
+  **hasn't stopped yet**. A command without a **Stop** is one its agent can't
+  stop by itself, such as a monitor.
 - A chat is marked **Failed** when its turn ended in an error, and **Cut off**
   when it lost work nobody asked to stop: its background service crashed, was ended by the system or lost
   power while the agent, or a command it had started, was running. It is

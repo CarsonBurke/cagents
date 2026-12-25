@@ -41,6 +41,9 @@ const LATE: Duration = Duration::from_secs(30);
 const TYPES: Duration = Duration::from_secs(1);
 /// For the program before to end, whose browser this one can't share.
 const BEFORE_ENDS: Duration = Duration::from_secs(10);
+/// How many times in a row a failed or slow save puts off a change for the
+/// same run of the service before giving up on that run.
+const MAX_SAVE_PUT_OFFS: u32 = 4;
 
 /// What a program says of the window it leaves.
 const WINDOW: &str = "window";
@@ -59,18 +62,24 @@ static STANDS_STILL: AtomicBool = AtomicBool::new(false);
 pub enum Event {
     /// This service serves this computer now.
     Serves(Hello),
+    /// Result of a direct check of the service after a protocol mismatch.
+    CheckedService(u64, Option<Hello>),
     /// Looks again whether something is still in the way.
     Look(u64),
     /// No other window goes to its next program now.
     Turn(u64, Arc<follow::Turn>),
     Late(u64),
-    /// Nothing once that end is gone.
-    Said(Speaks, Option<Word>),
+    /// Nothing once that end is gone. The instant is when the word arrived.
+    Said(Speaks, Option<Word>, Instant),
     Left(Left),
     /// The person did something in the window while it stands still.
     Touched,
-    /// The program before has ended.
-    Alone,
+    /// This window presented its first frame and has been made visible.
+    Presented,
+    /// The program before has ended, or the wait for it timed out.
+    Alone {
+        before_exited: bool,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -116,11 +125,16 @@ pub(super) struct State {
     step: u64,
     /// How often in a row something was in the way.
     looks: u32,
+    /// How often in a row a failed or slow save put off this service run.
+    save_put_offs: u32,
     /// The program asked for last, which stays known when another service
     /// makes it the wrong one.
     next: Option<PathBuf>,
     /// What the host calls it.
     ask: u64,
+    /// The service run of `ask`, kept across a local put-off so a late
+    /// `Word::Stay(_, Some(crashed))` for that attempt still records the crash.
+    asked_run: Option<u32>,
     /// How it crashed, in one clause.
     crashed: Option<String>,
     /// How the program crashed that this one was started after, until a
@@ -130,7 +144,21 @@ pub(super) struct State {
     watcher: Option<Speaker>,
     /// The program before, while it lives.
     before: Option<u32>,
+    /// Whether the program before was in focused native macOS full screen, so
+    /// this window should enter full screen once it has presented its first
+    /// frame (and is visible) and `before` has exited.
+    enter_fullscreen_after_takeover: bool,
+    /// Whether this window has presented its first frame and been made visible.
+    window_presented: bool,
+    /// Whether the previous process has exited.
+    before_exited: bool,
     closes: bool,
+    /// A direct service check in flight after a protocol mismatch, before
+    /// deciding whether this window will change by itself.
+    checking_service: Option<u64>,
+    service_check: u64,
+    #[cfg(test)]
+    reported_crashes: Vec<(PathBuf, String)>,
     say: async_channel::Sender<Event>,
     said: async_channel::Receiver<Event>,
 }
@@ -146,14 +174,23 @@ impl Default for State {
             stage: Stage::default(),
             step: 0,
             looks: 0,
+            save_put_offs: 0,
             next: None,
             ask: 0,
+            asked_run: None,
             crashed: None,
             after_crash: None,
             host: None,
             watcher: None,
             before: None,
+            enter_fullscreen_after_takeover: false,
+            window_presented: false,
+            before_exited: false,
             closes: false,
+            checking_service: None,
+            service_check: 0,
+            #[cfg(test)]
+            reported_crashes: Vec::new(),
             say,
             said,
         }
@@ -170,6 +207,11 @@ impl State {
             .facts
             .get(PROCESS)
             .and_then(|process| u32::try_from(process.as_u64()?).ok());
+        state.enter_fullscreen_after_takeover = should_enter_fullscreen_after_takeover(
+            cfg!(target_os = "macos"),
+            &with.facts,
+            state.before.is_some(),
+        );
         state.hold = Some(with.hold);
         state.opening = with.opening;
         state.me = with.me;
@@ -204,8 +246,9 @@ impl State {
                         Heard::Nothing => continue,
                         Heard::End => None,
                     };
+                    let heard = Instant::now();
                     let last = word.is_none();
-                    if say.send_blocking(Event::Said(speaks, word)).is_err() || last {
+                    if say.send_blocking(Event::Said(speaks, word, heard)).is_err() || last {
                         return;
                     }
                 }
@@ -224,7 +267,8 @@ impl State {
                 program: self.me.program.clone(),
                 arguments,
             };
-            let (socket, own) = window_host::start(watcher, Arc::clone(&HANDS))?;
+            let (socket, own) =
+                window_host::start(watcher, Arc::clone(&HANDS), self.watcher.clone())?;
             let (speaker, listener) = window_words::on(socket)?;
             self.listen(listener, Speaks::Host);
             self.host = Some(Host {
@@ -254,6 +298,7 @@ impl State {
         self.next = Some(wanted.program.clone());
         let next = take_over::successor(wanted.program, &self.me);
         self.ask += 1;
+        self.asked_run = Some(wanted.run);
         self.crashed = None;
         let ask = Some(self.ask);
         let host = self.host()?;
@@ -279,11 +324,22 @@ impl State {
 
     /// Lets the service know how the program crashed that was asked for last,
     /// unless another service has come since.
-    fn tells_of_successor(&self) {
-        let tree = self.following.asked().and_then(follow::Wanted::tree);
-        if let (Some(tree), Some(how)) = (tree, &self.crashed) {
-            tell_of_crash(tree.to_owned(), how);
+    fn tells_of_successor(&mut self) {
+        let tree = self
+            .following
+            .asked()
+            .and_then(follow::Wanted::tree)
+            .map(std::path::Path::to_owned);
+        if let (Some(tree), Some(how)) = (tree, self.crashed.clone()) {
+            self.report_crash(tree, &how);
         }
+    }
+
+    fn report_crash(&mut self, tree: PathBuf, how: &str) {
+        #[cfg(test)]
+        self.reported_crashes.push((tree, how.to_owned()));
+        #[cfg(not(test))]
+        tell_of_crash(tree, how);
     }
 
     fn enter(&mut self, stage: Stage) -> u64 {
@@ -302,6 +358,34 @@ impl State {
         self.stage = stage;
         self.step += 1;
         self.step
+    }
+
+    /// Notes that this window presented its first frame and is visible.
+    /// Returns whether deferred macOS full-screen takeover should now run.
+    fn note_window_presented(&mut self) -> bool {
+        self.window_presented = true;
+        self.take_ready_takeover_fullscreen()
+    }
+
+    /// Notes that waiting for the previous process finished.
+    /// Returns whether deferred macOS full-screen takeover should now run.
+    fn note_before_ended(&mut self, before_exited: bool) -> bool {
+        if !before_exited {
+            self.enter_fullscreen_after_takeover = false;
+            self.before_exited = false;
+            return false;
+        }
+        self.before_exited = true;
+        self.take_ready_takeover_fullscreen()
+    }
+
+    fn take_ready_takeover_fullscreen(&mut self) -> bool {
+        if self.enter_fullscreen_after_takeover && self.window_presented && self.before_exited {
+            self.enter_fullscreen_after_takeover = false;
+            true
+        } else {
+            false
+        }
     }
 
     /// Whether the program before, and with it its browser, may still run.
@@ -402,6 +486,7 @@ impl Drop for State {
     }
 }
 
+#[cfg(not(test))]
 fn tell_of_crash(tree: PathBuf, how: &str) {
     let told = cagents::terminal_ipc::local_daemon_socket_path()
         .and_then(|socket| follow::tell_of_crash(socket, tree, how));
@@ -486,6 +571,26 @@ pub fn window_of(facts: &Facts) -> Option<WindowNow> {
     serde_json::from_value(facts.get(WINDOW)?.clone()).ok()
 }
 
+/// Message sent once a takeover window has presented its first frame and been
+/// made visible.
+pub fn window_presented() -> Message {
+    Message::Succession(Event::Presented)
+}
+
+/// Whether a replacement window taking over with `facts` should defer entering
+/// native full screen until after the window is visible and the previous
+/// process has exited. Background full-screen windows stay out of full screen
+/// so taking over does not yank Space focus away from the active app.
+fn should_enter_fullscreen_after_takeover(
+    macos: bool,
+    facts: &Facts,
+    waits_for_before: bool,
+) -> bool {
+    macos
+        && waits_for_before
+        && window_of(facts).is_some_and(|window| window.fullscreen && window.focused)
+}
+
 impl Cagents {
     /// The window is on screen: from here on it follows its service.
     pub(super) fn begin_succession(&mut self) -> Task<Message> {
@@ -510,29 +615,109 @@ impl Cagents {
             return Task::none();
         };
         cosmic::task::future(async move {
-            let ended = tokio::task::spawn_blocking(move || {
+            let still_running = tokio::task::spawn_blocking(move || {
                 PinnedProcess::open(before)
                     .is_ok_and(|before| matches!(before.wait_for_exit(BEFORE_ENDS), Ok(false)))
-            });
-            if ended.await.unwrap_or(false) {
+            })
+            .await
+            .unwrap_or(false);
+            if still_running {
                 tracing::warn!(before, "the program before still runs");
             }
-            Message::Succession(Event::Alone)
+            Message::Succession(Event::Alone {
+                before_exited: !still_running,
+            })
         })
+    }
+
+    /// Whether this window is actively changing to another version's program on
+    /// its own, so the version-mismatch banner shouldn't ask the person to
+    /// close and reopen it.
+    pub(super) fn succession_changing(&self) -> bool {
+        let succession = &self.succession;
+        if succession.checking_service.is_some()
+            || matches!(
+                succession.stage,
+                Stage::Queued | Stage::Asked(_) | Stage::Leaving { .. }
+            )
+            || succession.following.asked().is_some()
+        {
+            return true;
+        }
+        // In `Stage::Settled` with a wanted successor: hide the banner only
+        // when nothing lasting is holding this window open (a brief pause after
+        // a key or a single slow save shouldn't flash the mismatch banner), not
+        // when a dirty editor, download, or repeated save failure keeps the
+        // window from changing on its own.
+        succession.following.wanted().is_some()
+            && !self.keeps_program_other_than_typing()
+            && succession.save_put_offs <= 1
+    }
+
+    /// When the local service starts speaking another protocol, checks right
+    /// away whether this window can go to its version rather than waiting for
+    /// the watcher's next poll and flashing the version mismatch banner.
+    pub(super) fn check_succession_on_daemon_health(
+        &mut self,
+        previous: &crate::daemon_health::State,
+    ) -> Task<Message> {
+        let health = &self.daemon_health_ui.health;
+        if !matches!(health, crate::daemon_health::State::Incompatible { .. }) {
+            self.succession.checking_service = None;
+            return Task::none();
+        }
+        if previous == health
+            || crate::device::selected().is_some()
+            || self.succession.hold.is_none()
+            || !self.succession.following.follows()
+            || self.succession_changing()
+            || self.succession.following.wanted().is_some()
+        {
+            return Task::none();
+        }
+        let Ok(socket) = cagents::terminal_ipc::local_daemon_socket_path() else {
+            return Task::none();
+        };
+        self.succession.service_check += 1;
+        let check = self.succession.service_check;
+        self.succession.checking_service = Some(check);
+        cosmic::task::future(async move {
+            let service = tokio::task::spawn_blocking(move || follow::serving_hello(&socket))
+                .await
+                .ok()
+                .flatten();
+            Message::Succession(Event::CheckedService(check, service))
+        })
+    }
+
+    fn service_met(&mut self, service: Hello) -> Task<Message> {
+        let succession = &mut self.succession;
+        if let Some(how) = succession.after_crash.take()
+            && let Some(tree) = succession.following.crashed_before(&service)
+        {
+            succession.report_crash(tree, &how);
+        }
+        if self.succession.following.meets(&service) {
+            self.succession.looks = 0;
+            self.succession.save_put_offs = 0;
+            return self.follow();
+        }
+        Task::none()
     }
 
     pub(super) fn update_succession(&mut self, event: Event) -> Task<Message> {
         match event {
             Event::Serves(service) => {
-                let succession = &mut self.succession;
-                if let Some(how) = succession.after_crash.take()
-                    && let Some(tree) = succession.following.crashed_before(&service)
-                {
-                    tell_of_crash(tree, &how);
+                self.succession.checking_service = None;
+                return self.service_met(service);
+            }
+            Event::CheckedService(check, service) => {
+                if self.succession.checking_service != Some(check) {
+                    return Task::none();
                 }
-                if self.succession.following.meets(&service) {
-                    self.succession.looks = 0;
-                    return self.follow();
+                self.succession.checking_service = None;
+                if let Some(service) = service {
+                    return self.service_met(service);
                 }
             }
             Event::Look(step) if step == self.succession.step => return self.follow(),
@@ -546,20 +731,43 @@ impl Cagents {
             }
             // Of a step that is over.
             Event::Look(_) | Event::Turn(..) | Event::Late(_) => {}
-            Event::Said(Speaks::Host, word) => return self.host_said(word),
+            Event::Said(Speaks::Host, word, heard) => return self.host_said(word, heard),
             // It only waits for a while.
-            Event::Said(Speaks::Watcher, None) => self.succession.watcher = None,
-            Event::Said(Speaks::Watcher, Some(Word::End | Word::Leave)) => {
+            Event::Said(Speaks::Watcher, None, _) => self.succession.watcher = None,
+            Event::Said(Speaks::Watcher, Some(Word::End | Word::Leave), _) => {
                 return self.commit_application_exit(None);
             }
-            Event::Said(Speaks::Watcher, Some(_)) => {}
+            Event::Said(Speaks::Watcher, Some(_), _) => {}
             Event::Left(left) => return self.left(left),
             Event::Touched => self.succession.withdraws(),
-            Event::Alone => {
-                self.succession.before = None;
-                #[cfg(target_os = "linux")]
-                return self.browser_factory_task();
+            Event::Presented => {
+                if self.succession.note_window_presented() {
+                    return self.enter_takeover_fullscreen();
+                }
             }
+            Event::Alone { before_exited } => {
+                self.succession.before = None;
+                let fullscreen = if self.succession.note_before_ended(before_exited) {
+                    self.enter_takeover_fullscreen()
+                } else {
+                    Task::none()
+                };
+                #[cfg(target_os = "linux")]
+                return Task::batch([fullscreen, self.browser_factory_task()]);
+                #[cfg(not(target_os = "linux"))]
+                return fullscreen;
+            }
+        }
+        Task::none()
+    }
+
+    fn enter_takeover_fullscreen(&self) -> Task<Message> {
+        if self.window_exit.exit.is_some() {
+            return Task::none();
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(window) = self.core.main_window_id() {
+            return macos_window::enter_fullscreen(window);
         }
         Task::none()
     }
@@ -598,15 +806,19 @@ impl Cagents {
     /// Whether the person would lose something with this program that isn't
     /// carried over, or a change is under way that has to end here.
     fn keeps_program(&self) -> bool {
-        self.window_exit.update_prepared
-            || self.window_exit.exit.is_some()
-            || self.update_ui.updating()
-            || self.changes_under_way()
+        self.keeps_program_other_than_typing()
             // Otherwise it would go in the middle of a word.
             || TYPED
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .is_some_and(|typed| typed.elapsed() < TYPES)
+    }
+
+    fn keeps_program_other_than_typing(&self) -> bool {
+        self.window_exit.update_prepared
+            || self.window_exit.exit.is_some()
+            || self.update_ui.updating()
+            || self.changes_under_way()
             || self.chat_ui.dictation.listening()
             || self.a_download_holds_a_file()
             // The next program opens files while this one still runs, and only
@@ -662,13 +874,26 @@ impl Cagents {
         Task::batch([saves, later(LATE, Event::Late(step))])
     }
 
+    /// Puts off a hand-over whose save failed or ran out of time, up to
+    /// [`MAX_SAVE_PUT_OFFS`] times for one run of the service.
+    fn put_off_save(&mut self) -> Task<Message> {
+        self.succession.save_put_offs += 1;
+        if self.succession.save_put_offs > MAX_SAVE_PUT_OFFS {
+            self.successor_failed();
+            return self.follow();
+        }
+        self.succession.following.calls_off();
+        self.follow_later()
+    }
+
     /// Nothing comes of what was asked for, and it isn't asked for again.
     fn successor_failed(&mut self) {
+        self.succession.asked_run = None;
         self.succession.following.failed();
         self.succession.enter(Stage::Settled);
     }
 
-    fn host_said(&mut self, word: Option<Word>) -> Task<Message> {
+    fn host_said(&mut self, word: Option<Word>, heard: Instant) -> Task<Message> {
         let succession = &mut self.succession;
         if let Some(Word::LetGo(Some(ask)) | Word::Stay(Some(ask), _)) = word
             && ask != succession.ask
@@ -677,7 +902,7 @@ impl Cagents {
             return Task::none();
         }
         match (&mut succession.stage, word) {
-            (Stage::Asked(_), Some(Word::LetGo(_))) => return self.let_go(),
+            (Stage::Asked(_), Some(Word::LetGo(_))) => return self.let_go(heard),
             // It hasn't heard yet that nobody wants it any more. Saying
             // nothing, this program would be ended as one that hangs.
             (Stage::Settled | Stage::Queued, Some(Word::LetGo(_))) => {
@@ -699,6 +924,17 @@ impl Cagents {
                 succession.crashed = crashed;
                 succession.tells_of_successor();
                 self.successor_failed();
+            }
+            // A crash from the attempt that was just put off locally arrived
+            // right after `Event::Left(How::PutOff)` moved out of `Leaving`.
+            (Stage::Settled | Stage::Queued, Some(Word::Stay(_, Some(crashed)))) => {
+                if let Some(run) = succession.asked_run.take()
+                    && let Some(tree) = succession.following.failed_run(run)
+                {
+                    succession.report_crash(tree, &crashed);
+                    succession.crashed = Some(crashed);
+                    succession.enter(Stage::Settled);
+                }
             }
             (_, Some(Word::End)) => return self.commit_application_exit(None),
             (_, Some(Word::Leave)) => return self.update(Message::TerminationRequested),
@@ -737,12 +973,17 @@ impl Cagents {
 
     /// The next program is ready. Whatever happens in the window from here on
     /// waits for it to be this program's again.
-    fn let_go(&mut self) -> Task<Message> {
-        let until = Instant::now() + leave::SAVED;
+    fn let_go(&mut self, heard: Instant) -> Task<Message> {
+        let until = heard + leave::SAVED;
         if self.keeps_program() {
             self.succession.tell_host(Word::Withdraw);
             self.succession.following.calls_off();
             return self.follow_later();
+        }
+        if Instant::now() >= until {
+            tracing::warn!("this window keeps its program, as let_go was handled too late");
+            self.succession.tell_host(Word::Withdraw);
+            return self.put_off_save();
         }
         self.fold_settings_drafts();
         self.persist();
@@ -812,15 +1053,18 @@ impl Cagents {
         let main = self.core.main_window_id();
         let closes = since.iter().any(|message| closes(message, main));
         match how {
-            How::Kept => {
+            How::Kept | How::PutOff => {
                 self.settle_settings_save(settings);
                 // In the order it came, as if this program had been busy.
                 let since =
                     iced::Task::stream(iced::futures::stream::iter(since)).map(cosmic::Action::App);
-                since.chain(if withdrawn {
+                let no_crash = self.succession.crashed.is_none();
+                since.chain(if withdrawn && no_crash {
                     // It may yet stay open.
                     self.succession.following.calls_off();
                     self.follow_later()
+                } else if how == How::PutOff && no_crash {
+                    self.put_off_save()
                 } else {
                     self.successor_failed();
                     self.follow()
@@ -977,7 +1221,10 @@ mod tests {
     fn keys_that_a_keeper_gives_back_dont_ask_for_a_failed_program_again() {
         let (mut app, _) = alt_tab_test_app();
         let mut host = leaves(&mut app);
-        drop(app.host_said(Some(Word::Stay(None, Some("it crashed".into())))));
+        drop(app.host_said(
+            Some(Word::Stay(None, Some("it crashed".into()))),
+            Instant::now(),
+        ));
         drop(app.update(Message::Succession(Event::Touched)));
         assert_eq!(word(&mut host), None);
         drop(app.left(Left {
@@ -1141,5 +1388,390 @@ mod tests {
         assert!(notices(&press).is_none());
         assert!(notices(&unfocused).is_none());
         assert!(!HANDS.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn takeover_fullscreen_decision_only_defers_for_focused_fullscreen_macos_takeover() {
+        let fullscreen_focused = Facts::from_iter([(
+            WINDOW.to_owned(),
+            serde_json::to_value(WindowNow {
+                fullscreen: true,
+                focused: true,
+                ..WindowNow::default()
+            })
+            .unwrap(),
+        )]);
+        let fullscreen_background = Facts::from_iter([(
+            WINDOW.to_owned(),
+            serde_json::to_value(WindowNow {
+                fullscreen: true,
+                focused: false,
+                ..WindowNow::default()
+            })
+            .unwrap(),
+        )]);
+        let windowed_facts = Facts::from_iter([(
+            WINDOW.to_owned(),
+            serde_json::to_value(WindowNow {
+                fullscreen: false,
+                focused: true,
+                ..WindowNow::default()
+            })
+            .unwrap(),
+        )]);
+        let empty = Facts::new();
+
+        assert!(should_enter_fullscreen_after_takeover(
+            true,
+            &fullscreen_focused,
+            true
+        ));
+        assert!(
+            !should_enter_fullscreen_after_takeover(true, &fullscreen_background, true),
+            "background fullscreen takeover must not steal macOS Space focus"
+        );
+        assert!(!should_enter_fullscreen_after_takeover(
+            true,
+            &windowed_facts,
+            true
+        ));
+        assert!(!should_enter_fullscreen_after_takeover(true, &empty, true));
+        assert!(!should_enter_fullscreen_after_takeover(
+            true,
+            &fullscreen_focused,
+            false
+        ));
+        assert!(!should_enter_fullscreen_after_takeover(
+            false,
+            &fullscreen_focused,
+            true
+        ));
+    }
+
+    #[test]
+    fn takeover_fullscreen_waits_for_both_presentation_and_previous_process_exit() {
+        // Predecessor exits early before the replacement window presents its
+        // first frame: entering full screen waits until presentation arrives.
+        let mut early_exit = State::default();
+        early_exit.enter_fullscreen_after_takeover = true;
+        assert!(
+            !early_exit.note_before_ended(true),
+            "must not enter full screen while the window is still hidden"
+        );
+        assert!(early_exit.enter_fullscreen_after_takeover);
+        assert!(
+            early_exit.note_window_presented(),
+            "enters full screen once the first frame presents"
+        );
+        assert!(
+            !early_exit.note_window_presented(),
+            "entering full screen runs at most once"
+        );
+
+        // Normal ordering: window presents first, then predecessor exits.
+        let mut presented_first = State::default();
+        presented_first.enter_fullscreen_after_takeover = true;
+        assert!(!presented_first.note_window_presented());
+        assert!(presented_first.note_before_ended(true));
+        assert!(!presented_first.note_before_ended(true));
+
+        // Timed-out predecessor clears the pending request even after presentation.
+        let mut timed_out = State::default();
+        timed_out.enter_fullscreen_after_takeover = true;
+        assert!(!timed_out.note_before_ended(false));
+        assert!(!timed_out.enter_fullscreen_after_takeover);
+        assert!(!timed_out.note_window_presented());
+
+        // End-to-end event ordering on Cagents: early Event::Alone waits for Event::Presented.
+        let (mut app, _) = alt_tab_test_app();
+        let main = window::Id::RESERVED;
+        app.core.set_main_window_id(Some(main));
+        app.succession.before = Some(42);
+        app.succession.enter_fullscreen_after_takeover = true;
+        let early = app.update_succession(Event::Alone {
+            before_exited: true,
+        });
+        assert_eq!(app.succession.before, None);
+        assert!(
+            app.succession.enter_fullscreen_after_takeover,
+            "deferred fullscreen stays pending until the window presents"
+        );
+        #[cfg(target_os = "macos")]
+        assert_eq!(early.units(), 0);
+        #[cfg(not(target_os = "macos"))]
+        drop(early);
+
+        let task = app.update_succession(Event::Presented);
+        assert!(!app.succession.enter_fullscreen_after_takeover);
+        #[cfg(target_os = "macos")]
+        {
+            use iced::runtime::{Action, window::Action as WindowAction};
+            let mut stream = iced::runtime::task::into_stream(task).expect("fullscreen task");
+            let first = iced::futures::executor::block_on(stream.next());
+            assert!(matches!(
+                first,
+                Some(Action::Window(WindowAction::RunWithHandle(id, _))) if id == main
+            ));
+        }
+        #[cfg(not(target_os = "macos"))]
+        drop(task);
+    }
+
+    fn installed_versions(names: &[&str]) -> tempfile::TempDir {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let root = tempfile::tempdir().unwrap();
+        for name in names {
+            let bin = root.path().join(name).join("bin");
+            std::fs::create_dir_all(&bin).unwrap();
+            let program = bin.join("cagents-ui");
+            std::fs::write(&program, "").unwrap();
+            std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        root
+    }
+
+    fn serving_version(root: &tempfile::TempDir, name: &str, pid: u32) -> Hello {
+        Hello {
+            tree: Some(root.path().join(name)),
+            pid,
+            serving: true,
+            ..Hello::default()
+        }
+    }
+
+    #[test]
+    fn a_failed_or_slow_save_puts_off_the_change_with_backoff_instead_of_stopping_it() {
+        let versions = installed_versions(&["1", "2"]);
+        let (mut app, _) = alt_tab_test_app();
+        app.succession.following = Following::new(Some(versions.path().join("1")), None);
+        assert!(
+            app.succession
+                .following
+                .meets(&serving_version(&versions, "2", 10))
+        );
+
+        // First failed/slow save puts off the same service run with backoff.
+        assert!(app.succession.following.asks().is_some());
+        let _host = leaves(&mut app);
+        drop(app.left(Left {
+            settings: Err("nothing to save".into()),
+            how: How::PutOff,
+        }));
+        assert!(matches!(app.succession.stage, Stage::Settled));
+        assert_eq!(app.succession.looks, 1);
+        assert_eq!(app.succession.following.tried(), None);
+        assert!(app.succession.following.wanted().is_some());
+
+        // Repeated save failure backs off further and eventually gives up so a
+        // broken disk does not spawn and kill successors forever.
+        for attempt in 2..=MAX_SAVE_PUT_OFFS {
+            assert!(app.succession.following.asks().is_some());
+            let _host = leaves(&mut app);
+            drop(app.left(Left {
+                settings: Err("nothing to save".into()),
+                how: How::PutOff,
+            }));
+            assert_eq!(app.succession.looks, attempt);
+            assert!(app.succession.following.wanted().is_some());
+        }
+        assert!(app.succession.following.asks().is_some());
+        let _host = leaves(&mut app);
+        drop(app.left(Left {
+            settings: Err("nothing to save".into()),
+            how: How::PutOff,
+        }));
+        assert_eq!(app.succession.following.wanted(), None);
+        assert_eq!(app.succession.following.tried(), Some(10));
+
+        // A new service run resets the put-off count, and a concurrent crash
+        // (either before or right after `How::PutOff`) stops retries and
+        // records the crash without hitting a live daemon socket.
+        assert!(
+            app.succession
+                .following
+                .meets(&serving_version(&versions, "2", 11))
+        );
+        app.succession.save_put_offs = 0;
+        let wanted = app.succession.following.asks().unwrap();
+        app.succession.ask = 1;
+        app.succession.asked_run = Some(wanted.run);
+        let _host = leaves(&mut app);
+        drop(app.left(Left {
+            settings: Err("nothing to save".into()),
+            how: How::PutOff,
+        }));
+        assert!(app.succession.following.wanted().is_some());
+        drop(app.host_said(
+            Some(Word::Stay(Some(1), Some("it crashed".into()))),
+            Instant::now(),
+        ));
+        assert_eq!(app.succession.following.wanted(), None);
+        assert_eq!(app.succession.following.tried(), Some(11));
+        assert_eq!(
+            app.succession.reported_crashes,
+            vec![(versions.path().join("2"), "it crashed".to_owned())]
+        );
+    }
+
+    #[test]
+    fn the_save_limit_counts_from_when_let_go_arrived() {
+        // The listener stamps the arrival instant before the UI loop handles it.
+        let (mine, host_end) = window_words::pair().unwrap();
+        let (host_speaker, _) = window_words::on(host_end).unwrap();
+        let (_, mine_listener) = window_words::on(mine).unwrap();
+        let state = State::default();
+        state.listen(mine_listener, Speaks::Host);
+        let sent_at = Instant::now();
+        host_speaker.say(Word::LetGo(Some(1))).unwrap();
+        let deadline = Instant::now() + cagents::test_timing::EVENTUALLY;
+        while state.said.is_empty() {
+            assert!(Instant::now() < deadline, "listener did not deliver let_go");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let arrived_before = Instant::now();
+        std::thread::sleep(Duration::from_millis(30));
+        let handled_at = Instant::now();
+        let event = state.said.recv_blocking().unwrap();
+        let Event::Said(Speaks::Host, Some(Word::LetGo(Some(1))), heard) = event else {
+            panic!("expected stamped LetGo, not {event:?}");
+        };
+        assert!(heard >= sent_at);
+        assert!(heard <= arrived_before);
+        assert!(handled_at > arrived_before);
+
+        // A `let_go` that arrived `leave::SAVED` ago withdraws and puts off at
+        // once instead of starting a fresh save window.
+        let versions = installed_versions(&["1", "2"]);
+        let (mut app, _) = alt_tab_test_app();
+        app.succession.following = Following::new(Some(versions.path().join("1")), None);
+        assert!(
+            app.succession
+                .following
+                .meets(&serving_version(&versions, "2", 10))
+        );
+        assert!(app.succession.following.asks().is_some());
+        let (mine, host_end) = window_words::pair().unwrap();
+        let (speaker, _) = window_words::on(mine).unwrap();
+        let (_, mut host) = window_words::on(host_end).unwrap();
+        app.succession.host = Some(Host { speaker, own: None });
+        app.succession.ask = 1;
+        app.succession.enter(Stage::Asked(Arc::default()));
+
+        drop(app.host_said(Some(Word::LetGo(Some(1))), Instant::now() - leave::SAVED));
+        assert_eq!(word(&mut host), Some(Word::Withdraw));
+        assert!(matches!(app.succession.stage, Stage::Settled));
+        assert_eq!(app.succession.looks, 1);
+        assert!(app.succession.following.wanted().is_some());
+    }
+
+    #[test]
+    fn the_version_mismatch_banner_stays_hidden_while_the_window_changes_by_itself() {
+        let versions = installed_versions(&["1", "2"]);
+        let (mut app, _) = alt_tab_test_app();
+        let since = std::time::SystemTime::UNIX_EPOCH;
+        let incompatible = crate::daemon_health::State::Incompatible {
+            since,
+            actual: crate::terminal_ipc::PROTOCOL_VERSION + 1,
+        };
+        app.daemon_health_ui.health = incompatible.clone();
+
+        // Without succession, the mismatch banner is shown.
+        assert!(app.own_daemon_health_banner().is_some());
+
+        // While checking a newly incompatible service, the banner stays hidden.
+        app.succession.following = Following::new(Some(versions.path().join("1")), None);
+        app.succession.checking_service = Some(1);
+        assert!(app.own_daemon_health_banner().is_none());
+
+        // If the check finds no runnable successor, the banner appears.
+        drop(app.update_succession(Event::CheckedService(1, None)));
+        assert!(app.own_daemon_health_banner().is_some());
+
+        // Once the window knows it will follow a new service run, the banner
+        // stays hidden across queued, asked, leaving, and deferred stages.
+        assert!(
+            app.succession
+                .following
+                .meets(&serving_version(&versions, "2", 10))
+        );
+        assert!(app.own_daemon_health_banner().is_none());
+        app.succession.enter(Stage::Queued);
+        assert!(app.own_daemon_health_banner().is_none());
+        assert!(app.succession.following.asks().is_some());
+        app.succession.enter(Stage::Asked(Arc::default()));
+        assert!(app.own_daemon_health_banner().is_none());
+        let _host = leaves(&mut app);
+        assert!(app.own_daemon_health_banner().is_none());
+
+        // Other outages still show their banner even while changing.
+        app.daemon_health_ui.health = crate::daemon_health::State::Unreachable { since };
+        assert!(app.own_daemon_health_banner().is_some());
+        app.daemon_health_ui.health = incompatible;
+
+        // If succession gives up on this service run, the banner comes back.
+        drop(app.left(Left {
+            settings: Err("nothing to save".into()),
+            how: How::Kept,
+        }));
+        assert!(app.own_daemon_health_banner().is_some());
+
+        // While held back by `keeps_program()` or repeated save failures in
+        // `Stage::Settled`, the banner is shown rather than hidden indefinitely.
+        assert!(
+            app.succession
+                .following
+                .meets(&serving_version(&versions, "2", 11))
+        );
+        app.succession.save_put_offs = 0;
+        assert!(app.own_daemon_health_banner().is_none());
+        app.window_exit.update_prepared = true;
+        assert!(app.keeps_program());
+        assert!(app.own_daemon_health_banner().is_some());
+        app.window_exit.update_prepared = false;
+        app.succession.save_put_offs = 2;
+        assert!(app.own_daemon_health_banner().is_some());
+    }
+
+    #[test]
+    fn stale_service_checks_are_ignored_after_serves_or_recovery() {
+        let versions = installed_versions(&["1", "2", "3"]);
+        let (mut app, _) = alt_tab_test_app();
+        app.succession.following = Following::new(Some(versions.path().join("1")), None);
+
+        // A check superseded by `Responsive` cannot overwrite `following`.
+        app.succession.checking_service = Some(1);
+        app.daemon_health_ui.health = crate::daemon_health::State::Responsive;
+        drop(
+            app.check_succession_on_daemon_health(&crate::daemon_health::State::Incompatible {
+                since: std::time::SystemTime::UNIX_EPOCH,
+                actual: crate::terminal_ipc::PROTOCOL_VERSION + 1,
+            }),
+        );
+        assert_eq!(app.succession.checking_service, None);
+        drop(app.update_succession(Event::CheckedService(
+            1,
+            Some(serving_version(&versions, "2", 10)),
+        )));
+        assert_eq!(app.succession.following.wanted(), None);
+
+        // A check superseded by a fresh `Event::Serves` cannot overwrite it
+        // with an older service run.
+        app.succession.checking_service = Some(2);
+        app.window_exit.update_prepared = true;
+        drop(app.update_succession(Event::Serves(serving_version(&versions, "3", 20))));
+        assert_eq!(app.succession.checking_service, None);
+        assert_eq!(
+            app.succession.following.wanted().map(|wanted| wanted.run),
+            Some(20)
+        );
+        drop(app.update_succession(Event::CheckedService(
+            2,
+            Some(serving_version(&versions, "2", 10)),
+        )));
+        assert_eq!(
+            app.succession.following.wanted().map(|wanted| wanted.run),
+            Some(20)
+        );
     }
 }

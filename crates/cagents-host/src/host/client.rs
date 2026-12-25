@@ -381,7 +381,11 @@ fn serve_connection<R: Into<Answer>>(
 /// Serve a stream owned by an in-process unit test's private fixture. The
 /// kernel peer must be the test process itself to act as the synthetic user.
 #[cfg(test)]
-pub(super) fn serve_fixture_user(stream: UnixStream, client_id: ClientId, host: SharedHost) {
+pub(in crate::host) fn serve_fixture_user(
+    stream: UnixStream,
+    client_id: ClientId,
+    host: SharedHost,
+) {
     serve_with_fixture_user(stream, client_id, host, |peer| {
         peer.pid == std::process::id()
     });
@@ -1920,9 +1924,9 @@ fn exclusive_patience(request: &ClientRequest) -> Option<Duration> {
 }
 
 /// How long an automatic account switch keeps trying to be admitted, at first
-/// and again before it closes the original: half of the seventy seconds its
-/// client reads the attach connection for.
-const ACCOUNT_SWITCH_PATIENCE: Duration = Duration::from_secs(35);
+/// and again before it closes the original. The rest of
+/// [`crate::chat::ACCOUNT_SWITCH_LIMIT`] is for its new process.
+pub(super) const ACCOUNT_SWITCH_PATIENCE: Duration = Duration::from_secs(30);
 
 /// Requests answered from HostState and a send to the terminal worker. They
 /// launch nothing and change no ownership, so they are admitted beside a
