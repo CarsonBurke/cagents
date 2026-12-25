@@ -734,8 +734,8 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for BrowserWidget<'_, Mess
                 physical_key,
                 location,
                 modifiers,
+                text,
                 repeat,
-                ..
             }) if self.model_focused || self.shortcuts_focused => {
                 if let Some(message) = self.on_shortcut.as_ref().and_then(|callback| {
                     let Event::Keyboard(event) = event else {
@@ -757,10 +757,24 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for BrowserWidget<'_, Mess
                 if !repeat && edits(plain_key, *physical_key, *modifiers) {
                     self.publish_direct_input(shell);
                 }
+                // A dead key followed by Space types its accent, which only
+                // `text` says: the key itself is still a space.
+                let composed = match (key, text) {
+                    (keyboard::Key::Character(character), Some(text))
+                        if !text.is_empty()
+                            && text != character
+                            && !modifiers.control()
+                            && !modifiers.alt()
+                            && !modifiers.logo() =>
+                    {
+                        Some(keyboard::Key::Character(text.clone()))
+                    }
+                    _ => None,
+                };
                 self.send(
                     iced_key(
                         ButtonState::Pressed,
-                        key,
+                        composed.as_ref().unwrap_or(key),
                         *physical_key,
                         *location,
                         *modifiers,
@@ -1380,6 +1394,74 @@ mod tests {
         assert_eq!(update(&mut widget, &typed), ["direct"]);
         let pressed = Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left));
         assert!(update(&mut widget, &pressed).contains(&"direct"));
+    }
+
+    #[test]
+    fn a_dead_key_and_space_type_the_accent() {
+        use keyboard::{Key, Modifiers, key::Named};
+        let renderer = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(Renderer::new(
+                cosmic::iced::Font::default(),
+                cosmic::iced::Pixels(14.0),
+                Some("tiny-skia"),
+            ))
+            .unwrap();
+        let handle = BrowserHandle::fixture();
+        let mut widget = BrowserWidget::<()>::new(&handle).model_focused(true);
+        let mut tree = Tree::new(&widget as &dyn Widget<(), Theme, Renderer>);
+        let node = layout::Node::new(Size::new(200.0, 200.0));
+        let bounds = Rectangle::new(Point::ORIGIN, Size::new(200.0, 200.0));
+        let space = || Key::Character(" ".into());
+        for (key, text, modifiers, sent) in [
+            (space(), Some("'"), Modifiers::empty(), "'"),
+            (space(), Some("\""), Modifiers::SHIFT, "\""),
+            (space(), Some(" "), Modifiers::empty(), " "),
+            // A sequence that composes nothing.
+            (space(), None, Modifiers::empty(), " "),
+            // A shortcut's text may be a control character.
+            (space(), Some("\0"), Modifiers::CTRL, " "),
+            (
+                Key::Named(Named::Enter),
+                Some("\r"),
+                Modifiers::empty(),
+                "Enter",
+            ),
+        ] {
+            widget.update(
+                &mut tree,
+                &Event::Keyboard(keyboard::Event::KeyPressed {
+                    key: key.clone(),
+                    modified_key: key,
+                    physical_key: keyboard::key::Physical::Code(keyboard::key::Code::Space),
+                    location: keyboard::Location::Standard,
+                    modifiers,
+                    text: text.map(Into::into),
+                    repeat: false,
+                }),
+                Layout::new(&node),
+                mouse::Cursor::Unavailable,
+                &renderer,
+                &mut cosmic::iced::advanced::clipboard::Null,
+                &mut Shell::new(&mut Vec::new()),
+                &bounds,
+            );
+            let keys: Vec<_> = std::iter::from_fn(|| handle.mailbox.try_recv())
+                .filter_map(|command| match command {
+                    super::super::handle::Command::Keys(keys) => Some(keys),
+                    _ => None,
+                })
+                .flatten()
+                .collect();
+            let [BrowserInput::Key { key, .. }] = &keys[..] else {
+                panic!("{keys:?}");
+            };
+            assert_eq!(key, sent);
+            // Lets the next press be a new one.
+            handle.abandon_input();
+        }
     }
 
     #[test]
