@@ -14,9 +14,11 @@ const TAKES_SETTINGS: Duration = Duration::from_secs(10);
 
 /// Limit-held queued messages carried from a closed original during an
 /// automatic account switch. `exited_queue_archive` holds the single durable
-/// remainder across crashes; `retired_source_cleared` tracks whether any
-/// retired retained-actor `.final-queue` has been cleared once custody moved
-/// onto the successor.
+/// remainder across crashes; `preserved_earlier` keeps any earlier unreturned
+/// archived prompts ahead of the carried queue so they are never overwritten
+/// or auto-sent; `retired_source_cleared` tracks whether any retired
+/// retained-actor `.final-queue` has been cleared once custody moved onto the
+/// successor.
 pub(in crate::host) struct CarriedLimitQueue {
     original: Session,
     current: Session,
@@ -24,6 +26,7 @@ pub(in crate::host) struct CarriedLimitQueue {
     handle: Handle,
     confirmed_session: Option<String>,
     account_scope: Option<[u8; 32]>,
+    preserved_earlier: Vec<chat::QueuedMessage>,
     messages: Vec<chat::QueuedMessage>,
     retired_source_cleared: bool,
 }
@@ -33,6 +36,7 @@ impl std::fmt::Debug for CarriedLimitQueue {
         f.debug_struct("CarriedLimitQueue")
             .field("original", &self.original.id)
             .field("execution", &self.execution)
+            .field("preserved_earlier", &self.preserved_earlier.len())
             .field("messages", &self.messages.len())
             .field("retired_source_cleared", &self.retired_source_cleared)
             .finish()
@@ -44,6 +48,10 @@ impl CarriedLimitQueue {
         std::mem::take(&mut self.messages)
     }
 
+    pub(in crate::host) fn has_preserved_earlier(&self) -> bool {
+        !self.preserved_earlier.is_empty()
+    }
+
     fn exited_queue(&self, messages: Vec<chat::QueuedMessage>) -> chat::ExitedQueue {
         chat::ExitedQueue {
             messages,
@@ -52,7 +60,19 @@ impl CarriedLimitQueue {
         }
     }
 
-    /// Durably updates the archived remainder for this move, clearing the
+    fn combined_remainder(&self, remaining: &[chat::QueuedMessage]) -> Vec<chat::QueuedMessage> {
+        let mut combined = Vec::with_capacity(self.preserved_earlier.len() + remaining.len());
+        let mut seen = std::collections::BTreeSet::new();
+        for message in self.preserved_earlier.iter().chain(remaining.iter()) {
+            if seen.insert(message.id.as_str()) {
+                combined.push(message.clone());
+            }
+        }
+        combined
+    }
+
+    /// Durably updates the archived remainder for this move, always keeping
+    /// any `preserved_earlier` prompts ahead of `remaining`, and clearing the
     /// retired retained-actor `.final-queue` only after the archive update (or
     /// clear) succeeds on disk.
     pub(in crate::host) fn save_remainder(
@@ -61,12 +81,13 @@ impl CarriedLimitQueue {
         remaining: &[chat::QueuedMessage],
     ) -> Result<(), String> {
         let archive = host.exited_queue_archive();
-        if remaining.is_empty() {
+        let combined = self.combined_remainder(remaining);
+        if combined.is_empty() {
             archive
                 .clear_held(self.execution)
                 .map_err(|error| error.message)?;
         } else {
-            let queue = self.exited_queue(remaining.to_vec());
+            let queue = self.exited_queue(combined);
             archive
                 .replace_held(
                     self.original.clone(),
@@ -90,10 +111,11 @@ impl CarriedLimitQueue {
         host: &SharedHost,
         remaining: &[chat::QueuedMessage],
     ) -> Result<(), String> {
-        if remaining.is_empty() {
+        let combined = self.combined_remainder(remaining);
+        if combined.is_empty() {
             return Ok(());
         }
-        let queue = self.exited_queue(remaining.to_vec());
+        let queue = self.exited_queue(combined);
         host.exited_queue_archive()
             .replace_held(
                 self.original.clone(),
@@ -737,23 +759,29 @@ pub(in crate::host) fn recover_account(
             confirmed_session: confirmed_session.clone(),
             account_scope,
         };
-        if let Err(archive_error) = host.exited_queue_archive().retain_after_earlier(
+        let preserved_earlier = match host.exited_queue_archive().retain_for_move(
             moving.original.source.clone(),
             source.clone(),
             moving.original.instance,
             queue,
         ) {
-            host.exited_queue_archive()
-                .release_from_move(moving.original.instance);
-            return Err(ProtocolError::new(
-                ProtocolErrorCode::AccountSwitchSourceClosed,
-                format!(
-                    "Could not save the held queue after closing the conversation: {}. Resume on the original account.",
-                    archive_error.message
-                ),
-                true,
-            ));
-        }
+            Ok(preserved_earlier) => preserved_earlier,
+            Err(archive_error) => {
+                host.exited_queue_archive()
+                    .release_from_move(moving.original.instance);
+                if moving.original.handle.is_completed() {
+                    super::announce_archived_queue(host, &source, moving.original.instance);
+                }
+                return Err(ProtocolError::new(
+                    ProtocolErrorCode::AccountSwitchSourceClosed,
+                    format!(
+                        "Could not save the held queue after closing the conversation: {}. Resume on the original account.",
+                        archive_error.message
+                    ),
+                    true,
+                ));
+            }
+        };
         #[cfg(test)]
         after_carried_queue_archived(&moving.original.handle, &source, moving.original.instance);
         Some(CarriedLimitQueue {
@@ -763,6 +791,7 @@ pub(in crate::host) fn recover_account(
             handle: moving.original.handle.clone(),
             confirmed_session,
             account_scope,
+            preserved_earlier,
             messages,
             retired_source_cleared: false,
         })

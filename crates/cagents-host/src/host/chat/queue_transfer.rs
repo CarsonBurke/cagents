@@ -763,8 +763,41 @@ impl Archive {
         original: Session,
         current: Session,
         execution: Uuid,
-        mut queue: ExitedQueue,
+        queue: ExitedQueue,
     ) -> Result<(), ProtocolError> {
+        self.retain_after_earlier_returning(original, current, execution, queue)
+            .map(|_| ())
+    }
+
+    /// Retains the newly carried prompts for `execution` behind any earlier
+    /// unreturned archived prompts for the same conversation, and returns
+    /// those earlier unreturned prompts (`preserved_earlier`) in order.
+    pub(super) fn retain_for_move(
+        &self,
+        original: Session,
+        current: Session,
+        execution: Uuid,
+        queue: ExitedQueue,
+    ) -> Result<Vec<QueuedMessage>, ProtocolError> {
+        let carried_ids: BTreeSet<String> = queue
+            .messages
+            .iter()
+            .map(|message| message.id.clone())
+            .collect();
+        let merged = self.retain_after_earlier_returning(original, current, execution, queue)?;
+        Ok(merged
+            .into_iter()
+            .filter(|message| !carried_ids.contains(&message.id))
+            .collect())
+    }
+
+    fn retain_after_earlier_returning(
+        &self,
+        original: Session,
+        current: Session,
+        execution: Uuid,
+        mut queue: ExitedQueue,
+    ) -> Result<Vec<QueuedMessage>, ProtocolError> {
         let _writer = self.writer.lock().unwrap_or_else(|e| e.into_inner());
         let storage = self.writable()?;
         let mut merged = Vec::new();
@@ -772,7 +805,7 @@ impl Archive {
         {
             let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if state.returned.contains(&execution) {
-                return Ok(());
+                return Ok(Vec::new());
             }
             // Oldest first. This crash can have a receipt already, from an
             // attempt that did not start.
@@ -834,7 +867,7 @@ impl Archive {
                 tracing::warn!(%failure, "could not remove an earlier queue receipt");
             }
         }
-        Ok(())
+        Ok(queue.messages)
     }
 
     /// Called with the writer held.
@@ -1321,6 +1354,17 @@ impl Archive {
         resident: Uuid,
     ) -> Option<Uuid> {
         self.prior_execution(requested, attached, resident)
+    }
+
+    #[cfg(test)]
+    pub(in crate::host) fn retain_for_test(
+        &self,
+        original: Session,
+        current: Session,
+        execution: Uuid,
+        queue: ExitedQueue,
+    ) -> Result<(), ProtocolError> {
+        self.retain_after_earlier(original, current, execution, queue)
     }
 }
 

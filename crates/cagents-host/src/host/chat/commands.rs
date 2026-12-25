@@ -971,13 +971,16 @@ pub(super) fn archive_completed_queue(
         return Ok(());
     }
     let archive = host.exited_queue_archive();
-    if archive.returned(execution) || archive.is_held_for_move(execution) {
+    if archive.returned(execution) {
         return Ok(());
     }
     let Some(queue) = capture_exited_queue(handle).filter(|queue| !queue.messages.is_empty())
     else {
         return Ok(());
     };
+    if archive.is_held_for_move(execution) {
+        return archive.retain_after_earlier(original.clone(), current, execution, queue);
+    }
     let bytes = queue_transfer::encode(&queue)?;
     let identity =
         chat::exited_queue_fingerprint(queue.messages.iter().map(|message| message.id.as_str()));

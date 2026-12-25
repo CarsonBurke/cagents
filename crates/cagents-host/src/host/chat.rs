@@ -1500,8 +1500,9 @@ fn announce_exited_queues_after_attach(
     }
 }
 
-/// Announces an archived exited-queue remainder (`current: false`) to every
-/// live subscriber attached to `session.id`.
+/// Announces an archived exited-queue remainder to every live subscriber
+/// attached to `session.id`, setting `current` according to whether the
+/// stream's execution instance is `execution`.
 pub(in crate::host) fn announce_archived_queue(
     host: &SharedHost,
     session: &Session,
@@ -1513,13 +1514,14 @@ pub(in crate::host) fn announce_archived_queue(
     let Some(stream) = host.chat_presentation().stream(session.id) else {
         return;
     };
-    let (source, subscribers) = {
+    let (source, current, subscribers) = {
         let guard = stream.lock();
         if guard.returning_terminal || guard.handle.is_read_only_history() {
             return;
         }
         (
             guard.current_session(),
+            guard.execution_instance == execution,
             guard.subscribers.keys().copied().collect::<Vec<_>>(),
         )
     };
@@ -1534,7 +1536,7 @@ pub(in crate::host) fn announce_archived_queue(
                 message: ServerMessage::ChatQueueEnded {
                     source: source.clone(),
                     execution,
-                    current: false,
+                    current,
                 },
             });
         }

@@ -13724,31 +13724,8 @@ fn retained_carried_queue_mid_failure_clears_retired_receipt_and_surfaces_on_suc
         chat.prompts().len() == 2 && next.is_idle()
     });
 
-    // `.final-queue` on original is cleared, and retired attestation returns None.
+    // `.final-queue` on original is cleared as soon as custody moves onto `started`.
     assert!(!final_queue_path.exists());
-    assert!(matches!(
-        process_request(
-            &chat.host,
-            WINDOW,
-            ClientRequest::ChatClose {
-                chat_id: original_session.id,
-            },
-        )
-        .unwrap(),
-        (ServerResponse::ChatClosed { .. }, _, _)
-    ));
-    assert!(
-        !chat
-            .host
-            .lock()
-            .unwrap()
-            .chats
-            .contains_key(&original_session.id)
-    );
-    assert!(
-        chat.read_retired_queue_attestation(&original_session)
-            .is_none()
-    );
 
     // Attached subscriber on retained `started` received `ChatQueueEnded { current: false }`.
     let (live_source, _, live_current) = live_announcements
@@ -13794,6 +13771,33 @@ fn retained_carried_queue_mid_failure_clears_retired_receipt_and_surfaces_on_suc
         .collect();
     chat.commit_exited_queue(&successor_session, ids);
     assert!(chat.read_exited_queue(&successor_session).is_none());
+
+    // Only after verifying `started` (closing `original` cascades to its moved
+    // successor via `closed_wherever`), close `original` and confirm retired
+    // queue attestation returns `None`.
+    assert!(matches!(
+        process_request(
+            &chat.host,
+            WINDOW,
+            ClientRequest::ChatClose {
+                chat_id: original_session.id,
+            },
+        )
+        .unwrap(),
+        (ServerResponse::ChatClosed { .. }, _, _)
+    ));
+    assert!(
+        !chat
+            .host
+            .lock()
+            .unwrap()
+            .chats
+            .contains_key(&original_session.id)
+    );
+    assert!(
+        chat.read_retired_queue_attestation(&original_session)
+            .is_none()
+    );
 }
 
 /// Deleting or corrupting a retained helper's `.final-queue` makes
@@ -13933,4 +13937,117 @@ fn sign_in_held_queue_continue_on_refusal_mentions_sign_in_and_waiting_messages(
         !refusal.contains("Try again once it stops"),
         "idle held queue refusal must not tell the person to wait for it to stop: {refusal}"
     );
+}
+
+/// An earlier unreturned archived prompt `[E1]` for the same Claude
+/// conversation survives a subsequent carried limit move of `[P1, P2]` without
+/// being auto-sent or overwritten, and is released onto `started` once
+/// `[P1, P2]` finish submitting.
+#[test]
+fn earlier_unreturned_archived_prompt_survives_carried_limit_move() {
+    if isolated(
+        "host::agent_execution::continuation::tests::earlier_unreturned_archived_prompt_survives_carried_limit_move",
+    )
+    .is_some()
+    {
+        return;
+    }
+    let chat = Limited::held("0", |_, root| {
+        std::fs::write(root.join("takes-steers"), "").unwrap();
+    });
+    chat.install_exited_queue_archive();
+    let (original, original_session) = chat.open_claude_limit_turn_with_queue(&["P1", "P2"]);
+
+    // Seed an earlier unreturned archived prompt `[E1]` for this conversation.
+    let earlier_execution = uuid::Uuid::new_v4();
+    let earlier_queue = chat::ExitedQueue {
+        messages: vec![chat::QueuedMessage {
+            id: "earlier-e1".into(),
+            text: "E1".into(),
+            editable: true,
+            delivery: Default::default(),
+            attachments: Vec::new(),
+        }],
+        confirmed_session: original_session.launch.session_id.clone(),
+        account_scope: None,
+    };
+    chat.host
+        .exited_queue_archive()
+        .retain_for_test(
+            original_session.clone(),
+            original_session.clone(),
+            earlier_execution,
+            earlier_queue,
+        )
+        .unwrap();
+
+    std::fs::write(chat.root.join("limit-release"), "").unwrap();
+    eventually(
+        "Account A hitting the usage limit with [P1, P2] held",
+        || ran_out(&original) && original.limit_held_queue(),
+    );
+    chat.settled();
+
+    let subscriber = 9_104;
+    let announcements = chat.watch_queue_ended(subscriber);
+    let host_for_hook = Arc::clone(&chat.host);
+    *BEFORE_CARRIED_SUBMIT.lock().unwrap() = Some(Box::new(move |started, _message, sent_any| {
+        if !sent_any && let Some(record) = host_for_hook.lock().unwrap().chats.get(&started.id) {
+            record.stream().subscribers.insert(subscriber, true);
+        }
+        None
+    }));
+
+    assert_eq!(
+        chat.continue_on(chat.chat.id, &chat.accounts.other),
+        Ok(ChatContinueOnReply::Continued)
+    );
+    *BEFORE_CARRIED_SUBMIT.lock().unwrap() = None;
+    let successor = chat.assert_moved();
+    let next = chat.handle(successor);
+    eventually("P1 and P2 running on Account B and settling idle", || {
+        chat.prompts().len() == 3 && next.takes_courier()
+    });
+    for _ in 0..3 {
+        chat.scan();
+    }
+    assert_eq!(
+        chat.prompt_texts(),
+        ["USAGE_LIMIT LIMIT_ONCE_RELEASED", "P1", "P2"],
+        "E1 must never be auto-sent during the carried move"
+    );
+
+    let (announced_source, _execution, current) = announcements
+        .recv_timeout(Duration::from_secs(5))
+        .expect("attached subscriber on started must receive ChatQueueEnded for preserved [E1]");
+    assert_eq!(announced_source.id, successor);
+    assert!(!current);
+
+    let successor_session = chat.session(successor);
+    let recovered = chat
+        .read_exited_queue(&successor_session)
+        .expect("preserved earlier [E1] must remain readable on started");
+    let texts: Vec<_> = recovered
+        .messages
+        .iter()
+        .map(|message| message.text.clone())
+        .collect();
+    assert_eq!(texts, ["E1"]);
+
+    let boot = chat.host.lock().unwrap().proof().boot_id.clone();
+    let fresh = crate::host::chat::queue_transfer::Archive::new(&chat.root, boot);
+    let persisted = fresh
+        .read_for_test(&successor_session, None)
+        .unwrap()
+        .expect("preserved earlier [E1] must be durable on disk");
+    let persisted_texts: Vec<_> = persisted
+        .messages
+        .into_iter()
+        .map(|message| message.text)
+        .collect();
+    assert_eq!(persisted_texts, ["E1"]);
+
+    chat.commit_exited_queue(&successor_session, vec!["earlier-e1".into()]);
+    assert!(chat.read_exited_queue(&successor_session).is_none());
+    assert!(chat.read_exited_queue(&original_session).is_none());
 }

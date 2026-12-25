@@ -3318,6 +3318,9 @@ impl<'a> Attempt<'a> {
                     return Ok((After::Unsure, true));
                 }
             }
+            if carried.has_preserved_earlier() {
+                carried.release_for_person(self.host, started);
+            }
             if self.ended() {
                 unfinished::stopping(self.host, Some(started.id), &handle, || {
                     handle.try_command(Command::Interrupt)
