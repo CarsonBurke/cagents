@@ -79,6 +79,9 @@ pub struct Flags {
     pub notification_window: Option<String>,
     /// What the command line named, opened after the saved tabs.
     pub targets: Vec<crate::launch::Target>,
+    /// Whether something waits for what the command line named, so the
+    /// window closes with its last tab.
+    pub closes_with_tabs: bool,
     pub settings_path: PathBuf,
     /// Whether this editor reopens and saves the saved tabs, which only one
     /// editor at a time does.
@@ -1238,6 +1241,8 @@ pub struct Editor {
     tab_history: cagents_ui_kit::tab_history::TabHistory<CardId>,
     /// Tabs closed in this window, the latest last, for reopening.
     closed_tabs: tabs::ClosedTabs,
+    /// What closing the last tab does to the window.
+    last_tab: launched::LastTab,
     settings_reset_confirm: bool,
     settings_path: PathBuf,
     settings_open: bool,

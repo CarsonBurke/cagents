@@ -4,7 +4,7 @@
 //! and listens on a socket beside it. A later launch hands its paths, with
 //! any `FILE:LINE` place and the desktop's activation token, to that editor
 //! and exits, so the two never restore and save the same session or keep
-//! two buffers of one file. `--new-instance` opens an editor apart from it
+//! two buffers of one file. `--new-instance`, or `--wait`, opens an editor apart from it
 //! that never takes the lease, so it neither restores nor saves the tabs,
 //! and no later launch opens anything in it: a tool waiting on it, as
 //! `EDITOR`, gets back only what it asked for.
@@ -131,6 +131,19 @@ fn missing_folder<'a>(named: &'a Path, cwd: &Path) -> Option<&'a Path> {
         })
         .last()
         .map(|folder| folder.components().as_path())
+}
+
+/// What a launch that handed over `paths` says in the terminal it was typed
+/// in: otherwise it returns at once with nothing to show for it. A script or
+/// a file manager is told nothing.
+pub const fn handed_over_note(paths: bool, terminal: bool) -> Option<&'static str> {
+    if paths && terminal {
+        Some(
+            "Opened in the ceditor window that's already open. With --wait it opens in a window of its own, and the command returns when that closes.",
+        )
+    } else {
+        None
+    }
 }
 
 /// What a later launch asks of the running editor.
@@ -913,6 +926,14 @@ mod tests {
         match launch {
             Launch::Run(instance) => instance,
             Launch::Forwarded => panic!("the launch was forwarded"),
+        }
+    }
+
+    #[test]
+    fn only_a_person_who_named_something_is_told_where_it_opened() {
+        assert!(handed_over_note(true, true).unwrap().contains("--wait"));
+        for (paths, terminal) in [(true, false), (false, true), (false, false)] {
+            assert_eq!(handed_over_note(paths, terminal), None);
         }
     }
 

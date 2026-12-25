@@ -1477,6 +1477,7 @@ fn editor() -> Editor {
         history: History::default(),
         tab_history: cagents_ui_kit::tab_history::TabHistory::default(),
         closed_tabs: tabs::ClosedTabs::default(),
+        last_tab: launched::LastTab::default(),
         settings_reset_confirm: false,
         settings_path: PathBuf::new(),
         settings_open: false,
@@ -6690,6 +6691,7 @@ fn started(
         Flags {
             notification_window: None,
             targets: Vec::new(),
+            closes_with_tabs: false,
             settings_path: settings_path.to_path_buf(),
             owns_session,
             launch_requests: None,
@@ -9478,6 +9480,83 @@ fn save_and_close_closes_the_note_it_saves() {
     assert!(app.tabs.is_empty(), "the saved note is not reopened");
     assert_eq!(app.closing, None);
     assert!(!scratch.exists());
+}
+
+/// A window something waits for, as `--wait` opens, with the note Ctrl+T
+/// starts in it.
+fn waited_note(directory: &tempfile::TempDir) -> (Editor, CardId) {
+    let mut app = configured(directory);
+    app.last_tab = launched::LastTab::Awaited;
+    drop(app.update(Message::Dismiss));
+    assert!(!app.exiting, "nothing has opened yet");
+    drop(app.update(Message::NewTab));
+    let id = app.active.unwrap();
+    load_selected(&mut app, id);
+    (app, id)
+}
+
+#[test]
+fn a_window_opened_to_wait_closes_with_its_last_tab() {
+    let (_directory, root) = plain_folder();
+    let configuration = tempfile::tempdir().unwrap();
+    let (mut app, note) = waited_note(&configuration);
+    let file = open_real_folder(&mut app, &root, Some("a.txt"));
+    drop(app.update(Message::CloseTab(note)));
+    assert_eq!(app.tabs.len(), 1);
+    assert!(!app.exiting, "a tab is still open");
+
+    // Unsaved text is asked about first, and keeping the tab keeps the window.
+    paste(&mut app, file, "unsaved ");
+    drop(app.update(Message::CloseTab(file)));
+    assert_eq!(app.closing, Some(file));
+    drop(app.update(Message::CancelClose));
+    assert!(!app.exiting);
+    assert!(app.tab(file).is_some());
+
+    drop(app.update(Message::CloseTab(file)));
+    drop(app.update(Message::DiscardClose));
+    assert!(app.tabs.is_empty());
+    assert!(app.exiting);
+}
+
+#[test]
+fn a_window_opened_to_wait_saves_its_last_note_before_closing() {
+    let directory = tempfile::tempdir().unwrap();
+    let (mut app, id) = waited_note(&directory);
+    paste(&mut app, id, "kept\n");
+    drop(app.update(Message::CloseTab(id)));
+    // The chooser it opens is answered below.
+    drop(app.update(Message::SaveClose));
+    assert!(!app.exiting, "where to save it is still being asked");
+    let destination = directory.path().join("kept.txt");
+    let task = app.finish_save_as(id, Ok(Some(destination.clone())));
+    run_tasks(&mut app, task);
+    assert_eq!(std::fs::read_to_string(&destination).unwrap(), "kept\n");
+    assert!(app.tabs.is_empty() && app.exiting);
+}
+
+#[test]
+fn a_window_opened_to_wait_stays_until_a_new_notice_is_read() {
+    let directory = tempfile::tempdir().unwrap();
+    let (mut app, id) = waited_note(&directory);
+    app.push_notice("The older version is kept in a.old.".into());
+    drop(app.update(Message::CloseTab(id)));
+    assert!(app.tabs.is_empty());
+    assert!(!app.exiting);
+    drop(app.update(Message::Dismiss));
+    assert!(app.exiting);
+}
+
+#[test]
+fn an_ordinary_window_stays_open_without_tabs() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = configured(&directory);
+    drop(app.update(Message::NewTab));
+    let id = app.active.unwrap();
+    load_selected(&mut app, id);
+    drop(app.update(Message::CloseTab(id)));
+    assert!(app.tabs.is_empty());
+    assert!(!app.exiting);
 }
 
 /// An ordinary save over a file an agent wrote meanwhile is refused each

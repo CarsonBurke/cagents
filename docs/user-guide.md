@@ -2768,12 +2768,13 @@ scripts/run-ceditor-development /path/to/project   # isolated development identi
 - While ceditor is open, running `ceditor` again, from a terminal or a file
   manager, opens its paths in that window and raises it instead of starting
   a second editor. A file or folder already open comes forward in its tab.
-  `ceditor --new-instance` opens its paths in a window of their own, which
-  doesn't reopen or save the saved tabs, takes no later launch's paths, and
-  asks about untitled notes when it closes. A tool that waits for its editor
-  to close, such as `git commit` through `EDITOR` or `GIT_EDITOR`, needs
-  `ceditor --new-instance`, since a plain `ceditor` returns once the open
-  window has the file.
+  `ceditor --wait` (`-w`, or `--new-instance`) opens its paths in a window of
+  their own and returns when that closes, which it does with its last tab. The
+  window doesn't reopen or save the saved tabs, takes no later launch's paths,
+  and asks about unsaved files and untitled notes before it closes. A tool that
+  waits for its editor to close, such as `git commit` through `EDITOR` or
+  `GIT_EDITOR`, needs `ceditor --wait`, since a plain `ceditor` returns once the
+  open window has the file, and says so in the terminal.
 - Drag a tab title to change its saved order. Scroll the wheel while dragging
   to reach offscreen tabs; **Escape** cancels the drag.
 - **Ctrl+T** or the plus control creates an untitled note in a scratch folder
