@@ -38,6 +38,7 @@ from pathlib import Path
 import re
 import select
 import shlex
+import traceback
 import shutil
 import signal
 import socket
@@ -678,7 +679,7 @@ class Windows(threading.Thread):
         self.seen = []  # (at, the windows' titles)
         self.error = None
 
-    def now(self):
+    def list_windows(self):
         with socket.socket(socket.AF_UNIX) as client:
             client.settimeout(5.0)
             client.connect(self.compositor)
@@ -686,7 +687,10 @@ class Windows(threading.Thread):
             with client.makefile("rb") as answers:
                 windows = json.loads(answers.readline())["Ok"]["Windows"]
         # What waits for the person is counted in front, and changes on its own.
-        return sorted(re.sub(r"^\(\d+\) ", "", window["title"] or "") for window in windows)
+        return [(window["id"], re.sub(r"^\(\d+\) ", "", window["title"] or "")) for window in windows]
+
+    def now(self):
+        return sorted(title for _, title in self.list_windows())
 
     def wait_for(self, condition, what, seconds=30.0):
         deadline = time.monotonic() + seconds
@@ -776,6 +780,81 @@ def chat_trouble(seen, over):
     if says := re.search(r"Could not reconnect.*|\bDisconnected\b" + (r"|\bReconnecting\b|\bReopen chat\b" if over else ""), seen):
         return f"says {says[0]!r}"
     return "shows nothing of it" if over and not re.search(r"Completed prompt|step-\d", seen) else None
+
+
+# What a window shows if a double press or concurrent switch produces a false failure notice.
+UPDATE_ERROR = re.compile(r"Couldn't update|Couldn't go back|Update failed|Try again in a minute")
+
+
+def install_link(prefix, name):
+    """Where `prefix/name` points, or None if it does not exist."""
+    try:
+        return os.readlink(Path(prefix) / name)
+    except OSError:
+        return None
+
+
+def install_state(prefix):
+    """The installation's `state.json`, or an empty dict if missing or unreadable."""
+    try:
+        return json.loads((Path(prefix) / "state.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+def link_version(link):
+    """The version named by a link such as `versions/0.2.21-1c7fc09e3d79`."""
+    if not link:
+        return None
+    return Path(link).name.split("-", 1)[0]
+
+
+def failed_versions(state):
+    """The versions currently recorded under `failed` in `state.json`."""
+    return [entry.get("version") for entry in state.get("failed") or [] if isinstance(entry, dict)]
+
+
+def update_button_ref(seen, version):
+    """The click reference of an Update button for `version` in observed window text, if shown."""
+    for target in (f"Update to {version}", "Update to "):
+        for reference, text in seen.items():
+            if target in text:
+                return reference
+    return None
+
+
+def window_update_error(seen):
+    """Any false update-failure text visible in observed window text, or None."""
+    match = UPDATE_ERROR.search("\n".join(seen.values()))
+    return match[0] if match else None
+
+
+class LinkWatch(threading.Thread):
+    """Notes every distinct target that `prefix/name` points to while it runs."""
+
+    def __init__(self, prefix, name):
+        super().__init__(daemon=True)
+        self.prefix, self.name = Path(prefix), name
+        self.stopped = threading.Event()
+        self._lock = threading.Lock()
+        self.seen = []
+
+    def sample(self):
+        target = install_link(self.prefix, self.name)
+        with self._lock:
+            if not self.seen or self.seen[-1] != target:
+                self.seen.append(target)
+
+    def run(self):
+        while not self.stopped.is_set():
+            self.sample()
+            self.stopped.wait(0.02)
+
+    def stop(self):
+        self.stopped.set()
+        if self.is_alive():
+            self.join(timeout=5.0)
+        self.sample()
 
 
 def turns_in_hand(events, tokens, at=None):
@@ -960,16 +1039,27 @@ class Proof(torture.TortureRun):
             del result["CAGENTS_DAEMON_SUPERVISOR"]
         return result
 
+    def leg_hold_extra(self, kill_index):
+        """Extra seconds a held turn needs on legs that prepare before switching."""
+        return 0
+
+    def leg_patience(self, leg):
+        """How long a switch may take before timing out."""
+        return self.patience
+
     def hold_turns(self, kill_index):
         """Give every chat a turn that is still going when the service changes."""
+        extra = self.leg_hold_extra(kill_index)
+        self.last_hold_extra = extra
+        hold = self.options.hold + extra
         # Each step starts a program, so many chats take few and long ones.
-        steps = max(2, self.options.hold // 4)
-        longest = self.options.hold / steps
+        steps = max(2, hold // 4)
+        longest = hold / steps
         targets = [name for name in sorted(self.chats) if name not in self.pending_approvals and name not in self.idle]
         self.to_work = len(targets) + len(self.others.chats)
         self.others.hold(kill_index, steps, longest)
         # Of different lengths, so that some end while no service is there to see it.
-        shortest = (self.options.hold + self.installer_hold) / 2 / steps
+        shortest = (hold + self.installer_hold + extra) / 2 / steps
         self.held = self.send_all("hold", {
             name: f"steps={steps} sleep={round(self.rng.uniform(shortest, longest), 2)}" for name in targets
         }, kill_index)
@@ -1045,7 +1135,8 @@ class Proof(torture.TortureRun):
     def verify_modes(self, kill_index):
         """Each of them is still in it, as its provider sees it. Returns how many are."""
         tokens = self.send_all("still", {name: "steps=1 sleep=0.1" for name in self.modes}, kill_index)
-        found = self.started_in(tokens, self.options.hold + 60.0)
+        patience = self.options.hold + getattr(self, "last_hold_extra", 0) + 60.0
+        found = self.started_in(tokens, patience)
         for name in self.modes:
             if name not in tokens:
                 self.record_failure("mode_unchecked", "chats", f"{name}, {'idle' if name in self.idle else 'at work'} "
@@ -1053,7 +1144,7 @@ class Proof(torture.TortureRun):
             elif name not in found:
                 self.record_failure("prompt_stuck", "chats", f"{name}, {'idle' if name in self.idle else 'at work'} "
                                     f"during the switch and changed to {self.modes[name]}: "
-                                    f"its next prompt wasn't done after {self.options.hold + 60} s",
+                                    f"its next prompt wasn't done after {patience} s",
                                     kill_index=kill_index)
             elif found[name] != self.modes[name]:
                 self.record_failure(
@@ -1096,7 +1187,18 @@ class Proof(torture.TortureRun):
 
     def allow_runs(self):
         """Every chat has a turn at once, which is more than the default limit."""
-        runs = min((self.options.chats + len(self.others.chats)) * 2 + 16, 256)
+        profile = getattr(self.options, "profile", "full")
+        chats = (
+            self.options.chats
+            if self.options.chats is not None
+            else torture.PROFILES[profile]["chats"]
+        )
+        other_chats = max(
+            len(self.others.chats),
+            len(getattr(self.options, "providers", ()) or ())
+            * (getattr(self.options, "other_chats", 0) or 0),
+        )
+        runs = min((chats + other_chats) * 2 + 16, 256)
         if torture.is_darwin():
             folder = self.home / "Library/Application Support" / f"dev.cagents.{self.runtime_subdir.name}"
         else:
@@ -1357,7 +1459,8 @@ class Proof(torture.TortureRun):
     def switched(self, leg, target, watch, pressed, old, installer=None):
         look = asked = pressed
         under_way = self.asks_itself
-        while time.monotonic() < pressed + self.patience:
+        patience = self.leg_patience(leg)
+        while time.monotonic() < pressed + patience:
             if served := watch.serving(but=old):
                 return served[0], served[1]["pid"]
             if time.monotonic() > look:
@@ -1379,7 +1482,7 @@ class Proof(torture.TortureRun):
                 if self.gave_up() and not installer:
                     raise RuntimeError("the old service goes on, and the command that asked for the switch has failed")
             time.sleep(0.005)
-        raise RuntimeError(f"no other service within {self.patience} s; the last answer was {watch.answers[-1:]}")
+        raise RuntimeError(f"no other service within {patience} s; the last answer was {watch.answers[-1:]}")
 
     def gave_up(self):
         """Whether what asked for the switch has ended without it."""
@@ -1478,7 +1581,8 @@ class Proof(torture.TortureRun):
         if self.legs and "ended_at" in self.legs[-1]:
             leg = self.legs[-1]
             leg["modes_kept"] = f"{self.verify_modes(leg['leg'])}/{len(self.modes)}"
-            leg["other_chats"] = self.others.verify(leg["leg"], leg["ended_at"], self.options.hold + 60.0)
+            patience = self.options.hold + getattr(self, "last_hold_extra", 0) + 60.0
+            leg["other_chats"] = self.others.verify(leg["leg"], leg["ended_at"], patience)
 
     def verify_results(self):
         runs = {token: prompt["run_id"] for token, prompt in self.accepted_prompts.items() if prompt.get("run_id")}
@@ -1517,7 +1621,8 @@ class Proof(torture.TortureRun):
 
     def verify_saved_text(self):
         """A service that is asked to make way writes out what its terminals showed. Only a killed one can't."""
-        if self.options.strikes or self.options.way == "kill" and not self.options.install:
+        if (self.options.strikes or getattr(self.options, "broken_current", False)
+                or self.options.way == "kill" and not self.options.install):
             return
         for name, saved in self.transcript_metrics.items():
             end = (saved["printed"] or 0) + 1
@@ -1578,8 +1683,10 @@ class InstalledProof(Proof):
         self.feeds = [Path(options.feed).resolve(), *(Path(feed).resolve() for feed in extra_feeds)]
         feed_versions = [new, *(feed_version(feed) for feed in self.feeds[1:])]
         root = torture.make_private_root("i" if torture.is_darwin() else "ti")
-        self.tree = platform_install_prefix(root) / "versions"
+        self.prefix = platform_install_prefix(root)
+        self.tree = self.prefix / "versions"
         self.command = Path(root) / "home/.local/bin/cagents"
+        self.starter_cli = Path(root) / "bin/cagents-via-start"
         self.install_log = Path(root) / "logs/proof.log"
         self.active_feed = Path(root) / "active-feed" if len(self.feeds) > 1 else self.feeds[0]
         options = argparse.Namespace(**{**vars(options), "root": root})
@@ -1598,16 +1705,31 @@ class InstalledProof(Proof):
         options.route = f"{old},{old}"
         super().__init__(options)
         back_target = feed_versions[-2] if len(feed_versions) >= 2 else old
-        self.route = [old, *feed_versions, *([back_target] if options.back else [])]
+        if getattr(options, "back_in_trial", False):
+            self.route = [old, new, old, new]
+        elif getattr(options, "broken_current", False):
+            self.route = [old, new, old, feed_versions[-1]]
+        else:
+            self.route = [old, *feed_versions, *([back_target] if options.back else [])]
         options.kills = len(self.route) - 1
         for version in feed_versions:
             self.versions[version] = self.tree / version / "bin"
         self.gone_from = set()  # the versions that were updated or gone back from
         self.pressing = None
+        self.extra_presses = []
+        self.extra_presses_lock = threading.Lock()
         self.next_ready_ms = {}  # version -> how long the service took to have it ready once it was asked
         self.has_desktop = False
         self.windows = None
         self.shown = None  # what the window shows, while a switch is watched
+        self.shown_titles = None
+        self.second_window_opened = False
+        self.use_starter = False
+        self.current_watch = None
+        self.initial_current = None
+        self.initial_previous = None
+        self.broken_name = None
+        self.broken_previous = None
 
     def rehearse_in(self, root, *arguments, timeout=300.0):
         result = subprocess.run([str(REHEARSE), "--root", str(root), *map(str, arguments)],
@@ -1660,7 +1782,35 @@ class InstalledProof(Proof):
 
     def run_on(self, version):
         super().run_on(version)
-        self.cli_bin = self.command  # what everybody calls, whichever version it is
+        self.cli_bin = self.starter_cli if getattr(self, "use_starter", False) else self.command
+
+    def is_back_leg(self, kill_index):
+        options = getattr(self, "options", None)
+        if getattr(options, "back_in_trial", False):
+            return kill_index == 2
+        return bool(getattr(options, "back", False)) and kill_index == len(self.route) - 1
+
+    def is_reprepare_leg(self, kill_index):
+        options = getattr(self, "options", None)
+        if getattr(options, "back_in_trial", False):
+            return kill_index == 3
+        if getattr(options, "broken_current", False):
+            return kill_index == 3 and self.route[3] == self.route[1]
+        return False
+
+    def is_broken_fallback_leg(self, kill_index):
+        return bool(getattr(getattr(self, "options", None), "broken_current", False)) and kill_index == 2
+
+    def leg_hold_extra(self, kill_index):
+        if not self.is_reprepare_leg(kill_index):
+            return 0
+        target = self.route[kill_index]
+        return max(20, math.ceil(self.next_ready_ms.get(target, 10000) / 1000.0) + 12)
+
+    def leg_patience(self, leg):
+        if self.is_reprepare_leg(leg["leg"]):
+            return max(self.patience, 240.0)
+        return self.patience
 
     def seed_workload(self):
         if self.options.windows:
@@ -1712,6 +1862,11 @@ class InstalledProof(Proof):
         target = self.route[kill_index]
         leg = {"leg": kill_index, "from": self.version, "to": target, "way": "install"}
         self.legs.append(leg)
+        if self.is_broken_fallback_leg(kill_index):
+            leg["way"] = "fallback"
+            return self.broken_current_fallback(leg, target, pinned_pid, pinned_fd)
+        if getattr(self.options, "back_in_trial", False) and kill_index == 2:
+            self.check_trial_before_back(leg)
         if "prepare" in self.asks():
             leg["way"] = "by itself"
             if target in self.next_ready_ms:
@@ -1726,12 +1881,95 @@ class InstalledProof(Proof):
         self.watch_windows(leg)
         return self.through_its_updater(leg, target, pinned_pid, pinned_fd)
 
+    def check_trial_before_back(self, leg):
+        """Before `--back` in the first minute, assert `current` has not moved and `previous` is untouched."""
+        elapsed = time.monotonic() - self.serving_since if self.serving_since is not None else TRIAL_SECONDS
+        leg["trial_elapsed_ms"] = round(elapsed * 1000.0)
+        current = install_link(self.prefix, "current")
+        previous = install_link(self.prefix, "previous")
+        if elapsed >= TRIAL_SECONDS or current != self.initial_current:
+            self.record_failure("trial_expired_before_back", "harness",
+                                f"current is {current!r} {elapsed:.1f} s after serving, expected "
+                                f"{self.initial_current!r} within {TRIAL_SECONDS:.0f} s", kill_index=leg["leg"])
+        if previous != self.initial_previous:
+            self.record_failure("previous_changed_during_trial", "switch",
+                                f"previous changed to {previous!r}, expected {self.initial_previous!r}",
+                                kill_index=leg["leg"])
+
+    def broken_current_fallback(self, leg, target, pinned_pid, pinned_fd):
+        """Stop the running version, break `current`, and start via `PREFIX/start` so `previous` serves."""
+        started = self.stop_keeper()
+        killed = torture.kill_pidfd(pinned_pid, pinned_fd)
+        self.stop_keeper()
+        ended = started or killed
+        broken_bin = self.prefix / "versions" / self.broken_name / "bin"
+        mode_before = broken_bin.stat().st_mode & 0o777
+        if not (mode_before & 0o200):
+            broken_bin.chmod(mode_before | 0o200)
+        try:
+            # Unlink first so any hard links to `previous` stay intact.
+            for program, content in (("cagents", b""), ("cagentsd", b"#!/bin/sh\nexit 126\n")):
+                path = broken_bin / program
+                path.unlink()
+                path.write_bytes(content)
+                path.chmod(0o755)
+        finally:
+            if not (mode_before & 0o200):
+                broken_bin.chmod(mode_before)
+        self.starter_cli.write_text(
+            f"#!/bin/sh\nexec {shlex.quote(str(self.prefix / 'start'))} cagents \"$@\"\n",
+            encoding="utf-8",
+        )
+        self.starter_cli.chmod(0o755)
+        result = subprocess.run(
+            [str(self.prefix / "start"), "cagents", "daemon", "start"],
+            env=self.env(),
+            cwd=self.project,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=START_SECONDS,
+        )
+        leg["starter"] = {"rc": result.returncode, "out": result.stdout.strip()[-400:],
+                          "err": result.stderr.strip()[-400:]}
+        if result.returncode != 0:
+            raise RuntimeError(f"PREFIX/start cagents daemon start failed (rc={result.returncode}): "
+                               f"{result.stderr.strip() or result.stdout.strip()}")
+        deadline = time.monotonic() + START_SECONDS
+        while True:
+            try:
+                hello = (ask(self.socket_path, {"ask": "hello"}, timeout=2.0).get("hello") or {})
+                if hello.get("serving"):
+                    served = time.monotonic()
+                    break
+            except (OSError, ValueError):
+                pass
+            if time.monotonic() > deadline:
+                raise RuntimeError(f"fallback service was not serving within {START_SECONDS:.0f} s")
+            time.sleep(0.05)
+        self.use_starter = True
+        self.run_on(target)
+        checked, pidfd = torture.verify_owned_daemon(self.root, self.runtime_subdir, self.daemon_bin)
+        torture.close_process_pin(pidfd)
+        current_now = install_link(self.prefix, "current")
+        if current_now != f"versions/{self.broken_name}":
+            self.record_failure("current_changed_early", "switch",
+                                f"current is {current_now!r} immediately after fallback start, expected "
+                                f"versions/{self.broken_name!r}", kill_index=leg["leg"])
+        leg["broken_tree"] = self.broken_name
+        leg["ended_on"] = self.version
+        self.serving_since = served
+        self.type_across(leg["leg"], "after")
+        self.service_ended(leg, ended)
+        return ended, served, checked
+
     def watch_windows(self, leg):
         if self.has_desktop:
             self.picture(f"before-{leg['leg']}", leg["leg"])
             self.windows = Windows(self.root)
             if titles := self.windows.now():
-                self.shown = titles[0]
+                self.shown_titles = list(titles)
+                self.shown = next((title for title in titles if title != "cagents"), titles[0])
                 self.windows.start()
                 self.chat_back = ChatBack(self.windows, lambda: not chat_trouble(self.seen(), over=True))
                 self.chat_back.start()
@@ -1748,30 +1986,100 @@ class InstalledProof(Proof):
 
     def verify_post_restart(self, kill_index, old_pid, new_pid):
         super().verify_post_restart(kill_index, old_pid, new_pid)
-        if self.shown is None:
-            return
-        shown, self.shown = self.shown, None
-        began = time.monotonic()
-        # A window that is busy looks again after up to 15 s, and what it replaces may end 10 s later.
-        if not comes_true(lambda: self.window_versions() == [self.version], 30.0):
-            self.record_failure("window_stayed", "windows", f"the service is {self.version}, the window runs "
-                                f"{self.window_versions()}", kill_index=kill_index)
-        time.sleep(3.0)
-        self.picture(f"after-{kill_index}", kill_index)
-        self.windows.stopped.set()
-        self.windows.join(timeout=5.0)
-        leg = self.legs[-1]
-        if self.windows.error or self.windows.is_alive():
-            self.record_failure("windows_unwatched", "harness", f"nobody saw them to the end: {self.windows.error!r}",
+        shown = self.shown
+        if shown is not None:
+            shown_titles = getattr(self, "shown_titles", None) or [shown]
+            self.shown = None
+            self.shown_titles = None
+            began = time.monotonic()
+            expected_versions = [self.version] * len(shown_titles)
+            # A window that is busy looks again after up to 15 s, and what it replaces may end 10 s later.
+            if not comes_true(lambda: self.window_versions() == expected_versions, 30.0):
+                self.record_failure("window_stayed", "windows", f"the service is {self.version}, the window runs "
+                                    f"{self.window_versions()}", kill_index=kill_index)
+            time.sleep(3.0)
+            if getattr(self, "second_window_opened", False):
+                self.focus_chat_window(kill_index, shown=shown)
+            self.picture(f"after-{kill_index}", kill_index)
+            self.windows.stopped.set()
+            self.windows.join(timeout=5.0)
+            leg = self.legs[-1]
+            if self.windows.error or self.windows.is_alive():
+                self.record_failure("windows_unwatched", "harness", f"nobody saw them to the end: {self.windows.error!r}",
+                                    kill_index=kill_index)
+            leg["without_window_ms"] = self.windows.longest_without_ms()
+            leg["without_its_pane_ms"] = self.windows.longest_without_ms(shown)
+            shows = self.windows.now()
+            if len(shows) != len(shown_titles) or not all(
+                same_title(before, after) for before, after in zip(shown_titles, shows)
+            ):
+                self.record_failure("window_differs", "windows", f"showed {shown_titles!r}, now {shows}",
+                                    kill_index=kill_index)
+            self.wait_for_chat(kill_index)
+            self.verify_chat_in_window(kill_index)
+            if getattr(self, "second_window_opened", False):
+                self.check_windows_for_update_errors(kill_index, shown=shown)
+            leg["looked_at_windows_ms"] = (time.monotonic() - began) * 1000.0
+        if getattr(getattr(self, "options", None), "double_press", False) and not self.is_back_leg(kill_index):
+            self.double_press_in_trial(kill_index, shown=shown if self.has_desktop else None)
+
+    def focus_window_id(self, window_id):
+        """Focus a niri window explicitly by ID rather than positional column order."""
+        with self.at_desktop:
+            self.rehearse("wm", "action", "focus-window", "--id", str(window_id))
+
+    def window_id_matching(self, title):
+        """The niri ID of a currently open window whose title matches `title`, or None."""
+        for window_id, current in self.windows.list_windows():
+            if same_title(title, current):
+                return window_id
+        return None
+
+    def focus_chat_window(self, kill_index, shown=None):
+        """Focus the window displaying the chat by its niri ID."""
+        try:
+            target = shown or self.shown
+            window_id = self.window_id_matching(target) if target else None
+            if window_id is None:
+                windows = self.windows.list_windows()
+                window_id = next((wid for wid, title in windows if title != "cagents"),
+                                 windows[0][0] if windows else None)
+            if window_id is not None:
+                self.focus_window_id(window_id)
+        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
+            self.record_failure("window_unread", "harness", f"could not focus chat window: {error}",
                                 kill_index=kill_index)
-        leg["without_window_ms"] = self.windows.longest_without_ms()
-        leg["without_its_pane_ms"] = self.windows.longest_without_ms(shown)
-        shows = self.windows.now()
-        if len(shows) != 1 or not same_title(shown, shows[0]):
-            self.record_failure("window_differs", "windows", f"showed {shown!r}, now {shows}", kill_index=kill_index)
-        self.wait_for_chat(kill_index)
-        self.verify_chat_in_window(kill_index)
-        leg["looked_at_windows_ms"] = (time.monotonic() - began) * 1000.0
+
+    def check_windows_for_update_errors(self, kill_index, shown=None):
+        """Check every open window by ID for any false update failure notices, leaving the chat window focused."""
+        try:
+            for window_id, _ in self.windows.list_windows():
+                self.focus_window_id(window_id)
+                time.sleep(0.3)
+                if error := window_update_error(self.seen()):
+                    self.record_failure("false_update_error", "windows",
+                                        f"window {window_id} showed false update error {error!r}",
+                                        kill_index=kill_index)
+            self.focus_chat_window(kill_index, shown=shown)
+        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
+            self.record_failure("window_unread", "harness", str(error), kill_index=kill_index)
+
+    def double_press_in_trial(self, kill_index, shown=None):
+        """Press update again during the 60 s trial minute (named and unnamed) and verify smooth convergence."""
+        began = time.monotonic()
+        leg = self.legs[-1]
+        elapsed = began - self.serving_since if self.serving_since is not None else TRIAL_SECONDS
+        leg["trial_press_elapsed_ms"] = round(elapsed * 1000.0)
+        if elapsed >= TRIAL_SECONDS:
+            self.record_failure("trial_expired_before_second_press", "harness",
+                                f"in-trial second press ran {elapsed:.1f} s after serving, past {TRIAL_SECONDS:.0f} s",
+                                kill_index=kill_index)
+        target = self.version
+        for label, command in (("cli_in_trial_named", ("update", target)), ("cli_in_trial_unnamed", ("update",))):
+            self.run_extra_press(leg, label, command, 0.0)
+        if getattr(self, "second_window_opened", False):
+            self.check_windows_for_update_errors(kill_index, shown=shown)
+        leg["looked_at_windows_ms"] = leg.get("looked_at_windows_ms", 0.0) + (time.monotonic() - began) * 1000.0
 
     def wait_for_chat(self, kill_index):
         """The chat waits for its provider, up to 55 s. One that comes after the picture gets one of its own."""
@@ -1812,7 +2120,37 @@ class InstalledProof(Proof):
         if not comes_true(lambda: not self.window_versions(watchers=True), 15.0):
             self.record_failure("watcher_stayed", "windows", "what watches a new window for its first 10 s goes on: "
                                 f"{self.window_versions(watchers=True)}")
-        self.look_at_second_window()
+        if not getattr(self, "second_window_opened", False):
+            self.look_at_second_window()
+
+    def verify_version(self):
+        super().verify_version()
+        options = getattr(self, "options", None)
+        if not (getattr(options, "back_in_trial", False) or getattr(options, "broken_current", False)
+                or getattr(options, "double_press", False)):
+            return
+        check_previous = getattr(options, "back_in_trial", False) or getattr(options, "broken_current", False)
+
+        def settled():
+            cur_ok = link_version(install_link(self.prefix, "current")) == self.version
+            failed_ok = self.version not in failed_versions(install_state(self.prefix))
+            prev_ok = (not check_previous) or link_version(install_link(self.prefix, "previous")) == self.route[0]
+            return cur_ok and failed_ok and prev_ok
+
+        comes_true(settled, 25.0)
+        current = install_link(self.prefix, "current")
+        if link_version(current) != self.version:
+            self.record_failure("current_not_updated", "switch",
+                                f"current is {current!r} after trial, expected version {self.version}")
+        state = install_state(self.prefix)
+        if self.version in failed_versions(state):
+            self.record_failure("version_still_failed", "switch",
+                                f"{self.version} is still listed in state.failed: {state.get('failed')}")
+        if check_previous:
+            previous = install_link(self.prefix, "previous")
+            if link_version(previous) != self.route[0]:
+                self.record_failure("previous_not_set", "switch",
+                                    f"previous is {previous!r} after final update, expected {self.route[0]}")
 
     def look_at_second_window(self):
         """Open another one last of all, only for its picture: whoever reads the report judges it."""
@@ -1825,12 +2163,115 @@ class InstalledProof(Proof):
 
     def get_ready(self, kill_index):
         """The next version is there before the turns begin, which are over sooner than a download."""
+        options = getattr(self, "options", None)
+        if getattr(options, "back_in_trial", False):
+            target = self.route[kill_index]
+            if kill_index == 1:
+                self.initial_current = install_link(self.prefix, "current")
+                self.initial_previous = install_link(self.prefix, "previous")
+                self.wait_until_ready(target)
+                self.current_watch = LinkWatch(self.prefix, "current")
+                self.current_watch.start()
+            elif kill_index == 3:
+                nxt = install_link(self.prefix, "next")
+                if link_version(nxt) == target:
+                    self.record_failure("refused_version_offered", "switch",
+                                        f"next still points to refused {nxt!r} before explicit re-update",
+                                        kill_index=kill_index)
+            return
+        if getattr(options, "broken_current", False):
+            target = self.route[kill_index]
+            if kill_index == 1:
+                self.wait_until_ready(target)
+            elif kill_index == 2:
+                self.wait_for_current_kept(self.route[1], self.route[0], kill_index)
+            elif kill_index == 3:
+                self.wait_for_broken_current_recovery(self.route[1], kill_index)
+                self.use_starter = False
+                self.cli_bin = self.command
+                if len(self.feeds) > 1:
+                    point_feed(self.active_feed, self.feeds[-1])
+                    self.rehearse("feed", self.active_feed)
+                    self.wait_until_ready(target)
+                else:
+                    nxt = install_link(self.prefix, "next")
+                    if link_version(nxt) == target:
+                        self.record_failure("refused_version_offered", "switch",
+                                            f"next still points to refused broken {nxt!r} before explicit update",
+                                            kill_index=kill_index)
+            return
         if len(self.feeds) > 1 and 1 < kill_index <= len(self.feeds):
             point_feed(self.active_feed, self.feeds[kill_index - 1])
             self.rehearse("feed", self.active_feed)
         target = self.route[kill_index]
         if target not in self.gone_from and "prepare" in self.asks():
             self.wait_until_ready(target)
+        if getattr(options, "double_press", False) and self.has_desktop and not self.second_window_opened:
+            self.open_second_window_for_double_press()
+
+    def open_second_window_for_double_press(self):
+        """Open a second window while an update is ready so presses can race across both windows."""
+        before = [wid for wid, _ in self.windows.list_windows()]
+        self.rehearse("launch", "second")
+        self.windows.wait_for(lambda titles: len(titles) == 2, "second window", 30.0)
+        time.sleep(2.0)
+        if before:
+            self.focus_window_id(before[0])
+            time.sleep(0.5)
+        self.second_window_opened = True
+
+    def wait_for_current_kept(self, expected_current, expected_previous, kill_index):
+        """Wait for the first update's trial minute to move `current` and `previous`."""
+        wait = max(TRIAL_SECONDS + 30.0, (self.serving_since or time.monotonic()) + TRIAL_SECONDS + 30.0 - time.monotonic())
+        ok = comes_true(
+            lambda: link_version(install_link(self.prefix, "current")) == expected_current
+            and link_version(install_link(self.prefix, "previous")) == expected_previous,
+            wait,
+        )
+        if not ok:
+            raise RuntimeError(
+                f"current did not move to {expected_current} with previous={expected_previous} within {wait:.0f} s "
+                f"(current={install_link(self.prefix, 'current')!r}, previous={install_link(self.prefix, 'previous')!r})"
+            )
+        starter = self.prefix / "start"
+        if not os.access(starter, os.X_OK):
+            raise RuntimeError(f"missing executable starter script {starter}")
+        self.broken_name = Path(install_link(self.prefix, "current")).name
+        self.broken_previous = install_link(self.prefix, "previous")
+
+    def wait_for_broken_current_recovery(self, broken_version, kill_index):
+        """Wait for `previous` to serve its healthy minute, move `current` back, and refuse the broken version."""
+        wait = max(TRIAL_SECONDS + 30.0, (self.serving_since or time.monotonic()) + TRIAL_SECONDS + 30.0 - time.monotonic())
+
+        def recovered():
+            cur = install_link(self.prefix, "current")
+            prev = install_link(self.prefix, "previous")
+            failed = install_state(self.prefix).get("failed") or []
+            refused = any(isinstance(e, dict) and e.get("tree") == self.broken_name
+                          and e.get("version") == broken_version for e in failed)
+            return cur == self.broken_previous and prev is None and refused
+
+        comes_true(recovered, wait)
+        cur = install_link(self.prefix, "current")
+        prev = install_link(self.prefix, "previous")
+        failed = install_state(self.prefix).get("failed") or []
+        leg = self.legs[-1]
+        leg["recovered_current"] = cur
+        leg["recovered_previous"] = prev
+        leg["state_failed"] = failed_versions({"failed": failed})
+        if cur != self.broken_previous:
+            self.record_failure("broken_current_not_replaced", "switch",
+                                f"current is {cur!r} after fallback minute, expected {self.broken_previous!r}",
+                                kill_index=kill_index - 1)
+        if prev is not None:
+            self.record_failure("previous_not_cleared", "switch",
+                                f"previous is {prev!r} after fallback minute, expected None",
+                                kill_index=kill_index - 1)
+        if not any(isinstance(e, dict) and e.get("tree") == self.broken_name
+                   and e.get("version") == broken_version for e in failed):
+            self.record_failure("broken_current_not_refused", "switch",
+                                f"broken tree {self.broken_name!r} not in state.failed: {failed}",
+                                kill_index=kill_index - 1)
 
     def asks(self):
         """What any version may ask of the running service. Up to 0.2.19 it hangs up instead of answering."""
@@ -1862,13 +2303,25 @@ class InstalledProof(Proof):
 
     def press(self, target):
         """What the button does, from a terminal. It ends once the new version serves."""
-        command = ("update", "--back") if target in self.gone_from else ("update",)
+        leg = self.legs[-1]
+        if self.is_back_leg(leg["leg"]):
+            command = ("update", "--back")
+        elif self.is_reprepare_leg(leg["leg"]):
+            command = ("update", target)
+        else:
+            command = ("update",)
         self.gone_from.add(self.version)
-        pressed, leg = time.monotonic(), self.legs[-1]
+        double_press = getattr(self.options, "double_press", False) and not self.is_back_leg(leg["leg"])
+        window_led = double_press and self.has_desktop
+        timeout = 300.0 if self.is_reprepare_leg(leg["leg"]) else 120.0
+        window_info = self.prepare_window_double_press(target) if window_led else None
+        pressed = time.monotonic()
 
-        def run():
+        def run(delay=0.0):
+            if delay > 0:
+                time.sleep(delay)
             try:
-                rc, out, _, err = self.cli(*command, check=False, timeout=120.0)
+                rc, out, _, err = self.cli(*command, check=False, timeout=timeout)
             except (RuntimeError, subprocess.TimeoutExpired) as error:
                 rc, out, err = None, None, str(error)
             leg["said"] = {"ms": round((time.monotonic() - pressed) * 1000.0), "rc": rc,
@@ -1876,9 +2329,96 @@ class InstalledProof(Proof):
             if rc != 0:
                 self.record_failure("update_failed", "switch", err.strip()[-600:], kill_index=leg["leg"])
 
-        self.pressing = threading.Thread(target=run, daemon=True)
-        self.pressing.start()
+        if window_info and window_info[0]:
+            self.start_window_double_press(leg, target, *window_info)
+            # Let the main window's click initiate the switch while CLI presses race it.
+            self.pressing = threading.Thread(target=run, args=(0.08,), daemon=True)
+            self.pressing.start()
+            self.start_extra_press(leg, "cli_while_switching_named", ("update", target), 0.20)
+        else:
+            self.pressing = threading.Thread(target=run, daemon=True)
+            self.pressing.start()
+            if double_press:
+                self.start_extra_press(leg, "cli_while_switching_unnamed", ("update",), 0.05)
+                self.start_extra_press(leg, "cli_while_switching_named", ("update", target), 0.20)
+                if window_led:
+                    leg["window_presses"] = [{"window": "main_window", "clicked": None}]
         return pressed, 1
+
+    def prepare_window_double_press(self, target):
+        """Identify main/second window IDs and locate the main window's Update button before pressing."""
+        try:
+            windows = self.windows.list_windows()
+            main_id = self.window_id_matching(self.shown) if self.shown else None
+            if main_id is None and windows:
+                main_id = next((wid for wid, title in windows if title != "cagents"), windows[0][0])
+            second_id = next((wid for wid, _ in windows if wid != main_id), None)
+            if main_id is not None:
+                self.focus_window_id(main_id)
+            ref = None
+            deadline = time.monotonic() + 5.0
+            while ref is None and time.monotonic() < deadline:
+                ref = update_button_ref(self.seen(), target)
+                if ref is None:
+                    time.sleep(0.25)
+            return ref, main_id, second_id
+        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+            return None, None, None
+
+    def run_extra_press(self, leg, label, command, delay):
+        if delay > 0:
+            time.sleep(delay)
+        started = time.monotonic()
+        try:
+            rc, out, _, err = self.cli(*command, check=False, timeout=180.0)
+        except (RuntimeError, subprocess.TimeoutExpired) as error:
+            rc, out, err = None, None, str(error)
+        entry = {"label": label, "command": list(command), "delay_ms": round(delay * 1000),
+                 "ms": round((time.monotonic() - started) * 1000.0), "rc": rc,
+                 "out": out, "err": err.strip()[-400:]}
+        with self.extra_presses_lock:
+            leg.setdefault("extra_presses", []).append(entry)
+        if rc != 0:
+            self.record_failure("double_press_failed", "switch",
+                                f"{label} ({' '.join(command)}): rc={rc} {err.strip()[-400:]}",
+                                kill_index=leg["leg"])
+
+    def start_extra_press(self, leg, label, command, delay):
+        thread = threading.Thread(target=self.run_extra_press, args=(leg, label, command, delay), daemon=True)
+        thread.start()
+        self.extra_presses.append(thread)
+
+    def start_window_double_press(self, leg, target, main_ref, main_id, second_id):
+        """Double-click Update on the main window, then focus the second window by ID and press Update there too."""
+        def click_windows():
+            attempts = []
+            try:
+                for click_index in (1, 2):
+                    with self.at_desktop:
+                        self.rehearse("drive", "click", "--stale-ok", main_ref)
+                    attempts.append({"window": "main_window", "click": click_index, "clicked": main_ref})
+                if second_id is not None:
+                    self.focus_window_id(second_id)
+                    time.sleep(0.05)
+                    second_ref = update_button_ref(self.seen(), target)
+                    if second_ref:
+                        with self.at_desktop:
+                            self.rehearse("drive", "click", "--stale-ok", second_ref)
+                    attempts.append({"window": "second_window", "id": second_id, "clicked": second_ref})
+            except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
+                attempts.append({"error": str(error)[:200]})
+            finally:
+                if main_id is not None:
+                    try:
+                        self.focus_window_id(main_id)
+                    except (OSError, RuntimeError, subprocess.SubprocessError):
+                        pass
+            with self.extra_presses_lock:
+                leg["window_presses"] = attempts
+
+        thread = threading.Thread(target=click_windows, daemon=True)
+        thread.start()
+        self.extra_presses.append(thread)
 
     def gave_up(self):
         return bool(self.legs[-1].get("said", {}).get("rc"))
@@ -1887,6 +2427,37 @@ class InstalledProof(Proof):
         if self.pressing:
             self.pressing.join()  # its command has a time limit
             self.pressing = None
+        for thread in self.extra_presses:
+            thread.join(timeout=200.0)
+        self.extra_presses.clear()
+        if getattr(self.options, "back_in_trial", False) and leg["leg"] == 2:
+            self.verify_back_in_trial(leg)
+
+    def verify_back_in_trial(self, leg):
+        """After `--back` in the first minute, assert `current` never moved, `previous` is untouched, and `state.failed` names the left version."""
+        if self.current_watch:
+            self.current_watch.stop()
+            seen = list(self.current_watch.seen)
+            self.current_watch = None
+        else:
+            seen = [install_link(self.prefix, "current")]
+        leg["current_seen"] = seen
+        if any(target != self.initial_current for target in seen):
+            self.record_failure("current_moved_during_trial", "switch",
+                                f"current changed to {seen}, expected only {self.initial_current!r}",
+                                kill_index=leg["leg"])
+        previous = install_link(self.prefix, "previous")
+        if previous != self.initial_previous:
+            self.record_failure("previous_changed_during_trial", "switch",
+                                f"previous is {previous!r}, expected {self.initial_previous!r}",
+                                kill_index=leg["leg"])
+        left = leg["from"]
+        comes_true(lambda: left in failed_versions(install_state(self.prefix)), 5.0)
+        failed = failed_versions(install_state(self.prefix))
+        leg["state_failed"] = failed
+        if left not in failed:
+            self.record_failure("failed_not_recorded", "switch",
+                                f"state.failed has {failed}, expected {left!r}", kill_index=leg["leg"])
 
     def through_its_updater(self, leg, target, pinned_pid, pinned_fd):
         """The way up to 0.2.19: a worker outside the service runs the new installer."""
@@ -1921,6 +2492,9 @@ class InstalledProof(Proof):
         return ended[0], served, checked
 
     def teardown(self):
+        if getattr(self, "current_watch", None):
+            self.current_watch.stop()
+            self.current_watch = None
         if self.windows:
             self.windows.stopped.set()
             if self.windows.is_alive():
@@ -2035,7 +2609,11 @@ class ComputerProof(InstalledProof):
         leg = self.legs[-1]["leg"]
         self.computers.meet()  # everybody is about to change
         if self is not self.computers.proofs[0]:
-            return self.computers.wait_for_press(leg), 0
+            pressed = self.computers.wait_for_press(leg)
+            if (getattr(self.options, "double_press", False) and not self.is_back_leg(leg)
+                    and self is self.computers.proofs[1]):
+                self.start_extra_press(self.legs[-1], "peer_while_switching", ("update",), 0.15)
+            return pressed, 0
         pressed, asked = super().press(target)
         self.computers.note_press(leg, pressed)
         return pressed, asked
@@ -2054,6 +2632,15 @@ def build_parser():
     parser.add_argument("--then-feed", action="append", default=[], metavar="DIR",
                         help="after updating from --feed, switch the feed here and update again (repeat; --install)")
     parser.add_argument("--back", action="store_true", help="then go back to it (--install)")
+    parser.add_argument("--back-in-trial", action="store_true",
+                        help="go back within the 60 s trial minute, verify current/previous/state.failed, then update "
+                             "explicitly to the version again (--install)")
+    parser.add_argument("--broken-current", action="store_true",
+                        help="after the first update settles, break current, start via PREFIX/start so previous serves "
+                             "and replaces broken current after a healthy minute, then update forward again (--install)")
+    parser.add_argument("--double-press", action="store_true",
+                        help="press update again while switching and during the 60 s trial minute, from CLI, windows "
+                             "(--windows) or linked computers (--computers) (--install)")
     parser.add_argument("--computers", type=int, choices=(2, 3), metavar="N",
                         help="on this many linked computers, 2 or 3, by one press on the first (--install)")
     parser.add_argument("--windows", action="store_true", help="with a window open (--install)")
@@ -2113,8 +2700,8 @@ def main(argv=None):
         parser.error("--flushes are counted with --way update, and without --strikes")
     if options.flushes and (why := flushes.cant_trace()):
         parser.error(f"--flushes: {why}")
-    if options.steps and (options.way != "update" and not options.install or options.strikes):
-        parser.error("--steps goes with --way update or --install, and without --strikes")
+    if options.steps and (options.way != "update" and not options.install or options.strikes or options.broken_current):
+        parser.error("--steps goes with --way update or --install, without --strikes or --broken-current")
     if options.unasked and not options.strikes:
         parser.error("--unasked goes with --strikes")
     if options.installer is not None and not 0 < options.installer <= 60:  # a command waits two minutes at most
@@ -2131,8 +2718,16 @@ def main(argv=None):
         parser.error("--route needs --version")
     if options.install and options.root:
         parser.error("--install makes a root of its own")
-    if not options.install and (options.windows or options.back or options.computers or options.then_feed):
-        parser.error("--windows, --back, --then-feed and --computers need --install")
+    if not options.install and (options.windows or options.back or options.back_in_trial or options.broken_current
+                                or options.double_press or options.computers or options.then_feed):
+        parser.error("--windows, --back, --back-in-trial, --broken-current, --double-press, --then-feed and "
+                     "--computers need --install")
+    if sum(bool(flag) for flag in (options.back, options.back_in_trial, options.broken_current)) > 1:
+        parser.error("--back, --back-in-trial and --broken-current cannot be combined")
+    if options.back_in_trial and (options.then_feed or options.computers or options.double_press):
+        parser.error("--back-in-trial goes with a single computer and feed, without --double-press")
+    if options.broken_current and (options.computers or options.double_press or options.windows):
+        parser.error("--broken-current runs on one headless computer without --double-press")
     if options.windows and torture.is_darwin():
         parser.error("--windows requires Linux (KWin/niri headless desktop) and is unsupported on macOS")
     try:
@@ -2189,6 +2784,7 @@ def carry_out(proof):
         proof.run_kills()
         proof.settle_and_verify_end()
     except Exception as error:
+        traceback.print_exc(file=sys.stderr)
         proof.record_failure("harness_exception", "harness", repr(error))
         proof.give_up()
 

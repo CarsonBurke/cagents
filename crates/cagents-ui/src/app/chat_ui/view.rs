@@ -3941,7 +3941,11 @@ impl Cagents {
     /// way while the line above the composer says the account is out.
     pub(super) fn composer_accounts(&self, runtime: &Runtime) -> Option<ChatAccounts<'_>> {
         let launch = &runtime.session.launch;
-        let mut accounts = self.chat_accounts(launch.provider, &launch.recipe)?;
+        let model = runtime
+            .shown_model()
+            .id
+            .or_else(|| crate::chat::fresh::claude_option(&launch.recipe.arguments, "--model"));
+        let mut accounts = self.chat_accounts_for_model(launch.provider, &launch.recipe, model)?;
         if runtime.said_out_of_usage().is_some() {
             accounts.gauge = accounts.gauge.filter(|gauge| !gauge.out);
         }

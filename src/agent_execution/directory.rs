@@ -440,6 +440,15 @@ impl SessionAccount {
         crate::account::info::RemainingWindow::tightest(&self.remaining, self.verdict())
     }
 
+    /// The summary of this account under `focus`; see
+    /// [`RemainingWindow::summary`](crate::account::info::RemainingWindow::summary).
+    pub fn summary(
+        &self,
+        focus: crate::account::AllowanceFocus,
+    ) -> crate::account::UsageSummary<'_> {
+        crate::account::info::RemainingWindow::summary(&self.remaining, self.verdict(), focus)
+    }
+
     /// How the account stands now that some of its windows may have reset;
     /// see [`RemainingWindow::standing`](crate::account::info::RemainingWindow::standing).
     pub fn standing(&self) -> Option<crate::account::UsageStatus> {

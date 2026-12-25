@@ -134,6 +134,9 @@ const PATIENCE: Duration = Duration::from_secs(35);
 /// settings the conversation had.
 const READY: Duration = Duration::from_secs(20);
 const CONFIRM: Duration = Duration::from_secs(5);
+/// How long a stop waits in all until those who hold the permission mode of a
+/// chat let go of it. A restart leaves 5 s for the whole stop.
+const LET_GO: Duration = Duration::from_secs(1);
 const POLL: Duration = Duration::from_millis(50);
 /// How often the modes of the agents at work are read. One in a helper is asked
 /// for its whole snapshot, so not on each pass.
@@ -5549,16 +5552,23 @@ pub(in crate::host) fn narrowed_in_terminal(
     if provider != Provider::Claude {
         return None;
     }
-    let named = match claude_terminal_mode(&process.recovery, (process.pid, process.start)) {
+    let identity = (process.pid, process.start);
+    let known = launch.session_id.as_deref();
+    let named = match claude_terminal_mode(&process.recovery, identity, known) {
         LiveModeOutcome::NoFreshMode => return None,
         LiveModeOutcome::Mode(named) => Some(named),
         LiveModeOutcome::UnreadableNewer => None,
     };
     // Only this reading knows of a plan approved since, which ends planning.
-    // It confirms what the other one named, and never names a mode by itself.
-    let mode = named
-        .and_then(|named| {
-            super::transcript::last_mode(launch).filter(|mode| same_mode(provider, mode, &named))
+    // By itself it counts only where it names a mode that allows less than
+    // asking.
+    let asks = PermissionPreview::Known(Some("manual".to_owned()));
+    let mode = super::transcript::last_mode(launch)
+        .filter(|mode| {
+            named
+                .as_ref()
+                .is_some_and(|named| same_mode(provider, mode, named))
+                || allows_less(provider, mode, &asks)
         })
         .unwrap_or_else(|| "manual".to_owned());
     allows_less(provider, &mode, &starts_in(&launch.recipe, provider)).then_some(mode)
@@ -5722,12 +5732,50 @@ fn agent_mode_to_keep(
     }))
 }
 
+/// Waits, for at most `patience` in all, until nobody holds the mode of any of
+/// `chats`. A move isn't waited for: it goes by what is kept until it ends. The
+/// caller holds neither the host nor the registry.
+fn wait_for_modes(host: &SharedHost, chats: &[TerminalId], patience: Duration) {
+    let until = Instant::now() + patience;
+    for &chat in chats {
+        let moves = host.services().mailbox().is_some_and(|courier| {
+            let state = courier.continuations().state();
+            state.moving.as_ref().is_some_and(|m| m.carries(chat))
+        });
+        if !moves && let Some(place) = place(host, chat) {
+            let left = until.saturating_duration_since(Instant::now());
+            host.services().owed_modes().wait_for(&place.name, left);
+        }
+    }
+}
+
+/// Whether somebody may have held the mode of `chat` since there were that many
+/// [`releases`](owed_modes::OwedModes::releases). Who saves one that has arrived
+/// does, and a look notes nothing meanwhile.
+fn may_have_been_held(host: &SharedHost, chat: TerminalId, releases: u64) -> bool {
+    let modes = host.services().owed_modes();
+    place(host, chat).is_some_and(|place| modes.may_have_been_held(&place.name, releases))
+}
+
+/// As a [`last_look`] at each of `chats` before the daemon ends. Nothing looks
+/// after that, so it looks again where somebody held the mode.
+pub(in crate::host) fn last_looks_at_exit(host: &SharedHost, chats: &[TerminalId]) {
+    let looked = chats.iter().copied();
+    let held: Vec<_> = looked.filter(|&chat| last_look(host, chat)).collect();
+    wait_for_modes(host, &held, LET_GO);
+    for chat in held {
+        last_look(host, chat);
+    }
+}
+
 /// The process of `chat` is about to go, or has gone. What it changed its
-/// permission mode to since the last look counts for the next one. The caller
-/// holds neither the host nor the registry.
-pub(in crate::host) fn last_look(host: &SharedHost, chat: TerminalId) {
+/// permission mode to since the last look counts for the next one. Returns
+/// whether somebody may have held that mode, so that nothing was noted. The
+/// caller holds neither the host nor the registry.
+pub(in crate::host) fn last_look(host: &SharedHost, chat: TerminalId) -> bool {
+    let releases = host.services().owed_modes().releases();
     let Some(handle) = note_last_mode(host, chat) else {
-        return;
+        return false;
     };
     keep_agent_mode(host, chat, &handle);
     if host.services().execution_registry().is_some()
@@ -5738,13 +5786,32 @@ pub(in crate::host) fn last_look(host: &SharedHost, chat: TerminalId) {
     if mode_had(&handle, &mut None).is_some() {
         settle_earlier_mode(host, chat);
     }
+    may_have_been_held(host, chat, releases)
 }
 
-/// As a [`last_look`] at each of `chats`, which waits for the disk once for all
-/// of them.
-pub(in crate::host) fn last_looks(host: &SharedHost, chats: &[TerminalId]) -> Result<(), String> {
+/// As [`last_looks_at_exit`], which waits for the disk once for all of `chats`,
+/// and once more for those whose mode somebody held. They have `patience` to let
+/// go of it.
+pub(in crate::host) fn last_looks(
+    host: &SharedHost,
+    chats: &[TerminalId],
+    patience: Duration,
+) -> Result<(), String> {
+    let held = save_last_modes(host, chats)?;
+    if held.is_empty() {
+        return Ok(());
+    }
+    wait_for_modes(host, &held, patience);
+    save_last_modes(host, &held).map(drop)
+}
+
+/// Notes and saves what the processes of `chats` have or had last. Returns those
+/// whose mode somebody may have held meanwhile, so that nothing was noted.
+fn save_last_modes(host: &SharedHost, chats: &[TerminalId]) -> Result<Vec<TerminalId>, String> {
+    let mut held = Vec::new();
     let mut looked = Vec::new();
     for &chat in chats {
+        let releases = host.services().owed_modes().releases();
         let Some(handle) = note_last_mode(host, chat) else {
             continue;
         };
@@ -5753,6 +5820,9 @@ pub(in crate::host) fn last_looks(host: &SharedHost, chats: &[TerminalId]) -> Re
             None
         });
         looked.push((chat, agent, mode_had(&handle, &mut None).is_some()));
+        if may_have_been_held(host, chat, releases) {
+            held.push(chat);
+        }
     }
     let registry = registry(host)?;
     let mut registry = Registry::lock_syncing_late(&registry);
@@ -5767,7 +5837,7 @@ pub(in crate::host) fn last_looks(host: &SharedHost, chats: &[TerminalId]) -> Re
         }
     }
     let settled = registry.settle();
-    saved.and(settled)
+    saved.and(settled).map(|()| held)
 }
 
 /// Notes what the process of `chat` has or had last, which the caller saves.
