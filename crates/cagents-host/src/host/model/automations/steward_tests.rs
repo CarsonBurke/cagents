@@ -728,6 +728,34 @@ mod steward {
         );
     }
 
+    /// A later release can mark an item in a way this one has no word for. It
+    /// isn't marked beside that, and what is known to be other work is.
+    #[test]
+    fn an_item_that_cannot_be_read_is_not_marked_twice() {
+        let mut queue = Queue::new(1);
+        queue.mark(&["a"], Mode::Soft);
+        let change = |queue: &Queue, change: &str| {
+            assert_eq!(queue.registry.db.execute(change, []).unwrap(), 1);
+        };
+        change(&queue, "UPDATE automation_steward_queue SET mode = 'later'");
+        let items = [queue.item("a")];
+        let again = queue
+            .registry
+            .mark_for_steward(&items, Mode::Soft, queue.now);
+        assert!(again.is_err());
+        queue.mark(&["b"], Mode::Soft);
+        assert_eq!(queue.waiting(), ["b"]);
+        change(
+            &queue,
+            "UPDATE automation_steward_queue SET item = '{}' WHERE mode = 'later'",
+        );
+        let items = [queue.item("c")];
+        let unknown = queue
+            .registry
+            .mark_for_steward(&items, Mode::Soft, queue.now);
+        assert!(unknown.is_err(), "it may be of that item");
+    }
+
     #[test]
     fn an_item_marked_by_its_branch_is_found_by_the_pull_request_opened_from_it() {
         let mut queue = Queue::new(1);

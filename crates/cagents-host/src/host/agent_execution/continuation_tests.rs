@@ -3732,6 +3732,47 @@ impl Limited {
     }
 }
 
+/// What a later version marked is neither said to go on here nor started, and
+/// that holds where only the agent of the waiting conversation is marked.
+#[test]
+fn a_wait_marked_for_a_newer_version_is_left_to_it() {
+    if isolated("host::agent_execution::continuation::tests::a_wait_marked_for_a_newer_version_is_left_to_it").is_some() {
+        return;
+    }
+    let agent = LimitedAgent::new(|_, _| {});
+    agent.waiting_run();
+    let chat = &agent.chat;
+    let waiting = chat.wait().unwrap();
+    registry(&chat.host)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .hold_for_newer(&agent.agent.to_string());
+    let request = |change| LimitWaits {
+        chats: vec![waiting.session.id],
+        change,
+    };
+    // Nothing here has it go on, which a window would otherwise see to itself.
+    let shown = plan(&chat.host, &request(None)).unwrap().waits;
+    assert_eq!(shown.len(), 1);
+    assert_eq!(shown[0].state, LimitWaitState::Ended);
+    let refused = plan(&chat.host, &request(Some(LimitWaitChange::Start))).unwrap_err();
+    assert!(refused.message.contains("newer version"), "{refused:?}");
+    // One of no run goes by the agent too.
+    chat.change_wait(|wait| wait.run = None);
+    chat.reset_passed(RECHECK);
+    let prompts = chat.prompts().len();
+    for _ in 0..3 {
+        chat.look_now();
+        chat.scan();
+    }
+    eventually("the look ending", || {
+        !chat.continuations().continuations().moving()
+    });
+    assert_eq!(chat.prompts().len(), prompts);
+    assert!(chat.wait().is_some());
+}
+
 /// An agent someone asked for, whose account runs out during its second run.
 struct LimitedAgent {
     chat: Limited,
@@ -5043,6 +5084,81 @@ fn an_agents_run_that_waits_outlives_a_reboot() {
     let prompts = agent.chat.prompts();
     assert_eq!(prompts.len(), 3, "{prompts:?}");
     assert!(prompts[2].contains(chat::CARRY_ON), "{prompts:?}");
+}
+
+/// A later release can save a run in a way this one can't read, which doesn't
+/// end what it waits for.
+#[test]
+fn a_run_that_cannot_be_read_still_waits() {
+    if isolated("host::agent_execution::continuation::tests::a_run_that_cannot_be_read_still_waits")
+        .is_some()
+    {
+        return;
+    }
+    let agent = LimitedAgent::new(|accounts, _| {
+        accounts.keep(&accounts.other, UsageStatus::Limited, 1.0);
+    });
+    let run = agent.waiting_run();
+    let changed = agent.registry(|registry| {
+        registry.fixture_connection().execute(
+            "UPDATE agent_runs SET record = json_set(record, '$.state', 'Later') WHERE id = ?1",
+            [run.to_string()],
+        )
+    });
+    assert_eq!(changed.unwrap(), 1);
+    agent.chat.look_now();
+    agent.chat.scan();
+    assert!(agent.is_held(run));
+    assert_eq!(agent.chat.wait().and_then(|wait| wait.run), Some(run));
+}
+
+/// Nor does saving how the run goes on that way, whether or not a daemon hosts
+/// its conversation. It goes on as that says once it can be read again.
+#[test]
+fn a_run_whose_wait_cannot_be_read_still_waits() {
+    if isolated(
+        "host::agent_execution::continuation::tests::a_run_whose_wait_cannot_be_read_still_waits",
+    )
+    .is_some()
+    {
+        return;
+    }
+    let mut agent = LimitedAgent::new(|accounts, _| {
+        accounts.keep(&accounts.other, UsageStatus::Limited, 1.0);
+    });
+    let run = agent.waiting_run();
+    let save_phase = |agent: &LimitedAgent, phase: &str| {
+        let changed = agent.registry(|registry| {
+            registry.fixture_connection().execute(
+                "UPDATE chat_limit_waits SET record = json_set(record, '$.phase', ?1)",
+                [phase],
+            )
+        });
+        assert_eq!(changed.unwrap(), 1);
+    };
+    save_phase(&agent, "Later");
+    agent.chat.look_now();
+    agent.chat.scan();
+    assert!(agent.is_held(run));
+    agent.chat.reboot();
+    agent.chat.scan();
+    assert!(agent.is_held(run));
+    assert_eq!(agent.chat.wait(), None);
+
+    save_phase(&agent, "Waiting");
+    agent
+        .chat
+        .accounts
+        .keep(&agent.chat.accounts.other, UsageStatus::Ok, 0.0);
+    eventually("the run going on", || {
+        agent.chat.look_now();
+        agent.chat.scan();
+        !agent.is_held(run)
+    });
+    let ended = run_ended(&agent.chat.host, run);
+    assert_eq!(ended.state, RunState::Succeeded, "{ended:?}");
+    let prompts = agent.chat.prompts();
+    assert_eq!(prompts.len(), 3, "{prompts:?}");
 }
 
 /// Taking back the prompt that carries a run on, as a Stop does while its
