@@ -759,7 +759,7 @@ pub(super) fn keeps_stopping_notice() -> TransientNotice {
         "cagents kept stopping as it opened, so it didn't show your last panes this time.",
     )
     .with_details(
-        "They are in the sidebar, and nothing is lost. If cagents stops again when you open one of them, that pane is the cause.",
+        "Nothing is lost: open them again from the sidebar. If cagents stops again right after you open one, that pane may be the cause.",
     )
 }
 

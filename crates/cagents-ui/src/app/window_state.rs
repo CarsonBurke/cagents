@@ -256,7 +256,6 @@ pub(super) fn show_home(workspace: &mut WorkspaceState, view: Option<&mut Window
     workspace.focused = None;
     if let Some(view) = view {
         view.slots.hide();
-        view.sidebar_binding = None;
     }
 }
 

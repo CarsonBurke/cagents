@@ -860,7 +860,7 @@ fn run(options: Options<'_>, first_frame_probe: bool) -> Result<(), Box<dyn std:
         // update is undone, its files stay as they are.
         let repair = !first_frame_probe
             && restore_policy != cagents::instance::WindowRestorePolicy::ExistingOnly;
-        let opening = (repair && !fixture)
+        let opening = (!first_frame_probe && !fixture)
             .then(cagents_ui::session::SessionRuntime::default_database_path)
             .and_then(Result::ok)
             .and_then(|database| {
@@ -873,9 +873,10 @@ fn run(options: Options<'_>, first_frame_probe: bool) -> Result<(), Box<dyn std:
         let restored = cagents_ui::app::Cagents::load_startup(
             first_frame_probe,
             repair,
-            opening
-                .as_ref()
-                .is_some_and(cagents_ui::app::Opening::keeps_stopping),
+            repair
+                && opening
+                    .as_ref()
+                    .is_some_and(cagents_ui::app::Opening::keeps_stopping),
         );
         if restored.is_err()
             && let Some(opening) = &opening
