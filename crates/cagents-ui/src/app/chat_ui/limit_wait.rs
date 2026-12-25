@@ -160,14 +160,17 @@ fn said(
         }
         LimitWaitState::Ended if back => (
             "Usage is due back.".into(),
-            "This chat stays stopped until you start it.".into(),
+            "This chat stays stopped until you or another agent writes to it, or you start it."
+                .into(),
             vec![start],
         ),
         LimitWaitState::Ended => {
             let resets = when.map_or_else(String::new, |when| format!("Usage resets {when}. "));
             (
                 out,
-                format!("{resets}This chat won’t continue by itself."),
+                format!(
+                    "{resets}This chat won’t continue by itself, but a message from another agent can start it."
+                ),
                 vec![("Continue by itself again", LimitWaitChange::Again)],
             )
         }
@@ -176,7 +179,7 @@ fn said(
                 || "Usage has been back for more than a day.".into(),
                 |when| format!("Usage came back {when}."),
             ),
-            "This chat waits for you to start it.".into(),
+            "This chat waits for you to start it, or for a message.".into(),
             vec![start],
         ),
         LimitWaitState::Unsure => (

@@ -130,19 +130,19 @@ fn a_waiting_conversation_says_when_it_continues_and_what_can_change_that() {
         (
             with(LimitWaitState::Ended),
             NOW,
-            "This chat won’t continue by itself.",
+            "Usage resets today at 15:30. This chat won’t continue by itself, but a message from another agent can start it.",
             &["Continue by itself again"],
         ),
         (
             with(LimitWaitState::Ended),
             later,
-            "stays stopped until you start it.",
+            "stays stopped until you or another agent writes to it, or you start it.",
             &["Start now"],
         ),
         (
             with(LimitWaitState::Overdue),
             "2026-12-03T17:00:00Z",
-            "Usage came back yesterday at 15:30. This chat waits for you to start it.",
+            "Usage came back yesterday at 15:30. This chat waits for you to start it, or for a message.",
             &["Start now"],
         ),
         (

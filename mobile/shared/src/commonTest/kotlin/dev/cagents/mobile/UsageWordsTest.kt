@@ -110,7 +110,16 @@ class UsageWordsTest {
         val wait = LimitWait(LimitWaitState.Ended, until = at("2026-11-30T11:05:00Z"), account = "Work")
         val notice = limitNotice(wait, "Claude Code", allowed = true, clock)
         // Nothing has looked at the other accounts since it was stopped, so nothing is said of them.
-        assertEquals("This chat ran out of usage. Usage resets today at 11:05. This chat won’t continue by itself.", notice.text)
+        assertEquals("This chat ran out of usage. Usage resets today at 11:05. This chat won’t continue by itself, but a message from another agent can start it.", notice.text)
+        val back = clock("2026-11-30T11:06:00Z")
+        assertEquals(
+            "Usage is due back. This chat stays stopped until you or another agent writes to it, or you start it.",
+            limitNotice(wait, "Claude Code", allowed = true, back).text,
+        )
+        assertEquals(
+            "Usage has been back for more than a day, so this chat waits for you to start it, or for a message.",
+            limitNotice(LimitWait(LimitWaitState.Overdue), "Claude Code", allowed = true, back).text,
+        )
         assertEquals(listOf(LimitWaitChange.Again, LimitWaitChange.Start), notice.offers.map { it.change })
         val warning = startWarning(wait, "Fix the totals", "Claude Code")
         assertFalse("Work" in warning, warning)
