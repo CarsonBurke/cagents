@@ -466,7 +466,7 @@ pub struct Ceiling {
 
 /// What restricts a session beyond what its provider reports of its mode,
 /// which neither the agents it starts nor its own terminals may escape.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Restriction {
     /// Muse's `--disable-write` or `--disable-shell`.
     WithheldTools,

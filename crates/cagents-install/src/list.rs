@@ -92,7 +92,11 @@ pub struct FileList {
     pub version: String,
     pub target: String,
     pub source_commit: String,
+    /// The protocol this version's service speaks,
     pub protocol: u32,
+    /// and the oldest one it still answers, where that is an older one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oldest_protocol: Option<u32>,
     pub pieces: Pieces,
     pub files: Vec<Entry>,
 }
@@ -299,6 +303,7 @@ pub(crate) mod tests {
             .collect();
         json!({"schema": 1, "product": "cagents", "version": version,
                "target": "x86_64-unknown-linux-gnu", "source_commit": "0123abc", "protocol": 332,
+               "oldest_protocol": 331,
                "pieces": {"name": "cagents.pieces", "size": 10, "sha256": Digest::of(b"pieces")},
                "files": files})
     }
