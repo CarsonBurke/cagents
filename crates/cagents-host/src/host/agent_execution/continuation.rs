@@ -4328,6 +4328,12 @@ impl Carried {
         }
     }
 
+    /// Whether the chat in `handle` still shows no permission mode where one goes
+    /// along.
+    pub(in crate::host) fn lacks_mode(&self, handle: &runtime::Handle) -> bool {
+        self.kept.permission_mode.is_some() && handle.permission_mode().is_none()
+    }
+
     /// `chat` has `mode`, and can begin a turn, in which its agent can change
     /// that.
     fn given(&self, host: &SharedHost, chat: TerminalId, mode: &str) {

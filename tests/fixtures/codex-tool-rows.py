@@ -102,7 +102,8 @@ A mode set with thread/settings/update that names "permissions" instead of a
 sandbox puts the thread in that profile, a workspace-write sandbox with the
 account's own rules. Either setting may also be set alone, and the other stays.
 CODEX_HOME/fixture-mode-updates may say that the server leaves each of those
-"unanswered", or that it has them "refused". Neither changes the mode.
+"unanswered", or that it has them "refused", or "refused late", some time after
+the thread was opened. None of these changes the mode.
 Optional "tokenUsage" publishes the turn's prompt and context counts in the
 app-server's thread/tokenUsage/updated notification.
 With CODEX_HOME/fixture-elicitation.json present, each prompt instead asks
@@ -1234,11 +1235,13 @@ class Scenario:
             fault = updates.read_text().strip() if updates.is_file() else ""
             if fault == "unanswered":
                 return []
-            if fault == "refused":
+            if fault == "refused late":
+                time.sleep(0.2)
+            if fault in ("refused", "refused late"):
                 return [{"id": identifier, "error": {
                     "code": -32600, "message": "Fixture Codex refuses this permission mode"}}]
             if fault:
-                raise ValueError('fixture-mode-updates must be "unanswered" or "refused"')
+                raise ValueError('fixture-mode-updates must be "unanswered", "refused" or "refused late"')
             # Either may be set alone, and the other stays.
             if "approvalPolicy" in params:
                 self.permissions["approvalPolicy"] = params["approvalPolicy"]
