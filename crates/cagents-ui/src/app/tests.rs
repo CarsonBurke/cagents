@@ -18849,6 +18849,7 @@ pub(super) fn context_inspector_test_app(with_focused_card: bool) -> Cagents {
         chrome_ui: chrome_ui::State::default(),
         pull_request_inspector: pull_request_ui::State::default(),
         pull_request_memory: Default::default(),
+        carried: Default::default(),
         branch_ui: branch_ui::State::default(),
         history_ui: history_ui::State::default(),
         refresh_ui: refresh_ui::State::default(),

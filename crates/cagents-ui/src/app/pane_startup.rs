@@ -1858,6 +1858,24 @@ impl Cagents {
         self.open_link_in(url, self.settings.link_destination(gesture))
     }
 
+    /// Opens a clicked web or file link, routing exact GitHub pull request
+    /// links to the native review pane when the setting sends pull requests
+    /// there, no browser-link gesture is held, and an open local project
+    /// reviews that repository.
+    pub(super) fn open_clicked_pull_request_or_link(
+        &mut self,
+        source: Option<CardId>,
+        url: Url,
+    ) -> Task<Message> {
+        if self.clicked_link_gesture().is_none()
+            && let Ok(key) = crate::github_identity::PullRequestKey::from_url(url.as_str())
+            && let Some(project) = self.reviewable_project(&key.repository)
+        {
+            return self.review_pull_request(project, key.number, false);
+        }
+        self.open_clicked_link_from(source, url)
+    }
+
     /// The link gesture held with a click: Ctrl on Linux, Command on macOS,
     /// with or without Shift.
     pub(super) fn clicked_link_gesture(&self) -> Option<LinkOpenGesture> {
