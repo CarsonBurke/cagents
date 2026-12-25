@@ -2576,7 +2576,12 @@ fn folded_review_folder_hides_only_its_descendants_and_keeps_marks() {
         .iter()
         .position(|row| row.path == RepoPath::parse("src").unwrap())
         .unwrap();
-    assert_eq!(tallies[src], (1, 2, 0));
+    let tally = Tally {
+        viewed: 1,
+        total: 2,
+        ..Tally::default()
+    };
+    assert_eq!(tallies[src], tally);
 }
 
 #[test]
@@ -2599,7 +2604,12 @@ fn directory_marks_tally_their_files() {
         .iter()
         .position(|row| row.file.is_none() && row.path == path("src"))
         .unwrap();
-    assert_eq!(tallies[src], (1, 2, 0));
+    let tally = Tally {
+        viewed: 1,
+        total: 2,
+        ..Tally::default()
+    };
+    assert_eq!(tallies[src], tally);
     assert_eq!(CheckState::of(1, 2), CheckState::Mixed);
     assert_eq!(state.files_under(&path("src")).len(), 2);
     assert_eq!(state.progress(), (1, 3));
@@ -3122,6 +3132,187 @@ async fn the_last_viewed_press_is_sent_after_leaving() {
     }
 }
 
+/// A review of its own host, whose pacing no other test changes, with a read
+/// under way.
+fn reading(host: &str, files: &[&str]) -> (State, Loaded) {
+    let (mut state, _) = state();
+    let mut target = target(1);
+    target.repository = GitHubRepoKey::new(host, None, "o", "r").unwrap();
+    let answer = loaded(
+        files
+            .iter()
+            .map(|name| entry(name, ChangeKind::Modified))
+            .collect(),
+        files.iter().map(|name| remote_file(name, false)).collect(),
+    );
+    drop(state.update(Action::Open(target)));
+    (state, answer)
+}
+
+/// Reads the review again as the timer does, and has GitHub answer `answer`.
+fn read_when_due(state: &mut State, answer: Loaded) {
+    let due = state.last_refresh.unwrap() + REVIEW_REFRESH_INTERVAL;
+    let load = state.load_generation;
+    drop(state.update(Action::RefreshIfDue(due)));
+    assert_eq!(state.load_generation, load + 1, "the timed read starts");
+    finish_load(state, answer);
+}
+
+/// Fetching a large repository takes longer than GitHub's own answers may.
+#[test]
+fn a_review_that_takes_a_while_to_load_is_waited_for() {
+    let (mut state, answer) = reading("slow-review-load.invalid", &["a.rs"]);
+    let started = state.load_started.unwrap();
+    let load = state.load_generation;
+    let first = state.cancellation.clone();
+    let late = started + crate::live_read::ABANDON_AFTER + Duration::from_secs(1);
+    drop(state.update(Action::RefreshIfDue(late)));
+    assert_eq!(state.load, LoadState::Loading);
+    assert_eq!(state.load_generation, load);
+    assert!(!first.is_cancelled());
+    assert!(element_texts(state.notice(false)).is_empty());
+    assert_eq!(state.progress_label(), "Loading files");
+    finish_load(&mut state, answer);
+    assert_eq!(state.load, LoadState::Ready);
+    assert_eq!(state.files.len(), 1);
+
+    // A read from before the computer slept is replaced, and leaving ends it.
+    drop(state.update(Action::Refresh));
+    let load = state.load_generation;
+    let asleep = state.cancellation.clone();
+    state.load_started = Some(Instant::now() - crate::live_read::ABANDON_AFTER);
+    drop(state.update(Action::CatchUp));
+    assert!(asleep.is_cancelled());
+    assert!(state.refreshing);
+    assert!(state.load_generation > load);
+    let left = state.cancellation.clone();
+    drop(state.update(Action::Close));
+    assert!(left.is_cancelled());
+}
+
+/// Reads in the background don't take away why something pressed failed.
+#[test]
+fn why_a_press_failed_stays_until_it_is_dismissed_or_pressed_again() {
+    let (mut state, answer) = reading("kept-press-notice.invalid", &["a.rs", "b.rs"]);
+    finish_load(&mut state, answer.clone());
+
+    state.report_checkout_error("No space left.".into());
+    let failed = "Could not prepare PR checkout. No space left.";
+    for _ in 0..2 {
+        read_when_due(&mut state, answer.clone());
+        assert_eq!(state.notice.as_deref(), Some(failed));
+    }
+    drop(state.update(Action::ToggleViewed(path("b.rs"))));
+    let applied = viewed_answer(&state, vec![(path("b.rs"), true, ViewedOutcome::Applied)]);
+    drop(state.update(applied));
+    assert_eq!(
+        state.notice.as_deref(),
+        Some(failed),
+        "a mark is another matter"
+    );
+    drop(state.update(Action::DismissNotice));
+    assert!(state.notice.is_none());
+    state.report_checkout_error("No space left.".into());
+    drop(state.update(Action::Checkout));
+    assert!(state.notice.is_none(), "it is tried again");
+
+    drop(state.update(Action::ToggleViewed(path("a.rs"))));
+    let refused = ViewedOutcome::NotApplied("GitHub refused.".into());
+    let refused = viewed_answer(&state, vec![(path("a.rs"), true, refused)]);
+    drop(state.update(refused));
+    read_when_due(&mut state, answer.clone());
+    assert_eq!(
+        state.notice.as_deref(),
+        Some("Could not mark a.rs as viewed. GitHub refused.")
+    );
+    drop(state.update(Action::ToggleViewed(path("b.rs"))));
+    assert!(state.notice.is_some(), "another file's mark");
+    drop(state.update(Action::ToggleViewed(path("a.rs"))));
+    assert!(state.notice.is_none(), "marked again");
+
+    // What a read does answer goes with it.
+    let unconfirmed = ViewedOutcome::Unknown("Connection lost.".into());
+    let lost = viewed_answer(&state, vec![(path("a.rs"), true, unconfirmed)]);
+    drop(state.update(lost));
+    assert!(state.notice.is_some());
+    read_when_due(&mut state, answer);
+    assert!(state.notice.is_none());
+}
+
+/// The base branch moving on by itself leaves what was compared as it was.
+/// Another base for the pull request can compare something else.
+#[tokio::test]
+async fn marks_are_sent_unless_the_changes_start_from_another_commit() {
+    use cosmic::iced::futures::StreamExt;
+    for (merge_base, sent) in [("c", true), ("e", false)] {
+        let (_dir, mut state, api) = viewed_folder_fixture(true);
+        api.context.lock().unwrap().as_mut().unwrap().base_oid = "d".repeat(40);
+        *api.merge_base.lock().unwrap() = Some(merge_base.repeat(40));
+        let name = "folder/file-000.rs";
+        let task = state.update(Action::ToggleViewed(path(name)));
+        let mut stream = iced::runtime::task::into_stream(task).unwrap();
+        while let Some(action) = stream.next().await {
+            if let iced::runtime::Action::Output(action) = action {
+                drop(state.update(action));
+            }
+        }
+        assert_eq!(api.viewed.lock().unwrap().len(), usize::from(sent));
+        assert_eq!(state.files[0].viewed, sent);
+        assert_eq!(state.files[0].sync, ViewedSync::Settled);
+        assert_eq!(state.notice.is_none(), sent, "{:?}", state.notice);
+    }
+}
+
+#[test]
+fn marks_on_their_way_outlast_the_base_branch_moving_on_but_not_another_revision() {
+    let (mut state, mut answer) = reading("moved-base-marks.invalid", &["a.rs", "b.rs"]);
+    finish_load(&mut state, answer.clone());
+    drop(state.update(Action::ToggleViewed(path("a.rs"))));
+    drop(state.take_effects());
+    let sending = state.viewed.clone();
+
+    answer.context.base_oid = "d".repeat(40);
+    answer.range.base_tip = Oid::parse("d".repeat(40)).unwrap();
+    finish_load(&mut state, answer.clone());
+    assert_eq!(state.viewed.id(), sending.id());
+    assert!(!sending.is_cancelled());
+    assert!(state.files[0].viewed);
+    assert_eq!(state.files[0].sync, ViewedSync::Pending);
+
+    answer.range.merge_base = Oid::parse("e".repeat(40)).unwrap();
+    finish_load(&mut state, answer);
+    assert!(sending.is_cancelled());
+    assert!(!state.files[0].viewed);
+    drop(state.update(Action::ViewedApplied {
+        sending: sending.id(),
+        number: 1,
+        results: vec![(
+            path("a.rs"),
+            true,
+            ViewedOutcome::NotApplied("It changed.".into()),
+        )],
+    }));
+    assert_eq!(
+        state.notice.as_deref(),
+        Some("Could not mark a.rs as viewed. It changed."),
+        "the pull request is still open, so its pane says it"
+    );
+    assert!(state.take_effects().is_empty());
+
+    let mut shortfall = ViewedShortfall::default();
+    shortfall.record(&ViewedOutcome::NotApplied("It changed.".into()));
+    drop(state.update(Action::ViewedBatchSummary {
+        sending: sending.id(),
+        number: 1,
+        shortfall,
+        total: 2,
+    }));
+    assert_eq!(
+        state.notice.as_deref(),
+        Some("1 of 2 files could not be marked. It changed.")
+    );
+}
+
 /// Nothing shows a mark of a review that was left, so the shell says that it
 /// was refused, once for a whole folder.
 #[test]
@@ -3514,9 +3705,10 @@ fn the_shortcut_marks_only_the_file_on_screen() {
     let _ = state.apply_action(card, Action::MarkViewedAndAdvance, &mut runtime);
     assert!(state.files.iter().all(|file| !file.viewed));
     assert_eq!(state.selected, Some(path("b.rs")));
-    assert!(state.notice.is_some());
+    assert_eq!(state.notice.as_deref(), Some(NOT_UNDER_REVIEW));
 
     let _ = state.apply_action(card, Action::SelectFile(path("b.rs")), &mut runtime);
+    assert!(state.notice.is_none(), "it is on screen again");
     let _ = state.apply_action(card, Action::MarkViewedAndAdvance, &mut runtime);
     assert!(state.files[1].viewed);
 }
@@ -4014,7 +4206,7 @@ fn next_refresh_at_schedules_exact_cadence_cooldown_and_abandons_stuck_reads() {
         "CatchUp does not leave a spurious TIMED_OUT banner while replacing a pre-sleep read"
     );
 
-    // 6. Stuck review refresh is abandoned after ABANDON_AFTER, preserves last
+    // 6. Stuck review refresh is abandoned after REVIEW_LOAD_LIMIT, preserves last
     // loaded data with stale-age wording, and shows "Trying again…" while
     // refreshing vs "Try again" once abandoned.
     let (mut review, _) = self::state();
@@ -4030,11 +4222,9 @@ fn next_refresh_at_schedules_exact_cadence_cooldown_and_abandons_stuck_reads() {
     let old_load_gen = review.load_generation;
     assert_eq!(
         review.next_refresh_at(load_started, wall_now),
-        Some(load_started + crate::live_read::ABANDON_AFTER)
+        Some(load_started + REVIEW_LOAD_LIMIT)
     );
-    drop(review.update(Action::RefreshIfDue(
-        load_started + crate::live_read::ABANDON_AFTER,
-    )));
+    drop(review.update(Action::RefreshIfDue(load_started + REVIEW_LOAD_LIMIT)));
     assert!(!review.refreshing);
     assert_eq!(review.load, LoadState::Ready);
     assert_ne!(review.load_generation, old_load_gen);

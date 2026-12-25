@@ -623,7 +623,9 @@ again** for the same requests.
 Large reviews mount only visible file rows and their folder ancestors. Viewed
 marks load in pages as you scroll or navigate; unfetched marks stay visibly
 unknown and cannot be toggled. **Load more viewed states** also fetches a page
-on demand. A failed page can be retried without losing the open diff.
+on demand. A failed page can be retried without losing the open diff. A file
+GitHub doesn't list can't be marked viewed; the list says how many there are,
+and **Next unviewed file** passes them over.
 
 Previously opened reviews retain their file list, viewed marks, and selected
 file locally. If GitHub is unavailable, enter `#123` in the browser and choose
