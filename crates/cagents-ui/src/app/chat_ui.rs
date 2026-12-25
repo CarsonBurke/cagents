@@ -222,7 +222,7 @@ mod page_previews;
 mod pending_admission;
 #[cfg(test)]
 pub(in crate::app) use pending_admission::RETAINED_COPY_TITLE;
-pub(in crate::app) use pending_admission::same_conversation;
+pub(in crate::app) use pending_admission::{DraftOffsets, same_conversation};
 mod permissions;
 mod plan_changes;
 mod preparation;
@@ -573,6 +573,8 @@ mod draft_start;
 mod lifecycle;
 mod runtime;
 mod unsent_answers;
+mod unsent_in_pane;
+pub(in crate::app) use unsent_in_pane::UnsentInPane;
 use account_routing::MenuKey;
 pub use action::{Action, AnswerContext, AnswerSubmission, CapacityRouteOutcome};
 
@@ -3629,18 +3631,24 @@ const HELD_NOT_SAVED: &str = "What was waiting couldn't be saved first, so it wa
 /// Said of a message that waited for the same save without carrying them.
 const MESSAGE_NOT_SAVED: &str = "Your message couldn't be saved first, so it wasn't sent. It's back in the composer. Send it again to send it anyway.";
 
+/// How long a command waits for what the window carries to say so. That takes
+/// a moment unless the disk hangs, and then the window's store has as little.
+const CARRIED_PATIENCE: Duration = Duration::from_millis(500);
+
 /// Sends `dispatch` to the conversation `handle` reaches, off the UI
 /// thread, and answers with its outcome. Without one, it is answered as not
 /// sent. A message goes under its key, so that the daemon can be asked what
 /// became of it. Commands reach the conversation in the order this is called:
 /// Stop goes ahead of a message's answer, never of the message. One with a
 /// save to wait for goes only once that has landed, and is otherwise answered
-/// as not sent.
+/// as not sent. Each goes once what is `carried` has it on its way, so that a
+/// window opened after a kill knows to ask for it.
 fn run_chat_command(
     target: Target,
     dispatch: commands::Dispatch,
     handle: Option<Arc<ClientHandle>>,
     saved: Option<GoingSave>,
+    carried: Option<CarriedBarrier>,
 ) -> Task<Message> {
     let commands::Dispatch {
         id,
@@ -3663,6 +3671,13 @@ fn run_chat_command(
                 tokio::task::spawn_blocking(move || {
                     if let Some(saved) = saved {
                         saved.landed()?;
+                    }
+                    // A Stop changes nothing that is written, and is urgent.
+                    if !matches!(command, Command::Interrupt)
+                        && let Some(carried) = carried
+                        && !carried.flush(CARRIED_PATIENCE)
+                    {
+                        tracing::warn!("sending without what the window carries on disk");
                     }
                     match saw {
                         Some(seen) => handle.stop_from(place, seen),

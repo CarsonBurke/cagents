@@ -399,6 +399,7 @@ impl Cagents {
                 } else {
                     (Vec::new(), Vec::new())
                 };
+                let returning = saved.returning;
                 let channel_name = self.observe_channel_name(target, &snapshot);
                 let title = channel_name.clone();
                 let (state, background) = handle.take_activity();
@@ -538,6 +539,13 @@ impl Cagents {
                     runtime.show(visible);
                     // It may have asked since it was attached.
                     runtime.follow_waiting(activity.state);
+                    // The same daemon still hosts the provider that
+                    // held the saved queue, and lists what it holds.
+                    // It may have let go of what was asked back.
+                    if !other_daemon && resumed_source.is_none() && !ended_here {
+                        waiting.retain(|message| returning.contains(&message.id));
+                        runtime.go_on_returning(std::mem::take(&mut waiting), &snapshot);
+                    }
                     if let Some(CardRuntime::Terminal(terminal)) = self
                         .cards
                         .insert(target.card, CardRuntime::Chat(Box::new(runtime)))
@@ -546,15 +554,11 @@ impl Cagents {
                     }
                     self.decision_inbox.clear_disconnected(session.id);
                     self.sync_decision_inbox_summary();
-                    // The same daemon still hosts the provider that
-                    // held the saved queue, and lists what it holds.
-                    if !other_daemon && resumed_source.is_none() {
-                        waiting.clear();
-                    }
                 }
-                // This chat's own last queue names all of it that was left.
+                // This chat's own last queue names all of it that was left,
+                // but for what had been asked back.
                 if ended_here {
-                    waiting.clear();
+                    waiting.retain(|message| returning.contains(&message.id));
                 }
                 // What the new provider lists is still waiting there,
                 // and what its history shows sent has arrived. The

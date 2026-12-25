@@ -11,15 +11,24 @@
 //! the disk together.
 
 use super::*;
-use cagents_window_store::{Carried, CarriedKey, CarriedState, StateStore};
+use cagents_window_store::{Carried, CarriedBarrier, CarriedKey, CarriedState, StateStore};
 use serde::{Deserialize, Serialize, de::IgnoredAny};
 use std::{rc::Rc, sync::Weak};
 
+mod chats;
 mod typed;
 
 /// Every facet this version keeps up to date. A facet that isn't listed is
 /// marked as missed when this version opens the window.
-const FACETS: &[&str] = &[typed::UNSENT, typed::UNSENT_ASIDE];
+const FACETS: &[&str] = &[
+    chats::DRAFT,
+    chats::DRAFT_ASIDE,
+    chats::PANE,
+    chats::KEPT,
+    chats::KEPT_ASIDE,
+    typed::UNSENT,
+    typed::UNSENT_ASIDE,
+];
 
 /// Those of them that hold what a person typed and hasn't sent.
 const UNSENT: &[&str] = &[typed::UNSENT];
@@ -54,6 +63,7 @@ pub(super) struct State {
     aside: u64,
     /// The last snapshot of the window that says which changes it has.
     marked: Weak<WorkspaceState>,
+    chats: chats::Chats,
     typed: typed::Typed,
 }
 
@@ -133,6 +143,13 @@ impl State {
         }
     }
 
+    /// What a task waits with for what was handed over by then to be on disk.
+    /// A task that an update returns starts after its
+    /// [`Cagents::carry_changes`].
+    pub(super) fn barrier(&self) -> Option<CarriedBarrier> {
+        self.store.as_ref().map(|store| store.barrier())
+    }
+
     #[cfg(test)]
     fn flush(&self) -> bool {
         (self.store.as_ref()).is_some_and(|store| store.flush(Duration::from_secs(5)))
@@ -147,6 +164,7 @@ impl Cagents {
             return;
         };
         store.hold();
+        self.carry_chats();
         self.carry_typed();
         store.release();
     }
