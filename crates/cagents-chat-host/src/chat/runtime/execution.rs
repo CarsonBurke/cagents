@@ -77,7 +77,7 @@ impl Tracker {
         } else if let Some(exit) = exit.and_then(ProviderExit::of) {
             let mut diagnostic = exit.diagnostic();
             if let Some(line) = last_error {
-                diagnostic.push_str(". Its last error output: ");
+                diagnostic.push_str(crate::chat::LAST_ERROR_OUTPUT);
                 diagnostic.push_str(line);
             }
             (State::Failed, diagnostic)
