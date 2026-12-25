@@ -45,18 +45,45 @@ impl PriorOutput {
     }
 }
 
+/// The folder the shell that `session` takes the place of was in last, as far
+/// as it said so and it is still there. `None` for a command or an agent,
+/// which runs again where it ran.
+pub(super) fn last_directory(session: &TerminalSession) -> Option<PathBuf> {
+    if !session.launch.is_interactive_shell() {
+        return None;
+    }
+    let own = session.transcript_path.as_deref()?;
+    let other = own.with_file_name(format!("{}.log", session.predecessor?));
+    let (_, printed) = recorded(&other).ok()?;
+    // Newest first: a shell on another computer says where it is there.
+    printed
+        .split(|&byte| byte == b'\x1b')
+        .rev()
+        .filter_map(|sequence| sequence.strip_prefix(b"]7;"))
+        .find_map(|report| {
+            let report = report.split(|&byte| byte == b'\x07').next()?;
+            working_directory_path(
+                std::str::from_utf8(report).ok()?,
+                crate::file_url::host_name,
+            )
+        })
+        .filter(|directory| directory.is_dir())
+}
+
+/// The end of the transcript at `path`, and whether that lacks its start.
+fn recorded(path: &std::path::Path) -> std::io::Result<(bool, Vec<u8>)> {
+    let file = crate::secure_file::open_existing_private_file_readonly(path)?;
+    let length = file.metadata()?.len();
+    let start = length.saturating_sub(READ);
+    let mut end = vec![0; (length - start) as usize];
+    file.read_exact_at(&mut end, start)?;
+    Ok((start > 0, end))
+}
+
 /// The end of what the transcript at `path` says was printed on the primary
 /// screen; `None` if that is nothing.
 fn printed(path: &std::path::Path) -> Option<Vec<u8>> {
-    let read = || {
-        let file = crate::secure_file::open_existing_private_file_readonly(path)?;
-        let length = file.metadata()?.len();
-        let start = length.saturating_sub(READ);
-        let mut end = vec![0; (length - start) as usize];
-        file.read_exact_at(&mut end, start)?;
-        Ok::<_, std::io::Error>((start > 0, end))
-    };
-    match read() {
+    match recorded(path) {
         Ok((cut, printed)) => {
             let cut = cut || printed.starts_with(TRANSCRIPT_TRUNCATED_MARKER);
             let end = end_of(&on_primary_screen(&printed, cut), DRAWN);

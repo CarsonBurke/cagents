@@ -298,6 +298,11 @@ impl Worker {
                 (adopted.held, adopted.output, adopted.screen_lost && parked)
             }
             None => {
+                if config.launch_directory.is_none()
+                    && let Some(directory) = prior_output::last_directory(&session)
+                {
+                    command.cwd(directory);
+                }
                 let environment = crate::account::Account::PROVIDERS
                     .into_iter()
                     .filter_map(|provider| {
