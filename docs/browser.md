@@ -93,6 +93,13 @@ Chromium's subprocesses.
   frames only.
 - Pool sizes are rounded up to 128 pixels, so resizing a pane doesn't
   reallocate its buffers each time. A hidden pane gives its pool up.
+- Pages stop drawing while the window can't be seen, as when it is minimized
+  or on another workspace, where the compositor says so (`xdg_toplevel`
+  version 6). As in any browser, a page is then told it is hidden: its timers
+  slow, some sites pause their video, and sound goes on. The pane keeps its
+  last picture and doesn't hibernate for this, and it draws again as soon as
+  the window can be seen or takes the keyboard. A page an agent drives keeps
+  drawing.
 - Chromium's own fractional-scale handling is off: the host takes each
   pane's scale from the UI, and the viewport maps physical pixels to the
   pane.

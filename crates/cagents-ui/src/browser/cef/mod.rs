@@ -203,6 +203,13 @@ pub(crate) fn register(
     Ok(())
 }
 
+/// Has the client thread, if it runs, look at its cards' windows again.
+pub(super) fn wake() {
+    if let Some(live) = &lock_registry().live {
+        live.wake.wake();
+    }
+}
+
 /// Closes every pane, stops the host and joins the client thread, at the
 /// end of the process.
 pub(crate) fn shutdown() {
@@ -333,6 +340,10 @@ struct Card {
     residency: bool,
     presentation: bool,
     visible: bool,
+    /// Its window can't be seen, so its page draws nothing. It stays
+    /// `visible`: it keeps its surface, with the last picture on it, and
+    /// doesn't hibernate for this.
+    window_hidden: bool,
     focused: bool,
     placement: SurfacePlacement,
     /// The agent profile its browsers run in; `None` for the person's.
@@ -467,10 +478,10 @@ impl Card {
             .semantic(BrowserEvent::LifecycleChanged(self.lifecycle.state()));
     }
 
-    /// Whether the browser runs as hidden: off screen, and no agent drives
-    /// it.
+    /// Whether the browser runs as hidden: off screen or in a window that
+    /// can't be seen, and no agent drives it.
     fn hidden(&self) -> bool {
-        !self.visible && !self.driven
+        (!self.visible || self.window_hidden) && !self.driven
     }
 
     /// Whether the card wants a browser in the host.
@@ -606,6 +617,7 @@ impl Client {
         loop {
             client.wake.clear();
             client.accept_registrations();
+            client.follow_windows();
             client.close_abandoned_windows();
             client.take_connected();
             client.serve_cards();
@@ -666,6 +678,9 @@ impl Client {
             Some(agent) => (Some(agent.profile), Some(agent.browser), agent.driven),
             None => (None, None, false),
         };
+        let window_hidden = subsurface_factory
+            .as_ref()
+            .is_some_and(|factory| factory.window_hidden());
         let wake = self.wake.clone();
         mailbox.set_waker(Waker(Box::new(move || wake.wake())));
         self.cards.push(Card {
@@ -676,6 +691,7 @@ impl Client {
             residency: visible,
             presentation: true,
             visible,
+            window_hidden,
             focused: false,
             placement: SurfacePlacement::unclipped(restore.viewport, restore.scale_factor),
             restore,
@@ -703,6 +719,23 @@ impl Client {
             self.adopt(last, waiting);
         } else if self.cards[last].wants_browser() {
             self.open(last);
+        }
+    }
+
+    /// Stops the pages of a window that can't be seen any more, and has those
+    /// of one that can again draw at once.
+    fn follow_windows(&mut self) {
+        for index in 0..self.cards.len() {
+            let card = &mut self.cards[index];
+            let before = card.hidden();
+            card.window_hidden = card
+                .factory
+                .as_ref()
+                .is_some_and(|factory| factory.window_hidden());
+            let hidden = card.hidden();
+            if hidden != before {
+                self.send(index, |pane| Request::SetHidden { pane, hidden });
+            }
         }
     }
 
@@ -3180,6 +3213,7 @@ mod tests {
             residency: true,
             presentation: true,
             visible: true,
+            window_hidden: false,
             focused: false,
             placement: SurfacePlacement::unclipped(restore.viewport, restore.scale_factor),
             restore,
@@ -3646,6 +3680,81 @@ mod tests {
         assert!(client.cards[1].pane.is_none());
         // The fixture has no presenter, so opening one would have failed it.
         assert!(!client.cards[1].closed, "it tried to open a browser");
+    }
+
+    struct Window(AtomicBool);
+
+    impl WaylandSubsurfaceFactory for Window {
+        fn availability(&self) -> super::super::CapabilityProbe {
+            super::super::CapabilityProbe::Pending
+        }
+        fn window_hidden(&self) -> bool {
+            self.0.load(Ordering::Relaxed)
+        }
+    }
+
+    #[test]
+    fn pages_draw_only_while_their_window_can_be_seen() {
+        let (shown, scrolled_away, driven) = (PaneId(1), PaneId(2), PaneId(3));
+        let (mut client, _teardown) = test_client_with_card(shown, true);
+        let (host, peer) = host::Host::fixture();
+        client.host = Some(host);
+        let window = Arc::new(Window(AtomicBool::new(false)));
+        let (mut away, _away_teardown) = test_card(scrolled_away);
+        away.visible = false;
+        away.residency = false;
+        let (mut agents, _agents_teardown) = test_card(driven);
+        agents.driven = true;
+        client.cards.extend([away, agents]);
+        for card in &mut client.cards {
+            card.factory = Some(window.clone());
+        }
+        let asked = |client: &mut Client| {
+            client.follow_windows();
+            client.serve_cards();
+            client.flush();
+            let mut asked = Vec::new();
+            while let Ok(Some(received)) = peer.try_recv::<Request>() {
+                if let Request::SetHidden { pane, hidden } = received.message {
+                    asked.push((pane, hidden));
+                }
+            }
+            asked
+        };
+        assert!(asked(&mut client).is_empty());
+
+        window.0.store(true, Ordering::Relaxed);
+        assert_eq!(asked(&mut client), [(shown, true)]);
+        assert!(asked(&mut client).is_empty(), "once");
+        assert!(
+            client.cards[0].visible,
+            "it keeps its picture and stays open"
+        );
+
+        // A pane that opens or comes into view meanwhile doesn't draw either.
+        client.cards[1]
+            .mailbox
+            .update_coalesced(|state| state.residency = Some(true))
+            .unwrap();
+        assert_eq!(asked(&mut client), [(scrolled_away, true)]);
+        let (teardown, _opened_teardown) = crossbeam_channel::bounded(0);
+        client.register(
+            Registration {
+                mailbox: CommandMailbox::new(),
+                events: EventBus::new(),
+                restore: client.cards[0].restore.clone(),
+                visible: true,
+                subsurface_factory: Some(window.clone()),
+                window: None,
+                teardown,
+            },
+            None,
+        );
+        assert!(client.cards[3].visible && client.cards[3].hidden());
+
+        window.0.store(false, Ordering::Relaxed);
+        assert_eq!(asked(&mut client), [(shown, false), (scrolled_away, false)]);
+        assert!(!client.cards[3].hidden());
     }
 
     #[test]

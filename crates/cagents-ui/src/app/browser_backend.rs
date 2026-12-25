@@ -457,6 +457,9 @@ impl Cagents {
                     return self.browser_factory_unavailable(BrowserUnavailable::ParentUnavailable);
                 };
                 self.browser_factory = Some(binding.factory);
+                self.browser_window_hidden(
+                    self.refresh_ui.is_occluded() && !self.refresh_ui.focused,
+                );
                 self.browser_backend.phase = Phase::Available;
                 self.browser_recovered();
                 self.register_deferred_browsers();
@@ -467,6 +470,14 @@ impl Cagents {
                     .trace_check("probe_unavailable", Instant::now());
                 self.browser_factory_unavailable(reason)
             }
+        }
+    }
+
+    /// Tells the browser panes whether the main window is hidden, and so
+    /// whether their pages draw.
+    pub(super) fn browser_window_hidden(&self, hidden: bool) {
+        if let Some(factory) = &self.browser_factory {
+            factory.set_window_hidden(hidden);
         }
     }
 
@@ -873,6 +884,32 @@ mod action_tests {
                 app.cards.get(&card),
                 Some(CardRuntime::Browser(browser)) if browser.profile.is_some()
             ));
+        }
+
+        #[tokio::test(flavor = "current_thread")]
+        async fn pages_learn_whether_their_window_can_be_seen() {
+            use crate::{app::refresh_ui::Action, browser::WaylandSubsurfaceFactory};
+            let spawns = BrowserHandle::record_spawns();
+            let (mut app, card, parent) = app();
+            // Hidden before the browser is ready for its first pane.
+            drop(app.update(Message::RefreshUi(Action::Focused(parent, false))));
+            drop(app.update(Message::RefreshUi(Action::Occluded(parent, true))));
+            hydrate(&mut app, card, parent).await;
+            assert_eq!(spawns.spawns().len(), 1);
+            let window = app.browser_factory.clone().unwrap();
+            assert!(window.window_hidden());
+            for (event, hidden) in [
+                (Action::Occluded(parent, false), false),
+                // Another window beside it has the keyboard.
+                (Action::Focused(parent, false), false),
+                (Action::Occluded(parent, true), true),
+                (Action::Occluded(window::Id::unique(), false), true),
+                // The keyboard is in it, so it can be seen.
+                (Action::Focused(parent, true), false),
+            ] {
+                drop(app.update(Message::RefreshUi(event)));
+                assert_eq!(window.window_hidden(), hidden);
+            }
         }
 
         #[tokio::test(flavor = "current_thread")]

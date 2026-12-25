@@ -1078,6 +1078,12 @@ impl Cagents {
             self.dictation_unfocused();
         }
         self.refresh_ui.focused = focused;
+        // A window with the keyboard can be seen, whatever was heard last: a
+        // page must never stay still in front of the person.
+        #[cfg(target_os = "linux")]
+        if focused {
+            self.browser_window_hidden(false);
+        }
         let now_watching = self.refresh_ui.watching();
         let regained_watching = now_watching && !was_watching;
         if !now_watching {
@@ -1117,6 +1123,8 @@ impl Cagents {
     pub(super) fn main_window_occlusion_changed(&mut self, occluded: bool) -> Task<Message> {
         let was_watching = self.refresh_ui.watching();
         self.refresh_ui.occluded = Some(occluded);
+        #[cfg(target_os = "linux")]
+        self.browser_window_hidden(occluded);
         let now_watching = self.refresh_ui.watching();
         if !now_watching {
             self.work_ui.watch_detached();
