@@ -842,9 +842,15 @@ fn run(
         // A keeper has no window yet that would go on without its first
         // program, so the person has to hear of that one.
         let host = host.filter(|_| takes_over);
+        // `Cant` would be held against this version, and a host does nothing
+        // on `Failed`, but there has to be one that has the window.
+        let word = if error.is::<take_over::Unreached>() {
+            Word::Failed
+        } else {
+            Word::Cant
+        };
         let told = error.is::<take_over::NotOurs>()
-            || error.is::<take_over::Unreached>()
-            || host.is_some_and(|host| host.say(Word::Cant(error.to_string())).is_ok());
+            || host.is_some_and(|host| host.say(word(error.to_string())).is_ok());
         if told && !cagents::instance::ui_window_opened() {
             take_over::Told(error).into()
         } else {
