@@ -1427,7 +1427,8 @@ behind and you can try again. The repository's
 Only you can restore a worktree, not an agent.
 
 In the app, **Restore** in the notice after a deletion does the same. The result
-names the ignored files that didn't come back.
+names what didn't come back: ignored files, Git repositories inside the worktree,
+and files that Git doesn't store whole. It then stays until you dismiss it.
 
 A snapshot is a stash-shaped commit under `refs/cagents/snapshots/`. To get the
 work into another worktree of the project, run `git stash apply --index REF` there,

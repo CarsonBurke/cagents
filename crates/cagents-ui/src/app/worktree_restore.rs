@@ -89,13 +89,15 @@ fn report(results: &[(Deleted, Result<Restored, Unrestored>)]) -> TransientNotic
                 let note = restored.note.as_ref();
                 notes.extend(note.map(|note| format!("{}: {note}.", deleted.label)));
                 // Said of one that is alone in the message itself.
-                if results.len() > 1
-                    && let Some(ignored) = &deleted.saved.ignored
-                {
-                    notes.push(format!(
-                        "{}: its ignored files didn't come back: {ignored}.",
-                        deleted.label
-                    ));
+                if results.len() > 1 {
+                    if let Some(ignored) = &deleted.saved.ignored {
+                        notes.push(format!(
+                            "{}: its ignored files didn't come back: {ignored}.",
+                            deleted.label
+                        ));
+                    }
+                    let missing = deleted.saved.beyond.missing();
+                    notes.extend(missing.map(|missing| format!("{}: {missing}", deleted.label)));
                 }
                 continue;
             }
@@ -110,28 +112,52 @@ fn report(results: &[(Deleted, Result<Restored, Unrestored>)]) -> TransientNotic
         }
     }
     if reasons.is_empty() {
-        // No snapshot has them, so they are to be made or copied again.
+        // No snapshot has these, so they are to be made or copied again.
         let left_out = match &back[..] {
             [one] => one
                 .saved
                 .ignored
                 .as_ref()
                 .map(|ignored| format!(", but not its ignored files: {ignored}")),
-            several => several
-                .iter()
-                .any(|deleted| deleted.saved.ignored.is_some())
-                .then(|| ", but not their ignored files".to_owned()),
+            several => {
+                let any =
+                    |lacks: fn(&Saved) -> bool| several.iter().any(|deleted| lacks(&deleted.saved));
+                let kinds: Vec<_> = [
+                    (any(|saved| saved.ignored.is_some()), "their ignored files"),
+                    (
+                        any(|saved| saved.beyond.nested.is_some()),
+                        "the Git repositories inside them",
+                    ),
+                    (
+                        any(|saved| saved.beyond.filtered.is_some()),
+                        "the parts of files that Git doesn't store",
+                    ),
+                ]
+                .into_iter()
+                .filter_map(|(lacking, kind)| lacking.then_some(kind))
+                .collect();
+                (!kinds.is_empty()).then(|| format!(", but not {}", kinds.join(" or ")))
+            }
+        };
+        let missing: String = match &back[..] {
+            [one] => one
+                .saved
+                .beyond
+                .missing()
+                .map(|missing| format!(" {missing}"))
+                .collect(),
+            _ => String::new(),
         };
         let mut notice = TransientNotice::success(
             Raised::Asked,
             format!(
-                "Restored {}{}{}.",
+                "Restored {}{}{}.{missing}",
                 named(&back),
                 with_work(&back),
                 left_out.as_deref().unwrap_or_default()
             ),
         );
-        if left_out.is_some() || !notes.is_empty() {
+        if left_out.is_some() || !missing.is_empty() || !notes.is_empty() {
             notice = notice.until_dismissed();
         }
         return if notes.is_empty() {

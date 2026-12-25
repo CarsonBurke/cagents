@@ -2,6 +2,13 @@ use super::*;
 use crate::worktree_deletion::Content;
 
 fn deleted(label: &str) -> Deleted {
+    deleted_with(label, |_| {})
+}
+
+fn deleted_with(
+    label: &str,
+    change: impl FnOnce(&mut crate::worktree_content::Inspection),
+) -> Deleted {
     let worktree_deletion::Answer::Reviewed(review) = worktree_deletion::Answer::clean() else {
         unreachable!()
     };
@@ -15,6 +22,7 @@ fn deleted(label: &str) -> Deleted {
         unreachable: false,
         beyond_snapshot: false,
     };
+    change(inspection);
     let refname = format!("refs/cagents/snapshots/{label}");
     Deleted {
         project: ProjectId::new(),
@@ -294,6 +302,111 @@ fn a_restore_without_unsaved_work_still_names_the_ignored_files() {
         mixed.details.as_deref(),
         Some("a: its ignored files didn't come back: .env.")
     );
+}
+
+/// A repository inside the worktree is in no snapshot, so nothing but the
+/// result says that it is gone, and it stays until it is read.
+#[test]
+fn a_restored_worktree_says_which_repositories_inside_it_are_gone() {
+    let holding = |paths: &[&str]| {
+        let deleted = deleted_with("a", |inspection| {
+            inspection.nested = paths.iter().map(|path| (*path).to_owned()).collect();
+        });
+        report(&[(deleted, Ok(restored(None)))])
+    };
+    let one = holding(&["vendor"]);
+    assert_eq!(
+        one.message,
+        "Restored a with the unsaved work. \
+         The Git repository inside it, vendor, didn't come back."
+    );
+    assert_eq!(one.details, None);
+    assert!(one.kept);
+    assert_eq!(
+        holding(&["vendor", "tools/b", "tools/c", "tools/d"]).message,
+        "Restored a with the unsaved work. \
+         The Git repositories inside it, vendor, tools/b, tools/c and 1 more, didn't come back."
+    );
+}
+
+/// Such a file is there again, but not all that was in it.
+#[test]
+fn a_restored_worktree_says_which_files_git_did_not_store_whole() {
+    let deleted = deleted_with("a", |inspection| {
+        inspection.filtered = vec!["notes.ipynb".into()];
+    });
+    let notice = report(&[(deleted, Ok(restored(None)))]);
+    assert_eq!(
+        notice.message,
+        "Restored a with the unsaved work. \
+         Git doesn't store all of notes.ipynb. What it leaves out didn't come back."
+    );
+    assert_eq!(notice.details, None);
+    assert!(notice.kept);
+}
+
+/// The message says each kind once, and the details whose it is.
+#[test]
+fn several_restored_worktrees_say_what_each_of_them_lacks() {
+    let nested = |label| {
+        deleted_with(label, |inspection| {
+            inspection.nested = vec!["vendor".into()]
+        })
+    };
+    let everything = deleted_with("c", |inspection| {
+        inspection.nested = vec!["tools".into()];
+        inspection.filtered = vec!["notes.ipynb".into()];
+        inspection.ignored = vec![crate::worktree_content::IgnoredEntry {
+            path: ".env".into(),
+            directory: false,
+        }];
+        inspection.ignored_total = 1;
+    });
+    let both = report(&[
+        (nested("a"), Ok(restored(None))),
+        (nested("b"), Ok(restored(None))),
+    ]);
+    assert_eq!(
+        both.message,
+        "Restored 2 worktrees with the unsaved work, but not the Git repositories inside them."
+    );
+    assert_eq!(
+        both.details.as_deref(),
+        Some(
+            "a: The Git repository inside it, vendor, didn't come back.\n\
+             b: The Git repository inside it, vendor, didn't come back."
+        )
+    );
+    assert!(both.kept);
+
+    let lacking = "c: its ignored files didn't come back: .env.\n\
+                   c: The Git repository inside it, tools, didn't come back.\n\
+                   c: Git doesn't store all of notes.ipynb. What it leaves out didn't come back.";
+    let all = report(&[
+        (deleted("a"), Ok(restored(None))),
+        (everything.clone(), Ok(restored(None))),
+    ]);
+    assert_eq!(
+        all.message,
+        "Restored 2 worktrees with the unsaved work, but not their ignored files or \
+         the Git repositories inside them or the parts of files that Git doesn't store."
+    );
+    assert_eq!(all.details.as_deref(), Some(lacking));
+    assert!(all.kept);
+
+    // Also when another didn't come back at all, of which nothing is said yet.
+    let some = report(&[
+        (everything, Ok(restored(None))),
+        (nested("b"), Err(refused())),
+    ]);
+    assert_eq!(some.message, "Restored c, but not b.");
+    let details = some.details.as_deref().unwrap();
+    assert!(
+        details.starts_with(&format!("b: Something is there\n{lacking}\n")),
+        "{details}"
+    );
+    assert!(!details.contains("vendor"), "{details}");
+    assert_eq!(some.severity, NoticeSeverity::Error, "it never expires");
 }
 
 /// A worktree made again and deleted again has the same name, so restoring one

@@ -298,6 +298,7 @@ pub(super) struct Saved {
     /// The ignored files that went with the folder, by name, which no snapshot
     /// keeps; `None` when there were none.
     pub(super) ignored: Option<String>,
+    pub(super) beyond: BeyondSnapshot,
     /// `None` when the answer that named it was lost.
     pub(super) refname: Option<String>,
 }
@@ -319,6 +320,7 @@ impl Saved {
         Some(Self {
             held,
             ignored: inspection.and_then(left_out),
+            beyond: inspection.map(BeyondSnapshot::of).unwrap_or_default(),
             refname,
         })
     }
@@ -326,6 +328,46 @@ impl Saved {
     /// Whether it surely has unsaved work.
     pub(super) fn unsaved(&self) -> bool {
         matches!(self.held, Held::Changes | Held::Work)
+    }
+}
+
+/// What of a worktree no snapshot keeps besides its ignored files. Each begins
+/// a sentence that ends with what becomes of it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) struct BeyondSnapshot {
+    /// The Git repositories inside it.
+    pub(super) nested: Option<String>,
+    /// What Git leaves out of the files it doesn't store whole.
+    pub(super) filtered: Option<String>,
+}
+
+impl BeyondSnapshot {
+    fn of(inspection: &crate::worktree_content::Inspection) -> Self {
+        let names = |all: &[String]| named(&all.iter().map(String::as_str).collect::<Vec<_>>(), 0);
+        Self {
+            nested: match inspection.nested.as_slice() {
+                [] => None,
+                [one] => Some(format!("The Git repository inside it, {one},")),
+                several => Some(format!(
+                    "The Git repositories inside it, {},",
+                    names(several)
+                )),
+            },
+            filtered: (!inspection.filtered.is_empty()).then(|| {
+                format!(
+                    "Git doesn't store all of {}. What it leaves out",
+                    names(&inspection.filtered)
+                )
+            }),
+        }
+    }
+
+    /// What a restored worktree lacks of it, as sentences.
+    pub(super) fn missing(&self) -> impl Iterator<Item = String> {
+        [&self.nested, &self.filtered]
+            .into_iter()
+            .flatten()
+            .map(|lost| format!("{lost} didn't come back."))
     }
 }
 
@@ -762,23 +804,17 @@ pub(super) fn consequences(review: &Review, telling: Telling) -> Consequences {
             }
         }
     }
-    let names = |all: &[String]| named(&all.iter().map(String::as_str).collect::<Vec<_>>(), 0);
-    match inspection.nested.as_slice() {
-        [] => {}
-        [one] => said.lost.push(format!(
-            "The Git repository inside it, {one}, can't be saved and will be lost."
-        )),
-        several => said.lost.push(format!(
-            "The Git repositories inside it, {}, can't be saved and will be lost.",
-            names(several)
-        )),
-    }
-    if !inspection.filtered.is_empty() {
-        said.lost.push(format!(
-            "Git doesn't store all of {}. What it leaves out will be lost.",
-            names(&inspection.filtered)
-        ));
-    }
+    let beyond = BeyondSnapshot::of(inspection);
+    said.lost.extend(
+        beyond
+            .nested
+            .map(|nested| format!("{nested} can't be saved and will be lost.")),
+    );
+    said.lost.extend(
+        beyond
+            .filtered
+            .map(|filtered| format!("{filtered} will be lost.")),
+    );
     if let Some(ignored) = notable_ignored(inspection) {
         said.lost.push(ignored);
     }
