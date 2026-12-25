@@ -111,7 +111,7 @@ impl Held {
     }
 
     fn clear_abandoned(&self, checkout: &Path, first: bool) {
-        let Some(common) = project_location::common_directory(checkout) else {
+        let Some(common) = project_location::find_common_directory(checkout) else {
             return;
         };
         let mut locks = candidates(&common);
@@ -144,7 +144,7 @@ enum Outcome {
 }
 
 fn clear_on(computer: &Computer<'_>, checkout: &Path) -> Outcome {
-    let Some(common) = project_location::common_directory(checkout) else {
+    let Some(common) = project_location::find_common_directory(checkout) else {
         return Outcome::Removed(Vec::new());
     };
     let mut dead = candidates(&common)

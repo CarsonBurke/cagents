@@ -443,6 +443,8 @@ pub(in crate::host) fn previous_new_feedback(
     let registry = registry(host)?;
     let store = registry.lock().unwrap_or_else(|p| p.into_inner());
     let origin = starter(by);
+    let project = store.project_of_repository(&candidate.project)?;
+    let project = project.as_ref().unwrap_or(&candidate.project);
     let Some(request) =
         store.submitted_request(&origin, &feedback_key(candidate.id, feedback_id))?
     else {
@@ -451,7 +453,7 @@ pub(in crate::host) fn previous_new_feedback(
     if !text.is(&request.prompt)
         || !matches!(&request.destination, Destination::New(spec)
             if spec.target.directory == candidate.worktree
-                && spec.target.repository == candidate.project
+                && spec.target.repository == *project
                 && spec.target.channel().is_some()
                 && provider.is_none_or(|provider| spec.provider == provider)
                 && account.is_none_or(|account| spec.account.as_ref() == Some(account)))
@@ -474,11 +476,15 @@ pub(in crate::host) fn deliver_new(
     provider: Option<Provider>,
     account: Option<AccountId>,
 ) -> Result<FeedbackDelivery, String> {
+    let project = registry(host)?
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .project_of_repository(&candidate.project)?;
     let spec = Spec {
         provider: choose_provider(host, candidate, provider, account.as_ref())?,
         account: account.clone(),
         target: Target {
-            repository: candidate.project.clone(),
+            repository: project.unwrap_or_else(|| candidate.project.clone()),
             directory: candidate.worktree.clone(),
             placement: Some(Placement::Channel(channel)),
         },

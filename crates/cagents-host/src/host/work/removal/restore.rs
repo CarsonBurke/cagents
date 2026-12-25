@@ -282,7 +282,7 @@ fn refuse_losing_later(
     let Some(later) = later else {
         return Ok(());
     };
-    let common = crate::project_location::common_directory(repository).ok_or_else(|| {
+    let common = crate::project_location::find_common_directory(repository).ok_or_else(|| {
         format!(
             "Git still has a record of a worktree at {}, whose folder is gone, but the project's repository can't be read. Try again once it can",
             later.path.display()

@@ -1093,7 +1093,7 @@ pub fn make_whole(
     fill: impl FnOnce(&Path, &Hold) -> Result<(), String>,
 ) -> Result<(), String> {
     let text = |error: io::Error| error.to_string();
-    let common = crate::project_location::common_directory(project)
+    let common = crate::project_location::find_common_directory(project)
         .ok_or("The project's repository can't be found")?;
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(text)?;
@@ -1177,7 +1177,7 @@ pub fn underway(project: &Path, path: &Path, reason: &str) -> Option<Progress> {
     } else {
         Progress::Unfinished(folder.clone())
     };
-    let Some(common) = crate::project_location::common_directory(project) else {
+    let Some(common) = crate::project_location::find_common_directory(project) else {
         return Some(unfinished);
     };
     let record = match fs::OpenOptions::new()
@@ -1225,7 +1225,7 @@ pub fn recover_now(project: &Path) {
 }
 
 fn recover_those(project: &Path, due: impl Fn(uuid::Uuid) -> bool) {
-    let Some(common) = crate::project_location::common_directory(project) else {
+    let Some(common) = crate::project_location::find_common_directory(project) else {
         return;
     };
     let Ok(entries) = fs::read_dir(records(&common)) else {

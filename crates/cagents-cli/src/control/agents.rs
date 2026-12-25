@@ -1084,7 +1084,7 @@ fn has_pull_request_remote(remotes: &[cagents::repository::RemoteRecord]) -> boo
 /// pull requests. Plain folders and local-only repositories have no pull
 /// requests for cagents to send problems back from.
 fn project_may_have_pull_requests(project: &Path) -> bool {
-    let Some(common) = cagents::project_location::common_directory(project) else {
+    let Some(common) = cagents::project_location::find_common_directory(project) else {
         return false;
     };
     let Ok(remotes) = cagents::repository::RepositoryService::system("git")
