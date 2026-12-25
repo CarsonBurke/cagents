@@ -5580,6 +5580,25 @@ fn revealing_the_diff_top_survives_the_leading_block_being_measured() {
 }
 
 #[test]
+fn revealing_a_diff_line_waits_for_the_diff() {
+    let card = CardId::new();
+    let (mut runtime, _) = diff_runtime(card);
+    runtime.source_surface = SourceSurface::Editor;
+    drop(runtime.update(RepositoryAction::RevealDiffLine { card, line: 80 }));
+    assert_eq!(runtime.source_surface, SourceSurface::Diff);
+    assert!(runtime.pending_diff_source.is_some());
+    runtime.set_diff_state(
+        DiffBasis::IndexToWorktree,
+        DiffState::ready(staged_text_diff(crate::diff_view::build_diff(
+            "",
+            &"line\n".repeat(200),
+        ))),
+    );
+    assert!(runtime.pending_diff_source.is_none());
+    assert_eq!(diff_source_line(&runtime), Some(80));
+}
+
+#[test]
 fn annotated_file_reopen_restores_logical_anchor_after_async_load() {
     for (saved, scrolled, expected) in [
         (350.0, None, 350.0),

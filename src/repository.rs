@@ -66,6 +66,7 @@ pub use private_index::{IndexCopy, PrivateIndexes};
 mod stale_worktree_lock;
 #[cfg(feature = "ui")]
 pub use stale_worktree_lock::WorktreeLockStatus;
+mod stashed_work;
 mod worktree_setup_intent;
 pub use worktree_setup_intent::{WorktreeSetupIntent, WorktreeSetupPlan};
 mod worktree_preview;
