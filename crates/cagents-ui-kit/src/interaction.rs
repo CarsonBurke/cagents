@@ -1236,6 +1236,47 @@ pub fn context_menu_lazy<'a, Message: Clone + 'static>(
     .into()
 }
 
+/// `row`, which opens its own menu with `menu`: on a right click, and on the
+/// Menu key or Shift+F10 while the row or a control in it has the keyboard.
+/// For a menu the application draws beside the row itself, such as a
+/// [`crate::ui_controls::popover`]; [`context_menu`] draws one at the press.
+///
+/// `None` while the row offers no menu keeps the row's state as it is.
+pub fn row_menu<'a, Message: Clone + 'a>(
+    row: impl Into<Element<'a, Message>>,
+    menu: Option<Message>,
+) -> Element<'a, Message> {
+    let row = widget::mouse_area(row);
+    Effect {
+        content: match menu {
+            Some(menu) => row.on_right_press(menu),
+            None => row,
+        }
+        .into(),
+        kind: Kind::ContextMenu,
+        tip: None,
+        on_focused_key: None,
+    }
+    .into()
+}
+
+/// Whether a press of `key` asks for the menu of what has the keyboard: the
+/// Menu key, or Shift+F10.
+pub fn is_menu_key(
+    key: &cosmic::iced::keyboard::Key,
+    modifiers: cosmic::iced::keyboard::Modifiers,
+) -> bool {
+    use cosmic::iced::keyboard::{Key, key::Named};
+    if modifiers.control() || modifiers.alt() || modifiers.logo() {
+        return false;
+    }
+    match key {
+        Key::Named(Named::ContextMenu) => true,
+        Key::Named(Named::F10) => modifiers.shift(),
+        _ => false,
+    }
+}
+
 thread_local! {
     /// Whether the last press a [`notes_input`] surface saw was the
     /// pointer's or a finger's rather than a key's.
@@ -4178,17 +4219,9 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
         if matches!(self.kind, Kind::ContextMenu)
             && !shell.is_event_captured()
             && let Event::Keyboard(cosmic::iced::keyboard::Event::KeyPressed {
-                key: cosmic::iced::keyboard::Key::Named(key),
-                modifiers,
-                ..
+                key, modifiers, ..
             }) = event
-            && match key {
-                cosmic::iced::keyboard::key::Named::ContextMenu => modifiers.is_empty(),
-                cosmic::iced::keyboard::key::Named::F10 => {
-                    *modifiers == cosmic::iced::keyboard::Modifiers::SHIFT
-                }
-                _ => false,
-            }
+            && is_menu_key(key, *modifiers)
         {
             let mut menu = KeyboardMenu::default();
             self.content.as_widget_mut().operate(

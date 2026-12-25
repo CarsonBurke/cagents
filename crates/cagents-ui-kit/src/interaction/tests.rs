@@ -1481,6 +1481,43 @@ fn an_arrow_in_a_keyboard_list_shows_the_reached_rows_tip() {
     assert_eq!(tips.shown(), [true, false], "back up the list");
 }
 
+/// The Menu key and Shift+F10 ask for a row's menu while the row has the
+/// keyboard, and for none while it offers none.
+#[test]
+fn a_rows_menu_opens_by_key_while_the_row_has_the_keyboard() {
+    use cosmic::iced::keyboard::{self, Key, Location, Modifiers, key::Named};
+    let press = |named, modifiers| {
+        Event::Keyboard(keyboard::Event::KeyPressed {
+            key: Key::Named(named),
+            modified_key: Key::Named(named),
+            physical_key: keyboard::key::Physical::Unidentified(
+                keyboard::key::NativeCode::Unidentified,
+            ),
+            location: Location::Standard,
+            modifiers,
+            text: None,
+            repeat: false,
+        })
+    };
+    let row = |menu| {
+        row_menu(
+            widget::button::text("Row")
+                .id(Id::new("menu.row"))
+                .on_press(1u8),
+            menu,
+        )
+    };
+    let mut tips = Tips::new(row(Some(2)));
+    let menu_key = press(Named::ContextMenu, Modifiers::empty());
+    assert!(tips.send(menu_key.clone()).is_empty(), "it has no keyboard");
+    tips.focus("menu.row");
+    assert_eq!(tips.send(menu_key.clone()), [2]);
+    assert_eq!(tips.send(press(Named::F10, Modifiers::SHIFT)), [2]);
+    assert!(tips.send(press(Named::F10, Modifiers::empty())).is_empty());
+    tips.rebuild(row(None));
+    assert!(tips.send(menu_key).is_empty());
+}
+
 /// With the pointer resting on one control and its tip open, Tab to
 /// another opens that one's tip in its place; the pointer moving on
 /// takes over again (#5845).

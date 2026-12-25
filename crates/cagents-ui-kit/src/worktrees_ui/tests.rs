@@ -1237,3 +1237,54 @@ fn a_row_reports_that_it_has_shown_why_its_worktree_is_still_there() {
         cache = ui.into_cache();
     }
 }
+
+/// The Menu key opens the menu of the checkout or folder that has the
+/// keyboard, and puts the keyboard in it.
+#[test]
+fn the_menu_key_opens_the_menu_of_the_focused_row() {
+    use crate::ui_controls::accessibility_probe;
+    let projects = vec![
+        project("cagents", vec![worktree("/src/cagents", "main", 0)]),
+        project("notes", vec![]).with_kind(ProjectKind::Folder),
+    ];
+    let checkout = Menu::Worktree(projects[0].id, projects[0].worktrees[0].id);
+    let folder = Menu::Folder(projects[1].id);
+    let mut state = State::default();
+    state.refresh(1, &projects);
+    let shortcuts = crate::settings::KeyboardShortcuts::default();
+    let view = |modal_open| View {
+        state: &state,
+        projects: &projects,
+        editors: &[],
+        device: None,
+        current: None,
+        focused: true,
+        modal_open,
+        shortcuts: &shortcuts,
+    };
+    let rows = |modal_open| {
+        let view = view(modal_open);
+        [
+            (
+                view.worktree(&projects[0], &projects[0].worktrees[0]),
+                checkout,
+            ),
+            (view.folder(&projects[1]), folder),
+        ]
+    };
+    for (row, menu) in rows(false) {
+        let published = accessibility_probe::press_menu_key(row, menu.control_id("open"));
+        assert!(
+            matches!(published[..], [Action::RowMenu(opened)] if opened == menu),
+            "{published:?}"
+        );
+    }
+    for (row, menu) in rows(true) {
+        assert!(accessibility_probe::press_menu_key(row, menu.control_id("open")).is_empty());
+    }
+    let scope = crate::ui_controls::popover_scope(&checkout.control_id("open"));
+    assert!(matches!(
+        state.update(Action::RowMenu(checkout)),
+        Some(Effect::EnterMenu(entered)) if entered == scope
+    ));
+}
