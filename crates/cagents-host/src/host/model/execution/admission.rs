@@ -28,7 +28,7 @@ use crate::{
         waiting_work::{For, TEXT_BYTES},
     },
     commands::RunError,
-    model::{AgentId, ChannelId, RunId},
+    model::{AgentId, ChannelId, RunId, TerminalId},
     workspace_model::TARGET_PROJECT_NOT_OPEN,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
@@ -625,6 +625,13 @@ pub(in crate::host) struct WaitingRun {
     pub(in crate::host) waits: For,
 }
 
+/// Follow-up work produced when [`Registry::drop_waiting_run`] removes a queued run.
+pub(in crate::host) struct DropWaitingOutcome {
+    /// Linked device name that now has a durable removal reply stored on the
+    /// original `state = 'read'` message row and should be woken to drain it.
+    pub(in crate::host) cross_device_reply: Option<String>,
+}
+
 impl Registry {
     /// `agent`'s runs that no provider has been given, in the order they go.
     /// One that carries on a turn was given before, so it only holds up the
@@ -693,17 +700,23 @@ impl Registry {
     }
 
     /// Ends `run`, one of `agent`'s [`Self::waiting_agent_runs`], for good
-    /// and for the reason `why`, as the person dropped it. Returns it, or
-    /// `None` where it may have gone to the provider. `undelivered` is
-    /// whether the dispatcher that claimed it is known to hold its prompt back.
+    /// and for the reason `why`, as the person dropped it. Atomically records
+    /// the removal reply to the message's sender (locally or as a durable
+    /// cross-device reply blob) in the same transaction. Returns `None` where
+    /// the run may already have gone to the provider. `undelivered` is whether
+    /// the dispatcher that claimed it is known to hold its prompt back.
+    #[allow(clippy::too_many_arguments)]
     pub(in crate::host) fn drop_waiting_run(
         &mut self,
         agent: AgentId,
         run: RunId,
         undelivered: bool,
         why: &str,
+        agent_label: &str,
+        agent_title: Option<&str>,
+        agent_session: Option<TerminalId>,
         now_ms: u64,
-    ) -> Result<Option<WaitingRun>, String> {
+    ) -> Result<Option<DropWaitingOutcome>, String> {
         let Some(waiting) = self
             .waiting_agent_runs(agent)?
             .into_iter()
@@ -728,8 +741,19 @@ impl Registry {
         };
         let revision = read_agent_run(&tx, run)?.revision;
         advance_agent_run_in(&tx, run, revision, dropped, now_ms, Settler::PutAway)?;
+        let (local_posted, cross_device_reply) = mailbox::record_removed_run_reply_in(
+            &tx,
+            &waiting.key,
+            agent_label,
+            agent_title,
+            agent_session,
+            now_ms,
+        )?;
         tx.commit().map_err(|error| error.to_string())?;
-        Ok(Some(waiting))
+        if local_posted {
+            self.mail_posted.notify();
+        }
+        Ok(Some(DropWaitingOutcome { cross_device_reply }))
     }
 }
 
