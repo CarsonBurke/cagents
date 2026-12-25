@@ -6547,6 +6547,113 @@ fn agent_addresses_publish_once_per_step_and_keep_the_first_observation() {
     handle.close().unwrap();
 }
 
+/// A saved conversation is read a page at a time, and a search reads on to its
+/// start.
+#[test]
+fn a_search_reads_the_whole_of_a_saved_conversation() {
+    use crate::chat::find::{Earlier, Request, Start};
+    struct Saved {
+        pages: Vec<Vec<Item>>,
+        put_off: Arc<std::sync::atomic::AtomicUsize>,
+    }
+    impl Saved {
+        fn page(&mut self) -> Event {
+            Event::History {
+                items: self.pages.pop().unwrap(),
+                has_earlier: !self.pages.is_empty(),
+                unfetched: None,
+            }
+        }
+    }
+    impl Adapter for Saved {
+        fn initialize(&mut self) -> Result<Step, String> {
+            Ok(Step {
+                events: vec![self.page()],
+                ..Step::default()
+            })
+        }
+        fn command(&mut self, command: Command) -> Result<Step, String> {
+            assert_eq!(command, Command::LoadEarlier);
+            self.initialize()
+        }
+        // It reads on only for someone who asks.
+        fn fill_earlier(&mut self) -> Result<Option<Step>, String> {
+            self.put_off.fetch_add(1, Ordering::SeqCst);
+            Ok(None)
+        }
+        fn receive(&mut self, _: Value) -> Result<Step, String> {
+            Err("A saved conversation has no provider".into())
+        }
+    }
+
+    let spec = ProcessSpec {
+        stdout_noise: None,
+        followed: false,
+        execution: None,
+        messages: None,
+        unset_environment: Default::default(),
+        transport: TransportSpec::History,
+        program: "unused-history-reader".into(),
+        arguments: Vec::new(),
+        working_directory: std::env::temp_dir(),
+        environment: Default::default(),
+    };
+    let page = |name: &str| {
+        (0..super::store::WINDOW_ITEMS * 2)
+            .map(|index| text(&format!("{name}-{index}"), "something else"))
+            .collect::<Vec<_>>()
+    };
+    let mut first = page("first");
+    first[0] = text("said", "the shed is tidy");
+    let put_off = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut adapter: Box<dyn Adapter> = Box::new(Saved {
+        pages: vec![
+            first,
+            page("second"),
+            vec![text("newest", "something else")],
+        ],
+        put_off: Arc::clone(&put_off),
+    });
+    let mut initial = adapter.initialize().unwrap();
+    let store = preflight(&spec, &mut initial).unwrap();
+    let handle = LocalHandle::start(spec, adapter, initial, store, None, |_| {}).unwrap();
+    handle.set_visible(true);
+    // The window has room, and that alone doesn't have the rest read.
+    until(&handle, |_| put_off.load(Ordering::SeqCst) == 1);
+
+    let mut from = Start::Newest;
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let found = loop {
+        let found = handle
+            .find(&Request {
+                chat: crate::model::TerminalId::new(),
+                query: "shed".into(),
+                from,
+                directory: String::new(),
+                home: None,
+                retry: false,
+                known: None,
+                words: false,
+                message: None,
+            })
+            .unwrap();
+        if !found.matches.is_empty() {
+            break found;
+        }
+        assert!(
+            !found.done || found.earlier == Earlier::Loading,
+            "the rest is still to come: {:?}",
+            found.earlier
+        );
+        assert!(Instant::now() < deadline, "the start was never read");
+        from = Start::Before(found.next);
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    assert_eq!(found.matches[0].item, "said");
+    assert_eq!(found.matches[0].index, 0);
+    handle.close().unwrap();
+}
+
 #[test]
 fn agent_addresses_have_a_separate_budget_from_initial_presentation() {
     let spec = ProcessSpec {

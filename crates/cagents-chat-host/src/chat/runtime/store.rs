@@ -382,6 +382,9 @@ enum Fill {
     /// The provider failed a history request. Nothing asks again until a
     /// page arrives, as with a page the reader asks for.
     Unanswered,
+    /// It takes far more reading than a page, which is only done for someone
+    /// who asks for it.
+    PutOff,
 }
 
 struct CacheDirectory {
@@ -2758,11 +2761,22 @@ impl Store {
         self.pending_earlier = None;
         self.pending_pivot = None;
     }
+    /// The page takes more reading than a window with room for it is worth.
+    /// It waits until someone asks for it.
+    pub(super) fn history_put_off(&mut self) {
+        self.history_failed();
+        self.fill = Fill::PutOff;
+    }
+    /// Whether someone asks for the page [`Store::fill`] would, rather than
+    /// the window having room for it.
+    pub(super) fn fill_is_asked_for(&self) -> bool {
+        self.own_short || self.finding()
+    }
     /// Whether [`Store::fill`] would ask for a page now.
     pub(super) fn wants_fill(&self) -> bool {
         (self.own_short || ((self.room || self.finding()) && !self.dirty))
             && self.provider_earlier
-            && self.fill == Fill::Idle
+            && (self.fill == Fill::Idle || (self.fill == Fill::PutOff && self.fill_is_asked_for()))
             && self.pending_earlier.is_none()
     }
     /// End the next window at `pivot`, or at `first` when the window has no
