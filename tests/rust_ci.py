@@ -116,18 +116,18 @@ class Requests(unittest.TestCase):
 
     def run(self, result=None):
         with mock.patch.object(ci, "LISTING", 0), mock.patch.object(ci.subprocess, "run", self.gh), mock.patch.object(ci.time, "sleep", self.sleep), \
-                mock.patch.object(ci.time, "time", lambda: self.now):
+                mock.patch.object(ci.time, "time", lambda: self.now), mock.patch.object(ci.random, "sample", lambda all, _: list(all)):
             return super().run(result)
 
     def sleep(self, seconds):
         self.now += seconds
 
     def add(self, lanes, status="queued", conclusion=None, sha=SHA, branch="fix/it", event="workflow_dispatch",
-            age=600, did=(ci.PLAN_STEP, *ci.RUST_STEPS)):
+            age=600, did=(ci.PLAN_STEP, *ci.RUST_STEPS), title="Rust"):
         """A run with a job for each of LANES, the first in STATUS and any others queued, AGE seconds old."""
         created = datetime.fromtimestamp(self.now - age, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         run = {"id": len(self.runs) + 1, "event": event, "status": status, "head_sha": sha, "head_branch": branch,
-               "created_at": created, "html_url": f"https://runs/{len(self.runs) + 1}"}
+               "created_at": created, "html_url": f"https://runs/{len(self.runs) + 1}", "display_title": title}
         run["jobs"] = [{"name": f"Rust {lane}", "status": status if lane == lanes[0] else "queued", "created_at": created,
                         "conclusion": conclusion, "steps": [{"name": name, "conclusion": "success"} for name in did]}
                        for lane in lanes]
@@ -173,9 +173,24 @@ class Requests(unittest.TestCase):
     def test_a_request_dispatches_the_lanes_at_the_pull_requests_head(self):
         self.assertEqual(self.request("7"), ("ui,host", f"ui,host at {SHA} (fix/it): https://new\n"))
         self.assertEqual(self.sent, [["workflow", "run", "rust.yml", "-R", "CarsonBurke/cagents", "--ref", "fix/it",
-                                      "-f", "lanes=ui,host", "-f", f"sha={SHA}"]])
+                                      "-f", "lanes=ui,host", "-f", f"sha={SHA}",
+                                      "-f", 'places={"ui": "place-1", "host": "place-2"}']])
         self.assertEqual(self.request("merge-train/9", "--lanes", "cli,editor,ui")[0], "cli,editor,ui")
         self.assertIn("merge-train/9", self.sent[0])
+
+    def test_a_branch_from_before_the_places_is_tested_without_one(self):
+        answer = self.gh
+
+        def gh(command, **options):
+            if any(part.startswith("places=") for part in command):
+                return subprocess.CompletedProcess(command, 1, "", 'could not create workflow dispatch event: HTTP 422: Unexpected inputs provided: ["places"]')
+            return answer(command, **options)
+        self.add(["ui"], "in_progress", sha=self.OLD, branch="fix/other", title='Rust in {"ui": "place-1"}')
+        with mock.patch.object(ci.subprocess, "run", gh), mock.patch.object(ci, "PLACES", ("place-1", "place-2")):
+            started, shown = self.request("7")
+        self.assertEqual((started, self.status, len(self.sent)), ("ui,host", 0, 1))
+        self.assertIn("fix/it has the workflow from before branches took turns; merge main into it\n", shown)
+        self.assertNotIn("starts after", shown)
 
     def test_a_request_asks_github_about_the_branch_it_names_and_no_other(self):
         asked = []
@@ -277,6 +292,29 @@ class Requests(unittest.TestCase):
         started, shown = self.request("7")
         self.assertEqual((started, self.status), ("ui,host", 0))
         self.assertIn("starting without another look at GitHub: gh: refused", shown)
+        self.assertIn('places={"ui": "place-1", "host": "place-2"}', self.sent[0])
+
+    def test_a_lane_takes_its_turn_where_the_fewest_branches_jobs_do(self):
+        def add(places, *state, branch="fix/other"):
+            return self.add(list(places), *state, sha=self.OLD, branch=branch, title=f"Rust in {json.dumps(places)}")
+        with mock.patch.object(ci, "PLACES", ("place-1", "place-2", "place-3")):
+            add({"ui": "place-1", "host": "place-1"}, "in_progress")
+            add({"ui": "place-2"}, "in_progress")
+            add({"host": "place-2"}, "pending")
+            add({"ui": "place-3"}, "completed", "success")
+            add({"cli": "place-9"}, "in_progress")         # from a branch that has more of them
+            for title in ("Rust", "Rust in {", 'Rust in {"ui": ["place-3"]}'):
+                self.add(["ui"], "in_progress", sha=self.OLD, branch="fix/other", title=title)
+            add({"cli": "place-3", "ui": "place-1"}, "in_progress")["jobs"][0]["status"] = "completed"
+            started, shown = self.request("7", "--lanes", "ui,host")
+            self.assertIn('places={"ui": "place-3", "host": "place-2"}', self.sent[0])
+            self.assertNotIn("ui starts after", shown)
+            self.assertIn("\nhost starts after 2 other jobs: branches take turns on 3 machines, so that main finds one\n", shown)
+            # What this request replaces is in nobody's way.
+            replaced = add({"ui": "place-3"}, "pending", branch="fix/it")
+            self.request("7", "--lanes", "ui")
+            self.assertIn('places={"ui": "place-3"}', self.sent[0])
+            self.assertEqual(self.cancelled(), [replaced["id"]])
 
     def test_the_steps_a_request_judges_a_job_by_are_the_workflows(self):
         for step in (ci.PLAN_STEP, *ci.RUST_STEPS):
@@ -805,8 +843,9 @@ class Workflow(unittest.TestCase):
         self.assertIn("      TESTED: ${{ github.event.workflow_run.head_sha || github.sha }}\n", WORKFLOW)
         self.assertEqual(re.findall(r"^\s*ref: (.+)$", WORKFLOW, re.MULTILINE), ["${{ env.TESTED }}"])
         self.assertIn('test "$(git rev-parse HEAD)" = "$TESTED"\n', steps()["Verify the source remains unchanged"])
-        [title] = re.findall(r"^run-name: (.+)$", WORKFLOW, re.MULTILINE)
-        self.assertIn("format('Rust at {0}', github.event.workflow_run.head_sha)", title)
+        [title] = re.findall(r"^run-name: >-\n((?:  .+\n)+)", WORKFLOW, re.MULTILINE)
+        self.assertEqual(" ".join(title.split()), "${{ github.event_name == 'workflow_run' && format('Rust at {0}', github.event.workflow_run.head_sha) "
+                                                  "|| inputs.places && format('Rust in {0}', inputs.places) || 'Rust' }}")
 
     def test_no_run_step_expands_what_a_caller_wrote(self):
         for step in steps().values():
@@ -954,9 +993,13 @@ class Workflow(unittest.TestCase):
         self.assertEqual(group, f"rust-${{{{ {OF_MAIN} && (({even}) && 'main-even' || 'main-odd') || github.run_id }}}}")
         self.assertNotIn("cancel-in-progress", WORKFLOW)
 
-    def test_a_job_waits_only_for_a_runner(self):
-        # A group for the jobs would have them wait for one another first.
-        self.assertEqual(re.findall(r"^( *)concurrency:", WORKFLOW, re.MULTILINE), [""])
+    def test_a_branchs_job_waits_for_its_place_and_mains_only_for_a_runner(self):
+        [group] = re.findall(r"^    concurrency:\n(?:      #.*\n)+((?:      \w.*\n)+)", WORKFLOW, re.MULTILINE)
+        # Without `max`, a job that waits would be cancelled by the next one.
+        self.assertEqual(group, "      group: rust-${{ fromJSON(inputs.places || '{}')[matrix.lane] || format('{0}-{1}', github.run_id, matrix.lane) }}\n"
+                                "      queue: max\n")
+        self.assertEqual(len(re.findall(r"^ *concurrency:", WORKFLOW, re.MULTILINE)), 2)
+        self.assertGreaterEqual(len(ci.PLACES), len(ci.LANES))
 
 
 class CompileWorkflow(unittest.TestCase):

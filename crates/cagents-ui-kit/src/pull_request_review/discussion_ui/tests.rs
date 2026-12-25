@@ -2668,6 +2668,138 @@ fn a_deleted_comment_comes_back_as_a_new_draft() {
     }
 }
 
+#[test]
+fn deleting_and_undoing_a_cross_side_comment_drops_the_other_sides_start_line() {
+    use crate::github::{AddReviewThreadRequest, ReviewThreadSubject};
+
+    let cases = [
+        // Cross-side with old start_line > new line: must not produce an
+        // inverted, unpostable range (20..=10).
+        (
+            Some(10),
+            Some(20),
+            ReviewDiffSide::Right,
+            Some(ReviewDiffSide::Left),
+            Destination::Line(Anchor {
+                path: "file.rs".into(),
+                side: ReviewDiffSide::Right,
+                start_line: 10,
+                line: 10,
+            }),
+        ),
+        // Cross-side with old start_line <= new line: must not silently map
+        // the old side's line number onto the new side (Right:3..=10).
+        (
+            Some(10),
+            Some(3),
+            ReviewDiffSide::Right,
+            Some(ReviewDiffSide::Left),
+            Destination::Line(Anchor {
+                path: "file.rs".into(),
+                side: ReviewDiffSide::Right,
+                start_line: 10,
+                line: 10,
+            }),
+        ),
+        // Same-side multi-line (explicit or implicit start_side) stays a range.
+        (
+            Some(7),
+            Some(4),
+            ReviewDiffSide::Right,
+            Some(ReviewDiffSide::Right),
+            Destination::Line(Anchor {
+                path: "file.rs".into(),
+                side: ReviewDiffSide::Right,
+                start_line: 4,
+                line: 7,
+            }),
+        ),
+        (
+            Some(7),
+            Some(4),
+            ReviewDiffSide::Left,
+            None,
+            Destination::Line(Anchor {
+                path: "file.rs".into(),
+                side: ReviewDiffSide::Left,
+                start_line: 4,
+                line: 7,
+            }),
+        ),
+        // Malformed inverted or zero start_line collapses to the thread's line.
+        (
+            Some(7),
+            Some(12),
+            ReviewDiffSide::Right,
+            Some(ReviewDiffSide::Right),
+            Destination::Line(Anchor {
+                path: "file.rs".into(),
+                side: ReviewDiffSide::Right,
+                start_line: 7,
+                line: 7,
+            }),
+        ),
+        (
+            Some(7),
+            Some(0),
+            ReviewDiffSide::Right,
+            Some(ReviewDiffSide::Right),
+            Destination::Line(Anchor {
+                path: "file.rs".into(),
+                side: ReviewDiffSide::Right,
+                start_line: 7,
+                line: 7,
+            }),
+        ),
+        // Malformed zero line falls back to a file comment.
+        (
+            Some(0),
+            None,
+            ReviewDiffSide::Right,
+            None,
+            Destination::File("file.rs".into()),
+        ),
+    ];
+
+    for (line, start_line, side, start_side, expected) in cases {
+        let mut conversation = pending_comment();
+        let thread = &mut conversation.threads[0];
+        thread.line = line;
+        thread.start_line = start_line;
+        thread.side = side;
+        thread.start_side = start_side;
+
+        let mut state = ready();
+        read_discussion(&mut state, conversation);
+        drop(state.update_discussion(Action::Delete("comment".into())));
+        drop(state.update_discussion(Action::Finished {
+            generation: state.generation,
+            outcome: Outcome::Applied,
+        }));
+        assert!(offers_undo(&state));
+        drop(state.update_discussion(Action::Undo));
+        assert_eq!(
+            draft(&state),
+            Some((expected.clone(), "Rename this".into()))
+        );
+
+        if let Destination::Line(anchor) = expected {
+            let request = AddReviewThreadRequest {
+                review_id: "PRR_1".into(),
+                path: anchor.path,
+                subject: ReviewThreadSubject::Lines {
+                    line: anchor.line,
+                    side: anchor.side,
+                    start_line: (anchor.start_line != anchor.line).then_some(anchor.start_line),
+                    start_side: (anchor.start_line != anchor.line).then_some(anchor.side),
+                },
+                body: "Rename this".into(),
+            };
+            assert!(request.validate().is_ok(), "undone draft must be postable");
+        }
+    }
+}
+
 /// A draft comment's Edit and Delete are icons in its card that say,
 /// while disabled, why: GitHub's own refusal, or the review write that
 /// has to finish first.
@@ -3785,6 +3917,119 @@ fn asking_an_agent_hands_over_only_what_the_person_wrote() {
     }
     drop(state.update_discussion(Action::HandedOver(Some("Why two reads?".into()))));
     assert_eq!(state.discussion.comment.text(), "");
+}
+
+#[test]
+fn posting_a_comment_is_blocked_while_asking_an_agent() {
+    let (mut state, api) = commented("Why two reads?");
+    assert!(matches!(
+        press_in_box(&state, "Comment on GitHub"),
+        Some(Action::PostComment)
+    ));
+    drop(state.take_effects());
+
+    drop(state.update_discussion(Action::AskAgent));
+    assert!(state.is_asking(&target(1)));
+    assert_eq!(
+        state.take_effects(),
+        [Effect::AskAgent(AgentAsk {
+            target: target(1),
+            text: "Why two reads?".into(),
+        })]
+    );
+
+    // Posting on GitHub is disabled in the UI, and Ctrl+Enter does nothing,
+    // while the chat lookup is in flight.
+    assert!(press_in_box(&state, "Comment on GitHub").is_none());
+    let post_node = |state: &State| {
+        accessible_nodes(
+            state
+                .comment_box(widget::Id::unique())
+                .expect("a pull request is open")
+                .map(|_| Action::Preview),
+        )
+        .into_iter()
+        .find(|node| node.label() == Some("Comment on GitHub"))
+        .expect("the post button is shown")
+    };
+    let post = post_node(&state);
+    assert!(post.is_disabled());
+    assert_eq!(post.description(), Some("Wait for the agent chat to open"));
+    let id = widget::Id::unique();
+    assert!(
+        sent_from(state.comment_box(id.clone()).expect("it is open"), &id).is_empty(),
+        "Ctrl+Enter does nothing while opening a chat"
+    );
+
+    // Direct PostComment is refused without starting a GitHub write or
+    // cancelling the in-flight agent handoff.
+    let refused = state.update_discussion(Action::PostComment);
+    assert_eq!(refused.units(), 0, "no GitHub mutation is spawned");
+    assert!(!state.discussion.busy);
+    assert_eq!(state.discussion.sent, None);
+    assert!(state.is_asking(&target(1)));
+    assert_eq!(state.discussion.comment.text(), "Why two reads?");
+    assert!(api.comments.lock().unwrap().is_empty());
+
+    // Editing the box while the lookup is in flight still keeps posting
+    // blocked until HandedOver settles the handoff.
+    write_comment(&mut state, " Still looking.");
+    assert_eq!(
+        state.discussion.comment.text(),
+        "Why two reads? Still looking."
+    );
+    assert!(press_in_box(&state, "Comment on GitHub").is_none());
+    let refused = state.update_discussion(Action::PostComment);
+    assert_eq!(refused.units(), 0);
+    assert!(!state.discussion.busy);
+    assert!(state.is_asking(&target(1)));
+
+    // Once HandedOver(None) finishes, posting re-enables with the kept text.
+    drop(state.update_discussion(Action::HandedOver(None)));
+    assert!(!state.is_asking(&target(1)));
+    assert_eq!(
+        state.discussion.comment.text(),
+        "Why two reads? Still looking."
+    );
+    let post = post_node(&state);
+    assert!(!post.is_disabled());
+    assert_eq!(post.description(), Some("Posts to o/r #1 as me"));
+    assert!(matches!(
+        press_in_box(&state, "Comment on GitHub"),
+        Some(Action::PostComment)
+    ));
+    let posting = state.update_discussion(Action::PostComment);
+    assert!(posting.units() > 0);
+    assert!(state.discussion.busy);
+    assert_eq!(state.discussion.sent, Some(cache::Sent::Comment));
+}
+
+#[test]
+fn is_asking_matches_repository_names_case_insensitively() {
+    let (mut state, _) = commented("Why two reads?");
+    state.target.as_mut().unwrap().repository =
+        GitHubRepoKey::new("github.com", None, "Owner", "Repo").unwrap();
+    drop(state.update_discussion(Action::AskAgent));
+
+    let same_lowercase = ReviewTarget {
+        repository: GitHubRepoKey::new("GITHUB.COM", None, "owner", "repo").unwrap(),
+        ..target(1)
+    };
+    let different_number = ReviewTarget {
+        repository: GitHubRepoKey::new("github.com", None, "owner", "repo").unwrap(),
+        ..target(2)
+    };
+    let different_repo = ReviewTarget {
+        repository: GitHubRepoKey::new("github.com", None, "owner", "other").unwrap(),
+        ..target(1)
+    };
+
+    assert!(state.is_asking(&same_lowercase));
+    assert!(!state.is_asking(&different_number));
+    assert!(!state.is_asking(&different_repo));
+
+    drop(state.update_discussion(Action::HandedOver(None)));
+    assert!(!state.is_asking(&same_lowercase));
 }
 
 #[test]

@@ -54,6 +54,7 @@ use crate::{
     host::{
         chat::Availability,
         model::{ClaimOutcome, ConversationClaim, DeliveredFrames, MessageHandoff},
+        torture_fault,
         unfinished::Who,
     },
     model::{MIN_ID_PREFIX, MessageId, RunId, TerminalId, id_prefix},
@@ -893,6 +894,10 @@ fn to_agent(
         }
     };
     super::announce(host, registry);
+    torture_fault::hit_if(
+        accepted.created,
+        torture_fault::AGENT_RUN_AFTER_COMMIT_BEFORE_START,
+    );
     Ok(started(host, registry, &accepted, message.id))
 }
 
@@ -1233,7 +1238,7 @@ fn leave_as(
     let now = super::now();
     // The linked computers that take their sessions' mail now.
     let relayed_peers = host.peers().relayed_peers();
-    let (message, reach, recipient, wrote) = {
+    let (message, reach, recipient, wrote, created) = {
         let mut registry = registry.lock().unwrap_or_else(|p| p.into_inner());
         let model = registry.model()?;
         let lineages = routing_lineages(&registry, &live, session)?;
@@ -1319,6 +1324,7 @@ fn leave_as(
                 .find(|entry| lineage_of(entry.id) == to)
                 .and_then(|entry| title_of(entry.id))
         });
+        let created = kept.is_none();
         let message = match kept {
             Some(kept) => kept,
             None => {
@@ -1358,8 +1364,9 @@ fn leave_as(
             }
             _ => None,
         };
-        (message, reach, recipient, wrote)
+        (message, reach, recipient, wrote, created)
     };
+    torture_fault::hit_if(created, torture_fault::MAILBOX_AFTER_COMMIT_BEFORE_DELIVER);
     if let Some((chat, who)) = wrote {
         crate::host::unfinished::wrote(host, chat, who, stops);
     }
@@ -3168,6 +3175,7 @@ impl Handle {
             .filter(|message| claimed.ids.contains(&message.id));
         let wait = waits.of(entry);
         let began = Instant::now();
+        torture_fault::hit(torture_fault::MAILBOX_AFTER_CLAIM_BEFORE_PROVIDER);
         let begun = match &self.0.frames {
             _ if raw_user_message => handle
                 .begin_courier_prompt(messages[0].body.clone(), entry, None, wait)
