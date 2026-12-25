@@ -22,63 +22,35 @@ pub fn badge<'a, Message: 'a>(
     label: impl Into<Cow<'a, str>> + 'a,
     tone: Tone,
 ) -> Element<'a, Message> {
-    badge_with_width(label.into(), tone, None)
-}
-
-/// A status pill constrained to its table cell. The caller supplies the full
-/// label through a tooltip or accessible name when the caption is shortened.
-pub fn bounded_badge<'a, Message: 'a>(
-    label: impl Into<Cow<'a, str>> + 'a,
-    tone: Tone,
-    width: f32,
-) -> Element<'a, Message> {
-    badge_with_width(label.into(), tone, Some(width.max(0.0)))
-}
-
-fn badge_with_width<'a, Message: 'a>(
-    label: Cow<'a, str>,
-    tone: Tone,
-    width: Option<f32>,
-) -> Element<'a, Message> {
-    // In the pill's own colour; one that is held to its cell fades there.
-    let text: Element<'a, Message> = if width.is_some() {
-        crate::ui_controls::FadeText::caption(label)
-            .class(cosmic::theme::Text::Default)
-            .into()
-    } else {
+    widget::container(
         caption(label)
             .wrapping(iced::widget::text::Wrapping::None)
-            .class(cosmic::theme::Text::Default)
-            .into()
-    };
-    let pill = widget::container(text)
-        .padding(iced::Padding {
-            top: 1.0,
-            right: space::XS + space::XXS,
-            bottom: 1.0,
-            left: space::XS + space::XXS,
-        })
-        .class(cosmic::theme::Container::custom(move |theme| {
-            let color = tone.resolve(theme);
-            let mut wash = color;
-            // Strong enough to read as a filled pill, weak enough that the label
-            // on top keeps its tone; where the tone alone would not read on the
-            // pill, the label leans toward the ink as far as it needs to.
-            wash.a *= 0.18;
-            widget::container::Style {
-                background: Some(iced::Background::Color(wash)),
-                text_color: Some(design::tone_text_color_on_wash(theme, color, wash.a)),
-                border: iced::Border {
-                    radius: design::RADIUS_XS.into(),
-                    ..Default::default()
-                },
+            .class(cosmic::theme::Text::Default),
+    )
+    .padding(iced::Padding {
+        top: 1.0,
+        right: space::XS + space::XXS,
+        bottom: 1.0,
+        left: space::XS + space::XXS,
+    })
+    .class(cosmic::theme::Container::custom(move |theme| {
+        let color = tone.resolve(theme);
+        let mut wash = color;
+        // Strong enough to read as a filled pill, weak enough that the label
+        // on top keeps its tone; where the tone alone would not read on the
+        // pill, the label leans toward the ink as far as it needs to.
+        wash.a *= 0.18;
+        widget::container::Style {
+            background: Some(iced::Background::Color(wash)),
+            text_color: Some(design::tone_text_color_on_wash(theme, color, wash.a)),
+            border: iced::Border {
+                radius: design::RADIUS_XS.into(),
                 ..Default::default()
-            }
-        }));
-    match width {
-        Some(width) => pill.max_width(width).clip(true).into(),
-        None => pill.into(),
-    }
+            },
+            ..Default::default()
+        }
+    }))
+    .into()
 }
 
 /// What a [`count_badge`]'s count says about its section, and so its tone.

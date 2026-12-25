@@ -187,23 +187,6 @@ impl<'a> RichTip<'a> {
         self
     }
 
-    /// `other`'s rows and notes after this tip's own, for one tooltip that
-    /// speaks for several parts under this tip's title. A row or note this
-    /// tip already has is not repeated.
-    pub fn append(mut self, other: RichTip<'a>) -> Self {
-        for row in other.rows {
-            if !self.rows.contains(&row) {
-                self.rows.push(row);
-            }
-        }
-        for note in other.notes {
-            if !self.notes.contains(&note) {
-                self.notes.push(note);
-            }
-        }
-        self
-    }
-
     pub fn title(&self) -> &str {
         &self.title
     }
@@ -900,22 +883,5 @@ mod tests {
                 node.bounds()
             );
         }
-    }
-
-    /// Previews of one account share its notes; the tip says each once.
-    #[test]
-    fn appending_a_tip_repeats_none_of_its_rows_or_notes() {
-        let part = || {
-            RichTip::new("Claude")
-                .row(TipRow::new("Fable", "0% left"))
-                .warning("Limited until it resets.")
-        };
-        let tip = part()
-            .append(part().row(TipRow::new("Weekly", "4% left")))
-            .append(part());
-        assert_eq!(
-            tip.plain(),
-            "Claude\nFable: 0% left\nWeekly: 4% left\nLimited until it resets."
-        );
     }
 }

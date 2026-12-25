@@ -67,57 +67,16 @@ pub fn scrolled_region<'a, M: 'a>(
     .into()
 }
 
-/// A [`surface`] whose whole body scrolls when the window is too short for
-/// it. `height` is the dialog's own: `Shrink` to fit its content, or `Fill`
-/// to take `max_height` whatever it holds.
-///
-/// The viewport runs to the dialog's border, so content leaves through the
-/// dialog's edge and fades into it, rather than being cut off a padding's
-/// width short of it: the vertical padding scrolls with the content. The
-/// sides keep theirs, which holds the fade and the scrollbar's thumb clear
-/// of the rounded corners.
-pub fn scrolling_surface<'a, M: 'a>(
-    content: impl Into<Element<'a, M>>,
-    max_width: f32,
-    max_height: f32,
-    height: Length,
-) -> Element<'a, M> {
-    let edge = space::L - design::BORDER_WIDTH;
-    crate::interaction::opaque(
-        widget::container(crate::interaction::overflow_fade_y(
-            scroller(scrolled_body(
-                content,
-                Padding {
-                    top: edge,
-                    bottom: edge,
-                    ..Padding::ZERO
-                },
-            ))
-            .height(height),
-            design::dialog_base,
-        ))
-        .class(cosmic::theme::Container::Dialog(true))
-        .padding(Padding {
-            top: design::BORDER_WIDTH,
-            bottom: design::BORDER_WIDTH,
-            left: space::L,
-            right: space::L,
-        })
-        .width(Length::Fill)
-        .height(height)
-        .max_width(max_width)
-        .max_height(max_height),
-    )
-}
-
-/// A [`scrolling_surface`] whose closing `actions` stay below the body,
+/// A [`surface`] whose closing `actions` stay below the body,
 /// always in reach: when the window is too short for the whole dialog, only
 /// the body gives up height and scrolls. The dialog fits its content up to
 /// `max_height`.
 ///
 /// The viewport runs from the dialog's top border down to the actions, so
-/// content fades into the gap above them; the gap and the top padding scroll
-/// with the content.
+/// content fades into the gap above them, rather than being cut off a
+/// padding's width short of the border; the gap and the top padding scroll
+/// with the content. The sides keep theirs, which holds the fade and the
+/// scrollbar's thumb clear of the rounded corners.
 pub fn scrolling_surface_with_actions<'a, M: 'a>(
     content: impl Into<Element<'a, M>>,
     actions: impl Into<Element<'a, M>>,

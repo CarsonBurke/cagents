@@ -350,7 +350,7 @@ pub(super) fn touched(touched: &mut bool, event: &Event) {
 /// everywhere, and Enter, which presses the shell's other controls, but not a
 /// chord of either. `Some(false)` is a key still held down, which has changed
 /// it once already, here or in the control it went down on.
-pub(super) fn toggle_key(event: &Event) -> Option<bool> {
+fn toggle_key(event: &Event) -> Option<bool> {
     let Event::Keyboard(keyboard::Event::KeyPressed {
         key,
         modifiers,
@@ -400,28 +400,22 @@ struct State {
 
 /// Whether the keyboard is on a checkbox.
 #[derive(Default)]
-pub(super) struct Focus(bool);
+struct Focus(bool);
 
 impl Focus {
-    pub(super) fn held(&self) -> bool {
+    fn held(&self) -> bool {
         self.0
     }
 
     /// Lets go of it at a press anywhere: its ring is for the keyboard.
-    pub(super) fn put_away<Message>(&mut self, shell: &mut Shell<'_, Message>) {
+    fn put_away<Message>(&mut self, shell: &mut Shell<'_, Message>) {
         if std::mem::take(&mut self.0) {
             shell.request_redraw();
         }
     }
 
     /// Shows `operation` the checkbox `id`, a Tab stop while it is `ready`.
-    pub(super) fn offer(
-        &mut self,
-        ready: bool,
-        id: &Id,
-        bounds: Rectangle,
-        operation: &mut dyn Operation,
-    ) {
+    fn offer(&mut self, ready: bool, id: &Id, bounds: Rectangle, operation: &mut dyn Operation) {
         if ready {
             operation.focusable(Some(id), bounds, self);
         } else {

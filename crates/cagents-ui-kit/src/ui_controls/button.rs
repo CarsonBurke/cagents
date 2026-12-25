@@ -322,10 +322,9 @@ impl<'a, Message: Clone + 'a> From<Button<'a, Message>> for Element<'a, Message>
     }
 }
 
-/// The fill, edge and ink of one button weight in one interaction state.
+/// The fill and ink of one button weight in one interaction state.
 struct Paint {
     fill: Option<iced::Color>,
-    edge: Option<iced::Color>,
     ink: iced::Color,
 }
 
@@ -352,7 +351,6 @@ fn paint(weight: Weight, status: Status, theme: &cosmic::Theme) -> Paint {
                 Weight::Soft => Some(design::soft_lift(theme)),
                 _ => Some(disabled_fill(theme)),
             },
-            edge: None,
             ink: design::disabled_color(theme),
         };
     }
@@ -365,7 +363,6 @@ fn paint(weight: Weight, status: Status, theme: &cosmic::Theme) -> Paint {
             }
             .into(),
         ),
-        edge: None,
         ink: component.on.into(),
     };
     match weight {
@@ -377,7 +374,6 @@ fn paint(weight: Weight, status: Status, theme: &cosmic::Theme) -> Paint {
                 matches!(status, Status::Hovered),
                 matches!(status, Status::Pressed),
             )),
-            edge: None,
             ink: on,
         },
         Weight::Soft => Paint {
@@ -386,7 +382,6 @@ fn paint(weight: Weight, status: Status, theme: &cosmic::Theme) -> Paint {
                 Status::Pressed => design::soft_lift_pressed(theme),
                 Status::Active | Status::Disabled => design::soft_lift(theme),
             }),
-            edge: None,
             ink: on,
         },
         Weight::Quiet => Paint {
@@ -395,7 +390,6 @@ fn paint(weight: Weight, status: Status, theme: &cosmic::Theme) -> Paint {
                 Status::Pressed => Some(lift(0.12)),
                 Status::Active | Status::Disabled => None,
             },
-            edge: None,
             ink: on,
         },
     }
@@ -502,16 +496,10 @@ pub fn soft_class() -> cosmic::theme::Button {
 
 fn style(weight: Weight) -> cosmic::theme::Button {
     let appearance = move |status: Status, focused: bool, theme: &cosmic::Theme| {
-        let Paint { fill, edge, ink } = paint(weight, status, theme);
+        let Paint { fill, ink } = paint(weight, status, theme);
         widget::button::Style {
             background: fill.map(iced::Background::Color),
             border_radius: design::RADIUS_S.into(),
-            border_width: if edge.is_some() {
-                design::BORDER_WIDTH
-            } else {
-                0.0
-            },
-            border_color: edge.unwrap_or(iced::Color::TRANSPARENT),
             // Keyboard focus is a ring outside the control, so it reads the
             // same on a filled button as on a quiet one. Beside a bright
             // fill a hairline disappears, so a filled button's ring is

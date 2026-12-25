@@ -26,7 +26,7 @@ use unicode_casefold::UnicodeCaseFold;
 use url::Url;
 
 use crate::{
-    design::{self, NavigationLayout, STATUS_ICON_SIZE, space},
+    design::{self, STATUS_ICON_SIZE, space},
     github::PullRequest,
     model::{CardId, ChannelId, ProjectId, ProjectKind, UnsentCommit, WorktreeId},
     repository::{
@@ -249,16 +249,6 @@ pub enum SidebarMode {
     Compact,
     #[default]
     Expanded,
-}
-
-impl SidebarMode {
-    /// Selects the compact rail for narrow application windows.
-    pub fn for_width(window_width: f32) -> Self {
-        match design::ShellLayout::for_width(window_width).navigation {
-            NavigationLayout::Rail => Self::Compact,
-            NavigationLayout::Expanded => Self::Expanded,
-        }
-    }
 }
 
 /// Coarse filters which can be combined with the free-text query. A view

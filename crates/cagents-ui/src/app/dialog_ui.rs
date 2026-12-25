@@ -266,7 +266,6 @@ fn overlay_placed<'a>(
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
-    use crate::dialog_ui::scrolling_surface;
     /// Feed Enter to the real mounted native control after its focus operation.
     pub(in crate::app) fn enter_control(element: Element<'_, Message>, id: widget::Id) -> Message {
         let (mut messages, _) = key_control(element, id, key_press(keyboard::key::Named::Enter));
@@ -661,41 +660,41 @@ pub(super) mod tests {
 
     #[test]
     fn a_scrolling_dialog_scrolls_its_padding_and_runs_its_viewport_to_the_border() {
+        const ACTIONS: f32 = 32.0;
         let window = iced::Size::new(800.0, 800.0);
-        // Taller than the dialog may be: the viewport takes the dialog's whole
-        // height inside its border, and the padding scrolls with the content.
-        let (dialog, viewport, content) = scroll_geometry(
-            scrolling_surface(
-                widget::Space::new().height(1000.0),
+        let dialog = |body: f32| {
+            scrolling_surface_with_actions(
+                widget::Space::new().height(body),
+                widget::Space::new().height(ACTIONS),
                 600.0,
                 300.0,
-                Length::Shrink,
-            ),
-            window,
+            )
+        };
+        // Taller than the dialog may be: the viewport runs from the dialog's
+        // top border down to the actions, and the padding above the body and
+        // the gap below it scroll with the content.
+        let (surface, viewport, content) = scroll_geometry(dialog(1000.0), window);
+        assert_eq!(surface.height, 300.0);
+        assert_eq!(viewport.y, surface.y + design::BORDER_WIDTH);
+        assert_eq!(
+            viewport.height,
+            surface.height - design::BORDER_WIDTH - ACTIONS - space::L
         );
-        assert_eq!(dialog.height, 300.0);
-        assert_eq!(viewport.y, dialog.y + design::BORDER_WIDTH);
-        assert_eq!(viewport.height, dialog.height - 2.0 * design::BORDER_WIDTH);
-        assert_eq!(content, 1000.0 + 2.0 * (space::L - design::BORDER_WIDTH));
+        assert_eq!(
+            content,
+            1000.0 + (space::L - design::BORDER_WIDTH) + space::M
+        );
         // The sides keep the dialog's inset, which keeps the scrollbar's
         // thumb clear of the rounded corners.
-        assert_eq!(viewport.x, dialog.x + space::L);
+        assert_eq!(viewport.x, surface.x + space::L);
         assert_eq!(
-            dialog.x + dialog.width - (viewport.x + viewport.width),
+            surface.x + surface.width - (viewport.x + viewport.width),
             space::L
         );
         // Short content: the dialog fits it, with the same padding as an
         // ordinary dialog.
-        let (dialog, _, _) = scroll_geometry(
-            scrolling_surface(
-                widget::Space::new().height(100.0),
-                600.0,
-                300.0,
-                Length::Shrink,
-            ),
-            window,
-        );
-        assert_eq!(dialog.height, 100.0 + 2.0 * space::L);
+        let (surface, _, _) = scroll_geometry(dialog(100.0), window);
+        assert_eq!(surface.height, 100.0 + 2.0 * space::L + space::M + ACTIONS);
     }
 
     /// The minimum 900x600 window at the supported 150% interface scale lays
