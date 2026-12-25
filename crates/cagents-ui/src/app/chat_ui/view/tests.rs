@@ -2378,9 +2378,14 @@ fn a_turn_without_an_outcome_reads_as_unknown_not_finished() {
     runtime.finished_stamp.as_mut().unwrap().outcome = TurnOutcome::Finished;
     let mut published = (*runtime.snapshot).clone();
     published.generation += 1;
-    published.detail = "Turn failed".into();
+    published.detail = "Codex reported a system error".into();
     runtime.install_snapshot(Arc::new(published.clone()), None);
     assert_eq!(runtime.finished_outcome().label(), "Finished");
+    published.generation += 1;
+    published.detail = chat::TURN_FAILED.into();
+    runtime.install_snapshot(Arc::new(published.clone()), None);
+    assert_eq!(runtime.finished_outcome().label(), "Failed");
+    runtime.finished_stamp.as_mut().unwrap().outcome = TurnOutcome::Finished;
     published.generation += 1;
     published.detail = chat::TURN_OUTCOME_UNKNOWN.into();
     runtime.install_snapshot(Arc::new(published), None);

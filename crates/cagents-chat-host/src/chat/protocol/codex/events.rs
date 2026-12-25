@@ -1436,7 +1436,12 @@ impl Codex {
         let notification_frame_turn = params["turnId"]
             .as_str()
             .or_else(|| params["turn"]["id"].as_str());
+        // The error that ended this turn came before the completion that says so.
+        let completes_errored = method == "turn/completed"
+            && notification_frame_turn.is_some()
+            && self.turn_boundary.errored() == notification_frame_turn;
         if method != "turn/started"
+            && !completes_errored
             && notification_frame_turn
                 .is_some_and(|turn| self.turn_boundary.current() != Some(turn))
         {
@@ -1603,9 +1608,11 @@ impl Codex {
                     }
                 }
                 // A completed ID is current only when a start, active attach,
-                // or exact accepted request reply has established ownership.
-                let current =
-                    method == "turn/started" || self.turn_boundary.current() == Some(turn_id);
+                // or exact accepted request reply has established ownership,
+                // and nothing has begun since an error ended it.
+                let current = method == "turn/started"
+                    || completes_errored
+                    || self.turn_boundary.current() == Some(turn_id);
                 if method == "turn/completed"
                     && let Some(Pending::Turn {
                         notification_revision,
@@ -1675,6 +1682,10 @@ impl Codex {
                         .push(Event::PromptCache(chat::prompt_cache::Evidence::Request));
                 }
                 self.materialized = true;
+                // A compaction the reader asked for answers no message.
+                let compacts = self.tracked_compaction.as_ref().is_some_and(|compaction| {
+                    compaction.turn.as_deref() == Some(turn_id) && !compaction.user_input
+                });
                 if method == "turn/completed" {
                     self.complete_compaction_turn(turn_id, turn, &mut step);
                 }
@@ -1730,7 +1741,10 @@ impl Codex {
                         if self.model_turn.as_deref() == Some(turn_id) {
                             self.model_turn_settled = true;
                         }
-                        if !self.adopted_parent_turn() || self.activity.turn_is_busy() {
+                        // The error that ended the turn settled it already.
+                        if !completes_errored
+                            && (!self.adopted_parent_turn() || self.activity.turn_is_busy())
+                        {
                             TurnBoundary::Settled.publish(&mut step.events);
                         }
                     }
@@ -1810,6 +1824,11 @@ impl Codex {
                     if self.is_child && !reported {
                         step.events.push(provider_error_notice(message));
                     } else if !self.is_child {
+                        // Any later error replaces the conversation's own, so
+                        // the conversation keeps which one ended the turn.
+                        if current && turn["status"] == "failed" && !compacts {
+                            step.events.push(turn_failure(turn_id, message.clone()));
+                        }
                         step.events.push(Event::Error {
                             message,
                             fatal: false,

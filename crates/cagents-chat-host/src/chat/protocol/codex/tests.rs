@@ -1998,6 +1998,188 @@ fn parent_thread_loss_retires_activity_without_settling_an_exact_managed_run() {
     }
 }
 
+/// The frames of a failed turn, in the order Codex 0.177 sends them.
+fn failing_turn(turn: &str, error: &Value) -> Vec<Value> {
+    vec![
+        json!({"method":"turn/started","params":{"threadId":"thread-exact",
+            "turn":{"id":turn,"status":"inProgress","items":[]}}}),
+        json!({"method":"item/completed","params":{"threadId":"thread-exact","turnId":turn,
+            "item":{"id":"ask","type":"userMessage",
+                "content":[{"type":"text","text":"Tidy the notes"}]}}}),
+        json!({"method":"thread/status/changed","params":{
+            "threadId":"thread-exact","status":{"type":"systemError"}}}),
+        json!({"method":"error","params":{"threadId":"thread-exact","turnId":turn,
+            "willRetry":false,"error":error}}),
+        failed_completion(turn, error),
+    ]
+}
+
+fn failed_completion(turn: &str, error: &Value) -> Value {
+    json!({"method":"turn/completed","params":{"threadId":"thread-exact",
+        "turn":{"id":turn,"status":"failed","error":error,"items":[]}}})
+}
+
+/// What the conversation says ended its turns.
+fn turn_failures(snapshot: &chat::Snapshot) -> Vec<&str> {
+    snapshot
+        .items
+        .iter()
+        .filter_map(|item| chat::failure::provider_error_text(Provider::Codex, item))
+        .collect()
+}
+
+#[test]
+fn a_turn_codex_reports_a_system_error_for_still_settles_as_failed() {
+    use crate::chat::failure::{Failure, FailureKind};
+    use crate::notifications::Kind;
+    let other = "Codex could not stop the subagent";
+    for (error, kind) in [
+        (
+            json!({"message":"Selected model is at capacity. Please try a different model.",
+                "codexErrorInfo":"serverOverloaded"}),
+            FailureKind::Capacity,
+        ),
+        (
+            json!({"message":"You've hit your usage limit. Try again later.",
+                "codexErrorInfo":"usageLimitExceeded"}),
+            FailureKind::AccountLimit,
+        ),
+    ] {
+        for replaced in [false, true] {
+            let mut frames = failing_turn("turn", &error);
+            // Said again, it is still the one failure.
+            frames.push(failed_completion("turn", &error));
+            if replaced {
+                frames.push(json!({"method":"error","params":{"threadId":"thread-exact",
+                    "willRetry":false,"error":{"message":other}}}));
+            }
+            let (told, snapshot) = crate::chat::runtime::notification_frames_with_snapshot_for_test(
+                Box::new(adapter()),
+                frames,
+                false,
+            );
+            let told: Vec<_> = told
+                .iter()
+                .map(|(evidence, _)| (evidence.key.as_str(), evidence.kind))
+                .collect();
+            assert_eq!(told, [("codex:thread-exact:turn", Kind::Failed)]);
+            assert!(!snapshot.busy);
+            assert_eq!(snapshot.detail, chat::TURN_FAILED);
+            let failures = turn_failures(&snapshot);
+            let [failure] = failures.as_slice() else {
+                panic!("one failure is said once: {failures:?}")
+            };
+            assert_eq!(
+                Failure::parse(Provider::Codex, failure).map(|failure| failure.kind),
+                Some(kind)
+            );
+            let standing = if replaced { other } else { *failure };
+            assert_eq!(snapshot.error.as_deref(), Some(standing));
+            // It follows the message it failed to answer.
+            assert_eq!(snapshot.items.len(), 2, "{:?}", snapshot.items);
+            assert!(snapshot.items[0].reader_message());
+        }
+    }
+}
+
+#[test]
+fn a_system_error_settles_its_turn_once() {
+    let mut adapter = adapter();
+    let steps: Vec<_> = failing_turn("turn", &json!({"message":"At capacity"}))
+        .into_iter()
+        .map(|frame| adapter.receive(frame).unwrap())
+        .collect();
+    let settled = steps
+        .iter()
+        .flat_map(|step| &step.events)
+        .filter(|event| matches!(event, Event::TurnSettled))
+        .count();
+    assert_eq!(settled, 1);
+    assert!(!steps.last().unwrap().suppress_current_notification);
+    assert!(adapter.turn_boundary.errored().is_none());
+    assert_eq!(adapter.turn_boundary.last_started(), Some("turn"));
+}
+
+#[test]
+fn a_late_failure_of_an_older_turn_leaves_the_newer_one_alone() {
+    use crate::notifications::Kind;
+    let error = json!({"message":"At capacity"});
+    let mut frames = failing_turn("older", &error);
+    let late = frames.pop().unwrap();
+    let turn = |method: &str, status: &str| {
+        json!({"method":method,"params":{"threadId":"thread-exact",
+            "turn":{"id":"newer","status":status,"items":[]}}})
+    };
+    frames.push(turn("turn/started", "inProgress"));
+    frames.push(late);
+    let mut newer = adapter();
+    for frame in frames.clone() {
+        newer.receive(frame).unwrap();
+    }
+    assert_eq!(newer.turn(), Some("newer"));
+
+    frames.push(turn("turn/completed", "completed"));
+    let (told, snapshot) = crate::chat::runtime::notification_frames_with_snapshot_for_test(
+        Box::new(adapter()),
+        frames,
+        false,
+    );
+    let told: Vec<_> = told
+        .iter()
+        .map(|(evidence, _)| (evidence.key.as_str(), evidence.kind))
+        .collect();
+    assert_eq!(told, [("codex:thread-exact:newer", Kind::Succeeded)]);
+    assert_ne!(snapshot.detail, chat::TURN_FAILED);
+    assert!(snapshot.error.is_none());
+    assert!(turn_failures(&snapshot).is_empty());
+}
+
+/// A message sent since, whose turn has no name yet, is newer work too.
+#[test]
+fn a_late_failure_does_not_answer_a_message_sent_since() {
+    let error = json!({"message":"At capacity"});
+    let mut frames = failing_turn("older", &error);
+    let late = frames.pop().unwrap();
+    let mut adapter = adapter();
+    for frame in frames {
+        adapter.receive(frame).unwrap();
+    }
+    adapter
+        .command(Command::Prompt {
+            text: "Next prompt".into(),
+            attachments: vec![],
+            mode: PromptMode::Send,
+        })
+        .unwrap();
+    let late = adapter.receive(late).unwrap();
+    assert!(late.suppress_current_notification);
+    assert!(!late.events.iter().any(|event| matches!(
+        event,
+        Event::TurnFinished { .. } | Event::TurnSettled | Event::Item(_)
+    )));
+    assert!(adapter.activity.is_busy());
+}
+
+#[test]
+fn a_system_error_alone_says_nothing_of_how_the_turn_ended() {
+    use crate::chat::{runtime::history_test::HistoryHarness, turn_outcome::TurnOutcome};
+    let mut frames = failing_turn("turn", &Value::Null);
+    frames.truncate(3);
+    let mut adapter = adapter();
+    let mut live = HistoryHarness::default();
+    for frame in frames {
+        let step = adapter.receive(frame).unwrap();
+        assert!(!step.suppress_current_notification);
+        live.apply_step(step);
+    }
+    assert!(live.completions.is_empty());
+    assert!(!live.busy);
+    assert_eq!(live.detail, "Codex reported a system error");
+    assert_eq!(TurnOutcome::of(&live), TurnOutcome::Finished);
+    assert!(live.error.is_none());
+    assert!(turn_failures(&live).is_empty());
+}
+
 #[test]
 fn a_stale_thread_read_cannot_retire_a_newer_parent_turn() {
     for status in ["systemError", "notLoaded"] {
@@ -12103,6 +12285,11 @@ fn tracked_compaction_reports_codex_refusal_or_turn_failure() {
         let failed = adapter.receive(json!({"method":"turn/completed","params":{"threadId":"thread-exact","turn":{
             "id":turn,"status":"failed","items":[],"error":{"message":"Context was too large"}
         }}})).unwrap();
+        assert!(
+            !failed.events.iter().any(|event| matches!(event,
+                Event::Item(item) if chat::failure::provider_error_text(Provider::Codex, item).is_some())),
+            "a compaction answers no message, so it leaves no failed reply"
+        );
         if starts_compacting {
             assert_eq!(
                 failed.compaction,
