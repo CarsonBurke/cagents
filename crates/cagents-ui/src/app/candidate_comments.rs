@@ -543,7 +543,7 @@ fn undelivered(error: ControlError, failed: impl Fn(ControlError) -> String) -> 
     }
 }
 
-const CUT_OFF: &str = "The chat started for this pull request was cut off before it was done. Go on there, or close it and send this again to start another.";
+const CUT_OFF: &str = "The chat started for this pull request was cut off before it was done. Write to it there, or close it and send this again to start another.";
 const UNEXPECTED: &str = "The background service sent an unexpected answer.";
 
 /// What the daemon's answer to handing a comment over says of it. A message
@@ -637,7 +637,7 @@ mod tests {
     fn run(state: agent_execution::State, diagnostic: Option<&str>) -> Run {
         Run {
             id: crate::model::RunId::new(),
-            agent: AgentId::new(),
+            agent: crate::model::AgentId::new(),
             state,
             revision: 1,
             accepted_ms: 1,
