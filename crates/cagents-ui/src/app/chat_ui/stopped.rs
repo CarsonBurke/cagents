@@ -417,7 +417,11 @@ impl Runtime {
         let reattaching = rejoin.follows();
         // One this window never reached lost nothing here.
         let lost = self.handle().is_some();
-        let guidance = if reattaching {
+        let guidance = if reattaching && !lost {
+            format!(
+                "This chat isn't connected yet. Reconnecting; {provider} may already be working, and your draft is kept."
+            )
+        } else if reattaching {
             format!(
                 "Lost the connection to this chat. Reconnecting; {provider} may still be working, and your draft is kept."
             )

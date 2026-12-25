@@ -502,7 +502,20 @@ pub fn update_restart_stopped(reason: &str) -> String {
 /// ownership begins.
 pub const STARTUP_RECOVERY_REFUSAL: &str = "Startup recovery retained original ownership";
 
+/// The daemon's refusal to attach a chat it is still bringing up, or taking
+/// down: its agent's pane may name the chat already, while whoever starts it
+/// has not let go of it yet. Attaching again is admitted once it has.
+pub const OWNERSHIP_CHANGING: &str =
+    "Native chat ownership is changing; retry its normal attach after the transition finishes";
+
 impl StartFailure {
+    /// Whether the daemon refused this only for the moment, because it is
+    /// still bringing the chat up ([`OWNERSHIP_CHANGING`]). An attach-only
+    /// attempt adds its own words after the daemon's.
+    pub fn is_ownership_changing(&self) -> bool {
+        self.recovery == Recovery::Retry && self.message.starts_with(OWNERSHIP_CHANGING)
+    }
+
     pub fn retry(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),

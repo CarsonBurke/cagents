@@ -407,6 +407,26 @@ fn only_the_daemons_busy_refusal_is_typed_busy() {
     );
 }
 
+/// A window asks again by itself only for the refusal that says the daemon is
+/// still bringing the chat up.
+#[test]
+fn only_a_chat_coming_up_is_worth_asking_for_again_unasked() {
+    use super::super::OWNERSHIP_CHANGING;
+    use ipc::ProtocolErrorCode;
+
+    let refused = |message: &str, retryable| {
+        start_failure(ipc::ProtocolError::new(
+            ProtocolErrorCode::TerminalUnavailable,
+            message,
+            retryable,
+        ))
+        .is_ownership_changing()
+    };
+    assert!(refused(OWNERSHIP_CHANGING, true));
+    assert!(!refused(OWNERSHIP_CHANGING, false));
+    assert!(!refused("Exact native chat not found", true));
+}
+
 /// A request the daemon's startup recovery does not admit is refused with
 /// the daemon's own sentence, as `host::client` words it, and only that
 /// unavailable, non-retryable refusal reads as waiting on update recovery.

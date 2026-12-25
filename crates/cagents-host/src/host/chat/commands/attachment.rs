@@ -33,9 +33,7 @@ pub(super) fn attach(
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
         validate_proof(session.proof.as_ref(), state.proof())?;
         if state.chat_spawning.contains_key(&session.id) {
-            return Err(retryable_unavailable(
-                "Native chat ownership is changing; retry its normal attach after the transition finishes",
-            ));
+            return Err(retryable_unavailable(crate::chat::OWNERSHIP_CHANGING));
         }
         state
             .chats
@@ -49,9 +47,7 @@ pub(super) fn attach(
     let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
     validate_proof(session.proof.as_ref(), state.proof())?;
     if state.chat_spawning.contains_key(&session.id) {
-        return Err(retryable_unavailable(
-            "Native chat ownership is changing; retry its normal attach after the transition finishes",
-        ));
+        return Err(retryable_unavailable(crate::chat::OWNERSHIP_CHANGING));
     }
     if let Some(receipt) = state.chat_handoffs.get_mut(&session.id) {
         receipt.validate_source(&session)?;

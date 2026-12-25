@@ -1042,6 +1042,7 @@ impl Cagents {
                 {
                     self.open_unconnected_chat(target, attempt.session.clone());
                 }
+                let coming_up = failure.is_ownership_changing();
                 let switch_notice = if let Some(CardRuntime::Chat(runtime)) =
                     self.cards.get_mut(&target.card)
                 {
@@ -1062,7 +1063,11 @@ impl Cagents {
                     runtime.connect.fail();
                     runtime.retry_saved_view();
                     self.observe_agent_activity_for_card(target.card, None);
-                    Task::none()
+                    if coming_up {
+                        self.chat_still_coming_up(target.card, Instant::now())
+                    } else {
+                        Task::none()
+                    }
                 } else if matches!(
                     self.card_state(target.card).map(|state| &state.kind),
                     Some(CardKind::Chat(_))
