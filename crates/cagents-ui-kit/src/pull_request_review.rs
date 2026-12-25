@@ -674,6 +674,8 @@ impl ListedPullRequest {
         confirmed_at: u64,
     ) {
         let pr = Arc::make_mut(&mut self.pull_request);
+        let same_phase =
+            (pr.state.0 == "OPEN") == matches!(state, crate::work::PullRequestState::Open);
         pr.title = title.to_owned();
         pr.state = crate::github::RemoteValue(match state {
             crate::work::PullRequestState::Open => "OPEN".to_owned(),
@@ -685,6 +687,11 @@ impl ListedPullRequest {
         pr.updated_at = updated_at.to_owned();
         if !keep_checks {
             pr.status_check_rollup = None;
+            pr.mergeable = None;
+            pr.merge_state_status = None;
+        }
+        if !same_phase {
+            pr.review_decision = None;
         }
         self.updated_at = parsed_updated;
         self.confirmed_at = confirmed_at;
@@ -693,12 +700,14 @@ impl ListedPullRequest {
     fn lapses_at(&self, now: u64) -> Option<u64> {
         let state = WorktreePullRequestState::from_github(&self.pull_request)?;
         let state_until = state.holds_until(Some(self.confirmed_at));
-        let checks_until = (matches!(
+        let evidence_until = (matches!(
             state,
             WorktreePullRequestState::Open | WorktreePullRequestState::Draft
-        ) && CheckStatus::of(&self.pull_request) != CheckStatus::Unknown)
-            .then(|| state.holds_until(Some(self.read_at)));
-        [Some(state_until), checks_until]
+        ) && (CheckStatus::of(&self.pull_request) != CheckStatus::Unknown
+            || self.pull_request.work_review().is_some()
+            || pull_request_has_conflicts(&self.pull_request)))
+        .then(|| state.holds_until(Some(self.read_at)));
+        [Some(state_until), evidence_until]
             .into_iter()
             .flatten()
             .filter(|&at| at > now && at != u64::MAX)
@@ -4837,7 +4846,7 @@ impl State {
     }
 
     pub fn browser<'a>(&'a self, modal_open: bool) -> Element<'a, Action> {
-        if self.source.is_none() {
+        let Some(source) = &self.source else {
             let reason = design::caption(self.unavailable_reason.as_deref().unwrap_or(NO_SOURCE))
                 .wrapping(iced::widget::text::Wrapping::Word)
                 .into();
@@ -4852,12 +4861,11 @@ impl State {
             return widget::container(widget::column::with_children(children).spacing(space::S))
                 .padding(space::M)
                 .into();
-        }
-        let host_limited = self.source.as_ref().is_some_and(|source| {
-            self.api
-                .polling_rate_limit(&source.repository.authority())
-                .is_some()
-        });
+        };
+        let host_limited = self
+            .api
+            .polling_rate_limit(&source.repository.authority())
+            .is_some();
         let query = self.browser_query.trim().to_lowercase();
         let search = self.current_search();
         let mut browser_count = 0;
@@ -4916,7 +4924,7 @@ impl State {
                         Holds::at(self.browser_held_at, Some(row.read_at)),
                         request_holds,
                         self.requests.label(pull_request.number),
-                        self.last_opened == Some(pull_request.number),
+                        self.shows(&source.repository, pull_request.number),
                         modal_open,
                     ))
                     .height(design::PULL_REQUEST_BROWSER_ROW_HEIGHT)
@@ -4948,7 +4956,7 @@ impl State {
             let row: Element<'a, Action> = widget::container(request_row(
                 entry,
                 self.requests.label(entry.number),
-                self.last_opened == Some(entry.number),
+                self.shows(&source.repository, entry.number),
                 modal_open,
             ))
             .height(design::PULL_REQUEST_BROWSER_ROW_HEIGHT)
@@ -5285,14 +5293,26 @@ fn merge_browser_rows(
     }
 }
 
-/// One pull request in the browser: state glyph, title, and number, author
-/// and check status beneath.
+type FactTone = fn(&cosmic::Theme) -> iced::widget::text::Style;
+
+/// Whether GitHub reports merge conflicts on `pull_request` through either its
+/// mergeability or merge-state status.
+fn pull_request_has_conflicts(pull_request: &PullRequest) -> bool {
+    pull_request.merges_cleanly() == Some(false)
+        || pull_request
+            .merge_state_status
+            .as_ref()
+            .is_some_and(|status| status.0 == "DIRTY")
+}
+
+/// One pull request in the browser: state glyph, title, and number, author,
+/// review/conflict status and checks beneath.
 fn browser_row<'a>(
     pull_request: &'a PullRequest,
     state_holds: Holds,
     checks_holds: Holds,
     request_holds: Holds,
-    review_request: Option<&str>,
+    review_request: Option<&'a str>,
     selected: bool,
     modal_open: bool,
 ) -> Element<'a, Action> {
@@ -5305,10 +5325,17 @@ fn browser_row<'a>(
     let status = state
         .map(|state| state.label_in_sentence().to_owned())
         .or_else(|| last_state.map(|state| state_holds.lapsed_words_in_sentence(Some(state))));
-    let checks = if open && checks_holds.shows(WorktreePullRequestState::Open) {
+    let evidence_holds = open && checks_holds.shows(WorktreePullRequestState::Open);
+    let checks = if evidence_holds {
         CheckStatus::of(pull_request)
     } else {
         CheckStatus::Unknown
+    };
+    let conflicts = evidence_holds && pull_request_has_conflicts(pull_request);
+    let review = if evidence_holds {
+        pull_request.work_review()
+    } else {
+        None
     };
     let glyph = crate::ui_controls::pull_request_state_glyph(state, ROW_ICON_SIZE);
     let glyph = if state.is_none()
@@ -5318,33 +5345,53 @@ fn browser_row<'a>(
     } else {
         glyph
     };
-    let mut detail = vec![format!("#{}", pull_request.number)];
+    let mut facts: Vec<(Cow<'a, str>, Option<FactTone>)> =
+        vec![(Cow::Owned(format!("#{}", pull_request.number)), None)];
     if let Some(author) = &pull_request.author {
-        detail.push(author.login.clone());
+        facts.push((Cow::Borrowed(author.login.as_str()), None));
     }
-    if open
-        && request_holds.shows(WorktreePullRequestState::Open)
-        && let Some(label) = review_request
+    if state == Some(WorktreePullRequestState::Draft) {
+        facts.push((Cow::Borrowed("Draft"), None));
+    }
+    if conflicts {
+        facts.push((Cow::Borrowed("Conflicts"), Some(design::destructive_text)));
+    }
+    let requested = if open && request_holds.shows(WorktreePullRequestState::Open) {
+        review_request
+    } else {
+        None
+    };
+    if let Some(label) = requested {
+        facts.push((Cow::Borrowed(label), Some(design::warning_text)));
+    }
+    if let Some(review) = review
+        && (requested.is_none() || review != crate::work::Review::Required)
     {
-        detail.push(label.into());
+        let tone: FactTone = match review {
+            crate::work::Review::Approved => design::success_text,
+            crate::work::Review::ChangesRequested => design::destructive_text,
+            crate::work::Review::Required => design::warning_text,
+        };
+        facts.push((
+            Cow::Borrowed(crate::ui_controls::review_label(review)),
+            Some(tone),
+        ));
     }
-    // The checks keep their tone on their words, now the glyph has the state.
-    let checks: Option<(
-        &'static str,
-        fn(&cosmic::Theme) -> iced::widget::text::Style,
-    )> = match checks {
-        CheckStatus::Passing => Some(("Checks passing", design::success_text)),
-        CheckStatus::Pending => Some(("Checks pending", design::muted_text)),
-        CheckStatus::Failing => Some(("Checks failing", design::destructive_text)),
+    let checks: Option<(&'static str, Option<FactTone>)> = match checks {
+        CheckStatus::Passing => Some(("Checks passing", Some(design::success_text))),
+        CheckStatus::Pending => Some(("Checks pending", None)),
+        CheckStatus::Failing => Some(("Checks failing", Some(design::destructive_text))),
         CheckStatus::Unknown => None,
     };
+    if let Some((label, tone)) = checks {
+        facts.push((Cow::Borrowed(label), tone));
+    }
     BrowserRow {
         number: pull_request.number,
         title: &pull_request.title,
         glyph,
         status,
-        detail,
-        checks,
+        facts,
         selected,
     }
     .view((!modal_open).then_some(Action::Select(pull_request.number)))
@@ -5354,7 +5401,7 @@ fn browser_row<'a>(
 /// loaded, which says what the request's own read does: not its checks.
 fn request_row<'a>(
     entry: &'a crate::github::review_requests::Entry,
-    review_request: Option<&str>,
+    review_request: Option<&'a str>,
     selected: bool,
     modal_open: bool,
 ) -> Element<'a, Action> {
@@ -5364,16 +5411,23 @@ fn request_row<'a>(
     } else {
         WorktreePullRequestState::Open
     };
-    let mut detail = vec![format!("#{}", entry.number)];
-    detail.extend(entry.author.as_ref().map(|author| author.login.clone()));
-    detail.extend(review_request.map(str::to_owned));
+    let mut facts: Vec<(Cow<'a, str>, Option<FactTone>)> =
+        vec![(Cow::Owned(format!("#{}", entry.number)), None)];
+    if let Some(author) = &entry.author {
+        facts.push((Cow::Borrowed(author.login.as_str()), None));
+    }
+    if entry.is_draft {
+        facts.push((Cow::Borrowed("Draft"), None));
+    }
+    if let Some(label) = review_request {
+        facts.push((Cow::Borrowed(label), Some(design::warning_text)));
+    }
     BrowserRow {
         number: entry.number,
         title: &entry.title,
         glyph: crate::ui_controls::pull_request_state_glyph(Some(state), ROW_ICON_SIZE),
         status: Some(state.label_in_sentence().to_owned()),
-        detail,
-        checks: None,
+        facts,
         selected,
     }
     .view((!modal_open).then_some(Action::OpenNumber(entry.number)))
@@ -5386,11 +5440,7 @@ struct BrowserRow<'a> {
     glyph: Element<'a, Action>,
     /// Its state in words, for its name.
     status: Option<String>,
-    detail: Vec<String>,
-    checks: Option<(
-        &'static str,
-        fn(&cosmic::Theme) -> iced::widget::text::Style,
-    )>,
+    facts: Vec<(Cow<'a, str>, Option<FactTone>)>,
     selected: bool,
 }
 
@@ -5401,18 +5451,27 @@ impl<'a> BrowserRow<'a> {
             title,
             glyph,
             status,
-            detail,
-            checks,
+            facts,
             selected,
         } = self;
-        let mut facts = vec![crate::ui_controls::FadeText::caption(detail.join(" · ")).into()];
-        if let Some((label, tone)) = checks {
-            facts.push(
-                crate::ui_controls::FadeText::caption(format!(" · {label}"))
-                    .class(cosmic::theme::Text::Custom(tone))
-                    .width(Length::Fill)
-                    .into(),
-            );
+        let mut line = String::new();
+        let mut tints = Vec::new();
+        for (label, tone) in facts {
+            if label.is_empty() {
+                continue;
+            }
+            if !line.is_empty() {
+                line.push_str(" · ");
+            }
+            let start = line.len();
+            line.push_str(&label);
+            if let Some(tone) = tone {
+                tints.push((start..line.len(), cosmic::theme::Text::Custom(tone)));
+            }
+        }
+        let mut caption = crate::ui_controls::FadeText::caption(line).width(Length::Fill);
+        for (range, class) in tints {
+            caption = caption.tint(range, class);
         }
         let content = widget::row::with_children(vec![
             widget::container(glyph)
@@ -5422,7 +5481,7 @@ impl<'a> BrowserRow<'a> {
                 crate::ui_controls::fade_text(title)
                     .width(Length::Fill)
                     .into(),
-                widget::row::with_children(facts).into(),
+                caption.into(),
             ])
             .width(Length::Fill)
             .into(),

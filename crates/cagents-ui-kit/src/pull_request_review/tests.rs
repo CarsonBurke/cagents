@@ -1745,7 +1745,7 @@ fn request_only_rows_count_toward_the_matching_caption() {
     assert!(
         texts
             .iter()
-            .any(|text| text.contains("#3 · writer-3 · Review re-requested")),
+            .any(|text| text.contains("#3 · writer-3 · Draft · Review re-requested")),
         "{texts:?}"
     );
     let rows = state.request_only_rows();
