@@ -1829,10 +1829,10 @@ fn work_read_later_is_not_credited_to_what_is_checked_out_since() {
 fn a_number_or_branch_used_in_another_checkout_is_not_the_conversation_s_own() {
     let home = tempfile::tempdir().unwrap();
     let root = home.path().canonicalize().unwrap();
-    // `app`, a worktree of it outside its folder, another open project, and
-    // a clone of nothing cagents knows.
+    // `app`, a worktree of it outside its folder, another open project, a
+    // clone of nothing cagents knows, and a folder that is no checkout.
     let sibling = root.join("app/.git/worktrees/sibling");
-    for directory in ["stats/.git", "stats/src", "clone/.git", "sibling"] {
+    for directory in ["stats/.git", "stats/src", "clone/.git", "plain", "sibling"] {
         std::fs::create_dir_all(root.join(directory)).unwrap();
     }
     std::fs::create_dir_all(&sibling).unwrap();
@@ -1892,9 +1892,9 @@ fn a_number_or_branch_used_in_another_checkout_is_not_the_conversation_s_own() {
         recorded(&format!("cd .worktrees/gone && {merge}"), None),
         own
     );
-    // Whose number it is in a checkout nobody knows, or that is gone, can't
-    // be told.
-    for unknown in ["clone", "gone"] {
+    // Whose number it is in a checkout nobody knows, or in none, can't be
+    // told.
+    for unknown in ["clone", "plain"] {
         assert_eq!(
             recorded(&format!("cd ../{unknown} && {merge}"), None),
             Vec::<Reference>::new(),
@@ -1907,6 +1907,16 @@ fn a_number_or_branch_used_in_another_checkout_is_not_the_conversation_s_own() {
     let elsewhere = recorded(&format!("cd ../stats && {checkout}"), None);
     assert_eq!(elsewhere, vec![branch(Some("octo"), "feat")]);
     assert_eq!(resolved(&elsewhere[0], &facts), None);
+    // What was done in the worktree outside its folder stays the
+    // conversation's once that is removed, and the transcript read again.
+    std::fs::remove_dir_all(root.join("sibling")).unwrap();
+    std::fs::remove_dir_all(&sibling).unwrap();
+    for (command, reference) in [(merge, own[0].clone()), (checkout, branch(None, "feat"))] {
+        assert_eq!(
+            recorded(&format!("cd ../sibling && {command}"), None),
+            vec![reference]
+        );
+    }
 }
 
 #[test]

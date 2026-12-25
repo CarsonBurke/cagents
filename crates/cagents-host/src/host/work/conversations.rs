@@ -1017,8 +1017,8 @@ enum Whose {
     /// The conversation's own, in any of its worktrees.
     Own,
     Other(RepoKeyOrd),
-    /// No checkout, or one of a repository that no open project's GitHub
-    /// listing names.
+    /// A directory in no checkout, or in one of a repository that no open
+    /// project's GitHub listing names.
     Unknown,
 }
 
@@ -1044,7 +1044,13 @@ impl Whose {
             return Self::Own;
         }
         let Some(found) = repository(directory) else {
-            return Self::Unknown;
+            // One that is gone, with no checkout around it, was most likely a
+            // worktree beside the conversation's. Its work stays listed.
+            return if directory.is_dir() {
+                Self::Unknown
+            } else {
+                Self::Own
+            };
         };
         let project = facts.project.as_ref();
         let own = project.map_or_else(
