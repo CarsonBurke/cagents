@@ -13472,7 +13472,6 @@ fn projects_header_keeps_its_controls_whole_within_the_minimum_width() {
     }
 }
 
-/// The accessible names an element publishes, in tree order.
 /// The buttons an element publishes to a screen reader, radio buttons among
 /// them, in tree order.
 fn accessible_buttons(
@@ -13697,6 +13696,7 @@ fn remotes_to_publish_to_are_radio_buttons() {
     assert_eq!(chosen(&state), [off, on]);
 }
 
+/// The accessible names an element publishes, in tree order.
 fn accessible_names(
     renderer: &cosmic::Renderer,
     element: Element<'_, SidebarAction>,
