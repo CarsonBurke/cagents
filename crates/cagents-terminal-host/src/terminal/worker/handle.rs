@@ -1617,10 +1617,19 @@ impl TerminalHandle {
                     if let Err(detail) = family.kill(deadline) {
                         return unconfirmed_with_processes(&child, detail);
                     }
-                    match family.wait_until(deadline) {
-                        Ok(true) => {}
-                        Ok(false) => return unconfirmed_with_processes(&child, unconfirmed()),
+                    let ended = match family.wait_until(deadline) {
+                        Ok(ended) => ended,
                         Err(detail) => return unconfirmed_with_processes(&child, detail),
+                    };
+                    match family.left_running(Instant::now()) {
+                        Ok(processes) if !processes.is_empty() => {
+                            return TerminalCloseResult::Unconfirmed {
+                                reason: close_processes::left_reason(&processes),
+                                processes,
+                            };
+                        }
+                        _ if ended => {}
+                        _ => return unconfirmed_with_processes(&child, unconfirmed()),
                     }
                     drop(family);
                     if let Err(detail) =

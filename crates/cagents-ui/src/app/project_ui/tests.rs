@@ -2060,6 +2060,86 @@ fn worktree_removal_callback_retains_dirty_buffer_but_clears_original_language_s
     });
 }
 
+/// The question says what becomes of an editor's unsaved work, and deleting the
+/// worktree does that.
+#[test]
+fn a_worktree_deletion_says_where_unsaved_work_stays() {
+    use crate::repository_widget::RepositoryRuntime;
+
+    removal_callback_test(|| {
+        for (in_channel, unfinished_save, said) in [
+            (
+                true,
+                false,
+                "Unsaved edits stay in their open editors, but their files are deleted.",
+            ),
+            (
+                true,
+                true,
+                "An editor whose save didn't finish stays open, but its file is deleted.",
+            ),
+            (
+                false,
+                false,
+                "An editor outside any channel has unsaved work, which may be hard to find afterwards. Save it first.",
+            ),
+        ] {
+            let (mut app, _root, target) = removal_lsp_app();
+            let card = removal_pane(&mut app, &target, true, "main.rs");
+            if unfinished_save {
+                let Some(CardRuntime::Repository(runtime)) = app.cards.get_mut(&card) else {
+                    unreachable!("the fixture's editor")
+                };
+                let descriptor = runtime.descriptor.clone();
+                **runtime = RepositoryRuntime::clean_post_persist_warning_fixture(card);
+                runtime.descriptor = descriptor;
+            }
+            let channel = ChannelId::new();
+            if in_channel {
+                let durable = Arc::make_mut(&mut app.durable);
+                durable.card_scopes.remove(&card);
+                durable.channels.push(crate::model::ProjectChannel {
+                    title_source: Default::default(),
+                    id: channel,
+                    project_id: target.project,
+                    title: "Feature".into(),
+                    ordinal: 0,
+                    shared: false,
+                    cards: vec![card],
+                    focused: Some(card),
+                    checkout: None,
+                });
+            }
+            let worktree = target.worktree.unwrap();
+            app.project_ui
+                .answer_deletion_check(worktree, Answer::clean());
+            let costs = app
+                .worktree_deletion_costs(
+                    &[(worktree, target.path.as_path())],
+                    worktree_deletion::Telling::Listed,
+                )
+                .unwrap();
+            assert_eq!(costs.lost, [said]);
+
+            let capture = app.capture_worktree_removal(&target);
+            drop(app.update(Message::ProjectUi(Action::Deleted {
+                target,
+                capture: Box::new(capture),
+                result: Ok(Box::default()),
+            })));
+            assert!(app.card_state(card).unwrap().existence.is_open(), "{said}");
+            assert!(app.editor_holds_unsaved_work(card), "{said}");
+            assert_eq!(
+                app.durable
+                    .channels
+                    .iter()
+                    .any(|row| row.id == channel && row.cards.contains(&card)),
+                in_channel
+            );
+        }
+    });
+}
+
 #[test]
 fn worktree_removal_callback_failure_retains_owner_and_old_success_cannot_clear_reopened_card() {
     removal_callback_test(|| {
@@ -3800,7 +3880,52 @@ fn shared_removal_scope_preserves_nested_folders_and_linked_git_worktrees() {
         "removing a child still owns its scope beneath another project's root"
     );
     let mut missing = model;
-    missing.projects[1].repository = root.join("missing.git");
+    let gone = folder.join("gone");
+    missing.projects[1].repository = gone.join(".git");
+    let scope = shared_project_session_scope(
+        std::slice::from_ref(&folder),
+        &folder,
+        &missing.projects,
+        list_worktree_paths,
+    )
+    .expect("a project whose folder is gone doesn't stop another's removal");
+    assert!(scope.contains(&folder.join("owned")));
+    assert!(!scope.contains(&gone.join("work")));
+    assert!(!scope.contains(&child.join("work")));
+
+    // Its worktrees elsewhere say which repository they belong to.
+    let away = root.join("away");
+    std::fs::rename(&git_root, &away).unwrap();
+    missing.projects[1].repository = git_root.join(".git");
+    let scope = |folder: &Path| {
+        shared_project_session_scope(
+            &[folder.to_path_buf()],
+            folder,
+            &missing.projects,
+            list_worktree_paths,
+        )
+        .unwrap()
+    };
+    std::fs::create_dir(linked.join("work")).unwrap();
+    assert!(!scope(&folder).contains(&linked));
+    assert!(!scope(&folder).contains(&linked.join("work")));
+    assert!(scope(&folder).contains(&folder.join("owned")));
+    let mut told = scope(&folder);
+    let silent = std::fs::read(linked.join(".git")).unwrap();
+    told.protect_worktrees_of_missing([linked.join("work").as_path()]);
+    std::fs::remove_file(linked.join(".git")).unwrap();
+    assert!(
+        !told.contains(&linked.join("work")),
+        "a window that can't read the worktree is told of it"
+    );
+    std::fs::write(linked.join(".git"), silent).unwrap();
+    std::fs::rename(&away, &git_root).unwrap();
+
+    // One that is there but can't be read may own any worktree.
+    git(&root, &["init", "-b", "main", "unreadable"]);
+    let unreadable = root.join("unreadable/.git");
+    std::fs::write(unreadable.join("HEAD"), "broken\n").unwrap();
+    missing.projects[1].repository = unreadable;
     assert!(
         shared_project_session_scope(
             std::slice::from_ref(&folder),

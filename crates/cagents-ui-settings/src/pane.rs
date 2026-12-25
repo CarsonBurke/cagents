@@ -889,10 +889,10 @@ vec![settings_group("", "", fields),            settings_group(
                 .map(|(provider, choices)| default_account_choice(*provider, choices))
                 .collect();
             // The choices say the rest. That a chosen account is not used
-            // strictly shows nowhere else, and matters once there are others
-            // to stand in for it.
+            // strictly, and where one is, shows nowhere else, and matters
+            // once there are others to stand in for it.
             let explanation = if context.accounts.iter().any(|(_, choices)| choices.len() > 1) {
-                "When the account you choose runs out, another stands in until it’s back."
+                "When the account you choose runs out, work moves to another. To keep a project on one account, open the project, then Accounts, and choose “Use for … only” in the account’s menu."
             } else {
                 ""
             };
@@ -4043,8 +4043,9 @@ mod keyboard_table_tests {
         }
     }
 
-    /// The choices speak for themselves, so the page says only that another
-    /// account stands in for a chosen one, once there is another. A search
+    /// The choices speak for themselves, so the page says only that work moves
+    /// on from a chosen account, and where to keep it on one, once there is
+    /// another. A search
     /// for what it no longer says still finds each row.
     #[test]
     fn default_accounts_say_only_what_the_choices_cannot() {
@@ -4080,7 +4081,7 @@ mod keyboard_table_tests {
         context.accounts = vec![(agent::Provider::Claude, choices(2))];
         assert_eq!(
             detail(&context),
-            "When the account you choose runs out, another stands in until it’s back."
+            "When the account you choose runs out, work moves to another. To keep a project on one account, open the project, then Accounts, and choose “Use for … only” in the account’s menu."
         );
         for query in [
             "automatic",
