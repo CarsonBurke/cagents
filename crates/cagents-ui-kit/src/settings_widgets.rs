@@ -131,9 +131,11 @@ impl<'a, Message: Clone + 'a> Setting<'a, Message> {
         if let Some(error) = self.error {
             children.push(gap(rhythm::LABEL_TO_CONTROL));
             children.push(
-                design::description(error)
-                    .class(cosmic::theme::Text::Custom(design::destructive_text))
-                    .into(),
+                design::announced(
+                    design::description(error)
+                        .class(cosmic::theme::Text::Custom(design::destructive_text)),
+                )
+                .into(),
             );
         }
         crate::interaction::focus_group(widget::column::with_children(children).width(Length::Fill))
