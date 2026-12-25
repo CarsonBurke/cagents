@@ -1956,7 +1956,7 @@ const DEVICE_RECONNECT_RAISE_WAIT: Duration = Duration::from_secs(2);
 /// or `None` when one already does.
 pub fn hold_device_reconnect(slot: &str) -> io::Result<Option<OwnedLock>> {
     let path = device_reconnect_lock_path(slot)?;
-    // `raise_device_reconnect` and the cleanup of closed windows hold the
+    // `device_reconnect_showing` and the cleanup of closed windows hold the
     // lock for an instant to look; a screen holds it for as long as it shows.
     for attempt in 0..5 {
         match owned_lock(&path, libc::LOCK_EX | libc::LOCK_NB) {
@@ -1972,6 +1972,20 @@ pub fn hold_device_reconnect(slot: &str) -> io::Result<Option<OwnedLock>> {
     Ok(None)
 }
 
+/// Whether a screen explains why device window `slot` did not open.
+pub fn device_reconnect_showing(slot: &str) -> bool {
+    validate_window_slot(slot).is_ok()
+        && runtime_directory().is_ok_and(|runtime| device_reconnect_showing_in(&runtime, slot))
+}
+
+fn device_reconnect_showing_in(runtime: &Path, slot: &str) -> bool {
+    owned_lock(
+        &runtime.join(device_reconnect_lock_name(slot)),
+        libc::LOCK_SH | libc::LOCK_NB,
+    )
+    .is_err_and(|error| error.kind() == io::ErrorKind::WouldBlock)
+}
+
 /// Brings forward the screen that explains why device window `slot` did not
 /// open, whose own Try again opens it. `false` when no screen shows.
 pub fn raise_device_reconnect(slot: &str) -> io::Result<bool> {
@@ -1984,12 +1998,9 @@ pub fn raise_device_reconnect(slot: &str) -> io::Result<bool> {
 }
 
 fn raise_device_reconnect_in(runtime: &Path, slot: &str, patience: Duration) -> bool {
-    let lock = runtime.join(device_reconnect_lock_name(slot));
     let token = env::var("XDG_ACTIVATION_TOKEN").ok();
     let deadline = Instant::now() + patience;
-    while owned_lock(&lock, libc::LOCK_SH | libc::LOCK_NB)
-        .is_err_and(|error| error.kind() == io::ErrorKind::WouldBlock)
-    {
+    while device_reconnect_showing_in(runtime, slot) {
         let socket = device_reconnect_socket_name(slot);
         match activate_socket_with_token(runtime, socket, token.as_deref()) {
             Ok(true) => return true,
