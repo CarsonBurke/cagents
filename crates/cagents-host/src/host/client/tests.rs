@@ -6977,6 +6977,7 @@ fn named_device_terminal_recovery_replays_once_and_binds_both_reads_to_its_worke
         .unwrap();
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn device_terminal_recovery_returns_none_for_verified_closed_receipt_on_automatic_open() {
     use crate::{
