@@ -557,7 +557,7 @@ fn outlives_its_terminal(daemon: &mut Command) {
 /// An update in the moment in which another version stands by. The service was
 /// asked to let go, and hears it once it is
 /// [`continued`](Self::continue_service). The supervisor hears nothing until
-/// the service has ended. Then the kernel has it go on, but hangs up on it
+/// the service has ended. Then the kernel may have it go on, but hangs up on it
 /// first, which ends it unless it [`outlives_its_terminal`].
 #[cfg(target_os = "linux")]
 struct Between {
@@ -627,7 +627,8 @@ fn a_version_takes_the_place_when_the_supervisor_is_killed_between_the_two() {
     let between = Between::of(service);
     between.continue_service();
     between.wait_until_nobody_serves();
-    kill_and_see_it_gone(between.supervisor);
+    // It may have ended with the service.
+    send(between.supervisor, libc::SIGKILL);
 
     let service = &between.service;
     assert_eq!(
@@ -659,6 +660,8 @@ fn a_service_that_is_told_to_stop_between_two_versions_stays_away() {
     // once the service has ended.
     send(between.supervisor, libc::SIGTERM);
     between.continue_service();
+    between.wait_until_nobody_serves();
+    send(between.supervisor, libc::SIGCONT);
     between.service.assert_nobody_has_its_place();
     let log = between.service.log();
     assert!(
