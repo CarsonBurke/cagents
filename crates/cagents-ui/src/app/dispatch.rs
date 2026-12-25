@@ -1520,6 +1520,14 @@ impl Cagents {
                         let _ = request.response.send(format!("error: {reason}"));
                         return Task::none();
                     }
+                    // Asked before anything stops: from here on the background
+                    // service goes too, which holds up a change made just now.
+                    if let Some(lost) = self.unsent_changes_lost_by("update") {
+                        let _ = request.response.send(format!(
+                            "error: {lost} To update without that, close the window it was done in."
+                        ));
+                        return Task::none();
+                    }
                     // The update restarts every window from what is on disk.
                     self.update_ui.confirmation = None;
                     let drafts = self.flush_settings_drafts();
@@ -1783,7 +1791,10 @@ impl Cagents {
                     return Task::none();
                 };
                 self.give_up_unsent_changes();
-                cosmic::task::message(Message::WindowCloseRequested(window))
+                match self.dialogs.update_losing_changes.take() {
+                    Some(update) => self.update_update_ui(update),
+                    None => cosmic::task::message(Message::WindowCloseRequested(window)),
+                }
             }
             Message::ReturnToDeviceBeforeClose => {
                 if self.dialogs.transient_work_close.is_none() || !self.device_ui.dirty() {

@@ -1243,6 +1243,18 @@ impl Cagents {
         )
     }
 
+    /// Has the answers stashed from the chat `card` follow its conversation to
+    /// `session`, which goes on with it.
+    pub(in crate::app) fn carry_unsent_answers(&mut self, card: CardId, session: &chat::Session) {
+        if let Some(CardRuntime::Chat(runtime)) = self.cards.get(&card) {
+            for answer in &mut self.chat_ui.unsent_answers {
+                if answer.chat == runtime.session.id {
+                    answer.chat = session.id;
+                }
+            }
+        }
+    }
+
     /// Stashes what the chat `card` shows and takes away its runtime, so the
     /// pane reopens as `session` with the same draft, attachments, queued
     /// prompts and model, and with its caret and selection where they were.
@@ -1260,14 +1272,7 @@ impl Cagents {
             }
         }
         self.stash_unsent_chat(card);
-        if let Some(CardRuntime::Chat(runtime)) = self.cards.get(&card) {
-            // They follow the conversation to the session that goes on with it.
-            for answer in &mut self.chat_ui.unsent_answers {
-                if answer.chat == runtime.session.id {
-                    answer.chat = session.id;
-                }
-            }
-        }
+        self.carry_unsent_answers(card, session);
         if let Some(CardRuntime::Chat(runtime)) = self.cards.remove(&card)
             && let Some(draft) = self.chat_ui.drafts.get(&card)
             && let Some(selection) = RecoveredDraftSelection::capture(&runtime, session, draft)

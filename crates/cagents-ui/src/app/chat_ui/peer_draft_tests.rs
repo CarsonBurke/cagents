@@ -347,6 +347,15 @@ fn a_peers_retained_resume_keeps_this_windows_unsent_draft() {
             unreachable!("the stopped chat attached");
         };
         runtime.replace_attachments(vec![Attachment::file(FILE)]);
+        runtime.restore_answers(vec![crate::model::UnsentAnswer {
+            chat: stopped.id,
+            request: "1".into(),
+            field: "report".into(),
+            asked: String::new(),
+            values: vec!["second".into()],
+            typed: None,
+            sent: false,
+        }]);
         let refused = moving.then(|| {
             let target = peer.app.chat_ui.next_target(peer.card);
             peer.app.chat_ui.phases.insert(
@@ -428,6 +437,11 @@ fn a_peers_retained_resume_keeps_this_windows_unsent_draft() {
                 .chat_pane_keeps_draft(peer.card, &ancestor, &resumed),
             proven
         );
+        if proven {
+            let answers = &peer.app.chat_ui.unsent_answers;
+            assert_eq!(answers.len(), 1);
+            assert_eq!(answers[0].chat, resumed.id);
+        }
         let attached = attempt_target(&peer);
         if let Some(refused) = refused {
             assert_ne!(attached, refused, "the chat that goes on is attached");

@@ -24,6 +24,9 @@ pub(super) struct Dialogs {
     pub(super) chat_close_confirm: Option<chat_close::ChatCloseConfirm>,
     pub(super) transient_work_close: Option<window::Id>,
     pub(super) automation_close_generation: u64,
+    /// The update the question above holds, when it isn't a close: it goes on
+    /// once the person lets go of what it loses.
+    pub(super) update_losing_changes: Option<update_ui::Action>,
 }
 
 #[cfg(test)]
@@ -711,11 +714,16 @@ impl Cagents {
 
     fn transient_work_close_dialog_view(&self) -> Option<Element<'_, Message>> {
         self.dialogs.transient_work_close.as_ref()?;
+        let updating = self.dialogs.update_losing_changes.is_some();
         let mut controls: Vec<Element<'_, Message>> = vec![
-            crate::ui_controls::button::secondary("Cancel close")
-                .id(widget::Id::new(TRANSIENT_CLOSE_CANCEL))
-                .on_press(Message::CancelTransientWorkClose)
-                .into(),
+            crate::ui_controls::button::secondary(if updating {
+                "Don't update yet"
+            } else {
+                "Cancel close"
+            })
+            .id(widget::Id::new(TRANSIENT_CLOSE_CANCEL))
+            .on_press(Message::CancelTransientWorkClose)
+            .into(),
         ];
         if self.device_ui.dirty() {
             controls.push(
@@ -786,16 +794,29 @@ impl Cagents {
         }
         let (title, detail) = if let Some(blocker) = self.window_close_transient_blocker() {
             ("Keep unsaved work before closing", Cow::Borrowed(blocker))
-        } else if let Some(lost) = self.unsent_changes_at_close() {
+        } else if let Some(lost) =
+            self.unsent_changes_lost_by(if updating { "update" } else { "close" })
+        {
             controls.push(
-                crate::ui_controls::button::destructive("Close anyway")
-                    .id(widget::Id::new(TRANSIENT_CLOSE_DISCARD))
-                    .on_press(Message::DiscardUnsentChangesAndClose(
-                        self.dialogs.automation_close_generation,
-                    ))
-                    .into(),
+                crate::ui_controls::button::destructive(if updating {
+                    "Update anyway"
+                } else {
+                    "Close anyway"
+                })
+                .id(widget::Id::new(TRANSIENT_CLOSE_DISCARD))
+                .on_press(Message::DiscardUnsentChangesAndClose(
+                    self.dialogs.automation_close_generation,
+                ))
+                .into(),
             );
-            ("Close before your changes are saved?", Cow::Owned(lost))
+            (
+                if updating {
+                    "Update before your changes are saved?"
+                } else {
+                    "Close before your changes are saved?"
+                },
+                Cow::Owned(lost),
+            )
         } else {
             (
                 "Keep unsaved work before closing",
