@@ -295,6 +295,7 @@ pub(super) fn user_workspace_message_blocked_while_modal(message: &Message) -> b
                 && !action.is_report()
                 && !matches!(action, SidebarAction::ResizeFinished)
         }
+        Message::BrowserAgent(browser_agents::Action::FocusOwner(_)) => true,
         #[cfg(target_os = "linux")]
         Message::BrowserBack(_)
         | Message::BrowserForward(_)
@@ -554,6 +555,7 @@ pub(super) fn workspace_navigation_blocked_during_save(message: &Message) -> boo
                     | SidebarAction::NextDecision
                     | SidebarAction::NextFailed
             )
+            | Message::BrowserAgent(browser_agents::Action::FocusOwner(_))
             | Message::DecisionInbox(_)
     )
 }
