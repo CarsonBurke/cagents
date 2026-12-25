@@ -2994,7 +2994,7 @@ impl Cagents {
     /// confirm its agent's session is. No view gives such an agent a pane
     /// again, and a second process on its conversation is refused, so
     /// resuming goes to the one that runs.
-    fn agent_left_without_pane(&self, session: &chat::Session) -> Option<chat::Session> {
+    pub(super) fn agent_left_without_pane(&self, session: &chat::Session) -> Option<chat::Session> {
         use crate::agent_execution::{HostedSession, Origin};
         session.launch.session_id.as_ref()?;
         self.workspace_model.agents.iter().find_map(|agent| {

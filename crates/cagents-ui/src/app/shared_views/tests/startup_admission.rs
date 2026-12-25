@@ -1029,10 +1029,13 @@ fn fenced_managed_chat_keeps_its_text_and_closes_without_stopping_a_session() {
     );
 
     // Its agent runs on without a pane, so resuming its conversation goes to
-    // it, with what the closed pane had not sent.
-    let CardKind::Chat(source) = &pane.kind else {
+    // it, with what the closed pane had not sent. A conversation whose folder
+    // is gone would open as history instead.
+    let checkout = tempfile::tempdir().unwrap();
+    let CardKind::Chat(mut source) = pane.kind.clone() else {
         unreachable!()
     };
+    source.launch.recipe.working_directory = checkout.path().to_path_buf();
     let entry = crate::persistence::SavedConversation {
         card: pane.id,
         title: pane.title.clone(),
@@ -1040,11 +1043,12 @@ fn fenced_managed_chat_keeps_its_text_and_closes_without_stopping_a_session() {
         open: false,
         updated_at_unix_ms: 1,
     };
-    let Some(crate::agent_execution::HostedSession::Chat(running)) =
-        model.agents[0].session.clone()
+    let Some(crate::agent_execution::HostedSession::Chat(running)) = &mut model.agents[0].session
     else {
         unreachable!()
     };
+    running.launch.recipe.working_directory = checkout.path().to_path_buf();
+    let running = running.clone();
     for view in &mut model.views {
         if view.panes.iter().any(|held| held.id == pane.id) {
             view.panes.clear();
@@ -1064,6 +1068,11 @@ fn fenced_managed_chat_keeps_its_text_and_closes_without_stopping_a_session() {
     };
     assert_ne!(session.proof, source.proof);
     assert_eq!(session, &running);
+    // The daemon refuses to start a conversation that it already runs.
+    assert_eq!(
+        app.chat_start_intent_for_test(resumed),
+        Some(crate::chat::Intent::Restore)
+    );
     assert_eq!(app.draft_to_keep(resumed, None).text, text);
 }
 
