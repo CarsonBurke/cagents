@@ -990,6 +990,7 @@ impl Commands {
     pub(super) fn first_prompt_awaits_receipt(&self) -> bool {
         self.in_flight.as_ref().is_some_and(|pending| {
             pending.queued == Some(QueuedStep::Prompt)
+                && !pending.is_not_taken()
                 && pending
                     .message()
                     .is_some_and(|message| message.service.is_some())
