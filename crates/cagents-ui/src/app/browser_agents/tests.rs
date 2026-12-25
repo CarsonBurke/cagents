@@ -749,8 +749,8 @@ fn a_page_title_shows_in_its_tab_and_reaches_nothing_else() {
     ] {
         assert_eq!(name, "example.test");
     }
-    assert!(!app.card_chrome[&card].resize_name.contains("4711"));
-    assert!(!format!("{:?} {:?}", app.durable, app.workspace_model).contains("4711"));
+    assert!(!app.card_chrome[&card].resize_name.contains("Reset code"));
+    assert!(!format!("{:?} {:?}", app.durable, app.workspace_model).contains("Reset code"));
 
     // A name someone gave the pane shows over it.
     app.chrome_ui.user_titles.insert(card, "Mail".into());
