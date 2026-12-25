@@ -3240,6 +3240,17 @@ impl State {
         }
     }
 
+    /// Why the next run of the open automation won't start though it is
+    /// enabled, as its row says too.
+    fn wont_start(&self) -> Option<&str> {
+        let selected = self.selected.as_ref().filter(|selected| selected.enabled)?;
+        self.rows
+            .iter()
+            .find(|row| row.id == selected.id && row.revision == selected.revision)?
+            .wont_start
+            .as_deref()
+    }
+
     /// The doubt on record about the folder of `automation`: the one that
     /// paused it, or of one that answers prompts, which stays on and fails
     /// each time, the one its last run failed over.
@@ -5270,6 +5281,9 @@ impl State {
                         if let Some(why) = paused_reason(selected, pause)
                             .filter(|why| folder.is_none() || !StartProblem::blames_folder(why))
                         {
+                            about = about.push(crate::design::body(why));
+                        }
+                        if let Some(why) = self.wont_start() {
                             about = about.push(crate::design::body(why));
                         }
                         if let Some(press) = folder {
