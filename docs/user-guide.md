@@ -1427,8 +1427,8 @@ It never discards unsaved work. A worktree stays if:
 - its clone has remotes for more than one repository, such as a project and your
   fork of it, and its pull request merged into a fork, or it isn't known yet
   whether it did. With one repository this isn't asked
-- changes are stashed on its branch. Git keeps a stash when a worktree goes,
-  but its place to come back to would be gone
+- changes were stashed on its branch. Git keeps the stash when a worktree goes,
+  but you would no longer have the worktree to restore it in
 - it was worked in within the last 3 hours, since an agent may still be using
   it from another directory. Such an agent shows only through its last commit
   and its uncommitted files, not through what it reads
@@ -1457,8 +1457,8 @@ A worktree goes only if all of this holds:
 - no pane, agent or automation opens in it, even one that is stopped or turned
   off, and none of your programs on that computer is in it
 - `cagents work rm --landed` would remove it: there are no uncommitted changes,
-  untracked files, stashed changes or ignored files outside folders that tools
-  recreate
+  untracked files or ignored files outside folders that tools recreate, and
+  nothing was stashed on its branch
 - something in each ignored folder named `build`, `coverage`, `dist` or `target`
   shows that a tool made it, such as `CACHEDIR.TAG`, compiled files, source maps
   or a coverage report, and no file directly in it is of a kind people write,

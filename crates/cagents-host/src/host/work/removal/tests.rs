@@ -261,7 +261,24 @@ fn a_clearing_plan_leaves_what_a_person_might_miss() {
         stays("landed").as_deref(),
         Some("it has changes stashed on its branch")
     );
+    // Another branch at the same commit has nothing to do with it.
+    let feature = fixture.repository.join(".worktrees/feature");
     git(&landed, &["stash", "drop", "-q"]);
+    git(&feature, &["stash", "push", "-q", "-u"]);
+    git(&landed, &["reset", "-q", "--hard", "feature"]);
+    git(&landed, &["reset", "-q", "--hard", "main"]);
+    assert_ne!(
+        stays("landed").as_deref(),
+        Some("it has changes stashed on its branch")
+    );
+    // Its name gone, the commits the worktree was at tell.
+    git(&feature, &["branch", "-m", "feature", "renamed"]);
+    assert_eq!(
+        stays("landed").as_deref(),
+        Some("it has changes stashed on its branch")
+    );
+    git(&feature, &["branch", "-m", "renamed", "feature"]);
+    git(&feature, &["stash", "drop", "-q"]);
     // A scan may have seen the unsaved file, which counts as recent work.
     fixture.refresh();
     assert_eq!(stays("landed"), None);

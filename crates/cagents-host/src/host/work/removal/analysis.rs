@@ -24,7 +24,7 @@ mod abandoned;
 #[cfg(test)]
 mod tests;
 
-pub(super) use abandoned::{abandoned, forget};
+pub(super) use abandoned::{abandoned, been_at, forget};
 
 #[derive(Debug, thiserror::Error)]
 pub(super) enum ContentError {

@@ -156,6 +156,12 @@ fn last_of(listed: &str) -> Vec<String> {
     commits.into_iter().map(str::to_owned).collect()
 }
 
+/// The commits that the worktree whose Git directory is `admin` was at, by its
+/// own log.
+pub(in super::super) fn been_at(admin: &Path) -> Result<HashSet<Vec<u8>>, String> {
+    logged(&admin.join("logs/HEAD"))
+}
+
 /// Every commit a ref's `log` names, or none without one.
 fn logged(log: &Path) -> Result<HashSet<Vec<u8>>, String> {
     let failed = |reason: &dyn std::fmt::Display| format!("{}: {reason}", log.display());
