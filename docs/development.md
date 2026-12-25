@@ -3470,9 +3470,13 @@ git config --local --unset-all cagents.landingHold   # let landings go on
 Until it is cleared, the helper refuses every PR, in dry runs too, and prints the
 reason. It looks again before it updates the branch and before it merges. For a
 PR the reason lets through, pass the hold's name, which is what stands before the
-first colon: `--during-hold ui-build`. A later hold needs its own name. A copy of
-the helper from before this setting doesn't know it, so land from a worktree that
-is up to date with `origin/main`.
+first colon: `--during-hold ui-build`. A later hold needs its own name.
+
+When a worktree's `scripts/` differs from `main`'s, the helper says so and runs
+`main`'s version on that worktree, so a repair to it reaches every worktree as it
+lands. Pass `--own-version` to try a change to the helper, or to land the repair
+when `main`'s version is broken. A copy from before this option always runs
+itself, so bring its worktree up to date with `origin/main` first.
 
 It squash-merges the PR pinned to the head it checked (a REST merge with
 `sha=`), so a push made meanwhile can't land unseen. The squash message is the PR

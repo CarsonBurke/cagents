@@ -2,7 +2,12 @@
 """Squash-merge a reviewed pull request.
 
   scripts/land-pr PR [-R OWNER/REPO] [--expect-head SHA | --update] [--dry-run] [--allow-restore]
-                  [--allow-red-main] [--allow-same-name] [--during-hold NAME]
+                  [--allow-red-main] [--allow-same-name] [--during-hold NAME] [--own-version]
+
+A checkout's copy can be days old, so when scripts/ here differs from main's,
+main's version runs instead, on this checkout and with the same arguments.
+--own-version runs the one here: to try a change to it, or to land the repair
+when main's is broken. So does a main that can't be fetched.
 
 While landings are held, it refuses and says why. A hold is a setting of this
 repository, which all its worktrees share:
@@ -61,6 +66,7 @@ Exit status: 0 merged (with --dry-run: nothing found in the way), 1 unexpected
 error, 2 usage, 3 conflicts with main, 4 the head moved, 5 refused.
 """
 import argparse
+import ast
 import collections
 import contextlib
 import fcntl
@@ -129,13 +135,23 @@ TREE_CHECKS = (
 TREE_SECONDS = 60
 # On disk, since the tree is large and /tmp is often memory.
 TREE_DIRECTORY = "/var/tmp"
+# Main's version of this script, unpacked there to run in place of an older one.
+MAINS_COPY = "land-pr-tree-main-"
+# Tells that copy which checkout it was started from.
+CHECKOUT = "CAGENTS_LAND_PR_CHECKOUT"
+# What it needs beside scripts/. Older copies read this line from main's version.
+BESIDE = ("mise.toml", "crates/cagents-repository/src/github/merging/ai_credit.txt")
+# How long fetching main may take before the version here runs.
+MAIN_SECONDS = 60
+# Read with the rules here, so it comes from the same commit.
+SENTINEL_READER = f"{SCRIPTS}/gh-test-sentinel"
 # A tree this old was left by a landing that was killed.
 TREE_LEFT_SECONDS = 24 * 60 * 60
 
 # The lines removed from commit messages, which the app's own merges leave out
 # too. The first names the AIs that {ai} stands for in the rest.
 AI, *ATTRIBUTION = [
-    line for line in (ROOT / "crates/cagents-repository/src/github/merging/ai_credit.txt")
+    line for line in (ROOT / BESIDE[1])
     .read_text().splitlines()
     if line and not line.startswith("#")]
 AI = rf"({AI})"
@@ -886,9 +902,9 @@ def touched_lanes(root, base, head):
             if lane_reach(packages, lock, selection) & edited}
 
 
-def read_sentinel(root, repository):
+def read_sentinel(repository):
     try:
-        result = subprocess.run([str(root / "scripts/gh-test-sentinel"), "-R", repository],
+        result = subprocess.run([str(SENTINEL_READER), "-R", repository],
                                 capture_output=True, text=True, timeout=120)
     except (OSError, subprocess.SubprocessError) as error:
         return {"error": f"gh-test-sentinel did not answer: {error}"}
@@ -960,7 +976,7 @@ def check_test_sentinel(root, repository, number, description, head, main):
     lanes = touched_lanes(root, base, head)
     if not lanes:
         return []
-    report = read_sentinel(root, repository)
+    report = read_sentinel(repository)
     ran, compiled = report.get("github") or {}, report.get("github_compile") or {}
     messages = git(root, "log", "--format=%B", f"{main}..{head}").stdout
     found = [check_red_lanes(root, repository, number, main, messages, description or "", lanes, *source)
@@ -1629,6 +1645,8 @@ def main(argv=None, root=ROOT):
                         help="land even though it seems to define a Rust item twice, which scripts/rust_items.py can misjudge")
     parser.add_argument("--during-hold", metavar="NAME",
                         help="land though landings are held under this name, for a PR the hold's reason lets through")
+    parser.add_argument("--own-version", action="store_true",
+                        help=f"run this checkout's version of this script, though {BASE}'s differs")
     args = parser.parse_args(argv)
     if args.number < 1:
         parser.error("PR must be positive")
@@ -1654,6 +1672,37 @@ def main(argv=None, root=ROOT):
         return 1
 
 
+def run_mains_version(root, arguments):
+    """Replace this process with main's version of this script when scripts/ in
+    the checkout at ROOT differs from main's. Returns when it doesn't, when
+    --own-version asks for the one here, or when main's can't be had."""
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument("--own-version", action="store_true")
+    if parser.parse_known_args(arguments)[0].own_version:
+        return
+    directory = None
+    try:
+        main = fetch_main(root, timeout=MAIN_SECONDS)
+        if git(root, "diff", "--quiet", "--no-ext-diff", main, "--", "scripts", *BESIDE, check=False).returncode == 0:
+            return
+        beside = re.search(r"^BESIDE = (\(.*\))$", git(root, "show", f"{main}:scripts/land-pr").stdout, re.MULTILINE)
+        if not beside:
+            raise Stop(1, "it can't run outside a checkout")
+        archive = git(root, "archive", "--format=tar", main, "--", "scripts", *ast.literal_eval(beside[1]),
+                      text=False).stdout
+        directory = tempfile.mkdtemp(prefix=MAINS_COPY, dir=TREE_DIRECTORY)
+        subprocess.run(["tar", "-x", "-C", directory], input=archive, capture_output=True, check=True)
+        say(f"using {BASE}'s version of this script, {main[:12]}, as this checkout's differs; --own-version uses this one")
+        # The same process, so signals and the exit status are its own. It removes the directory.
+        os.execve(sys.executable, [sys.executable, f"{directory}/scripts/land-pr", *arguments],
+                  {**os.environ, CHECKOUT: str(root)})
+    except (Stop, OSError, SyntaxError, ValueError, subprocess.SubprocessError) as error:
+        say(f"could not use {BASE}'s version of this script, so using this checkout's: {error}")
+    finally:  # Not reached once the other version runs.
+        if directory:
+            shutil.rmtree(directory, ignore_errors=True)
+
+
 def terminated(number, _frame):
     """End as an error does, so that every temporary directory goes."""
     raise SystemExit(128 + number)
@@ -1662,7 +1711,15 @@ def terminated(number, _frame):
 if __name__ == "__main__":
     signal.signal(signal.SIGTERM, terminated)
     signal.signal(signal.SIGHUP, terminated)
+    is_copy = ROOT.parent == Path(TREE_DIRECTORY).resolve() and ROOT.name.startswith(MAINS_COPY)
+    checkout = os.environ.pop(CHECKOUT, None)
     try:
+        if is_copy and checkout:
+            sys.exit(main(root=Path(checkout)))
+        run_mains_version(ROOT, sys.argv[1:])
         sys.exit(main())
     except KeyboardInterrupt:
         sys.exit(130)
+    finally:
+        if is_copy:
+            shutil.rmtree(ROOT, ignore_errors=True)
