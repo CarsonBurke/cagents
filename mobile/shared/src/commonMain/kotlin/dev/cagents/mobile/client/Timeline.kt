@@ -114,8 +114,8 @@ fun conversationTimeline(rows: List<TranscriptRow>, state: ConversationState): L
     state.error?.takeIf { it.isNotBlank() }?.let { error ->
         // A provider's failure is also an item of the turn it ended, which can arrive before or after the error. The
         // error says it whole, with what to do about it, so while it stands the item gives way.
-        (lastTurn..out.lastIndex).lastOrNull { at -> (out[at] as? TimelineRow.Prose)?.item?.failure?.let(error.trimStart()::startsWith) == true }
-            ?.let(out::removeAt)
+        (lastTurn..out.lastIndex).lastOrNull { at -> (out[at] as? TimelineRow.Prose)?.item?.failure?.let { said -> error.trimStart().startsWith(said) } == true }
+            ?.let { out.removeAt(it) }
         out += TimelineRow.Failure(error)
     }
     // The computer has already told a failure from a notice, such as a
