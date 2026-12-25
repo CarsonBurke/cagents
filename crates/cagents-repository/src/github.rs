@@ -28,6 +28,7 @@ pub mod checkout;
 #[cfg(feature = "host")]
 mod command_context;
 mod conditional;
+mod failing_checks;
 pub mod issue_status;
 pub mod merging;
 mod numbered;
@@ -45,6 +46,7 @@ pub use authored::AuthoredPullRequests;
 pub use base_checks::{BaseChecks, OnBase};
 pub use branch_heads::{BRANCH_HEAD_BATCH, BranchHead, BranchPullRequest};
 pub use conditional::{ProbeOutcome, ProbeState, Revalidation, checks_settling, issues_probe_path};
+pub use failing_checks::{BROWSING_CHECKS_WAIT, REFRESH_CHECKS_WAIT};
 pub use numbered::{Issue, Numbered, PULL_REQUEST_CHECKS_BATCH, PULL_REQUEST_NUMBER_BATCH};
 pub use objections::{Objection, asked_for_changes};
 pub use review_batches::VIEWED_BATCH_SIZE;
@@ -54,6 +56,7 @@ pub use sidebar::{
     append_recent_history,
 };
 pub use work::Reading;
+pub(crate) use work::required_checks_reported;
 
 /// Hosts that are never GitHub, so gh isn't needed to rule them out.
 const OTHER_FORGES: [&str; 3] = ["gitlab.com", "bitbucket.org", "codeberg.org"];
@@ -245,6 +248,21 @@ pub struct GitHubHeadRepository {
     pub name: String,
 }
 
+/// What a listing reads of the repository a pull request is opened against.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitHubBaseRepository {
+    pub is_fork: bool,
+    /// `None` while it has no commits.
+    #[serde(default)]
+    pub default_branch_ref: Option<GitHubBranchName>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitHubBranchName {
+    pub name: String,
+}
+
 /// Source identity is never inferred from the PR's base repository or author.
 impl PullRequest {
     /// Keeps only the first sentence of its description. A listing is held
@@ -309,6 +327,9 @@ pub struct PullRequest {
     /// The base branch tip as the forge last computed the pull request against.
     #[serde(default)]
     pub base_ref_oid: Option<String>,
+    /// The repository `url` names, where a listing asked about it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_repository: Option<GitHubBaseRepository>,
     #[serde(default)]
     pub author: Option<GitHubActor>,
     #[serde(default)]
@@ -388,6 +409,9 @@ pub enum PullRequestCheckRollup {
         /// The workflow the run belongs to, when Actions ran it.
         #[serde(default)]
         workflow_name: String,
+        /// What started that workflow, where a listing asked.
+        #[serde(default)]
+        event: String,
     },
     #[serde(rename_all = "camelCase")]
     StatusContext {
@@ -404,7 +428,7 @@ impl PullRequestCheckRollup {
     /// It in the shape of `gh pr checks`, linking `otherwise` where GitHub
     /// gave no link of its own.
     fn summary(&self, otherwise: &Url) -> PullRequestCheck {
-        let (name, state, link, started_at, completed_at, workflow) = match self {
+        let (name, state, link, started_at, completed_at, workflow, event) = match self {
             PullRequestCheckRollup::CheckRun {
                 name,
                 status,
@@ -413,6 +437,7 @@ impl PullRequestCheckRollup {
                 started_at,
                 completed_at,
                 workflow_name,
+                event,
             } => (
                 name,
                 if status.0 == "COMPLETED" {
@@ -427,6 +452,7 @@ impl PullRequestCheckRollup {
                 started_at.clone(),
                 completed_at.clone(),
                 workflow_name.clone(),
+                event.clone(),
             ),
             PullRequestCheckRollup::StatusContext {
                 context,
@@ -439,6 +465,7 @@ impl PullRequestCheckRollup {
                 target_url,
                 created_at.clone(),
                 None,
+                String::new(),
                 String::new(),
             ),
         };
@@ -455,7 +482,7 @@ impl PullRequestCheckRollup {
             bucket: RemoteValue(bucket.into()),
             completed_at,
             description: String::new(),
-            event: String::new(),
+            event,
             link: link
                 .as_deref()
                 .and_then(|link| Url::parse(link).ok())
@@ -497,15 +524,35 @@ impl PullRequest {
 
 /// These checks of one commit, less each a later run replaced.
 fn without_replaced(checks: Vec<PullRequestCheck>) -> Vec<PullRequestCheck> {
-    let replaced: Vec<_> = checks
-        .iter()
-        .map(|check| checks.iter().any(|other| other.replaces(check)))
-        .collect();
+    let replaced = replaced(&checks);
     checks
         .into_iter()
         .zip(replaced)
         .filter_map(|(check, replaced)| (!replaced).then_some(check))
         .collect()
+}
+
+/// Which of these checks of one commit a later run replaced.
+fn replaced(checks: &[PullRequestCheck]) -> Vec<bool> {
+    checks
+        .iter()
+        .map(|check| checks.iter().any(|other| other.replaces(check)))
+        .collect()
+}
+
+/// As [`replaced`], for contexts as GraphQL gives them. None is, unless all of
+/// them can be read.
+pub(crate) fn replaced_contexts(contexts: &[serde_json::Value], link: &Url) -> Vec<bool> {
+    contexts
+        .iter()
+        .map(|context| {
+            let mut context = context.clone();
+            authored::name_workflow(&mut context);
+            let check: PullRequestCheckRollup = serde_json::from_value(context).ok()?;
+            Some(check.summary(link))
+        })
+        .collect::<Option<Vec<_>>>()
+        .map_or_else(|| vec![false; contexts.len()], |checks| replaced(&checks))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -530,16 +577,35 @@ pub struct PullRequestCheck {
 impl PullRequestCheck {
     /// Whether this is a later run of `cancelled`, a check that was. One that
     /// failed counts however often it runs again, and one that was skipped ran
-    /// nothing in its place.
+    /// nothing in its place. Nor does a run for another event, such as a push,
+    /// stand for a pull request's: each can check different things.
     fn replaces(&self, cancelled: &Self) -> bool {
-        // GitHub writes every time in UTC, so their text orders them. A run
-        // still to finish is the later one, and may have no start yet.
+        // When they finished doesn't order them: an older run can outlast a
+        // newer one that was cancelled.
+        let later = match (self.run_and_job(), cancelled.run_and_job()) {
+            (Some(run), Some(cancelled)) => run > cancelled,
+            // GitHub writes every time in UTC, so their text orders them. One
+            // still to finish may have no start yet.
+            _ => self.bucket.0 == "pending" || self.started_at > cancelled.started_at,
+        };
         cancelled.state.0 == "CANCELLED"
             && !matches!(self.state.0.as_str(), "CANCELLED" | "SKIPPED")
             && !self.workflow.is_empty()
             && self.workflow == cancelled.workflow
+            && self.event == cancelled.event
             && self.name == cancelled.name
-            && (self.bucket.0 == "pending" || self.started_at > cancelled.started_at)
+            && later
+    }
+
+    /// The Actions run and job its link names. GitHub numbers both as it makes
+    /// them, so a later run has the higher pair, as has a job run again.
+    fn run_and_job(&self) -> Option<(u64, u64)> {
+        // After the owner and the repository, which can have any name.
+        let path = self.link.path_segments()?.skip(2).collect::<Vec<_>>();
+        let ["actions", "runs", run, "job", job] = path[..] else {
+            return None;
+        };
+        Some((run.parse().ok()?, job.parse().ok()?))
     }
 
     /// The check's actual state. gh's coarse buckets treat cancellation as
@@ -2256,6 +2322,7 @@ impl<E: ProcessExecutor> GitHubService<E> {
                 // host's quota, exactly as for a successful request.
                 let headers =
                     &output.stdout[..output.stdout.len() - graphql_body(&output.stdout).len()];
+                polling::observed(&repository.authority(), headers);
                 match polling::classify(&String::from_utf8_lossy(headers), polling::now()) {
                     Some(limit) => polling::failed(
                         &repository.authority(),
@@ -2305,6 +2372,7 @@ impl<E: ProcessExecutor> GitHubService<E> {
             {
                 let headers =
                     &output.stdout[..output.stdout.len() - graphql_body(&output.stdout).len()];
+                polling::observed(&authority, headers);
                 let headers = String::from_utf8_lossy(headers);
                 // Titles in the data can say anything; only errors and headers
                 // speak of a limit.
@@ -2623,6 +2691,7 @@ impl<E: ProcessExecutor> GitHubService<E> {
             {
                 polling::failed(&repository.authority(), &GitHubError::RateLimited { limit });
             }
+            polling::observed(&repository.authority(), headers);
             Ok(output)
         } else if output.exit_code == Some(4) {
             Err(GitHubError::AuthenticationRequired {
@@ -2939,11 +3008,17 @@ impl<E: ProcessExecutor + Send + Sync> GitHubReviewApi for GitHubService<E> {
         } else {
             None
         };
-        let pull_requests = connection
+        let mut pull_requests = connection
             .nodes
             .into_iter()
             .map(|value| decode_browser_pull_request(value, repository))
             .collect::<Result<Vec<_>, GitHubError>>()?;
+        self.list_failing_checks(
+            repository,
+            &mut pull_requests,
+            BROWSING_CHECKS_WAIT,
+            cancellation,
+        );
         record_discovered_pull_requests(repository, &pull_requests, cancellation);
         Ok(PullRequestPage {
             pull_requests,

@@ -1,7 +1,12 @@
 //! Filesystem and Git operations executed by the selected daemon, rather than
 //! interpreting a remote path on the computer displaying the window.
 #[cfg(feature = "host")]
-use crate::worktree_cleanup::WORKTREE_CHANGED;
+use crate::{
+    worktree_cleanup::WORKTREE_CHANGED,
+    worktree_snapshot::{self, KeptCommits},
+};
+#[cfg(feature = "host")]
+use cagents_os::credentials::lines_without_credentials;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -1127,7 +1132,9 @@ fn git(root: PathBuf, operation: GitOperation) -> Result<Reply, String> {
         .execute(&command, &CancellationToken::new())
         .map_err(|error| error.to_string())?;
     if !output.success {
-        return Err(String::from_utf8_lossy(&output.stderr).into_owned());
+        return Err(lines_without_credentials(&String::from_utf8_lossy(
+            &output.stderr,
+        )));
     }
     if let Some(path) = created {
         return Ok(Reply::WorktreeCreated { path });
@@ -1245,9 +1252,11 @@ fn recreate_worktree_command(
     // recreated worktree takes over. A locked record is kept as Git keeps it.
     if recorded.is_some_and(|worktree| worktree.locked) {
         return Err(format!(
-            "Git keeps a locked record of a worktree at {path}. Unlock it with `git worktree \
-             unlock {path}`, then recreate it again.",
-            path = path.display()
+            "Git keeps a locked record of a worktree at {}. Unlock it with `git -C {} worktree \
+             unlock -- {}`, then recreate it again.",
+            path.display(),
+            crate::process::shell_quote(&root.to_string_lossy()),
+            crate::process::shell_quote(&path.to_string_lossy())
         ));
     }
     let replaces_missing = recorded.is_some_and(|worktree| !worktree.bare);
@@ -1284,19 +1293,56 @@ fn recreate_worktree_command(
     // such as another worktree rebasing it. Without --force, Git keeps a
     // folder that has appeared there since.
     if replaces_missing {
+        let kept = keep_missing(service, &root, repository, path)?;
         let mut remove = command.clone().args(["worktree", "remove", "--"]).arg(path);
         remove.stdout_limit = MAX_TEXT_BYTES as usize;
         let output = SystemProcessExecutor
             .execute(&remove, &CancellationToken::new())
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| kept.after_failure(error.to_string()))?;
         if !output.success {
-            return Err(String::from_utf8_lossy(&output.stderr).trim().to_owned());
+            let error = lines_without_credentials(String::from_utf8_lossy(&output.stderr).trim());
+            return Err(kept.after_failure(error));
         }
+        kept.after_removal(path);
     }
     Ok(command
         .args(["worktree", "add", "--"])
         .arg(path)
         .arg(branch))
+}
+
+/// Saves the commits that go with the record of the missing worktree at
+/// `path`, or refuses while it holds what can't be saved.
+#[cfg(feature = "host")]
+fn keep_missing(
+    service: &crate::repository::RepositoryService,
+    root: &std::path::Path,
+    common: &std::path::Path,
+    path: &std::path::Path,
+) -> Result<KeptCommits, String> {
+    let cancellation = crate::process::CancellationToken::new();
+    let records = service
+        .list_worktrees(root, &cancellation)
+        .map_err(|error| error.to_string())?;
+    let record = records
+        .iter()
+        .find(|record| record.path == path)
+        .ok_or("Git no longer records a worktree there. Try again.")?;
+    crate::repository::MissingWorktree::check(
+        service,
+        root,
+        common,
+        record,
+        "To leave it as it is, make the new worktree in a folder with another name.",
+        &cancellation,
+    )?
+    .save()
+}
+
+/// Why a worktree stays whose abandoned commits can't be kept, and the way out.
+#[cfg(feature = "host")]
+fn unkept(error: worktree_snapshot::ContentError) -> String {
+    format!("{error}. To discard them, run git worktree remove in a terminal on the device.")
 }
 
 /// Whether `branch` is a branch name Git accepts and no checkout shorthand
@@ -1427,12 +1473,13 @@ fn managed_worktree_path(root: &std::path::Path, name: &str) -> Result<PathBuf, 
 ///
 /// The removal runs without `--force`, so this refuses what Git would, and
 /// more: Git's own check follows `status.showUntrackedFiles`, which can hide
-/// untracked files it would then delete, while this counts every one.
+/// untracked files it would then delete, while this counts every one. It also
+/// finds the commits that a removal has to save first.
 #[cfg(feature = "host")]
 fn check_removable_worktree(
     root: &std::path::Path,
     destination: &std::path::Path,
-) -> Result<Option<String>, String> {
+) -> Result<RemovableWorktree, String> {
     use crate::process::CancellationToken;
     crate::secure_file::reject_symlink_components(destination)
         .map_err(|error| error.to_string())?;
@@ -1496,11 +1543,33 @@ fn check_removable_worktree(
                 .into(),
         );
     }
-    Ok(if record.detached {
-        record.head_oid.clone()
-    } else {
-        None
+    if let Some(file) = worktree_snapshot::hidden_edit(destination, &cancellation)
+        .map_err(|error| error.to_string())?
+    {
+        return Err(format!(
+            "{file} was edited, though Git is told to ignore changes to it. Copy what you need \
+             from it, then put the file back as it was, or use git worktree remove in a terminal \
+             on the device."
+        ));
+    }
+    let git = crate::project_location::git_directories(destination).ok_or(WORKTREE_CHANGED)?;
+    // No removal here takes the branch along.
+    let abandoned =
+        worktree_snapshot::abandoned(root, &git.common, &git.private, true, &cancellation)
+            .map_err(unkept)?;
+    Ok(RemovableWorktree {
+        record: record.clone(),
+        abandoned,
     })
+}
+
+/// What [`check_removable_worktree`] allows to go.
+#[cfg(feature = "host")]
+#[derive(Debug)]
+struct RemovableWorktree {
+    record: crate::repository::WorktreeRecord,
+    /// Commits that only the worktree's own log still reaches.
+    abandoned: Vec<String>,
 }
 
 /// The checkout and administrative directory inspected before any session
@@ -1700,11 +1769,11 @@ impl PreparedWorktreeRemoval {
         let cancellation = CancellationToken::new();
         let prepared = service
             .lock_worktree_head(path, &self.admin, &cancellation)
-            .and_then(|head| check_removable_worktree(&self.root, path).map(|tip| (head, tip)));
+            .and_then(|head| check_removable_worktree(&self.root, path).map(|found| (head, found)));
         if prepared.is_err() {
             self.ensure_current()?;
         }
-        let (mut head, detached_head) = prepared?;
+        let (mut head, removable) = prepared?;
         let time_left = || deadline.saturating_duration_since(std::time::Instant::now());
         let too_late = "The worktree removal took too long to start. Retry to remove it.";
         let run = |command: crate::process::CommandSpec| {
@@ -1713,36 +1782,51 @@ impl PreparedWorktreeRemoval {
                 .and_then(|output| output.require_success(&command.program))
                 .map_err(|error| error.reported_detail())
         };
-        if let Some(oid) = detached_head {
-            self.ensure_current()?;
-            head.check()?;
+        self.ensure_current()?;
+        head.check()?;
+        if removable.record.detached
+            && let Some(oid) = &removable.record.head_oid
+        {
             let budget = time_left().saturating_sub(DEVICE_GIT_TIMEOUT);
             if budget.is_zero() {
                 return Err(too_late.into());
             }
             service.preserve_detached_removal_head(
                 &self.root,
-                &oid,
+                oid,
                 budget.min(DEVICE_GIT_TIMEOUT),
                 &cancellation,
             )?;
         }
-        check_occupancy()?;
-        self.ensure_current()?;
-        head.check()?;
-        let records = service
-            .list_worktrees(&self.root, &cancellation)
-            .map_err(|error| error.to_string())?;
-        crate::repository::refuse_nested_worktrees(path, &records)?;
-        let command = remove_worktree_command(&self.root, path);
-        // Git will remove by path. Recheck after reading its registrations,
-        // which can still point to the same admin dir after a checkout swap.
-        self.ensure_directories_current()?;
-        if time_left() < DEVICE_GIT_TIMEOUT {
-            return Err(too_late.into());
-        }
-        let output = run(command)?;
+        // HEAD's lock keeps its log as the check read it.
+        let kept = KeptCommits::save(
+            &self.root,
+            self.admin.path(),
+            &removable.record,
+            &removable.abandoned,
+        )?;
+        let output = (|| -> Result<_, String> {
+            check_occupancy()?;
+            self.ensure_current()?;
+            head.check()?;
+            let records = service
+                .list_worktrees(&self.root, &cancellation)
+                .map_err(|error| error.to_string())?;
+            crate::repository::refuse_nested_worktrees(path, &records)?;
+            let command = remove_worktree_command(&self.root, path);
+            // Git will remove by path. Recheck after reading its registrations,
+            // which can still point to the same admin dir after a checkout swap.
+            self.ensure_directories_current()?;
+            if time_left() < DEVICE_GIT_TIMEOUT {
+                return Err(too_late.into());
+            }
+            run(command)
+        })()
+        .map_err(|error| kept.after_failure(error))?;
         head.retired_with_directory();
+        if let Some(saved) = kept.after_removal(path) {
+            return Ok(Reply::Text(saved));
+        }
         String::from_utf8(output.stdout)
             .map(Reply::Text)
             .map_err(|_| "Git output is not UTF-8".into())
@@ -1965,7 +2049,9 @@ fn unstage_command(
         .args(["--literal-pathspecs", "ls-files", "--cached", "-z", "--"])
         .args(paths))?;
     if !indexed.success {
-        return Err(String::from_utf8_lossy(&indexed.stderr).into_owned());
+        return Err(lines_without_credentials(&String::from_utf8_lossy(
+            &indexed.stderr,
+        )));
     }
     if !indexed.stdout.is_empty() && !indexed.stdout.ends_with(b"\0") {
         return Err(

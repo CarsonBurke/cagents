@@ -383,7 +383,6 @@ pub struct BrowserFactoryBinding {
 }
 
 const TOOLBAR_FOCUS_ID: &str = "cagents-workspace-toolbar";
-const NOTICE_ROW_HEIGHT: f32 = design::ROW_HEIGHT;
 const BROWSER_TOOLBAR_HEIGHT: f32 = design::ROW_HEIGHT;
 #[cfg(target_os = "linux")]
 const BROWSER_PROGRESS_HEIGHT: f32 = 2.0;
@@ -2635,6 +2634,7 @@ impl Application for Cagents {
             task
         };
         self.cancel_stale_terminal_transfers();
+        self.sync_device_protections();
         // An agent can come to wait, or be answered, without owing the
         // projection that names the window.
         let task = match self.sync_waiting_in_title() {

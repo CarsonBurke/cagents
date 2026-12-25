@@ -6,6 +6,8 @@ mod analysis;
 mod branch;
 mod clearing;
 pub(in crate::host) mod deletion;
+mod generated;
+mod landing;
 pub(super) mod record;
 pub(in crate::host) mod restore;
 
@@ -13,6 +15,8 @@ use std::path::{Path, PathBuf};
 
 use analysis::ContentError;
 pub(super) use clearing::Stays;
+pub(super) use generated::handmade;
+pub(super) use landing::several_repositories;
 
 use super::{Handle, SharedHost, agent_execution};
 use crate::{
@@ -86,7 +90,7 @@ impl Handle {
         removal: &Removal,
         care: Care<'_>,
     ) -> Result<Removed, String> {
-        use crate::worktree_cleanup::{FencedTarget, WindowPolicy, remove_fenced, survey_unless};
+        use crate::worktree_cleanup::{FencedTarget, remove_fenced, survey_unless};
         let request = &subject.request;
         let cancellation = match care {
             Care::Accepted => &self.0.cancellation,
@@ -129,8 +133,7 @@ impl Handle {
         let mut checked = Err(CHANGED.into());
         let removed = remove_fenced(
             target,
-            WindowPolicy::AllowNone,
-            |_| reservation.ensure_unoccupied(host),
+            || reservation.ensure_unoccupied(host),
             || {
                 // The reservation, not control admission, keeps sessions out,
                 // and holds off a daemon upgrade or shutdown until it is over.
@@ -304,14 +307,27 @@ impl Handle {
                 .map(|pull_request| {
                     (
                         pull_request.number,
+                        snapshot.repository.clone(),
                         pull_request.base_ref_name.clone(),
                         pull_request.head_ref_oid.clone(),
                     )
                 })
         });
         let (merged_pull_request, targets, merged_head) = match merged {
-            Some((number, base, head)) => {
-                (Some(number), remote_branches(&path, &base)?, Some(head))
+            Some((number, repository, base, head)) => {
+                let mut targets = remote_branches(&path, &base)?;
+                // It merged into one repository, so another remote's branch of
+                // the same name, such as a fork's, doesn't have it by that.
+                if targets.len() > 1 {
+                    let remotes = landing::Remotes::of(&path, &self.0.cancellation)?;
+                    if targets
+                        .iter()
+                        .any(|target| remotes.hold(target, &repository))
+                    {
+                        targets.retain(|target| remotes.hold(target, &repository));
+                    }
+                }
+                (Some(number), targets, Some(head))
             }
             None => (None, Vec::new(), None),
         };

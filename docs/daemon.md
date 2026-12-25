@@ -661,10 +661,15 @@ example after a reboot), when only the log names it for manual recovery from
 provider storage. Failures that concern the checkpoint itself still stop
 startup and keep it replayable.
 
-An interrupted checkpoint is never blindly replayed. After confirming that every
-previous provider writer has stopped, `cagents daemon abandon-upgrade --yes`
-archives the retained checkpoint without resuming any process. It requires a
-stopped daemon and refuses to overwrite an earlier archive. A provider may have
+An interrupted checkpoint is never blindly replayed. Opening cagents then says
+that an update was interrupted, and its **Open cagents** button starts without
+the checkpoint. The button first looks for agent programs the stopped daemon
+left running, and names any it finds instead of starting.
+
+After confirming that every previous provider writer has stopped,
+`cagents daemon abandon-upgrade --yes` archives the retained checkpoint without
+resuming any process. It requires a stopped daemon and leaves every earlier
+archive in place. A provider may have
 named a conversation's thread only after its pane was saved, leaving the
 checkpoint as the only record of that ID; the command lists those
 conversations, and the next daemon start saves each ID to the agent and pane

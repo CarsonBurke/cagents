@@ -5,7 +5,8 @@
 //! or its Store taking part. Only the fields that name commands, tool calls
 //! and prose are read; everything else in a line is ignored.
 
-use crate::pull_request_signals::{self, Reference, Relation, Signal, shell_quote};
+use crate::process::shell_quote;
+use crate::pull_request_signals::{self, Reference, Relation, Signal};
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},

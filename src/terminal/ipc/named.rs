@@ -5738,6 +5738,10 @@ mod tests {
             branch: None,
             token: "missing".into(),
         });
+        let disconnected = reviewed(Content::Disconnected {
+            branch: None,
+            token: "missing".into(),
+        });
         let changed = Reply::Changed {
             reason: "changed".into(),
         };
@@ -5758,7 +5762,7 @@ mod tests {
             let framed = NamedEnvelope::new(319, 47, proof.clone(), feature, request).unwrap();
             assert_eq!(framed.decode_payload::<Request>().unwrap(), *request);
         }
-        for reply in [&inspected, &missing, &changed, &deleted] {
+        for reply in [&inspected, &missing, &disconnected, &changed, &deleted] {
             let framed = NamedEnvelope::new(319, 47, proof.clone(), feature, reply).unwrap();
             assert_eq!(framed.decode_payload::<Reply>().unwrap(), *reply);
         }

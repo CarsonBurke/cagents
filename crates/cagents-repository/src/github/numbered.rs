@@ -124,6 +124,7 @@ pub(super) fn record_discovered_pull_requests<'a>(
                 recorded_at,
                 expires_at: recorded_at.saturating_add(ttl),
                 value: repo_cache::CachedNumberedValue::PullRequest(Box::new(pr.clone())),
+                missed: None,
             },
         ));
     }
@@ -272,6 +273,7 @@ impl<E: ProcessExecutor> GitHubService<E> {
                                         recorded_at,
                                         expires_at: recorded_at.saturating_add(ttl),
                                         value,
+                                        missed: None,
                                     },
                                 ));
                             }

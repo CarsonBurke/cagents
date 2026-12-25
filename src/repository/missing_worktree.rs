@@ -1,0 +1,410 @@
+//! What Git's record of a worktree still holds once its folder is gone. Git
+//! drops it without a word for a new worktree in the same place, with whatever
+//! it alone holds.
+
+use super::*;
+use crate::{
+    process::shell_quote,
+    worktree_content::{Operation, unfinished_operation},
+    worktree_snapshot::{KeptCommits, abandoned},
+};
+
+/// Work that Git keeps in a worktree's administrative directory rather than
+/// in its folder or on a branch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RecordedWork {
+    Unfinished(Operation),
+    /// The logs of a reftable repository, which may be all that knows some
+    /// commits.
+    Reflogs,
+    /// A ref only that worktree has.
+    Ref(String),
+    Submodules,
+    /// A setting that worktree alone has.
+    Setting(String),
+    Staged,
+}
+
+impl fmt::Display for RecordedWork {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unfinished(operation) => write!(formatter, "an unfinished {operation}"),
+            Self::Reflogs => formatter.write_str("reflogs that cagents can't read"),
+            Self::Ref(name) => write!(formatter, "the ref {name}"),
+            Self::Submodules => formatter.write_str("the repositories of its submodules"),
+            Self::Setting(name) => write!(formatter, "the setting {name}"),
+            Self::Staged => formatter.write_str("staged changes"),
+        }
+    }
+}
+
+impl<E: ProcessExecutor> RepositoryService<E> {
+    /// The work that retiring the record `admin` of a worktree whose folder
+    /// is gone would lose. Its detached HEAD's commits are
+    /// [`Self::refuse_losing_detached_commits`]'s to judge, and those that only
+    /// its log reaches are [`abandoned`]'s to find.
+    pub fn recorded_work(
+        &self,
+        admin: &Path,
+        cancellation: &CancellationToken,
+    ) -> Result<Option<RecordedWork>, RepositoryError> {
+        if let Some(operation) = unfinished_operation(admin) {
+            return Ok(Some(RecordedWork::Unfinished(operation)));
+        }
+        // The answer of a command that says no with exit status 1.
+        let answer = |arguments: &[&str]| -> Result<Option<Vec<u8>>, RepositoryError> {
+            let command = self.record_read(admin, arguments);
+            let output = self.run(&command, cancellation)?;
+            match output.exit_code {
+                Some(0) => Ok(Some(output.stdout)),
+                Some(1) => Ok(None),
+                _ => Err(git_failure(&command, output).into()),
+            }
+        };
+        if answer(&["config", "--get", "extensions.refStorage"])?
+            .is_some_and(|storage| storage.as_slice() != b"files\n")
+        {
+            return Ok(Some(RecordedWork::Reflogs));
+        }
+        let own_ref = self.run_checked(
+            &self.record_read(
+                admin,
+                &[
+                    "for-each-ref",
+                    "--count=1",
+                    "--format=%(refname)",
+                    "refs/worktree/",
+                    "refs/bisect/",
+                    "refs/rewritten/",
+                ],
+            ),
+            cancellation,
+        )?;
+        if !own_ref.stdout.is_empty() {
+            let name = String::from_utf8_lossy(own_ref.stdout.trim_ascii_end()).into_owned();
+            return Ok(Some(RecordedWork::Ref(name)));
+        }
+        let unreadable = |error: io::Error| ValidationError::Io(error.to_string());
+        if holds_submodules(admin).map_err(unreadable)? {
+            return Ok(Some(RecordedWork::Submodules));
+        }
+        if let Some(name) = self.own_setting(admin, cancellation)? {
+            return Ok(Some(RecordedWork::Setting(name)));
+        }
+        // `git worktree add --no-checkout` leaves no index, so nothing staged.
+        if !admin.join("index").try_exists().map_err(unreadable)? {
+            return Ok(None);
+        }
+        let [no_ext_diff, no_textconv] = git_read::PLAIN_DIFF;
+        // Without a commit it compares with nothing.
+        let staged_nothing = answer(&[
+            "diff",
+            no_ext_diff,
+            no_textconv,
+            "--cached",
+            // `git add --intent-to-add` stages a name without its content,
+            // which went with the folder.
+            "--ita-invisible-in-index",
+            // A submodule can ask to be left out, but its staged commit would
+            // go all the same.
+            "--ignore-submodules=none",
+            "--quiet",
+        ])?
+        .is_some();
+        Ok((!staged_nothing).then_some(RecordedWork::Staged))
+    }
+
+    /// A setting that somebody gave the worktree at `admin` alone. Git writes
+    /// some itself for a sparse checkout, whose patterns are chosen again as
+    /// easily, and gives a new worktree a copy of the main one's.
+    fn own_setting(
+        &self,
+        admin: &Path,
+        cancellation: &CancellationToken,
+    ) -> Result<Option<String>, RepositoryError> {
+        const SPARSE: [&[u8]; 3] = [
+            b"core.sparsecheckout",
+            b"core.sparsecheckoutcone",
+            b"index.sparse",
+        ];
+        // Each a name, a newline and the value, and NUL after it.
+        let settings = |file: PathBuf| -> Result<Vec<u8>, RepositoryError> {
+            let exists = file
+                .try_exists()
+                .map_err(|error| ValidationError::Io(error.to_string()))?;
+            if !exists {
+                return Ok(Vec::new());
+            }
+            let list = self
+                .record_read(admin, &["config", "--null", "--list", "--file"])
+                .arg(file);
+            Ok(self.run_checked(&list, cancellation)?.stdout)
+        };
+        let own = settings(admin.join("config.worktree"))?;
+        if own.is_empty() {
+            return Ok(None);
+        }
+        let main = settings(admin.join("../../config.worktree"))?;
+        Ok(own
+            .split(|byte| *byte == 0)
+            .filter(|setting| !setting.is_empty())
+            .filter(|setting| {
+                !main
+                    .split(|byte| *byte == 0)
+                    .any(|copied| copied == *setting)
+            })
+            .filter_map(|setting| setting.split(|byte| *byte == b'\n').next())
+            .find(|name| !SPARSE.contains(name))
+            // A name can hold an address.
+            .map(|name| {
+                cagents_os::credentials::without_credentials(&String::from_utf8_lossy(name))
+            }))
+    }
+
+    /// A read of the record `admin` alone, whose folder is gone.
+    fn record_read(&self, admin: &Path, arguments: &[&str]) -> CommandSpec {
+        let mut directory = OsString::from("--git-dir=");
+        directory.push(admin);
+        let mut command = self.git_read(admin, [directory]);
+        for name in git_read::INHERITED_OVERRIDES {
+            command = command.env_remove(name);
+        }
+        command
+            .args(arguments.iter().copied())
+            // Replace refs could fake HEAD's tree.
+            .env("GIT_NO_REPLACE_OBJECTS", "1")
+            .env("GIT_NO_LAZY_FETCH", "1")
+            .timeout(Duration::from_secs(120))
+            .output_limits(MAX_FILE_INVENTORY_OUTPUT_BYTES, DEFAULT_STDERR_LIMIT)
+    }
+}
+
+/// A worktree whose folder is gone, and what would go with Git's record of it
+/// but for a snapshot.
+#[derive(Debug)]
+pub struct MissingWorktree {
+    repository: PathBuf,
+    admin: PathBuf,
+    record: WorktreeRecord,
+    abandoned: Vec<String>,
+}
+
+impl MissingWorktree {
+    /// Refuses while the `record` that a new worktree would replace holds what
+    /// no snapshot keeps, and says how to keep it. What can't be read refuses
+    /// too. The advice starts with `elsewhere`, how to make the new worktree
+    /// without replacing anything.
+    ///
+    /// The worktree's branch stays, as neither Git nor cagents deletes it for
+    /// that. `common` is the Git directory of `repository`.
+    ///
+    /// The worktree may also be on a disk that isn't connected, and not be
+    /// gone at all.
+    pub fn check(
+        service: &RepositoryService<impl ProcessExecutor>,
+        repository: &Path,
+        common: &Path,
+        record: &WorktreeRecord,
+        elsewhere: &str,
+        cancellation: &CancellationToken,
+    ) -> Result<Self, String> {
+        let path = &record.path;
+        let place = path.display();
+        let quoted = quoted(path);
+        let parent = path.parent().unwrap_or(path);
+        let left = left_of(parent, common).ok_or_else(|| {
+            format!(
+                "The folder {parent}, which held the worktree at {place}, can't be found. If it \
+                 is on a disk that isn't connected, the worktree is still there: connect the disk \
+                 first. {elsewhere} If you deleted {parent}, make it again as an empty folder, \
+                 then try again.",
+                parent = parent.display()
+            )
+        })?;
+        // The window may show a project of another computer.
+        let elsewhere =
+            format!("{elsewhere} If the project is on another device, run the commands there.");
+        let gone = format!("The folder of the worktree at {place} is gone");
+        // Git would refuse too, but only once the new worktree has begun.
+        if record.lock.locked {
+            return Err(format!(
+                "{gone}, but it is locked, as one is whose disk isn't always connected. \
+                 {elsewhere}\n\n\
+                 If you deleted the folder, run this in the project, then try again:\n\
+                 git worktree unlock {quoted}"
+            ));
+        }
+        // Without `--force`, Git keeps a folder with changes that is back by
+        // then.
+        let discard =
+            format!("run this in the project, then try again:\ngit worktree remove {quoted}");
+        let unreadable = |reason: &dyn fmt::Display| {
+            format!(
+                "{gone}, and what Git still keeps of it can't be read: {reason}\n\n\
+                 {elsewhere}\n\nTo discard it, {discard}"
+            )
+        };
+        if let Some((short, count)) = service.unkept_commits(repository, record, cancellation)? {
+            let (plural, them) = if count == 1 {
+                ("", "it")
+            } else {
+                ("s", "them")
+            };
+            return Err(format!(
+                "The worktree that was at {place} has {count} commit{plural} on no branch or tag \
+                 here, pushed or not, which making a worktree there again could lose. \
+                 {elsewhere}\n\n\
+                 To keep {them}, run this in the project, then try again:\n\
+                 git branch NAME {short}"
+            ));
+        }
+        let admin = crate::workspace_model::registered_linked_worktree(common, path)
+            .ok_or_else(|| unreadable(&"its record is damaged"))?;
+        if !changed_since(&left, &admin) {
+            return Err(format!(
+                "{gone}, but {left} hasn't changed since the worktree was made, so it may \
+                 not have been deleted. If it is on a disk that isn't connected, connect the \
+                 disk first. {elsewhere}\n\nTo discard Git's record of it, {discard}",
+                left = left.display()
+            ));
+        }
+        if let Some(work) = service
+            .recorded_work(&admin, cancellation)
+            .map_err(|error| unreadable(&error))?
+        {
+            // `git merge --squash` and `git stash pop` leave conflicts without
+            // an unfinished operation.
+            let unmerged = service
+                .run_checked(
+                    &service.record_read(&admin, &["ls-files", "--unmerged", "-z"]),
+                    cancellation,
+                )
+                .map_err(|error| unreadable(&error))?;
+            let conflicts = if unmerged.stdout.is_empty() {
+                ""
+            } else {
+                // A hook that stages what it finds would settle every conflict.
+                "\n\nFiles in conflict stay missing until you run this there for each. If one \
+                 side deleted it, use --ours or --theirs instead of --merge, whichever brings it \
+                 back:\n\
+                 git -c core.hooksPath=/dev/null restore --merge FILE"
+            };
+            let submodules = if holds_submodules(&admin).map_err(|error| unreadable(&error))? {
+                "\n\nSubmodule folders come back empty. Git keeps their commits and staged \
+                 changes, but git submodule update would check out the recorded commits and drop \
+                 what is staged."
+            } else {
+                ""
+            };
+            return Err(format!(
+                "Git still keeps {work} of the worktree that was at {place}, which making a \
+                 worktree there again would lose. {elsewhere}\n\n\
+                 To bring that worktree back, run:\n\
+                 {bring_back}{conflicts}{submodules}\n\n\
+                 If its folder was moved, run this in the folder instead:\n\
+                 git worktree repair\n\n\
+                 To do without {work}, {discard}",
+                bring_back = bring_back_command(&admin, path),
+            ));
+        }
+        let abandoned =
+            abandoned(repository, common, &admin, true, cancellation).map_err(|error| {
+                format!("{gone}, and {error}\n\n{elsewhere}\n\nTo discard them, {discard}")
+            })?;
+        Ok(Self {
+            repository: repository.to_owned(),
+            admin,
+            record: record.clone(),
+            abandoned,
+        })
+    }
+
+    /// Saves the commits that only its log still reaches, before the record
+    /// goes.
+    pub fn save(&self) -> Result<KeptCommits, String> {
+        KeptCommits::save(&self.repository, &self.admin, &self.record, &self.abandoned)
+    }
+}
+
+/// Whether the worktree recorded at `admin`, which isn't at `path`, may be on a
+/// disk that isn't connected rather than deleted.
+#[cfg(feature = "host")]
+pub fn may_be_disconnected(path: &Path, common: &Path, admin: &Path) -> bool {
+    left_of(path.parent().unwrap_or(path), common).is_none_or(|left| !changed_since(&left, admin))
+}
+
+/// `folder`, or what is left of its path if it was deleted rather than being
+/// on a disk that isn't connected: that ends inside the folder that holds the
+/// repository `common`, which is there.
+///
+/// A disk leaves its mount point behind, which [`changed_since`] tells from the
+/// folder that held a worktree.
+fn left_of(folder: &Path, common: &Path) -> Option<PathBuf> {
+    if folder.is_dir() {
+        return Some(folder.to_owned());
+    }
+    // A link to nowhere is still there, and leads elsewhere.
+    let nearest = folder
+        .ancestors()
+        .find(|ancestor| {
+            !matches!(
+                ancestor.symlink_metadata(),
+                Err(error) if error.kind() == io::ErrorKind::NotFound
+            )
+        })?
+        .canonicalize()
+        .ok()?;
+    let common = common.canonicalize().ok()?;
+    let checkout = common.parent().filter(|_| common.ends_with(".git"))?;
+    (nearest.is_dir() && nearest.starts_with(checkout)).then_some(nearest)
+}
+
+/// Whether anything was made in or deleted from `folder` itself since Git made
+/// the record `admin`. If not, the worktree may not have been deleted, and the
+/// folder be the mount point of a disk that isn't connected.
+///
+/// Such a mount point passes for the folder of a deleted worktree if something
+/// else changed in it since. Only a mount table names a disk that isn't
+/// mounted, and not every one. What Git's record alone holds is still checked.
+fn changed_since(folder: &Path, admin: &Path) -> bool {
+    let changed = |path: &Path| path.metadata().and_then(|found| found.modified());
+    // Git writes this file once, when it makes the worktree.
+    matches!(
+        (changed(folder), changed(&admin.join("commondir"))),
+        (Ok(folder), Ok(made)) if folder >= made
+    )
+}
+
+/// Whether the worktree recorded at `admin` has repositories of submodules.
+fn holds_submodules(admin: &Path) -> io::Result<bool> {
+    match fs::read_dir(admin.join("modules")) {
+        Ok(mut modules) => Ok(modules.next().is_some()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+fn quoted(path: &Path) -> String {
+    shell_quote(&path.to_string_lossy())
+}
+
+/// One line for a shell that makes the folder of the worktree recorded at
+/// `admin` again at `path`, with its files as they were staged. It works from
+/// anywhere and leaves what is staged, conflicts and submodules as they are.
+/// It commits nothing: a commit made with only the record would run the
+/// project's hooks on the files of the folder it is run in, and could store
+/// those instead. A folder that has appeared there since is left alone.
+fn bring_back_command(admin: &Path, path: &Path) -> String {
+    let place = quoted(path);
+    let parent = quoted(path.parent().unwrap_or(path));
+    let marker = quoted(&path.join(".git"));
+    let admin = quoted(admin);
+    // Not `--merge`, which would also bring back conflicts already resolved.
+    // A post-checkout hook that stages would record a file in conflict, which
+    // isn't written, as deleted. `submodule.recurse` would reset submodules.
+    format!(
+        "mkdir -p {parent} && mkdir {place} && printf 'gitdir: %s\\n' {admin} > {marker} && \
+         git -C {place} -c core.hooksPath=/dev/null restore --no-recurse-submodules \
+         --ignore-unmerged ."
+    )
+}

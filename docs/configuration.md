@@ -20,7 +20,7 @@ without replacing the last valid value.
 cagents follows the XDG base-directory convention. Production paths are:
 
 - Settings: `${XDG_CONFIG_HOME:-$HOME/.config}/cagents/settings.toml`
-- Agent concurrency limits: `${XDG_CONFIG_HOME:-$HOME/.config}/cagents/agent-concurrency.toml`, set with `cagents agent limits` (see [Concurrent runs](agent-execution.md#concurrent-runs))
+- Agent concurrency limit: `${XDG_CONFIG_HOME:-$HOME/.config}/cagents/agent-concurrency.toml`, which you create to change it (see [Concurrent runs](agent-execution.md#concurrent-runs))
 - Session database: `${XDG_DATA_HOME:-$HOME/.local/share}/cagents/sessions.sqlite3`
 - Named-window databases: `${XDG_DATA_HOME:-$HOME/.local/share}/cagents/windows/<name>/sessions.sqlite3`
 - Full-upgrade checkpoint: `${XDG_DATA_HOME:-$HOME/.local/share}/cagents/daemon-upgrade/`
@@ -716,6 +716,13 @@ clone-local Git configuration, which its linked worktrees share:
 ```sh
 git config --local cagents.cleanupDisposableDirectories '["node_modules","target"]'
 ```
+
+While a clone has no list of its own, the automatic
+[deletion of finished worktrees](user-guide.md#delete-finished-worktrees-by-themselves)
+also wants to see that a tool made each `build`, `coverage`, `dist` and `target`
+folder. Once you set the list, the names in it are enough. It replaces the whole
+default list: with only `dist` in it, `node_modules` counts as your own files and
+keeps the worktree.
 
 An empty array treats every ignored directory as user data. Values must be
 simple directory names, with no slashes, traversal components or control

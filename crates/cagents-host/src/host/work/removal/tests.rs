@@ -261,7 +261,24 @@ fn a_clearing_plan_leaves_what_a_person_might_miss() {
         stays("landed").as_deref(),
         Some("it has changes stashed on its branch")
     );
+    // Another branch at the same commit has nothing to do with it.
+    let feature = fixture.repository.join(".worktrees/feature");
     git(&landed, &["stash", "drop", "-q"]);
+    git(&feature, &["stash", "push", "-q", "-u"]);
+    git(&landed, &["reset", "-q", "--hard", "feature"]);
+    git(&landed, &["reset", "-q", "--hard", "main"]);
+    assert_ne!(
+        stays("landed").as_deref(),
+        Some("it has changes stashed on its branch")
+    );
+    // Its name gone, the commits the worktree was at tell.
+    git(&feature, &["branch", "-m", "feature", "renamed"]);
+    assert_eq!(
+        stays("landed").as_deref(),
+        Some("it has changes stashed on its branch")
+    );
+    git(&feature, &["branch", "-m", "renamed", "feature"]);
+    git(&feature, &["stash", "drop", "-q"]);
     // A scan may have seen the unsaved file, which counts as recent work.
     fixture.refresh();
     assert_eq!(stays("landed"), None);
@@ -279,6 +296,121 @@ fn a_clearing_plan_leaves_what_a_person_might_miss() {
         "{refusal}"
     );
     assert_eq!(stays("landed"), None);
+}
+
+#[cfg(target_os = "linux")] // Success requires the live checkout-process census.
+#[test]
+fn work_that_landed_in_a_fork_alone_stays() {
+    let Some(root) = isolated("work_that_landed_in_a_fork_alone_stays") else {
+        return;
+    };
+    let fixture = Fixture::new(&root);
+    let repository = fixture.repository.as_path();
+    let landed = repository.join(".worktrees/landed");
+    git(
+        &landed,
+        &["commit", "-q", "--allow-empty", "-m", "a feature"],
+    );
+    fixture.refresh();
+    let handle = fixture.service.handle();
+    // The poll that finds no remotes yet is the last for minutes.
+    let (shared, waited) = handle
+        .0
+        .updated
+        .wait_timeout_while(
+            handle.shared(),
+            std::time::Duration::from_secs(30),
+            |shared| shared.projects[repository].forge != crate::work::Forge::NotGitHub,
+        )
+        .unwrap();
+    drop(shared);
+    assert!(!waited.timed_out(), "the fixture was never polled");
+
+    let head = git(&landed, &["rev-parse", "HEAD"]);
+    for (remote, owner, tip) in [
+        ("origin", "person", head.as_str()),
+        ("upstream", "acme", "main"),
+    ] {
+        let address = format!("https://github.example/{owner}/app.git");
+        git(repository, &["remote", "add", remote, &address]);
+        let main = format!("refs/remotes/{remote}/main");
+        git(repository, &["update-ref", &main, tip]);
+    }
+    let set_default = |remote: &str| {
+        let name = format!("refs/remotes/{remote}/HEAD");
+        let main = format!("refs/remotes/{remote}/main");
+        git(repository, &["symbolic-ref", &name, &main]);
+    };
+    // Why it stays when its pull request merged into the repository of `owner`.
+    let stays = |owner: &str, base: serde_json::Value| {
+        let key = |owner: &str| {
+            crate::github::GitHubRepoKey::new("github.example", None, owner, "app").unwrap()
+        };
+        let pull_request = serde_json::json!({
+            "number": 7, "title": "A feature", "state": "MERGED", "isDraft": false,
+            "headRefName": "landed", "headRefOid": head,
+            "headRepository": {"name": "app"}, "headRepositoryOwner": {"login": "person"},
+            "baseRefName": "main", "baseRepository": base,
+            "updatedAt": "2026-10-01T00:00:00Z",
+            "url": format!("https://github.example/{owner}/app/pull/7")
+        });
+        let snapshot = super::super::forge::Snapshot {
+            repository: key(owner),
+            remotes: vec![key("person"), key("acme")],
+            pull_requests: vec![serde_json::from_value(pull_request).unwrap()],
+            others: std::collections::BTreeMap::new(),
+            read: None,
+            others_read: std::collections::BTreeMap::new(),
+            validator: None,
+        };
+        handle
+            .shared()
+            .projects
+            .get_mut(repository)
+            .unwrap()
+            .snapshot = Some(Arc::new(snapshot));
+        let subject = handle
+            .subject(&fixture.host, &Scope::All, "landed")
+            .unwrap();
+        let (_, stays) = handle
+            .clearing_plan_of(&fixture.host, &subject, &CancellationToken::new())
+            .unwrap();
+        match stays {
+            Some(Stays::Lasting(reason)) => Some(reason),
+            // Its commit was made just now, which is all that is in the way.
+            Some(Stays::Passing(_)) | None => None,
+            Some(Stays::Until(_)) => unreachable!("only the automatic deletion says so"),
+        }
+    };
+    let project = |is_fork: bool, default: &str| serde_json::json!({"isFork": is_fork, "defaultBranchRef": {"name": default}});
+
+    // The person's fork is `origin`, and Git takes its main for the default.
+    set_default("origin");
+    assert_eq!(
+        stays("person", project(true, "main")).unwrap(),
+        "its pull request merged into person/app, which is a fork"
+    );
+    let unknown = stays("acme", serde_json::Value::Null).unwrap();
+    assert!(unknown.contains("isn't known yet"), "{unknown}");
+    assert_eq!(stays("acme", project(false, "main")), None);
+    let other = stays("acme", project(false, "next")).unwrap();
+    assert!(other.contains("can't be told"), "{other}");
+    std::fs::write(landed.join("note"), "a person's\n").unwrap();
+    assert!(stays("acme", project(false, "main")).is_some());
+    std::fs::remove_file(landed.join("note")).unwrap();
+
+    set_default("upstream");
+    assert_eq!(stays("acme", project(false, "main")), None);
+    // The other way round, the fork is `upstream`.
+    assert!(
+        stays("acme", project(true, "main"))
+            .unwrap()
+            .contains("which is a fork")
+    );
+
+    // One remote leaves nothing to tell apart.
+    git(repository, &["remote", "remove", "origin"]);
+    assert_eq!(stays("acme", serde_json::Value::Null), None);
 }
 
 #[cfg(target_os = "linux")] // Success requires the live checkout-process census.
@@ -365,6 +497,26 @@ fn a_finished_worktree_goes_only_if_nothing_would_miss_it() {
     std::fs::remove_file(&note).unwrap();
     // A scan may have seen it, and taken it for work done just now.
     fixture.refresh();
+    // Only a person who looks may let a folder go for its name alone.
+    let build = landed.join("build");
+    std::fs::create_dir(&build).unwrap();
+    std::fs::write(build.join("poster"), "a person's\n").unwrap();
+    let error = stays(3, "nothing shows that a tool made build/");
+    assert!(matches!(error, Stays::Lasting(_)));
+    std::fs::write(build.join("CACHEDIR.TAG"), "").unwrap();
+    std::fs::write(build.join("notes.md"), "a person's\n").unwrap();
+    stays(3, "build/notes.md may be somebody's own file");
+    // Which folders are disposable in this clone, somebody decided.
+    let disposable = "cagents.cleanupDisposableDirectories";
+    let config = |arguments: &[&str]| {
+        let mut command = vec!["config", "--local"];
+        command.extend(arguments);
+        git(&fixture.repository, &command)
+    };
+    config(&[disposable, r#"["build"]"#]);
+    stays(2, "no longer allowed");
+    config(&["--unset", disposable]);
+    std::fs::remove_file(build.join("notes.md")).unwrap();
 
     // Refused once the record is written, also where Git keeps no log.
     let saved = || {

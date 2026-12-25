@@ -324,6 +324,9 @@ pub enum ResolveError {
         /// needs to tell that apart from an unsearchable parent directory,
         /// which reports the same errno from a different object.
         write_refused: bool,
+        /// Whether the filesystem can't rename without the risk of replacing
+        /// an entry, so that nothing was moved. NFS, sshfs and older ZFS can't.
+        no_exclusive_rename: bool,
     },
 }
 
@@ -337,6 +340,19 @@ impl ResolveError {
             }
         )
     }
+
+    /// Whether the filesystem has no rename that refuses to replace.
+    #[must_use]
+    pub fn lacks_exclusive_rename(&self) -> bool {
+        matches!(
+            self,
+            Self::Io {
+                no_exclusive_rename: true,
+                ..
+            }
+        )
+    }
+
     /// The path the failure is about.
     #[must_use]
     pub fn path(&self) -> &Path {
@@ -389,6 +405,26 @@ impl ResolveError {
             already_exists: error.kind() == io::ErrorKind::AlreadyExists,
             not_found: error.kind() == io::ErrorKind::NotFound,
             write_refused,
+            no_exclusive_rename: false,
+        }
+    }
+
+    /// Why a rename that must not replace anything failed at `path`.
+    fn exclusive_rename(path: &Path, error: &io::Error) -> Self {
+        // The names were checked before the call and no caller moves a folder
+        // into itself, which leaves the flag as what the kernel refused.
+        if error.raw_os_error() != Some(EXCLUSIVE_RENAME_UNSUPPORTED) {
+            return Self::io(path, error);
+        }
+        Self::Io {
+            path: path.to_path_buf(),
+            message: "this filesystem can't move anything here without the risk of replacing \
+                      what is already there"
+                .to_owned(),
+            already_exists: false,
+            not_found: false,
+            write_refused: false,
+            no_exclusive_rename: true,
         }
     }
 
@@ -399,9 +435,16 @@ impl ResolveError {
             already_exists: false,
             not_found: false,
             write_refused: false,
+            no_exclusive_rename: false,
         }
     }
 }
+
+/// What a filesystem without an exclusive rename answers one with.
+#[cfg(target_os = "linux")]
+const EXCLUSIVE_RENAME_UNSUPPORTED: libc::c_int = libc::EINVAL;
+#[cfg(target_os = "macos")]
+const EXCLUSIVE_RENAME_UNSUPPORTED: libc::c_int = libc::ENOTSUP;
 
 /// Opens `relative` beneath `root` for reading, following no symlink in any
 /// component. `O_NONBLOCK` is set so a FIFO cannot block the caller.
@@ -804,7 +847,8 @@ pub fn remove_directory_within(directory: &Root, name: &OsStr) -> Result<(), Res
 #[path = "fs_safety/recovery_placement.rs"]
 mod recovery_placement;
 pub use recovery_placement::{
-    RecoveryDirectoryStamp, RecoveryPlacement, recovery_directory_stamp, validate_recovery_parent,
+    RecoveryDirectoryStamp, RecoveryPlacement, enclosing_known_roots, recovery_directory_stamp,
+    validate_recovery_parent,
 };
 
 #[path = "fs_safety/recovery_cache.rs"]
@@ -1404,10 +1448,7 @@ pub fn open_or_create_within(
 /// Returns [`ResolveError::Io`] when the rename fails, and
 /// [`ResolveError::Escaped`] when either name is not a single component.
 pub fn rename_within(directory: &Root, from: &OsStr, to: &OsStr) -> Result<(), ResolveError> {
-    let source = c_component(from, &directory.path)?;
-    let destination = c_component(to, &directory.path)?;
-    rename_components(directory, &source, &destination)
-        .map_err(|error| ResolveError::io(&directory.path.join(to), &error))
+    rename_between(directory, from, directory, to)
 }
 
 /// [`rename_within`], for a caller that has to tell by the system's own error
@@ -1420,17 +1461,41 @@ pub fn rename_within(directory: &Root, from: &OsStr, to: &OsStr) -> Result<(), R
 pub fn rename_within_or_errno(directory: &Root, from: &OsStr, to: &OsStr) -> io::Result<()> {
     let source = c_component(from, &directory.path).map_err(io::Error::other)?;
     let destination = c_component(to, &directory.path).map_err(io::Error::other)?;
-    rename_components(directory, &source, &destination)
+    rename_components(directory, &source, directory, &destination)
 }
 
-fn rename_components(directory: &Root, source: &CStr, destination: &CStr) -> io::Result<()> {
-    // SAFETY: both names outlive the call and both descriptors are owned by
-    // `directory`.
+/// Renames like [`rename_within`] between two directories, replacing whatever
+/// is at `to`.
+fn rename_between(
+    source_directory: &Root,
+    from: &OsStr,
+    destination_directory: &Root,
+    to: &OsStr,
+) -> Result<(), ResolveError> {
+    let source = c_component(from, &source_directory.path)?;
+    let destination = c_component(to, &destination_directory.path)?;
+    rename_components(
+        source_directory,
+        &source,
+        destination_directory,
+        &destination,
+    )
+    .map_err(|error| ResolveError::io(&destination_directory.path.join(to), &error))
+}
+
+fn rename_components(
+    source_directory: &Root,
+    source: &CStr,
+    destination_directory: &Root,
+    destination: &CStr,
+) -> io::Result<()> {
+    // SAFETY: both names outlive the call and each descriptor is owned by its
+    // directory.
     let status = unsafe {
         libc::renameat(
-            directory.descriptor(),
+            source_directory.descriptor(),
             source.as_ptr(),
-            directory.descriptor(),
+            destination_directory.descriptor(),
             destination.as_ptr(),
         )
     };
@@ -1466,6 +1531,13 @@ pub fn rename_new_between(
 ) -> Result<(), ResolveError> {
     let source = c_component(from, &source_directory.path)?;
     let destination = c_component(to, &destination_directory.path)?;
+    #[cfg(any(test, feature = "test-support"))]
+    if NO_EXCLUSIVE_RENAME.with(std::cell::Cell::get) {
+        return Err(ResolveError::exclusive_rename(
+            &destination_directory.path.join(to),
+            &io::Error::from_raw_os_error(EXCLUSIVE_RENAME_UNSUPPORTED),
+        ));
+    }
     // SAFETY: both names and the owned directory descriptor outlive this call.
     // `RENAME_NOREPLACE` and Darwin's `RENAME_EXCL` both refuse, atomically
     // and with `EEXIST`, any existing destination entry, including a link.
@@ -1490,12 +1562,139 @@ pub fn rename_new_between(
         )
     };
     if status < 0 {
-        return Err(ResolveError::io(
+        return Err(ResolveError::exclusive_rename(
             &destination_directory.path.join(to),
             &io::Error::last_os_error(),
         ));
     }
     Ok(())
+}
+
+#[cfg(any(test, feature = "test-support"))]
+std::thread_local! {
+    static NO_EXCLUSIVE_RENAME: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Until the guard is dropped, this thread's exclusive renames fail as they
+/// do on NFS.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+#[must_use = "the fault lasts as long as the guard"]
+pub fn fixture_no_exclusive_rename() -> impl Drop {
+    struct FaultGuard(std::marker::PhantomData<std::rc::Rc<()>>);
+    impl Drop for FaultGuard {
+        fn drop(&mut self) {
+            NO_EXCLUSIVE_RENAME.with(|fault| fault.set(false));
+        }
+    }
+    NO_EXCLUSIVE_RENAME.with(|fault| fault.set(true));
+    FaultGuard(std::marker::PhantomData)
+}
+
+/// Moves a file or link like [`rename_new_between`], also where the filesystem
+/// can't rename without the risk of replacing an entry. There the entry is
+/// linked at `to`, which refuses anything already there just as atomically,
+/// and then unlinked at `from`.
+///
+/// Cut short between the two, both names are the same file. Calling this again
+/// finishes the move.
+///
+/// # Errors
+///
+/// Returns what [`rename_new_between`] does. One that
+/// [lacks an exclusive rename](ResolveError::lacks_exclusive_rename) says that
+/// the filesystem can't link either, and nothing was moved.
+pub fn publish_new_between(
+    source_directory: &Root,
+    from: &OsStr,
+    destination_directory: &Root,
+    to: &OsStr,
+) -> Result<(), ResolveError> {
+    let unsupported = match rename_new_between(source_directory, from, destination_directory, to) {
+        Err(error) if error.lacks_exclusive_rename() => error,
+        outcome => return outcome,
+    };
+    if let Err(error) = link_new_between(
+        source_directory,
+        from,
+        destination_directory,
+        to,
+        unsupported,
+    ) {
+        let linked_before = error.is_already_exists()
+            && matches!(
+                (
+                    entry_identity(source_directory, from),
+                    entry_identity(destination_directory, to),
+                ),
+                (Ok(source), Ok(destination)) if source == destination
+            );
+        if !linked_before {
+            return Err(error);
+        }
+    }
+    unlink_within(source_directory, from)
+}
+
+/// Moves a file or link into `private`, a directory nobody else writes to,
+/// also where the filesystem has no exclusive rename. It first makes sure that
+/// [`publish_new_between`] could move the entry back, and moves nothing
+/// otherwise.
+///
+/// # Errors
+///
+/// As for [`publish_new_between`].
+pub fn take_into_private(
+    directory: &Root,
+    from: &OsStr,
+    private: &Root,
+    to: &OsStr,
+) -> Result<(), ResolveError> {
+    let unsupported = match rename_new_between(directory, from, private, to) {
+        Err(error) if error.lacks_exclusive_rename() => error,
+        outcome => return outcome,
+    };
+    // The link also finds `to` taken. It has to go again, since renaming one
+    // name of a file onto another of the same file does nothing.
+    link_new_between(directory, from, private, to, unsupported)?;
+    unlink_within(private, to)?;
+    rename_between(directory, from, private, to)
+}
+
+/// Gives an entry a second name, never one that is taken. Fails with
+/// `unsupported` where the filesystem has no hard links.
+fn link_new_between(
+    source_directory: &Root,
+    from: &OsStr,
+    destination_directory: &Root,
+    to: &OsStr,
+    unsupported: ResolveError,
+) -> Result<(), ResolveError> {
+    let source = c_component(from, &source_directory.path)?;
+    let destination = c_component(to, &destination_directory.path)?;
+    // SAFETY: both names outlive the call and each descriptor is owned by its
+    // directory. Without flags a symbolic link is linked as itself.
+    let status = unsafe {
+        libc::linkat(
+            source_directory.descriptor(),
+            source.as_ptr(),
+            destination_directory.descriptor(),
+            destination.as_ptr(),
+            0,
+        )
+    };
+    if status == 0 {
+        return Ok(());
+    }
+    let error = io::Error::last_os_error();
+    let no_links = error.raw_os_error().is_some_and(|code| {
+        [libc::EPERM, libc::ENOSYS, libc::ENOTSUP, libc::EOPNOTSUPP].contains(&code)
+    });
+    Err(if no_links {
+        unsupported
+    } else {
+        ResolveError::io(&destination_directory.path.join(to), &error)
+    })
 }
 
 /// Unlinks `name` directly inside `directory`.

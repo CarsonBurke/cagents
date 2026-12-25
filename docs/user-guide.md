@@ -182,7 +182,7 @@ To be asked instead, turn off **Trust your projects in chats** under **Settings 
   are lost, and so is what a snapshot can't hold, such as an ignored `.env` or a
   nested repository; the dialog names the first few and counts the rest. A linked
   device with an older cagents takes no snapshot, and keeps a worktree that has
-  uncommitted changes. The branch stays unless
+  uncommitted changes or a checked-out commit on no branch. The branch stays unless
   **Delete the branch … too** is ticked. Deleting one worktree offers that when
   the branch's work is also somewhere else, and ticks it when its pull request
   has merged. You can press **Delete worktree** while the check runs: the
@@ -190,7 +190,8 @@ To be asked instead, turn off **Trust your projects in chats** under **Settings 
   the dialog shows what it found and waits for another press. The primary
   worktree cannot be deleted, nor one locked with `git worktree lock`; a lock
   that an interrupted creation left behind is cleared for you. Pending editor
-  saves must finish first.
+  saves must finish first. **Delete worktree** in a device's own worktree tools
+  asks in the same dialog, so its repository has to be open as a project.
 - Contextual external-editor icons open the current project, worktree, or file
   in your external editor.
 
@@ -246,7 +247,7 @@ last column.
 | Next / previous review file | `Alt+Down` / `Alt+Up` | `Cmd+Option+Down` / `Cmd+Option+Up` |
 | Next / previous pull request, in the list the open one was opened from | `Alt+PageDown` / `Alt+PageUp` | `Cmd+Option+Shift+PageDown` / `Cmd+Option+Shift+PageUp` |
 | Next unviewed review file | `Alt+Shift+Down` | `Cmd+Option+Shift+Down` |
-| Next / previous change in a diff, going on to the next file's in a repository pane | `Alt+J` / `Alt+K` | `Cmd+Option+J` / `Cmd+Option+K` |
+| Next / previous change in a diff, going on to the next file's | `Alt+J` / `Alt+K` | `Cmd+Option+J` / `Cmd+Option+K` |
 | Stage / unstage the open file | `Ctrl+Shift+S` | `Cmd+Shift+S` |
 | Save file | `Ctrl+S` | `Cmd+S` |
 | Make Tab move focus out of file editors, or indent again | `Ctrl+Shift+M` | `Cmd+Ctrl+M` |
@@ -471,9 +472,13 @@ the first one there is to review.
 
 What you are reading stays where it is while agents work. If one stages or
 commits the change, its diff goes on as **Staged** or **Committed**, on the line
-you were on, and the next file is still the one that followed it. A file opened
-from **Branch** goes on to the branch's new commits. If the change is discarded,
-the pane says **No changes left**.
+you were on, and the next file is still the one that followed it, also when you
+come back to it with **Back**. If the commit is amended or rebased, the diff goes
+on to the new one, and if it is undone, back to the staged or unstaged change. It
+says **Not on this branch** while the branch that's checked out doesn't have the
+commit, as after a switch to another one or while a rebase waits for a conflict
+to be resolved. A file opened from **Branch** goes on to the branch's new commits.
+If the change is discarded, the pane says **No changes left**.
 
 The Source control, Files and Search views:
 
@@ -626,7 +631,9 @@ again** for the same requests.
 Large reviews mount only visible file rows and their folder ancestors. Viewed
 marks load in pages as you scroll or navigate; unfetched marks stay visibly
 unknown and cannot be toggled. **Load more viewed states** also fetches a page
-on demand. A failed page can be retried without losing the open diff.
+on demand. A failed page can be retried without losing the open diff. A file
+GitHub doesn't list can't be marked viewed; the list says how many there are,
+and **Next unviewed file** passes them over.
 
 Previously opened reviews retain their file list, viewed marks, and selected
 file locally. If GitHub is unavailable, enter `#123` in the browser and choose
@@ -648,7 +655,10 @@ reconciled on refresh. The cache retains up to 32 recent reviews within a
   it says so and shows all of its changes, as it does for a file renamed since.
   Comments go on the new lines there.
 - **Alt+V** marks the open file viewed and goes to the next one that isn't; **Alt+Down** and
-  **Alt+Up** step through files.
+  **Alt+Up** step through files. **Alt+J** and **Alt+K** go to the next and
+  previous change, and past a file's last or first change to the file after or
+  before it. If you are writing a comment on the file, they stay there until you
+  send or cancel it.
 - The file toolbar switches between tree and flat lists, hides viewed files,
   and jumps to the next unviewed file. Navigation reveals collapsed ancestors
   and skips hidden viewed files. Each file shows its comment and unresolved
@@ -768,6 +778,17 @@ Its uncommitted changes are saved first, and you can
 [restore them](#restore-what-a-removal-kept).
 [Removing a worktree](#removing-a-worktree) covers doing it from a terminal.
 
+A new worktree can take the place of one whose folder is gone. Commits that only
+the old one still knew are saved in a snapshot first. If Git still keeps changes
+you staged there, an unfinished merge or rebase, settings you gave that worktree
+alone, or a checked-out commit on no branch, nothing is made. The message has
+the commands that bring the old worktree back or let it go; or give the new one
+another name. Which folders a sparse checkout showed isn't kept; choose them
+again. Nor is anything made while the old worktree is locked, or may be on a
+disk that isn't connected: the folder that held it is missing too and wasn't
+inside the project, or hasn't changed since the worktree was made. You can still
+delete such a worktree; the question says that its disk may not be connected.
+
 ### Names and locations for new worktrees
 
 Enter a branch name, a Linear issue ID such as
@@ -811,11 +832,14 @@ Worktree creation is journaled: a versioned request and an exclusive mutation
 identity are recorded before any directory or Git effects, and progress stays
 visible through validation, base resolution, Git, and reconciliation.
 **Cancel** requests termination once; it does not promise rollback. After a
-restart, journal records are rehydrated without replaying commands, and process
-leases, Git locks, checkout identity, and completion evidence are checked. Only
-a proven **NotCreated** outcome permits a fresh attempt; **OutcomeUnknown**
-requires manual inspection. The Git ownership lock is held through the durable
-Created commit, and a failure to release it is reported rather than hidden.
+restart, journal records are rehydrated without replaying commands, and
+process leases, the branch's Git lock, checkout identity, and completion
+evidence are checked. Only a proven **NotCreated** outcome permits a fresh
+attempt. When a checkout failed or was cancelled, Git removes its folder and
+keeps the branch it made; the message says so, and creating the worktree again
+uses that branch. **OutcomeUnknown** requires manual inspection. The Git
+ownership lock is held through the durable Created commit, and a failure to
+release it is reported rather than hidden.
 
 ## Linear tickets from the CLI
 
@@ -1413,6 +1437,13 @@ The plan is bound to the content it judged. `--dry-run --json` returns its
 token, and `--token` makes the removal refuse if anything changed since that
 plan.
 
+A cagents window that shows [another computer](devices.md) holds up removals on
+this one, both these and the daemon's own, only while it needs a file from here,
+such as an attachment that hasn't been sent, and until it has connected. If a
+removal is refused for that, the message names the computer: send or discard the
+attachment, or close that window, and run the command again. A window on a device
+whose cagents is too old to report its ID always holds them up.
+
 ### Remove every landed worktree
 
 `cagents work rm --landed` clears a project's landed worktrees together:
@@ -1431,8 +1462,14 @@ It never discards unsaved work. A worktree stays if:
 - a terminal, chat or process is in it, or a run is about to start there
 - its work landed in a branch other than the default one, such as that of
   another pull request
-- changes are stashed on its branch. Git keeps a stash when a worktree goes,
-  but its place to come back to would be gone
+- its clone has remotes for more than one repository, such as a project and your
+  fork of it, unless its pull request on GitHub merged into the one that isn't a
+  fork. Work that landed there without a pull request, or on another service,
+  always stays. With one remote this isn't asked, even if that is a fork
+- changes were stashed on its branch. Git keeps the stash when a worktree goes,
+  but you would no longer have the worktree to restore it in. A stash whose
+  branch no worktree has checked out, or that names none, counts too if the
+  worktree was once at the commit it was made at
 - it was worked in within the last 3 hours, since an agent may still be using
   it from another directory. Such an agent shows only through its last commit
   and its uncommitted files, not through what it reads
@@ -1451,7 +1488,8 @@ It is off until you turn it on, and applies to every project on that computer.
 A worktree goes only if all of this holds:
 
 - its branch counts as **Landed** on the Work board, everything in it is in the
-  default branch, and you haven't pinned its card
+  default branch, and you haven't pinned its card. With remotes for both a
+  project and a fork of it, the project's default branch is meant
 - for a day, nothing was committed or staged, its pull request didn't change,
   and no file or folder anywhere in it did, not even in an ignored folder such
   as `node_modules`. A tool that updates Git's index there, as `git status` can,
@@ -1460,8 +1498,13 @@ A worktree goes only if all of this holds:
 - no pane, agent or automation opens in it, even one that is stopped or turned
   off, and none of your programs on that computer is in it
 - `cagents work rm --landed` would remove it: there are no uncommitted changes,
-  untracked files, stashed changes or ignored files outside folders that tools
-  recreate
+  untracked files or ignored files outside folders that tools recreate, and
+  nothing was stashed on its branch
+- something in each ignored folder named `build`, `coverage`, `dist` or `target`
+  shows that a tool made it, such as `CACHEDIR.TAG`, compiled files, source maps
+  or a coverage report, and no file directly in it is of a kind people write,
+  such as `.md`, `.py` or `.env`. Your own files deeper in such a folder, or of
+  other kinds, aren't noticed once a tool has built there
 
 Its branch always stays. The app says once which worktrees went, also when it was
 closed at the time, and **Restore** in that notice brings them back. If more than
@@ -1470,7 +1513,11 @@ closed at the time, and **Restore** in that notice brings them back. If more tha
 one back later. Either way, commits you had moved away from there are kept, but
 files in folders that tools recreate, such as `node_modules`, `build` or `dist`,
 are not. A worktree you brought back isn't deleted again until something new is
-committed in it.
+committed in it. If a project's build folders keep its worktrees and you never
+put anything of your own there, set
+[its list of such folders](configuration.md#merged-worktree-notices-and-ignored-files):
+the folders you list go by their name alone. Your list replaces the whole
+default one, so name `node_modules` and the others you want in it too.
 
 The daemon looks every 10 minutes and deletes one worktree at a time, with a
 rest after each. One that changed lately isn't read again until its day is up.
@@ -1749,9 +1796,10 @@ A run's page also lists what its chat worked on: the pull requests it opened,
 pushed to or reviewed, with their state and checks, and the worktrees it edited,
 with what is uncommitted there now. What it did after the run is listed too, and
 work whose branch or worktree can no longer be told is left out. **Show prompt**
-shows exactly what its agent was sent. The list is read from the chat of a Claude
-or Codex run. An automation that keeps one chat lists the work of all that chat's
-runs.
+shows exactly what its agent was sent. The list is read from the chat of a
+Claude or Codex run. An automation that keeps one chat lists the work of all
+that chat's runs. Below them are the issues the chat named, the latest first,
+whether it filed them or only read them.
 
 Each automation keeps up to 500 finished entries. Runs still in progress or
 needing your attention stay however old they are. A removed automation's
@@ -2319,12 +2367,21 @@ or repeat an alert: desktop delivery and local persistence are not one transacti
   lines the new version doesn't have. **Copy without removed lines** appears
   when a selection has both. **Open in editor** goes to the line in the file.
   An entry that can't be used says why beneath its name.
+- **Stage 3 added and 1 removed line** in that menu, or **Space**, stages only
+  the selected lines; in the staged comparison it unstages them. **Revert**, or
+  **Delete**, takes only those changes out of the file, and Undo brings them
+  back. In a split diff a row counts with both its lines. A new or deleted file
+  is staged whole.
 - **Ask about these lines** puts the selected lines, and where they
-  are, in the message box of the chat you opened the diff from. Otherwise they
-  go to an open chat known to have worked on that worktree's branch, or on the
-  pull request, wherever that chat was started. With none known, they go to
-  the chat you used last among the panes beside the diff that work in the same
-  folder, or to a new one. If you go to another pane before the chat is found,
+  are, in the message box of a chat. When you opened the diff from a change a
+  chat reported, that chat gets them. Otherwise they go to an open chat known
+  to have worked on that worktree's branch, or on the pull request, wherever
+  that chat was started. With none known, they go to the chat whose **Changes**
+  you opened the diff from, to the chat you used last among the panes beside
+  the diff that work in the same folder, or to a new one. The status bar says
+  while the chat is being found. If you go on to another file meanwhile, the
+  lines are added and you stay where you are, unless they need a new chat,
+  which opens with them. If you go to another pane,
   nothing is added and a notice says so. They stand folded above what you
   write, each quote as one chip: press it to see the lines, and its **×** or
   Delete to take it off. Several can go in one message, and so can lines
@@ -2533,6 +2590,13 @@ managed images explains when an attached image's inline reference is missing
 before sending. Text may also refer to earlier images by label; a label alone
 does not select or attach an image.
 
+Opening an image shows it over the chat. An outline shows that a key brought the
+keyboard to it, and the line below the image says which keys act there. **Left**
+and **Right** go through the images beside it, and **Tab** goes on to the
+commands above it. **Escape** closes it, from the message box too. Closed with a
+key, it returns the keyboard to the thumbnail a key opened it from, and brings
+that back into view.
+
 Owned image assets persist separately from disposable preview caches. The
 physical-device store is bounded to 4096 images and 2 GiB; accepted images and
 persisted drafts are not silently removed to admit new images. Preview memory
@@ -2683,7 +2747,8 @@ Choosing a managed or linked Claude/Codex account uses that home's stored login.
 Cagents removes inherited credential overrides from its account probes, sign-in
 commands, new chats and terminals, and preserves those removals on resume and
 daemon upgrade. The provider's own login (shown as, for example, **Codex's own
-login**) keeps the environment behavior of the provider CLI. Only variable names are saved; cagents does not inspect credential values.
+login**) keeps the environment behavior of the provider CLI. Only variable names
+are saved. cagents never keeps or shows a credential's value.
 Older saved recipes that name a managed home inside this installation's account
 directory receive the same protection when a child is restarted. Older recipes
 for linked directories need an explicit account selection to record the policy;
@@ -2699,6 +2764,13 @@ credentials ahead of a stored `/login` according to Claude's
 [authentication precedence](https://code.claude.com/docs/en/iam#authentication-precedence)
 and [environment reference](https://code.claude.com/docs/en/env-vars).
 The refresh-token pair also bypasses browser account selection during sign-in.
+
+Claude reads the same variables, and `apiKeyHelper`, from an account's
+`settings.json`. A Claude account you add starts with a copy of your settings
+without them, and without a gateway address, its headers or a required sign-in method
+other than a plan's, so its work goes to the sign-in you choose. A Codex account you
+add leaves out another model provider, address or required key sign-in in your
+`config.toml` the same way.
 
 For Codex, the removed variables are `OPENAI_API_KEY`, `CODEX_API_KEY`,
 `CODEX_ACCESS_TOKEN`, `OPENAI_FEDERATION_RULE_ID`, `OPENAI_IDENTITY_TOKEN_FILE`,
@@ -2953,6 +3025,16 @@ Unsupported controls are not offered, and are never imitated with terminal
 keystrokes.
 Usage and cost come from provider reports.
 
+In a Codex chat, `/goal` followed by what to finish gives Codex a goal, which it
+keeps working on turn after turn until it is done. `/goal` alone shows the goal,
+and `/goal pause`, `/goal resume` and `/goal clear` pause it, carry on and drop
+it; each also works while Codex is busy. A new goal replaces the old one.
+Stopping Codex pauses its goal too, as does an update that interrupts it or a
+message that does, until you send `/goal resume`. Closing the chat doesn't.
+A goal belongs to the account it was set on: after moving the chat to another
+account, send the whole goal again.
+Goals need a Codex version that has them, and the chat says so when it doesn't.
+
 ### Files and images in an agent's answers
 
 When asking for feedback on generated artifacts, agents should provide one
@@ -2992,6 +3074,9 @@ and path so the producer can supply a concrete supported image.
   Escape closes find. The match you are at opens if it is folded, and folds
   again when you move on. A line below the text says when part of the chat isn't
   searched.
+- Right-click the text of a chat to **Copy** it or to **Quote in your message**,
+  which puts it there as a quotation to write under. The menu is for what is
+  selected, or for the paragraph you clicked where nothing is.
 - **Home** and **End** go to the start and end of the chat while the
   message field is empty; with a draft they move the cursor, and `Ctrl+Home`
   and `Ctrl+End` (`Cmd+Home` and `Cmd+End` on macOS) move the chat.
@@ -3012,10 +3097,11 @@ and path so the producer can supply a concrete supported image.
   **New activity** indicates messages received while reading earlier history.
 - Relative file links resolve from the chat's working directory.
   Links such as `src/main.rs:42:5` open the editor at that line and column.
-- **Tab** and **Shift+Tab** also move through links in messages. **Enter**
-  opens the focused link. On a pull request, **Space** or the **Menu** key shows
-  its card and moves to the card's buttons; **Escape** closes it and returns to
-  the link.
+- **Tab** and **Shift+Tab** also move through links in messages, and in plans,
+  side answers, comments and previewed files. **Enter** opens the focused link.
+  On a pull request in a message, **Space** or the **Menu** key shows its card
+  and moves to the card's buttons; **Escape** closes it and returns to the link.
+  **Space** opens any other link.
 - Drop files anywhere on a chat, or choose them from the composer's **+** menu,
   to attach them. In a device window, files from this computer are sent to the
   device first. A folder can't be sent there, so the composer names it as left out.

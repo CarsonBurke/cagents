@@ -722,6 +722,25 @@ impl Cagents {
         Task::none()
     }
 
+    /// Lets this computer's worktrees be deleted while the window shows
+    /// another computer, except while it still needs a file from here. Every
+    /// update asks, since one that attaches a file may project nothing.
+    pub(super) fn sync_device_protections(&mut self) {
+        if crate::device::is_remote() {
+            let holds = self.holds_local_files();
+            report_protection_error(self.worktree_protections.sync_device(holds));
+        }
+    }
+
+    /// Whether a window that shows another computer uses files of this one:
+    /// ones on their way to a chat or a terminal there or kept to be sent
+    /// again, or panes of this computer's own.
+    pub(super) fn holds_local_files(&self) -> bool {
+        self.chats_owe_device()
+            || !self.terminal_ui.transfers.is_empty()
+            || !self.shows_one_device()
+    }
+
     fn apply_worktree_protection_paths(&mut self, paths: BTreeSet<PathBuf>) {
         report_protection_error(self.worktree_protections.sync(paths));
     }
@@ -1427,7 +1446,7 @@ impl Cagents {
                     },
                     |worktree| worktree.path.clone(),
                 );
-                self.select_worktree(path, false)
+                self.unasked(|app| app.select_worktree(path, false))
             } else {
                 Arc::make_mut(&mut self.durable).active_channel = None;
                 self.active_workspace = None;
@@ -2369,7 +2388,9 @@ impl Cagents {
                         // window into the project.
                         let select =
                             match (self.durable.active_channel, self.active_workspace.clone()) {
-                                (Some(channel), _) => self.select_channel(channel),
+                                (Some(channel), _) => {
+                                    self.unasked(|app| app.select_channel(channel))
+                                }
                                 (None, None) => Task::none(),
                                 (None, Some(active)) => {
                                     let scope = if active.starts_with(&target.path) {
@@ -2377,7 +2398,7 @@ impl Cagents {
                                     } else {
                                         active
                                     };
-                                    self.select_worktree(scope, false)
+                                    self.unasked(|app| app.select_worktree(scope, false))
                                 }
                             };
                         self.persist();
@@ -3813,9 +3834,12 @@ pub(super) fn runs_in_device_window(action: &Action) -> bool {
         | Action::DeleteBranchToo(..)
         | Action::Dismiss
         | Action::EditorsLoaded(_)
+        // An owner's picture is public, and comes from GitHub to this
+        // computer whichever computer the project is on.
+        | Action::AvatarLoaded { .. }
         | Action::Finished(_) => true,
         // Commands arrive through the sidebar.
-        Action::Command { .. } | Action::AvatarLoaded { .. } => false,
+        Action::Command { .. } => false,
     }
 }
 

@@ -5,11 +5,11 @@ use std::collections::HashSet;
 
 use super::*;
 
-const IDENTITY: &str = "number title state isDraft headRefName headRefOid headRepository{name} headRepositoryOwner{login} baseRefName createdAt updatedAt mergedAt closedAt url additions deletions changedFiles";
+const IDENTITY: &str = "number title state isDraft headRefName headRefOid headRepository{name} headRepositoryOwner{login} baseRefName createdAt updatedAt mergedAt closedAt url additions deletions changedFiles baseRepository{isFork defaultBranchRef{name}}";
 /// A check run or status context, in the shape gh's rollup gives it.
 macro_rules! context {
     () => {
-        "__typename ...on CheckRun{name status conclusion detailsUrl startedAt completedAt checkSuite{workflowRun{workflow{name}}}} ...on StatusContext{context state targetUrl createdAt}"
+        "__typename ...on CheckRun{name status conclusion detailsUrl startedAt completedAt checkSuite{workflowRun{event workflow{name}}}} ...on StatusContext{context state targetUrl createdAt}"
     };
 }
 pub(super) use context;
@@ -29,7 +29,8 @@ pub(super) const CHECKS: &str = checks!();
 /// Review and check state, which GitHub computes per pull request (a hundred
 /// rollups can time out a query), so it is asked for open ones alone, as is
 /// the description, of which only its first sentence is kept.
-pub(super) const REVIEW: &str = concat!("body mergeable reviewDecision ", checks!());
+pub(super) const REVIEW: &str =
+    concat!("body mergeable mergeStateStatus reviewDecision ", checks!());
 /// Further pages of one pull request's checks, at the commit they belong to.
 const MORE_CHECKS: &str = concat!(
     "query CagentsPullRequestChecks($owner:String!,$name:String!,$number:Int!,$cursor:String!){repository(owner:$owner,name:$name){pullRequest(number:$number){commits(last:1){nodes{commit{oid statusCheckRollup{contexts(first:100,after:$cursor){pageInfo{hasNextPage endCursor} nodes{",
@@ -310,21 +311,31 @@ pub(super) fn list_checks(node: &mut serde_json::Value) {
     {
         node["statusCheckCount"] = count.clone();
     }
-    // gh's shape names a check run's workflow beside it.
     for context in contexts.as_array_mut().into_iter().flatten() {
-        let Some(suite) = context
-            .as_object_mut()
-            .and_then(|context| context.remove("checkSuite"))
-        else {
-            continue;
-        };
-        if let Some(workflow) = suite.pointer("/workflowRun/workflow/name") {
-            context["workflowName"] = workflow.clone();
-        }
+        name_workflow(context);
     }
     node["statusCheckRollup"] = contexts;
     if let Some(object) = node.as_object_mut() {
         object.remove("commits");
+    }
+}
+
+/// Names a check run's workflow beside it, as gh's shape does, and what
+/// started that.
+pub(super) fn name_workflow(context: &mut serde_json::Value) {
+    let Some(suite) = context
+        .as_object_mut()
+        .and_then(|context| context.remove("checkSuite"))
+    else {
+        return;
+    };
+    for (field, pointer) in [
+        ("workflowName", "/workflowRun/workflow/name"),
+        ("event", "/workflowRun/event"),
+    ] {
+        if let Some(value) = suite.pointer(pointer).filter(|value| value.is_string()) {
+            context[field] = value.clone();
+        }
     }
 }
 
@@ -404,7 +415,7 @@ mod tests {
         checked["body"] = "## Summary\n\nSays what broke. And why.\n\nMore.".into();
         checked["commits"] = serde_json::json!({"nodes": [{"commit": {"statusCheckRollup": {"contexts": {"nodes": [
             {"__typename": "CheckRun", "name": "ci", "status": "COMPLETED", "conclusion": "FAILURE",
-             "checkSuite": {"workflowRun": {"workflow": {"name": "Build"}}}},
+             "checkSuite": {"workflowRun": {"event": "push", "workflow": {"name": "Build"}}}},
             {"__typename": "StatusContext", "context": "lint", "state": "PENDING"}
         ]}}}}]});
         let mut unchecked = node(3, "OPEN");
@@ -418,6 +429,9 @@ mod tests {
         merged["additions"] = 14.into();
         merged["deletions"] = 5.into();
         merged["changedFiles"] = 4.into();
+        // Whether it merged into a fork, which is not the project.
+        merged["baseRepository"] =
+            serde_json::json!({"isFork": true, "defaultBranchRef": {"name": "trunk"}});
         let response = serde_json::json!({"data": {
             "viewer": {"login": "me"},
             "open": open_page_with_nodes(vec![checked, unchecked], None),
@@ -443,7 +457,8 @@ mod tests {
         assert_eq!(buckets, ["fail", "pending"]);
         assert!(matches!(
             &listing.open[0].status_check_rollup.as_deref().unwrap()[0],
-            PullRequestCheckRollup::CheckRun { workflow_name, .. } if workflow_name == "Build"
+            PullRequestCheckRollup::CheckRun { workflow_name, event, .. }
+                if workflow_name == "Build" && event == "push"
         ));
         assert_eq!(
             listing.open[0].review_decision,
@@ -482,6 +497,10 @@ mod tests {
             ),
             (Some(14), Some(5), Some(4))
         );
+        assert_eq!(listing.all[0].base_repository, None);
+        let base = listing.all[1].base_repository.as_ref().unwrap();
+        assert!(base.is_fork);
+        assert_eq!(base.default_branch_ref.as_ref().unwrap().name, "trunk");
         assert_eq!(
             (
                 listing.all[0].merged_at.as_deref(),
@@ -506,11 +525,10 @@ mod tests {
         );
         assert!(arguments.contains(&format!("openLimit={OPEN_PAGE}")));
         assert!(arguments.contains(&"allLimit=100".to_owned()));
-        assert!(
-            arguments
-                .iter()
-                .any(|argument| argument.contains("updatedAt mergedAt closedAt url"))
-        );
+        assert!(arguments.iter().any(
+            |argument| argument.contains("updatedAt mergedAt closedAt url")
+                && argument.contains("baseRepository{isFork defaultBranchRef{name}}")
+        ));
     }
 
     /// Answers each request with the next response, recording the requests,

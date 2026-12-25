@@ -159,8 +159,18 @@ fn moved_away_from(
     }))
 }
 
+/// What a person runs to drop Git's record of the worktree at `path`, whose
+/// folder is gone, in backquotes.
+pub(super) fn remove_command(repository: &Path, path: &Path) -> String {
+    format!(
+        "`git -C {} worktree remove -- {}`",
+        shell_word(repository),
+        shell_word(path)
+    )
+}
+
 fn shell_word(path: &Path) -> String {
-    format!("'{}'", path.display().to_string().replace('\'', r"'\''"))
+    crate::process::shell_quote(&path.to_string_lossy())
 }
 
 /// The way out for a worktree that is there without its work. Git removes none
@@ -317,7 +327,7 @@ fn ensure_free(
     match (there, registered.is_some() && (there_itself || !there)) {
         (false, false) => Ok(()),
         (true, true) => Err(format!(
-            "{shown} is a worktree already. To put the unsaved work into it, run `git -C {} stash apply --index {snapshot}`. {}",
+            "{shown} is a worktree already. If the snapshot holds unsaved work, `git -C {} stash apply --index {snapshot}` puts it there. {}",
             shell_word(path),
             match progress {
                 Some(Progress::Unfinished(_) | Progress::Decided(_) | Progress::Unmade(_)) => format!(
@@ -340,9 +350,8 @@ fn ensure_free(
                 )
             }),
             None => format!(
-                "Git still has a record of a worktree at {shown}, whose folder is gone. Run `git -C {} worktree remove -- {}` and try again",
-                shell_word(repository),
-                shell_word(path)
+                "Git still has a record of a worktree at {shown}, whose folder is gone. Run {} and try again",
+                remove_command(repository, path)
             ),
         }),
     }
@@ -488,7 +497,7 @@ pub(in crate::host) fn restore(
     )
     .map_err(|error| {
         format!(
-            "Nothing was restored. The unsaved work is still in {}: {error}",
+            "Nothing was restored. What the worktree held is still in {}: {error}",
             request.snapshot
         )
     })?;
