@@ -38,6 +38,7 @@ use super::{
 use crate::{
     account::{
         Account, AccountId,
+        registry::Choosable,
         routing::{CapacityScore, Hold, Reach, Selected},
     },
     agent::Provider,
@@ -182,8 +183,8 @@ struct State {
     gone: BTreeMap<TerminalId, u64>,
     /// What is known here alone of each saved [`LimitWait`].
     waits: BTreeMap<Lineage, Followed>,
-    /// The revision of the account list when those were last looked at.
-    accounts: Option<u64>,
+    /// The accounts there were to choose from at the last pass over those.
+    accounts: Option<Choosable>,
     /// When the accounts that automations wait for were last read.
     read: BTreeMap<AccountId, u64>,
     /// When each conversation was last asked to go on.

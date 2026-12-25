@@ -1615,6 +1615,35 @@ fn a_wait_on_a_removed_account_ends_where_no_other_is_allowed() {
     assert_eq!(chat.prompts().len(), 1);
 }
 
+/// Its name doesn't change where the conversation can go on.
+#[test]
+fn a_renamed_account_has_no_wait_looked_at_early() {
+    if isolated(
+        "host::agent_execution::continuation::tests::a_renamed_account_has_no_wait_looked_at_early",
+    )
+    .is_some()
+    {
+        return;
+    }
+    let chat = Limited::waiting_over_a_reboot(&[]);
+    chat.assert_rests();
+    let courier = chat.continuations();
+    let next_look = || {
+        let state = courier.continuations().state();
+        state.waits.values().next().unwrap().next_look()
+    };
+    for followed in courier.continuations().state().waits.values_mut() {
+        followed.put_off(Duration::from_secs(3600));
+    }
+    let put_off = next_look();
+    chat.accounts
+        .edit(|registry| registry.set_label(&chat.accounts.default, Some("Home".into())));
+    for _ in 0..3 {
+        chat.scan();
+    }
+    assert_eq!(next_look(), put_off);
+}
+
 /// One that is paused has a process that ended, which holds the account no more
 /// than none does.
 #[test]

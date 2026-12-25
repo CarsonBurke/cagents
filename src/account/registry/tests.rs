@@ -1482,6 +1482,45 @@ fn restorable(key: Uuid, email: &str) -> Registered {
     account
 }
 
+/// Names and logins say nothing of where work may go.
+#[test]
+fn only_the_accounts_and_the_choices_change_what_work_may_use() {
+    let mut registry = Registry::default();
+    let own = managed(Provider::Claude, "own@example.com");
+    let other = managed(Provider::Claude, "other@example.com");
+    let account = Account::managed(Provider::Claude, own.key, "/accounts/own".into());
+    let duplicate = other.key;
+    let mut before = registry.choosable();
+    let mut changes = |registry: &Registry| {
+        let now = registry.choosable();
+        std::mem::replace(&mut before, now.clone()) != now
+    };
+    registry.register(own, &[]).unwrap();
+    assert!(changes(&registry));
+    registry.register(other, &[]).unwrap();
+    assert!(changes(&registry));
+
+    registry.set_label(&account, Some("Personal".into()));
+    assert!(!changes(&registry));
+    assert!(registry.adopt_identity(
+        duplicate,
+        &Identity {
+            email: Some("own@example.com".into()),
+            ..Identity::default()
+        }
+    ));
+    assert!(!changes(&registry));
+
+    registry.set_default(&account);
+    assert!(changes(&registry));
+    registry.set_project_default(Path::new("/projects/one"), &account);
+    assert!(changes(&registry));
+    assert!(registry.archive_duplicate(duplicate, &account));
+    assert!(changes(&registry));
+    assert!(registry.unregister(duplicate).is_some());
+    assert!(changes(&registry));
+}
+
 #[test]
 fn a_lost_home_is_restored_under_its_original_key() {
     let directory = tempfile::tempdir().unwrap();

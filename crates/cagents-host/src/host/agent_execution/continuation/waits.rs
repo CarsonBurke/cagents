@@ -360,16 +360,18 @@ impl Continuations {
                 return Stepped::Look(Some(after(now, RETRY)));
             }
         };
-        // One removed or added changes where each of them goes on.
+        // One removed, added or chosen changes where each of them goes on.
         let accounts = (!waits.is_empty())
             .then(|| AccountSelection::installation().ok())
             .flatten()
-            .map(|accounts| accounts.revision());
+            .map(|accounts| accounts.choosable());
         {
             let mut state = self.state();
             let changed = accounts.is_some_and(|accounts| {
-                let seen = state.accounts.replace(accounts);
-                seen.is_some_and(|seen| seen != accounts)
+                let seen = state.accounts.as_ref();
+                let changed = seen.is_some_and(|seen| *seen != accounts);
+                state.accounts = Some(accounts);
+                changed
             });
             let followed = &mut state.waits;
             followed.retain(|lineage, _| waits.iter().any(|wait| wait.lineage == *lineage));

@@ -12,7 +12,7 @@ use crate::{
         home::Homes,
         observations::{CatalogObservation, passed_over},
         probe,
-        registry::{ArchiveState, Registered, Registry, Store, released_sign_in},
+        registry::{ArchiveState, Choosable, Registered, Registry, Store, released_sign_in},
         reported_limits::ReportedLimits,
         routing::{self, AdmissionBlock, Hold, Proposal, Reach},
         workload,
@@ -1281,9 +1281,9 @@ impl AccountSelection {
             .collect()
     }
 
-    /// Which list of accounts these are of. Each change to the list raises it.
-    pub(in crate::host) fn revision(&self) -> u64 {
-        self.registry.revision()
+    /// What decides which of these work may go to, to tell when that changes.
+    pub(in crate::host) fn choosable(&self) -> Choosable {
+        self.registry.choosable()
     }
 
     /// Provider reads that could show `account` itself to have room again.
