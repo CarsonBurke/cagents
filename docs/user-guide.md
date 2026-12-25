@@ -1406,6 +1406,8 @@ It never saves or discards anything. A worktree stays if:
 - a terminal, chat or process is in it, or a run is about to start there
 - its work landed in a branch other than the default one, such as that of
   another pull request
+- changes are stashed on its branch. Git keeps a stash when a worktree goes,
+  but its place to come back to would be gone
 - it was worked in within the last 3 hours, since an agent may still be using
   it from another directory. Such an agent shows only through its last commit
   and its uncommitted files, not through what it reads
@@ -1431,7 +1433,8 @@ A worktree goes only if all of this holds:
 - no pane, agent or automation opens in it, even one that is stopped or turned
   off, and none of your programs on that computer is in it
 - `cagents work rm --landed` would remove it: there are no uncommitted changes,
-  untracked files or ignored files outside folders that tools recreate
+  untracked files, stashed changes or ignored files outside folders that tools
+  recreate
 
 Its branch always stays, so `git worktree add` brings the worktree back. Files
 in folders that tools recreate, such as `node_modules`, `build` or `dist`, are
