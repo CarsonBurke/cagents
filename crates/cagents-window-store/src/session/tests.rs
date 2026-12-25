@@ -205,9 +205,9 @@ fn fast_persistence_config(max_automatic_attempts: u32) -> PersistenceConfig {
         max_delay: PERSIST_MAX_DELAY,
         retry_initial: Duration::from_millis(1),
         retry_max: Duration::from_millis(1),
-        // Far longer than any test waits, so an exhausted lane stays put.
-        retry_exhausted: Duration::from_secs(3600),
         max_automatic_attempts,
+        // Far longer than a test waits, so only one that shortens it sees it.
+        exhausted_retry: Duration::from_secs(3600),
         shutdown_flush_budget: Duration::from_millis(20),
     }
 }
@@ -979,8 +979,15 @@ fn health_contract_reports_failure_exhaustion_retry_and_recovery() {
     worker.join().unwrap();
 }
 
-#[test]
-fn an_exhausted_lane_saves_by_itself_once_storage_takes_writes_again() {
+/// Runs the lane over `store` until it reports `RetryExhausted`, trying again
+/// by itself a millisecond after each failure from then on.
+fn exhausted_lane(
+    store: FakeStore,
+) -> (
+    Arc<(Mutex<QueueState>, Condvar)>,
+    async_channel::Receiver<SessionSaveHealthEvent>,
+    thread::JoinHandle<()>,
+) {
     let queue = Arc::new((
         Mutex::new(QueueState {
             latest: Some(Arc::new(workspace())),
@@ -988,13 +995,6 @@ fn an_exhausted_lane_saves_by_itself_once_storage_takes_writes_again() {
         }),
         Condvar::new(),
     ));
-    let store = FakeStore::new([
-        FakeWrite::FailDiskFull,
-        FakeWrite::FailDiskFull,
-        FakeWrite::FailDiskFull,
-        FakeWrite::Succeed,
-    ]);
-    let attempts = Arc::clone(&store.attempts);
     let (health_tx, health_rx) = async_channel::unbounded();
     let health = HealthPublisher::new(health_tx);
     let worker_queue = Arc::clone(&queue);
@@ -1006,38 +1006,74 @@ fn an_exhausted_lane_saves_by_itself_once_storage_takes_writes_again() {
             Arc::new(Mutex::new(None)),
             health,
             PersistenceConfig {
-                retry_exhausted: Duration::from_millis(1),
+                exhausted_retry: Duration::from_millis(1),
                 ..fast_persistence_config(2)
             },
         );
     });
+    while !matches!(
+        next_health(&health_rx).health,
+        SessionSaveHealth::RetryExhausted { .. }
+    ) {}
+    (queue, health_rx, worker)
+}
 
-    // Nobody presses Retry: the only thing that changes is the storage.
-    let mut exhausted = 0;
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        match health_rx.try_recv() {
-            Ok(event) => match event.health {
-                SessionSaveHealth::RetryExhausted { .. } => exhausted += 1,
-                SessionSaveHealth::Recovered { .. } => break,
-                _ => {}
-            },
-            Err(_) => {
-                assert!(Instant::now() < deadline, "the lane never tried again");
-                thread::sleep(Duration::from_millis(1));
-            }
-        }
-    }
-    assert_eq!(
-        exhausted, 2,
-        "a failing slow attempt still stands as exhausted"
-    );
-    assert_eq!(attempts.load(Ordering::Relaxed), 4);
-
-    let (lock, changed) = &*queue;
+fn end_lane(queue: &(Mutex<QueueState>, Condvar), worker: thread::JoinHandle<()>) {
+    let (lock, changed) = queue;
     lock.lock().unwrap().shutdown = true;
     changed.notify_one();
     worker.join().unwrap();
+}
+
+#[test]
+fn saving_resumes_by_itself_once_a_full_disk_has_space() {
+    let store = FakeStore::new([FakeWrite::FailDiskFull; 6]);
+    let attempts = Arc::clone(&store.attempts);
+    let (queue, health, worker) = exhausted_lane(store);
+
+    // The attempts in between end the same way and are not reported again.
+    assert!(matches!(
+        next_health(&health).health,
+        SessionSaveHealth::Recovered { .. }
+    ));
+    assert_eq!(attempts.load(Ordering::Relaxed), 7);
+    end_lane(&queue, worker);
+}
+
+#[test]
+fn a_new_cause_is_reported_while_the_lane_keeps_trying() {
+    let (queue, health, worker) = exhausted_lane(FakeStore::new([
+        FakeWrite::FailDiskFull,
+        FakeWrite::FailDiskFull,
+        FakeWrite::FailDiskFull,
+        FakeWrite::Fail,
+    ]));
+
+    assert!(matches!(
+        next_health(&health).health,
+        SessionSaveHealth::RetryExhausted {
+            category: SaveFailureCategory::PermissionDenied,
+            ..
+        }
+    ));
+    assert!(matches!(
+        next_health(&health).health,
+        SessionSaveHealth::Recovered { .. }
+    ));
+    end_lane(&queue, worker);
+}
+
+#[test]
+fn a_conflict_waits_for_the_reader() {
+    let store = FakeStore::always(FakeWrite::FailStale);
+    let attempts = Arc::clone(&store.attempts);
+    let (queue, health, worker) = exhausted_lane(store);
+
+    let tried = attempts.load(Ordering::Relaxed);
+    thread::sleep(Duration::from_millis(50));
+    assert_eq!(attempts.load(Ordering::Relaxed), tried);
+    assert!(health.try_recv().is_err());
+    end_lane(&queue, worker);
 }
 
 #[test]
