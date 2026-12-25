@@ -20,6 +20,11 @@ pub struct Image {
 }
 
 impl Image {
+    /// How much memory it takes.
+    pub fn byte_len(&self) -> usize {
+        self.bytes.len()
+    }
+
     /// Past what the image store keeps: such an image is kept as a file
     /// and attached by its path, which the agent reads with its own tools.
     fn oversized(&self) -> bool {
@@ -58,7 +63,8 @@ impl TryFrom<(Vec<u8>, String)> for Image {
 /// path.
 const MAX_CLIPBOARD_IMAGE_BYTES: u64 = crate::chat::attachment_assets::MAX_IMAGE_BYTES;
 
-/// Rejected input is a composer notice; a failed read or save is still an error.
+/// Why an attachment didn't reach the draft, which the composer says: the input
+/// was rejected, took too long, or couldn't be read or saved.
 #[derive(Debug, Clone)]
 pub enum StagingError {
     Refused(String),

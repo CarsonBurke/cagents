@@ -15,7 +15,9 @@ use crate::{
 
 use cagents_repository::git_read;
 pub(crate) use cagents_repository::project_location::GIT_REPOSITORY_ENVIRONMENT;
-pub use cagents_repository::project_location::{GitDirectories, git_directories, lexically_normal};
+pub use cagents_repository::project_location::{
+    GitDirectories, common_directory, files_written, git_directories, lexically_normal,
+};
 
 /// `path` with the `~` it starts with, if any, as a shell whose home is
 /// `home` reads it. While that is unknown it stays as written.
@@ -576,7 +578,9 @@ mod tests {
         SystemProcessExecutor
             .execute(&command, &CancellationToken::new())
             .and_then(|output| output.require_success(&command.program))
-            .unwrap_or_else(|error| panic!("{error}: {}", error.reported_detail()))
+            // The error quotes one line, and an isolated case that panics puts
+            // its reason on a later one.
+            .unwrap_or_else(|error| panic!("{error}\n{}", error.output_lines().join("\n")))
     }
 
     #[cfg(any(feature = "ui", feature = "host", target_os = "linux"))]

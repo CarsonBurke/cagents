@@ -551,6 +551,7 @@ fn the_changes_stay_in_place_while_they_are_read_again() {
             local: true,
             daemon_health: &crate::daemon_health::State::Responsive,
             steward: None,
+            projects: &[],
         };
         let size = Size::new(900.0, 600.0);
         let cached = cache.take().unwrap();

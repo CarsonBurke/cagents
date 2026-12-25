@@ -51,6 +51,8 @@ pub(in crate::candidates_ui) struct Context<'a> {
     /// The steward queue, where the daemon has one, and the branch or pull
     /// request this was filed from, which it would take.
     pub steward: Option<(&'a Queue, &'a crate::work::Item)>,
+    /// The projects of the Work board.
+    pub projects: &'a [crate::work::Project],
 }
 
 const TIMELINE_ESTIMATE: f32 = 48.0;
@@ -399,22 +401,22 @@ impl Page {
         context: Context<'a>,
     ) -> Element<'a, Action> {
         let open = self.menu == Some(STEWARD_CONTROL_ID);
-        let merged = steward_ui::merged(item);
-        let item = &ItemRef::of(item);
-        let entry = queue.of(item);
+        let named = &ItemRef::of(item);
+        let entry = queue.of(named);
+        let landing = entry.and_then(|entry| steward_ui::landing(entry, item, context.projects));
         let button = crate::ui_controls::button::secondary(entry.map_or_else(
             || "Steward".to_owned(),
-            |entry| steward_ui::line(queue, entry, merged),
+            |entry| steward_ui::line(queue, entry, landing),
         ))
         .icon(Icon::Agent.handle())
         .id(widget::Id::new(STEWARD_CONTROL_ID))
         .on_press_maybe(self.gated(context, Action::StewardMenu(!open)));
         let anchor = match entry {
-            Some(entry) => crate::interaction::tooltip(button, steward_ui::tip(entry, merged)),
+            Some(entry) => crate::interaction::tooltip(button, steward_ui::tip(entry, landing)),
             None => button.into(),
         };
         let content = (open && !context.modal_open).then(|| {
-            steward_ui::popover_choices(steward_ui::choices(queue, item), Action::Steward)
+            steward_ui::popover_choices(steward_ui::choices(queue, named), Action::Steward)
         });
         popover(
             anchor,
