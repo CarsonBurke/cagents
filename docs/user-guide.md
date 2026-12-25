@@ -694,8 +694,10 @@ isn't met, or a repository your account can't merge in holds it back, and the
 question says what to do. Rules an administrator could pass over are left to
 GitHub.
 
-Only you can merge this way. cagents never merges by itself, and it refuses
-agents, whatever their permissions, on this computer and on linked ones.
+Only you can merge this way: cagents refuses agents, whatever their permissions,
+on this computer and on linked ones. That covers merging from cagents only. An
+agent that may run `gh` can still merge with it, as one can for work you marked
+[**Steward and merge**](#automations-that-work-through-the-steward-queue).
 
 From your phone, open the pull request under **Work** and press **Merge…**. It
 asks the same question and follows the same rules. A phone you paired before it
@@ -1616,10 +1618,11 @@ use another for a run yet to start, press **Cancel run**, choose Auto, then pres
 stopped continues in the same chat with a short prompt saying what happened; its own
 prompt is never sent twice.
 
-Pausing or resuming an automation, or closing its project, ends a run of it that is
+Pausing an automation, or closing its project, ends a run of it that is
 waiting, and the run says so. One that is working goes on, but if something stops it
 before it is done, it ends there instead of waiting. A run you start with
-**Run now…** while the automation is paused still goes on after its wait.
+**Run now…** while the automation is paused still goes on after its wait,
+also when you enable the automation meanwhile.
 
 ### Keep one chat across runs
 
@@ -1861,9 +1864,12 @@ new one; change that under **Start over when idle for**.
 A saved command is instructions you start an agent on again and again, such as
 "review this pull request" or "triage this issue". Press **Ctrl+P**, or the
 **Saved commands** button beside **Worktrees** at the top right, to open the palette
-on them. Choose one and press **Enter**: it runs in the current project, on the
-pull request of the current worktree when it needs one. A command that needs
-something the palette cannot tell from where you are, such as an issue number
+on them. Choose one and press **Enter**. When it needs a pull request or an issue,
+it takes the one open in the focused pane, also in a browser pane. A pull request
+of another of your projects runs in that project. With none open there, the command
+runs in the current project, on the pull request of the current worktree when it
+needs one. A command that needs something
+the palette cannot tell from where you are, such as an issue number
 or a note you type, asks for it in the palette first.
 
 Once started, the palette shows where the run went, as provider, account and
@@ -2276,6 +2282,12 @@ last it said, beside its other chat records on this computer. They go when you
 end the chat, or after 180 days for one that ended with its project, channel or
 worktree. Nothing is kept this way for an agent in a terminal.
 
+Opening **Resume chat**, or searching your chats from your phone, also copies what
+was said in your Claude, Codex and Oh My Pi chats, those from terminals and from
+outside cagents too, to `messages.sqlite3` in cagents' cache folder on the same
+computer. This makes what was said in them searchable. What was said in a chat its
+provider has deleted is removed after you next open or search them.
+
 Use **Resume chat** to inspect the saved chats Cagents can
 identify. For a session available to `cagents transcript`, `--json --full
 --tools` exports a page of messages and tool output. Follow `--before` with the
@@ -2389,13 +2401,17 @@ not taken back.
 **Stop** also takes back everything waiting, so nothing you wrote before it
 starts work by itself: the messages return to the composer in the order you
 wrote them, above anything typed since, with their attachments. A message that
-reads **Sent** is already with the agent and can't be taken back. What you write
+reads **Sent** is already with the agent and can't be taken back. If Codex
+hadn't read it when you pressed **Stop**, the chat shows it again and says so,
+and it's yours to send again. Newer versions of Oh My Pi give such a message
+back too; older ones still read it, and the chat says that. What you write
 after pressing it goes once the turn has stopped: the composer then says **Send
 once it has stopped**. When the turn is stopped from another window, your phone
 or the command line, the messages stay in the queue. They read **Waits for you
 after the stop** while it stops and **Waiting for you** once it has. **Send
 now** sends them then, and so does the next message you send, also one written
-while the turn is stopping. A turn that ends by itself sends the queue as usual.
+while the turn is stopping. A command such as `/compact` leaves them waiting. A
+turn that ends by itself sends the queue as usual.
 
 ### Branches and child agents
 

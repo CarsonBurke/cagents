@@ -258,6 +258,8 @@ cagents daemon stop --confirm
   stop.
 - `terminal spawn` without a command starts the default shell described in
   [Configuration](configuration.md#default-shell); `--cwd` sets its directory.
+  Its latest output is kept, as in a window, and shown again when the terminal
+  is started again after a restart of the computer.
 - Inside a hosted session, `terminal write` and `close` reach only the
   terminals that session controls; see
   [Hosted agent execution](agent-execution.md#finding-other-sessions).

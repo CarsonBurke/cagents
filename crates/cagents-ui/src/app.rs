@@ -210,6 +210,7 @@ mod update_ui;
 mod work_ui;
 mod workspace_model_sync;
 mod worktrees_pane;
+use workspace_model_sync::LeavingBy;
 #[cfg(test)]
 use workspace_model_sync::{TestModelRequests, test_model_channel};
 mod slots;
@@ -872,7 +873,7 @@ impl Cagents {
         self.acknowledge_active_pane()
     }
 
-    fn bootstrap(strict: bool) -> Result<Bootstrap, String> {
+    fn bootstrap(strict: bool, repair: bool) -> Result<Bootstrap, String> {
         // Publish the stopped-pane display index before shared views arrive.
         if let Err(error) = crate::upgrade::floor::load() {
             tracing::warn!(%error, "Stopped update panes could not be indexed at startup");
@@ -923,6 +924,11 @@ impl Cagents {
             crate::device::offer_local_identity();
         }
         let default_database_path = SessionRuntime::default_database_path().ok();
+        let opened = if repair {
+            SessionRuntime::open_or_repair_default()
+        } else {
+            SessionRuntime::open_default()
+        };
         let (
             session,
             restored,
@@ -931,7 +937,8 @@ impl Cagents {
             save_health,
             restore_warnings,
             unread_device_layouts,
-        ) = match SessionRuntime::open_default() {
+            damaged_copy,
+        ) = match opened {
             Ok((mut session, restored)) => {
                 let (projects, worktrees) = session.take_catalog();
                 let save_health = SaveHealthState::new(session.database_path().to_owned());
@@ -960,6 +967,7 @@ impl Cagents {
                 }
                 let warnings = session.restore_warnings().to_vec();
                 let unread_device_layouts = session.unread_device_layouts();
+                let damaged_copy = session.damaged_copy().map(Path::to_owned);
                 (
                     Some(session),
                     restored,
@@ -968,12 +976,14 @@ impl Cagents {
                     Some(save_health),
                     warnings,
                     unread_device_layouts,
+                    damaged_copy,
                 )
             }
             Err(error) => {
                 if strict {
                     return Err(format!("could not restore this window: {error}"));
                 }
+                tracing::error!(%error, "this window's saved state could not be opened");
                 let save_health = SaveHealthState::writer_unavailable(default_database_path);
                 (
                     None,
@@ -983,6 +993,7 @@ impl Cagents {
                     Some(save_health),
                     Vec::new(),
                     0,
+                    None,
                 )
             }
         };
@@ -1001,11 +1012,14 @@ impl Cagents {
             save_health,
             restore_warnings,
             unread_device_layouts,
+            damaged_copy,
             settings_problem,
         })
     }
 
-    pub fn load_startup(first_frame_probe: bool) -> Result<Startup, String> {
+    /// `repair` is whether to replace a damaged database of the window, rather
+    /// than fail to open it.
+    pub fn load_startup(first_frame_probe: bool, repair: bool) -> Result<Startup, String> {
         #[cfg(feature = "latency-harness")]
         if crate::latency_fixture::Fixture::from_env().is_some() {
             return Ok(Startup {
@@ -1016,7 +1030,7 @@ impl Cagents {
             });
         }
         let strict = first_frame_probe || instance::ui_launch_handshake_requested();
-        let mut bootstrap = Self::bootstrap(strict)?;
+        let mut bootstrap = Self::bootstrap(strict, repair)?;
         let view = bootstrap
             .session
             .as_ref()
@@ -1537,6 +1551,7 @@ impl Application for Cagents {
             save_health,
             restore_warnings,
             unread_device_layouts,
+            damaged_copy,
             settings_problem,
         } = startup.bootstrap;
         reconcile_restored_projects(&mut projects, &mut worktrees, &durable.project_order);
@@ -1866,6 +1881,9 @@ impl Application for Cagents {
             input_focus: keyboard_focus::State::default(),
             reported_title_save: ReportedTitleSave::default(),
         };
+        if let Some(kept) = damaged_copy {
+            app.notices.record(damaged_window_notice(&kept));
+        }
         // One notice per lost card, not a single joined line, so distinct
         // failures stay distinct. The alternative this replaces was losing
         // cards with no diagnostic anywhere in the UI.
