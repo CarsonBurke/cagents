@@ -19,7 +19,7 @@ use crate::{
     interaction::{RichTip, tooltip},
     model::AgentId,
     ui_controls::{Icon, owned, pointer_moves_focus, popover_item},
-    work::{Item, ItemKey, PullRequestState},
+    work::ItemKey,
 };
 
 const MENU_WIDTH: f32 = 280.0;

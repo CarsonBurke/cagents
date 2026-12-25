@@ -434,7 +434,7 @@ Detail requests return one page in the request's `ok` reply.
 | `work.merge_question` | `item`, `shown` | Asks GitHub what merging the item's pull request would do and what stands against it, and answers with that in `merge`. See [Merging](#merging). |
 | `work.merge` | `item`, `seen`, `message`, `anyway` | Merges what `merge` described, and answers with `done`. |
 | `work.stewarding` | `item` | Answers with how the item stands in the steward queue, in `stewarding`. See [Stewarding](#stewarding). |
-| `work.steward` | `item` | Puts the item at the end of the queue, leaving its merge to the person, and answers with its `stewarding`. |
+| `work.steward` | `item` | Puts the item at the end of the queue, without asking for its merge, and answers with its `stewarding`. |
 | `work.unsteward` | `item` | Takes the item off the queue, and answers with its `stewarding`. |
 | `history.search` | `query`, `project`, `from` | Answers with `saved`: the conversations in the computer's open projects, or in `project`, that match. See [Saved conversations](#saved-conversations). |
 | `history.reopen` | `session` | Opens the session a saved conversation is open in, reopening it if its provider stopped, and answers with `session`. |
@@ -1370,7 +1370,8 @@ under way can finish after an answer without it, so keep saying it may have.
 
 The steward queue holds the branches and pull requests the person marked for an
 agent to work through. An automation of theirs on the computer takes them in
-turn, with the prompt and the permissions they gave it there. On a computer with
+turn, with the prompt and the permissions they gave it there: the prompt decides
+what is done, and is only told whether the person asked for the merge. On a computer with
 the `steward` feature the phone reads how a listed item stands in it, puts it
 there and takes it off. All three ops answer with `stewarding`:
 
@@ -1386,14 +1387,16 @@ there and takes it off. All three ops answer with `stewarding`:
   says "Steward and merge": show `text` rather than words of the phone's own.
 - `notes` say which automation takes it, that none does, or why it can't go on.
 - `can_mark` says that `work.steward` would queue it, for the first time or,
-  once finished or failed, again. The phone can't ask for the merge. An item
+  once finished or failed, again. The phone can't ask for the merge, and one
+  queued again no longer asks for the merge it had been queued with. An item
   that waits or is worked on already stays as it is, however it was queued.
 - `can_remove` says that `work.unsteward` would take it off, which leaves the
   branch and its pull request as they are. While an agent works on it, that is
   refused.
 
-No event says that the queue changed: read it again when the item is shown and
-when the `work` event changes the item. After `outcome_unknown`, or a connection
+No event says that the queue changed: read it again when the item is shown,
+when the `work` event changes the item, and now and then while it waits or is
+worked on. After `outcome_unknown`, or a connection
 lost before the answer, either change may have been made: read it again. Asking
 for the same change twice does nothing more.
 

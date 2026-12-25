@@ -23,6 +23,14 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
+import kotlin.time.Duration.Companion.seconds
+
+/** How often a page asks how work that is in the queue stands there: nothing says when that changes. */
+internal val STEWARD_READ_EVERY = 20.seconds
+
+/** Whether how it stands changes by itself: it waits its turn or is worked on. */
+internal val Stewarding.moves: Boolean
+    get() = state == StewardState.Queued || state == StewardState.Running || state == StewardState.NeedsYou
 
 /** How the work [item] stands in the computer's steward queue, and the person's changes to that. */
 internal class WorkStewarding(

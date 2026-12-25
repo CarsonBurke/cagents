@@ -626,8 +626,8 @@ pub enum Call {
     /// [`Feature::Steward`], like the two ops below.
     #[serde(rename = "work.stewarding")]
     ReadStewarding { item: String },
-    /// Put the listed item at the end of the steward queue, leaving its merge
-    /// to the person. One that is in it already, unfinished, stays as it is.
+    /// Put the listed item at the end of the steward queue, without asking for
+    /// its merge. One that is in it already, unfinished, stays as it is.
     /// Answered with the `stewarding` it then has.
     #[serde(rename = "work.steward")]
     StewardWork { item: String },

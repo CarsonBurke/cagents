@@ -125,6 +125,7 @@ import dev.cagents.mobile.protocol.WorkNext
 import dev.cagents.mobile.protocol.WorkPullRequest
 import dev.cagents.mobile.protocol.WorkSize
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -329,6 +330,13 @@ fun WorkItemScreen(
     // The queue changes without the list saying so: what it said before the person looked away may be long past.
     val awake = lifecycle.isAtLeast(Lifecycle.State.STARTED)
     LaunchedEffect(listed, link.live, link.steward, awake) { if (link.live && link.steward && awake && listed != null) model.steward.read() }
+    val moves = shown && awake && link.live && link.steward && listed != null && model.steward.said?.moves == true
+    LaunchedEffect(moves) {
+        while (moves) {
+            delay(STEWARD_READ_EVERY)
+            model.steward.read()
+        }
+    }
     var refreshing by remember { mutableStateOf(false) }
     LaunchedEffect(reading.reading) { if (!reading.reading) refreshing = false }
 
@@ -471,7 +479,7 @@ fun WorkItemScreen(
                             link.mergeWithheld && mergeButton == MergeButton.Next -> allowToMerge(computer)
                             else -> null
                         },
-                        steward = model.steward.takeIf { link.steward },
+                        steward = model.steward.takeIf { link.steward && listed != null },
                         live = link.live,
                         bottom = padding.calculateBottomPadding(),
                         onOpenSession = onOpenSession,
