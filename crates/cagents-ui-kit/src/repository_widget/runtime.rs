@@ -4114,13 +4114,19 @@ impl RepositoryRuntime {
         if self.reviewed_basis() == &self.diff_basis {
             return None;
         }
+        let file = self.subject_file();
         match self.diff_basis {
+            DiffBasis::HeadToIndex | DiffBasis::IndexToWorktree
+                if file.as_ref().is_some_and(RepositoryFile::in_conflict) =>
+            {
+                Some("This file has conflicts now. To mark it resolved, open it from Conflicts")
+            }
             DiffBasis::HeadToIndex => {
                 Some("These changes are staged now. To unstage them, open the file from Staged")
             }
             DiffBasis::IndexToWorktree
-                if self
-                    .subject_file()
+                if file
+                    .as_ref()
                     .is_some_and(|file| file.status.as_deref() == Some("??")) =>
             {
                 Some("This file isn’t staged now. To stage it, open it from Untracked")

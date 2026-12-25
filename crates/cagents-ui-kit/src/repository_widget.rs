@@ -228,6 +228,14 @@ impl RepositoryFile {
         }
     }
 
+    /// Whether Git lists the file as unmerged, which it does under Conflicts
+    /// and neither as staged nor as unstaged.
+    fn in_conflict(&self) -> bool {
+        self.status
+            .as_deref()
+            .is_some_and(|status| status.contains('U') || matches!(status, "AA" | "DD"))
+    }
+
     /// The rename or copy source the old side of this comparison must read.
     ///
     /// `git status` reports a rename source per area, which is where both
