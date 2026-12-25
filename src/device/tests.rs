@@ -2901,7 +2901,7 @@ fn ssh_stdio_distinguishes_write_eof_from_an_abandoned_reply_path() {
             // SSH stdin EOF must reach the daemon without closing its
             // ability to reply or ending the bridge.
             drop(ssh_input.take());
-            assert_eq!(daemon.read(&mut [0]).unwrap(), 0);
+            assert_eq!(daemon.read_to_end(&mut Vec::new()).unwrap(), 0);
             daemon.write_all(b"waiting").unwrap();
             assert!(
                 crate::descriptor::wait_for_activity(
@@ -2925,7 +2925,7 @@ fn ssh_stdio_distinguishes_write_eof_from_an_abandoned_reply_path() {
             .unwrap();
         worker.join().unwrap();
         if !half_close {
-            assert_eq!(daemon.read(&mut [0]).unwrap(), 0);
+            assert_eq!(daemon.read_to_end(&mut Vec::new()).unwrap(), 0);
         }
         assert!(daemon.write_all(b"late response").is_err());
     }
@@ -2968,7 +2968,7 @@ fn ssh_forwarding_drop_reaps_child_and_unblocks_pipe_workers() {
     drop(forwarding);
     assert!(start.elapsed() < Duration::from_secs(2));
     use std::io::Read;
-    assert_eq!(client.read(&mut [0]).unwrap(), 0);
+    assert_eq!(client.read_to_end(&mut Vec::new()).unwrap(), 0);
     // SAFETY: this exact child PID is queried without waiting or sending a
     // signal. ECHILD proves the guard has already reaped it.
     assert_eq!(

@@ -1649,15 +1649,24 @@ impl SidebarProject {
         })
     }
 
-    /// Whether an open pull request merges into `branch`, going by the last
-    /// list read while GitHub gives no newer one.
-    pub fn pull_requests_target(&self, branch: &str) -> bool {
-        self.display_pull_requests().iter().any(|pull_request| {
-            pull_request.base_ref == branch
-                && matches!(
-                    pull_request.state,
-                    Some(WorktreePullRequestState::Open | WorktreePullRequestState::Draft)
-                )
+    /// Whether pull requests merge into `branch`: one is open or draft, or
+    /// one merged lately, as with a branch that releases are gathered on. It
+    /// goes by the last list read while GitHub gives no newer one, and nothing
+    /// is known until a list names some pull request.
+    pub fn pull_requests_target(&self, branch: &str) -> Option<bool> {
+        let listed = self.display_pull_requests();
+        (!listed.is_empty()).then(|| {
+            listed.iter().any(|pull_request| {
+                pull_request.base_ref == branch
+                    && matches!(
+                        pull_request.state,
+                        Some(
+                            WorktreePullRequestState::Open
+                                | WorktreePullRequestState::Draft
+                                | WorktreePullRequestState::Merged
+                        )
+                    )
+            })
         })
     }
 
@@ -4298,6 +4307,8 @@ pub struct SidebarState {
     failures: BTreeMap<CardId, Failure>,
     /// Cards whose agent asked for scheduled work the user has not decided.
     approval_requests: BTreeSet<CardId>,
+    /// Browser panes out of view whose page waits for an answer.
+    page_dialogs: BTreeSet<CardId>,
     /// Cards whose agent goes on by itself once its account has usage again.
     /// The background service keeps the wait, so it outlasts the process that
     /// met the limit.
