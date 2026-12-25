@@ -3543,9 +3543,9 @@ itself, so bring its worktree up to date with `origin/main` first.
 
 It squash-merges the PR pinned to the head it checked (a REST merge with
 `sha=`), so a push made meanwhile can't land unseen. The squash message is the PR
-title with `(#1234)` and a `*` bullet per commit message, with AI attribution
-lines removed: a `…-by:` trailer whose value is Claude, Anthropic, OpenAI,
-Codex, ChatGPT, GPT or Copilot (`Co-Authored-By`, `Generated-by`,
+title with `(#1234)` and a `*` bullet for each commit `main` lacks, with AI
+attribution lines removed: a `…-by:` trailer whose value is Claude, Anthropic,
+OpenAI, Codex, ChatGPT, GPT or Copilot (`Co-Authored-By`, `Generated-by`,
 `Assisted-by`), an `AI-…:` trailer, a line that is only a "Generated with",
 "Made with" or similar footer naming one of them, with an optional emoji and
 link, and lines with `noreply@anthropic.com`, `noreply@openai.com` or
