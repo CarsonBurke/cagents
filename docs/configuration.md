@@ -28,7 +28,8 @@ cagents follows the XDG base-directory convention. Production paths are:
 - Speech models for local dictation (shared across production and development instances; override with `CAGENTS_DICTATION_MODELS`): `${XDG_DATA_HOME:-$HOME/.local/share}/cagents-speech-models/`
 - Terminal transcripts: `${XDG_DATA_HOME:-$HOME/.local/share}/cagents/transcripts/`
 - Cache, when present: `${XDG_CACHE_HOME:-$HOME/.cache}/cagents/`. Its
-  `messages.sqlite3` holds what was said in your chats, for searching them
+  `messages.sqlite3` holds what was said in your Claude, Codex and Oh My Pi
+  chats, for searching them
 - Diagnostics and the GitHub status cache: `${XDG_STATE_HOME:-$HOME/.local/state}/cagents/`
 - Daemon socket and lock: `$XDG_RUNTIME_DIR/cagents/` (protocol
   changes do not create a second owner)

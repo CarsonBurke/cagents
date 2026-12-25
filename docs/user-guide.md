@@ -2097,10 +2097,10 @@ end the chat, or after 180 days for one that ended with its project, channel or
 worktree. Nothing is kept this way for an agent in a terminal.
 
 Opening **Resume chat**, or searching your chats from your phone, also copies what
-was said in all the chats it lists, those from terminals and from outside cagents
-too, to `messages.sqlite3` in cagents' cache folder on the same computer. This is
-what makes them searchable. What was said in a chat its provider has deleted is
-removed after you next open or search them.
+was said in your Claude, Codex and Oh My Pi chats, those from terminals and from
+outside cagents too, to `messages.sqlite3` in cagents' cache folder on the same
+computer. This makes what was said in them searchable. What was said in a chat its
+provider has deleted is removed after you next open or search them.
 
 Use **Resume chat** to inspect the saved chats Cagents can
 identify. For a session available to `cagents transcript`, `--json --full
