@@ -2164,7 +2164,7 @@ anything in is listed by how its message begins. Search finds the words you
 wrote. Opening the chat puts the text and files back in the message box and
 sends nothing. If the chat is open in another window, choosing it copies the
 text, so you can paste it there. Unsent messages are kept for 30 days in the
-window you wrote them in. If the chat's folder is gone, the message opens in a
+window you wrote them in, and in the last week the preview says until when. If the chat's folder is gone, the message opens in a
 new chat in the open project.
 
 If the folder a Claude chat ran in is gone, the chat opens to

@@ -17,6 +17,9 @@ const SEARCHED_CHARS: usize = 1_500;
 /// The most of a message's first line that names a chat never started.
 const TITLE_CHARS: usize = 120;
 
+/// How long before it is let go of the preview says so.
+const LAST_DAYS_MS: i64 = 7 * 24 * 60 * 60 * 1000;
+
 /// The unsent work of one conversation, no more of it than the picker needs.
 /// It holds the reader's private words, so it has no `Debug` that could put
 /// them in a log.
@@ -29,6 +32,8 @@ pub(super) struct Unsent {
     pub(super) words: Vec<String>,
     /// Whether the conversation may have received some of it as it closed.
     doubtful: bool,
+    /// When the first of it is let go of, in Unix milliseconds.
+    kept_until_unix_ms: i64,
 }
 
 /// The messages of `draft`, oldest first. `returned` is whether its queue
@@ -102,7 +107,21 @@ impl Unsent {
             files,
             words,
             doubtful: drafts.iter().any(|draft| in_doubt(draft, returned)),
+            kept_until_unix_ms: drafts
+                .iter()
+                .map(|draft| draft.closed_at_unix_ms)
+                .min()?
+                .saturating_add(KeptChatDraft::RETENTION_MS),
         })
+    }
+
+    /// Until when it is kept, once that is within a week of `now`.
+    pub(super) fn ends(&self, now: i64) -> Option<String> {
+        if self.kept_until_unix_ms.saturating_sub(now) > LAST_DAYS_MS {
+            return None;
+        }
+        let until = crate::ui_controls::timestamp_ms(self.kept_until_unix_ms.try_into().ok()?)?;
+        crate::ui_controls::Calendar::at_unix_ms(now.try_into().ok()?).until(until)
     }
 
     pub(super) fn label(&self) -> &'static str {
