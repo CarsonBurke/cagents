@@ -180,6 +180,21 @@ class Ending(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 run.version_of(pid, "a")
 
+    def test_a_window_that_stayed_on_the_old_version_is_known_by_its_program(self):
+        run = object.__new__(proof.InstalledProof)
+        here = Path(proof.os.readlink("/proc/self/exe")).resolve()
+        me = proof.os.getpid()
+        run.root, run.version = Path("/var/tmp/tr12345678"), "new"
+        running = [{"pid": me, "argv": ["/versions/old/bin/cagents-ui", "--window", "primary"]},
+                   {"pid": 1, "argv": ["/versions/new/bin/cagentsd"]}, {"pid": 2, "argv": []}]
+        with tempfile.TemporaryDirectory(dir="/var/tmp") as folder:
+            for name in ("old", "new"):
+                Path(folder, name).mkdir()
+                Path(folder, name, "cagents-ui").symlink_to(here if name == "old" else "/bin/sh")
+            run.versions = {name: Path(folder, name) for name in ("old", "new")}
+            with patch.object(proof.torture, "discover_root_processes", return_value=running):
+                self.assertEqual(run.window_versions(), ["old"])
+
 
 class Environment(unittest.TestCase):
     def test_a_service_that_is_asked_to_update_has_its_supervisor(self):

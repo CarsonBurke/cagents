@@ -1283,12 +1283,12 @@ class Proof(torture.TortureRun):
             return pid
         raise RuntimeError("the service didn't settle within 30 s of a strike")
 
-    def version_of(self, pid, expected):
-        """The version whose program this service runs: `expected`, if that is one of them."""
+    def version_of(self, pid, expected, name="cagentsd"):
+        """The version whose program `name` this process runs: `expected`, if that is one of them."""
         program = Path(os.readlink(f"/proc/{pid}/exe")).resolve()
-        names = [name for name, path in self.versions.items() if (path / "cagentsd").resolve() == program]
+        names = [version for version, path in self.versions.items() if (path / name).resolve() == program]
         if not names:
-            raise RuntimeError(f"the service runs {program}, which is no version of this route")
+            raise RuntimeError(f"process {pid} runs {program}, which is no version of this route")
         return expected if expected in names else names[0]
 
     def verify_post_restart(self, kill_index, old_pid, new_pid):
@@ -1460,6 +1460,9 @@ class InstalledProof(Proof):
             self.rehearse("desktop", "start", "--limit", "1200", timeout=1500.0)
             self.windows = Windows(self.root)
         super().seed_workload()
+
+    def before_chats(self):
+        """Open a window, so that it is there when agents are started from the command line."""
         if self.windows:
             # The first window shows terminals nobody has opened as tabs of its start page, which no version
             # brings back. From the second on they are in a channel, whose tabs every version does.
@@ -1516,7 +1519,15 @@ class InstalledProof(Proof):
         leg["without_its_pane_ms"] = self.windows.longest_without_ms(shown)
         if (shows := self.windows.now()) != [shown]:
             self.record_failure("window_differs", "windows", f"showed {shown!r}, now {shows}", kill_index=kill_index)
+        if (runs := self.window_versions()) != [self.version]:
+            self.record_failure("window_stayed", "windows", f"the service is {self.version}, the window runs {runs}",
+                                kill_index=kill_index)
         leg["looked_at_windows_ms"] = (time.monotonic() - began) * 1000.0
+
+    def window_versions(self):
+        return [self.version_of(process["pid"], self.version, "cagents-ui")
+                for process in torture.discover_root_processes(self.root)
+                if process["argv"] and Path(process["argv"][0]).name == "cagents-ui"]
 
     def get_ready(self, kill_index):
         """The next version is there before the turns begin, which are over sooner than a download."""
