@@ -719,7 +719,7 @@ impl Cagents {
                 let task = self.repository_loaded(open_cards, project_id, generation, result);
                 self.remember_worktree_branches(project_id);
                 // A strip whose project's rows were still loading waits for them.
-                let followed = self.adopt_strip_cards_and_follow();
+                let followed = self.unasked(Self::adopt_strip_cards_and_follow);
                 match task {
                     std::ops::ControlFlow::Break(task) => {
                         return Task::batch([task, followed]);
@@ -827,6 +827,9 @@ impl Cagents {
             }
             Message::Repository(RepositoryAction::AskAboutLines { card, text }) => {
                 self.ask_about_lines(card, text)
+            }
+            Message::Repository(RepositoryAction::OpenInDeviceFiles { path, .. }) => {
+                self.update_device(device_ui::Action::OpenAt(path))
             }
             Message::Repository(RepositoryAction::MarkdownLink { card, uri }) => {
                 self.open_document_link(Some(card), &uri)

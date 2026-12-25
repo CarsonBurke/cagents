@@ -979,6 +979,12 @@ pub enum RepositoryAction {
     OpenInstead {
         card: CardId,
     },
+    /// Shows what a link took for a file, but is none, in Device files. The
+    /// application does this.
+    OpenInDeviceFiles {
+        card: CardId,
+        path: PathBuf,
+    },
     /// Reverts the newest step of the open buffer's edit history.
     Undo {
         card: CardId,
@@ -1331,6 +1337,7 @@ impl RepositoryAction {
             | Self::DiscardEdits { card }
             | Self::ReadAgain { card }
             | Self::OpenInstead { card }
+            | Self::OpenInDeviceFiles { card, .. }
             | Self::Undo { card }
             | Self::Redo { card }
             | Self::BackToFiles { card }

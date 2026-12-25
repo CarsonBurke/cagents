@@ -528,6 +528,7 @@ fn shell_toolbar_actions_stay_in_the_header_when_find_is_open() {
         ),
         &crate::shortcut_hints::EditorChords::default(),
         TabFocus::default(),
+        [false; 2],
         |_| ShellMessage::Repository,
     )
     .unwrap();
@@ -1507,6 +1508,73 @@ fn a_comparison_opens_at_the_change_or_line_asked_for() {
         [false; 2],
         "one still loading may have more changes"
     );
+}
+
+/// Threads measured, and lines wrapped, once a comparison is on screen move its
+/// rows, not the change it opened at.
+#[test]
+fn rows_that_move_leave_a_comparison_at_the_change_it_opened_at() {
+    let card = CardId::new();
+    let basis = DiffBasis::CommitToParent {
+        oid: fixture_oid(1),
+        parent: None,
+    };
+    let long = "word ".repeat(200);
+    let new = numbered(1..=200).replace("line 88\n", &format!("{long}\n"));
+    let old = [90, 120, 160].iter().fold(new.clone(), |old, line| {
+        old.replace(&format!("line {line}\n"), &format!("was {line}\n"))
+    });
+    let (mut runtime, _) = diff_runtime(card);
+    runtime.open_at("one.rs".into(), DiffStart::LastChange);
+    read_committed(&mut runtime, card, "one.rs", &basis, (&old, &new));
+    let at_last = |runtime: &RepositoryRuntime| {
+        assert_eq!(runtime.diff_change, 2);
+        assert_eq!(
+            [false, true].map(|forward| runtime.change_target(forward)),
+            [Some(1), None]
+        );
+    };
+    at_last(&runtime);
+    let opened = runtime.diff_viewport.offset;
+    drop(runtime.set_diff_annotation_heights(DiffMode::Inline, 60.0, &[(1, 90.0)]));
+    assert_ne!(runtime.diff_viewport.offset, opened);
+    at_last(&runtime);
+    drop(runtime.update(RepositoryAction::ToggleDiffWrap { card }));
+    wrap_diff_at(&mut runtime, card, 300.0);
+    at_last(&runtime);
+    drop(runtime.update(RepositoryAction::ToggleDiffWrap { card }));
+    at_last(&runtime);
+
+    // The reader's own scrolling goes by what is on screen again.
+    runtime.diff_viewport.offset = 0.0;
+    assert_eq!(runtime.change_target(true), Some(0));
+}
+
+/// A push while the file is still being read opens it again, where it was
+/// asked to start. Another file opens where it always does.
+#[test]
+fn a_push_before_the_first_rows_keeps_where_a_comparison_starts() {
+    let card = CardId::new();
+    let [before, after] = [1, 2].map(|head| DiffBasis::CommitToParent {
+        oid: fixture_oid(head),
+        parent: None,
+    });
+    let new = numbered(1..=200);
+    let old = [90, 160].iter().fold(new.clone(), |old, line| {
+        old.replace(&format!("line {line}\n"), &format!("was {line}\n"))
+    });
+    for (path, change) in [("one.txt", 1), ("two.txt", 0)] {
+        let (mut runtime, _) = diff_runtime(card);
+        runtime.open_at("one.txt".into(), DiffStart::LastChange);
+        drop(runtime.update(RepositoryAction::OpenCommittedFile {
+            card,
+            path: RepoPath::parse("one.txt").unwrap(),
+            old_path: None,
+            basis: before.clone(),
+        }));
+        read_committed(&mut runtime, card, path, &after, (&old, &new));
+        assert_eq!(runtime.diff_change, change, "{path}");
+    }
 }
 
 /// Only the new side of what changed since a file was viewed is the pull

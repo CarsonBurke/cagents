@@ -2410,6 +2410,7 @@ impl Cagents {
                 return self.update_device(Action::Open);
             }
             Action::OpenAt(path) => {
+                self.device_ui.panel = Panel::Files;
                 self.device_ui.path = path.display().to_string();
                 return self.update_device(Action::Open);
             }

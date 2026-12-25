@@ -1084,10 +1084,22 @@ impl Editor {
                         .active
                         .and_then(|card| self.tab(card))
                         .is_some_and(|tab| tab.git && tab.review.is_open());
-                return reviewing
-                    .then_some(self.active)
-                    .flatten()
-                    .map(|card| self.update(Message::PullRequestReview(card, action)));
+                let card = self.active.filter(|_| reviewing)?;
+                // Held down it would go on through files nobody has read.
+                let forward = match shortcut {
+                    EditorShortcut::ReviewNextChange => Some(true),
+                    EditorShortcut::ReviewPreviousChange => Some(false),
+                    _ => None,
+                };
+                if matches!(event, keyboard::Event::KeyPressed { repeat: true, .. })
+                    && forward.is_some_and(|forward| {
+                        self.tab(card)
+                            .is_some_and(|tab| tab.review.goes_past_changes(&tab.runtime, forward))
+                    })
+                {
+                    return Some(Task::none());
+                }
+                return Some(self.update(Message::PullRequestReview(card, action)));
             }
         }
         // Fixed chords, after the configurable ones so a binding wins. A text

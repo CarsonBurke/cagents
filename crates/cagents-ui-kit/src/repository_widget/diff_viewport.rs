@@ -100,11 +100,7 @@ impl RepositoryRuntime {
         }
         if let Some(mut anchor) = rebuilt {
             anchor.change = anchor.change.min(self.change_count().saturating_sub(1));
-            self.apply_diff_viewport(anchor);
-            // One that starts at its first change has just noted where that is.
-            if !anchor.first_change {
-                self.opened_diff_offset = rests.then_some(self.diff_viewport.offset);
-            }
+            self.move_diff_viewport(anchor, rests);
         } else if restores_current && let Some(mut anchor) = self.pending_diff_anchor {
             anchor.change = anchor.change.min(self.change_count().saturating_sub(1));
             self.apply_diff_viewport(anchor);
@@ -449,6 +445,9 @@ impl RepositoryRuntime {
         self.leave_place();
         let path = path.as_path().to_path_buf();
         let old_path = old_path.map(|path| path.as_path().to_path_buf());
+        // A push can come before the file it was asked for has any rows.
+        let unsettled =
+            (self.pending_start).filter(|_| self.selected_path() == Some(path.as_path()));
         // The file on screen compared with something else, as after a push:
         // the reader stays on the line they are on.
         let follows = self.selected_path() == Some(path.as_path())
@@ -500,6 +499,7 @@ impl RepositoryRuntime {
             );
         }
         self.start_opened_comparison();
+        self.pending_start = self.pending_start.or(unsettled);
         let identity = self.next_identity(card, path);
         self.request_diff(identity, basis, old_path)
     }
@@ -951,6 +951,16 @@ impl RepositoryRuntime {
         self.diff_change = anchor.change;
     }
 
+    /// Goes to `anchor` after the rows changed or moved. A comparison that
+    /// `rests` where it opened still does.
+    pub(super) fn move_diff_viewport(&mut self, anchor: DiffViewportAnchor, rests: bool) {
+        self.apply_diff_viewport(anchor);
+        // One that starts at its first change has just noted where that is.
+        if !anchor.first_change {
+            self.opened_diff_offset = rests.then_some(self.diff_viewport.offset);
+        }
+    }
+
     /// Whether the comparison is still where a first visit put it.
     pub(super) fn rests_on_first_change(&self) -> bool {
         self.diff_change == 0 && self.rests_where_opened()
@@ -958,7 +968,7 @@ impl RepositoryRuntime {
 
     /// Whether the comparison is still where opening it put it, which is at
     /// its current change.
-    fn rests_where_opened(&self) -> bool {
+    pub(super) fn rests_where_opened(&self) -> bool {
         self.opened_diff_offset
             .is_some_and(|opened| (opened - self.live_diff_viewport().offset).abs() < 1.0)
     }
@@ -1453,6 +1463,7 @@ impl RepositoryRuntime {
         measurements: &[(usize, f32)],
     ) -> Task<RepositoryAction> {
         let anchor = self.current_diff_viewport();
+        let rests = self.rests_where_opened();
         let Some((_, DiffState::Ready(_, layout))) = self
             .diffs
             .iter_mut()
@@ -1464,7 +1475,7 @@ impl RepositoryRuntime {
         if mode != self.diff_mode || (!changed && self.pending_diff_anchor.is_none()) {
             return Task::none();
         }
-        self.apply_diff_viewport(anchor);
+        self.move_diff_viewport(anchor, rests);
         self.pending_diff_anchor = None;
         self.capture_diff_viewport();
         self.restore_visible_scroll()

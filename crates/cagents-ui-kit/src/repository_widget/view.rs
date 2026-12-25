@@ -305,7 +305,15 @@ pub fn selected_file_toolbar_with<'a>(
     chords: &crate::shortcut_hints::EditorChords,
     tab: TabFocus<'_>,
 ) -> Option<Element<'a, RepositoryAction>> {
-    selected_file_toolbar_mapped_with(card, runtime, trailing, chords, tab, std::convert::identity)
+    selected_file_toolbar_mapped_with(
+        card,
+        runtime,
+        trailing,
+        chords,
+        tab,
+        [false; 2],
+        std::convert::identity,
+    )
 }
 
 /// What a shell adds to the header of a pane's diff: the way through the
@@ -344,16 +352,18 @@ pub struct ReviewAction<M> {
 
 /// Compose shell actions into the file header while retaining the find strip
 /// as a separate row. The shell owns its message type and its extra controls,
-/// and says which chords it binds to the header's commands.
+/// and says which chords it binds to the header's commands, and whether a step
+/// past the file's first change and past its last goes on to another file.
 pub fn selected_file_toolbar_mapped_with<'a, M: Clone + 'a>(
     card: CardId,
     runtime: &'a RepositoryRuntime,
     trailing: Option<Element<'a, M>>,
     chords: &crate::shortcut_hints::EditorChords,
     tab: TabFocus<'_>,
+    files: [bool; 2],
     map: impl Fn(RepositoryAction) -> M + Clone + 'a,
 ) -> Option<Element<'a, M>> {
-    selected_file_chrome_mapped_with(card, runtime, trailing, chords, tab, None, map)
+    file_chrome(card, runtime, trailing, chords, tab, None, files, map)
 }
 
 /// [`selected_file_toolbar_mapped_with`] for a shell that reviews changes:
@@ -367,6 +377,24 @@ pub fn selected_file_chrome_mapped_with<'a, M: Clone + 'a>(
     chords: &crate::shortcut_hints::EditorChords,
     tab: TabFocus<'_>,
     review: Option<DiffReview<M>>,
+    map: impl Fn(RepositoryAction) -> M + Clone + 'a,
+) -> Option<Element<'a, M>> {
+    file_chrome(
+        card, runtime, trailing, chords, tab, review, [false; 2], map,
+    )
+}
+
+/// [`selected_file_chrome_mapped_with`], or without a `review` the toolbar
+/// alone, whose own steps past the first change and past the last go on to
+/// another file where `files` says so.
+fn file_chrome<'a, M: Clone + 'a>(
+    card: CardId,
+    runtime: &'a RepositoryRuntime,
+    trailing: Option<Element<'a, M>>,
+    chords: &crate::shortcut_hints::EditorChords,
+    tab: TabFocus<'_>,
+    review: Option<DiffReview<M>>,
+    files: [bool; 2],
     map: impl Fn(RepositoryAction) -> M + Clone + 'a,
 ) -> Option<Element<'a, M>> {
     let selected = runtime.selected.as_ref()?;
@@ -620,7 +648,7 @@ pub fn selected_file_chrome_mapped_with<'a, M: Clone + 'a>(
         }
         if runtime.source_surface == SourceSurface::Diff {
             controls.push(
-                widget::row::with_children(diff_review_controls(card, runtime, chords, [false; 2]))
+                widget::row::with_children(diff_review_controls(card, runtime, chords, files))
                     .spacing(crate::design::TOOLBAR_GROUP_SPACING)
                     .align_y(Alignment::Center)
                     .into(),
@@ -1490,6 +1518,27 @@ pub(super) fn editor_surface<'a>(
                 message,
             )
         }
+        // Most often a folder, which a link names just as it does a file.
+        DocumentState::ReadOnly {
+            path,
+            reason: ReadOnlyReason::NotRegularFile,
+        } if runtime.files_on_device() => crate::ui_controls::placeholder(format!(
+            "{} isn't a file",
+            path.file_name()
+                .unwrap_or(path.as_os_str())
+                .to_string_lossy()
+        ))
+        .icon(Icon::Info)
+        .detail("If it is a folder, Device files shows what is in it.")
+        .action(
+            crate::ui_controls::button::secondary("Open in Device files").on_press(
+                RepositoryAction::OpenInDeviceFiles {
+                    card,
+                    path: runtime.descriptor.worktree.join(path),
+                },
+            ),
+        )
+        .into(),
         DocumentState::ReadOnly { path, reason } => read_only_state(path, reason),
         DocumentState::Editable(document) => editable_document_view(card, runtime, document, tab),
         DocumentState::Image {

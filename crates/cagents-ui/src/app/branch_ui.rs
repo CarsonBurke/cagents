@@ -790,6 +790,17 @@ impl Cagents {
         Some((key, scope, file))
     }
 
+    /// Whether the next change, or with `forward` false the one before, is in
+    /// another file than the one `card` shows.
+    pub(super) fn goes_past_changes(&self, card: CardId, forward: bool) -> bool {
+        match self.cards.get(&card) {
+            Some(CardRuntime::PullRequests(pane)) => {
+                pane.review.goes_past_changes(&pane.runtime, forward)
+            }
+            _ => self.file_past_changes(card, forward).is_some(),
+        }
+    }
+
     /// Goes on from the last change of `card`'s file to the first of the next
     /// file, or back from its first to the last of the one before. `None`
     /// while the file has another change to go to, and at the list's ends.
@@ -798,6 +809,17 @@ impl Cagents {
         card: CardId,
         forward: bool,
     ) -> Option<Task<Message>> {
+        if matches!(self.cards.get(&card), Some(CardRuntime::PullRequests(_))) {
+            // The review knows its files, and what is being written on them.
+            let action = if forward {
+                pull_request_review::Action::NextChange
+            } else {
+                pull_request_review::Action::PreviousChange
+            };
+            return self
+                .goes_past_changes(card, forward)
+                .then(|| self.apply_pull_request_review(card, action));
+        }
         let (key, scope, file) = self.file_past_changes(card, forward)?;
         self.review_advanced = None;
         let path = file.path.clone();
