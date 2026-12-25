@@ -518,8 +518,36 @@ fn a_finished_worktree_goes_only_if_nothing_would_miss_it() {
     config(&["--unset", disposable]);
     std::fs::remove_file(build.join("notes.md")).unwrap();
 
+    // Only the log of this worktree's HEAD knows this commit, and goes with it.
+    git(&landed, &["switch", "-q", "--detach"]);
+    git(&landed, &["commit", "-q", "--allow-empty", "-m", "an idea"]);
+    let idea = git(&landed, &["rev-parse", "HEAD"]);
+    git(&landed, &["switch", "-q", "landed"]);
+    // A scan in between saw no branch in it.
+    fixture.refresh();
+    let error = stays(3, "on no branch or tag");
+    assert!(matches!(error, Stays::Lasting(_)));
+    git(&fixture.repository, &["branch", "idea", &idea]);
+
+    // Nothing goes that isn't written down first.
+    let state = crate::diagnostics::state_path().unwrap();
+    let log = state.with_file_name("deleted-worktrees.log");
+    assert!(!log.exists());
+    std::fs::create_dir_all(&log).unwrap();
+    stays(3, "can't be written down");
+    std::fs::remove_dir(&log).unwrap();
+
+    let head = git(&landed, &["rev-parse", "HEAD"]);
     let removed = remove(3).unwrap();
     assert_eq!(removed.path, landed);
+    let log = std::fs::read_to_string(log).unwrap();
+    assert!(
+        log.ends_with(&format!(
+            " deleting {landed:?}, branch \"landed\", last commit {head}\n"
+        )),
+        "{log}"
+    );
+    assert_eq!(log.lines().count(), 1);
     assert_eq!(removed.deleted_branch, None);
     assert!(!landed.exists());
     assert!(!fixture.worktrees().contains(".worktrees/landed"));
@@ -560,6 +588,7 @@ fn a_write_in_an_ignored_folder_after_the_check_stops_it() {
         };
         let care = Care::Unattended {
             allows: &allows,
+            begins: &|| Ok(()),
             cancellation: &cancellation,
         };
         handle.remove_judged(&fixture.host, &subject, &removal, care)

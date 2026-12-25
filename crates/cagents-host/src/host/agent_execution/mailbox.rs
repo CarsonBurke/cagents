@@ -3255,8 +3255,8 @@ enum Delivered {
     Unconfirmed { session: TerminalId },
     /// Another hand-over claimed it, with the rest waiting for it.
     Taken,
-    /// Its conversation waits until then for a window to send the person's
-    /// follow-ups first.
+    /// Something goes before it in its conversation until then at most: what
+    /// the person lined up there, or the turn a usage limit stopped.
     Yields(u64),
     /// An agent's run took it or will, or no conversation can take it now;
     /// a change that lets one take it wakes the courier.

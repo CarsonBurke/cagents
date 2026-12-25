@@ -6,10 +6,15 @@
 //! [`UNTOUCHED`]. Whatever is less certain stays, and so does anything a pane,
 //! a stopped agent or an automation would come back to. The removal itself is
 //! the one `cagents work rm --landed` makes, except that Git is not told to
-//! force it, and the branch always stays.
+//! force it, and the branch always stays. So does a worktree that was ever on
+//! a commit nothing else holds. Each deletion is written down first, for a
+//! person to look up.
 //!
 //! The setting is read again before each deletion, so turning it off stops
 //! the next one.
+mod history;
+mod journal;
+
 use std::{
     collections::HashMap,
     fs, io,
@@ -423,6 +428,8 @@ impl Handle {
         // Whatever runs in it may run for days, so this comes before anything
         // that reads all of the worktree.
         ensure_removable_now(host, path)?;
+        let ensure_held = || history::ensure_held(path, cancellation);
+        ensure_held().map_err(Stays::Lasting)?;
         let subject = self.subject_of(item)?;
         untouched()?;
         let (plan, stays) = self
@@ -439,10 +446,13 @@ impl Handle {
         if inspection.branch.is_none() || inspection.branch != subject.item.branch {
             return Err(Stays::Lasting("another branch is checked out in it".into()));
         }
-        let token = inspection
-            .token
-            .ok_or_else(|| Stays::Lasting("it can't be inspected".into()))?;
-        self.remove_judged(
+        let (Some(token), Some(branch), Some(commit)) =
+            (inspection.token, inspection.branch, inspection.head)
+        else {
+            return Err(Stays::Lasting("it can't be inspected".into()));
+        };
+        let written = std::cell::Cell::new(false);
+        let removed = self.remove_judged(
             host,
             &subject,
             &crate::work::Removal {
@@ -463,11 +473,28 @@ impl Handle {
                     ensure_unnamed()?;
                     Ok(found)
                 },
+                begins: &|| {
+                    ensure_held()?;
+                    if cancellation.is_cancelled() {
+                        return Err("the daemon is about to stop".into());
+                    }
+                    // Part of it may be there even if this fails.
+                    written.set(true);
+                    journal::deleting(path, &branch, &commit)
+                        .map_err(|error| format!("its deletion can't be written down: {error}"))
+                },
                 cancellation,
             },
-        )
-        // By now all of it has been read, more than once.
-        .map_err(Stays::Lasting)
+        );
+        removed.map_err(|reason| {
+            if written.get()
+                && let Err(error) = journal::failed(path, &reason)
+            {
+                tracing::warn!(%error, "could not write that a finished worktree stays");
+            }
+            // By now all of it has been read, more than once.
+            Stays::Lasting(reason)
+        })
     }
 }
 
