@@ -28,6 +28,7 @@ mod visual;
 
 #[cfg(any(test, feature = "test-support"))]
 pub use close_processes::fail_next_census_for_test;
+pub use close_processes::recover_orphaned_freezes_in_runtime;
 use close_processes::{FrozenFamily, ObservedFamily, RootIdentity, SessionStatus};
 pub use last_agent::LastAgentHint;
 use pty_reader::Reader;
