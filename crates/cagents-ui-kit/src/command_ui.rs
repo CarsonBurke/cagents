@@ -13,7 +13,7 @@ use crate::{
     automation_ui::{AccountChoice, PendingRequests, Section, permission_allows, permission_label},
     commands::{
         Accepts, Accounts, Change, Command, CreatedBy, Definition, ProposalSummary, Request,
-        Response, RoutingDecision, RunError, RunSummary, Session, Summary, Variant,
+        Response, RoutingDecision, RunSummary, Session, Summary, Variant,
     },
     design::space,
     launch_form::{ModelChoice, ModelSelection, Models, PROVIDERS, permission_choices},
@@ -35,8 +35,6 @@ const LIST_WIDTH: f32 = 260.0;
 const COMPACT_HEADER_WIDTH: f32 = 440.0;
 /// The runs a command's page lists.
 const HISTORY: u32 = 10;
-/// Said in an edit of a command that was saved elsewhere meanwhile.
-const CHANGED_ELSEWHERE: &str = "This command was changed elsewhere since you opened it. Save again to replace those changes with yours, or cancel to see them.";
 /// The most of the pane that what is told above its body takes; the rest of
 /// it scrolls.
 const TOLD_SHARE: f32 = 0.4;
@@ -879,12 +877,6 @@ impl State {
                         self.error = Some(message);
                     }
                     Pending::History => self.history = History::Failed(message),
-                    // Read again, for the next save to be over what is there.
-                    Pending::Save if matches!(error, RunError::CommandChanged { .. }) => {
-                        self.error = Some(message);
-                        let (id, _) = self.draft.as_ref()?.base?;
-                        return self.request(Pending::Show { edit: false }, Request::Show { id });
-                    }
                     _ => self.error = Some(message),
                 }
                 return None;
@@ -912,16 +904,6 @@ impl State {
                 if edit && self.draft.is_none() {
                     self.draft = Some(Draft::new(Some(command), &self.turned_off));
                     return Some(Effect::Focus(name_id()));
-                }
-                if let Some(draft) = &mut self.draft
-                    && let Some((base, revision)) = &mut draft.base
-                    && *base == id
-                    && *revision != command.revision
-                {
-                    *revision = command.revision;
-                    // The same definition over another revision is another request.
-                    draft.request = Uuid::new_v4();
-                    self.error = Some(CHANGED_ELSEWHERE.into());
                 }
                 if reread && matches!(self.history, History::Read(_)) {
                     return None;
