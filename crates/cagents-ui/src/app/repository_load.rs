@@ -382,7 +382,12 @@ pub(super) fn load_repository_checkout(
         .discover(&directory, cancellation)
         .map_err(|error| {
             tracing::debug!(path = %directory.display(), %error, "Git discovery failed");
-            unread_repository(&shown)
+            match error {
+                crate::repository::RepositoryError::NoWorkTree { .. } => format!(
+                    "cagents can't find this project's main folder, only {shown}, where Git keeps its data. Open the main folder as a project to bring it back."
+                ),
+                _ => unread_repository(&shown),
+            }
         })?;
     let mut records = service
         .list_worktrees(&repository.common_dir, cancellation)
