@@ -1193,9 +1193,9 @@ fn a_daemon_that_ends_over_an_interrupted_update_is_named_for_it() {
     assert_eq!(named(closed()), None, "no update was running");
     let here = crate::daemon::read_boot_id().unwrap();
     for (boot, phase, expected) in [
-        ("boot", "Prepared", Some("interrupted")),
+        ("boot", "Prepared", Some("another boot's")),
         ("boot", "Ready", Some("another boot's")),
-        ("boot", "Restoring", Some("interrupted")),
+        ("boot", "Restoring", Some("another boot's")),
         (here.as_str(), "Prepared", Some("interrupted")),
         (here.as_str(), "Ready", None),
         (here.as_str(), "Restoring", Some("interrupted")),
@@ -1573,4 +1573,18 @@ fn startup_lease_release_does_not_wait_for_concurrent_pre_exec() {
         matches!(result, Err(HostedTerminalStartError::HostExited { .. })),
         "{result:?}"
     );
+}
+
+#[test]
+fn a_refused_update_of_another_boot_says_when_and_how_to_go_on_without_it() {
+    let told = HostedTerminalStartError::UpdateFromAnotherBoot.to_string();
+    let safe = told
+        .find("no other computer that uses this data is running or updating Cagents")
+        .unwrap();
+    let command = format!(
+        "`{} daemon abandon-upgrade --yes`",
+        crate::upgrade::this_command()
+    );
+    let command = told.find(&command).unwrap();
+    assert!(safe < command, "{told}");
 }

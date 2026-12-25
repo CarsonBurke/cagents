@@ -27,41 +27,122 @@ struct Running {
     agents: Vec<Agent>,
 }
 
+/// Where the person asked to go on without the interrupted update, as a refusal
+/// says how to ask again.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum Asked {
+    #[cfg_attr(not(any(feature = "host", feature = "ui")), allow(dead_code))]
+    Window,
+    Command,
+}
+
+impl Asked {
+    fn again(self) -> &'static str {
+        match self {
+            Self::Window => "press Open cagents again",
+            Self::Command => "run this command again",
+        }
+    }
+
+    /// The way past what can't be told here, as an agent program that starts
+    /// with the computer and hides its environment is there after each restart.
+    fn if_sure(self) -> String {
+        let go_on = match self {
+            Self::Window => format!(
+                "run `{} daemon abandon-upgrade --yes {}` in a terminal and open cagents again",
+                super::this_command(),
+                super::IGNORE_RUNNING_AGENTS
+            ),
+            Self::Command => format!("add {}", super::IGNORE_RUNNING_AGENTS),
+        };
+        format!(" If you are sure that no agent is still working in any of your chats, {go_on}.")
+    }
+
+    /// A window offers no way past an agent known to run a chat.
+    fn anyway(self) -> String {
+        match self {
+            Self::Window => String::new(),
+            Self::Command => format!(
+                " To go on anyway, add {}: an agent still at work in a chat then shares it with the one that opens the chat next.",
+                super::IGNORE_RUNNING_AGENTS
+            ),
+        }
+    }
+}
+
 /// Refuse while an agent program from before could still work in a chat. The
 /// caller holds the service's lease, so no service is running to own one.
-pub(super) fn refuse() -> Result<(), String> {
+pub(super) fn refuse(asked: Asked) -> Result<(), String> {
+    #[cfg(any(test, feature = "test-support"))]
+    if let Some(processes) = std::env::var_os(crate::test_fixture::PROCESS_LIST) {
+        return refuse_among(Path::new(&processes), asked);
+    }
+    refuse_among(Path::new("/proc"), asked)
+}
+
+fn refuse_among(proc_root: &Path, asked: Asked) -> Result<(), String> {
     let left = kept()
         .map_err(|error| error.to_string())
-        .and_then(|kept| Ok(left_running(running(Path::new("/proc"))?, &kept)))
+        .and_then(|kept| Ok(left_running(running(proc_root)?, &kept)))
         .map_err(|error| {
             format!(
-                "cagents couldn't check whether an agent from before is still running, so nothing was changed. Press Open cagents again, or restart this computer first. ({error})"
+                "cagents couldn't check whether an agent from before is still running, so nothing was changed. Restart this computer, or {}.{} ({error})",
+                asked.again(),
+                asked.if_sure()
             )
         })?;
-    refusal(&left).map_or(Ok(()), Err)
+    refusal(&left, asked).map_or(Ok(()), Err)
 }
 
 /// How many programs a refusal names, so that a window's buttons stay in view.
 const NAMED: usize = 6;
 
-fn refusal(left: &[Agent]) -> Option<String> {
-    let mut names = left
+/// Agents known to run a chat come first. Those that might are named once there
+/// are no others, as a restart needn't end them and stopping them may not help.
+fn refusal(left: &[Agent], asked: Asked) -> Option<String> {
+    let (known, unknown): (Vec<_>, Vec<_>) =
+        left.iter().partition(|agent| agent.chat == Some(true));
+    if let Some(it) = pronoun(&known) {
+        let what = if known.len() == 1 {
+            "An agent from before is"
+        } else {
+            "Agents from before are"
+        };
+        return Some(format!(
+            "{what} still running: {}. Opening cagents now could put two agents in one chat, so nothing was changed. Stop {it} or restart this computer, then {}.{}",
+            names(&known),
+            asked.again(),
+            asked.anyway()
+        ));
+    }
+    let it = pronoun(&unknown)?;
+    Some(format!(
+        "cagents can't tell whether any of your chats is still open in {}, so nothing was changed. Stop {it}, then {}.{}",
+        names(&unknown),
+        asked.again(),
+        asked.if_sure()
+    ))
+}
+
+fn pronoun(agents: &[&Agent]) -> Option<&'static str> {
+    match agents {
+        [] => None,
+        [_] => Some("it"),
+        _ => Some("them"),
+    }
+}
+
+fn names(agents: &[&Agent]) -> String {
+    let mut names = agents
         .iter()
         .take(NAMED)
         .map(|agent| named_process(agent.name.as_deref(), agent.pid))
         .collect::<Vec<_>>()
         .join(", ");
-    if left.len() > NAMED {
-        names.push_str(&format!(" and {} more", left.len() - NAMED));
+    if agents.len() > NAMED {
+        names.push_str(&format!(" and {} more", agents.len() - NAMED));
     }
-    let (what, it) = match left {
-        [] => return None,
-        [_] => ("An agent from before is", "it"),
-        _ => ("Agents from before are", "them"),
-    };
-    Some(format!(
-        "{what} still running: {names}. Opening cagents now could put two agents in one chat, so nothing was changed. Stop {it} or restart this computer, then press Open cagents again."
-    ))
+    names
 }
 
 /// The processes that keep work for the next service.
@@ -125,8 +206,13 @@ fn running(proc_root: &Path) -> Result<Running, String> {
     let mut agents = Vec::new();
     for &pid in parents.keys() {
         if pid != std::process::id()
-            && let Some(agent) =
-                settle(|| read_agent(proc_root, pid)).map_err(|error| error.to_string())?
+            && let Some(agent) = settle(|| read_agent(proc_root, pid, false))
+                .or_else(|error| match error.kind() {
+                    // It stays like this, so it isn't just starting.
+                    io::ErrorKind::WouldBlock => read_agent(proc_root, pid, true),
+                    _ => Err(error),
+                })
+                .map_err(|error| error.to_string())?
         {
             agents.push(agent);
         }
@@ -134,10 +220,13 @@ fn running(proc_root: &Path) -> Result<Running, String> {
     Ok(Running { parents, agents })
 }
 
+/// While a process execs, the kernel shows its new program with neither a
+/// command nor an environment. Unless `settled`, that fails with `WouldBlock`.
 #[cfg(target_os = "linux")]
-fn read_agent(proc_root: &Path, pid: u32) -> io::Result<Option<Agent>> {
+fn read_agent(proc_root: &Path, pid: u32, settled: bool) -> io::Result<Option<Agent>> {
     use std::{ffi::OsStr, fs, os::unix::ffi::OsStrExt, path::PathBuf};
 
+    let starting = || Err(io::ErrorKind::WouldBlock.into());
     let process = proc_root.join(pid.to_string());
     let command = match fs::read(process.join("cmdline")) {
         Ok(command) => command,
@@ -154,10 +243,16 @@ fn read_agent(proc_root: &Path, pid: u32) -> io::Result<Option<Agent>> {
         ),
         Err(error) => return Err(error),
     };
+    if command.is_empty() && !settled {
+        return starting();
+    }
     if provider_running(&executable, &mut arguments).is_none() {
         return Ok(None);
     }
     let chat = match fs::read(process.join("environ")) {
+        Ok(environment) if environment.is_empty() && !settled => return starting(),
+        // With a command, it does have an empty environment, as no chat has.
+        Ok(environment) if environment.is_empty() && command.is_empty() => None,
         Ok(environment) => Some(is_chat(environment.split(|byte| *byte == 0))),
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) if error.kind() == io::ErrorKind::PermissionDenied => None,
@@ -170,10 +265,25 @@ fn read_agent(proc_root: &Path, pid: u32) -> io::Result<Option<Agent>> {
     }))
 }
 
+/// Darwin lists processes and then reads each, so one can end in between.
+#[cfg(target_os = "macos")]
+pub(super) fn live_record(
+    pid: u32,
+    uid: u32,
+) -> Result<Option<crate::process::table::Record>, String> {
+    match crate::process::table::record(pid as libc::pid_t) {
+        Ok(record) if record.bsd.pbsi_uid == uid && record.bsd.pbsi_status != libc::SZOMB => {
+            Ok(Some(record))
+        }
+        Ok(_) => Ok(None),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(super::process_error(error)),
+    }
+}
+
 /// Darwin has no `/proc`; its process table is the kernel's own.
 #[cfg(target_os = "macos")]
 fn running(_proc_root: &Path) -> Result<Running, String> {
-    use super::surviving_darwin::live_record;
     use crate::{
         agent::Provider,
         process::{inspect, table},
@@ -222,10 +332,37 @@ fn running(_proc_root: &Path) -> Result<Running, String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
-    fn chat_environment() -> String {
+    /// A process in the process list at `root`, as [`running`] reads it.
+    #[cfg(target_os = "linux")]
+    pub(in crate::upgrade) fn start(
+        root: &Path,
+        pid: u32,
+        executable: &str,
+        command: &str,
+        environment: &str,
+    ) {
+        use std::{fs, os::unix::fs::symlink};
+
+        let process = root.join(pid.to_string());
+        fs::create_dir(&process).unwrap();
+        let name = command.split('\0').next().unwrap();
+        let mut stat = vec!["0"; 50];
+        stat[..2].copy_from_slice(&["S", "1"]);
+        fs::write(
+            process.join("stat"),
+            format!("{pid} ({name}) {}", stat.join(" ")),
+        )
+        .unwrap();
+        fs::write(process.join("comm"), format!("{name}\n")).unwrap();
+        fs::write(process.join("cmdline"), command).unwrap();
+        fs::write(process.join("environ"), environment).unwrap();
+        symlink(executable, process.join("exe")).unwrap();
+    }
+
+    pub(in crate::upgrade) fn chat_environment() -> String {
         let instance = crate::instance::development_instance()
             .map(|name| format!("{}={name}\0", crate::instance::DEVELOPMENT_INSTANCE_ENV))
             .unwrap_or_default();
@@ -274,17 +411,87 @@ mod tests {
             &[20],
         );
         assert_eq!(left, [agent(30, Some(true)), agent(32, None)]);
-        let refusal = refusal(&left).unwrap();
-        assert!(
-            refusal.contains("claude (PID 30), claude (PID 32)"),
-            "{refusal}"
+    }
+
+    #[test]
+    fn a_refusal_gives_advice_that_can_work() {
+        let agents = |count: usize, chat| {
+            (1..=count as u32)
+                .map(|pid| Agent {
+                    pid,
+                    name: Some("claude".into()),
+                    chat,
+                })
+                .collect::<Vec<_>>()
+        };
+        let said = |left: &[Agent], asked| refusal(left, asked).unwrap();
+        assert_eq!(refusal(&[], Asked::Window), None);
+
+        let known = agents(1, Some(true));
+        let stop = "An agent from before is still running: claude (PID 1). Opening cagents now could put two agents in one chat, so nothing was changed. Stop it or restart this computer, then ";
+        assert_eq!(
+            said(&known, Asked::Window),
+            format!("{stop}press Open cagents again.")
         );
-        assert_eq!(super::refusal(&[]), None);
-        let many = (1..=NAMED as u32 + 3)
-            .map(|pid| agent(pid, Some(true)))
-            .collect::<Vec<_>>();
-        let refusal = super::refusal(&many).unwrap();
-        assert!(refusal.contains("claude (PID 6) and 3 more."), "{refusal}");
+        assert_eq!(
+            said(&known, Asked::Command),
+            format!(
+                "{stop}run this command again. To go on anyway, add --ignore-running-agents: an agent still at work in a chat then shares it with the one that opens the chat next."
+            )
+        );
+        let many = said(&agents(NAMED + 3, Some(true)), Asked::Window);
+        assert!(many.contains("claude (PID 6) and 3 more. "), "{many}");
+        assert!(many.contains("Stop them or restart"), "{many}");
+
+        // A restart needn't end one that starts with the computer.
+        let unknown = agents(1, None);
+        let unsure = "cagents can't tell whether any of your chats is still open in claude (PID 1), so nothing was changed. Stop it, then ";
+        assert_eq!(
+            said(&unknown, Asked::Window),
+            format!(
+                "{unsure}press Open cagents again. If you are sure that no agent is still working in any of your chats, run `{} daemon abandon-upgrade --yes --ignore-running-agents` in a terminal and open cagents again.",
+                crate::upgrade::this_command()
+            )
+        );
+        assert_eq!(
+            said(&unknown, Asked::Command),
+            format!(
+                "{unsure}run this command again. If you are sure that no agent is still working in any of your chats, add --ignore-running-agents."
+            )
+        );
+        let both = [unknown, known].concat();
+        assert_eq!(
+            said(&both, Asked::Window),
+            format!("{stop}press Open cagents again.")
+        );
+    }
+
+    /// An agent in the moment of its exec isn't missed, and one that keeps
+    /// showing nothing is no reason to refuse for good.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_process_that_shows_nothing_is_judged_by_its_program() {
+        let root = tempfile::tempdir().unwrap();
+        let first = u32::MAX - 4;
+        for (pid, executable, command, environment) in [
+            (first, "/opt/claude", "", ""),
+            (first + 1, "/opt/claude", "claude\0", ""),
+            (first + 2, "/usr/bin/tail", "", ""),
+        ] {
+            start(root.path(), pid, executable, command, environment);
+            let error = read_agent(root.path(), pid, false).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::WouldBlock, "{executable}");
+        }
+        let left = left_running(running(root.path()).unwrap(), &[]);
+        assert_eq!(left.len(), 1, "{left:?}");
+        assert_eq!((left[0].pid, left[0].chat), (first, None));
+
+        // It is a chat's once its exec is done.
+        let process = root.path().join(first.to_string());
+        std::fs::write(process.join("cmdline"), "claude\0").unwrap();
+        std::fs::write(process.join("environ"), chat_environment()).unwrap();
+        let left = left_running(running(root.path()).unwrap(), &[]);
+        assert_eq!((left[0].pid, left[0].chat), (first, Some(true)));
     }
 
     /// Muse's and Antigravity's servers never name their conversation in their
@@ -292,34 +499,22 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn a_chat_program_that_names_no_conversation_is_found() {
-        use std::{fs, os::unix::fs::symlink};
-
         let root = tempfile::tempdir().unwrap();
-        let start = |pid: u32, executable: &str, command: &str, environment: &str| {
-            let process = root.path().join(pid.to_string());
-            fs::create_dir(&process).unwrap();
-            let name = command.split('\0').next().unwrap();
-            let mut stat = vec!["0"; 50];
-            stat[..2].copy_from_slice(&["S", "1"]);
-            fs::write(
-                process.join("stat"),
-                format!("{pid} ({name}) {}", stat.join(" ")),
-            )
-            .unwrap();
-            fs::write(process.join("comm"), format!("{name}\n")).unwrap();
-            fs::write(process.join("cmdline"), command).unwrap();
-            fs::write(process.join("environ"), environment).unwrap();
-            symlink(executable, process.join("exe")).unwrap();
-        };
         let chat = chat_environment();
         let first = u32::MAX - 4;
-        start(first, "/opt/muse", "muse\0acp\0", &chat);
-        start(first + 1, "/opt/muse", "muse\0", "PATH=/bin\0");
-        start(first + 2, "/usr/bin/tail", "tail\0-f\0log\0", &chat);
+        start(root.path(), first, "/opt/muse", "muse\0acp\0", &chat);
+        start(root.path(), first + 1, "/opt/muse", "muse\0", "PATH=/bin\0");
+        start(
+            root.path(),
+            first + 2,
+            "/usr/bin/tail",
+            "tail\0-f\0log\0",
+            &chat,
+        );
         let npm = "/opt/node_modules/@anthropic-ai/claude-code/bin/claude.exe";
-        start(first + 3, npm, "claude\0", &chat);
+        start(root.path(), first + 3, npm, "claude\0", &chat);
         // A person's own, in no chat of the service's.
-        start(first - 1, npm, "claude\0", "PATH=/bin\0");
+        start(root.path(), first - 1, npm, "claude\0", "PATH=/bin\0");
         let left = left_running(running(root.path()).unwrap(), &[]);
         let agent = |pid, name: &str| Agent {
             pid,
