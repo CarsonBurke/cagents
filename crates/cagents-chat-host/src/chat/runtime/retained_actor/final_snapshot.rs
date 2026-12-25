@@ -761,10 +761,7 @@ pub(super) fn retire_dead_discovery(
         execution_exit::Observation::Running { .. } => return Ok(false),
         execution_exit::Observation::Exited(exit) => exit,
     };
-    if record.holder.is_current()
-        || !execution_exit::identity_absent(&record.root)?
-        || record.root.is_current()
-    {
+    if record.holder.is_current() || !execution_exit::identity_absent(&record.root)? {
         return Ok(false);
     }
     if !registry::retirement_pending(record).map_err(|error| error.to_string())? {
@@ -799,7 +796,20 @@ pub(super) fn retire_dead_discovery(
 }
 
 fn retire_stopped_discovery(record: &Record) -> Result<(), String> {
+    retire_stopped_discovery_with_hook(record, || {})
+}
+
+fn retire_stopped_discovery_with_hook(
+    record: &Record,
+    before_probe: impl FnOnce(),
+) -> Result<(), String> {
     use std::os::unix::fs::MetadataExt;
+
+    enum SocketProbe {
+        Live,
+        Stopped,
+        Failed(String),
+    }
 
     let directory = registry::directory(Kind::Native)?;
     let socket = registry::socket(&directory, record.terminal);
@@ -812,25 +822,54 @@ fn retire_stopped_discovery(record: &Record) -> Result<(), String> {
     // not listening before unlinking it, and remove the record only afterward.
     match std::fs::symlink_metadata(&socket) {
         Ok(entry) => {
-            let stopped = registry::with_socket_address(&socket, |address| {
-                match crate::agent::observe::socket::connect(address, entry.dev(), entry.ino()) {
-                    Ok(_) => Ok(false),
-                    Err(error) if error.not_listening => Ok(true),
-                    Err(error) => Err(std::io::Error::other(String::from(error))),
+            before_probe();
+            let (socket_device, socket_inode) = (entry.dev(), entry.ino());
+            let probe = registry::with_socket_address(&socket, move |address| {
+                match crate::agent::observe::socket::connect(address, socket_device, socket_inode) {
+                    Ok(_) => Ok(SocketProbe::Live),
+                    Err(error) if error.not_listening => Ok(SocketProbe::Stopped),
+                    Err(error) => Ok(SocketProbe::Failed(String::from(error))),
                 }
             })
             .map_err(|error| error.to_string())?;
-            if !stopped {
-                return Err(
-                    "A native holder still serves this endpoint; discovery was retained".into(),
-                );
-            }
-            if std::fs::symlink_metadata(&socket)
-                .is_ok_and(|current| current.dev() == entry.dev() && current.ino() == entry.ino())
-                && owns_record().map_err(|error| error.to_string())?
-            {
-                match std::fs::remove_file(&socket) {
-                    Ok(()) => {}
+            let unlink_socket = match probe {
+                SocketProbe::Live => {
+                    return Err(
+                        "A native holder still serves this endpoint; discovery was retained".into(),
+                    );
+                }
+                SocketProbe::Stopped => true,
+                SocketProbe::Failed(message) => {
+                    if !owns_record().map_err(|error| error.to_string())? {
+                        return Ok(());
+                    }
+                    match std::fs::symlink_metadata(&socket) {
+                        Ok(current)
+                            if current.dev() == socket_device && current.ino() == socket_inode =>
+                        {
+                            return Err(message);
+                        }
+                        Ok(_) => return Ok(()),
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+                        Err(error) => return Err(error.to_string()),
+                    }
+                }
+            };
+            if unlink_socket {
+                if !owns_record().map_err(|error| error.to_string())? {
+                    return Ok(());
+                }
+                match std::fs::symlink_metadata(&socket) {
+                    Ok(current)
+                        if current.dev() == socket_device && current.ino() == socket_inode =>
+                    {
+                        match std::fs::remove_file(&socket) {
+                            Ok(()) => {}
+                            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                            Err(error) => return Err(error.to_string()),
+                        }
+                    }
+                    Ok(_) => return Ok(()),
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                     Err(error) => return Err(error.to_string()),
                 }
@@ -2392,7 +2431,7 @@ os.waitpid(pid,0)
 
         // A still-listening socket must refuse discovery retirement even when
         // the recorded holder PID is dead.
-        let listener = crate::descriptor::bind(&socket).unwrap();
+        let listener = registry::bind(&socket).unwrap();
         assert!(matches!(
             inspect_retirement(&identity.record, &proof).unwrap(),
             RetirementInspection::ExitedUnproved
@@ -2422,6 +2461,48 @@ os.waitpid(pid,0)
             inspect_retirement(&identity.record, &proof).unwrap(),
             RetirementInspection::Verified(_)
         ));
+
+        // Concurrent unlink of a dead socket between `symlink_metadata` and
+        // `connect` must not abort discovery retirement.
+        identity.record.create(&directory).unwrap();
+        let dead = registry::bind(&socket).unwrap();
+        drop(dead);
+        assert!(socket.exists() && record_path.exists());
+        retire_stopped_discovery_with_hook(&identity.record, || {
+            std::fs::remove_file(&socket).unwrap();
+        })
+        .unwrap();
+        assert!(!socket.exists());
+        assert!(!record_path.exists());
+
+        // Concurrent socket replacement by a successor between
+        // `symlink_metadata` and `connect` must leave the successor untouched.
+        {
+            use std::os::unix::fs::MetadataExt;
+            identity.record.create(&directory).unwrap();
+            let dead = registry::bind(&socket).unwrap();
+            drop(dead);
+            let dead_meta = std::fs::symlink_metadata(&socket).unwrap();
+            let dead_identity = (dead_meta.dev(), dead_meta.ino());
+            let mut successor_listener = None;
+            let mut successor_identity = None;
+            retire_stopped_discovery_with_hook(&identity.record, || {
+                let replacement = directory.join("replacement.sock");
+                let listener = registry::bind(&replacement).unwrap();
+                std::fs::rename(&replacement, &socket).unwrap();
+                let meta = std::fs::symlink_metadata(&socket).unwrap();
+                successor_identity = Some((meta.dev(), meta.ino()));
+                successor_listener = Some(listener);
+            })
+            .unwrap();
+            let meta = std::fs::symlink_metadata(&socket).unwrap();
+            assert_ne!(Some(dead_identity), successor_identity);
+            assert_eq!(Some((meta.dev(), meta.ino())), successor_identity);
+            assert!(record_path.exists());
+            drop(successor_listener);
+            std::fs::remove_file(&socket).unwrap();
+            identity.record.remove_record(&directory).unwrap();
+        }
 
         // Without `.retired`, dead discovery must never be retired as verified.
         identity.record.create(&directory).unwrap();

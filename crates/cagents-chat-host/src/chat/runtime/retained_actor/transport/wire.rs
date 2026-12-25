@@ -658,13 +658,22 @@ pub(super) fn pending_side_answers(
     answers: &Mutex<SideAnswers>,
     mark_reported: bool,
 ) -> Vec<chat::SideAnswer> {
+    pending_side_answers_at(answers, mark_reported, Instant::now())
+}
+
+pub(super) fn pending_side_answers_at(
+    answers: &Mutex<SideAnswers>,
+    mark_reported: bool,
+    now: Instant,
+) -> Vec<chat::SideAnswer> {
     let mut answers = answers.lock().unwrap_or_else(|p| p.into_inner());
-    answers.retain(|(reported, _)| reported.is_none_or(|at| at.elapsed() < SIDE_ANSWER_KEPT_FOR));
-    let now = mark_reported.then(Instant::now);
+    answers.retain(|(reported, _)| {
+        reported.is_none_or(|at| now.saturating_duration_since(at) < SIDE_ANSWER_KEPT_FOR)
+    });
     answers
         .iter_mut()
         .map(|(reported, answer)| {
-            if let Some(now) = now {
+            if mark_reported {
                 reported.get_or_insert(now);
             }
             answer.clone()

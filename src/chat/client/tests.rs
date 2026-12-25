@@ -10315,3 +10315,107 @@ fn a_chat_greets_an_older_daemon_again_in_its_own_protocol() {
     assert_eq!(codec.protocol(), PROTOCOL_VERSION);
     daemon.join().unwrap();
 }
+
+#[test]
+fn attach_accepts_early_side_answer_before_attached_reply() {
+    let proof = host_proof("live");
+    let session = omp_card(Some(CONVERSATION), Some(proof.clone()));
+    let chat_id = session.id;
+    let expected = crate::chat::SideAnswer::answered("early-side-1", "arrived before attached");
+    let (client, mut server) = UnixStream::pair().unwrap();
+    server
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    server
+        .set_write_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let server_proof = proof.clone();
+    let server_answer = expected.clone();
+    let peer = thread::spawn(move || {
+        let mut codec = FrameCodec::new(ipc::MAX_FRAME_BYTES);
+        let hello = codec.read::<ClientEnvelope>(&mut server).unwrap().unwrap();
+        assert!(matches!(hello.request, ClientRequest::Connect { .. }));
+        codec
+            .write(
+                &mut server,
+                &ServerEnvelope {
+                    version: PROTOCOL_VERSION,
+                    request_id: Some(hello.request_id),
+                    proof: server_proof.clone(),
+                    message: ServerMessage::Response {
+                        response: ServerResponse::Connected {
+                            proof: server_proof.clone(),
+                            resumed: Vec::new(),
+                        },
+                    },
+                },
+            )
+            .unwrap();
+        let attach = codec.read::<ClientEnvelope>(&mut server).unwrap().unwrap();
+        let ClientRequest::ChatAttach { session } = attach.request else {
+            panic!("expected ChatAttach, got {:?}", attach.request);
+        };
+        // Unsolicited SideAnswer arrives ahead of the correlated ChatAttached reply.
+        codec
+            .write(
+                &mut server,
+                &ServerEnvelope {
+                    version: PROTOCOL_VERSION,
+                    request_id: None,
+                    proof: server_proof.clone(),
+                    message: ServerMessage::ChatSideAnswer {
+                        chat_id,
+                        answer: server_answer,
+                    },
+                },
+            )
+            .unwrap();
+        codec
+            .write(
+                &mut server,
+                &ServerEnvelope {
+                    version: PROTOCOL_VERSION,
+                    request_id: Some(attach.request_id),
+                    proof: server_proof,
+                    message: ServerMessage::Response {
+                        response: ServerResponse::ChatAttached {
+                            session,
+                            snapshot: Snapshot {
+                                session_id: Some(CONVERSATION.into()),
+                                ready: true,
+                                ..Default::default()
+                            },
+                        },
+                    },
+                },
+            )
+            .unwrap();
+        let _ = release_rx.recv_timeout(Duration::from_secs(5));
+    });
+
+    let (wake_tx, wake_rx) = std::sync::mpsc::channel();
+    let handle = ClientHandle::connect_on(
+        crate::device::registry().primary(),
+        client,
+        session,
+        Intent::RestoreExisting,
+        None,
+        false,
+        None,
+        Some(AttachmentTarget::Exact),
+        move |wake| {
+            if let Wake::SideAnswer(answer) = wake {
+                let _ = wake_tx.send(answer);
+            }
+        },
+    )
+    .expect("early ChatSideAnswer before ChatAttached must not abort attachment");
+    assert_eq!(
+        wake_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+        expected
+    );
+    drop(handle);
+    let _ = release_tx.send(());
+    peer.join().unwrap();
+}

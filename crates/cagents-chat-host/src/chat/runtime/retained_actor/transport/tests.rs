@@ -6527,15 +6527,34 @@ fn side_answer_eviction_starts_only_on_state_delivery_not_inspect_attach_or_clos
             .unwrap(),
     )
     .unwrap();
-    assert_eq!(delivered.unwrap().side_answers, vec![answer]);
+    assert_eq!(delivered.unwrap().side_answers, vec![answer.clone()]);
     let first_reported = fixture.server.side_answers.lock().unwrap()[0]
         .0
         .expect("state delivery must start the side-answer eviction clock");
 
-    let expired_at = first_reported
-        .checked_sub(SIDE_ANSWER_KEPT_FOR + Duration::from_secs(1))
-        .expect("monotonic clock can subtract the side-answer retention window");
-    fixture.server.side_answers.lock().unwrap()[0].0 = Some(expired_at);
+    assert_eq!(
+        pending_side_answers_at(
+            &fixture.server.side_answers,
+            true,
+            first_reported + (SIDE_ANSWER_KEPT_FOR - Duration::from_secs(1)),
+        ),
+        vec![answer]
+    );
+    assert_eq!(
+        fixture.server.side_answers.lock().unwrap()[0].0,
+        Some(first_reported),
+        "subsequent state polls must not extend the side-answer eviction clock"
+    );
+
+    assert!(
+        pending_side_answers_at(
+            &fixture.server.side_answers,
+            true,
+            first_reported + SIDE_ANSWER_KEPT_FOR + Duration::from_secs(1),
+        )
+        .is_empty()
+    );
+    assert!(fixture.server.side_answers.lock().unwrap().is_empty());
 
     let after_expiry: Option<Resident> = serde_json::from_value(
         fixture
@@ -6550,7 +6569,6 @@ fn side_answer_eviction_starts_only_on_state_delivery_not_inspect_attach_or_clos
     )
     .unwrap();
     assert!(after_expiry.unwrap().side_answers.is_empty());
-    assert!(fixture.server.side_answers.lock().unwrap().is_empty());
 }
 
 #[test]

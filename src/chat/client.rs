@@ -2268,6 +2268,7 @@ impl ClientHandle {
         let mut early_addresses = AgentAddresses::default();
         let mut early_model = None;
         let mut early_schedule = None;
+        let mut early_side_answers = Vec::new();
         let mut ended_queues = VecDeque::new();
         let mut seen_queue_executions = [None; 2];
         let mut attach_deadline = Instant::now() + CHAT_ATTACH_TIMEOUT;
@@ -2375,6 +2376,11 @@ impl ClientHandle {
                     {
                         early_schedule = Some((generation, schedule));
                     }
+                }
+                ServerMessage::ChatSideAnswer { chat_id, answer }
+                    if chat_id == id && envelope.request_id.is_none() =>
+                {
+                    early_side_answers.push(answer);
                 }
                 ServerMessage::Response {
                     response: ServerResponse::ChatAttached { session, snapshot },
@@ -2682,6 +2688,9 @@ impl ClientHandle {
                 ahead
             };
             publication.bind_source_thread();
+            for answer in early_side_answers {
+                wake(Wake::SideAnswer(answer));
+            }
             // Since when the agent's process has been missing reads, and when
             // it last missed one.
             let mut unanswered: Option<(Instant, Instant)> = None;
