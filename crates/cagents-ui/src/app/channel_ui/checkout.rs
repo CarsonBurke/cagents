@@ -3187,7 +3187,7 @@ mod tests {
         on_strip.assert_moved("not held");
         let notice = on_strip.fixture.app.status.as_ref().expect("it is told of");
         assert!(
-            notice.message.contains("couldn't be added to"),
+            notice.message.contains("is open only in this window"),
             "{}",
             notice.message
         );
