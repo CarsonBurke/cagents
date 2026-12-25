@@ -16,6 +16,7 @@ mod window_selection;
 mod window_startup;
 
 use super::*;
+use crate::app::chat_ui::RunsAgain;
 use crate::app::workspace_model_sync::{ModelRequest, ModelUpdate, test_server};
 use crate::model::{
     BrowserId, BrowserRestoreFidelity, BrowserSession, ChannelId, ProjectChannel, ProjectId,
@@ -10959,8 +10960,8 @@ fn closed_chat_its_view_kept_from(
 }
 
 /// The next launch, from what `app` saved: a closed pane its view kept,
-/// whose conversation was heard to stop, stays out of sight and goes, with
-/// nothing asked again, rather than coming back as a chat.
+/// whose conversation was heard to stop and doesn't run again, stays out of
+/// sight and goes, with no second stop, rather than coming back as a chat.
 /// Restored from its view, the pane shows its saved text until the view
 /// admits it; it stays out of sight, its stop saved, until admission lets
 /// its removal reach the view.
@@ -10968,6 +10969,84 @@ fn closed_chat_its_view_kept_from(
 fn next_launch_takes_away(app: &mut Cagents, pane: &Pane) {
     for (from_view, fenced) in [(false, false), (true, false), (true, true)] {
         next_launch_takes_away_as(app, pane, from_view, fenced);
+    }
+}
+
+/// Answers whether the conversation the closed pane `card` held, which
+/// stopped for an earlier window, runs again.
+fn answer_earlier_stop(app: &mut Cagents, card: CardId, answer: RunsAgain) {
+    let target = app
+        .background_close_for_test(card)
+        .expect("the service is asked whether it runs again");
+    drop(app.update(Message::ChatUi(
+        super::super::chat_ui::Action::EarlierStopChecked(target, answer),
+    )));
+}
+
+/// A closed pane its view kept, whose chat was resumed there by another
+/// window after it stopped, stays at the next launch and goes back to what
+/// runs, as it does when nobody can say whether it runs. Nothing is left of
+/// the stop, so the launch after that restores it as any other.
+#[test]
+fn a_kept_closed_pane_whose_chat_may_run_again_stays() {
+    for known in [true, false] {
+        for from_view in [false, true] {
+            let case = format!("known={known} from_view={from_view}");
+            let directory = tempfile::tempdir().unwrap();
+            let (mut app, pane, stopping) =
+                closed_chat_its_view_kept_from(Some(directory.path()), "");
+            let CardKind::Chat(session) = app.card_state(pane.id).unwrap().kind.clone() else {
+                panic!("a chat pane");
+            };
+            app.workspace = Cagents::rebuild_workspace(&Default::default());
+            drop(
+                app.update(Message::ChatUi(super::super::chat_ui::Action::Retired(
+                    stopping,
+                    Ok(()),
+                ))),
+            );
+            let mut next = crate::app::tests::context_inspector_test_app(false);
+            next.durable = app.persistent_workspace();
+            assert!(next.durable.stopping_chats[0].stopped, "{case}");
+            next.workspace = Cagents::rebuild_workspace(&next.durable);
+            if from_view {
+                next.await_shared_chat_admission(pane.id, session.clone());
+            }
+            drop(next.resume_stopping_chats());
+            assert!(
+                next.workspace.is_hidden(pane.id),
+                "{case}: out of sight while asked"
+            );
+            assert!(!next.chat_start_pending(pane.id), "{case}");
+            assert!(
+                !next.durable.stopping_chats.is_empty(),
+                "{case}: a window that closes meanwhile leaves it to the next"
+            );
+            let answer = if known {
+                RunsAgain::Yes(Box::new(session.clone()))
+            } else {
+                RunsAgain::Unknown
+            };
+            answer_earlier_stop(&mut next, pane.id, answer);
+            assert!(
+                next.card_state(pane.id)
+                    .is_some_and(|state| state.existence.is_open()),
+                "{case}: it stays"
+            );
+            assert!(!next.workspace.is_hidden(pane.id), "{case}: in sight");
+            assert!(next.durable.stopping_chats.is_empty(), "{case}");
+            assert!(!next.has_close_failure_notices(), "{case}");
+            assert!(!next.awaits_stop(pane.id, &session), "{case}");
+            if from_view {
+                let mut admitted = pane.clone();
+                admitted.kind = CardKind::Chat(session.clone());
+                drop(next.admit_shared_chat(&admitted));
+            }
+            assert!(
+                next.chat_start_matches(pane.id, &session),
+                "{case}: it goes back to its chat"
+            );
+        }
     }
 }
 
@@ -11000,9 +11079,10 @@ fn next_launch_takes_away_as(app: &mut Cagents, pane: &Pane, from_view: bool, fe
         !next.workspace.shown().any(|card| card == pane.id),
         "from_view={from_view}: it is never in sight"
     );
+    answer_earlier_stop(&mut next, pane.id, RunsAgain::No);
     assert!(
-        next.background_close_for_test(pane.id).is_none(),
-        "from_view={from_view}: nothing is asked again of what stopped"
+        !next.workspace.shown().any(|card| card == pane.id),
+        "from_view={from_view}: nor once it is known not to run"
     );
     if from_view && !fenced {
         // Only an admitted pane's removal reaches its view: until then it
@@ -11363,6 +11443,7 @@ fn a_kept_closed_pane_awaiting_admission_gives_up_what_it_had_not_sent() {
     next.workspace = Cagents::rebuild_workspace(&next.durable);
     next.await_shared_chat_admission(pane.id, session.clone());
     drop(next.resume_stopping_chats());
+    answer_earlier_stop(&mut next, pane.id, RunsAgain::No);
     assert!(next.closes_out_of_sight(pane.id), "it waits out of sight");
     assert_eq!(next.draft_to_keep(pane.id, None).text, "still writing");
     let entry = crate::persistence::SavedConversation {
@@ -13871,6 +13952,7 @@ fn a_restored_chat_held_behind_a_stop_is_released_once_it_stops() {
             stopped: false,
             device: None,
             kept_running: false,
+            told_unread: false,
         });
     assert!(app.awaits_stop(card, &source));
     drop(app.release_held_terminals());
@@ -13912,6 +13994,7 @@ fn a_restored_chat_held_behind_a_refused_stop_goes_back_to_what_runs() {
             stopped: false,
             device: None,
             kept_running: false,
+            told_unread: false,
         });
     drop(app.resume_stopping_chats());
     let target = app
@@ -13967,6 +14050,7 @@ fn save_refused_stop(app: &mut Cagents, source: &crate::chat::Session) {
             stopped: false,
             device: None,
             kept_running: false,
+            told_unread: false,
         });
 }
 
@@ -14062,6 +14146,7 @@ fn a_refused_stop_waits_for_another_stop_still_in_flight() {
             stopped: false,
             device: None,
             kept_running: false,
+            told_unread: false,
         });
     drop(app.release_held_terminals());
     assert!(app.chat_awaiting_admission(card));

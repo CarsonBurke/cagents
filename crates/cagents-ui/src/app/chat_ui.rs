@@ -149,6 +149,8 @@ mod asked_steps;
 mod attachment_inserts;
 mod auth_recovery;
 mod background_close;
+#[cfg(test)]
+pub(in crate::app) use background_close::RunsAgain;
 pub(in crate::app) use background_close::shares_conversation;
 mod agents;
 #[cfg(test)]

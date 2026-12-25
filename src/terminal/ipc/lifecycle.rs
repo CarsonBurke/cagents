@@ -74,7 +74,12 @@ pub enum ChatCloseOutcome {
 
 impl ChatCloseOutcome {
     /// The daemon went away before it recorded the outcome.
-    pub const INTERRUPTED: &str = "The daemon stopped before it recorded whether this chat closed.";
+    pub const INTERRUPTED: &str =
+        "The background service stopped before it recorded whether this chat closed.";
+    /// [`Self::INTERRUPTED`] as older services say it and older
+    /// windows saved it.
+    const INTERRUPTED_BEFORE: &str =
+        "The daemon stopped before it recorded whether this chat closed.";
     /// The record is there and can't be made out.
     pub const UNREADABLE: &str =
         "The record of this stop is damaged, so Cagents can't tell whether the chat stopped.";
@@ -82,7 +87,16 @@ impl ChatCloseOutcome {
     /// Whether `reason`, why a close didn't finish well, is that nobody knows
     /// how it ended, rather than that the chat wasn't stopped.
     pub fn is_unknown(reason: &str) -> bool {
-        [Self::INTERRUPTED, Self::UNREADABLE].contains(&reason)
+        [Self::INTERRUPTED, Self::UNREADABLE].contains(&Self::in_current_words(reason))
+    }
+
+    /// `reason` as this version words it, whichever version gave it.
+    pub fn in_current_words(reason: &str) -> &str {
+        if reason == Self::INTERRUPTED_BEFORE {
+            Self::INTERRUPTED
+        } else {
+            reason
+        }
     }
 }
 
