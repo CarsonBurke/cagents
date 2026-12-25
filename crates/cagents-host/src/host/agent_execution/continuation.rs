@@ -69,6 +69,7 @@ mod automation;
 mod waits;
 pub(in crate::host) use automation::{Routed, route};
 use waits::{After, Begin, Followed};
+pub(super) use waits::{chats_out_of_usage, out_of_usage};
 pub(in crate::host) use waits::{choosing_mode, plan, settings_chosen, waits_for_usage_until};
 
 /// How old a stop may be and still be carried on where nobody was told that

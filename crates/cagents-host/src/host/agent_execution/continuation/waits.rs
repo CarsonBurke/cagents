@@ -1055,7 +1055,11 @@ fn hosted(
 
 /// Every process the conversation has had, the latest first.
 fn sessions(host: &SharedHost, wait: &LimitWait) -> Result<Vec<TerminalId>, String> {
-    let mut sessions = with_registry(host, |registry| registry.lineage_succession(wait.lineage))?;
+    with_registry(host, |registry| sessions_in(registry, wait))
+}
+
+fn sessions_in(registry: &Registry, wait: &LimitWait) -> Result<Vec<TerminalId>, String> {
+    let mut sessions = registry.lineage_succession(wait.lineage)?;
     for id in [wait.session.id, wait.lineage.0] {
         if !sessions.contains(&id) {
             sessions.push(id);
@@ -1251,6 +1255,76 @@ pub(in crate::host) fn waits_for_usage_until(
         None
     })?;
     goes_on_with_usage(&wait, now).then(|| overdue_after(&wait).unwrap_or(u64::MAX))
+}
+
+/// What a listing says of a conversation that is out of usage until it goes on
+/// by itself. Its process may be one opened since, which reports no limit.
+#[derive(Clone, Copy)]
+pub(in crate::host::agent_execution) struct OutOfUsage {
+    /// When the limit stopped it.
+    pub(in crate::host::agent_execution) stopped_ms: u64,
+    /// When it can go on, where that is known.
+    pub(in crate::host::agent_execution) until_ms: Option<u64>,
+}
+
+impl OutOfUsage {
+    /// None for one that is about to go on, or that only waits for its turn
+    /// under an account it moved to, which has usage.
+    fn of(wait: &LimitWait, now: u64) -> Option<Self> {
+        let waits_for = wait.waits_for.as_ref()?;
+        // Usage that was back when it was last looked at; see
+        // [`Attempt::give_way`].
+        let has_usage = waits_for
+            .until_ms
+            .is_some_and(|until| until <= waits_for.seen_ms);
+        (goes_on_with_usage(wait, now) && !has_usage).then_some(Self {
+            stopped_ms: wait.stopped_ms,
+            until_ms: waits_for.until_ms,
+        })
+    }
+
+    /// Whether that still stops the conversation in the process `handle` runs.
+    /// Once it took another turn it went on, which the courier has yet to see.
+    pub(in crate::host::agent_execution) fn stops(&self, handle: &runtime::Handle) -> bool {
+        !handle.turn_accepted()
+            && handle
+                .finished_at()
+                .is_none_or(|finished| finished <= self.stopped_ms)
+    }
+}
+
+/// Every conversation that is out of usage and goes on by itself.
+pub(in crate::host::agent_execution) fn out_of_usage(
+    registry: &Registry,
+    now: u64,
+) -> Result<BTreeMap<Lineage, OutOfUsage>, String> {
+    Ok(registry
+        .limit_waits()?
+        .iter()
+        .filter_map(|wait| Some((wait.lineage, OutOfUsage::of(wait, now)?)))
+        .collect())
+}
+
+/// Those of [`out_of_usage`] by every process each has had. Reads no more than
+/// the waits where nothing waits.
+pub(in crate::host::agent_execution) fn chats_out_of_usage(
+    host: &SharedHost,
+    now: u64,
+) -> BTreeMap<TerminalId, OutOfUsage> {
+    with_registry(host, |registry| {
+        let mut chats = BTreeMap::new();
+        for wait in registry.limit_waits()? {
+            if let Some(out) = OutOfUsage::of(&wait, now) {
+                let sessions = sessions_in(registry, &wait)?;
+                chats.extend(sessions.into_iter().map(|chat| (chat, out)));
+            }
+        }
+        Ok(chats)
+    })
+    .unwrap_or_else(|error| {
+        tracing::warn!(%error, "cannot read which conversations wait for usage");
+        BTreeMap::new()
+    })
 }
 
 /// The person interrupted `chat`, so it doesn't go on by itself. An agent's
@@ -1546,9 +1620,8 @@ fn views(host: &SharedHost, chats: &[TerminalId]) -> Result<LimitWaitsReply, Str
         views.push(LimitWaitView {
             chat,
             state: match wait.phase {
-                _ if going => LimitWaitState::Waiting,
-                WaitPhase::Waiting if overdue(&wait, now) => LimitWaitState::Overdue,
-                WaitPhase::Waiting => LimitWaitState::Waiting,
+                _ if going || goes_on_with_usage(&wait, now) => LimitWaitState::Waiting,
+                WaitPhase::Waiting => LimitWaitState::Overdue,
                 WaitPhase::Asking => LimitWaitState::Unsure,
                 WaitPhase::Ended => LimitWaitState::Ended,
             },
