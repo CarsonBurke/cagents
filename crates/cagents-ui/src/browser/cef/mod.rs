@@ -25,6 +25,8 @@ mod popup;
 mod surface;
 
 pub use popup::PageWindow;
+#[cfg(test)]
+pub(crate) use tests::HostedPage;
 
 use std::{
     collections::{HashMap, HashSet},
@@ -108,6 +110,10 @@ impl Import {
 /// act on what the window told it: a sign-in's page trades that for a session,
 /// which would be lost with it.
 const PARTED_GRACE: Duration = Duration::from_secs(30);
+
+/// How many pages stay open off screen only because the person typed in them.
+/// Each holds a renderer's memory, beyond the panes the window keeps live.
+const MAX_TYPED_PAGES: usize = 4;
 
 /// Why a download under way stopped with its page's browser: the window or
 /// pane closed it, the page closed itself, the page stopped, or the host did.
@@ -346,9 +352,15 @@ struct Card {
     /// off screen, so the agent's page runs on, and opens no input method,
     /// dialog or prompt.
     driven: bool,
-    /// The window let it hibernate while it was driven; it does once the
-    /// agent lets go.
+    /// The window let it hibernate while something held it open; it does
+    /// once nothing does.
     hibernation_deferred: bool,
+    /// Its page has a text field focused, so keys edit that rather than
+    /// scroll the page or press its shortcuts.
+    field_focused: bool,
+    /// When the person last typed or pasted into the document it shows, which
+    /// would lose that if it hibernated.
+    typed: Option<Instant>,
     /// The pane the host has a browser for, if any. Each browser the card
     /// opens gets a new one, so events for one it closed are ignored.
     pane: Option<PaneId>,
@@ -460,6 +472,15 @@ impl Card {
         let ended = update.is_edge();
         self.pdf_fetch_update(job, update);
         ended && self.pdf_fetch.is_none()
+    }
+
+    /// Says it has a browser, which ends the window's wait for one.
+    fn ready(&self) {
+        self.events.semantic(BrowserEvent::Ready {
+            backend: BackendSelection {
+                selected: BrowserBackend::CefHost,
+            },
+        });
     }
 
     fn lifecycle_changed(&self) {
@@ -694,6 +715,8 @@ impl Client {
             connected: false,
             driven,
             hibernation_deferred: false,
+            field_focused: false,
+            typed: None,
             pdf_fetch: None,
             pane: None,
             opener: None,
@@ -858,15 +881,13 @@ impl Client {
         let card = &mut self.cards[index];
         card.pane = Some(pane);
         card.closed_by_page = false;
+        card.field_focused = false;
+        card.typed = None;
         // Requests from a browser the card had before can't be answered.
         card.requests.clear();
         card.surface = Some(surface);
         let _ = card.lifecycle.resources_created(card.visible);
-        card.events.semantic(BrowserEvent::Ready {
-            backend: BackendSelection {
-                selected: BrowserBackend::CefHost,
-            },
-        });
+        card.ready();
         card.lifecycle_changed();
         let change = card.loading.opened(card.visible);
         card.emit_loading(change);
@@ -1521,26 +1542,29 @@ impl Client {
         self.hibernate_when_idle(index);
     }
 
+    /// Whether something under way in card `index`'s page would end if it
+    /// hibernated.
+    fn is_busy(&self, index: usize) -> bool {
+        self.cards[index].driven
+            || self.cards[index].pdf_fetch.is_some()
+            || self.card_has_downloads(index)
+            || self.card_has_pending_retries(index)
+            || self.has_window_open(index)
+    }
+
     /// Hibernates card `index` once nothing holds it open, if the window let
     /// it hibernate meanwhile.
     fn hibernate_when_idle(&mut self, index: usize) {
-        if !self.card_has_downloads(index)
-            && !self.card_has_pending_retries(index)
-            && !self.has_window_open(index)
-        {
+        if !self.is_busy(index) {
             let card = &mut self.cards[index];
-            if card.pdf_fetch.is_none()
-                && !card.driven
-                && !card.visible
-                && std::mem::take(&mut card.hibernation_deferred)
-            {
+            if !card.visible && std::mem::take(&mut card.hibernation_deferred) {
                 self.hibernate(index);
             }
         }
     }
 
-    /// Hibernates the cards whose hibernation waited for a window that has
-    /// closed, once their time after it is over.
+    /// Hibernates the cards that waited for a window that has closed, once
+    /// their time after it is over, or for typed text whose page has gone.
     fn hibernate_deferred(&mut self, now: Instant) {
         for index in 0..self.cards.len() {
             self.cards[index]
@@ -1579,12 +1603,15 @@ impl Client {
             },
             None => (None, Vec::new()),
         };
+        if card.field_focused && text.is_some() {
+            card.typed = Some(Instant::now());
+        }
         host.send_with(Request::Paste { pane, id, text }, fds);
     }
 
     /// Sends one input event to the pane's browser. A hidden pane takes none.
     fn input(&mut self, index: usize, event: super::BrowserInput) {
-        let card = &self.cards[index];
+        let card = &mut self.cards[index];
         if !card.visible {
             return;
         }
@@ -1594,6 +1621,9 @@ impl Client {
         let Some(request) = input::request(pane, event) else {
             return;
         };
+        if card.field_focused && input::edits_field(&request) {
+            card.typed = Some(Instant::now());
+        }
         // Many files' paths may be too long for one message.
         if let Request::DropFiles { pane, x, y, paths } = request {
             match attach(paths) {
@@ -1645,11 +1675,10 @@ impl Client {
             }
             let visible = card.residency && card.presentation;
             if visible != card.visible {
+                // A hibernation that waits still does: only the window's
+                // `Restore` ends that, and it sends none for a pane the
+                // camera merely crosses.
                 card.visible = visible;
-                if visible {
-                    // Hidden again, it waits its whole time out again.
-                    card.hibernation_deferred = false;
-                }
                 if card.pane.is_some() {
                     let released = card
                         .surface
@@ -1717,21 +1746,48 @@ impl Client {
         }
     }
 
-    /// Closes the card's browser while keeping where it was, to reopen. One
-    /// an agent drives stays open until the agent lets go.
+    /// Closes the card's browser while keeping where it was, to reopen. A
+    /// busy one stays open until it no longer is, and one the person typed in
+    /// until its page goes, within [`MAX_TYPED_PAGES`].
     fn hibernate(&mut self, index: usize) {
         if self.cards[index].pane.is_none() {
             return;
         }
-        if self.cards[index].driven
-            || self.card_has_downloads(index)
-            || self.card_has_pending_retries(index)
-            || self.cards[index].pdf_fetch.is_some()
-            || self.has_window_open(index)
-        {
+        if self.is_busy(index) {
             self.cards[index].hibernation_deferred = true;
-            return;
+        } else if self.cards[index].typed.is_some() {
+            self.cards[index].hibernation_deferred = true;
+            self.limit_typed_pages();
+        } else {
+            self.close_to_reopen(index);
         }
+    }
+
+    /// Hibernates the pages typed in longest ago, of those that stay open for
+    /// that alone, once there are more than [`MAX_TYPED_PAGES`].
+    fn limit_typed_pages(&mut self) {
+        let mut kept: Vec<(Instant, usize)> = self
+            .cards
+            .iter()
+            .enumerate()
+            .filter(|(index, card)| {
+                card.hibernation_deferred
+                    && !card.visible
+                    && card.pane.is_some()
+                    && !self.is_busy(*index)
+            })
+            .filter_map(|(index, card)| card.typed.map(|typed| (typed, index)))
+            .collect();
+        kept.sort_unstable();
+        let excess = kept.len().saturating_sub(MAX_TYPED_PAGES);
+        for (_, index) in kept.into_iter().take(excess) {
+            self.cards[index].hibernation_deferred = false;
+            self.close_to_reopen(index);
+        }
+    }
+
+    /// Closes card `index`'s browser, which opens again when it is shown.
+    fn close_to_reopen(&mut self, index: usize) {
         if self.cards[index].lifecycle.begin_hibernation().is_ok() {
             self.cards[index].lifecycle_changed();
         }
@@ -1744,7 +1800,13 @@ impl Client {
     fn restore(&mut self, index: usize) {
         let card = &mut self.cards[index];
         card.hibernation_deferred = false;
-        if card.pane.is_some() || !card.wants_browser() {
+        if card.pane.is_some() {
+            // It never hibernated, but the window waits as if it had, and
+            // wouldn't let it hibernate again.
+            card.ready();
+            return;
+        }
+        if !card.wants_browser() {
             return;
         }
         if card.lifecycle.state() == BrowserLifecycle::Hibernated {
@@ -2216,16 +2278,12 @@ impl Client {
                 }
                 None => released.push((pool, buffer)),
             },
-            // A page's address the host had to cut short isn't one to show,
-            // save or reopen; the pane keeps the last whole one.
-            Event::Address { url, .. } if wire::clipped(&url, wire::MAX_URL) => {
-                tracing::debug!(bytes = url.len(), "ignored a clipped page address");
-            }
+            // The page is there now, so its address always replaces the last.
             Event::Address { url, .. } => {
-                if let Ok(url) = Url::parse(&url) {
-                    card.history.address(&mut card.restore, url.clone());
-                    card.events.semantic(BrowserEvent::UrlChanged(url));
-                }
+                let url = navigation::reported(&url, card.history.held(&card.restore))
+                    .unwrap_or_else(navigation::unavailable);
+                card.history.address(&mut card.restore, url.clone());
+                card.events.semantic(BrowserEvent::UrlChanged(url));
             }
             Event::Title { title, .. } => {
                 card.events.semantic(BrowserEvent::TitleChanged(title));
@@ -2243,6 +2301,7 @@ impl Client {
                     wire::Arrival::History => DocumentArrival::History,
                     wire::Arrival::Other => DocumentArrival::Other,
                 };
+                card.typed = None;
                 card.with_history(|history, restore| history.document_started(restore));
                 card.events.semantic(BrowserEvent::DocumentStarted(arrival));
             }
@@ -2270,10 +2329,12 @@ impl Client {
             }
             // The agent's focus opens no input method on the person's
             // desktop.
-            Event::TextInput { .. } if card.driven => {
+            Event::TextInput { caret, .. } if card.driven => {
+                card.field_focused = caret.is_some();
                 card.events.semantic(BrowserEvent::InputMethod(None));
             }
             Event::TextInput { caret, secure, .. } => {
+                card.field_focused = caret.is_some();
                 card.events
                     .semantic(BrowserEvent::InputMethod(caret.map(|caret| {
                         InputMethodState {
@@ -2391,7 +2452,7 @@ impl Client {
                 opened,
                 ..
             } => {
-                let url = url.and_then(|url| Url::parse(&url).ok());
+                let url = url.and_then(|url| navigation::reported(&url, None));
                 let window = opened.and_then(|opened| self.windows.handle(opened.pane));
                 card.events
                     .semantic(BrowserEvent::Delegate(DelegateRequest::NewWindow {
@@ -2677,7 +2738,11 @@ impl Client {
             && let Err(error) = host.flush()
         {
             tracing::warn!(%error, "could not send to the browser host");
-            self.host_gone(HOST_GONE.to_owned());
+            // One that couldn't start says why before it exits.
+            self.read_host();
+            if self.host.is_some() {
+                self.host_gone(HOST_GONE.to_owned());
+            }
         }
     }
 
@@ -2935,7 +3000,10 @@ mod tests {
         assert_eq!(super::menu_point(&placement, 300, 150), (600.0, 210.0));
     }
 
+    use cosmic::iced::keyboard::key::{Code, Physical};
+
     use super::*;
+    use crate::browser::{BrowserInput, BrowserKeyLocation, BrowserModifiers, ButtonState};
 
     #[test]
     fn only_the_web_pdf_an_agent_s_pane_shows_is_shown_for_it() {
@@ -3202,6 +3270,8 @@ mod tests {
             connected: false,
             driven: false,
             hibernation_deferred: false,
+            field_focused: false,
+            typed: None,
             pane: Some(pane),
             opener: None,
             parted: None,
@@ -3251,6 +3321,239 @@ mod tests {
             pending_retries: Vec::new(),
         };
         (client, teardown_rx)
+    }
+
+    /// A pane on a page, served as the window's panes are, whose host says
+    /// what a test gives it.
+    pub(crate) struct HostedPage {
+        client: Client,
+        _teardown: Receiver<()>,
+    }
+
+    impl HostedPage {
+        pub(crate) const PANE: PaneId = PaneId(1);
+
+        /// A pane that reopens on `url`.
+        pub(crate) fn open(url: &str) -> Self {
+            let (mut client, teardown) = test_client_with_card(Self::PANE, true);
+            let card = &mut client.cards[0];
+            card.restore.url = Url::parse(url).unwrap();
+            card.restore.history = vec![card.restore.url.clone()];
+            card.history.open(&mut card.restore);
+            Self {
+                client,
+                _teardown: teardown,
+            }
+        }
+
+        /// What the window is told once the host sends `event`, cut to fit
+        /// one message as the host cuts it.
+        pub(crate) fn host_sends(&mut self, event: Event) -> Vec<BrowserEvent> {
+            self.client.host_event(event.bounded(), Vec::new());
+            let events = &self.client.cards[0].events;
+            std::iter::from_fn(|| events.try_recv().ok()).collect()
+        }
+
+        pub(crate) fn address(url: &str) -> Event {
+            Event::Address {
+                pane: Self::PANE,
+                url: url.to_owned(),
+            }
+        }
+
+        pub(crate) fn document() -> Event {
+            Event::Document {
+                pane: Self::PANE,
+                arrival: wire::Arrival::Other,
+            }
+        }
+
+        pub(crate) fn history(urls: &[&str], current: usize) -> Event {
+            Event::History {
+                pane: Self::PANE,
+                entries: urls.iter().map(|url| (*url).to_owned()).collect(),
+                current,
+                first: 0,
+            }
+        }
+
+        /// The address the pane shows and reopens on, which its history
+        /// agrees with.
+        fn shown(&self) -> &str {
+            let restore = &self.client.cards[0].restore;
+            assert_eq!(restore.history[restore.history_index], restore.url);
+            restore.url.as_str()
+        }
+    }
+
+    const FIRST: &str = "https://example.test/";
+
+    /// `start`, made longer than the host passes whole.
+    fn long(start: &str) -> String {
+        format!("{start}{}", "a".repeat(wire::MAX_URL))
+    }
+
+    /// The last address the window is told among `events`.
+    fn told(events: &[BrowserEvent]) -> Option<&str> {
+        events.iter().rev().find_map(|event| match event {
+            BrowserEvent::UrlChanged(url) => Some(url.as_str()),
+            _ => None,
+        })
+    }
+
+    /// A pane on [`FIRST`] whose page is followed by the one at `url`: the
+    /// pane once the host said so, whichever of the page's address and its
+    /// history it said first.
+    fn followed(url: &str) -> [HostedPage; 2] {
+        let address = || HostedPage::address(url);
+        let history = || HostedPage::history(&[FIRST, url], 1);
+        [
+            [address(), HostedPage::document(), history()],
+            [HostedPage::document(), history(), address()],
+        ]
+        .map(|events| {
+            let mut page = HostedPage::open(FIRST);
+            page.host_sends(HostedPage::address(FIRST));
+            page.host_sends(HostedPage::history(&[FIRST], 0));
+            let mut last = None;
+            for event in events {
+                if let Some(url) = told(&page.host_sends(event)) {
+                    last = Some(url.to_owned());
+                }
+            }
+            assert_eq!(
+                last.as_deref(),
+                Some(page.client.cards[0].restore.url.as_str())
+            );
+            // Once more when it has loaded.
+            page.host_sends(history());
+            page
+        })
+    }
+
+    #[test]
+    fn a_page_with_a_very_long_address_shows_its_site() {
+        for (start, site) in [
+            ("https://other.example/?q=", "https://other.example/"),
+            ("http://other.example:8080/#", "http://other.example:8080/"),
+            ("https://name:pass@other.example/", "https://other.example/"),
+        ] {
+            for page in followed(&long(start)) {
+                assert_eq!(page.shown(), site, "{start}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_page_whose_site_cannot_be_told_shows_none() {
+        for url in [
+            // Its host is past what the host process passes.
+            format!("{}@other.example/", long("https://name:")),
+            long("data:text/html,"),
+            // Not an address the window can read.
+            "https://exa mple/".to_owned(),
+        ] {
+            for page in followed(&url) {
+                assert_eq!(page.shown(), "about:blank", "{url:.40}");
+            }
+        }
+        // One that starts as the pane's own does, but not as far as the host.
+        let name = long("https://name:");
+        let mut page = HostedPage::open(&format!("{name}@example.test/"));
+        page.host_sends(HostedPage::address(&format!("{name}@other.example/")));
+        assert_eq!(page.client.cards[0].restore.url.as_str(), "about:blank");
+    }
+
+    #[test]
+    fn a_long_address_the_pane_opened_stays_whole_and_returns_whole() {
+        for opened in [long("https://example.test/?q="), long("data:text/html,")] {
+            let mut page = HostedPage::open(&opened);
+            page.host_sends(HostedPage::address(&opened));
+            page.host_sends(HostedPage::document());
+            page.host_sends(HostedPage::history(&[&opened], 0));
+            assert_eq!(page.shown(), opened);
+
+            let next = "https://other.example/";
+            page.host_sends(HostedPage::address(next));
+            page.host_sends(HostedPage::history(&[&opened, next], 1));
+            assert_eq!(page.shown(), next);
+            // The page's own script goes back.
+            page.host_sends(HostedPage::address(&opened));
+            page.host_sends(HostedPage::history(&[&opened, next], 0));
+            assert_eq!(page.shown(), opened);
+        }
+    }
+
+    #[test]
+    fn a_long_typed_address_stays_whole_when_the_page_left_renames_itself() {
+        let typed = long("https://other.example/?q=");
+        let renamed = "https://example.test/#renamed";
+        let address = || HostedPage::address(&typed);
+        let history = || HostedPage::history(&[renamed, &typed], 1);
+        for events in [
+            [address(), HostedPage::document(), history()],
+            [HostedPage::document(), history(), address()],
+        ] {
+            let mut page = HostedPage::open(FIRST);
+            page.host_sends(HostedPage::address(FIRST));
+            page.host_sends(HostedPage::history(&[FIRST], 0));
+            let card = &mut page.client.cards[0];
+            let load = Url::parse(&typed).unwrap();
+            assert!(card.history.navigate(&mut card.restore, load));
+            // The page still shown takes another address before the load ends.
+            page.host_sends(HostedPage::address(renamed));
+            page.host_sends(HostedPage::history(&[renamed], 0));
+            for event in events {
+                page.host_sends(event);
+            }
+            page.host_sends(history());
+            assert_eq!(page.shown(), typed);
+        }
+    }
+
+    #[test]
+    fn a_window_opened_at_a_very_long_address_is_asked_for_at_its_site() {
+        for (url, asked) in [
+            (
+                long("https://other.example/?q="),
+                Some("https://other.example/"),
+            ),
+            (long("https://name:"), None),
+        ] {
+            let mut page = HostedPage::open(FIRST);
+            let events = page.host_sends(Event::Popup {
+                pane: HostedPage::PANE,
+                url: Some(url),
+                background: false,
+                opened: None,
+            });
+            let [BrowserEvent::Delegate(DelegateRequest::NewWindow { url, .. })] = &events[..]
+            else {
+                panic!("expected one window, got {} events", events.len());
+            };
+            assert_eq!(url.as_ref().map(Url::as_str), asked);
+        }
+    }
+
+    #[test]
+    fn a_web_page_with_a_very_long_address_offers_no_file_from_its_menu() {
+        let mut page = HostedPage::open("file:///home/page.html");
+        page.host_sends(HostedPage::address(&long("https://other.example/?q=")));
+        let events = page.host_sends(Event::ContextMenu {
+            pane: HostedPage::PANE,
+            id: 1,
+            x: 0,
+            y: 0,
+            link: Some("file:///home/other.html".into()),
+            image: None,
+            selection: false,
+            editable: false,
+            edit: wire::EditFlags::default(),
+        });
+        let [BrowserEvent::ContextMenu(menu)] = &events[..] else {
+            panic!("expected one menu, got {} events", events.len());
+        };
+        assert_eq!(menu.link, None);
     }
 
     #[test]
@@ -3569,6 +3872,47 @@ mod tests {
         assert!(client.pending_retries.is_empty());
     }
 
+    #[test]
+    fn a_host_that_closed_before_a_request_still_says_why_it_did_not_start() {
+        let (mut client, _teardown) = test_client_with_card(PaneId(1), true);
+        let (mut host, peer) = host::Host::fixture();
+        host.ready = false;
+        host.send(Request::Ping { serial: 1 });
+        client.host = Some(host);
+        client.flush();
+        peer.send(
+            &Event::Failed {
+                pane: None,
+                message: "the profile is in use".into(),
+            },
+            &[],
+        )
+        .unwrap();
+        // Closed for good, also while a program another test starts still has a
+        // copy of it.
+        peer.shutdown().unwrap();
+        drop(peer);
+
+        client
+            .host
+            .as_mut()
+            .unwrap()
+            .send(Request::Ping { serial: 2 });
+        client.flush();
+        assert!(client.host.is_none());
+        let reason =
+            std::iter::from_fn(|| client.cards[0].events.try_recv().ok()).find_map(|event| {
+                match event {
+                    BrowserEvent::Crashed { reason, .. } => Some(reason),
+                    _ => None,
+                }
+            });
+        assert_eq!(
+            reason.as_deref(),
+            Some("The browser couldn't start: the profile is in use")
+        );
+    }
+
     /// A page and the window it opened, both off screen, and what the host is
     /// asked.
     fn page_with_window() -> (
@@ -3606,6 +3950,177 @@ mod tests {
         assert_eq!(client.cards[0].pane, Some(page));
         client.hibernate_deferred(closed + PARTED_GRACE);
         assert_eq!(client.cards[0].pane, None);
+    }
+
+    fn key(key: &str) -> Command {
+        Command::Input(BrowserInput::Key {
+            state: ButtonState::Pressed,
+            key: key.into(),
+            physical_key: Physical::Code(Code::KeyA),
+            location: BrowserKeyLocation::Standard,
+            modifiers: BrowserModifiers::default(),
+            repeat: false,
+            composing: false,
+        })
+    }
+
+    fn focus_field(client: &mut Client, pane: PaneId) {
+        client.host_event(
+            Event::TextInput {
+                pane,
+                caret: Some(wire::Rect {
+                    x: 1,
+                    y: 1,
+                    width: 1,
+                    height: 16,
+                }),
+                secure: false,
+            },
+            Vec::new(),
+        );
+    }
+
+    fn hide_and_hibernate(client: &mut Client, index: usize) {
+        client.cards[index].visible = false;
+        client.command(index, Command::Hibernate);
+        client.hibernate_deferred(Instant::now());
+    }
+
+    /// A pane on screen whose page has a text field focused.
+    fn page_with_field() -> (Client, cagents_browser::transport::Channel, Receiver<()>) {
+        let pane = PaneId(1);
+        let (mut client, teardown) = test_client_with_card(pane, true);
+        let (host, peer) = host::Host::fixture();
+        client.host = Some(host);
+        focus_field(&mut client, pane);
+        (client, peer, teardown)
+    }
+
+    #[test]
+    fn a_page_typed_in_stays_open_until_another_document_replaces_it() {
+        let (mut client, _peer, _teardown) = page_with_field();
+        let pane = PaneId(1);
+        client.command(0, key("a"));
+        hide_and_hibernate(&mut client, 0);
+        assert_eq!(client.cards[0].pane, Some(pane));
+
+        // An anchor, or a route of the page's own script.
+        client.host_event(
+            Event::Address {
+                pane,
+                url: "https://example.test/#reply".into(),
+            },
+            Vec::new(),
+        );
+        client.hibernate_deferred(Instant::now());
+        assert_eq!(client.cards[0].pane, Some(pane));
+
+        client.host_event(
+            Event::Document {
+                pane,
+                arrival: wire::Arrival::Other,
+            },
+            Vec::new(),
+        );
+        client.hibernate_deferred(Instant::now());
+        assert_eq!(client.cards[0].pane, None);
+    }
+
+    #[test]
+    fn a_page_pasted_into_stays_open() {
+        let (mut client, _peer, _teardown) = page_with_field();
+        let pane = PaneId(1);
+        client.host_event(
+            Event::ClipboardRead {
+                pane,
+                id: 5,
+                primary: false,
+            },
+            Vec::new(),
+        );
+        let id = *client.cards[0].requests.keys().next().unwrap();
+        client.command(
+            0,
+            Command::ClipboardText {
+                id,
+                result: Ok("a long comment".into()),
+            },
+        );
+        hide_and_hibernate(&mut client, 0);
+        assert_eq!(client.cards[0].pane, Some(pane));
+    }
+
+    #[test]
+    fn a_page_whose_keys_went_to_no_field_hibernates() {
+        let (mut client, _peer, _teardown) = page_with_field();
+        client.host_event(
+            Event::TextInput {
+                pane: PaneId(1),
+                caret: None,
+                secure: false,
+            },
+            Vec::new(),
+        );
+        client.command(0, key("j"));
+        hide_and_hibernate(&mut client, 0);
+        assert_eq!(client.cards[0].pane, None);
+    }
+
+    #[test]
+    fn only_so_many_typed_pages_stay_open_and_the_latest_do() {
+        let (mut client, _peer, _teardown) = page_with_field();
+        let mut teardowns = Vec::new();
+        for id in 2..=MAX_TYPED_PAGES as u64 + 1 {
+            let (card, teardown) = test_card(PaneId(id));
+            client.cards.push(card);
+            teardowns.push(teardown);
+        }
+        // The first pane is the one typed in last.
+        let start = Instant::now();
+        for (index, card) in client.cards.iter_mut().enumerate() {
+            let after = if index == 0 { 60 } else { index as u64 };
+            card.typed = Some(start + Duration::from_secs(after));
+        }
+        for index in 0..client.cards.len() {
+            hide_and_hibernate(&mut client, index);
+        }
+        let closed: Vec<usize> = (0..client.cards.len())
+            .filter(|&index| client.cards[index].pane.is_none())
+            .collect();
+        assert_eq!(closed, [1]);
+    }
+
+    #[test]
+    fn a_kept_page_the_camera_crosses_still_counts() {
+        let (mut client, _peer, _teardown) = page_with_field();
+        client.command(0, key("a"));
+        hide_and_hibernate(&mut client, 0);
+        for presented in [true, false] {
+            client.apply_coalesced(
+                0,
+                CoalescedCommands {
+                    residency: Some(true),
+                    presented: Some(presented),
+                    ..CoalescedCommands::default()
+                },
+            );
+        }
+        assert!(client.cards[0].hibernation_deferred);
+        assert_eq!(client.cards[0].pane, Some(PaneId(1)));
+    }
+
+    #[test]
+    fn a_page_that_stayed_open_ends_the_windows_wait_when_it_is_shown_again() {
+        let (mut client, _peer, _teardown) = page_with_field();
+        client.command(0, key("a"));
+        hide_and_hibernate(&mut client, 0);
+        while client.cards[0].events.try_recv().is_ok() {}
+        client.command(0, Command::Restore);
+        assert!(matches!(
+            client.cards[0].events.try_recv(),
+            Ok(BrowserEvent::Ready { .. })
+        ));
+        assert!(!client.cards[0].hibernation_deferred);
     }
 
     #[test]

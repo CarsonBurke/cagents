@@ -13,6 +13,7 @@
 
 use super::*;
 use crate::browser::{ContextMenu, ContextMenuCommand};
+use crate::interaction::{Ends, ListStep};
 use cosmic::cctk::sctk::reexports::protocols::xdg::shell::client::xdg_positioner::{
     Anchor, Gravity,
 };
@@ -140,23 +141,17 @@ fn openable(url: Option<&Url>) -> Option<&Url> {
     url.filter(|url| matches!(url.scheme(), "http" | "https" | "file"))
 }
 
-/// The row the keyboard moves to from `from` by `step` rows, skipping
-/// dividers and rows that can't be chosen, wrapping at either end; the
-/// first or last such row when nothing is highlighted yet.
-pub(super) fn step(rows: &[Row], from: Option<usize>, step: isize) -> Option<usize> {
-    let choosable: Vec<usize> = rows
-        .iter()
-        .enumerate()
-        .filter_map(|(index, row)| matches!(row, Row::Entry(_, true)).then_some(index))
-        .collect();
-    let last = choosable.len().checked_sub(1)?;
-    let at = from.and_then(|from| choosable.iter().position(|index| *index == from));
-    let next = match at {
-        None if step < 0 => last,
-        None => 0,
-        Some(at) => (at as isize + step).rem_euclid(choosable.len() as isize) as usize,
-    };
-    Some(choosable[next])
+/// The row the keyboard moves to from `from` by `step`, skipping dividers and
+/// rows that can't be chosen, an arrow wrapping at either end. The menu shows
+/// whole, so a page goes to an end of it.
+pub(super) fn step(rows: &[Row], from: Option<usize>, step: ListStep) -> Option<usize> {
+    step.target(
+        from,
+        rows.len(),
+        Ends::Wrap,
+        |index| matches!(rows[index], Row::Entry(_, true)),
+        |_, _| true,
+    )
 }
 
 /// Where a menu opened at `at`, in the window's surface pixels, goes: below
@@ -480,23 +475,19 @@ impl Cagents {
         }
     }
 
-    /// Steers the open menu with a key press `event`: the arrows, Home and
-    /// End move the highlight, Enter or Space chooses it, and Escape closes
-    /// the menu. Every other press does nothing while it is open, as in a
-    /// native menu. `None` when no menu is open, and for anything but a
-    /// press: a key let go of, such as a modifier held as the menu opened,
-    /// is let go of for the window as ever.
+    /// Steers the open menu with a key press `event`: the arrows, Home,
+    /// End and the page keys move the highlight, Enter or Space chooses it,
+    /// and Escape closes the menu. Every other press does nothing while it is
+    /// open, as in a native menu. `None` when no menu is open, and for anything
+    /// but a press: a key let go of, such as a modifier held as the menu
+    /// opened, is let go of for the window as ever.
     pub(super) fn browser_menu_key(&mut self, event: &keyboard::Event) -> Option<Task<Message>> {
         use keyboard::key::Named;
         let open = self.browser_menu.open.as_mut()?;
         let keyboard::Event::KeyPressed { key, .. } = event else {
             return None;
         };
-        let moved = match key {
-            keyboard::Key::Named(Named::ArrowDown) => step(&open.rows, open.highlight, 1),
-            keyboard::Key::Named(Named::ArrowUp) => step(&open.rows, open.highlight, -1),
-            keyboard::Key::Named(Named::Home) => step(&open.rows, None, 1),
-            keyboard::Key::Named(Named::End) => step(&open.rows, None, -1),
+        match key {
             keyboard::Key::Named(Named::Escape) => {
                 return Some(self.close_browser_menu(ContextMenuCommand::Dismiss));
             }
@@ -507,10 +498,14 @@ impl Cagents {
             keyboard::Key::Character(text) if text.as_str() == " " => {
                 return Some(self.choose_browser_menu_highlight(event));
             }
-            _ => return Some(Task::none()),
-        };
-        if moved.is_some() {
-            open.highlight = moved;
+            keyboard::Key::Named(key) => {
+                if let Some(moved) = ListStep::named(*key)
+                    .and_then(|pressed| step(&open.rows, open.highlight, pressed))
+                {
+                    open.highlight = Some(moved);
+                }
+            }
+            _ => {}
         }
         Some(Task::none())
     }
@@ -736,12 +731,25 @@ pub(super) mod tests {
     fn the_keyboard_skips_dividers_and_dimmed_rows_and_wraps() {
         // Back is dimmed: Forward, Reload, then the system browser.
         let rows = rows(&menu(), false, true);
-        assert_eq!(step(&rows, None, 1), Some(1));
-        assert_eq!(step(&rows, Some(1), 1), Some(2));
-        assert_eq!(step(&rows, Some(2), 1), Some(4), "over the divider");
-        assert_eq!(step(&rows, Some(4), 1), Some(1), "wraps past dimmed Back");
-        assert_eq!(step(&rows, None, -1), Some(4));
-        assert_eq!(step(&rows, Some(1), -1), Some(4));
+        assert_eq!(step(&rows, None, ListStep::Next), Some(1));
+        assert_eq!(step(&rows, Some(1), ListStep::Next), Some(2));
+        assert_eq!(
+            step(&rows, Some(2), ListStep::Next),
+            Some(4),
+            "over the divider"
+        );
+        assert_eq!(
+            step(&rows, Some(4), ListStep::Next),
+            Some(1),
+            "wraps past dimmed Back"
+        );
+        assert_eq!(step(&rows, None, ListStep::Previous), Some(4));
+        assert_eq!(step(&rows, Some(1), ListStep::Previous), Some(4));
+        assert_eq!(step(&rows, Some(2), ListStep::PageDown), Some(4));
+        assert_eq!(step(&rows, Some(4), ListStep::PageDown), Some(4));
+        assert_eq!(step(&rows, Some(2), ListStep::PageUp), Some(1));
+        assert_eq!(step(&rows, Some(4), ListStep::First), Some(1));
+        assert_eq!(step(&rows, Some(1), ListStep::Last), Some(4));
     }
 
     /// The test application with its focused pane a page, and the window

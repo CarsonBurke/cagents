@@ -592,6 +592,7 @@ pub(super) fn prepare_upgrade_with_carry_policy(
     }
     let mut checkpoint = Checkpoint::new(proof, saved, carried, chats);
     checkpoint.preserve_carried = require_continuity;
+    checkpoint.saved_at_ms = Some(store.next_saved_at_ms());
     let counts = (
         (checkpoint.terminals.len() + checkpoint.carried.len()) as u64,
         checkpoint.chats.len() as u64,
@@ -816,6 +817,45 @@ pub(super) fn holder_directory() -> Result<std::path::PathBuf, String> {
 
 pub(super) fn holder_socket(holders: &std::path::Path, terminal: TerminalId) -> std::path::PathBuf {
     crate::terminal::holder::socket(holders, terminal)
+}
+
+/// Whether replaying `checkpoint` must fail because a terminal it carried is
+/// gone. Restore finds that out only after it has restarted conversations. Ask
+/// this only of a checkpoint from an earlier boot: within its own, a holder
+/// that doesn't answer can still be running.
+///
+/// Such a terminal can only be adopted from a holder that runs now. Restore
+/// goes on without one where it may start the terminal again, keeps an
+/// interrupted worktree setup for review, and lets a retained agent reopen its
+/// console.
+pub(in crate::host) fn loses_carried_terminal(
+    checkpoint: &crate::upgrade::handoff::Checkpoint,
+) -> bool {
+    use crate::daemon::holder_registry::{self as registry, Kind};
+
+    if !checkpoint.preserve_carried {
+        return false;
+    }
+    let holders = holder_directory().ok();
+    let held = |id| {
+        holders.as_deref().is_some_and(|holders| {
+            let socket = holder_socket(holders, id);
+            match registry::recovery_candidate(&socket, Kind::Terminal) {
+                Ok(Some(_)) => true,
+                Ok(None) => registry::connect(&socket).is_ok(),
+                // Adoption refuses such a record, too.
+                Err(_) => false,
+            }
+        })
+    };
+    checkpoint.carried.iter().any(|terminal| {
+        let id = terminal.source.id;
+        !crate::upgrade::is_worktree_setup_recipe(&terminal.source.launch)
+            && !checkpoint.chats.iter().any(|chat| {
+                chat.source.id == id && chat.source.native_continuity.is_supported_retained_actor()
+            })
+            && !held(id)
+    })
 }
 
 /// Provider close must succeed before Ready can authorize another writer.
@@ -1043,6 +1083,11 @@ pub(super) fn carry_terminals(
             carried.push(terminal);
             continue;
         }
+        let paired = checkpoint.chats.iter().find(|chat| {
+            chat.source.id == id
+                && chat.launch.provider == crate::agent::Provider::Codex
+                && chat.source.terminal.is_some()
+        });
         let fallback = handle
             .prepare_upgrade()
             .map_err(|error| error.to_string())
@@ -1050,14 +1095,28 @@ pub(super) fn carry_terminals(
                 let mut source = terminal.source.clone();
                 source.resume_hint.clone_from(&snapshot.hint);
                 let mut relaunches = terminal.relaunches.clone();
-                Ok(upgrade_recipe(
+                let recipe = upgrade_recipe(
                     &source,
                     &handle,
                     &snapshot,
                     &mut relaunches,
                     relaunch_agents,
-                )?
-                .map(|recipe| (source, relaunches, recipe, snapshot)))
+                )?;
+                Ok(recipe.map(|recipe| {
+                    // The view of a chat runs without its permission options.
+                    // As in `paired_upgrade_recipe`, the checkpoint names the
+                    // launch as recorded, with the descriptor the chat holds.
+                    let recorded = paired
+                        .filter(|chat| chat.launch.resumes_in_terminal(&recipe))
+                        .and_then(|chat| chat.launch.terminal_recipe());
+                    match recorded {
+                        Some(recorded) => {
+                            source.resume_hint.clone_from(&terminal.source.resume_hint);
+                            (source, relaunches, recorded, snapshot)
+                        }
+                        None => (source, relaunches, recipe, snapshot),
+                    }
+                }))
             });
         match fallback {
             Ok(Some((source, relaunches, recipe, snapshot))) => {
@@ -2387,6 +2446,12 @@ pub(super) fn restore_upgrade_checkpoint(
             } else {
                 terminal.source.clone()
             };
+            // The view's own command can hold the permission options it once
+            // started with, and the thread may have changed mode in its chat
+            // since. Reopened without them, it keeps the thread's own.
+            let execution = pair
+                .map(|chat| chat.launch.terminal_recipe_with_permission_mode(None))
+                .transpose()?;
             if pair.is_none() {
                 session.launch = terminal.recipe.clone();
             }
@@ -2421,7 +2486,7 @@ pub(super) fn restore_upgrade_checkpoint(
                 None,
                 previous,
                 None,
-                pair.is_some().then(|| terminal.recipe.clone()),
+                execution,
             )
             .map_err(|error| error.message)?;
             let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
@@ -2665,19 +2730,19 @@ pub(super) fn deliberate_close_evidence(
 /// withdrawn, so anything that later loses it is a loss. So is one whose stop
 /// was still unconfirmed when the attempt returned: should it stop after
 /// all, the update reports it missing rather than risk hiding a loss.
-pub(in crate::host) struct DeliberateClose<'a> {
-    host: &'a SharedHost,
+pub(in crate::host) struct DeliberateClose {
+    host: SharedHost,
     id: TerminalId,
     recorded: bool,
 }
 
-impl<'a> DeliberateClose<'a> {
+impl DeliberateClose {
     /// Records the close, when an update handed this daemon the
     /// conversation. Failing to write that record, the caller leaves it
     /// running. Evidence that can't be read accounts for nothing either way,
     /// so it does not hold the close back.
     pub(in crate::host) fn record(
-        host: &'a SharedHost,
+        host: &SharedHost,
         id: TerminalId,
         reason: crate::upgrade::handoff::CloseReason,
     ) -> Result<Self, String> {
@@ -2692,7 +2757,11 @@ impl<'a> DeliberateClose<'a> {
             Some(store) => store.record_retired(id, host.proof(), reason)?,
             None => false,
         };
-        Ok(Self { host, id, recorded })
+        Ok(Self {
+            host: host.clone(),
+            id,
+            recorded,
+        })
     }
 
     /// Keeps the retired record in place when a remote stop attempt returned
@@ -2799,7 +2868,7 @@ pub(in crate::host) fn forget_deliberate_close_for_reopened(
     }
 }
 
-impl Drop for DeliberateClose<'_> {
+impl Drop for DeliberateClose {
     fn drop(&mut self) {
         if !self.recorded {
             return;
@@ -2816,7 +2885,7 @@ impl Drop for DeliberateClose<'_> {
         if !running {
             return;
         }
-        forget_deliberate_close(self.host, self.id);
+        forget_deliberate_close(&self.host, self.id);
     }
 }
 

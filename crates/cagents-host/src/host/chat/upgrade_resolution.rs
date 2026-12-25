@@ -333,7 +333,7 @@ fn resolve_with_policy(
             } else if !native_error.retryable {
                 return Err(native_error);
             } else {
-                match super::codex_reconnect::restore(host, source) {
+                match super::codex_reconnect::restore(host, source, OPENING_SAVED) {
                     Ok(true) => {}
                     Ok(false) => return Err(native_error),
                     Err(error) => {

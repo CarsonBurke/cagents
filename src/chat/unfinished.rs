@@ -16,8 +16,8 @@ pub const FAILED: &str = "failed";
 /// to it, for the reason in [`Fact::detail`]. It has stopped nothing, so
 /// nobody marks it as done: opening the pane again reconnects it.
 pub const CONSOLE_DISCONNECTED: &str = "console_disconnected";
-/// The chat could not start, and its message is still to be sent. A window
-/// tells its own rows of it; the daemon hosts no such chat.
+/// The chat could not start, or not take a message, which is still to be
+/// sent. A window tells its own rows of it: only it holds the message.
 pub const START_REFUSED: &str = "start_refused";
 
 /// The one thing to know about a chat that has stopped. When several are
