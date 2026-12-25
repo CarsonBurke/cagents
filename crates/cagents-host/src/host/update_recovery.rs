@@ -2057,7 +2057,8 @@ mod tests {
 
     /// A power cut can leave the checkpoint at any point of an update. The next
     /// boot must serve, with every ID the checkpoint alone recorded either on
-    /// its pane or named to the person.
+    /// its pane or named to the person. That holds too when the daemon refused
+    /// and a person set the checkpoint aside.
     #[cfg(target_os = "linux")]
     #[test]
     fn a_reboot_during_an_update_starts_and_accounts_for_every_conversation() {
@@ -2076,9 +2077,16 @@ mod tests {
             host_incarnation: HostIncarnation::new(name),
         };
         let runtime = tempfile::tempdir().unwrap();
-        for (archived, phase) in [Phase::Prepared, Phase::Ready, Phase::Restoring]
-            .into_iter()
-            .enumerate()
+        for (archived, (phase, by_hand)) in [
+            (Phase::Prepared, false),
+            (Phase::Ready, false),
+            (Phase::Restoring, false),
+            (Phase::Prepared, true),
+            (Phase::Ready, true),
+            (Phase::Restoring, true),
+        ]
+        .into_iter()
+        .enumerate()
         {
             let directory = tempfile::tempdir().unwrap();
             let root = directory.path().canonicalize().unwrap();
@@ -2180,9 +2188,14 @@ mod tests {
             assert!(store.set_aside().sources.is_empty());
             assert!(host.lock().unwrap().chats.is_empty());
             assert!(host.lock().unwrap().terminals.is_empty());
+            if by_hand {
+                crate::upgrade::abandon().unwrap();
+                assert_eq!(store.set_aside().abandoned, [old]);
+            }
             let claim = claim_after_reboot(runtime.path(), None);
-            assert!(
+            assert_eq!(
                 set_aside_ended_by_reboot(&host, Some(&claim)).unwrap(),
+                !by_hand,
                 "{phase:?}"
             );
             assert!(!restore_settled(&host).unwrap(), "{phase:?}");

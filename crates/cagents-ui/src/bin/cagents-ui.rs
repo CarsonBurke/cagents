@@ -33,15 +33,19 @@ enum StartupTrouble {
     DiskFull,
     /// An update stopped partway, and no daemon starts until it is abandoned.
     UpdateInterrupted,
+    /// The same of an update from before a restart, unless another computer
+    /// that shares the data is still at it: nothing here can tell which.
+    UpdateFromAnotherBoot,
 }
 
 impl StartupTrouble {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 6] = [
         Self::Failed,
         Self::StillStarting,
         Self::OpenElsewhere,
         Self::DiskFull,
         Self::UpdateInterrupted,
+        Self::UpdateFromAnotherBoot,
     ];
 
     fn of(error: &(dyn std::error::Error + 'static)) -> Self {
@@ -53,18 +57,26 @@ impl StartupTrouble {
             .is_some_and(cagents::instance::state_claim::StateInUse::served_elsewhere)
         {
             Self::OpenElsewhere
-        } else if std::iter::successors(Some(error), |&error| error.source()).any(|error| {
-            matches!(
-                error.downcast_ref(),
-                Some(cagents::terminal::HostedTerminalStartError::UpdateInterrupted)
-            )
-        }) {
-            Self::UpdateInterrupted
+        } else if let Some(trouble) = Self::of_update(error) {
+            trouble
         } else if cagents::instance::is_daemon_still_starting(error) {
             Self::StillStarting
         } else {
             Self::Failed
         }
+    }
+
+    fn of_update(error: &(dyn std::error::Error + 'static)) -> Option<Self> {
+        use cagents::terminal::HostedTerminalStartError;
+        std::iter::successors(Some(error), |&error| error.source()).find_map(|error| {
+            match error.downcast_ref::<HostedTerminalStartError>()? {
+                HostedTerminalStartError::UpdateInterrupted => Some(Self::UpdateInterrupted),
+                HostedTerminalStartError::UpdateFromAnotherBoot => {
+                    Some(Self::UpdateFromAnotherBoot)
+                }
+                _ => None,
+            }
+        })
     }
 
     /// How the failing process names it to the dialog's.
@@ -75,13 +87,21 @@ impl StartupTrouble {
             Self::OpenElsewhere => "--open-elsewhere",
             Self::DiskFull => "--disk-full",
             Self::UpdateInterrupted => "--update-interrupted",
+            Self::UpdateFromAnotherBoot => "--update-from-another-boot",
         }
+    }
+
+    /// The trouble that `argument` names.
+    fn named(argument: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|trouble| trouble.argument() == argument)
     }
 
     /// What the dialog's main button does about it.
     fn action(self) -> &'static str {
         match self {
-            Self::UpdateInterrupted => "Open cagents",
+            Self::UpdateInterrupted | Self::UpdateFromAnotherBoot => "Open cagents",
             _ => "Retry",
         }
     }
@@ -119,6 +139,14 @@ impl StartupTrouble {
                 "cagents stopped while an update was reopening your chats. Your projects and chats are kept.".to_owned(),
                 vec![
                     "Open cagents starts without reopening them for you. Open a chat to continue it. Terminals that were running may need to be started again.",
+                ],
+            ),
+            Self::UpdateFromAnotherBoot => (
+                "An update was interrupted",
+                "This happened before this computer last restarted, or on another computer that uses the same cagents data folder. Your projects and chats are kept.".to_owned(),
+                vec![
+                    "If another computer uses that folder, close cagents there first. It may still be updating.",
+                    "Open cagents starts without reopening your chats for you. Open a chat to continue it. Terminals that were running need to be started again.",
                 ],
             ),
         }
@@ -653,10 +681,13 @@ fn run_internal(arguments: &[String]) -> Result<(), Box<dyn std::error::Error>> 
     arguments.next();
     let message = arguments.next().ok_or("missing startup error message")?;
     // Without a word for it, as from an earlier version, it is a failure.
-    let trouble = StartupTrouble::ALL
-        .into_iter()
-        .find(|trouble| arguments.next_if_eq(&trouble.argument()).is_some())
-        .unwrap_or(StartupTrouble::Failed);
+    let named = arguments
+        .peek()
+        .and_then(|argument| StartupTrouble::named(argument));
+    if named.is_some() {
+        arguments.next();
+    }
+    let trouble = named.unwrap_or(StartupTrouble::Failed);
     if arguments.next().is_some() {
         return Err("invalid startup error arguments".into());
     }
@@ -979,6 +1010,9 @@ struct StartupError {
     core: Core,
     message: String,
     trouble: StartupTrouble,
+    /// The update this window tells the person about, and so the only one its
+    /// button may set aside.
+    refused: Option<cagents::upgrade::RefusedUpdate>,
     /// Why the last press could not even start the launcher, shown in place
     /// of a dialog that silently did nothing.
     retry_failure: Option<String>,
@@ -1000,11 +1034,22 @@ impl cosmic::Application for StartupError {
         core: Core,
         (message, trouble): (String, StartupTrouble),
     ) -> (Self, cosmic::app::Task<StartupErrorMessage>) {
+        let refused = if trouble == StartupTrouble::UpdateFromAnotherBoot {
+            // Without one the button only starts cagents again, which then says
+            // what is in its way.
+            cagents::upgrade::RefusedUpdate::observe().unwrap_or_else(|error| {
+                tracing::error!(%error, "could not read the interrupted update");
+                None
+            })
+        } else {
+            None
+        };
         (
             Self {
                 core,
                 message,
                 trouble,
+                refused,
                 retry_failure: None,
             },
             cosmic::app::Task::none(),
@@ -1027,12 +1072,22 @@ impl cosmic::Application for StartupError {
         match message {
             StartupErrorMessage::Close => iced::exit().map(cosmic::Action::App),
             StartupErrorMessage::Retry => {
-                let started = if self.trouble == StartupTrouble::UpdateInterrupted {
-                    cagents::upgrade::abandon_interrupted().and_then(|()| {
+                let set_aside = match self.trouble {
+                    StartupTrouble::UpdateInterrupted => {
+                        Some(cagents::upgrade::abandon_interrupted())
+                    }
+                    StartupTrouble::UpdateFromAnotherBoot => Some(
+                        self.refused
+                            .as_ref()
+                            .map_or(Ok(()), cagents::upgrade::RefusedUpdate::abandon),
+                    ),
+                    _ => None,
+                };
+                let started = match set_aside {
+                    Some(set_aside) => set_aside.and_then(|()| {
                         relaunch().map_err(|error| format!("cagents could not be opened: {error}"))
-                    })
-                } else {
-                    relaunch().map_err(|error| format!("Retry failed: {error}"))
+                    }),
+                    None => relaunch().map_err(|error| format!("Retry failed: {error}")),
                 };
                 match started {
                     Ok(()) => iced::exit().map(cosmic::Action::App),
@@ -1249,17 +1304,22 @@ fn startup_error_height(message: &str) -> f32 {
     280.0 + LINE_HEIGHT * f32::from(further)
 }
 
+fn startup_dialog_height(trouble: StartupTrouble, message: &str) -> f32 {
+    match trouble {
+        // Room for what "Open cagents" says when it refuses.
+        StartupTrouble::UpdateInterrupted => 360.0,
+        StartupTrouble::UpdateFromAnotherBoot => 520.0,
+        _ => startup_error_height(message),
+    }
+}
+
 fn run_startup_error_dialog(
     message: &str,
     trouble: StartupTrouble,
 ) -> Result<(), Box<dyn std::error::Error>> {
     type Shell = Cosmic<StartupError>;
     let message = message.to_owned();
-    // Room for what "Open cagents" says when it refuses.
-    let height = match trouble {
-        StartupTrouble::UpdateInterrupted => 360.0,
-        _ => startup_error_height(&message),
-    };
+    let height = startup_dialog_height(trouble, &message);
     cosmic::icon_theme::set_default(cosmic::config::icon_theme());
     iced::daemon(
         move || {
@@ -1411,6 +1471,7 @@ mod startup_trouble_tests {
                 .into_iter()
                 .filter(|other| other.argument() == trouble.argument());
             assert_eq!(named.count(), 1);
+            assert_eq!(StartupTrouble::named(trouble.argument()), Some(trouble));
         }
     }
 
@@ -1448,6 +1509,49 @@ mod startup_trouble_tests {
         assert_eq!(trouble, StartupTrouble::UpdateInterrupted);
         assert_eq!(trouble.action(), "Open cagents");
         assert_eq!(StartupTrouble::Failed.action(), "Retry");
+    }
+
+    #[test]
+    fn an_update_from_before_a_restart_offers_to_open_without_it() {
+        let error: Box<dyn std::error::Error> =
+            cagents::terminal::HostedTerminalStartError::UpdateFromAnotherBoot.into();
+        let trouble = StartupTrouble::of(error.as_ref());
+        assert_eq!(trouble, StartupTrouble::UpdateFromAnotherBoot);
+        assert_eq!(trouble.action(), "Open cagents");
+        assert_eq!(
+            trouble.words(&error.to_string()),
+            (
+                "An update was interrupted",
+                "This happened before this computer last restarted, or on another computer that uses the same cagents data folder. Your projects and chats are kept.".to_owned(),
+                vec![
+                    "If another computer uses that folder, close cagents there first. It may still be updating.",
+                    "Open cagents starts without reopening your chats for you. Open a chat to continue it. Terminals that were running need to be started again.",
+                ],
+            )
+        );
+    }
+
+    /// By estimate: lines of 68 characters, and 20 points for each, between a
+    /// header, a title and buttons that take 235 with their spacing.
+    #[test]
+    fn a_refusal_to_open_leaves_the_buttons_in_the_window() {
+        let refusal = format!(
+            "Agents from before are still running: {} and 12 more. Opening cagents now could put two agents in one chat, so nothing was changed. Stop them or restart this computer, then press Open cagents again.",
+            ["claude (PID 1234567)"; 6].join(", ")
+        );
+        let trouble = StartupTrouble::UpdateFromAnotherBoot;
+        let (_, happened, advice) = trouble.words("");
+        let lines: usize = [happened.as_str(), refusal.as_str()]
+            .into_iter()
+            .chain(advice)
+            .map(|text| text.len().div_ceil(68))
+            .sum();
+        let needed = 235.0 + 20.0 * f32::from(u8::try_from(lines).unwrap());
+        assert!(needed <= startup_dialog_height(trouble, ""), "{needed}");
+        assert_eq!(
+            startup_dialog_height(StartupTrouble::UpdateInterrupted, ""),
+            360.0
+        );
     }
 
     #[test]

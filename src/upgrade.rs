@@ -1536,6 +1536,13 @@ pub mod handoff {
         pub(crate) digest: String,
     }
 
+    impl CheckpointStatus {
+        fn is_from_another_boot(&self) -> Result<bool, String> {
+            let boot = crate::daemon::read_boot_id().map_err(|error| error.to_string())?;
+            Ok(self.proof.boot_id != boot)
+        }
+    }
+
     #[derive(Debug, Clone, Serialize, Deserialize)]
     pub struct Terminal {
         pub source: TerminalSession,
@@ -2651,23 +2658,24 @@ pub mod handoff {
             }))
         }
 
-        /// Whether an update stopped partway and left a checkpoint no daemon
-        /// can safely replay. Only abandoning it lets the next one start.
+        /// Whether an update of this boot stopped partway and left a checkpoint
+        /// no daemon can safely replay. Only abandoning it lets the next one
+        /// start.
         pub(crate) fn holds_interrupted_update(&self) -> Result<bool, String> {
-            Ok(self
-                .checkpoint_status()?
-                .is_some_and(|checkpoint| checkpoint.phase != Phase::Ready))
-        }
-
-        /// Whether another boot than the current one saved the checkpoint. A
-        /// daemon refuses to start over one that another computer saved, or
-        /// whose replay the reboot made impossible.
-        pub(crate) fn holds_update_from_another_boot(&self) -> Result<bool, String> {
             let Some(checkpoint) = self.checkpoint_status()? else {
                 return Ok(false);
             };
-            let boot = crate::daemon::read_boot_id().map_err(|error| error.to_string())?;
-            Ok(checkpoint.proof.boot_id != boot)
+            Ok(checkpoint.phase != Phase::Ready && !checkpoint.is_from_another_boot()?)
+        }
+
+        /// The checkpoint, if another boot than the current one saved it. A
+        /// daemon refuses to start over one that another computer saved, that
+        /// was left partway, or whose replay the reboot made impossible.
+        pub(crate) fn update_from_another_boot(&self) -> Result<Option<CheckpointStatus>, String> {
+            let Some(checkpoint) = self.checkpoint_status()? else {
+                return Ok(None);
+            };
+            Ok(checkpoint.is_from_another_boot()?.then_some(checkpoint))
         }
 
         fn startup_inventory(&self) -> Result<StartupInventory, String> {
@@ -3145,11 +3153,16 @@ pub mod handoff {
         }
 
         /// Lists the checkpoint about to be abandoned, so that the next start
-        /// reports every conversation whose ID it can't save.
+        /// reports every conversation whose ID it can't save. One that can't be
+        /// read names no update to list, and must not stay in the way.
         pub(super) fn note_abandonment(&self) -> Result<(), String> {
-            match self.checkpoint_status()? {
-                Some(checkpoint) => self.add_set_aside(&checkpoint.proof, true),
-                None => Ok(()),
+            match self.checkpoint_status() {
+                Ok(Some(checkpoint)) => self.add_set_aside(&checkpoint.proof, true),
+                Ok(None) => Ok(()),
+                Err(error) => {
+                    tracing::warn!(%error, "cannot read the abandoned update; the next start can't name the conversations whose IDs it can't save");
+                    Ok(())
+                }
             }
         }
 
@@ -3962,14 +3975,75 @@ pub fn abandon() -> Result<Abandoned, String> {
 /// checkpoint is out of the way, as when another window did this first.
 #[cfg(any(feature = "host", feature = "ui"))]
 pub fn abandon_interrupted() -> Result<(), String> {
+    abandon_interrupted_unless(left_running::refuse)
+}
+
+#[cfg(any(feature = "host", feature = "ui"))]
+fn abandon_interrupted_unless(refuse: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
     let interrupted = match handoff::Store::observe_existing()? {
         Some(store) => store.holds_interrupted_update()?,
         None => false,
     };
     if interrupted {
-        abandon_after(left_running::refuse)?;
+        abandon_after(refuse)?;
     }
     Ok(())
+}
+
+/// The exact checkpoint of another boot that keeps the daemon from starting,
+/// for a window that asks a person whether to go on without it. While they
+/// decide, another computer that shares the data can still move it on.
+#[cfg(any(feature = "host", feature = "ui"))]
+#[derive(Debug, PartialEq, Eq)]
+pub struct RefusedUpdate {
+    digest: String,
+}
+
+#[cfg(any(feature = "host", feature = "ui"))]
+impl RefusedUpdate {
+    pub fn observe() -> Result<Option<Self>, String> {
+        let Some(store) = handoff::Store::observe_existing()? else {
+            return Ok(None);
+        };
+        Ok(store.update_from_another_boot()?.map(|checkpoint| Self {
+            digest: checkpoint.digest,
+        }))
+    }
+
+    /// [`abandon`], with the checks of [`abandon_interrupted`], for this
+    /// checkpoint alone, whatever its phase. Changes nothing once it differs or
+    /// is gone, or once somebody else serves the data: the next start then says
+    /// what it finds.
+    pub fn abandon(&self) -> Result<(), String> {
+        self.abandon_unless(left_running::refuse)
+    }
+
+    fn abandon_unless(&self, refuse: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+        if !self.is_in_the_way()? {
+            return Ok(());
+        }
+        let abandoned = abandon_after(|| {
+            refuse()?;
+            // Looking for programs took a while.
+            if self.is_in_the_way()? {
+                Ok(())
+            } else {
+                Err("The interrupted update changed, so nothing was set aside.".into())
+            }
+        });
+        match abandoned {
+            // Such as when another window did this first and its daemon runs.
+            Err(_) if matches!(self.is_in_the_way(), Ok(false)) => Ok(()),
+            abandoned => abandoned.map(drop),
+        }
+    }
+
+    fn is_in_the_way(&self) -> Result<bool, String> {
+        let paths = crate::daemon::RuntimePaths::discover().map_err(|error| error.to_string())?;
+        let elsewhere = crate::instance::state_claim::daemon_served_elsewhere(&paths.lock)
+            .map_err(|error| error.to_string())?;
+        Ok(elsewhere.is_none() && Self::observe()?.as_ref() == Some(self))
+    }
 }
 
 /// `admit` runs while the lease keeps every daemon from starting.
@@ -3989,9 +4063,9 @@ fn abandon_after(admit: impl FnOnce() -> Result<(), String>) -> Result<Abandoned
     // how an operator gets past one.
     let checkpoint_only = store.checkpoint_only_identities();
     // Also first, as a reboot's: the note without the archive does no harm.
-    if let Err(error) = store.note_abandonment() {
-        tracing::warn!(%error, "cannot note the abandoned update; the next start only logs the conversations whose IDs it can't save");
-    }
+    store.note_abandonment().map_err(|error| {
+        format!("The interrupted update could not be noted for the next start, so nothing was changed. ({error})")
+    })?;
     #[cfg(target_os = "macos")]
     let archive = match reserved {
         Some(reserved) => reserved.archive(&store)?,

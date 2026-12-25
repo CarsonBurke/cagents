@@ -384,8 +384,8 @@ fn update_in_the_way(
         return Ok(Some(HostedTerminalStartError::UpdateInterrupted));
     }
     Ok(store
-        .holds_update_from_another_boot()?
-        .then_some(HostedTerminalStartError::UpdateFromAnotherBoot))
+        .update_from_another_boot()?
+        .map(|_| HostedTerminalStartError::UpdateFromAnotherBoot))
 }
 
 /// A daemon that refuses an interrupted update's checkpoint ends with its

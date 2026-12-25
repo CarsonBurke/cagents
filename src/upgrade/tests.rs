@@ -2966,3 +2966,194 @@ fn version_0_2_19_reads_a_dated_checkpoint_and_a_phase_change_keeps_the_date() {
         saved.saved_at_ms
     );
 }
+
+/// Runs the rest of the test named `name` in a process with data and runtime
+/// directories of its own, as after a reboot that cleared the latter. Returns
+/// whether this is that process.
+fn after_a_reboot(name: &str) -> bool {
+    const CHILD: &str = "CAGENTS_TEST_UPDATE_AFTER_REBOOT";
+    if std::env::var_os(CHILD).is_some() {
+        return true;
+    }
+    let root = crate::test_fixture::tempdir().unwrap();
+    let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+    command.args(["--exact", &format!("upgrade::tests::{name}"), "--nocapture"]);
+    for (variable, directory) in [
+        ("HOME", "home"),
+        ("XDG_RUNTIME_DIR", "runtime"),
+        ("XDG_CONFIG_HOME", "config"),
+        ("XDG_DATA_HOME", "data"),
+    ] {
+        let directory = root.path().join(directory);
+        crate::secure_file::prepare_private_directory(&directory).unwrap();
+        command.env(variable, directory);
+    }
+    let output = command.env(CHILD, "1").output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    false
+}
+
+/// The checkpoint of an update in `phase` that `boot` saved.
+fn save_update(store: &Store, boot: &BootId, phase: Phase) -> (HostSessionProof, Vec<u8>) {
+    let mut saved = ended_update(store.path.parent().unwrap(), &TerminalId::new().to_string());
+    saved.proof.boot_id = boot.clone();
+    saved.phase = phase;
+    store.save(&saved).unwrap();
+    (saved.proof, fs::read(&store.path).unwrap())
+}
+
+#[test]
+fn the_command_sets_an_update_aside_before_any_start_after_a_reboot() {
+    if !after_a_reboot("the_command_sets_an_update_aside_before_any_start_after_a_reboot") {
+        return;
+    }
+    let store = Store::discover().unwrap();
+    let paths = crate::daemon::RuntimePaths::discover().unwrap();
+    assert!(!paths.directory.exists());
+    let (ended, evidence) = save_update(&store, &BootId::new("earlier"), Phase::Ready);
+    let abandoned = abandon().unwrap();
+    assert_eq!(fs::read(abandoned.archive).unwrap(), evidence);
+    assert!(!store.path.exists());
+    assert_eq!(
+        store.set_aside().sources,
+        [ended],
+        "each start tries again until what it recorded is saved"
+    );
+}
+
+#[cfg(any(feature = "host", feature = "ui"))]
+fn nobody_looks() -> Result<(), String> {
+    panic!("there is nothing to set aside, so nothing to look for")
+}
+
+#[cfg(any(feature = "host", feature = "ui"))]
+#[test]
+fn a_press_sets_aside_the_refused_update_of_another_boot_in_any_phase() {
+    if !after_a_reboot("a_press_sets_aside_the_refused_update_of_another_boot_in_any_phase") {
+        return;
+    }
+    assert_eq!(RefusedUpdate::observe(), Ok(None));
+    let store = Store::discover().unwrap();
+    let mut noted = Vec::new();
+    for phase in [Phase::Ready, Phase::Prepared, Phase::Restoring] {
+        let (ended, evidence) = save_update(&store, &BootId::new("earlier"), phase);
+        let refused = RefusedUpdate::observe().unwrap().unwrap();
+
+        let running = Err("An agent from before is still running".to_owned());
+        assert_eq!(refused.abandon_unless(|| running.clone()), running);
+        assert_eq!(fs::read(&store.path).unwrap(), evidence);
+        assert_eq!(store.set_aside().sources, noted);
+
+        refused.abandon_unless(|| Ok(())).unwrap();
+        assert!(!store.path.exists(), "{phase:?}");
+        noted.push(ended);
+        assert_eq!(store.set_aside().sources, noted, "{phase:?}");
+        assert_eq!(store.abandoned_checkpoints().unwrap().count(), noted.len());
+
+        // A second window's press finds it done.
+        refused.abandon_unless(nobody_looks).unwrap();
+        assert_eq!(store.abandoned_checkpoints().unwrap().count(), noted.len());
+    }
+}
+
+/// Another computer that shares the data can go on with its update while a
+/// person reads the window here.
+#[cfg(any(feature = "host", feature = "ui"))]
+#[test]
+fn a_press_leaves_an_update_that_moved_on_alone() {
+    use crate::instance::state_claim::{Claimant, claim_daemon_state_in, claims_directory};
+    if !after_a_reboot("a_press_leaves_an_update_that_moved_on_alone") {
+        return;
+    }
+    let elsewhere = BootId::new("elsewhere");
+    let store = Store::discover().unwrap();
+    let left_alone = |expected: &[u8]| {
+        assert_eq!(fs::read(&store.path).unwrap(), expected);
+        assert!(store.set_aside().sources.is_empty());
+        assert_eq!(store.abandoned_checkpoints().unwrap().count(), 0);
+    };
+
+    let (_, evidence) = save_update(&store, &elsewhere, Phase::Prepared);
+    let refused = RefusedUpdate::observe().unwrap().unwrap();
+    store
+        .transition_restore_phase(&crate::digest::sha256_hex(&evidence), Phase::Ready)
+        .unwrap();
+    let ready = fs::read(&store.path).unwrap();
+    refused.abandon_unless(nobody_looks).unwrap();
+    left_alone(&ready);
+
+    // It moves on while this computer looks for programs.
+    let refused = RefusedUpdate::observe().unwrap().unwrap();
+    let mut next = Vec::new();
+    refused
+        .abandon_unless(|| {
+            next = save_update(&store, &elsewhere, Phase::Prepared).1;
+            Ok(())
+        })
+        .unwrap();
+    left_alone(&next);
+
+    // Its new background service has the data and hasn't read the checkpoint.
+    let directory = store.path.with_file_name("other-runtime");
+    let other = crate::daemon::RuntimePaths {
+        socket: directory.join("daemon.sock"),
+        lock: directory.join("cagentsd.lock"),
+        directory,
+    };
+    let lease = crate::daemon::HostLease::acquire_for_maintenance(&other).unwrap();
+    let claim = claim_daemon_state_in(
+        &claims_directory().unwrap(),
+        &other.lock,
+        Some("other"),
+        Claimant::Daemon,
+    )
+    .unwrap();
+    let refused = RefusedUpdate::observe().unwrap().unwrap();
+    refused.abandon_unless(nobody_looks).unwrap();
+    left_alone(&next);
+    drop(claim);
+    drop(lease);
+
+    // It finished.
+    fs::remove_file(&store.path).unwrap();
+    refused.abandon_unless(nobody_looks).unwrap();
+    assert!(store.set_aside().sources.is_empty());
+}
+
+#[cfg(any(feature = "host", feature = "ui"))]
+#[test]
+fn an_update_interrupted_in_this_boot_is_set_aside_as_before() {
+    if !after_a_reboot("an_update_interrupted_in_this_boot_is_set_aside_as_before") {
+        return;
+    }
+    let here = crate::daemon::read_boot_id().unwrap();
+    let store = Store::discover().unwrap();
+    let mut noted = Vec::new();
+    for phase in [Phase::Prepared, Phase::Restoring] {
+        let (interrupted, evidence) = save_update(&store, &here, phase);
+        assert_eq!(RefusedUpdate::observe(), Ok(None), "{phase:?}");
+        let running = Err("An agent from before is still running".to_owned());
+        assert_eq!(abandon_interrupted_unless(|| running.clone()), running);
+        assert_eq!(fs::read(&store.path).unwrap(), evidence);
+        abandon_interrupted_unless(|| Ok(())).unwrap();
+        assert!(!store.path.exists(), "{phase:?}");
+        noted.push(interrupted);
+        assert_eq!(store.abandoned_checkpoints().unwrap().count(), noted.len());
+        assert_eq!(store.set_aside().abandoned, noted);
+    }
+    // The daemon replays a Ready one of its own boot, and another boot's is not
+    // what this window told the person about.
+    for (boot, phase) in [
+        (&here, Phase::Ready),
+        (&BootId::new("earlier"), Phase::Prepared),
+    ] {
+        let (_, evidence) = save_update(&store, boot, phase);
+        abandon_interrupted_unless(nobody_looks).unwrap();
+        assert_eq!(fs::read(&store.path).unwrap(), evidence);
+    }
+}

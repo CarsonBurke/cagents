@@ -1158,9 +1158,9 @@ fn a_daemon_that_ends_over_an_interrupted_update_is_named_for_it() {
     assert_eq!(named(closed()), None, "no update was running");
     let here = crate::daemon::read_boot_id().unwrap();
     for (boot, phase, expected) in [
-        ("boot", "Prepared", Some("interrupted")),
+        ("boot", "Prepared", Some("another boot's")),
         ("boot", "Ready", Some("another boot's")),
-        ("boot", "Restoring", Some("interrupted")),
+        ("boot", "Restoring", Some("another boot's")),
         (here.as_str(), "Prepared", Some("interrupted")),
         (here.as_str(), "Ready", None),
         (here.as_str(), "Restoring", Some("interrupted")),

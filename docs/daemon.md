@@ -615,6 +615,16 @@ reboot. The daemon refuses to start before that only if the checkpoint carries a
 running terminal that restore may not start again: the reboot ended it, so
 restore would fail, but only after it had restarted conversations.
 
+Opening cagents then says that an update was interrupted. If another computer
+uses the same data folder, close cagents there first, as it may still be
+updating. **Open cagents** first looks for agent programs that are still
+running, and names any it finds instead of starting. Then it sets the update
+aside and starts, and the daemon saves the conversation IDs as described above.
+It sets aside only the update it told you about: if that has changed since, or a
+daemon elsewhere has the data, it changes nothing, and starting cagents says
+what it finds. Chats don't reopen by themselves, and terminals that were running
+need to be started again.
+
 Cleanup reads the archives too, for the sessions they name. One that this
 version can't decode is skipped with a warning, once per daemon. While it is
 there, cleanup removes no ended conversation's receipts or ownership records,
