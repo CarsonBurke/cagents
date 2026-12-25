@@ -1476,7 +1476,7 @@ impl Cagents {
             }
             Action::Wake(target, wake) => return self.handle_chat_wake(target, wake),
             Action::SavedViewOpened(view, ready) => return self.saved_view_opened(view, &ready),
-            Action::PageWaited(start) => self.page_waited(start),
+            Action::PageWaited(start) => return self.page_waited(start),
             Action::SignIn(target, account) => return self.sign_in_chat(target, account),
             Action::ResumeAfterSignIn(target) => {
                 return self.resume_after_sign_in(target);
