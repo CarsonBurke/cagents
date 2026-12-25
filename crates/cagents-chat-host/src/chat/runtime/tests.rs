@@ -1804,6 +1804,77 @@ fn a_long_step_that_ends_among_others_keeps_every_row_of_the_subagent() {
     ));
 }
 
+/// Prints `lines` of about a kilobyte in the running step "long".
+fn long_step_prints(state: &mut Snapshot, lines: std::ops::Range<usize>) {
+    let line = |line: usize| format!("{line:03} {}\n", "of the build ".repeat(80));
+    let length = line(0).len();
+    let deltas = lines.map(|at| Event::SubagentOutputDelta {
+        id: "child".into(),
+        item_id: "long".into(),
+        offset: at * length,
+        delta: line(at),
+    });
+    project_events_for_test(state, deltas.collect());
+}
+
+fn child_rows(state: &Snapshot) -> Vec<&str> {
+    let items = &state.subagents[0].items;
+    items.iter().map(|item| item.id.as_str()).collect()
+}
+
+fn child_settles(id: &str, output: String) -> Event {
+    Event::ToolSettlement {
+        parent: Some("child".into()),
+        id: id.into(),
+        status: ToolStatus::Succeeded,
+        exit_code: None,
+        detail: Some(super::super::ToolSettlementDetail::Output(output)),
+    }
+}
+
+#[test]
+fn a_running_step_that_grows_too_long_pushes_out_no_row_beside_it() {
+    let mut state = Snapshot::default();
+    project_events_for_test(
+        &mut state,
+        vec![
+            child_step("before", ""),
+            child_settles("before", "done\n".repeat(200)),
+            child_step("long", ""),
+            child_step("after", &"starting\n".repeat(200)),
+        ],
+    );
+    long_step_prints(&mut state, 0..200);
+    assert_eq!(child_rows(&state), ["before", "long", "after"]);
+    assert!(matches!(
+        &state.subagents[0].items[1].content,
+        ItemContent::Tool { output, .. }
+            if super::super::is_excerpt(output)
+                && output.rfind("\n199 of the build").is_some_and(|at| at + 2048 > output.len())
+    ));
+}
+
+/// Two long rows are too much even cut.
+#[test]
+fn a_finished_step_makes_way_for_one_that_still_runs() {
+    let mut state = Snapshot::default();
+    project_events_for_test(
+        &mut state,
+        vec![
+            child_step("long", ""),
+            child_step("finished", ""),
+            child_step("after", ""),
+        ],
+    );
+    long_step_prints(&mut state, 0..100);
+    let output = "a line of the build\n".repeat(5 * 1024);
+    project_events_for_test(&mut state, vec![child_settles("finished", output)]);
+    assert_eq!(child_rows(&state), ["long", "after"]);
+    // Nothing that ran before it is left to make way.
+    long_step_prints(&mut state, 100..200);
+    assert_eq!(child_rows(&state), ["long", "after"]);
+}
+
 /// The provider counts all of a step's output, of which its row keeps the two
 /// ends.
 #[test]
