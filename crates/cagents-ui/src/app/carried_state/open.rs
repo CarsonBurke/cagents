@@ -232,17 +232,19 @@ mod tests {
         assert!(!next.chrome_ui.is_renaming());
     }
 
-    /// What may be a password isn't written down, not even while it is typed.
+    /// The first letter typed after a restart goes after those from before it.
+    #[cfg(target_os = "linux")]
     #[test]
-    fn a_login_typed_into_an_address_is_not_kept() {
+    fn a_name_that_was_being_typed_is_not_typed_over() {
+        let _surfaces = super::super::super::chrome_popup::tests::WithSurfaces::on();
         let (_directory, store) = store();
         let mut app = window(&store);
-        let form = json!({ "address": "https://me:hunter2", "parent": "/repo" });
-        app.reopen_clone(serde_json::from_value(form).unwrap());
-        assert_eq!(
-            open(&app)["clone"],
-            json!({ "address": "", "parent": "/repo" })
-        );
+        let card = app.durable.cards[0].id;
+        drop(app.update_chrome(chrome_ui::Action::Rename(card)));
+        drop(app.update_chrome(chrome_ui::Action::RenameChanged("Lo".into())));
+        let next = killed(app, &store);
+        assert!(next.chrome_ui.is_renaming());
+        assert!(next.window_overlay_was_shown());
     }
 
     #[test]

@@ -1037,6 +1037,12 @@ impl Cagents {
         self.chrome_popup.overlay_was_shown
     }
 
+    /// Notes that the rename opens with a draft of the reader's own, which
+    /// isn't selected to be typed over.
+    pub(super) fn keep_overlay_draft(&mut self) {
+        self.chrome_popup.overlay_was_shown = true;
+    }
+
     /// Text typed into the palette's or a rename's field while its surface
     /// is still opening, which nothing in it can take yet: it goes into the
     /// field as it would have. The rename's title, selected to be typed

@@ -18,12 +18,11 @@ impl Cagents {
         let form = self.start_ui.clone.as_ref()?;
         // JSON names no other path.
         form.parent.to_str()?;
-        let address = &form.address.0;
         Some(KeptClone {
-            address: if clone_recipe::may_hold_secret(address) {
+            address: if form.held_secret {
                 String::new()
             } else {
-                address.clone()
+                form.address.0.clone()
             },
             parent: form.parent.clone(),
         })
@@ -35,6 +34,7 @@ impl Cagents {
             return;
         }
         self.start_ui.clone = Some(Form {
+            held_secret: clone_recipe::may_hold_secret(&kept.address),
             address: Typed(kept.address),
             parent: kept.parent,
             error: None,

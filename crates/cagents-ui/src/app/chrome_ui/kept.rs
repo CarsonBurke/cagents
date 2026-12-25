@@ -30,7 +30,7 @@ impl Cagents {
     /// Shows it again, not selected as when it is new: that name is the one
     /// the person is typing.
     pub(in crate::app) fn reopen_rename(&mut self, kept: KeptRename) -> Task<Message> {
-        if self.workspace_inputs_blocked() {
+        if self.inputs_blocked_over_quick_chat() {
             return Task::none();
         }
         let pane = (kept.pane)
@@ -49,6 +49,8 @@ impl Cagents {
             return Task::none();
         };
         self.chrome_ui.rename = Some((target, kept.name));
+        #[cfg(target_os = "linux")]
+        self.keep_overlay_draft();
         self.enter_window_overlay(widget::Id::new(RENAME_INPUT))
     }
 }
