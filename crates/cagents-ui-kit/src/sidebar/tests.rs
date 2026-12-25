@@ -8358,8 +8358,48 @@ fn a_changed_files_menu_is_about_the_files_picked_with_it() {
     );
     assert_eq!(
         labels(&state, ChangeArea::Untracked, "n.rs"),
-        with_paths(&["Open", "Stage", "Discard changes…", "Select", "Select all"])
+        with_paths(&[
+            "Open",
+            "Stage",
+            "Discard changes…",
+            "Add to .gitignore",
+            "Select",
+            "Select all"
+        ])
     );
+}
+
+/// It waits for Git's work on the checkout, and isn't offered for a name
+/// that `.gitignore` has no way to hold.
+#[test]
+fn an_untracked_file_is_added_to_gitignore_from_its_menu() {
+    let entry = |path: &str| {
+        let kind = ChangeKind::Untracked;
+        changed(repo_path(path), ChangeArea::Untracked, kind, None)
+    };
+    let mut snapshot = snapshot();
+    snapshot.status.entries = vec![entry("n.rs"), entry("line\nbreak")];
+    let mut source = SourceControlModel::ready(main_key(), &snapshot);
+    let offered = |source: &SourceControlModel, path: &str| {
+        let area = ChangeArea::Untracked;
+        let rows = &source.group(area).unwrap().rows;
+        let row = rows.iter().find(|row| row.entry.path == repo_path(path));
+        let picked = PickedChanges::default();
+        let menus = FileMenus::default();
+        worktree_panel::change_menu(source, area, row.unwrap(), false, picked, menus)
+            .into_iter()
+            .flatten()
+            .find(|(label, ..)| label == "Add to .gitignore")
+            .map(|(_, _, action, _)| action)
+    };
+    assert!(matches!(
+        offered(&source, "n.rs"),
+        Some(Some(SidebarAction::FileCommand { path, command: FileCommand::AddToGitignore, .. }))
+            if path == repo_path("n.rs")
+    ));
+    assert_eq!(offered(&source, "line\nbreak"), None);
+    source.set_mutation(Some(MutationKind::Fetch));
+    assert_eq!(offered(&source, "n.rs"), Some(None));
 }
 
 #[test]
@@ -21120,6 +21160,36 @@ fn loading_more_history_keeps_commits_and_pager_in_place() {
         frame_enter_presses(&renderer, history_section(&state, &source, false))
             .iter()
             .all(|action| !matches!(action, SidebarAction::LoadMoreHistory { .. }))
+    );
+}
+
+#[test]
+fn a_commits_menu_copies_it_and_starts_a_worktree_there() {
+    let run = |command| SidebarAction::CommitCommand {
+        key: main_key(),
+        oid: oid_of(1),
+        command,
+    };
+    let entries: Vec<_> = worktree_panel::commit_menu(&main_key(), &oid_of(1))
+        .into_iter()
+        .flatten()
+        .map(|(label, _, action, _)| (label, action.expect("every entry can be used")))
+        .collect();
+    let open = SidebarAction::OpenCommit {
+        key: main_key(),
+        oid: oid_of(1),
+    };
+    assert_eq!(
+        entries,
+        [
+            ("Open".to_owned(), open),
+            ("Copy commit ID".to_owned(), run(CommitCommand::CopyId)),
+            ("Copy message".to_owned(), run(CommitCommand::CopyMessage)),
+            (
+                "New worktree from here…".to_owned(),
+                run(CommitCommand::NewWorktree)
+            ),
+        ]
     );
 }
 
