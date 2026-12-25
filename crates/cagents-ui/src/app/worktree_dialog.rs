@@ -792,10 +792,11 @@ impl Cagents {
         id: Result<TerminalId, String>,
     ) -> Task<Message> {
         let error = match id {
-            Ok(id) if !self.workspace_write_held() => {
-                return self.add_terminal_recipe_as(recipe, |_| id);
+            Ok(_) if self.workspace_write_held() => chat_ui::WAITING_FOR_WORKSPACE.to_owned(),
+            Ok(_) if self.history_workspace().is_some() => {
+                "The window shows a removed worktree's history.".to_owned()
             }
-            Ok(_) => chat_ui::WAITING_FOR_WORKSPACE.to_owned(),
+            Ok(id) => return self.add_terminal_recipe_as(recipe, |_| id),
             Err(error) => error,
         };
         self.status = Some(

@@ -1,33 +1,23 @@
 //! The one start of a new worktree's setup commands.
 //!
 //! The window reserves the terminal's ID from this daemon and saves its pane.
-//! The daemon starts it once, for the person or an agent that may do what they
-//! do here, if the setup file and its trust still say exactly the same.
-//! Anything else that would run a setup recipe is refused: a restarted daemon
-//! knows none of the IDs an earlier one reserved.
-use super::super::agent_execution::{self, terminals};
+//! The daemon starts it once, if the setup file and its trust still say exactly
+//! the same. Anything else that would run a setup recipe is refused: a restarted
+//! daemon knows none of the IDs an earlier one reserved.
+//!
+//! Only a window asks for this start (`CompletePendingTerminal`). An agent runs
+//! the commands in its own shell with `cagents work setup run`.
+use super::super::agent_execution;
 use super::*;
 use crate::worktree_setup::SetupError;
 
 /// Admits the first start of the setup terminal `session`: for a saved pane,
-/// under an ID this daemon reserved and nothing has started with. An agent's
-/// approvals are read as they are now, not as they were when it asked for the
-/// worktree.
+/// under an ID this daemon reserved and nothing has started with.
 pub(super) fn admit(
     shared: &SharedHost,
-    client_id: ClientId,
     session: &TerminalSession,
     pane: Option<crate::model::CardId>,
 ) -> Result<(), ProtocolError> {
-    if terminals::acting_for(shared, client_id).is_none() {
-        terminals::admit_user(shared, client_id)?;
-    } else if terminals::reach(shared, client_id)? != terminals::Reach::Full {
-        return Err(ProtocolError::new(
-            ProtocolErrorCode::PermissionDenied,
-            "A worktree's setup commands start by themselves only for the person or for a session on this computer with Full approvals. To run them, enter `cagents work setup run .` in the worktree.",
-            false,
-        ));
-    }
     let unused = agent_execution::registry(shared).is_ok_and(|registry| {
         registry
             .lock()
@@ -48,16 +38,9 @@ pub(super) fn admit(
 pub(super) fn already_started() -> ProtocolError {
     ProtocolError::new(
         ProtocolErrorCode::InvalidRequest,
-        "The setup commands didn't start: they start only once, and either they already had or the background service restarted first. To run them, open a terminal in the worktree and enter `cagents work setup run .`",
+        "The setup commands didn't start. cagents starts them only once for a new worktree, and it either tried already or restarted its background service before they could start. To run them, open a terminal in the worktree and enter `cagents work setup run .`",
         false,
     )
-}
-
-/// Records an agent's start of the setup terminal as that agent's.
-pub(super) fn record(shared: &SharedHost, client_id: ClientId, terminal: TerminalId) {
-    if let Some(lineage) = terminals::acting_for(shared, client_id) {
-        terminals::attribute(lineage, "CompletePendingTerminal", Some(terminal));
-    }
 }
 
 /// Reads the setup file and its trust again, right before `recipe` would run.

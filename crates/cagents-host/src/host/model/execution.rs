@@ -2504,9 +2504,9 @@ impl Registry {
         else {
             return Ok(None);
         };
+        let authority = self.fresh_agent_authority(&HostedSession::Terminal(session))?;
         self.reserved_terminal_ids.remove(index);
-        self.fresh_agent_authority(&HostedSession::Terminal(session))
-            .map(Some)
+        Ok(Some(authority))
     }
 
     /// An agent may claim only an unused ID. Recheck inside the writer

@@ -1916,6 +1916,10 @@ fn setup_terminals_name_the_command_that_runs_them_again() {
         unreachable!()
     };
     assert_eq!(failure.creation_guidance(), None);
+    // The copied details don't quote that reason, so they name it too.
+    let details = app.terminal_details(card).unwrap();
+    assert_eq!(details.code, SETUP_NOT_STARTED);
+    assert_eq!(details.consequence, SETUP_NOT_STARTED_GUIDANCE);
 
     // Its daemon is gone, so nothing says how far it got.
     app.fail_runtime(card, TERMINAL_NOT_HOSTED.into());

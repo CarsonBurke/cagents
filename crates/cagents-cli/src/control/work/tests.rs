@@ -1317,6 +1317,22 @@ fn work_setup_run_enforces_trust_executes_recipe_and_preserves_worktree_on_failu
     );
     assert!(ran.data["stdout"].as_str().unwrap().contains("ran-ok"));
 
+    // An agent runs what the user trusted, for a worktree it made itself.
+    std::fs::remove_file(linked.join("setup-ran.txt")).unwrap();
+    let by_agent = execute_with_context(
+        WorkCommand::Setup {
+            command: WorkSetupCommand::Run {
+                worktree: linked.clone(),
+                project: None,
+                skip: false,
+            },
+        },
+        &hosted_agent_context(),
+    )
+    .unwrap();
+    assert_eq!(by_agent.data["executed"], true);
+    assert!(linked.join("setup-ran.txt").exists());
+
     // A failing command returns work_setup_failed and preserves the worktree and copies.
     std::fs::write(
         primary.join(".cagents/worktree.toml"),

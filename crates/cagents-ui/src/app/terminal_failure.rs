@@ -434,6 +434,10 @@ fn known_failure(code: &str) -> (&'static str, &'static str) {
             "Another running terminal already holds this terminal's work.",
         ),
         "start_failed" => ("start_failed", "The terminal could not be started."),
+        SETUP_NOT_STARTED => (
+            SETUP_NOT_STARTED,
+            "The worktree's setup commands didn't start.",
+        ),
         "terminal_directory_missing" => (
             "terminal_directory_missing",
             "The terminal's launch directory is missing.",
@@ -1034,6 +1038,8 @@ impl Cagents {
             details.incident = Some(*incident);
             if let Some(guidance) = guidance {
                 details.consequence = Cow::Borrowed(guidance);
+            } else if *code == SETUP_NOT_STARTED {
+                details.consequence = SETUP_NOT_STARTED_GUIDANCE.into();
             }
             return Some(details);
         }

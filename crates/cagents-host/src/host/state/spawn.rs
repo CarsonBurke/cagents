@@ -622,7 +622,7 @@ pub(super) fn start_terminal_view_owned_reserved(
         None
     };
     let setup = (crate::upgrade::is_worktree_setup_recipe(&session.launch) && adoption.is_none())
-        .then(|| setup_start::admit(shared, client_id, &session, pending_pane));
+        .then(|| setup_start::admit(shared, &session, pending_pane));
     let first_setup = matches!(setup, Some(Ok(())));
     let mut original_reservation = None;
     let (holder_recovery, publication_source, pending_reservation) = {
@@ -924,12 +924,7 @@ pub(super) fn start_terminal_view_owned_reserved(
                     }
                 };
                 match prepare() {
-                    Ok(authority) => {
-                        if first_setup {
-                            setup_start::record(shared, client_id, terminal_id);
-                        }
-                        authority
-                    }
+                    Ok(authority) => authority,
                     Err(error) => {
                         shared
                             .lock()

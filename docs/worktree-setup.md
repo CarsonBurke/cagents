@@ -139,10 +139,9 @@ requests default to no intent. This metadata never authorizes automatic shell
 replay after restart or an uncertain creation result.
 
 The window asks the daemon to reserve the setup terminal's ID, then saves its
-pane. The daemon starts a setup recipe only from that saved pane, for the
-person or a session on that computer with Full approvals, under an ID it reserved
-and nothing has used, and only while the recipe is exactly what the main
-checkout's trusted file gives for that worktree. It spends the ID before the
+pane. The daemon starts a setup recipe only from that saved pane, under an ID it
+reserved and nothing has used, and only while the recipe is exactly what the
+main checkout's trusted file gives for that worktree. It spends the ID before the
 process starts. A restarted daemon knows no earlier reservations, so it refuses
 every saved setup recipe. In a device window, that daemon is the device's.
 
