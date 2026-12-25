@@ -15,6 +15,9 @@ copy and run. Choose **Trust commands** once you have read them; they run in a
 terminal in the new worktree. Until you do, only the files are copied. **Skip
 setup** leaves both out for that worktree.
 
+If the file can't be used, the worktree is created without it, and a notice says
+what is wrong with it.
+
 The Worktrees pane shows how it went on the worktree's row while that terminal is
 open: **Setting up**, **Setup finished** or **Setup failed**. Choose it to go to
 the terminal.

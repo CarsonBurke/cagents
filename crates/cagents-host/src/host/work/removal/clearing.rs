@@ -44,7 +44,13 @@ impl Handle {
         let repository = RepositoryService::system("git");
         let now_ms = crate::chat::now_ms().unwrap_or_default();
         let snapshot = self.forge_snapshot(&plan.project).ok().flatten();
-        let stays = landing::elsewhere(snapshot.as_deref(), &plan.inspection, cancellation)?
+        let locked =
+            super::restore::lock_of(&subject.item.project, &plan.inspection, cancellation)?;
+        let elsewhere = match locked {
+            Some(locked) => Some(locked),
+            None => landing::elsewhere(snapshot.as_deref(), &plan.inspection, cancellation)?,
+        };
+        let stays = elsewhere
             .or_else(|| loses(&plan))
             .map(Stays::Lasting)
             .or_else(|| stashed(&repository, &plan.inspection, cancellation).map(Stays::Lasting))

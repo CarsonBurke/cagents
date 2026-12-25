@@ -721,6 +721,11 @@ Its uncommitted changes are saved first, and you can
 [restore them](#restore-what-a-removal-kept).
 [Removing a worktree](#removing-a-worktree) covers doing it from a terminal.
 
+A worktree locked with `git worktree lock` stays. Its lock badge shows the
+reason on hover, and deleting it says the reason and the command that unlocks
+it; cagents never lifts a lock you set. It also locks worktrees itself for a
+moment while it creates, deletes or restores them, and says so instead.
+
 A new worktree can take the place of one whose folder is gone. Commits that only
 the old one still knew are saved in a snapshot first. If Git still keeps changes
 you staged there, an unfinished merge or rebase, settings you gave that worktree
@@ -743,14 +748,21 @@ what you typed as the branch instead. Without a key, or when Linear can't be
 reached, the dialog says so and the branch is the ID, with the title from a URL.
 
 The dialog says what it will create: a new branch and what that starts from, or
-a branch that exists already, here or on a remote. A base such as `main` means
-your local branch. If it is behind its remote copy, as last fetched, the dialog
+a branch that exists already, here or on a remote. **Base branch** is only for a
+new branch. For an existing one the dialog says it isn't used and keeps it.
+**Clear base branch** empties it. A base such as `main` means your local branch.
+If it is behind its remote copy, as last fetched, the dialog
 says by how many commits and offers the remote one. A branch that starts from a
 remote one, as a new branch does by default, starts from what the remote has at
 that moment, if your repository fetches that branch. If the remote can't be
 reached within ten seconds or would need you to sign in, it starts from the last
 fetch and the notice says so. If the branch has a worktree already, the dialog
-says where, and **Open worktree** takes you there.
+says where, and **Open worktree** takes you there. If that worktree's folder is
+gone, **Remove its record** frees the branch, unless Git's record still holds
+staged changes or something else that would be lost; the dialog then says what,
+with the commands that bring the worktree back or let it go. A worktree that may
+be on a disk that isn't connected, by the same signs as above, and one you locked
+are left alone, and the dialog says what to do.
 
 What the new branch started from is also what its changes are compared with
 afterwards. Once another branch shares a later commit with it, such as `main`

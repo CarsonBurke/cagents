@@ -829,6 +829,101 @@ fn a_stash_made_since_the_review_keeps_the_branch() {
     assert_eq!(kept_branch, Err(Failure::retry("busy")));
 }
 
+/// Clearing the way for a branch takes a record nothing else hangs on, and
+/// never a folder or a session nobody was asked about.
+#[test]
+fn only_a_record_is_removed_to_free_its_branch() {
+    let record = |sessions| {
+        Answer::Reviewed(Arc::new(Review {
+            content: Content::Missing {
+                branch: Some("refs/heads/feature".into()),
+                token: "missing".into(),
+            },
+            merged_pull_request: None,
+            unpushed: None,
+            sessions,
+            judgement: None,
+        }))
+    };
+    let path = Path::new("/my work");
+    let listed = || Ok(true);
+    let delete = |consent: &Consent| {
+        assert!(matches!(
+            consent,
+            Consent::Review { review, delete_branch: false } if review.token() == Some("missing")
+        ));
+        Ok(Done::default())
+    };
+    let removed = remove_record(path, record(Vec::new()), delete, listed);
+    assert_eq!(removed, Ok(Box::default()));
+    assert_eq!(
+        remove_record(
+            path,
+            record(Vec::new()),
+            |_| Err(Failure::reconfirm("It changed.")),
+            listed
+        ),
+        Err("It changed.".into())
+    );
+
+    let open = Session {
+        id: TerminalId::new(),
+        kind: SessionKind::Terminal,
+        working: false,
+    };
+    for answer in [
+        record(vec![open]),
+        Answer::clean(),
+        Answer::Refused("Git still keeps staged changes for it.".into()),
+        Answer::DeviceRemovable(None),
+    ] {
+        let kept = remove_record(path, answer, |_| panic!("nothing may be deleted"), listed);
+        assert!(kept.is_err(), "{kept:?}");
+    }
+
+    // Only the person can know whether its disk will be back.
+    let disconnected = Answer::Reviewed(Arc::new(Review {
+        content: Content::Disconnected {
+            branch: Some("feature".into()),
+            token: "missing".into(),
+        },
+        merged_pull_request: None,
+        unpushed: None,
+        sessions: Vec::new(),
+        judgement: None,
+    }));
+    let kept = remove_record(
+        path,
+        disconnected,
+        |_| panic!("nothing may be deleted"),
+        listed,
+    )
+    .unwrap_err();
+    assert!(kept.contains("a disk that isn't connected"), "{kept}");
+    // The app's own deletion saves what the command drops.
+    let (own, command) = (
+        kept.find("in the Worktrees pane"),
+        kept.find("\ngit worktree remove '/my work'\n"),
+    );
+    assert!(own.is_some() && own < command, "{kept}");
+    assert!(kept.contains("on another device"), "{kept}");
+
+    // A refusal counts as removed only if Git is known not to list it.
+    let refused = |listed: Result<bool, String>| {
+        remove_record(
+            path,
+            Answer::Refused("Git no longer records it.".into()),
+            |_| panic!("nothing may be deleted"),
+            || listed,
+        )
+    };
+    assert_eq!(refused(Ok(false)), Ok(Box::default()));
+    assert_eq!(
+        refused(Err("No connection.".into())),
+        Err("Git no longer records it.".into())
+    );
+}
+
 /// A lost answer is a deletion only when Git no longer lists the worktree,
 /// and then the notice still says to look for the snapshot.
 #[test]

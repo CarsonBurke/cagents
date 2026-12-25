@@ -55,6 +55,68 @@ pub(super) async fn deleted(
     .unwrap_or_else(|error| Err(Failure::retry(error.to_string())))
 }
 
+/// Removes Git's record of a worktree whose folder is gone, in its turn.
+pub(super) async fn record_removed(subject: Subject) -> Result<Box<Done>, String> {
+    in_turn(&DELETIONS, move || {
+        remove_record(
+            &subject.path,
+            review(&subject),
+            |consent| delete(&subject, consent),
+            || project_ui::worktree_is_listed(&subject),
+        )
+    })
+    .await
+    .unwrap_or_else(|error| Err(error.to_string()))
+}
+
+/// Has `delete` remove what `answer` reviewed at `path` only if that is the
+/// record of a deleted worktree alone: nobody was shown what else would go, or
+/// asked about a disk.
+fn remove_record(
+    path: &Path,
+    answer: Answer,
+    delete: impl FnOnce(&Consent) -> Result<Done, Failure>,
+    is_listed: impl FnOnce() -> Result<bool, String>,
+) -> Result<Box<Done>, String> {
+    if let Some(reason) = answer.refusal() {
+        // Something else may have removed it since, which is all that was asked.
+        return if is_listed() == Ok(false) {
+            Ok(Box::default())
+        } else {
+            Err(reason)
+        };
+    }
+    let Some(review) = answer.review() else {
+        return Err("Update cagents on that device, then try again.".into());
+    };
+    match &review.content {
+        Content::Missing { .. } => {}
+        Content::Disconnected { .. } => {
+            return Err(format!(
+                "It may be on a disk that isn't connected. If so, connect the disk: Git needs the \
+                 record to use it again.\n\n\
+                 If it is gone for good, delete it in the Worktrees pane if it is still listed \
+                 there, which saves commits that only its log still has. Otherwise run this in \
+                 the project, which drops them:\n\
+                 git worktree remove {}\n\n{}",
+                crate::process::shell_quote(&path.to_string_lossy()),
+                crate::repository::ON_ANOTHER_DEVICE
+            ));
+        }
+        Content::Inspected(_) => return Err("Its folder is there again.".into()),
+    }
+    if !review.sessions.is_empty() {
+        return Err("Chats or terminals are still open in it. Close them, then try again.".into());
+    }
+    let consent = Consent::Review {
+        review: Arc::new(review.clone()),
+        delete_branch: false,
+    };
+    delete(&consent)
+        .map(Box::new)
+        .map_err(|failure| failure.reason)
+}
+
 /// Names listed in one line before "and N more".
 const NAMED: usize = 3;
 

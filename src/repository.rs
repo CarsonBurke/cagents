@@ -18,9 +18,7 @@ pub use isolated_git::IsolatedGitChild;
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub use managed_worktrees::{isolated_git_test, retained_managed_fixture_directory};
-#[cfg(feature = "host")]
-pub use missing_worktree::may_be_disconnected;
-pub use missing_worktree::{MissingWorktree, RecordedWork};
+pub use missing_worktree::{MissingWorktree, RecordedWork, may_be_disconnected};
 mod operation_store;
 mod parse;
 #[cfg(target_os = "macos")]
@@ -137,7 +135,10 @@ use crate::fs_safety;
 use crate::model::{OperationId, WorktreeId};
 #[cfg(all(test, feature = "ui"))]
 use crate::persistence::StateStore;
-pub use cagents_repository::git::{RemoteRecord, ValidatedBranchName, ValidationError};
+pub use cagents_repository::git::{
+    CREATION_LOCK, DeadRecord, ON_ANOTHER_DEVICE, RemoteRecord, ValidatedBranchName,
+    ValidationError, lock_label, unlock_command, worktree_locked,
+};
 #[doc(hidden)]
 pub use cagents_repository::git_read;
 use serde::{Deserialize, Serialize};
@@ -2587,6 +2588,18 @@ pub struct CreateWorktreeRequest {
     pub replaces_missing: bool,
 }
 
+impl CreateWorktreeRequest {
+    /// Whether it checks out a branch that exists, here or on a remote, rather
+    /// than making one. A new branch neither tracks nor starts from itself.
+    pub fn checks_out_existing(&self) -> bool {
+        self.track || matches!(&self.base, BaseRevision::LocalBranch(base) if *base == self.branch)
+    }
+}
+
+/// How the refusal of a base for an existing branch goes on after its name. A
+/// form knows the refusal by it.
+pub const BASE_OF_EXISTING_BRANCH: &str = " already exists, and Base branch is only for a new branch; clear Base branch or enter a new name";
+
 /// Whether Git registers `worktree` at `destination` while its folder is gone.
 fn missing_registration(worktree: &WorktreeRecord, destination: &Path) -> bool {
     worktree.path == destination
@@ -2596,6 +2609,34 @@ fn missing_registration(worktree: &WorktreeRecord, destination: &Path) -> bool {
             fs::symlink_metadata(&worktree.path),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound
         )
+}
+
+/// The refusal of `branch`, which `worktree` of the repository `common` has
+/// checked out.
+fn branch_checked_out(
+    branch: &ValidatedBranchName,
+    worktree: &WorktreeRecord,
+    common: &Path,
+) -> ValidationError {
+    let path = &worktree.path;
+    let record = if worktree.lock.locked {
+        DeadRecord::Locked(worktree.lock.reason.clone())
+    } else if matches!(
+        fs::symlink_metadata(path),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound
+    ) && crate::workspace_model::registered_linked_worktree(common, path)
+        .is_some_and(|admin| !may_be_disconnected(path, common, &admin))
+    {
+        DeadRecord::Gone
+    } else {
+        DeadRecord::Unsure
+    };
+    ValidationError::BranchCheckedOut {
+        branch: branch.as_str().to_owned(),
+        path: path.clone(),
+        missing: !path.exists(),
+        record,
+    }
 }
 
 /// User intent, resolved without creating directories or changing Git refs.

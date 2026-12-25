@@ -79,9 +79,13 @@ impl Handle {
         if fetch {
             self.fetch(&subject.request.path)?;
         }
-        let inspection = analysis::inspect(&subject.request, &self.0.cancellation)
-            .map_err(|error| error.to_string())?;
-        Ok(subject.plan(inspection))
+        let cancellation = &self.0.cancellation;
+        let inspection =
+            analysis::inspect(&subject.request, cancellation).map_err(|error| error.to_string())?;
+        match restore::lock_of(&subject.item.project, &inspection, cancellation)? {
+            Some(locked) => Err(locked),
+            None => Ok(subject.plan(inspection)),
+        }
     }
 
     /// [`Self::removal_plan`] with what the plan itself can't say.

@@ -18,7 +18,10 @@ use crate::{
         state::{ClientId, SharedHost},
         worktree_removal::{Reservation, ensure_left},
     },
-    repository::{RepositoryService, WorktreeRecord, may_be_disconnected, refuse_nested_worktrees},
+    repository::{
+        CREATION_LOCK, ON_ANOTHER_DEVICE, RepositoryService, WorktreeRecord, may_be_disconnected,
+        refuse_nested_worktrees,
+    },
     worktree_cleanup::{
         FencedTarget, WORKTREE_CHANGED, WRITTEN_MEANWHILE, recover_now, remove_confirmed,
         running_windows, survey, underway,
@@ -49,9 +52,51 @@ fn unkept(error: ContentError) -> String {
 }
 
 /// The same for one whose folder is gone.
-fn unkept_missing(repository: &Path, path: &Path, error: ContentError) -> String {
+fn unkept_missing(
+    repository: &Path,
+    path: &Path,
+    common: &Path,
+    admin: &Path,
+    error: &ContentError,
+    cancellation: &CancellationToken,
+) -> String {
+    let ways_out = ways_out(repository, path, common, admin, "them", cancellation);
+    format!("{error}. {ways_out}")
+}
+
+/// How to keep or discard `what` only Git's record of the missing worktree at
+/// `path` holds. `common` is the repository's Git directory, `admin` the
+/// worktree's.
+fn ways_out(
+    repository: &Path,
+    path: &Path,
+    common: &Path,
+    admin: &Path,
+    what: &str,
+    cancellation: &CancellationToken,
+) -> String {
+    // Made again where a disk is mounted, it would hide the one on the disk.
+    let first = if may_be_disconnected(path, common, admin) {
+        "It may be on a disk that isn't connected. If so, it is still there: connect the disk. "
+    } else {
+        ""
+    };
+    let bring_back = service()
+        .bring_back_advice(admin, path, cancellation)
+        // Discarding must not be left to look like the way to keep it.
+        .unwrap_or_else(|error| {
+            format!(
+                "How to bring that worktree back couldn't be worked out: {error}\n\n\
+                 Try again before you discard anything. If its folder was moved, run this in \
+                 the folder:\n\
+                 git worktree repair"
+            )
+        });
     let remove = restore::remove_command(repository, path);
-    format!("{error}. To discard them, run {remove}.")
+    format!(
+        "{first}{ON_ANOTHER_DEVICE}\n\n{bring_back}\n\n\
+         To discard {what} and anything else only that record holds, run {remove}."
+    )
 }
 
 /// A linked worktree as Git lists it now.
@@ -73,9 +118,22 @@ fn locate(
     if !repository.is_absolute() || !path.is_absolute() {
         return Err("The worktree path must be absolute".into());
     }
-    let records = service()
-        .list_worktrees(repository, cancellation)
-        .map_err(|error| error.to_string())?;
+    let list = || {
+        service()
+            .list_worktrees(repository, cancellation)
+            .map_err(|error| error.to_string())
+    };
+    let mut records = list()?;
+    // As for a restore, asking again tries again, which may end the lock.
+    if records
+        .iter()
+        .find(|record| record.path == path)
+        .and_then(|record| record.lock.reason.as_deref())
+        .is_some_and(|reason| underway(repository, path, reason).is_some())
+    {
+        recover_now(repository);
+        records = list()?;
+    }
     let index = records
         .iter()
         .position(|record| record.path == path)
@@ -99,20 +157,22 @@ fn locate(
             Some(path.canonicalize().map_err(|error| error.to_string())?)
         }
     };
+    let reason = record.lock.reason.as_deref();
+    // The window that asks may own the creation whose lock this is, and clear
+    // it, so the inspection reports it.
+    let creating =
+        folder.is_some() && reason.is_some_and(|reason| reason.starts_with(CREATION_LOCK));
+    if record.lock.locked && !creating {
+        // One that can still be put back couldn't be once it is unlocked.
+        return Err(restore::locked(
+            repository,
+            path,
+            reason,
+            folder.is_some(),
+            cancellation,
+        )?);
+    }
     if folder.is_none() {
-        if record.lock.locked {
-            let reason = record.lock.reason.as_deref();
-            // As for a restore, asking again tries again.
-            if reason.is_some_and(|reason| underway(repository, path, reason).is_some()) {
-                recover_now(repository);
-            }
-            // One that can still be put back couldn't be once it is unlocked.
-            return Err(restore::progress(repository, path, reason, cancellation)?
-                .and_then(|progress| restore::unfinished(repository, path, &progress))
-                .unwrap_or_else(|| {
-                    "This worktree is locked. Unlock it with git worktree unlock first.".into()
-                }));
-        }
         refuse_nested_worktrees(path, &records)?;
     }
     Ok(Located {
@@ -186,9 +246,15 @@ fn refuse_losing_record(
     {
         None => Ok((common.to_owned(), admin)),
         Some(work) => Err(format!(
-            "This worktree's folder is gone, but Git still keeps {work} for it. If the folder \
-             moved, run `git worktree repair` in it. To discard {work}, run {}.",
-            restore::remove_command(repository, path)
+            "This worktree's folder is gone, but Git still keeps {work} for it. {}",
+            ways_out(
+                repository,
+                path,
+                common,
+                &admin,
+                &work.to_string(),
+                cancellation
+            )
         )),
     }
 }
@@ -238,8 +304,9 @@ pub(in crate::host) fn review(
         None => {
             service().refuse_losing_detached_commits(repository, &record, cancellation)?;
             let (common, admin) = refuse_losing_record(repository, path, cancellation)?;
-            analysis::abandoned(repository, &common, &admin, true, cancellation)
-                .map_err(|error| unkept_missing(repository, path, error))?;
+            analysis::abandoned(repository, &common, &admin, true, cancellation).map_err(
+                |error| unkept_missing(repository, path, &common, &admin, &error, cancellation),
+            )?;
             let branch = short_branch(&record).map(str::to_owned);
             let token = missing_token(&record);
             let content = if may_be_disconnected(path, &common, &admin) {
@@ -585,7 +652,7 @@ fn delete_missing(
         return Ok(changed(WORKTREE_CHANGED));
     }
     let snapshot = keep_abandoned(repository, &common, &admin, record, cancellation)
-        .map_err(|error| unkept_missing(repository, path, error))?;
+        .map_err(|error| unkept_missing(repository, path, &common, &admin, &error, cancellation))?;
     // Without `--force`, Git keeps a folder that comes back with changes
     // or untracked files.
     let command = branch::git_command(repository)

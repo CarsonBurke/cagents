@@ -3488,9 +3488,11 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         };
         let existing = local.is_some() || selected_remote.is_some();
         if existing && !input.base.trim().is_empty() {
-            return Err(ValidationError::InvalidBase(
-                "An existing branch keeps its history; clear the base override or choose a new branch".into()
-            ).into());
+            return Err(ValidationError::InvalidBase(format!(
+                "{}{BASE_OF_EXISTING_BRANCH}",
+                branch.as_str()
+            ))
+            .into());
         }
         let listed = self.list_worktrees(&repository, cancellation)?;
         let (base, track) = if let Some((remote, name)) = selected_remote {
@@ -3561,12 +3563,7 @@ impl<E: ProcessExecutor> RepositoryService<E> {
             worktree.branch.as_deref() == Some(branch.full_ref().as_str())
                 && !missing_registration(worktree, &destination)
         }) {
-            return Err(ValidationError::BranchCheckedOut {
-                branch: branch.as_str().to_owned(),
-                path: worktree.path.clone(),
-                missing: !worktree.path.exists(),
-            }
-            .into());
+            return Err(branch_checked_out(&branch, worktree, &common_dir).into());
         }
         // Said after it, as the folder in the way is often that worktree's.
         if inspect_destination(&destination) != DestinationResidualState::Absent {

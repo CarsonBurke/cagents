@@ -833,11 +833,11 @@ impl<E: ProcessExecutor> RepositoryService<E> {
                             && missing_registration(worktree, &journal.request.destination))
                 })
             {
-                return Err(ValidationError::BranchCheckedOut {
-                    branch: journal.request.branch.as_str().to_owned(),
-                    path: worktree.path.clone(),
-                    missing: !worktree.path.exists(),
-                }
+                return Err(branch_checked_out(
+                    &journal.request.branch,
+                    worktree,
+                    &journal.common_dir,
+                )
                 .into());
             }
             // Fetch is a mutation too: journal its intention before updating any

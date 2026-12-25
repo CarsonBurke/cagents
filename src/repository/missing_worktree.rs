@@ -114,6 +114,45 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         Ok((!staged_nothing).then_some(RecordedWork::Staged))
     }
 
+    /// How to get the missing worktree recorded at `admin` back at `path` with
+    /// all that Git still keeps of it, each command on a line of its own.
+    pub fn bring_back_advice(
+        &self,
+        admin: &Path,
+        path: &Path,
+        cancellation: &CancellationToken,
+    ) -> Result<String, RepositoryError> {
+        // `git merge --squash` and `git stash pop` leave conflicts without an
+        // unfinished operation.
+        let unmerged = self.run_checked(
+            &self.record_read(admin, &["ls-files", "--unmerged", "-z"]),
+            cancellation,
+        )?;
+        let conflicts = if unmerged.stdout.is_empty() {
+            ""
+        } else {
+            // A hook that stages what it finds would settle every conflict.
+            "\n\nFiles in conflict stay missing until you run this there for each. If one side \
+             deleted it, use --ours or --theirs instead of --merge, whichever brings it back:\n\
+             git -c core.hooksPath=/dev/null restore --merge FILE"
+        };
+        let submodules = if holds_submodules(admin)
+            .map_err(|error| ValidationError::Io(error.to_string()))?
+        {
+            "\n\nSubmodule folders come back empty. Git keeps their commits and staged changes, \
+             but git submodule update would check out the recorded commits and drop what is staged."
+        } else {
+            ""
+        };
+        Ok(format!(
+            "To bring that worktree back, run:\n\
+             {bring_back}{conflicts}{submodules}\n\n\
+             If its folder was moved, run this in the folder instead:\n\
+             git worktree repair",
+            bring_back = bring_back_command(admin, path),
+        ))
+    }
+
     /// A setting that somebody gave the worktree at `admin` alone. Git writes
     /// some itself for a sparse checkout, whose patterns are chosen again as
     /// easily, and gives a new worktree a copy of the main one's.
@@ -222,8 +261,7 @@ impl MissingWorktree {
             )
         })?;
         // The window may show a project of another computer.
-        let elsewhere =
-            format!("{elsewhere} If the project is on another device, run the commands there.");
+        let elsewhere = format!("{elsewhere} {ON_ANOTHER_DEVICE}");
         let gone = format!("The folder of the worktree at {place} is gone");
         // Git would refuse too, but only once the new worktree has begun.
         if record.lock.locked {
@@ -272,39 +310,13 @@ impl MissingWorktree {
             .recorded_work(&admin, cancellation)
             .map_err(|error| unreadable(&error))?
         {
-            // `git merge --squash` and `git stash pop` leave conflicts without
-            // an unfinished operation.
-            let unmerged = service
-                .run_checked(
-                    &service.record_read(&admin, &["ls-files", "--unmerged", "-z"]),
-                    cancellation,
-                )
+            let bring_back = service
+                .bring_back_advice(&admin, path, cancellation)
                 .map_err(|error| unreadable(&error))?;
-            let conflicts = if unmerged.stdout.is_empty() {
-                ""
-            } else {
-                // A hook that stages what it finds would settle every conflict.
-                "\n\nFiles in conflict stay missing until you run this there for each. If one \
-                 side deleted it, use --ours or --theirs instead of --merge, whichever brings it \
-                 back:\n\
-                 git -c core.hooksPath=/dev/null restore --merge FILE"
-            };
-            let submodules = if holds_submodules(&admin).map_err(|error| unreadable(&error))? {
-                "\n\nSubmodule folders come back empty. Git keeps their commits and staged \
-                 changes, but git submodule update would check out the recorded commits and drop \
-                 what is staged."
-            } else {
-                ""
-            };
             return Err(format!(
                 "Git still keeps {work} of the worktree that was at {place}, which making a \
-                 worktree there again would lose. {elsewhere}\n\n\
-                 To bring that worktree back, run:\n\
-                 {bring_back}{conflicts}{submodules}\n\n\
-                 If its folder was moved, run this in the folder instead:\n\
-                 git worktree repair\n\n\
-                 To do without {work}, {discard}",
-                bring_back = bring_back_command(&admin, path),
+                 worktree there again would lose. {elsewhere}\n\n{bring_back}\n\n\
+                 To do without {work}, {discard}"
             ));
         }
         let abandoned =
@@ -328,7 +340,6 @@ impl MissingWorktree {
 
 /// Whether the worktree recorded at `admin`, which isn't at `path`, may be on a
 /// disk that isn't connected rather than deleted.
-#[cfg(feature = "host")]
 pub fn may_be_disconnected(path: &Path, common: &Path, admin: &Path) -> bool {
     left_of(path.parent().unwrap_or(path), common).is_none_or(|left| !changed_since(&left, admin))
 }
