@@ -73,6 +73,9 @@ pub(super) struct State {
     asking: Vec<usize>,
     /// What each agent last listed, kept from one opening to the next.
     listings: HashMap<AccountId, Listing>,
+    /// When the conversations this window closed lately were known to have
+    /// stopped. What they did before then was done here.
+    stopped: HashMap<Identity, i64>,
     /// The agents being asked now, whichever opening asked them, so opening
     /// the picker again starts no second one.
     in_flight: HashSet<AccountId>,
@@ -251,6 +254,9 @@ struct Row {
     directory: PathBuf,
     account: String,
     updated_at_unix_ms: i64,
+    /// When its transcript was last written, once found. Unlike the time
+    /// above, saving, renaming or closing its pane leaves this alone.
+    written_at_unix_ms: Option<i64>,
     open: bool,
     /// Whether it is open in another window, which this one can't go to.
     elsewhere: bool,
@@ -301,6 +307,7 @@ impl Row {
             directory: launch.recipe.working_directory.clone(),
             account,
             updated_at_unix_ms: entry.updated_at_unix_ms,
+            written_at_unix_ms: None,
             open: entry.open,
             elsewhere: false,
             held: false,
@@ -324,6 +331,7 @@ impl Row {
             directory: found.directory().to_path_buf(),
             account,
             updated_at_unix_ms: found.updated_at_unix_ms,
+            written_at_unix_ms: Some(found.updated_at_unix_ms),
             open: false,
             elsewhere: false,
             held: false,
@@ -357,6 +365,7 @@ impl Row {
             directory: listed.directory.clone(),
             account,
             updated_at_unix_ms: listed.updated_at_unix_ms.unwrap_or(0),
+            written_at_unix_ms: None,
             open: false,
             elsewhere: false,
             held: false,
@@ -2178,6 +2187,9 @@ impl Cagents {
                         }
                         row.title.clone_from(shown);
                     }
+                    // It may have gone on in a terminal since it was saved.
+                    row.written_at_unix_ms = Some(found.updated_at_unix_ms);
+                    row.updated_at_unix_ms = row.updated_at_unix_ms.max(found.updated_at_unix_ms);
                     row.summary = Some(found.summary.clone());
                     row.bytes = Some(found.bytes);
                     row.place.clone_from(place);
@@ -2605,6 +2617,44 @@ impl Cagents {
         let terminals = &self.resume_ui.in_terminals;
         !terminals.is_empty()
             && terminals.contains(&(conversation.clone(), directory.to_path_buf()))
+    }
+
+    /// Notes that the closed conversation of `session` has stopped, so that
+    /// what it did until now isn't taken for another program at work.
+    pub(super) fn note_conversation_stopped(&mut self, session: &chat::Session) {
+        let launch = &session.launch;
+        let (Some(id), Some(now)) = (launch.session_id.as_deref(), chat::now_ms()) else {
+            return;
+        };
+        let now = i64::try_from(now).unwrap_or(i64::MAX);
+        let stopped = &mut self.resume_ui.stopped;
+        stopped.retain(|_, at| now - *at < RECENT_MS);
+        stopped.insert(identity(launch.provider, Some(id), &launch.recipe), now);
+    }
+
+    #[cfg(test)]
+    pub(super) fn knows_conversation_stopped(&self, session: &chat::Session) -> bool {
+        let launch = &session.launch;
+        let identity = identity(
+            launch.provider,
+            launch.session_id.as_deref(),
+            &launch.recipe,
+        );
+        self.resume_ui.stopped.contains_key(&identity)
+    }
+
+    /// Whether what `row` last did was done by this window's own chat, which
+    /// has stopped or which resuming it waits for.
+    fn last_ran_here(&self, row: &Row) -> bool {
+        let Source::Saved(entry) = &row.source else {
+            return false;
+        };
+        let stopped = row
+            .identity
+            .as_ref()
+            .and_then(|identity| self.resume_ui.stopped.get(identity));
+        stopped.is_some_and(|stopped| row.written_at_unix_ms <= Some(*stopped))
+            || self.has_background_close(&entry.session)
     }
 
     /// Whether `entry` is open where this window can't go to it, so that
