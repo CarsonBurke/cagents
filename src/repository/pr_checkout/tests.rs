@@ -1726,7 +1726,9 @@ printf paused > "$CAGENTS_PR_GITDIR_FD/checkout-paused"
 }
 
 /// Cancels a checkout held up in a hook as it prepares to write `reference`.
-fn cancelled_while_a_hook_holds(reference: &str) {
+/// With `leaves_a_program`, the hook has started one by then that the cancel
+/// can't reach.
+fn cancelled_while_a_hook_holds(reference: &str, leaves_a_program: bool) {
     let fixture = Fixture::new(true);
     let new = fixture.advance(|root| fs::write(root.join("file"), "new\n").unwrap());
     // Another checkout's, which isn't this one's to remove.
@@ -1753,13 +1755,29 @@ fn cancelled_while_a_hook_holds(reference: &str) {
     let ran = fixture.root.join(".git/hook-ran");
     let script = r#"#!/bin/sh
 [ "$1" = prepared ] && /usr/bin/grep -qF ' REFERENCE' || exit 0
+LEAVE
 echo $$ > 'RAN.new'
 /bin/mv 'RAN.new' 'RAN'
 exec /bin/sleep 90
 "#;
+    // In a session of its own, still holding what it inherited. It ends by
+    // itself, so a failing test leaves nothing behind.
+    let left = |name: &str| fixture.root.join(".git/hooks").join(name);
+    let leave = r#"/usr/bin/python3 -c 'import os,sys; os.setsid(); os.execv(sys.argv[1],sys.argv[1:])' /bin/sh -c '
+: > "$1/left-started"
+turns=0
+while [ ! -e "$1/left-release" ] && [ "$turns" -lt 600 ]; do
+ /bin/sleep 0.1
+ turns=$((turns + 1))
+done
+: > "$1/left-ended"
+' left 'HOOKS' </dev/null >/dev/null 2>&1 &
+while [ ! -e 'HOOKS/left-started' ]; do /bin/sleep 0.02; done"#
+        .replace("HOOKS", fixture.root.join(".git/hooks").to_str().unwrap());
     fs::write(
         &hook,
         script
+            .replace("LEAVE", if leaves_a_program { &leave } else { ":" })
             .replace("REFERENCE", reference)
             .replace("RAN", ran.to_str().unwrap()),
     )
@@ -1770,6 +1788,9 @@ exec /bin/sleep 90
     let cancel = CancellationToken::default();
     let failure = std::thread::scope(|scope| {
         let worker = scope.spawn(|| {
+            if leaves_a_program {
+                effect::LEFTOVER_WAIT_IN_TEST.set(Duration::from_millis(200));
+            }
             fixture
                 .service
                 .reconcile_existing_pr_checkout(&plan, &cancel)
@@ -1784,8 +1805,26 @@ exec /bin/sleep 90
     });
     assert_eq!(
         failure,
-        PrCheckoutFailure::cancelled(&fixture.root.canonicalize().unwrap())
+        PrCheckoutFailure::cancelled(&fixture.root.canonicalize().unwrap(), leaves_a_program)
     );
+    assert_eq!(
+        failure
+            .detail
+            .contains("is still running and wasn't stopped"),
+        leaves_a_program
+    );
+    if leaves_a_program {
+        assert!(
+            !left("left-ended").exists(),
+            "the cancel must neither wait for the program nor stop it"
+        );
+        fs::write(left("left-release"), b"").unwrap();
+        let deadline = Instant::now() + crate::test_timing::EVENTUALLY;
+        while !left("left-ended").exists() {
+            assert!(Instant::now() < deadline, "it was stopped after all");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
     fs::remove_file(&ran).unwrap();
     assert_eq!(state(), before);
     assert_eq!(entries(), held, "the operation left something behind");
@@ -1802,7 +1841,7 @@ fn cancelling_a_fetch_leaves_the_checkout_and_nothing_else() {
     )) {
         return;
     }
-    cancelled_while_a_hook_holds("refs/cagents/pr-checkout/");
+    cancelled_while_a_hook_holds("refs/cagents/pr-checkout/", false);
 }
 
 /// By then the pull request has been fetched, and Git holds the branch.
@@ -1815,7 +1854,21 @@ fn cancelling_before_the_checkout_is_updated_removes_what_was_fetched() {
     )) {
         return;
     }
-    cancelled_while_a_hook_holds("refs/heads/feature");
+    cancelled_while_a_hook_holds("refs/heads/feature", false);
+}
+
+/// What is left running holds the operation's lease, which says nothing about
+/// whether the checkout was changed: by then it hadn't been.
+#[test]
+fn cancelling_while_a_program_a_hook_left_runs_still_changes_nothing() {
+    if isolated_fixture_case(concat!(
+        module_path!(),
+        "::",
+        stringify!(cancelling_while_a_program_a_hook_left_runs_still_changes_nothing)
+    )) {
+        return;
+    }
+    cancelled_while_a_hook_holds("refs/heads/feature", true);
 }
 
 #[test]
@@ -2430,6 +2483,92 @@ fn detached_policy_descendant_is_retained_through_settlement(cancelled: bool) {
         git_text(&fixture.root, &["rev-parse", "HEAD"]),
         new.as_str()
     );
+}
+
+#[test]
+fn a_program_a_hook_leaves_running_does_not_hold_the_checkout_open() {
+    if isolated_fixture_case(concat!(
+        module_path!(),
+        "::",
+        stringify!(a_program_a_hook_leaves_running_does_not_hold_the_checkout_open)
+    )) {
+        return;
+    }
+    let fixture = Fixture::new(true);
+    let new = fixture.advance(|root| fs::write(root.join("file"), "new\n").unwrap());
+    let policy = fixture.root.join(".git/leftover-policy");
+    fs::create_dir(&policy).unwrap();
+    run_git(
+        &fixture.root,
+        &["config", "core.hooksPath", policy.to_str().unwrap()],
+    );
+    let hook = policy.join("post-index-change");
+    // In the hook's own process group, as a hook starts one with `&`. It ends
+    // by itself, so a failing test leaves nothing behind.
+    fs::write(
+        &hook,
+        r#"#!/bin/sh
+[ "${CAGENTS_PR_MODE:-}" = effect ] || exit 0
+/bin/sh -c '
+ printf started > "$CAGENTS_PR_PRIVATE/leftover-started"
+ turns=0
+ while [ ! -e "$CAGENTS_PR_PRIVATE/release-leftover" ] && [ "$turns" -lt 600 ]; do
+  /bin/sleep 0.1
+  turns=$((turns + 1))
+ done
+ printf ended > "$CAGENTS_PR_PRIVATE/leftover-ended"
+' </dev/null >/dev/null 2>&1 &
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o700)).unwrap();
+    let plan = fixture.prepare(&fixture.request(new.clone()));
+    effect::LEFTOVER_WAIT_IN_TEST.set(Duration::from_millis(200));
+    let failure = fixture.apply(&plan).unwrap_err();
+
+    let operation = fs::read_dir(fixture.root.join(".git"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.join("leftover-started").exists())
+        .expect("the operation's evidence is kept");
+    assert!(
+        !operation.join("leftover-ended").exists(),
+        "the checkout must neither wait for the program nor stop it"
+    );
+    assert_eq!(failure.kind, PrCheckoutFailureKind::PartialOrUnknown);
+    assert!(
+        failure.detail.contains("is still running"),
+        "{}",
+        failure.detail
+    );
+    assert_eq!(
+        git_text(&fixture.root, &["rev-parse", "HEAD"]),
+        new.as_str()
+    );
+    assert_eq!(fs::read(fixture.root.join("file")).unwrap(), b"new\n");
+    let removable = || {
+        cagents_os::worktree_protection::acquire(
+            &cagents_os::user_runtime::runtime_directory().unwrap(),
+            &fixture.root.canonicalize().unwrap(),
+            true,
+        )
+        .is_ok()
+    };
+    assert!(
+        !removable(),
+        "the worktree stays protected while the program runs in it"
+    );
+
+    fs::write(operation.join("release-leftover"), b"release").unwrap();
+    let deadline = Instant::now() + crate::test_timing::EVENTUALLY;
+    while !removable() {
+        assert!(
+            Instant::now() < deadline,
+            "the program's exit frees the worktree"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(operation.join("leftover-ended").exists());
 }
 
 #[test]

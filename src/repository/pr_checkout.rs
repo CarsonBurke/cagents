@@ -48,6 +48,10 @@ pub enum PrCheckoutDisposition {
     FastForwardAndRepair,
 }
 
+/// All there is to say of a checkout that was cancelled before it changed
+/// anything and left nothing behind.
+pub const CHECKOUT_CANCELLED: &str = "The checkout was cancelled. Nothing was changed.";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PrCheckoutFailureKind {
     Refused,
@@ -77,8 +81,19 @@ impl PrCheckoutFailure {
         }
     }
 
-    fn cancelled(path: &Path) -> Self {
-        Self::refused(path, "The checkout was cancelled. Nothing was changed.")
+    /// Of a checkout cancelled before it changed anything. `left_running` is
+    /// whether something it started, which a cancel can't reach, runs on.
+    fn cancelled(path: &Path, left_running: bool) -> Self {
+        if left_running {
+            Self::refused(
+                path,
+                format!(
+                    "{CHECKOUT_CANCELLED} Something it started is still running and wasn't stopped, such as a program left by a Git hook or Git's credential cache. It may still change the worktree."
+                ),
+            )
+        } else {
+            Self::refused(path, CHECKOUT_CANCELLED)
+        }
     }
 }
 

@@ -126,8 +126,8 @@ pub mod test_fixture {
     pub use crate::test_fixture::isolated_case::isolated_fixture_case;
 }
 pub use pr_checkout::{
-    ExistingPrCheckoutPlan, ExistingPrCheckoutRequest, PrCheckoutDisposition, PrCheckoutFailure,
-    PrCheckoutFailureKind, PrCheckoutTracking, VerifiedPrCheckout,
+    CHECKOUT_CANCELLED, ExistingPrCheckoutPlan, ExistingPrCheckoutRequest, PrCheckoutDisposition,
+    PrCheckoutFailure, PrCheckoutFailureKind, PrCheckoutTracking, VerifiedPrCheckout,
 };
 pub use pr_creation::PrWorktreeCreationConsent;
 

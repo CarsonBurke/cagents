@@ -12,7 +12,6 @@ use std::time::Duration;
 /// Follows "NAME runs an older cagents that".
 const CANNOT_CREATE: &str = "can't set up and follow a new worktree for another computer";
 pub(crate) const CANNOT_CHECK_OUT: &str = "can't check a pull request out for another computer";
-const CANNOT_CANCEL_CHECKOUT: &str = "can't cancel a checkout, so this one runs to its end";
 
 fn ask(request: &Request, cancel: &CancellationToken) -> Result<Reply, Unanswered> {
     let (within, cannot) = match request {
@@ -190,12 +189,16 @@ pub fn prepare_pull_request(
 /// as the device said when the checkout was prepared, or nothing where it can
 /// be cancelled.
 pub fn checkout_runs_to_its_end() -> Option<String> {
-    (crate::device::is_remote() && !repository_change::device_stops_changes()).then(|| {
-        crate::device_service::device_outdated(
-            crate::device::selected().map(|device| device.name.as_str()),
-            CANNOT_CANCEL_CHECKOUT,
-        )
-    })
+    let device = crate::device::selected()?;
+    (!repository_change::device_stops_changes()).then(|| runs_to_its_end(&device.name))
+}
+
+/// Said while the checkout runs, which updating `device` could cut short.
+fn runs_to_its_end(device: &str) -> String {
+    format!(
+        "{device} runs an older cagents that can't cancel a checkout, so this one runs to its end. \
+         Once it's done, run `cagents device update {device}`."
+    )
 }
 
 /// Checks out what `plan` was confirmed for. Cancelling it leaves the checkout
@@ -413,6 +416,16 @@ mod tests {
             self.asked.push(request.clone());
             self.replies.pop_front().expect("no further step expected")
         }
+    }
+
+    /// The older device would let an update cut the running checkout short.
+    #[test]
+    fn a_running_checkout_is_not_to_be_interrupted_by_an_update() {
+        assert_eq!(
+            runs_to_its_end("laptop"),
+            "laptop runs an older cagents that can't cancel a checkout, so this one runs to its \
+             end. Once it's done, run `cagents device update laptop`."
+        );
     }
 
     #[test]

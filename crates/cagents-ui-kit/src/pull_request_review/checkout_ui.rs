@@ -1,7 +1,9 @@
 //! An existing checkout is offered, reconciled on a worker, then opened from
 //! a verified receipt. Merely finding a similarly named branch grants nothing.
 use super::*;
-use crate::repository::{ExistingPrCheckoutPlan, PrCheckoutDisposition, VerifiedPrCheckout};
+use crate::repository::{
+    CHECKOUT_CANCELLED, ExistingPrCheckoutPlan, PrCheckoutDisposition, VerifiedPrCheckout,
+};
 
 const STALE_EXISTING_CHECKOUT_NOTICE: &str =
     "The PR branch, source or head changed. Prepare checkout again.";
@@ -46,6 +48,14 @@ impl Confirmation {
     /// Whether a checkout runs that Cancel checkout stops.
     pub(super) fn cancellable(&self) -> bool {
         self.busy() && self.runs_to_its_end.is_none()
+    }
+    /// Whether the checkout ended in a way that has to be looked into before
+    /// it is tried again, unlike one cancelled in time.
+    fn needs_inspection(&self) -> bool {
+        self.accepted
+            && !self.busy()
+            && self.completed.is_none()
+            && self.error.as_deref() != Some(CHECKOUT_CANCELLED)
     }
     pub(super) fn reset(&mut self) {
         if let Some(cancel) = self.cancellation.take() {
@@ -433,7 +443,7 @@ impl State {
         if let Some(error) = &self.existing_checkout.error {
             rows.push(design::caption(error).into());
         }
-        if self.existing_checkout.accepted && !busy && self.existing_checkout.completed.is_none() {
+        if self.existing_checkout.needs_inspection() {
             rows.push(
                 design::caption(
                     "Inspect this outcome, then prepare checkout again before retrying.",
@@ -1172,9 +1182,12 @@ pub(crate) mod tests {
 
     #[test]
     fn a_cancelled_checkout_is_told_as_its_device_reported_it() {
-        for outcome in [
-            "The checkout was cancelled. Nothing was changed.",
-            "The daemon closed the connection. The checkout may or may not have finished.",
+        for (outcome, inspect) in [
+            (CHECKOUT_CANCELLED, false),
+            (
+                "The daemon closed the connection. The checkout may or may not have finished.",
+                true,
+            ),
         ] {
             let (mut state, ticket) = pending_checkout(None);
             drop(state.update(super::super::Action::ExistingCheckout(Action::Cancel)));
@@ -1183,6 +1196,7 @@ pub(crate) mod tests {
             assert!(state.existing_checkout.busy());
             finish(&mut state, ticket, outcome);
             assert_eq!(state.existing_checkout_error(), Some(outcome));
+            assert_eq!(state.existing_checkout.needs_inspection(), inspect);
         }
     }
 
