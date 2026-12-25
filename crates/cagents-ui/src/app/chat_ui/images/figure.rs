@@ -311,6 +311,7 @@ impl Figures {
         Shared {
             figures: self.clone(),
             child,
+            answer: 0,
             at: None,
         }
     }
@@ -648,6 +649,24 @@ impl Figures {
         })
     }
 
+    /// The pixels the transcript now draws of the picture `source` reads.
+    pub(super) fn drawn(&self, source: &ViewerSource) -> Option<iced::widget::image::Handle> {
+        let store = self.store();
+        store.entries.values().find_map(|entry| {
+            let State::Ready { handle, path, .. } = &entry.state else {
+                return None;
+            };
+            let same = match source {
+                ViewerSource::File(file, _) => path.as_ref() == Some(file),
+                ViewerSource::Committed(picture, _) => {
+                    crate::chat_pictures::committed(&entry.key.url).as_ref() == Some(picture)
+                }
+                ViewerSource::Transcript(..) | ViewerSource::Attachment(_) => false,
+            };
+            same.then(|| handle.clone())
+        })
+    }
+
     fn url(&self, id: u64, child: bool) -> Option<markdown::Uri> {
         let store = self.store();
         let entry = store.entries.get(&id)?;
@@ -672,14 +691,25 @@ impl Figures {
 }
 
 /// What a prepared item draws its images through: its conversation's
-/// [`Figures`], whether it belongs to a child conversation, and when it was
-/// finished.
+/// [`Figures`], whether it belongs to a child conversation, which message it
+/// is, and when it was finished.
 #[derive(Clone, Default)]
 pub(in crate::app) struct Shared {
     figures: Figures,
     child: bool,
+    /// The [`answer_id`] of the message.
+    answer: u64,
     /// In Unix milliseconds.
     at: Option<u64>,
+}
+
+/// Names the message the transcript keeps under `key` in a [`Command`], which
+/// a menu needs to be `Copy`. One address may be shown by several messages.
+fn answer_id(key: &str) -> u64 {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut hasher = DefaultHasher::new();
+    key.hash(&mut hasher);
+    hasher.finish()
 }
 
 /// How much later than its message a file's last change may be and still be
@@ -1117,8 +1147,11 @@ pub(super) fn sync(runtime: &Runtime) {
 /// What a reader can do with an image from its context menu or by clicking.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Command {
-    /// Opens the preview in the image viewer, or the source without one.
-    Open,
+    /// Opens the preview in the image viewer, with the other pictures of the
+    /// message `answer` names ([`answer_id`]), or the source without one.
+    Open {
+        answer: u64,
+    },
     CopyPath,
     OpenSource,
     CopyLink,
@@ -1174,9 +1207,14 @@ fn menu(
 }
 
 impl Shared {
-    /// As shown by a message finished `at`, in Unix milliseconds.
-    pub(in crate::app::chat_ui) fn finished(self, at: Option<u64>) -> Self {
-        Self { at, ..self }
+    /// As shown by the message the transcript keeps under `key`, finished
+    /// `at`, in Unix milliseconds.
+    pub(in crate::app::chat_ui) fn finished(self, key: &str, at: Option<u64>) -> Self {
+        Self {
+            answer: answer_id(key),
+            at,
+            ..self
+        }
     }
 
     /// Changes whenever any image this item could show draws differently.
@@ -1300,6 +1338,9 @@ impl Shared {
             alt
         };
         let name = clipped(name, NAME).into_owned();
+        let open = Command::Open {
+            answer: self.answer,
+        };
         let mark = || sighted(target, id, sight);
         let line = |glyph, tip: Option<String>, note| {
             line(url, glyph, name.clone(), tip, note, target, id, kind)
@@ -1311,7 +1352,7 @@ impl Shared {
                     .class(crate::ui_controls::control_style(false, None))
                     .padding(0)
                     .name(name.clone())
-                    .on_press(action(Action::Figure(target, id, Command::Open)));
+                    .on_press(action(Action::Figure(target, id, open)));
                 let preview = crate::interaction::context_menu_lazy(
                     crate::interaction::tooltip(preview, name.clone()),
                     move || {
@@ -1319,7 +1360,7 @@ impl Shared {
                             target,
                             id,
                             &[
-                                ("Open image", MenuEntry::Figure(Command::Open)),
+                                ("Open image", MenuEntry::Figure(open)),
                                 ("Copy image", MenuEntry::CopyImage(image)),
                                 copy_source(kind),
                                 ("Open image source", MenuEntry::Figure(Command::OpenSource)),
@@ -1491,6 +1532,69 @@ fn copy_source(kind: Kind) -> (&'static str, MenuEntry) {
     }
 }
 
+/// The viewer's entry for the picture at `url`, without its pixels; none for
+/// one that isn't read here.
+fn viewer_entry(url: &str, origin: &Origin) -> Option<super::Entry> {
+    match Kind::of(url) {
+        Kind::Local => located(url, &origin.root, origin.child)
+            .map(|path| super::Entry::figure(path, origin.clone())),
+        // A device's repository isn't read from here.
+        Kind::Committed if origin.device.is_none() => crate::chat_pictures::committed(url)
+            .map(|picture| super::Entry::committed(url, picture, origin.clone())),
+        Kind::Committed | Kind::Web | Kind::Other => None,
+    }
+}
+
+/// The viewer over the pictures the message `answer` names shows, in reading
+/// order, opened at `url`, which `handle` holds. Pictures that can't be shown
+/// are left out, as is one only linked or named until it is known to be there.
+/// Without that message's own text, as for one agents sent each other, `url`
+/// opens alone.
+fn gallery(
+    runtime: &Runtime,
+    answer: u64,
+    url: &markdown::Uri,
+    handle: iced::widget::image::Handle,
+) -> Option<Gallery> {
+    let origin = Origin::of(runtime);
+    let pressed = viewer_entry(url, &origin)?;
+    let shared = runtime.figures.shared(origin.child);
+    let pictures = runtime
+        .presentation_cache()
+        .iter()
+        .find(|(key, _)| answer_id(key) == answer)
+        .map(|(_, cached)| cached.markdown.pictures())
+        .unwrap_or_default();
+    let mut entries: Vec<super::Entry> = Vec::with_capacity(pictures.len());
+    for (url, place) in pictures {
+        let shown = match shared.look(url) {
+            Look::Picture(_) => true,
+            Look::Coming => place == markdown::Place::Written,
+            Look::Absent => false,
+        };
+        // One shown twice is stepped through once.
+        if shown
+            && let Some(entry) = viewer_entry(url, &origin)
+            && entries.iter().all(|known| known.path != entry.path)
+        {
+            entries.push(entry);
+        }
+    }
+    let selected = entries.iter().position(|entry| entry.path == pressed.path);
+    let selected = selected.unwrap_or_else(|| {
+        entries = vec![pressed];
+        0
+    });
+    Some(Gallery::answer(
+        runtime.selected_subagent.clone(),
+        runtime.figures.clone(),
+        &origin,
+        entries,
+        selected,
+        handle,
+    ))
+}
+
 impl Cagents {
     /// Acts on Markdown image `id` that the conversation `target` shows.
     pub(in crate::app) fn figure_command(
@@ -1510,19 +1614,16 @@ impl Cagents {
         let root = runtime.session.launch.recipe.working_directory.clone();
         let document = runtime.document_link_origin();
         match command {
-            Command::Open => match ready {
-                Some((handle, path)) => {
-                    let transcript = runtime.selected_subagent.clone();
-                    let origin = Origin::of(runtime);
-                    let gallery = match path {
-                        Some(path) => Gallery::figure(transcript, path, origin, handle),
-                        None => Gallery::committed(transcript, &url, origin, handle),
-                    };
-                    runtime.show_image(gallery, crate::interaction::key_pressed_control());
-                    self.focus_image_viewer(target)
+            Command::Open { answer } => {
+                let opened = ready.and_then(|(handle, _)| gallery(runtime, answer, &url, handle));
+                match opened {
+                    Some(opened) => {
+                        runtime.show_image(opened, crate::interaction::key_pressed_control());
+                        self.focus_image_viewer(target)
+                    }
+                    None => self.figure_command(target, id, Command::OpenSource),
                 }
-                None => self.figure_command(target, id, Command::OpenSource),
-            },
+            }
             Command::OpenSource => {
                 self.open_document_link_from(Some(target.card), document.as_deref(), &url)
             }

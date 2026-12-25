@@ -1613,6 +1613,34 @@ fn a_linked_or_named_picture_is_shown_beneath_the_text_that_names_it() {
 }
 
 #[test]
+fn an_answers_pictures_are_listed_in_reading_order() {
+    let content = Content::parse(
+        "- ![Listed](/z.png)\n\n\
+         | Before | After |\n|---|---|\n\
+         | ![Before](/y.png) | ![After](/a.png) |\n\n\
+         > ![Quoted](https://example.com/m.png)\n\n\
+         It is `/tmp/b.png`.\n\n\
+         ![Again](/y.png)",
+    );
+    let pictures: Vec<_> = content
+        .pictures()
+        .into_iter()
+        .map(|(url, place)| (&**url, place))
+        .collect();
+    assert_eq!(
+        pictures,
+        [
+            ("/z.png", Place::Written),
+            ("/y.png", Place::Written),
+            ("/a.png", Place::Written),
+            ("https://example.com/m.png", Place::Written),
+            ("/tmp/b.png", Place::Beneath),
+            ("/y.png", Place::Written),
+        ]
+    );
+}
+
+#[test]
 fn a_link_beside_its_own_picture_keeps_its_words() {
     let content = Content::parse("![Shot](/a.png) [Open full size](/a.png)");
     let items = shown(content.items());

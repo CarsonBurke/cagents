@@ -1656,7 +1656,7 @@ impl Action {
                 ImageRef::Transcript(target, _) | ImageRef::Viewer(ViewerHost::Pane(target), _),
                 ImageCommand::OpenExternally,
             )
-            | Self::Figure(target, _, FigureCommand::Open | FigureCommand::OpenSource) => {
+            | Self::Figure(target, _, FigureCommand::Open { .. } | FigureCommand::OpenSource) => {
                 Some(*target)
             }
             // The copy the window keeps of a page is this computer's.

@@ -741,6 +741,7 @@ fn gallery_navigation_wraps_and_resets_pan_and_zoom() {
         error: None,
         unreadable: None,
         source: None,
+        reload: None,
     };
     let mut gallery = Gallery {
         entries: vec![entry("a"), entry("b")],
@@ -753,7 +754,7 @@ fn gallery_navigation_wraps_and_resets_pan_and_zoom() {
         origin: None,
         serial: 1,
         reading: None,
-        reload: None,
+        figures: None,
         suspended: false,
         keyboard: None,
         opener: None,
@@ -813,7 +814,7 @@ fn a_suspended_attachment_returns_pixels_and_rejects_an_older_read() {
     gallery.suspend();
     assert_eq!(budget.available_pixels(), 4);
     assert!(
-        matches!(&gallery.reload, Some(ViewerSource::Attachment(source)) if source == &attachment)
+        matches!(&gallery.entries[0].reload, Some(ViewerSource::Attachment(source)) if source == &attachment)
     );
     assert_eq!(gallery.position(), (1, 1));
 
@@ -857,7 +858,14 @@ fn a_figure_viewer_reloads_its_file_after_suspension() {
         child: false,
         device: None,
     };
-    let mut gallery = Gallery::figure(None, path, origin, handle);
+    let mut gallery = Gallery::answer(
+        None,
+        Default::default(),
+        &origin,
+        vec![Entry::figure(path, origin.clone())],
+        0,
+        handle,
+    );
     assert_eq!(budget.available_pixels(), 0);
     gallery.suspend();
     assert_eq!(budget.available_pixels(), 4);
@@ -865,12 +873,75 @@ fn a_figure_viewer_reloads_its_file_after_suspension() {
     assert!(gallery.resume(resume, true));
     drop(gallery.read(ViewerHost::Dialog));
     let (serial, id) = gallery.awaiting();
-    let result = gallery.reload.as_ref().unwrap().read();
+    let result = gallery.source().unwrap().read();
     gallery.loaded(serial, &id, result);
     assert_eq!(
         pixel_size(gallery.entries[0].shown().unwrap()),
         Some((1, 1))
     );
+}
+
+#[test]
+fn an_answers_pictures_are_stepped_through_holding_only_the_one_shown() {
+    let directory = tempfile::tempdir().unwrap();
+    let paths = ["before.png", "after.png"].map(|name| directory.path().join(name));
+    let bytes = png();
+    for path in &paths {
+        std::fs::write(path, &bytes).unwrap();
+    }
+    let budget = Budget::new(bytes.len(), 4);
+    let Loaded::Ready(handle) = bounded_handle(bytes, &budget) else {
+        panic!("the fixture fits the pixel budget");
+    };
+    let origin = Origin {
+        root: directory.path().to_owned(),
+        child: false,
+        device: None,
+    };
+    let entries = paths
+        .iter()
+        .map(|path| Entry::figure(path.clone(), origin.clone()))
+        .collect();
+    let mut gallery = Gallery::answer(None, Default::default(), &origin, entries, 0, handle);
+    let read = |gallery: &mut Gallery| {
+        let (serial, id) = gallery.awaiting();
+        let result = gallery.source().unwrap().read();
+        gallery.loaded(serial, &id, result);
+    };
+    assert_eq!(gallery.position(), (1, 2));
+    assert!(gallery.entries[1].shown().is_none());
+
+    drop(gallery.next(ViewerHost::Dialog, true));
+    assert_eq!(
+        budget.available_pixels(),
+        4,
+        "the picture stepped off gives its pixels back"
+    );
+    read(&mut gallery);
+    assert_eq!(gallery.position(), (2, 2));
+    assert!(gallery.entries[1].full.is_some());
+    assert!(gallery.entries[1].label.ends_with("after.png"));
+
+    // Hiding and showing the chat reads the picture shown, and only it.
+    gallery.suspend();
+    assert!(gallery.entries.iter().all(|entry| entry.shown().is_none()));
+    let (resume, _) = gallery.awaiting();
+    assert!(gallery.resume(resume, true));
+    drop(gallery.read(ViewerHost::Dialog));
+    read(&mut gallery);
+    assert_eq!(gallery.position(), (2, 2));
+    assert!(gallery.entries[1].full.is_some());
+    assert!(gallery.entries[0].shown().is_none());
+
+    // A file gone since says so, and the arrows still work.
+    std::fs::remove_file(&paths[0]).unwrap();
+    drop(gallery.next(ViewerHost::Dialog, true));
+    read(&mut gallery);
+    assert_eq!(gallery.position(), (1, 2));
+    assert!(gallery.entries[0].error.is_some());
+    drop(gallery.next(ViewerHost::Dialog, false));
+    read(&mut gallery);
+    assert!(gallery.entries[1].full.is_some());
 }
 
 #[test]
@@ -907,6 +978,7 @@ fn a_stored_copy_that_could_not_be_read_is_not_offered_until_a_read_finds_it() {
             started_at: None,
             at: None,
         })),
+        reload: None,
     };
     let mut gallery = Gallery {
         entries: vec![entry("a"), entry("b")],
@@ -923,7 +995,7 @@ fn a_stored_copy_that_could_not_be_read_is_not_offered_until_a_read_finds_it() {
         }),
         serial: 0,
         reading: None,
-        reload: None,
+        figures: None,
         suspended: false,
         keyboard: None,
         opener: None,
@@ -1061,6 +1133,7 @@ fn the_viewer_says_a_previewed_pictures_full_size_copy_is_unavailable() {
             started_at: None,
             at: None,
         })),
+        reload: None,
     };
     let mut gallery = Gallery {
         entries: vec![entry(Some(pixels()))],
@@ -1077,7 +1150,7 @@ fn the_viewer_says_a_previewed_pictures_full_size_copy_is_unavailable() {
         }),
         serial: 0,
         reading: None,
-        reload: None,
+        figures: None,
         suspended: false,
         keyboard: None,
         opener: None,
@@ -1140,6 +1213,7 @@ fn the_viewer_keeps_only_the_shown_pictures_whole_read() {
             started_at: None,
             at: None,
         })),
+        reload: None,
     };
     let mut gallery = Gallery {
         entries: vec![entry("a"), entry("b")],
@@ -1156,7 +1230,7 @@ fn the_viewer_keeps_only_the_shown_pictures_whole_read() {
         }),
         serial: 0,
         reading: None,
-        reload: None,
+        figures: None,
         suspended: false,
         keyboard: None,
         opener: None,

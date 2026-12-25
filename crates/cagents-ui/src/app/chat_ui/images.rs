@@ -1356,6 +1356,9 @@ struct Entry {
     /// The item the whole picture is read from; a device file is opened
     /// whole already.
     source: Option<Arc<chat::Item>>,
+    /// Where an attachment or an answer's picture, which has no item of its
+    /// own, is read from.
+    reload: Option<ViewerSource>,
 }
 impl Entry {
     /// The viewer's entry for `item`, the picture at `position` of its
@@ -1399,7 +1402,47 @@ impl Entry {
             error: None,
             unreadable: None,
             source: Some(item.clone()),
+            reload: None,
         })
+    }
+    /// The file at `path`, on `device` or this computer, without its pixels.
+    fn file(path: &Path, device: Option<&str>) -> Self {
+        Self {
+            id: "file".into(),
+            row: None,
+            stored: None,
+            // Keep non-UTF8 filenames and literal URL characters exact.
+            path: Url::from_file_path(path)
+                .map(|url| url.to_string())
+                .unwrap_or_default(),
+            label: format!("{} · {}", device.unwrap_or("This computer"), path.display()),
+            preview: None,
+            full: None,
+            full_tiled: None,
+            error: None,
+            unreadable: None,
+            source: None,
+            reload: None,
+        }
+    }
+    /// A picture an answer shows from the file at `path`, without its pixels.
+    fn figure(path: PathBuf, origin: Origin) -> Self {
+        let mut entry = Self::file(&path, origin.device.as_deref());
+        entry.reload = Some(ViewerSource::File(path, origin));
+        entry
+    }
+    /// A picture an answer shows from the conversation's repository at a
+    /// commit, without its pixels. Its source is its address, `url`.
+    fn committed(
+        url: &str,
+        picture: crate::chat_pictures::CommittedPicture,
+        origin: Origin,
+    ) -> Self {
+        let mut entry = Self::file(Path::new(""), None);
+        entry.path = url.to_owned();
+        entry.label = picture.name().to_owned();
+        entry.reload = Some(ViewerSource::Committed(picture, origin));
+        entry
     }
     /// The entry's literal file path, for Copy image path. Managed snapshot
     /// paths are non-authority hints and inline data has no path.
@@ -1505,7 +1548,7 @@ pub(in crate::app) struct Gallery {
     /// closes when the pane shows another ([`sync`]).
     transcript: Option<String>,
     /// Whether the images are the transcript's own, which [`Self::refresh`]
-    /// keeps up with, rather than one file a figure or device opened.
+    /// keeps up with, rather than a draft's, an answer's or a device's.
     from_transcript: bool,
     /// Where the conversation's pictures are read from.
     origin: Option<Origin>,
@@ -1513,7 +1556,9 @@ pub(in crate::app) struct Gallery {
     serial: u64,
     /// The read of the shown entry's whole picture, stopped with the gallery.
     reading: Option<iced::task::Handle>,
-    reload: Option<ViewerSource>,
+    /// The previews the transcript draws an answer's pictures from. One
+    /// browsed to is taken from there when it is, rather than read again.
+    figures: Option<figure::Figures>,
     suspended: bool,
     /// What in a pane's viewer has the keyboard, as it was last heard to.
     keyboard: Option<ViewerFocus>,
@@ -1527,23 +1572,10 @@ impl Gallery {
         device: Option<&str>,
         handle: iced::widget::image::Handle,
     ) -> Self {
+        let mut entry = Entry::file(&path, device);
+        entry.set_full(Some(handle));
         Self {
-            entries: vec![Entry {
-                id: "file".into(),
-                row: None,
-                stored: None,
-                // Keep non-UTF8 filenames and literal URL characters exact.
-                path: Url::from_file_path(&path)
-                    .map(|url| url.to_string())
-                    .unwrap_or_default(),
-                label: format!("{} · {}", device.unwrap_or("This computer"), path.display()),
-                preview: None,
-                full_tiled: tiled_if_large(&handle),
-                full: Some(handle),
-                error: None,
-                unreadable: None,
-                source: None,
-            }],
+            entries: vec![entry],
             selected: 0,
             remote: device.is_some(),
             reset: 0,
@@ -1553,45 +1585,40 @@ impl Gallery {
             origin: None,
             serial: 0,
             reading: None,
-            reload: None,
+            figures: None,
             suspended: false,
             keyboard: None,
             opener: None,
         }
     }
-    /// A decoded figure opened from this transcript, with its resolved read
-    /// source kept for a reveal after the pane releases its pixels.
-    fn figure(
+    /// The pictures of one answer in this transcript, opened at the one at
+    /// `selected`, which `handle` holds. The others hold no pixels until they
+    /// are shown.
+    fn answer(
         transcript: Option<String>,
-        path: PathBuf,
-        origin: Origin,
+        figures: figure::Figures,
+        origin: &Origin,
+        mut entries: Vec<Entry>,
+        selected: usize,
         handle: iced::widget::image::Handle,
     ) -> Self {
-        let mut gallery = Self::file(path.clone(), origin.device.as_deref(), handle);
-        gallery.transcript = transcript;
-        gallery.reload = Some(ViewerSource::File(path, origin));
-        gallery
-    }
-
-    /// A figure the conversation's repository holds at a commit, opened as
-    /// [`Self::figure`] opens a file. Its source is its address, `url`.
-    fn committed(
-        transcript: Option<String>,
-        url: &str,
-        origin: Origin,
-        handle: iced::widget::image::Handle,
-    ) -> Self {
-        let mut gallery = Self::file(PathBuf::new(), None, handle);
-        let entry = &mut gallery.entries[0];
-        entry.path = url.to_owned();
-        let picture = crate::chat_pictures::committed(url);
-        entry.label = picture
-            .as_ref()
-            .map_or(url, |picture| picture.name())
-            .to_owned();
-        gallery.transcript = transcript;
-        gallery.reload = picture.map(|picture| ViewerSource::Committed(picture, origin));
-        gallery
+        entries[selected].set_full(Some(handle));
+        Self {
+            entries,
+            selected,
+            remote: origin.device.is_some(),
+            reset: 0,
+            geometry: Default::default(),
+            transcript,
+            from_transcript: false,
+            origin: None,
+            serial: 0,
+            reading: None,
+            figures: Some(figures),
+            suspended: false,
+            keyboard: None,
+            opener: None,
+        }
     }
 
     /// An image the draft holds, opened from the composer's tray over the
@@ -1615,6 +1642,7 @@ impl Gallery {
                 error: None,
                 unreadable: None,
                 source: None,
+                reload: Some(ViewerSource::Attachment(attachment)),
             }],
             selected: 0,
             remote: crate::device::is_remote(),
@@ -1625,7 +1653,7 @@ impl Gallery {
             origin: None,
             serial: 0,
             reading: None,
-            reload: Some(ViewerSource::Attachment(attachment)),
+            figures: None,
             suspended: false,
             keyboard: None,
             opener: None,
@@ -1666,7 +1694,7 @@ impl Gallery {
             origin: Some(Origin::of(runtime)),
             serial: 0,
             reading: None,
-            reload: None,
+            figures: None,
             suspended: false,
             keyboard: None,
             opener: None,
@@ -1879,7 +1907,7 @@ impl Gallery {
     /// Where the shown picture's whole pixels are read from, if anywhere.
     fn source(&self) -> Option<ViewerSource> {
         let entry = &self.entries[self.selected];
-        if let Some(source) = &self.reload {
+        if let Some(source) = &entry.reload {
             Some(source.clone())
         } else if let (Some(item), Some(origin)) = (&entry.source, &self.origin) {
             Some(ViewerSource::Transcript(item.clone(), origin.clone()))
@@ -1959,7 +1987,7 @@ impl Gallery {
         }
         // Only the shown picture is held whole, unless it is all there is.
         let entry = &mut self.entries[self.selected];
-        if entry.source.is_some() {
+        if entry.source.is_some() || entry.reload.is_some() {
             entry.set_full(None);
         }
         self.reading = None;
@@ -1970,8 +1998,16 @@ impl Gallery {
             (self.selected + self.entries.len() - 1) % self.entries.len()
         };
         self.reset_view();
+        let entry = &mut self.entries[self.selected];
         // A picture that could not be read is tried again on return.
-        self.entries[self.selected].error = None;
+        entry.error = None;
+        // One the transcript is drawing shows at once, and its pixels are
+        // shared rather than held twice.
+        if let (Some(figures), Some(source)) = (&self.figures, &entry.reload)
+            && let Some(handle) = figures.drawn(source)
+        {
+            entry.set_full(Some(handle));
+        }
         self.read(host)
     }
     fn reset_view(&mut self) {

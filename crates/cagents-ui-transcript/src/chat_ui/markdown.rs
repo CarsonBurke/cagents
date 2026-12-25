@@ -620,6 +620,14 @@ impl Content {
     pub fn images(&self) -> &HashSet<Uri> {
         &self.state.images
     }
+
+    /// Each image the [`Content`] shows and how it came to, in reading order.
+    /// One shown twice is here twice.
+    pub fn pictures(&self) -> Vec<(&Uri, Place)> {
+        let mut pictures = Vec::new();
+        each_image(self.iter(), &mut |url, place| pictures.push((url, place)));
+        pictures
+    }
 }
 
 /// CommonMark discards ASCII spaces at paragraph EOF. Keep them in raw source
@@ -1869,24 +1877,33 @@ pub fn shows_image(item: &Item) -> bool {
 }
 
 fn collect_images<'a>(items: impl IntoIterator<Item = &'a Item>, images: &mut HashSet<Uri>) {
+    each_image(items, &mut |url, _| {
+        images.insert(url.clone());
+    });
+}
+
+/// Visits the images `items` show, within quotes, lists and tables too, in
+/// reading order.
+fn each_image<'a>(
+    items: impl IntoIterator<Item = &'a Item>,
+    visit: &mut dyn FnMut(&'a Uri, Place),
+) {
     for item in items {
         match item {
-            Item::Image { url, .. } => {
-                images.insert(url.clone());
-            }
-            Item::Quote(items) => collect_images(items, images),
+            Item::Image { url, place, .. } => visit(url, *place),
+            Item::Quote(items) => each_image(items, visit),
             Item::List { bullets, .. } => {
                 for bullet in bullets {
-                    collect_images(bullet.items(), images);
+                    each_image(bullet.items(), visit);
                 }
             }
             Item::Table { columns, rows } => {
                 for column in columns {
-                    collect_images(&column.header, images);
+                    each_image(&column.header, visit);
                 }
                 for row in rows {
                     for cell in &row.cells {
-                        collect_images(cell, images);
+                        each_image(cell, visit);
                     }
                 }
             }

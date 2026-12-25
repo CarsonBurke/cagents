@@ -1252,8 +1252,15 @@ fn a_committed_picture_the_repository_cannot_show_says_why() {
     );
     assert_eq!(Reason::TooLarge.label(), "Too large to preview");
 
-    let gallery = Gallery::committed(None, &url, origin(Path::new("/work")), handle(1, 1));
-    assert_eq!(gallery.entries[0].label, "x.png");
+    let entry = viewer_entry(&url, &origin(Path::new("/work"))).unwrap();
+    assert_eq!(
+        (entry.label.as_str(), entry.path.as_str()),
+        ("x.png", &*url)
+    );
+    assert!(
+        viewer_entry(&url, &device(Path::new("/work"))).is_none(),
+        "a device's repository isn't read here"
+    );
 }
 
 #[test]
@@ -1271,4 +1278,125 @@ fn a_file_changed_after_its_message_says_so() {
         !changed_since(at, None),
         "a picture at a commit never changes"
     );
+}
+
+/// Presses the preview of `url` as the message kept under `key` shows it.
+fn open_from(app: &mut Cagents, target: Target, key: &str, url: &str) {
+    let shared = app.chat_runtime(target).unwrap().presentation_cache()[key]
+        .figures
+        .clone();
+    let (mut element, mut tree, node) = laid_out(&shared, target, url);
+    let preview = node.children()[0].bounds();
+    let mut messages = Vec::new();
+    crate::app::chat_ui::test_support::click(
+        &mut element,
+        &mut tree,
+        Layout::new(&node),
+        &crate::app::tests::headless_renderer(),
+        mouse::Cursor::Available(preview.center()),
+        &Rectangle::with_size(Size::new(600.0, 800.0)),
+        &mut messages,
+    );
+    let action = messages
+        .into_iter()
+        .find_map(|message| match message {
+            Message::ChatUi(action @ Action::Figure(..)) => Some(action),
+            _ => None,
+        })
+        .expect("a press opens the picture");
+    drop(app.handle_chat_action(action));
+}
+
+/// The files the open viewer steps through, and the place of the one shown.
+fn stepped(app: &Cagents, target: Target) -> (Vec<String>, usize) {
+    let gallery = app.image_viewer(ViewerHost::Pane(target)).unwrap();
+    let names = gallery.entries.iter().map(|entry| {
+        let (_, name) = entry.path.rsplit_once('/').unwrap();
+        name.to_owned()
+    });
+    (names.collect(), gallery.position().0)
+}
+
+#[test]
+fn a_picture_opens_with_the_others_of_its_own_answer() {
+    use crate::app::chat_ui::test_support::{mounted_chat, said};
+    let (mut app, target, _handle) = mounted_chat(&[
+        said(
+            "first",
+            chat::Role::Assistant,
+            "| Before | After |\n|---|---|\n| ![Before](/z.png) | ![After](/a.png) |",
+        ),
+        said("ask", chat::Role::User, "And the rest?"),
+        said(
+            "second",
+            chat::Role::Assistant,
+            "![After](/a.png)\n\n![Web](https://example.com/w.png)\n\n\
+             ![Gone](/gone.png)\n\nIt is `/named.png`.\n\n\
+             ![Later](/later.png)\n\n![Again](/a.png)",
+        ),
+        said("third", chat::Role::User, "Thanks"),
+        said("alone", chat::Role::Assistant, "![After](/a.png)"),
+    ]);
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    runtime.visible.store(true, Ordering::Relaxed);
+    let pixels = |app: &Cagents| match app
+        .image_viewer(ViewerHost::Pane(target))
+        .unwrap()
+        .selected_image(ViewerHost::Pane(target))
+    {
+        Some(ImageRef::Viewer(_, image)) => Some(image),
+        _ => None,
+    };
+    let answer = |runtime: &mut Runtime, url: &str, outcome: Outcome| {
+        let id = runtime.figures.store().id(Key {
+            url: uri(url),
+            child: false,
+        });
+        let attempt = runtime.figures.begin_for_test(id);
+        drop(complete(runtime, id, attempt, outcome));
+    };
+    let [before, after] = [(2, 1), (1, 2)].map(|(width, height)| handle(width, height));
+    for (url, handle) in [("/z.png", &before), ("/a.png", &after)] {
+        let outcome = Outcome::Ready {
+            handle: handle.clone(),
+            path: Some(url.into()),
+            stamp: None,
+        };
+        answer(runtime, url, outcome);
+    }
+    answer(
+        runtime,
+        "/gone.png",
+        Outcome::Failed {
+            reason: Reason::Missing,
+            detail: String::new(),
+            stamp: None,
+        },
+    );
+
+    open_from(&mut app, target, "first", "/a.png");
+    assert_eq!(
+        stepped(&app, target),
+        (vec!["z.png".to_owned(), "a.png".to_owned()], 2)
+    );
+    let host = ViewerHost::Pane(target);
+    assert!(app.image_viewer(host).unwrap().entries[0].shown().is_none());
+    // The other one shows at once, with the pixels the transcript draws.
+    drop(app.handle_chat_action(Action::ImageNext(host, false)));
+    assert_eq!(stepped(&app, target).1, 1);
+    assert_eq!(pixels(&app), Some(before.id()));
+    assert!(app.image_viewer(host).unwrap().entries[1].shown().is_none());
+
+    // The same picture in the next answer opens that answer's: without the
+    // web one, the missing one and one only named, and once though it is
+    // shown twice. One not read yet is read when it is stepped to.
+    open_from(&mut app, target, "second", "/a.png");
+    assert_eq!(
+        stepped(&app, target),
+        (vec!["a.png".to_owned(), "later.png".to_owned()], 1)
+    );
+    assert_eq!(pixels(&app), Some(after.id()));
+
+    open_from(&mut app, target, "alone", "/a.png");
+    assert_eq!(stepped(&app, target), (vec!["a.png".to_owned()], 1));
 }
