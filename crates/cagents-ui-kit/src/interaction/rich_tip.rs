@@ -61,7 +61,8 @@ impl<'a> TipBody<'a> {
 
     /// What the tooltip says beyond its title, for a control whose
     /// accessible name is the title: its shortcut, rows and notes, one to a
-    /// line. `None` when the title is all it says.
+    /// line and shortcuts in words, but for a [`TipRow::named`] row. `None`
+    /// when the title is all it says.
     pub fn description(&self) -> Option<String> {
         let Self::Rich(tip) = self else {
             return None;
@@ -69,8 +70,8 @@ impl<'a> TipBody<'a> {
         let lines: Vec<String> = tip
             .shortcut
             .iter()
-            .map(|chord| format!("Shortcut: {}", chord.label()))
-            .chain(tip.rows.iter().map(TipRow::plain))
+            .map(|chord| format!("Shortcut: {}", chord.spoken()))
+            .chain(tip.rows.iter().filter(|row| !row.named).map(TipRow::spoken))
             .chain(tip.notes.iter().map(|(text, _)| text.to_string()))
             .collect();
         (!lines.is_empty()).then(|| lines.join("\n"))
@@ -254,6 +255,7 @@ pub struct TipRow<'a> {
     value: TipValue<'a>,
     detail: Option<Cow<'a, str>>,
     tone: TipTone,
+    named: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -283,6 +285,7 @@ impl<'a> TipRow<'a> {
             value: TipValue::Text(value.into()),
             detail: None,
             tone: TipTone::Primary,
+            named: false,
         }
     }
 
@@ -294,6 +297,7 @@ impl<'a> TipRow<'a> {
             value: TipValue::Shortcut(chord.into()),
             detail: None,
             tone: TipTone::Primary,
+            named: false,
         }
     }
 
@@ -306,7 +310,16 @@ impl<'a> TipRow<'a> {
             },
             detail: self.detail.map(|detail| Cow::Owned(detail.into_owned())),
             tone: self.tone,
+            named: self.named,
         }
+    }
+
+    /// Marks what the control's accessible name already says, such as the
+    /// current choice of a picker: the row is shown, and left out of the
+    /// control's description.
+    pub fn named(mut self) -> Self {
+        self.named = true;
+        self
     }
 
     pub fn detail(mut self, detail: impl Into<Cow<'a, str>>) -> Self {
@@ -353,10 +366,23 @@ impl<'a> TipRow<'a> {
     }
 
     fn plain(&self) -> String {
+        self.line(self.value())
+    }
+
+    /// The row as a screen reader says it: [`plain`](Self::plain), but a
+    /// chord in words.
+    fn spoken(&self) -> String {
+        self.line(match &self.value {
+            TipValue::Text(text) => Cow::Borrowed(text),
+            TipValue::Shortcut(chord) => chord.spoken(),
+        })
+    }
+
+    fn line(&self, value: Cow<'_, str>) -> String {
         let mut line = if self.label.is_empty() {
-            self.value().into_owned()
+            value.into_owned()
         } else {
-            format!("{}: {}", self.label, self.value())
+            format!("{}: {value}", self.label)
         };
         if let Some(detail) = &self.detail {
             line.push_str(", ");
@@ -379,14 +405,14 @@ pub mod find {
         RichTip::new("Next match").shortcut("Enter")
     }
 
-    /// Where the matches are listed from the newest, which is up.
-    pub fn newer() -> RichTip<'static> {
-        RichTip::new("Newer match").shortcut("Shift+Enter")
+    /// Where the matches in one message are followed by the older messages.
+    pub fn down() -> RichTip<'static> {
+        RichTip::new("Next match down, then older messages").shortcut("Enter")
     }
 
-    /// See [`newer`].
-    pub fn older() -> RichTip<'static> {
-        RichTip::new("Older match").shortcut("Enter")
+    /// See [`down`].
+    pub fn up() -> RichTip<'static> {
+        RichTip::new("Previous match up, then newer messages").shortcut("Shift+Enter")
     }
 
     pub fn close() -> RichTip<'static> {
@@ -785,14 +811,16 @@ mod tests {
         let tip = TipBody::from(
             RichTip::new("Toggle inspector")
                 .shortcut("Alt+I")
+                .row(TipRow::shortcut("Every pane", "Alt+Shift+I"))
                 .error("Last check failed"),
         );
         assert_eq!(
             tip.description().as_deref(),
-            Some(printed_here(
-                "Shortcut: Alt+I\nLast check failed",
-                "Shortcut: ⌥I\nLast check failed",
-            ))
+            Some(if cfg!(target_os = "macos") {
+                "Shortcut: Option I\nEvery pane: Option Shift I\nLast check failed"
+            } else {
+                "Shortcut: Alt I\nEvery pane: Alt Shift I\nLast check failed"
+            })
         );
         assert_eq!(TipBody::from(RichTip::new("Settings")).description(), None);
         assert_eq!(TipBody::from("Settings").description(), None);

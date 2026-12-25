@@ -110,6 +110,11 @@ impl Registry {
             if !view.retired.contains(&id) || view.panes.iter().any(|pane| pane.id == id) {
                 continue;
             }
+            // The person reopened the conversation meanwhile. Its old pane
+            // would stand beside the new one, and take its messages.
+            if shown_as_successor(&transaction, saved.session.id)? {
+                continue;
+            }
             if super::views::store::owner(&transaction, id)?.is_some()
                 || super::views::store::resource_holder(&transaction, &saved.pane)?.is_some()
             {
@@ -146,6 +151,23 @@ impl Registry {
     }
 }
 
+/// Whether an open pane shows a session that went on from `session`.
+fn shown_as_successor(db: &Connection, session: TerminalId) -> Result<bool, String> {
+    db.query_row(
+        "WITH RECURSIVE later(id) AS (
+             SELECT successor FROM session_lineage_predecessors WHERE predecessor = ?1
+             UNION
+             SELECT p.successor FROM session_lineage_predecessors p
+             JOIN later ON p.predecessor = later.id
+         )
+         SELECT EXISTS(SELECT 1 FROM panes JOIN later ON panes.resource = later.id
+                       WHERE panes.kind IN ('chat', 'terminal'))",
+        [session.to_string()],
+        |row| row.get(0),
+    )
+    .map_err(|error| error.to_string())
+}
+
 pub(in crate::host) fn capture_presentations(record: &mut Record) -> Result<(), String> {
     let dirs = crate::instance::project_dirs()
         .ok_or_else(|| "the data directory is unavailable".to_owned())?;
@@ -160,7 +182,7 @@ fn capture_presentations_at(path: &Path, record: &mut Record) -> Result<(), Stri
         stopping: false,
         provisional_channels: Default::default(),
         concurrency: std::sync::Arc::new(crate::agent_execution::concurrency::Setting::fixed(
-            Default::default(),
+            crate::agent_execution::concurrency::DEFAULT_TOTAL,
         )),
         mail_posted: Default::default(),
         write_turn: super::super::lock::WriteTurn::for_database(path),
@@ -370,9 +392,7 @@ mod tests {
     fn fixture() -> (Registry, Record, Agent) {
         let mut db = Connection::open_in_memory().unwrap();
         let tx = db.transaction().unwrap();
-        super::super::migrate_through(&tx, 0, SCHEMA_VERSION).unwrap();
-        tx.pragma_update(None, "user_version", SCHEMA_VERSION)
-            .unwrap();
+        super::super::schema::create(&tx).unwrap();
         tx.commit().unwrap();
         db.execute_batch("PRAGMA foreign_keys=ON;").unwrap();
         super::super::execution_deltas::install(&db).unwrap();
@@ -481,7 +501,9 @@ mod tests {
                 stopping: false,
                 provisional_channels: Default::default(),
                 concurrency: std::sync::Arc::new(
-                    crate::agent_execution::concurrency::Setting::fixed(Default::default()),
+                    crate::agent_execution::concurrency::Setting::fixed(
+                        crate::agent_execution::concurrency::DEFAULT_TOTAL,
+                    ),
                 ),
                 mail_posted: Default::default(),
                 write_turn: Default::default(),
@@ -1134,6 +1156,39 @@ mod tests {
             .query_row("SELECT closed FROM agents", [], |row| row.get(0))
             .unwrap();
         assert!(closed, "later actual closes must not be undone");
+    }
+
+    #[test]
+    fn a_chat_reopened_since_its_close_does_not_get_its_old_pane_back() {
+        let (mut registry, mut record, agent) = fixture();
+        registry.capture_update_floor(&mut record).unwrap();
+        close_presentation(&registry, &agent);
+        // Reopened twice, so that its pane shows no direct successor.
+        let mut reopened = record.chats[0].clone();
+        for _ in 0..2 {
+            let before = reopened.id;
+            reopened.id = TerminalId::new();
+            drop(
+                registry
+                    .succeed(reopened.id, before, None, |_| false)
+                    .unwrap(),
+            );
+        }
+        let mut view = super::super::views::read(&registry.db, &agent.placement).unwrap();
+        let mut pane = record.presentations[0].pane.clone();
+        pane.id = CardId::new();
+        pane.kind = CardKind::Chat(reopened);
+        view.panes.push(pane);
+        view.revision = super::super::views::store::next_revision(&registry.db).unwrap();
+        store_view(&registry.db, &view);
+
+        registry.restore_update_floor_inner(&mut record).unwrap();
+        assert_eq!(
+            super::super::views::read(&registry.db, &agent.placement).unwrap(),
+            view
+        );
+        assert!(registry.agent(agent.id).unwrap().closed);
+        assert!(record.presentations[0].restored, "it is not tried again");
     }
 
     #[test]

@@ -40,6 +40,7 @@ pub mod clipboard;
 pub mod conversion;
 pub mod frame_pacing;
 pub mod handoff;
+pub mod option_key;
 pub mod platform_specific;
 pub mod recovery;
 pub mod visibility;
@@ -1845,6 +1846,19 @@ async fn run_instance<P>(
                         window.display_may_have_changed();
                     }
 
+                    #[cfg(target_os = "macos")]
+                    if matches!(
+                        event,
+                        winit::event::WindowEvent::Focused(true)
+                    ) || matches!(
+                        &event,
+                        winit::event::WindowEvent::ModifiersChanged(held)
+                            if held.state().alt_key()
+                    ) {
+                        option_key::read_layout();
+                        window.follow_option_key();
+                    }
+
                     #[cfg(wayland_platform)]
                     if matches!(
                         event,
@@ -2311,6 +2325,7 @@ async fn run_instance<P>(
                         display_handle: &display_handle,
                         graphics_settings: &graphics_settings,
                         default_fonts: &default_fonts,
+                        backend: None,
                         runtime: &mut runtime,
                     },
                 )
@@ -2763,20 +2778,45 @@ where
             clipboard::Action::Write { target, contents } => {
                 clipboard.write(target, contents);
             }
-            clipboard::Action::WriteIf { contents, is_current } => {
+            clipboard::Action::WriteIf {
+                contents,
+                is_current,
+                written,
+            } => {
                 if is_current() {
-                    clipboard.write(core::clipboard::Kind::Standard, contents);
+                    match written {
+                        Some(written) => {
+                            clipboard.write_result(contents, move |result| {
+                                let _ = written.send(result);
+                            });
+                        }
+                        None => clipboard
+                            .write(core::clipboard::Kind::Standard, contents),
+                    }
                 }
             }
             clipboard::Action::WriteData(contents, kind) => {
                 clipboard.write_data(kind, ClipboardStoreData(contents))
             }
-            clipboard::Action::WriteDataIf { contents, is_current } => {
+            clipboard::Action::WriteDataIf {
+                contents,
+                is_current,
+                written,
+            } => {
                 if is_current() {
-                    clipboard.write_data(
-                        core::clipboard::Kind::Standard,
-                        ClipboardStoreData(contents),
-                    );
+                    let contents = ClipboardStoreData(contents);
+                    match written {
+                        Some(written) => clipboard.write_data_result(
+                            contents,
+                            move |result| {
+                                let _ = written.send(result);
+                            },
+                        ),
+                        None => clipboard.write_data(
+                            core::clipboard::Kind::Standard,
+                            contents,
+                        ),
+                    }
                 }
             }
             clipboard::Action::ReadData(allowed, tx, kind) => {

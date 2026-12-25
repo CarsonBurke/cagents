@@ -735,11 +735,11 @@ fn command_basis(
 /// The models or surface `window` is limited to, where it is.
 fn model_scope(provider: Provider, window: &UsageWindow) -> Option<&str> {
     match provider {
-        Provider::Claude => claude::window_scope(window).or_else(|| {
-            claude::stable_window_key(&window.key)
-                .split_once(':')
-                .map(|(_, scope)| scope)
-        }),
+        // Fable's allowance spans its versions, also where its name lags
+        // behind the one in use.
+        Provider::Claude => claude::stable_window_key(&window.key)
+            .split_once(':')
+            .map(|(_, scope)| scope),
         Provider::Codex if window.kind == WindowKind::Scoped => codex::window_scope(window),
         Provider::Omp if window.kind == WindowKind::Scoped => omp::window_scope(window),
         _ => None,
@@ -893,7 +893,7 @@ impl fmt::Display for RoutingRefusal {
             Self::LoginNeeded => f.write_str("Sign-in needed"),
             Self::ModelNotOffered => f.write_str("The requested model or effort is unavailable"),
             Self::UsageUnconfirmed { gap } => {
-                write!(f, "Model allowance could not be verified because {gap}")
+                write!(f, "Model usage limit could not be verified because {gap}")
             }
             Self::Limited { .. } => f.write_str("The provider is limiting usage"),
             Self::PermissionDenied => f.write_str("Permission denied"),
@@ -913,7 +913,7 @@ impl fmt::Display for RoutingAlternative<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Refused(refusal) => write!(f, "{refusal}"),
-            Self::LessToSpare => f.write_str("Less of its allowance is at risk of going unused"),
+            Self::LessToSpare => f.write_str("Less of its usage limit is at risk of going unused"),
             Self::InUse => f.write_str("Work on it uses it up before its reset"),
             Self::Risky { risk_basis_points } => write!(
                 f,
@@ -941,7 +941,7 @@ impl fmt::Display for RoutingEvaluation {
             Ok(RoutingBasis::Capacity(score)) => {
                 write!(
                     f,
-                    " — {}% of the {} allowance left",
+                    " — {}% of the {} usage limit left",
                     percent(score.remaining_basis_points),
                     score.window.period()
                 )?;
@@ -999,7 +999,7 @@ fn duration(ms: u64) -> String {
 }
 
 impl ScoredWindow {
-    /// The period's name as an adjective: "the weekly allowance".
+    /// The period's name as an adjective: "the weekly usage limit".
     pub fn period(self) -> &'static str {
         match self {
             Self::Weekly => "weekly",
@@ -1008,12 +1008,12 @@ impl ScoredWindow {
         }
     }
 
-    /// The allowance as a noun phrase: "the session allowance".
+    /// The usage limit as a noun phrase: "the session usage limit".
     pub fn allowance(self) -> &'static str {
         match self {
-            Self::Weekly => "the weekly allowance",
-            Self::Session => "the session allowance",
-            Self::Other => "another allowance",
+            Self::Weekly => "the weekly usage limit",
+            Self::Session => "the session usage limit",
+            Self::Other => "another usage limit",
         }
     }
 }
@@ -1262,6 +1262,25 @@ pub fn refuses(
         })
 }
 
+/// Whether an account that still takes work has used up what its plan
+/// includes, so that more work there is paid for on top of it.
+#[cfg(feature = "host")]
+pub fn past_its_plan(account: &super::Account, snapshot: &UsageSnapshot, now: u64) -> bool {
+    matches!(snapshot.status, UsageStatus::Ok | UsageStatus::Warning)
+        // The provider itself says that this is still the plan's own usage.
+        && snapshot.ordinary_usage_allowed != Some(true)
+        // Its windows are pools of models, which `admission_block` reads.
+        && account.provider != Provider::Antigravity
+        && snapshot.windows.iter().any(|window| {
+            window.used >= 1.0
+                && whole_account(account.provider, None, window)
+                && window.reset_ms().map_or_else(
+                    || window_is_current(snapshot, window, now),
+                    |reset| reset > now,
+                )
+        })
+}
+
 /// When a spent account can take work again, where its usage says so.
 pub fn back_at(snapshot: &UsageSnapshot, now: u64) -> Option<u64> {
     let windows = snapshot
@@ -1386,14 +1405,7 @@ pub fn select_cached<'e>(
     if candidates.len() < 2 {
         return unrouted(preferred);
     }
-    if let Some(model) = model {
-        let offers: Vec<_> = candidates
-            .iter()
-            .map(|candidate| entry(candidate)?.offers(model, now))
-            .collect();
-        let mut passed_over = super::observations::passed_over(&offers).into_iter();
-        candidates.retain(|_| !passed_over.next().unwrap_or_default());
-    }
+    pass_over_for_model(&mut candidates, entries, now, model);
     if candidates == [preferred.clone()] {
         return unrouted(preferred);
     }
@@ -1428,6 +1440,66 @@ pub fn select_cached<'e>(
         reasoning_effort,
     )
     .unwrap_or_else(|| unrouted(candidates[0].clone()))
+}
+
+/// Leaves out the `candidates` whose own list lacks `model`, where another of
+/// them lists it.
+#[cfg(any(feature = "ui", feature = "host"))]
+fn pass_over_for_model(
+    candidates: &mut Vec<super::Account>,
+    entries: &std::collections::BTreeMap<String, super::cache::RoutingEntry>,
+    now: u64,
+    model: Option<&str>,
+) {
+    let Some(model) = model else {
+        return;
+    };
+    let offers: Vec<_> = candidates
+        .iter()
+        .map(|candidate| entries.get(&candidate.cache_key()?)?.offers(model, now))
+        .collect();
+    let mut passed_over = super::observations::passed_over(&offers).into_iter();
+    candidates.retain(|_| !passed_over.next().unwrap_or_default());
+}
+
+/// The account among those someone chose for this work, `among`, that has the
+/// most room for it, and the first of them where nothing tells them apart.
+/// Leave out the ones known to refuse the work or to lack its model. `None`
+/// only without any.
+#[cfg(feature = "host")]
+#[allow(clippy::too_many_arguments)]
+pub fn select_among<'e>(
+    among: &[super::Account],
+    entries: &std::collections::BTreeMap<String, super::cache::RoutingEntry>,
+    load: &dyn Fn(&AccountId) -> Vec<capacity::Session>,
+    expected_subagents: &dyn Fn(&AccountId) -> u32,
+    evidence: &dyn Fn(&str) -> Option<&'e capacity::learning::AccountEvidence>,
+    proposal: Proposal,
+    now: u64,
+    model: Option<&str>,
+    reasoning_effort: Option<&str>,
+) -> Option<Selected> {
+    let first = among.first()?.clone();
+    if among.len() > 1
+        && let Some(best) = best(
+            among,
+            entries,
+            load,
+            expected_subagents,
+            evidence,
+            proposal,
+            now,
+            model,
+            reasoning_effort,
+        )
+    {
+        return Some(best);
+    }
+    Some(Selected {
+        account: first,
+        score: None,
+        decision: None,
+    })
 }
 
 /// The accounts of `provider` that positive, current provider evidence shows
@@ -1483,17 +1555,7 @@ fn confirmed(
                         || old && !fresh(snapshot, now) && had_room(&variant, snapshot, now)
                 }
             };
-            evidence
-                && candidate
-                    .registry_key()
-                    .and_then(|key| registry.find(key))
-                    .is_none_or(|registered| {
-                        reading
-                            .entry
-                            .identity
-                            .as_ref()
-                            .is_some_and(|identity| !registered.conflicts_with(identity))
-                    })
+            evidence && registry.takes_work_as(candidate, reading.entry.identity.as_ref())
         })
         .collect()
 }

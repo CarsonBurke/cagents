@@ -850,6 +850,7 @@ mod tests {
                 "automation_merge_arms",
                 "automation_merge_starts",
                 "automation_steward_queue",
+                "holds",
             ]
             .into_iter()
             .chain(super::super::command_schema::TABLE_NAMES)
@@ -857,6 +858,8 @@ mod tests {
             {
                 assert_eq!(after.remove(table).unwrap(), Vec::<Vec<_>>::new());
             }
+            // The build that opened the store, which none did before.
+            assert_eq!(after.remove("last_opened").unwrap().len(), 1);
             // Schema 60 adds the built-in an automation is and the input an
             // event gave a firing; none of these has either.
             for (table, columns) in [("automations", 1), ("automation_firings", 1)] {
@@ -1001,7 +1004,7 @@ mod tests {
     fn retained_pin_connections_refuse_newer_or_drifted_schema_without_empty_success_or_dml() {
         for alteration in [
             format!("PRAGMA user_version={}", super::super::SCHEMA_VERSION + 1),
-            "CREATE TABLE unexpected_retention(value TEXT)".to_owned(),
+            "CREATE INDEX unexpected_retention ON terminal_retention_pins(generation)".to_owned(),
         ] {
             let directory = tempfile::tempdir().unwrap();
             let path = directory.path().join("registry.sqlite3");

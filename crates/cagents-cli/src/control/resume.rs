@@ -3,7 +3,7 @@
 //! window, such as a headless machine's after a reboot.
 use super::*;
 use cagents::agent_execution::{
-    Authority, Operation, Reply,
+    Operation, Reply,
     directory::Scope as Sessions,
     resume::{Resumed, Scope, Stopped, StoppedSessions},
 };
@@ -17,7 +17,8 @@ enum Outcome {
 
 pub(super) fn resume(arguments: ResumeArgs) -> Result<CommandOutput, AppError> {
     let mut client = control_daemon_client()?;
-    let mut request = |operation| client.agent(Authority::from_environment(), operation);
+    let authority = effective_authority();
+    let mut request = |operation| client.agent(authority.clone(), operation);
     let program = format::program();
     let named: Vec<String> = match scope(&arguments)? {
         None if !arguments.list && !arguments.sessions.is_empty() => arguments.sessions,
@@ -234,15 +235,7 @@ fn listed_human(
 /// The scope a flag names, or `None` when sessions are named one by one.
 fn scope(arguments: &ResumeArgs) -> Result<Option<Scope>, AppError> {
     if let Some(channel) = &arguments.channel {
-        let channel =
-            if channel.is_empty() {
-                None
-            } else {
-                Some(channel.parse().map_err(|_| {
-                    AppError::new("target", format!("{channel} is not a channel UUID"))
-                })?)
-            };
-        return Ok(Some(Scope::Channel(channel)));
+        return Ok(Some(Scope::Channel(super::channels::named_scope(channel)?)));
     }
     if arguments.all {
         return Ok(Some(Scope::Sessions(Sessions::All)));

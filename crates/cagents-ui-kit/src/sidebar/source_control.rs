@@ -125,6 +125,7 @@ impl SourceControlModel {
             head_oid: None,
             unborn: false,
             upstream: None,
+            upstream_oid: None,
             up_to_date: false,
             tracking: TrackingState::NoUpstream,
             remotes: Vec::new(),
@@ -137,6 +138,7 @@ impl SourceControlModel {
             operation: None,
             untracked_overflow: false,
             upstream_replaced: 0,
+            upstream_others: None,
             files: Vec::new(),
             ignored_directory_errors: BTreeMap::new(),
             groups: Vec::new(),
@@ -242,6 +244,7 @@ impl SourceControlModel {
             head_oid,
             unborn,
             upstream: upstream_push_target(snapshot),
+            upstream_oid: upstream_oid(snapshot),
             up_to_date: matches!(
                 snapshot.status.tracking,
                 TrackingState::Compared { ahead: 0, .. }
@@ -257,6 +260,7 @@ impl SourceControlModel {
             operation: snapshot.operation.clone(),
             untracked_overflow: snapshot.status.untracked_overflow,
             upstream_replaced: snapshot.upstream_replaced,
+            upstream_others: snapshot.upstream_others.clone(),
             files,
             ignored_directory_errors: snapshot.files.ignored_directory_errors.clone(),
             groups,
@@ -329,6 +333,12 @@ impl SourceControlModel {
         self.files_built
     }
 
+    /// True when the snapshot that built this model skipped listing untracked
+    /// files (because `Untracked` was collapsed or overflowed).
+    pub fn untracked_omitted(&self) -> bool {
+        self.totals.untracked_omitted
+    }
+
     /// The expanded ignored folders whose listing failed, with the reason.
     pub fn ignored_directory_errors(&self) -> &BTreeMap<RepoPath, String> {
         &self.ignored_directory_errors
@@ -383,7 +393,7 @@ impl SourceControlModel {
     /// True once a page has been asked for and landed for this binding, and
     /// then for as long as the panel stays bound to this worktree.
     ///
-    /// Expanding `History` is the only thing that ever asks for a page, and the
+    /// Showing `History` is the only thing that ever asks for a page, and the
     /// count is a walk from `HEAD` that a commit invalidates. So a section the
     /// user opened and closed again would lose its count at the next commit and
     /// never get it back - and a closed section's count is the only thing
@@ -426,6 +436,15 @@ impl SourceControlModel {
         self.history_error = None;
         self.history_loading = true;
         self.history_requested = true;
+    }
+
+    /// Forgets a page of history whose answer will no longer be taken, so
+    /// that the view can ask for it again.
+    pub fn abandon_history_page(&mut self) {
+        if self.history_loading {
+            self.history_loading = false;
+            self.history_requested = self.history_loaded;
+        }
     }
 
     /// Marks the panel as re-reading Git. The rows already on screen stay:
@@ -983,7 +1002,9 @@ pub enum MutationOperation {
     MarkResolved,
     Unstage,
     Discard,
+    /// Undoing a discard, or the choice of a conflict's side.
     RestoreDiscarded,
+    ResolveConflict,
     Commit,
     Push,
     Fetch,
@@ -1004,6 +1025,7 @@ impl MutationOperation {
             Self::Unstage => "Unstaging",
             Self::Discard => "Discard",
             Self::RestoreDiscarded => "Undo",
+            Self::ResolveConflict => "Resolving the conflict",
             Self::Commit => "Commit",
             Self::Push => "Push",
             Self::Fetch => "Fetch",
@@ -1378,7 +1400,10 @@ impl MutationReport {
                     MutationOperation::Unstage => format!("Couldn't unstage changes{in_loc}."),
                     MutationOperation::Discard => format!("Couldn't discard changes{in_loc}."),
                     MutationOperation::RestoreDiscarded => {
-                        format!("Couldn't restore the discarded files{in_loc}.")
+                        format!("Couldn't put the files back{in_loc}.")
+                    }
+                    MutationOperation::ResolveConflict => {
+                        format!("Couldn't resolve the conflict{in_loc}.")
                     }
                     MutationOperation::Commit => format!("Couldn't commit{in_loc}."),
                     MutationOperation::Push => format!("Couldn't push{in_loc}."),
@@ -1431,7 +1456,9 @@ impl MutationReport {
                 applied,
                 failed_paths,
             } => {
-                if *applied > 0 {
+                if self.operation == MutationOperation::ResolveConflict {
+                    format!("Resolving the conflict{in_loc} didn't finish cleanly.")
+                } else if *applied > 0 {
                     if let Some(failed) = failed_paths {
                         let total = applied.saturating_add(*failed);
                         match self.operation {
@@ -1527,7 +1554,8 @@ impl MutationReport {
                 | MutationOperation::Pull
                 | MutationOperation::Stash
                 | MutationOperation::RestoreStash
-                | MutationOperation::DropStash => format!(
+                | MutationOperation::DropStash
+                | MutationOperation::ResolveConflict => format!(
                     "{}{in_loc} may or may not have finished. Checking what Git holds now.",
                     self.operation.noun()
                 ),
@@ -1544,7 +1572,7 @@ impl MutationReport {
                     "Discarding changes{in_loc} may or may not have finished. Checking what Git holds now."
                 ),
                 MutationOperation::RestoreDiscarded => format!(
-                    "Restoring the discarded files{in_loc} may or may not have finished. Checking what Git holds now."
+                    "Putting the files back{in_loc} may or may not have finished. Checking what Git holds now."
                 ),
                 MutationOperation::Abort(kind) => format!(
                     "Aborting the {}{in_loc} may or may not have finished. Checking what Git holds now.",

@@ -131,7 +131,7 @@ def detailed_operation(args):
 
 def context(args):
     chain = ancestry()
-    caller = next((p for p in chain if p["comm"] in {"claude", "codex", "node"}), None)
+    caller = next((p for p in chain if p["comm"] in {"claude", "claude.exe", "codex", "node"}), None)
     if caller is None:
         caller = next((p for p in chain if Path(p["exe"].removesuffix(" (deleted)")).name in {"cagents", "cagents-ui", "ceditor"} or p["comm"] == "cagentsd"), chain[0] if chain else {})
     # Only UUID-shaped identifiers; never copy authority or arbitrary env values.

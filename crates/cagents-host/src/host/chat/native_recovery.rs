@@ -392,8 +392,8 @@ fn restore_with_policy_for_start(
                 record.handle().owns_work()
                     && same_conversation(&record.session().launch, &source.launch)
             })
-            || state.chat_spawning.iter().any(|(id, pending)| {
-                *id != source.id && same_conversation(&pending.launch, &source.launch)
+            || state.chat_spawning.owners().any(|pending| {
+                pending.id != source.id && same_conversation(&pending.launch, &source.launch)
             })
         {
             return Err(retryable_unavailable(
@@ -776,6 +776,9 @@ fn restore_authenticated(
         session.launch.provider,
         &session.launch.recipe,
     );
+    if let Some(previous) = host.chat_presentation().handle(id) {
+        handle.continue_from(previous.seen_generation());
+    }
     let state = host.lock().unwrap_or_else(|p| p.into_inner());
     let pair_unchanged =
         pair_projection_is_current(&state, session.terminal.as_deref(), paired.as_ref());
@@ -865,7 +868,13 @@ fn restore_authenticated(
         .handle()
         .commit_native_installation()
         .map_err(SetupError::Unavailable)?;
+    if let Some(previous) = state.chats.get(&id) {
+        record.carry_subscribers(previous, record.handle().observe_next_update());
+    }
     let retired = state.chats.insert(id, record);
+    if retired.is_some() {
+        state.chat_presentation.announce_changed(id);
+    }
     state.chat_added(id);
     if let Some(context) = execution_context {
         context.installed();
@@ -1038,8 +1047,11 @@ fn publish_reopened_owner(
         });
     if claims {
         drop(state);
-        let mut writer = registry.lock().unwrap_or_else(|p| p.into_inner());
-        match (agent, writer.agent_for_session(id)?) {
+        let bound = registry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .agent_for_session(id)?;
+        match (agent, bound) {
             (Some(expected), Some(bound))
                 if bound.id == expected
                     && bound
@@ -1047,14 +1059,13 @@ fn publish_reopened_owner(
                         .as_ref()
                         .is_some_and(|bound| bound.same_process(&successor)) =>
             {
-                writer.claim_chat_interaction(&bound)?;
+                super::super::agent_execution::claim_from_owner(host, registry, &bound)?;
             }
             (None, None) => {}
             _ => {
                 return Err("The native agent changed before restoring interactive control".into());
             }
         }
-        drop(writer);
         state = host.lock().unwrap_or_else(|p| p.into_inner());
     }
     // Inspecting an absent claim and removing deferred admission is atomic

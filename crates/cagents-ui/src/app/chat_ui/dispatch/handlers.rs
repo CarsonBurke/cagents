@@ -26,6 +26,7 @@ impl Cagents {
                 Arc::make_mut(&mut self.durable)
                     .kept_chat_drafts
                     .remove(&origin);
+                self.chat_ui.kept_attachments.remove(&origin);
             }
             runtime.show(true);
             runtime.refresh();
@@ -139,9 +140,11 @@ impl Cagents {
                 // every other card still has a terminal to become.
                 let runtime = match self.cards.get(&card) {
                     Some(CardRuntime::Chat(runtime)) if runtime.connected_and_named() => runtime,
-                    Some(CardRuntime::Chat(runtime)) if runtime.transition_blocker().is_some() => {
+                    Some(CardRuntime::Chat(runtime))
+                        if runtime.local_return_blocker().is_some() =>
+                    {
                         self.status = runtime
-                            .transition_blocker()
+                            .local_return_blocker()
                             .map(|blocker| TransientNotice::error(Raised::Asked, blocker));
                         return Task::none();
                     }
@@ -286,12 +289,10 @@ impl Cagents {
                 }
             }
             if let Wake::Disconnected(error) = wake {
-                runtime
-                    .idle_resume
-                    .take_if(|(attempt_target, _)| *attempt_target == target);
                 runtime.set_disconnected(true);
                 runtime.error = Some(error);
                 runtime.side_question_lost();
+                self.end_idle_resume(target);
             }
             if let Some((name, source)) = current
                 .filter(|_| needs_name)
@@ -338,6 +339,7 @@ impl Cagents {
                 let signed_out = !refused_before && runtime.auth_error().is_some();
                 let signed_in = runtime.signed_in_at != signed_in_before;
                 let draft_echo_settled = std::mem::take(&mut runtime.draft_echo_settled);
+                let accepted_changed = runtime.commands.take_accepted_changed();
                 drop(refresh_part);
                 let rest_part = crate::ui_trace::part(crate::ui_trace::Phase::Update, "wake rest");
                 // An exit can be reported after what answered the
@@ -345,15 +347,8 @@ impl Cagents {
                 // while it was busy only once it is free. Sending
                 // again no longer applies: the provider's own report
                 // and the way back to it stand instead.
-                if runtime.snapshot.exited
-                    && runtime
-                        .error
-                        .as_deref()
-                        .is_some_and(chat::failure::answers_one_send)
-                {
-                    runtime.error = None;
-                }
                 if runtime.snapshot.exited {
+                    runtime.withdraw_send_answer();
                     runtime.side_question_stopped();
                 }
                 let settle_part =
@@ -375,16 +370,9 @@ impl Cagents {
                 // queue outlives a provider that goes with the computer.
                 let restored_waiting = runtime.restore_exited_queue();
                 let queue_changed = before.queued_messages != runtime.snapshot.queued_messages;
-                let deferred_idle_resume = if runtime.snapshot.exited || runtime.disconnected {
-                    runtime
-                        .idle_resume
-                        .take_if(|(attempt_target, _)| *attempt_target == target);
-                    None
-                } else if runtime.snapshot.ready {
-                    runtime
-                        .idle_resume
-                        .take_if(|(attempt_target, _)| *attempt_target == target)
-                        .map(|(_, pending)| pending)
+                let ended = runtime.snapshot.exited || runtime.disconnected;
+                let deferred_idle_resume = if !ended && runtime.snapshot.ready {
+                    runtime.take_idle_resume(target)
                 } else {
                     None
                 };
@@ -415,6 +403,9 @@ impl Cagents {
                 let limited = runtime.usage_limit.is_some();
                 let session = runtime.session.clone();
                 let snapshot = handle.snapshot();
+                if ended {
+                    self.end_idle_resume(target);
+                }
                 // Pane names use the same bounded observation cache as
                 // channel names, including secondary conversations. Only
                 // the current primary may publish a channel suggestion.
@@ -441,6 +432,11 @@ impl Cagents {
                 {
                     self.persist();
                 }
+                let save_accepted = if accepted_changed {
+                    self.save_snapshot_soon()
+                } else {
+                    Task::none()
+                };
                 let refresh_limits = self.refresh_chat_limit_accounts();
                 let refresh_login = if signed_in {
                     self.reread_mended_account(target)
@@ -453,10 +449,16 @@ impl Cagents {
                 Task::batch([
                     self.observe_update_resume_advance(target.card),
                     settled,
+                    save_accepted,
                     refresh_limits,
                     refresh_login,
                     if reported_limit || signed_out {
                         self.refresh_alternates(target)
+                    } else {
+                        Task::none()
+                    },
+                    if new_limit {
+                        self.await_limit_answer(target)
                     } else {
                         Task::none()
                     },
@@ -550,9 +552,6 @@ impl Cagents {
                 {
                     return self.revert_chat_draft(target, Some(error));
                 }
-                runtime
-                    .idle_resume
-                    .take_if(|(attempt_target, _)| *attempt_target == target);
                 let pending_before_disconnect =
                     super::super::decision_inbox::pending_activity_before_disconnect(
                         runtime,
@@ -562,6 +561,7 @@ impl Cagents {
                 runtime.error = Some(error);
                 runtime.side_question_lost();
                 let session = runtime.session.clone();
+                self.end_idle_resume(target);
                 self.decision_inbox
                     .note_disconnected(session.id, pending_before_disconnect);
                 self.commit_chat_session(target.card, session);
@@ -762,6 +762,23 @@ impl Cagents {
         // A confirmed update holds new turns: the prompt waits in
         // the queue like any other until the update is installed.
         if runtime.holds_composer_prompt(mode, held_for_update) {
+            // What waits goes as words, which a command sent outright isn't.
+            if mode == PromptMode::Send
+                && matches!(
+                    slash_invocation(&runtime.composer.text(), &runtime.snapshot),
+                    Some(SlashInvocation::Command(_) | SlashInvocation::Compact)
+                )
+            {
+                return self.decline_send(
+                    target,
+                    SendRefusal::SubmissionRejected,
+                    if held_for_update {
+                        "This chat is about to be updated. Use this command once that is done."
+                    } else {
+                        "Send or remove the messages waiting here first, then use this command."
+                    },
+                );
+            }
             let id = runtime.next_written;
             runtime.next_written += 1;
             let text = runtime.composer.text().trim_end().to_owned();
@@ -839,10 +856,11 @@ impl Cagents {
     /// Takes the reader to the end of the conversation, where the message
     /// they just sent and its answer appear. What arrives without their
     /// asking leaves them where they are reading.
-    pub(super) fn follow_sent_message(&mut self, target: Target) -> Task<Message> {
+    pub(in crate::app::chat_ui) fn follow_sent_message(&mut self, target: Target) -> Task<Message> {
         let Some(runtime) = self.chat_runtime_mut(target) else {
             return Task::none();
         };
+        runtime.let_go_of_kept_place();
         if runtime.selected_subagent.is_some() {
             // The message is in the main transcript: it waits there for the
             // reader's return, and the subagent's keeps their place.
@@ -949,6 +967,7 @@ impl Cagents {
             runtime.session.terminal = Some(Box::new(terminal.clone()));
         }
         let session = runtime.session.clone();
+        let chat = session.id;
         if preserve {
             // Save the confirmed thread and console for local conversion.
             // The daemon publishes the managed pane's final surface.
@@ -960,6 +979,8 @@ impl Cagents {
         }
         let kept = self.keep_chat_on_terminal_return(target.card, terminal.id, None);
         if !preserve {
+            // The words of its answers are with what was kept, which comes back.
+            self.forget_unsent_answers(target.card, chat);
             self.stash_unsent_chat(target.card);
         }
         if preserve && let Some(CardRuntime::Chat(mut runtime)) = self.cards.remove(&target.card) {
@@ -981,10 +1002,14 @@ impl Cagents {
         // the transition receipt independently of this UI attachment.
         let task = self.finish_chat_terminal_handoff(target.card, terminal);
         self.chat_forget(target.card);
-        if kept && !close {
+        if kept != KeptWork::Nothing && !close {
             self.report_notice(TransientNotice::success(
                 Raised::Asked,
-                "Unsent chat work kept. Switch back to chat or use Resume chat after closing the terminal.",
+                if kept == KeptWork::UntilWindowCloses {
+                    "Unsent chat work kept. Attachments that weren't sent are kept until this window closes. Switch back to chat or use Resume chat after closing the terminal."
+                } else {
+                    "Unsent chat work kept. Switch back to chat or use Resume chat after closing the terminal."
+                },
             ));
         }
         if close {
@@ -1024,6 +1049,22 @@ impl Cagents {
             return Task::none();
         }
         let current_layout = scroll.history_layout() == Some(runtime.history_layout());
+        if let Some(reached_end) = runtime.kept_place.as_ref().map(|kept| kept.reached_end) {
+            // Nothing is loaded beside rows kept over a reconnect. Moving
+            // among them is what the next step looks for. Going on past their
+            // end leads to the newest messages only where they were those:
+            // what comes after any others loads with the reader's place.
+            if direction.is_some() {
+                runtime.find_navigation.cancel();
+            }
+            if current_layout {
+                runtime.scroll = scroll;
+                if reached_end && direction == Some(view::Page::Newer) && scroll.at_bottom() {
+                    return self.handle_chat_action(Action::Latest(target));
+                }
+            }
+            return Task::none();
+        }
         let hold_requested = !runtime.window_held
             && runtime.visible.load(Ordering::Relaxed)
             && direction.is_some()

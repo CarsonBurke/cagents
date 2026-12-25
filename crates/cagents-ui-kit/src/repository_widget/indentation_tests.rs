@@ -861,7 +861,6 @@ fn tab_moving_focus_leaves_tab_to_focus_traversal() {
 /// multi-line text field, and says how the keyboard leaves it.
 #[test]
 fn file_editor_is_named_and_says_how_to_leave_it() {
-    use crate::interaction::printed_here;
     use cosmic::iced::advanced::{Layout, layout, widget::Tree};
     use cosmic::iced::{Size, mouse};
     use iced_accessibility::accesskit::Role;
@@ -877,26 +876,19 @@ fn file_editor_is_named_and_says_how_to_leave_it() {
                 moves: false,
                 toggle: Some("Ctrl+Shift+M"),
             },
-            printed_here(
-                "Tab indents. To leave the editor, press Escape, then Tab or Shift+Tab. \
-                 Press Ctrl+Shift+M to make Tab move focus instead.",
-                "Tab indents. To leave the editor, press Escape, then Tab or Shift+Tab. \
-                 Press ⌃⇧M to make Tab move focus instead.",
-            ),
+            "Tab indents. To leave the editor, press Escape, then Tab or Shift Tab. \
+             Press Control Shift M to make Tab move focus instead.",
         ),
         (
             TabFocus::default(),
-            "Tab indents. To leave the editor, press Escape, then Tab or Shift+Tab.",
+            "Tab indents. To leave the editor, press Escape, then Tab or Shift Tab.",
         ),
         (
             TabFocus {
                 moves: true,
                 toggle: Some("Ctrl+Shift+M"),
             },
-            printed_here(
-                "Tab moves focus instead of indenting. Press Ctrl+Shift+M to indent with Tab again.",
-                "Tab moves focus instead of indenting. Press ⌃⇧M to indent with Tab again.",
-            ),
+            "Tab moves focus instead of indenting. Press Control Shift M to indent with Tab again.",
         ),
     ] {
         let mut element = editable_document_view(card, &runtime, document, tab);

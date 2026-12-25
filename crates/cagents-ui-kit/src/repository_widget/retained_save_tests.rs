@@ -165,7 +165,7 @@ async fn a_waiting_save_is_refused_when_the_one_before_it_is_interrupted() {
     assert!(
         runtime
             .save_error()
-            .is_some_and(|error| error.starts_with("Resolve or finish earlier")),
+            .is_some_and(|error| error.contains("Resolve or finish earlier")),
         "{:?}",
         runtime.save_error()
     );
@@ -343,6 +343,43 @@ async fn runtime_save_completion_keeps_newer_buffer_dirty_and_records_written_sn
     assert!(!runtime.is_dirty());
     assert!(runtime.save_error().is_none());
     assert!(!custody.lock().unwrap().is_pending());
+}
+
+#[tokio::test]
+async fn a_window_with_hundreds_of_checkouts_saves_and_still_refuses_a_newer_file() {
+    if isolated_test(
+        "repository_widget::retained_save_tests::a_window_with_hundreds_of_checkouts_saves_and_still_refuses_a_newer_file",
+    ) {
+        return;
+    }
+    let directory = Checkout::new();
+    let file = directory.path().join("file.txt");
+    std::fs::write(&file, "baseline").unwrap();
+    let others = tempfile::tempdir().unwrap();
+    let mut known = vec![directory.path().to_owned()];
+    for index in 0..300 {
+        let checkout = others.path().join(index.to_string());
+        std::fs::create_dir(&checkout).unwrap();
+        known.push(checkout);
+    }
+    let (mut runtime, card, custody) = loaded(directory.path()).await;
+    assert!(runtime.configure_save_recovery(custody.clone(), known));
+    insert(&mut runtime, card, '!');
+    let submitted = runtime.editor_text().unwrap();
+    let save = runtime.request_save(card, false);
+    finish(&mut runtime, save).await;
+    assert_eq!(runtime.save_error(), None);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), submitted);
+    assert!(!runtime.is_dirty());
+    assert!(!custody.lock().unwrap().is_pending());
+
+    std::fs::write(&file, "somebody else's").unwrap();
+    insert(&mut runtime, card, '?');
+    let save = runtime.request_save(card, false);
+    finish(&mut runtime, save).await;
+    assert!(runtime.has_save_conflict());
+    assert!(runtime.is_dirty());
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "somebody else's");
 }
 
 #[tokio::test]

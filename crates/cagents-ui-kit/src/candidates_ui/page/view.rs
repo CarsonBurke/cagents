@@ -51,6 +51,8 @@ pub(in crate::candidates_ui) struct Context<'a> {
     /// The steward queue, where the daemon has one, and the branch or pull
     /// request this was filed from, which it would take.
     pub steward: Option<(&'a Queue, &'a crate::work::Item)>,
+    /// The projects of the Work board.
+    pub projects: &'a [crate::work::Project],
 }
 
 const TIMELINE_ESTIMATE: f32 = 48.0;
@@ -196,6 +198,7 @@ impl Page {
                     .into(),
             );
         }
+        lines.extend(self.failure(context));
         if let Some(error) = self.read.error() {
             lines.push(crate::live_read::stale_notice(
                 "this candidate",
@@ -216,6 +219,52 @@ impl Page {
             })
             .width(Length::Fill)
             .into()
+    }
+
+    /// Feedback that failed, and what can be done about it. It is in the
+    /// header as a review is sent from Files changed, where the composer
+    /// isn't shown.
+    fn failure<'a>(&'a self, context: Context<'a>) -> Option<Element<'a, Action>> {
+        let (outgoing, error) = self.failed.as_ref()?;
+        let trouble = if error == UNHEARD {
+            format!("This may have been sent: {UNHEARD}")
+        } else {
+            // The answer can be what was lost, once it had arrived.
+            format!(
+                "This may not have arrived: {}",
+                design::failure_cause(error)
+            )
+        };
+        let mut row = vec![
+            design::caption(trouble)
+                .class(cosmic::theme::Text::Custom(design::warning_text))
+                .width(Length::Fill)
+                .into(),
+            crate::ui_controls::button::secondary("Try again")
+                .on_press_maybe(self.gated(context, Action::Retry))
+                .into(),
+        ];
+        // A stopped author cannot take it; a new session in its worktree
+        // can.
+        if matches!(outgoing.destination, FeedbackDestination::Author) {
+            row.push(
+                crate::ui_controls::button::primary("Send to a new chat")
+                    .on_press_maybe(self.gated(context, Action::SendElsewhere))
+                    .into(),
+            );
+        }
+        row.push(
+            icon_button(Icon::Close, "Dismiss this error")
+                .compact()
+                .on_press_maybe(self.gated(context, Action::DismissFailure))
+                .into(),
+        );
+        Some(
+            widget::row::with_children(row)
+                .spacing(space::S)
+                .align_y(Alignment::Center)
+                .into(),
+        )
     }
 
     /// Who filed the candidate, in which channel, and when, each a way
@@ -274,7 +323,13 @@ impl Page {
             (CandidateState::Promoted { pull_request }, _) => actions.push(
                 crate::ui_controls::button::primary("View pull request")
                     .icon(Icon::PullRequest.handle())
-                    .on_press_maybe(self.gated(context, Action::OpenUrl(pull_request.clone())))
+                    .on_press_maybe(self.gated(
+                        context,
+                        Action::ViewPullRequest {
+                            number: None,
+                            url: pull_request.clone(),
+                        },
+                    ))
                     .into(),
             ),
             (_, Some(pull_request)) => actions.push(
@@ -283,7 +338,13 @@ impl Page {
                     pull_request.number
                 ))
                 .icon(Icon::PullRequest.handle())
-                .on_press_maybe(self.gated(context, Action::OpenUrl(pull_request.url.clone())))
+                .on_press_maybe(self.gated(
+                    context,
+                    Action::ViewPullRequest {
+                        number: Some(pull_request.number),
+                        url: pull_request.url.clone(),
+                    },
+                ))
                 .into(),
             ),
             (CandidateState::Discarded, None) => {}
@@ -333,7 +394,7 @@ impl Page {
         if let Some((queue, item)) = context.steward {
             actions.push(self.steward_menu(queue, item, context));
         }
-        if Tab::admits_open(&candidate.state) {
+        if crate::candidates_ui::rows::is_open(&candidate.state) {
             actions.push(self.dismiss_menu(candidate, context));
         }
         widget::row::with_children(actions)
@@ -352,22 +413,22 @@ impl Page {
         context: Context<'a>,
     ) -> Element<'a, Action> {
         let open = self.menu == Some(STEWARD_CONTROL_ID);
-        let merged = steward_ui::merged(item);
-        let item = &ItemRef::of(item);
-        let entry = queue.of(item);
+        let named = &ItemRef::of(item);
+        let entry = queue.of(named);
+        let landing = entry.and_then(|entry| steward_ui::landing(entry, item, context.projects));
         let button = crate::ui_controls::button::secondary(entry.map_or_else(
             || "Steward".to_owned(),
-            |entry| steward_ui::line(queue, entry, merged),
+            |entry| steward_ui::line(queue, entry, landing),
         ))
         .icon(Icon::Agent.handle())
         .id(widget::Id::new(STEWARD_CONTROL_ID))
         .on_press_maybe(self.gated(context, Action::StewardMenu(!open)));
         let anchor = match entry {
-            Some(entry) => crate::interaction::tooltip(button, steward_ui::tip(entry, merged)),
+            Some(entry) => crate::interaction::tooltip(button, steward_ui::tip(entry, landing)),
             None => button.into(),
         };
         let content = (open && !context.modal_open).then(|| {
-            steward_ui::popover_choices(steward_ui::choices(queue, item), Action::Steward)
+            steward_ui::popover_choices(steward_ui::choices(queue, named), Action::Steward)
         });
         popover(
             anchor,
@@ -440,7 +501,7 @@ impl Page {
 
     fn tabs<'a>(&'a self, context: Context<'a>) -> Element<'a, Action> {
         let events = self.events.len();
-        let commits = self.commits.ready().map(Vec::len);
+        let commits = self.commits.ready().map(|log| log.commits.len());
         let files = self
             .comparison
             .ready()
@@ -696,8 +757,9 @@ impl Page {
                 let mut parts = vec![
                     design::caption(session_name(*session)).into(),
                     muted(match status {
-                        SessionStatus::Pending => "was started for this",
+                        SessionStatus::Pending => "hasn’t started yet",
                         SessionStatus::Running => "joined this candidate",
+                        SessionStatus::Ended if session.is_none() => "never started",
                         SessionStatus::Ended => "worked on this; its chat has ended",
                     })
                     .into(),
@@ -736,7 +798,13 @@ impl Page {
                     muted("Opened a pull request").into(),
                     link(
                         pull_request_label(url),
-                        self.gated(context, Action::OpenUrl(url.clone())),
+                        self.gated(
+                            context,
+                            Action::ViewPullRequest {
+                                number: None,
+                                url: url.clone(),
+                            },
+                        ),
                     ),
                 ],
             ),
@@ -756,6 +824,18 @@ impl Page {
             }
             None => design::body(text).into(),
         }
+    }
+
+    /// Whether the timeline says that `agent` started. An older daemon tells
+    /// it only there, not on the feedback the agent was started for.
+    pub(super) fn has_begun(&self, agent: crate::model::AgentId) -> bool {
+        self.events.values().any(|event| {
+            matches!(event.kind, EventKind::SessionLinked {
+                agent: Some(linked),
+                status: SessionStatus::Running | SessionStatus::Ended,
+                ..
+            } if linked == agent)
+        })
     }
 
     /// Feedback the user sent: what, to whom, and whether it arrived.
@@ -812,6 +892,12 @@ impl Page {
                     None => ("Message unavailable", design::warning_color),
                 };
                 (label.to_owned(), tone, None)
+            }
+            FeedbackDelivery::Started {
+                agent,
+                session: None,
+            } if !self.has_begun(*agent) => {
+                ("Waiting to start".to_owned(), design::muted_color, None)
             }
             FeedbackDelivery::Started { session, .. } => {
                 ("Started a chat".to_owned(), design::success_color, *session)
@@ -976,7 +1062,7 @@ impl Page {
             send,
             crate::interaction::RichTip::new("Send").shortcut(SEND_CHORD),
         ));
-        let mut rows = vec![
+        let rows = vec![
             editor.into(),
             widget::row::with_children(footer)
                 .spacing(space::S)
@@ -984,43 +1070,6 @@ impl Page {
                 .wrap()
                 .into(),
         ];
-        if let Some((outgoing, error)) = &self.failed {
-            let trouble = if error == UNHEARD {
-                format!("This may have been sent: {UNHEARD}")
-            } else {
-                format!("Not sent: {}", design::failure_cause(error))
-            };
-            let mut row = vec![
-                design::caption(trouble)
-                    .class(cosmic::theme::Text::Custom(design::warning_text))
-                    .width(Length::Fill)
-                    .into(),
-                crate::ui_controls::button::secondary("Try again")
-                    .on_press_maybe(self.gated(context, Action::Retry))
-                    .into(),
-            ];
-            // A stopped author cannot take it; a new session in its
-            // worktree can.
-            if matches!(outgoing.destination, FeedbackDestination::Author) {
-                row.push(
-                    crate::ui_controls::button::primary("Send to a new chat")
-                        .on_press_maybe(self.gated(context, Action::SendElsewhere))
-                        .into(),
-                );
-            }
-            row.push(
-                icon_button(Icon::Close, "Dismiss this error")
-                    .compact()
-                    .on_press_maybe(self.gated(context, Action::DismissFailure))
-                    .into(),
-            );
-            rows.push(
-                widget::row::with_children(row)
-                    .spacing(space::S)
-                    .align_y(Alignment::Center)
-                    .into(),
-            );
-        }
         // The menu opens above the composer, over the timeline, as the
         // conversation's own composer menu does, rather than over the text
         // being written.
@@ -1170,7 +1219,7 @@ impl Page {
                     )
                     .into();
             }
-            Load::Ready(commits) => commits,
+            Load::Ready(log) => &log.commits,
         };
         if commits.is_empty() {
             return placeholder("No commits yet")
@@ -1699,15 +1748,6 @@ enum Entry<'a> {
     Description,
     Earlier,
     Event(&'a Event),
-}
-
-/// Whether a candidate in this state can still be dismissed.
-struct Tab;
-
-impl Tab {
-    fn admits_open(state: &CandidateState) -> bool {
-        crate::candidates_ui::rows::is_open(state)
-    }
 }
 
 fn loading<'a>(label: &'a str) -> Element<'a, Action> {

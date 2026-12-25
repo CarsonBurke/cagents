@@ -100,6 +100,8 @@ struct FakeSource {
     retire_listed_chat_in_inventory: Option<(TerminalId, Arc<AtomicBool>)>,
     change_after_interrupt: bool,
     title_after_interrupt: Option<(TerminalId, String)>,
+    /// A conversation given a title as the windows save.
+    title_before_window_close: Option<(TerminalId, String)>,
     cancel_on_interrupt: Option<PathBuf>,
 }
 
@@ -379,6 +381,13 @@ impl FloorSource for FakeSource {
         &mut self,
         daemon: &impact::DaemonImpact,
     ) -> Result<Option<impact::Preview>, UpdateError> {
+        if let Some((id, title)) = self.title_before_window_close.take() {
+            for item in &mut self.preview.daemon.as_mut().unwrap().sessions {
+                if item.id == id {
+                    item.title.clone_from(&title);
+                }
+            }
+        }
         if self.late_turns > 0 && self.late_turn.is_none() {
             self.late_turns -= 1;
             self.late_turn = self
@@ -881,6 +890,7 @@ fn fixture() -> FakeSource {
         retire_listed_chat_in_inventory: None,
         change_after_interrupt: false,
         title_after_interrupt: None,
+        title_before_window_close: None,
         cancel_on_interrupt: None,
     }
 }
@@ -1450,13 +1460,17 @@ fn changed_owner_after_interrupt_never_prepares_or_stops_service() {
     source.assert_running_panes_are_unmarked();
 }
 
+/// A title names a reviewed chat, whichever chat gets one and whether or not
+/// the sidebar names it already. Another owner is still refused.
 #[test]
-fn stopping_a_turn_can_publish_the_title_of_its_saved_conversation() {
+fn stopping_a_turn_can_publish_the_title_of_a_reviewed_conversation() {
     for (interrupted_title, saved_label, owner_changed) in [
         (true, true, false),
         (true, false, false),
         (false, true, false),
+        (false, false, false),
         (true, true, true),
+        (true, false, true),
     ] {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path();
@@ -1479,7 +1493,9 @@ fn stopping_a_turn_can_publish_the_title_of_its_saved_conversation() {
             &mut source,
             Duration::from_secs(1),
         );
-        if interrupted_title && saved_label && !owner_changed {
+        if owner_changed {
+            assert!(settled.unwrap_err().to_string().contains("Chats changed"));
+        } else {
             let settled = settled.unwrap();
             assert_eq!(settled.labels.names, preview.labels.names);
             let renamed = settled
@@ -1491,9 +1507,39 @@ fn stopping_a_turn_can_publish_the_title_of_its_saved_conversation() {
                 .unwrap();
             assert_eq!(renamed.title, title);
             assert_eq!(renamed.disposition, impact::Disposition::Resumes);
-        } else {
-            assert!(settled.unwrap_err().to_string().contains("Chats changed"));
         }
+    }
+}
+
+/// A chat can also get its title only as the windows save, whether the update
+/// interrupted turns or waited for them.
+#[test]
+fn a_title_published_while_windows_save_does_not_end_a_confirmed_update() {
+    for policy in [impact::Policy::Interrupt, impact::Policy::WhenIdle] {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path();
+        let (mut source, chat) = interrupt_fixture();
+        source.preview.labels.names.remove(&chat);
+        if policy == impact::Policy::WhenIdle {
+            let daemon = source.preview.daemon.as_mut().unwrap();
+            daemon.policy = policy;
+            for item in &mut daemon.sessions {
+                if item.id == chat {
+                    item.disposition = impact::Disposition::Resumes;
+                }
+            }
+        }
+        source.windows_drained = true;
+        source.title_before_window_close = Some((chat, "Title published by the provider".into()));
+        let preview = source.preview.clone();
+        quiesce_source(path, &mut job(path), &preview, true, &mut source).unwrap();
+        let events = source.events.lock().unwrap().clone();
+        assert!(
+            events
+                .iter()
+                .any(|event| event == "PrepareConfirmedUpgrade accepted"),
+            "{events:?}"
+        );
     }
 }
 
@@ -1784,7 +1830,7 @@ fn changed_kept_conversation_requires_review(idle: bool, during_capture: bool) {
 }
 
 #[test]
-fn a_kept_terminal_that_exits_during_typed_review_requires_a_fresh_review() {
+fn a_kept_terminal_that_exits_during_typed_review_asks_for_the_stop_again() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path();
     let (mut source, _, _) = blocked_interrupt_fixture(false);
@@ -1796,7 +1842,7 @@ fn a_kept_terminal_that_exits_during_typed_review_requires_a_fresh_review() {
     retire.store(true, Ordering::Release);
     confirm_stop(path, &old_stop);
     let renewed = await_prompt(path, |confirmation| {
-        confirmation.stop.is_none()
+        confirmation.stop.is_some()
             && confirmation.nonce != old_stop.confirmation.as_ref().unwrap().nonce
             && confirmation
                 .preview
@@ -1814,42 +1860,45 @@ fn a_kept_terminal_that_exits_during_typed_review_requires_a_fresh_review() {
     assert_no_destructive_actions(&source);
 }
 
-#[test]
-fn a_listed_chat_exiting_between_inventory_reads_refreshes_the_stop_list() {
-    check_exiting_listed_chat(true);
-}
-
-#[test]
-fn the_only_listed_chat_exiting_goes_back_to_the_ordinary_review() {
-    check_exiting_listed_chat(false);
-}
-
-fn check_exiting_listed_chat(has_remaining: bool) {
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path();
+/// A source with a chat whose turn an update interrupts and one or two it
+/// would end, waiting at its stop list, and the chat of that list that closes
+/// by itself once the flag is set.
+fn chat_exits_during_stop_review(
+    path: &Path,
+    remaining: bool,
+) -> (
+    thread::JoinHandle<(Result<(), UpdateError>, FakeSource)>,
+    UpdateJob,
+    Arc<AtomicBool>,
+    TerminalId,
+    Option<TerminalId>,
+) {
     let (mut source, _, removed) = blocked_interrupt_fixture(false);
-    let remaining =
-        has_remaining.then(|| add_chat(&mut source, impact::Disposition::Blocked, true));
+    let remaining = remaining.then(|| add_chat(&mut source, impact::Disposition::Blocked, true));
     let retire = Arc::new(AtomicBool::new(false));
     source.retire_listed_chat_in_inventory = Some((removed, retire.clone()));
     let worker = spawn_source(source, path, true);
     let old_stop = await_stop(path);
+    (worker, old_stop, retire, removed, remaining)
+}
+
+#[test]
+fn a_listed_chat_exiting_between_inventory_reads_refreshes_the_stop_list() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path();
+    let (worker, old_stop, retire, removed, remaining) = chat_exits_during_stop_review(path, true);
     retire.store(true, Ordering::Release);
     confirm_stop(path, &old_stop);
     let renewed = await_status(path, |job, confirmation| {
-        // Returning to the ordinary review first publishes a waiting
-        // status for the old scope before observing which chats remain.
         job.phase == UpdatePhase::AwaitingConfirmation
             && confirmation.nonce != old_stop.confirmation.as_ref().unwrap().nonce
-            && match (remaining, &confirmation.stop) {
-                (Some(remaining), Some(list)) => {
-                    list.items.len() == 1 && list.items[0].id == remaining
-                }
-                (None, None) => true,
-                _ => panic!("review did not reflect the remaining scope"),
-            }
     });
     let confirmation = renewed.confirmation.unwrap();
+    let listed = confirmation.stop.unwrap().items;
+    assert_eq!(
+        listed.iter().map(|item| item.id).collect::<Vec<_>>(),
+        [remaining.unwrap()]
+    );
     assert!(
         confirmation
             .preview
@@ -1861,15 +1910,45 @@ fn check_exiting_listed_chat(has_remaining: bool) {
     );
     confirmation::decide_at(path, &renewed.id, &confirmation.nonce, UpdateChoice::Cancel).unwrap();
     let (result, source) = finish(worker);
-    match remaining {
-        Some(_) => assert!(
-            matches!(&result, Err(UpdateError::Refused(refusal)) if !refusal.expired),
-            "{result:?}"
-        ),
-        None => assert!(matches!(result, Err(UpdateError::Cancelled)), "{result:?}"),
-    }
+    assert!(
+        matches!(&result, Err(UpdateError::Refused(refusal)) if !refusal.expired),
+        "{result:?}"
+    );
     assert!(!interrupted_anything(&source.events));
     assert_no_destructive_actions(&source);
+}
+
+/// Confirming the review only asked to see what stops. When the one chat
+/// listed closes by itself, whether or not its list was answered, the other
+/// chats' turns run on until the person confirms the update without it.
+#[test]
+fn the_only_listed_chat_exiting_goes_back_to_the_ordinary_review() {
+    for answered in [false, true] {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path();
+        let (worker, old_stop, retire, removed, _) = chat_exits_during_stop_review(path, false);
+        retire.store(true, Ordering::Release);
+        if answered {
+            confirm_stop(path, &old_stop);
+        }
+        let renewed = await_status(path, |job, confirmation| {
+            // A waiting status for the old scope can come first.
+            job.phase == UpdatePhase::AwaitingConfirmation
+                && confirmation.stop.is_none()
+                && confirmation
+                    .preview
+                    .daemon
+                    .as_ref()
+                    .is_some_and(|daemon| daemon.sessions.iter().all(|item| item.id != removed))
+        });
+        let confirmation = renewed.confirmation.unwrap();
+        confirmation::decide_at(path, &renewed.id, &confirmation.nonce, UpdateChoice::Cancel)
+            .unwrap();
+        let (result, source) = finish(worker);
+        assert!(matches!(result, Err(UpdateError::Cancelled)), "{result:?}");
+        assert!(!interrupted_anything(&source.events));
+        assert_no_destructive_actions(&source);
+    }
 }
 
 /// A conversation the update interrupted once whose provider starts a turn

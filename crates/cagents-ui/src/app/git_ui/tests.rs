@@ -862,7 +862,11 @@ fn a_moved_project_says_so_on_its_row_and_is_read_no_more() {
     let snapshot = fixture(&root);
     let (mut app, project) = catalog_app(&snapshot);
     // The watcher noticed first, and the window said what it could.
-    app.status = Some(git_watch_unavailable(&project.name, "watch lost"));
+    app.status = Some(git_watch_unavailable(
+        project.id,
+        &project.name,
+        "watch lost",
+    ));
     fs::rename(&root, directory.path().join("moved")).unwrap();
 
     let action = finished_read(&mut app, project.id);
@@ -884,6 +888,50 @@ fn a_moved_project_says_so_on_its_row_and_is_read_no_more() {
         },
     );
     assert_eq!(app.start_git_reads().units(), 0, "it is still read");
+}
+
+/// What was said about a project before its folder was found gone is taken
+/// back from the notices, where earlier updates filed it. What was said
+/// about another project stands, even one of the same name.
+#[test]
+fn a_gone_projects_filed_git_notices_are_withdrawn() {
+    let directory = tempfile::tempdir().unwrap();
+    let (mut app, gone) = catalog_app(&fixture(&directory.path().join("gone")));
+    let other = install_git_project(&mut app, &fixture(&directory.path().join("other")));
+    assert_eq!(gone.name, other.name);
+    for project in [gone.id, other.id] {
+        app.apply_git_changes([(
+            project,
+            git_watch::Change {
+                error: Some("watch lost".into()),
+                ..Default::default()
+            },
+        )]);
+        app.report_status_notice();
+        drop(app.update(Message::GitUi(Action::Read {
+            project,
+            generation: 1,
+            result: Err("temporary Git error".into()),
+        })));
+    }
+    let filed = |app: &Cagents| {
+        [
+            NoticeKey::GitWatch(gone.id),
+            NoticeKey::GitStatus(gone.id),
+            NoticeKey::GitWatch(other.id),
+            NoticeKey::GitStatus(other.id),
+        ]
+        .map(|key| app.notices.has(key))
+    };
+    assert_eq!(filed(&app), [true; 4]);
+
+    drop(app.update(Message::GitUi(Action::Gone {
+        project: gone.id,
+        generation: 1,
+        reason: "No folder found at /gone".into(),
+    })));
+    assert_eq!(filed(&app), [false, false, true, true]);
+    assert!(app.status.is_none(), "{:?}", app.status);
 }
 
 /// A read that fails while the folder is there is tried again as ever, and
@@ -1892,6 +1940,105 @@ fn a_branch_s_pull_request_shows_its_newest_read() {
     assert_eq!(shown("me"), [Some(Shown::Merged), Some(Shown::Open)]);
     // Another account's read is its own.
     assert_eq!(shown("other"), [Some(Shown::Merged); 2]);
+}
+
+/// Its row offers to open it, not to create another, before GitHub is read
+/// again.
+#[test]
+fn a_created_pull_request_shows_at_once() {
+    use super::super::tests::{pull_request_completion, pull_request_test_dialog};
+    let directory = tempfile::tempdir().unwrap();
+    let (snapshot, key, found) = archived_fixture(directory.path());
+    let mut created = found.pull_request;
+    created.state.0 = "OPEN".into();
+    let create = |reading: bool, read_back: bool| {
+        let (mut app, project) = catalog_app(&snapshot);
+        apply_local(&mut app.sidebar_model.projects[0], &snapshot, None);
+        archived_remote(&mut app, project.id, &key, Vec::new());
+        assert_eq!(attached_number(&app), None);
+        if reading {
+            // The future is never polled.
+            drop(app.github_read_task(project.id));
+        }
+        let mut dialog = pull_request_test_dialog();
+        dialog.project_id = project.id;
+        let answer = pull_request_completion(
+            &app,
+            &dialog,
+            Ok(PullRequestCreationOutcome::Created {
+                key: crate::github::PullRequestKey::new(key.clone(), created.number).unwrap(),
+                url: created.url.clone(),
+                pull_request: read_back.then(|| Box::new(created.clone())),
+                normalization_warning: None,
+            }),
+        );
+        drop(app.update(answer));
+        (app, project.id)
+    };
+
+    let (mut app, project) = create(false, true);
+    assert_eq!(attached_number(&app), Some(7));
+    assert_eq!(
+        app.sidebar_model.projects[0].display_pull_requests().len(),
+        1
+    );
+    assert!(app.pull_request_target(project, 7).is_some(), "it opens");
+    assert!(!app.refresh_ui.is_stale(project), "GitHub isn't asked");
+    // The next read of the checkout keeps it.
+    let read = read_worktree(&app, project);
+    drop(app.update_git(Action::Read {
+        project,
+        generation: 1,
+        result: Ok(Box::new(read.into())),
+    }));
+    assert_eq!(attached_number(&app), Some(7));
+
+    // A read that began before it existed answers without it.
+    let (app, project) = create(true, true);
+    assert_eq!(attached_number(&app), Some(7));
+    assert!(app.refresh_ui.is_stale(project));
+
+    // Created, but not read back.
+    let (app, project) = create(false, false);
+    assert_eq!(attached_number(&app), None);
+    assert!(app.refresh_ui.is_stale(project));
+}
+
+/// It is a row like the ones GitHub listed: what is seen of it since shows.
+#[test]
+fn a_created_pull_request_shows_that_it_merged() {
+    use crate::{sidebar::WorktreePullRequestState as Shown, work::Read};
+    let directory = tempfile::tempdir().unwrap();
+    let (snapshot, key, found) = archived_fixture(directory.path());
+    let mut created = found.pull_request;
+    created.state.0 = "OPEN".into();
+    let (mut app, project) = catalog_app(&snapshot);
+    apply_local(&mut app.sidebar_model.projects[0], &snapshot, None);
+    drop(app.update_git(Action::Remote {
+        project: project.id,
+        generation: 1,
+        result: Ok(RemoteRead {
+            availability: GitHubAvailability::Ready {
+                repository_key: key,
+                pull_requests: Vec::new(),
+                read: Some(Read::new("me", 1)),
+            },
+            archived: ArchivedPrRefresh::default(),
+            binding: None,
+        }),
+    }));
+    let badge = |app: &Cagents| {
+        let row = &app.sidebar_model.projects[0].worktrees[0];
+        row.pull_request().and_then(|row| row.state)
+    };
+    drop(app.show_created_pull_request(project.id, Some(&created)));
+    assert_eq!(badge(&app), Some(Shown::Open));
+
+    let mut merged = created;
+    merged.state.0 = "MERGED".into();
+    merged.updated_at = "2026-01-02T00:00:00Z".into();
+    app.observe_pull_requests(|seen| seen.take_listed([(&merged, Some(Read::new("me", 2)))]));
+    assert_eq!(badge(&app), Some(Shown::Merged));
 }
 
 #[test]
@@ -3723,4 +3870,157 @@ fn listing_again_keeps_a_separate_main_checkout() {
     let snapshot = again(snapshot);
     assert!(listed(&snapshot).is_empty());
     assert!(snapshot.unavailable_checkouts.contains(&main));
+}
+
+#[test]
+fn local_read_counts_untracked_only_worktree_as_dirty() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let main = root.join("main");
+    let feature = root.join("feat-auth-middleware");
+    let snapshot = fixture(&main);
+    git(
+        &main,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "feat/auth-middleware",
+            feature.to_str().unwrap(),
+        ],
+    );
+    fs::write(feature.join("auth.py"), "def check():\n    return True\n").unwrap();
+
+    let project_id = ProjectId::new();
+    let (updated, _) = read_local(
+        project_id,
+        snapshot,
+        git_watch::Change {
+            topology: true,
+            ..Default::default()
+        },
+        CancellationToken::default(),
+    )
+    .unwrap();
+    let (mut app, _) = catalog_app(&updated);
+    apply_local(&mut app.sidebar_model.projects[0], &updated, None);
+
+    let main_row = app.sidebar_model.projects[0]
+        .worktrees
+        .iter()
+        .find(|row| row.branch.as_deref() == Some("main"))
+        .unwrap();
+    assert_eq!(sidebar::worktree_indicators(main_row).dirty_count, None);
+    assert_eq!(sidebar::worktree_indicators(main_row).dirty, None);
+
+    let feature_row = app.sidebar_model.projects[0]
+        .worktrees
+        .iter()
+        .find(|row| row.branch.as_deref() == Some("feat/auth-middleware"))
+        .unwrap();
+    assert!(!feature_row.untracked_omitted);
+    assert_eq!(
+        feature_row.dirty.as_ref().map(|dirty| dirty.untracked),
+        Some(1)
+    );
+    let indicators = sidebar::worktree_indicators(feature_row);
+    assert_eq!(indicators.dirty_count, Some(1));
+    assert_eq!(indicators.dirty, Some("1 change"));
+}
+
+#[test]
+fn source_control_untracked_status_survives_membership_read_after_leaving_panel() {
+    let directory = tempfile::tempdir().unwrap();
+    let snapshot = fixture(&directory.path().join("repo"));
+    let mut app = super::super::tests::context_inspector_test_app(true);
+    let project = install_git_project(&mut app, &snapshot).id;
+    let card = app.workspace.focused().unwrap();
+    app.active_workspace = Some(snapshot.worktrees[0].0.path.clone());
+    app.open_pane_inspector_now(card);
+    app.context_sections
+        .set_open(context_sections::Section::Workspace, true);
+    drop(app.project_workspace(false));
+    assert!(app.workspace_view_shown().is_some());
+    let key = app.sidebar_state.active_worktree().unwrap().clone();
+
+    let mut panel = sidebar::test_support::snapshot();
+    panel.status = StatusSnapshot {
+        dirty: crate::repository::DirtyState {
+            untracked: 1,
+            ..Default::default()
+        },
+        ..StatusSnapshot::default()
+    };
+    let deliver_panel = |app: &mut Cagents, panel: &crate::repository::RepositorySnapshot| {
+        drop(app.update(Message::SourceControlLoaded {
+            key: key.clone(),
+            request: app.refresh_ui.source_generation,
+            result: Ok(source_control_ui::source_control_read(
+                key.clone(),
+                None,
+                panel.clone(),
+                None,
+                FileTree::Deferred,
+            )),
+        }));
+    };
+    deliver_panel(&mut app, &panel);
+    fn row(app: &Cagents) -> &SidebarWorktree {
+        &app.sidebar_model.projects[0].worktrees[0]
+    }
+    assert_eq!(sidebar::worktree_indicators(row(&app)).dirty_count, Some(1));
+    assert_eq!(
+        sidebar::worktree_indicators(row(&app)).dirty,
+        Some("1 change")
+    );
+
+    // Leaving Source Control (e.g. switching to the Worktrees pane) triggers a
+    // membership-only local read while `workspace_shown()` is false.
+    app.context_sections
+        .set_open(context_sections::Section::Workspace, false);
+    drop(app.project_workspace(false));
+    assert!(app.workspace_view_shown().is_none());
+
+    let cached_before_read = app.refresh_ui.git.entries[&project].snapshot.clone();
+    let (membership_snapshot, _) = read_local(
+        project,
+        cached_before_read,
+        git_watch::Change {
+            membership: true,
+            ..Default::default()
+        },
+        CancellationToken::default(),
+    )
+    .unwrap();
+    drop(app.update(Message::GitUi(Action::Read {
+        project,
+        generation: 1,
+        result: Ok(Box::new((membership_snapshot, None).into())),
+    })));
+    assert_eq!(sidebar::worktree_indicators(row(&app)).dirty_count, Some(1));
+    assert_eq!(
+        sidebar::worktree_indicators(row(&app)).dirty,
+        Some("1 change")
+    );
+
+    // A Source Control update landing while a membership-only read is already
+    // in flight must not be reverted when that read completes.
+    let inflight_snapshot = app.refresh_ui.git.entries[&project].snapshot.clone();
+    app.refresh_ui
+        .git
+        .entries
+        .get_mut(&project)
+        .unwrap()
+        .cancellation = Some(CancellationToken::default());
+    panel.status = StatusSnapshot::default();
+    deliver_panel(&mut app, &panel);
+    assert_eq!(sidebar::worktree_indicators(row(&app)).dirty_count, None);
+
+    drop(app.update(Message::GitUi(Action::Read {
+        project,
+        generation: 1,
+        result: Ok(Box::new((inflight_snapshot, None).into())),
+    })));
+    assert_eq!(sidebar::worktree_indicators(row(&app)).dirty_count, None);
+    assert_eq!(sidebar::worktree_indicators(row(&app)).dirty, None);
 }

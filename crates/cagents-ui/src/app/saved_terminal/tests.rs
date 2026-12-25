@@ -1088,6 +1088,28 @@ fn direct_inventory_cannot_bypass_changed_host_lineage_or_replace_source_evidenc
     assert!(current_host_attachment(&saved, &[descriptor(wrong)], &proof()).is_err());
 }
 
+/// An agent's conversation can change while no window is open to hear of it.
+#[test]
+fn a_running_terminal_is_attached_with_the_conversation_it_moved_on_to() {
+    let (_, _, source) = fixture();
+    let saved = exact_live(&source);
+    let mut hosted = saved.clone();
+    hosted.resume_hint = Some("a-later-conversation".into());
+    hosted.transcript_path = Some(PathBuf::from("/later/transcript.jsonl"));
+    assert_ne!(hosted, saved);
+    let listed = [descriptor(hosted.clone())];
+    assert_eq!(
+        current_host_attachment(&saved, &listed, &proof()).unwrap(),
+        Some(hosted.clone())
+    );
+    assert_eq!(
+        terminal_launch::initial_terminal_attachment(&saved, &listed, &proof()).unwrap(),
+        Some(hosted)
+    );
+    // Without that daemon's proof the ID alone doesn't show it is the same.
+    assert!(attachment(&source, &listed, &proof()).is_err());
+}
+
 #[test]
 fn transcript_context_is_bound_to_the_saved_nonce_source_and_selected_endpoint() {
     let (mut app, card, source) = fixture();
@@ -1303,6 +1325,50 @@ fn a_startup_gate_reports_a_saved_terminal_that_keeps_refusing() {
     assert!(report.contains(REFUSAL), "{report}");
     drop(app.qualify_startup_terminals());
     assert!(!app.terminal_start_in_flight(card), "reported, not retried");
+}
+
+/// A close that is asked for while the pane waits to be checked, and then
+/// cancelled, leaves a pane that can still be reconnected.
+#[test]
+fn a_saved_pane_kept_open_after_its_check_was_skipped_can_reconnect() {
+    let (mut app, first, source) = fixture();
+    let mut second = app.card_state(first).unwrap().clone();
+    second.id = CardId::new();
+    let kept = second.id;
+    let CardKind::Terminal(kept_source) = &mut second.kind else {
+        unreachable!()
+    };
+    kept_source.id = TerminalId::new();
+    let kept_source = kept_source.clone();
+    Arc::make_mut(&mut app.durable).cards.push(second);
+    for (card, source) in [(first, &source), (kept, &kept_source)] {
+        assert!(app.prepare_saved_terminal(card, source));
+        let entry = app.saved_terminals.entries.get_mut(&card).unwrap();
+        entry.authority = crate::agent_execution::Authority::default();
+        entry.socket = Ok(Some(
+            crate::terminal::ipc::daemon_socket_path().expect("fixture socket address"),
+        ));
+        drop(app.inspect_saved_terminal(card));
+    }
+    assert_eq!(app.saved_terminals.queue.len(), 1);
+
+    app.queue_card_close(kept, true);
+    assert!(app.pane_close_owned(kept));
+    let request = app.saved_terminals.entries[&first].request;
+    drop(app.update_saved_terminal(complete(first, source, request, Ok(None))));
+    assert!(app.saved_terminals.queue.is_empty());
+    assert!(!app.terminal_start_in_flight(kept));
+
+    app.stop_waiting_to_close(kept);
+    assert!(!app.pane_close_owned(kept));
+    assert!(app.saved_terminal_unavailable(kept));
+    let request = app.saved_terminals.entries[&kept].request;
+    drop(app.update_saved_terminal(Action::User {
+        card: kept,
+        request,
+        command: Command::Reconnect,
+    }));
+    assert!(app.terminal_start_in_flight(kept));
 }
 
 /// A saved pane waiting its turn behind a removal that never finishes shows

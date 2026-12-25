@@ -165,6 +165,13 @@ pub(super) struct Problem {
     pub(super) busy: bool,
 }
 
+impl Problem {
+    /// Whether its remedy is to check the account again.
+    fn offers_retry(&self) -> bool {
+        matches!(self.remedy, Some(("Try again", _)))
+    }
+}
+
 /// What stands in `account`'s figures' place, if anything.
 pub(super) fn problem(state: &State, account: &AccountState, now: Millis) -> Option<Problem> {
     let id = &account.id;
@@ -258,13 +265,13 @@ pub(super) fn problem(state: &State, account: &AccountState, now: Millis) -> Opt
         });
     }
     if snapshot.summary_status(now) == UsageStatus::Limited {
-        let limit = snapshot.binding_window().or_else(|| account.headline(now));
+        let limit = account.headline(now);
         return Some(Problem {
             icon: Icon::UsageLimit,
             text: if account::reports_usage_limits(account.account.provider) {
                 out_of_usage(snapshot, limit, now)
             } else {
-                "No allowance".to_owned()
+                "No usage available".to_owned()
             },
             tip: snapshot.detail.clone(),
             remedy: None,
@@ -373,7 +380,7 @@ pub(super) fn meter<'a>(
     let countdown = reset_countdown(window, now);
     // When the forecast has the window run out before it resets, or only
     // its fastest plausible pace does. Without a forecast to go by, a
-    // window near its limit says only that it is low; one the forecast has
+    // window near its limit warns with its reset alone; one the forecast has
     // lasting until its reset needs no warning, however little is left.
     let low = !dim
         && account.is_some_and(|account| {
@@ -382,45 +389,64 @@ pub(super) fn meter<'a>(
                 ChipTone::Low | ChipTone::Exhausted
             )
         });
-    let warning = match forecast.map(|forecast| forecast.verdict) {
-        Some(Verdict::RunsOut { at, .. }) if at <= now_seconds => Some("out now".to_owned()),
-        Some(Verdict::RunsOut { at, .. }) => Some(format!(
-            "out {}",
-            cagents_ui_accounts::forecast::approximate_moment(at, now_seconds)
-        )),
-        Some(Verdict::MayRunOut { .. }) => Some("may run out".to_owned()),
-        Some(Verdict::Exhausted { .. }) => Some("out now".to_owned()),
-        _ if window.used >= 1.0 && !dim => Some("out now".to_owned()),
+    let (warning, running_low) = match forecast.map(|forecast| forecast.verdict) {
+        Some(Verdict::RunsOut { at, .. }) if at <= now_seconds => {
+            (Some("out now".to_owned()), false)
+        }
+        Some(Verdict::RunsOut { at, .. }) => (
+            Some(format!(
+                "out {}",
+                cagents_ui_accounts::forecast::approximate_moment(at, now_seconds)
+            )),
+            false,
+        ),
+        Some(Verdict::MayRunOut { .. }) => (Some("may run out".to_owned()), false),
+        Some(Verdict::Exhausted { .. }) => (Some("out now".to_owned()), false),
+        _ if window.used >= 1.0 && !dim => (Some("out now".to_owned()), false),
         // A forecast that has it last until its reset even at its fastest
         // pace needs no warning. An idle one makes no such promise.
-        Some(Verdict::LastsUntilReset { .. }) => None,
-        _ if low => Some("low".to_owned()),
-        _ => None,
+        Some(Verdict::LastsUntilReset { .. }) => (None, false),
+        _ => (None, low),
     };
-    let running_low = warning.as_deref() == Some("low");
+    // When the window resets, which the glyph's tone warns of by itself. A
+    // window with no reset to give has only the word.
+    let warning = if running_low {
+        Some(match &countdown {
+            // Beside "out 3h" elsewhere, a bare time would read as one.
+            Some(countdown)
+                if !narrow && window.resets_at.is_some_and(|at| at > unix_seconds(now)) =>
+            {
+                format!("resets {countdown}")
+            }
+            Some(countdown) => countdown.clone(),
+            None => "low".to_owned(),
+        })
+    } else {
+        warning.map(|when| match &countdown {
+            // A meter that reads empty has said that it is out.
+            Some(countdown) if narrow && window.used >= 1.0 => countdown.clone(),
+            Some(countdown) if !narrow => format!("{when} · {countdown}"),
+            _ => when,
+        })
+    };
     let end: Element<'a, Message> = match warning {
-        Some(when) => {
-            let words = match countdown.as_ref().filter(|_| !narrow) {
-                Some(countdown) => format!("{when} · {countdown}"),
-                None => when,
-            };
-            widget::row::with_children(vec![
-                widget::icon(Icon::Warning.handle())
-                    .size(design::COMPACT_ICON_SIZE)
-                    .class(cosmic::theme::Svg::Custom(std::rc::Rc::new(|theme| {
-                        iced::widget::svg::Style {
-                            color: Some(design::warning_color(theme)),
-                        }
-                    })))
-                    .into(),
-                design::caption(words)
-                    .wrapping(cosmic::iced::widget::text::Wrapping::None)
-                    .into(),
-            ])
-            .spacing(space::XS)
-            .align_y(Alignment::Center)
-            .into()
-        }
+        Some(words) => widget::row::with_children(vec![
+            widget::icon(Icon::Warning.handle())
+                .size(design::COMPACT_ICON_SIZE)
+                .class(cosmic::theme::Svg::Custom(std::rc::Rc::new(|theme| {
+                    iced::widget::svg::Style {
+                        color: Some(design::warning_color(theme)),
+                    }
+                })))
+                .into(),
+            design::caption(words)
+                .class(cosmic::theme::Text::Custom(design::warning_text))
+                .wrapping(cosmic::iced::widget::text::Wrapping::None)
+                .into(),
+        ])
+        .spacing(space::XS)
+        .align_y(Alignment::Center)
+        .into(),
         None => design::caption(countdown.unwrap_or_default())
             .class(cosmic::theme::Text::Custom(design::faint_text))
             .wrapping(cosmic::iced::widget::text::Wrapping::None)
@@ -522,11 +548,7 @@ pub(super) fn row<'a>(
     let mode = app.settings.account_usage_display;
     let snapshot = figures(account);
     let problem = problem(state, account, now);
-    // A failed check whose figures' place offers Try again needs no second
-    // one beside its reason.
-    let retry_offered = problem
-        .as_ref()
-        .is_some_and(|problem| matches!(problem.remedy, Some(("Try again", _))));
+    let failed_check = failed_check(state, account, problem.as_ref());
     let dim = stale(account, now);
     let forecast = state.forecasts.accounts.get(&account.id);
     let pools = model_pools_of(account);
@@ -731,33 +753,7 @@ pub(super) fn row<'a>(
             .into(),
         ));
     }
-    // A missing CLI is explained once, for the whole group.
-    if state.installed.get(&account.account.provider) != Some(&false)
-        && let Some(caption) = failure_caption(account, now)
-    {
-        let failure = account.usage().failure.clone().unwrap_or_default();
-        let caption = crate::interaction::tooltip(
-            design::caption(caption)
-                .wrapping(cosmic::iced::widget::text::Wrapping::Word)
-                .width(Length::Fill),
-            format!("Last check failed: {failure}"),
-        );
-        // Where the figures' place doesn't already offer it, a failed check
-        // that isn't being retried offers Try again beside its reason. It is
-        // retried by itself meanwhile, backing off.
-        let refreshing = account.schedule().in_flight(now) || account.queued.is_some();
-        lines.push(beneath(if retry_offered || refreshing {
-            caption
-        } else {
-            widget::row::with_children(vec![
-                caption,
-                super::retry_failed_check(account, now).into(),
-            ])
-            .spacing(space::S)
-            .align_y(Alignment::Center)
-            .into()
-        }));
-    }
+    lines.extend(failed_check);
     if let Some(resets) = app.usage_reset_controls(account) {
         lines.push(beneath(resets.on_surface("accounts").view()));
     }
@@ -766,12 +762,61 @@ pub(super) fn row<'a>(
         .into()
 }
 
+/// The line beneath `account`'s row that says what failed when it was last
+/// checked, where `problem` stands in its figures' place.
+fn failed_check<'a>(
+    state: &State,
+    account: &AccountState,
+    problem: Option<&Problem>,
+) -> Option<Element<'a, Message>> {
+    // A missing CLI is explained once, for the whole group.
+    if state.installed.get(&account.account.provider) == Some(&false) {
+        return None;
+    }
+    let now = state.now_ms;
+    // A failed check whose figures' place offers Try again needs no second
+    // one beside its reason.
+    let retry_offered = problem.is_some_and(Problem::offers_retry);
+    let said = retry_offered || problem.is_some_and(|problem| problem.busy);
+    let caption = failure_caption(account, now, said)?;
+    let failure = account.usage().failure.as_deref().unwrap_or_default();
+    let caption = crate::interaction::tooltip(
+        design::caption(caption)
+            .wrapping(cosmic::iced::widget::text::Wrapping::Word)
+            .width(Length::Fill),
+        format!("Last check failed: {failure}"),
+    );
+    // Where the figures' place doesn't already offer it, a failed check
+    // that isn't being retried offers Try again beside its reason. It is
+    // retried by itself meanwhile, backing off.
+    let refreshing = account.schedule().in_flight(now) || account.queued.is_some();
+    Some(beneath(if retry_offered || refreshing {
+        caption
+    } else {
+        widget::row::with_children(vec![
+            caption,
+            super::retry_failed_check(account, now).into(),
+        ])
+        .spacing(space::S)
+        .align_y(Alignment::Center)
+        .into()
+    }))
+}
+
 /// What a failed check of `account` says beneath its row, in one short
 /// line: what failed, whether the figures shown are the last ones, and
 /// while a check runs, that it does. Try again, in the figures' place or
 /// beside this line, is the way to ask again, so the line does not name it.
-pub(super) fn failure_caption(account: &AccountState, now: Millis) -> Option<String> {
+///
+/// Where the figures' place has `said` that the check failed, or that one is
+/// running, the line adds only the cause, if the provider gave one.
+pub(super) fn failure_caption(account: &AccountState, now: Millis, said: bool) -> Option<String> {
     let failure = account.usage().failure.as_ref()?;
+    let unexplained = [account::claude::USAGE_UNREAD, account::codex::USAGE_UNREAD]
+        .contains(&failure.trim_end().trim_end_matches('.'));
+    if said && unexplained {
+        return None;
+    }
     // Remote transport diagnostics can be longer than the probe's own fixed
     // summaries. Bound the always-visible line to one a reader takes in at a
     // glance; its tooltip carries the diagnostic in full.
@@ -787,11 +832,9 @@ pub(super) fn failure_caption(account: &AccountState, now: Millis) -> Option<Str
         detail.push('…');
     }
     let refreshing = account.schedule().in_flight(now) || account.queued.is_some();
-    let snapshot = figures(account);
-    let has_figures = snapshot.is_some();
-    // Where the figures' place already says "Couldn't check usage", the
-    // line beneath gives only the reason.
-    let mut parts = vec![if has_figures || refreshing {
+    let mut parts = vec![if unexplained {
+        "Couldn't check usage".to_owned()
+    } else if !said || refreshing {
         format!("Check failed: {detail}")
     } else {
         let mut first = detail.chars();
@@ -800,7 +843,9 @@ pub(super) fn failure_caption(account: &AccountState, now: Millis) -> Option<Str
             .map(|c| c.to_uppercase().chain(first).collect())
             .unwrap_or_default()
     }];
-    if let Some(snapshot) = snapshot {
+    if reports_figures(account.account.provider)
+        && let Some(snapshot) = figures(account)
+    {
         parts.push(
             match crate::ui_controls::recorded_ms(snapshot.observed_at) {
                 Some(observed) => {
@@ -814,7 +859,7 @@ pub(super) fn failure_caption(account: &AccountState, now: Millis) -> Option<Str
             },
         );
     }
-    if refreshing {
+    if refreshing && !said {
         parts.push("checking again…".to_owned());
     }
     Some(parts.join(" · "))
@@ -831,6 +876,19 @@ pub(super) fn beneath<'a>(content: Element<'a, Message>) -> Element<'a, Message>
         })
         .width(Length::Fill)
         .into()
+}
+
+/// [`project_chip`] where `project` starts its new chats on `account`.
+fn used_by_project<'a>(
+    state: &State,
+    account: &AccountState,
+    project: Option<(crate::model::ProjectId, &'a str, &'a Path)>,
+) -> Option<Element<'a, Message>> {
+    let (_, name, repository) = project?;
+    state
+        .registry
+        .is_project_default(repository, &account.account)
+        .then(|| project_chip(name))
 }
 
 /// A chip beside an account's name saying the selected project starts its
@@ -871,6 +929,9 @@ pub(super) fn project_chip<'a>(project: &'a str) -> Element<'a, Message> {
     )
 }
 
+pub(super) const NAME_TAKEN: &str =
+    "Another account already has this name. Choose a different one.";
+
 pub(super) fn account_cell<'a>(
     app: &'a Cagents,
     account: &'a AccountState,
@@ -887,25 +948,31 @@ pub(super) fn account_cell<'a>(
         .as_ref()
         .filter(|(id, _)| id == &account.id);
     let name: Element<'a, Message> = match renaming {
-        Some((_, draft)) => {
-            crate::ui_controls::field::text(state.display_name(account), draft.as_str())
+        Some((id, draft)) => {
+            let shown = state.display_name(account);
+            let label = format!("Name for {shown}");
+            let field = crate::ui_controls::field::text(shown, draft.as_str())
+                .name(label)
                 .secure(state.address_display.text(draft) != draft.as_str())
                 .id(rename_id())
                 .on_input(|text| Message::AccountUi(Action::RenameInput(text)))
                 .on_submit(|_| Message::AccountUi(Action::RenameCommit))
-                .width(Length::Fill)
-                .into()
+                .width(Length::Fill);
+            // The caption beneath changes as the name is typed, where a
+            // screen reader hears only the typing.
+            let taken = state.name_taken(id, draft).then(|| NAME_TAKEN.to_owned());
+            widget::row::with_children(vec![
+                field.into(),
+                crate::interaction::said(widget::Id::new("accounts.rename.taken"), taken),
+            ])
+            .width(Length::Fill)
+            .into()
         }
         None => crate::ui_controls::fade_text(row_name.clone()).into(),
     };
     let mut marks: Vec<Element<'a, Message>> = Vec::new();
-    if renaming.is_none()
-        && let Some((_, name, repository)) = project
-        && state
-            .registry
-            .is_project_default(repository, &account.account)
-    {
-        marks.push(project_chip(name));
+    if renaming.is_none() {
+        marks.extend(used_by_project(state, account, project));
     }
     let email = account.email(&state.registry);
     let mut subtitle: Vec<String> = Vec::new();
@@ -971,7 +1038,7 @@ pub(super) fn account_cell<'a>(
     };
     if let Some((id, draft)) = renaming {
         subtitle = vec![if state.name_taken(id, draft) {
-            "Another account already has this name. Choose a different one.".into()
+            NAME_TAKEN.into()
         } else {
             "Enter to save, Escape to cancel. Leave empty for the default name.".into()
         }];
@@ -1020,54 +1087,87 @@ pub(super) fn unreported_list<'a>(
             let several = accounts.len() > 1;
             accounts.into_iter().map(move |account| {
                 let provider = account.account.provider;
-                let name = if several {
-                    format!("{} · {}", provider.label(), state.display_name(account))
+                let renaming = state
+                    .table
+                    .rename
+                    .as_ref()
+                    .is_some_and(|(id, _)| *id == account.id);
+                let problem = problem(state, account, now);
+                let failed_check = failed_check(state, account, problem.as_ref());
+                let (words, cells, height) = if renaming {
+                    (account_cell(app, account, project), Vec::new(), ROW_HEIGHT)
                 } else {
-                    provider.label().to_owned()
+                    let (words, state_words) =
+                        unreported_words(state, account, problem, several, layout, project);
+                    let cells = state_words
+                        .map(|words| (layout.meters_width(), words))
+                        .into_iter()
+                        .collect();
+                    (words, cells, AUTOMATIC_ROW_HEIGHT)
                 };
-                let state_words: Element<'a, Message> = match problem(state, account, now) {
-                    Some(problem) => problem_cell(problem),
-                    None => crate::interaction::tooltip(
-                        design::caption("Usage not reported")
-                            .wrapping(cosmic::iced::widget::text::Wrapping::None),
-                        format!(
-                            "{} has usage limits but doesn't report them, so cagents can't show how much is left.",
-                            provider.label()
-                        ),
-                    ),
-                };
-                let words: Element<'a, Message> = if layout.stacked {
-                    widget::column::with_children(vec![
-                        crate::ui_controls::fade_text(name).into(),
-                        state_words,
-                    ])
-                    .spacing(1)
-                    .into()
-                } else {
-                    widget::row::with_children(vec![
-                        design::body(name)
-                            .wrapping(cosmic::iced::widget::text::Wrapping::None)
-                            .into(),
-                        state_words,
-                    ])
-                    .spacing(space::S)
-                    .align_y(Alignment::Center)
-                    .into()
-                };
-                line(
+                let line = line(
                     widget::icon(crate::ui_controls::provider_icon(provider))
                         .size(design::ROW_ICON_SIZE)
                         .into(),
                     words,
-                    Vec::new(),
+                    cells,
                     actions(app, account, project, Some(provider)),
                     ACTIONS_WIDTH,
-                    AUTOMATIC_ROW_HEIGHT,
-                )
+                    height,
+                );
+                widget::column::with_children(std::iter::once(line).chain(failed_check))
+                    .width(Length::Fill)
+                    .into()
             })
         })
         .collect();
     (!lines.is_empty()).then(|| card(lines))
+}
+
+/// What a line of [`unreported_list`] says of its account: the provider,
+/// which has no heading here, with the account's name where it was given one
+/// or there are several, and what stands in its figures' place. The latter is
+/// apart in a wide list, where it goes in the meters' room.
+fn unreported_words<'a>(
+    state: &State,
+    account: &AccountState,
+    problem: Option<Problem>,
+    several: bool,
+    layout: &Layout,
+    project: Option<(crate::model::ProjectId, &'a str, &'a Path)>,
+) -> (Element<'a, Message>, Option<Element<'a, Message>>) {
+    let provider = account.account.provider;
+    let name = if several || state.registry.label(&account.account).is_some() {
+        format!("{} · {}", provider.label(), state.display_name(account))
+    } else {
+        provider.label().to_owned()
+    };
+    let used = used_by_project(state, account, project);
+    let state_words: Element<'a, Message> = match problem {
+        Some(problem) => problem_cell(problem),
+        None => crate::interaction::tooltip(
+            design::caption("Usage not reported")
+                .wrapping(cosmic::iced::widget::text::Wrapping::None),
+            format!(
+                "{} has usage limits but doesn't report them, so cagents can't show how much is left.",
+                provider.label()
+            ),
+        ),
+    };
+    // A long name gives way to what follows it, the remedy above all.
+    let name = crate::ui_controls::fade_text(name);
+    let name = match used {
+        Some(used) => crate::ui_controls::trailing(name, used, space::S),
+        None => name.into(),
+    };
+    if layout.stacked {
+        let words = widget::column::with_children(vec![name, state_words])
+            .spacing(1)
+            .into();
+        (words, None)
+    } else {
+        (name, Some(state_words))
+    }
 }
 
 /// Room for Restore at an archived account's end.
@@ -1320,10 +1420,13 @@ pub(super) fn actions<'a>(
     }
     let open = state.table.menu.as_ref() == Some(&account.id);
     crate::ui_controls::popover(
-        crate::ui_controls::icon_button(Icon::More, "Account actions")
-            .compact()
-            .id(menu_id(&account.id))
-            .on_press(Message::AccountUi(Action::Menu(Some(account.id.clone())))),
+        crate::ui_controls::icon_button(
+            Icon::More,
+            format!("Actions for {}", state.display_name(account)),
+        )
+        .compact()
+        .id(menu_id(&account.id))
+        .on_press(Message::AccountUi(Action::Menu(Some(account.id.clone())))),
         open.then(|| menu(app, account, project, turn_off)),
         widget::popover::Position::Bottom,
         crate::ui_controls::Close::new(
@@ -1712,6 +1815,9 @@ pub(super) fn login_caption(login: &Login) -> &'static str {
         LoginPhase::Waiting => "Finish signing in in the terminal. Closing it cancels.",
         LoginPhase::Verifying => "Checking which account signed in…",
         LoginPhase::Settling | LoginPhase::SaveWaiting => "Saving…",
+        LoginPhase::Unfinished => "The sign-in didn't finish. Try again from its tab.",
+        LoginPhase::Unconfirmed => "Couldn't check which account signed in.",
+        LoginPhase::SaveFailed => "The account couldn't be saved.",
         LoginPhase::Discarding | LoginPhase::DiscardWaiting => "Discarding…",
         LoginPhase::CallbackBlocked => account::login::PORT_BUSY,
         LoginPhase::PreparingCode(_) => "Preparing a code sign-in…",
@@ -1727,7 +1833,12 @@ pub(super) fn login_row<'a>(login: &'a Login) -> Element<'a, Message> {
     let phase = login_caption(login);
     let glyph: Element<'a, Message> = if matches!(
         login.phase,
-        LoginPhase::CallbackBlocked | LoginPhase::CodeStarted | LoginPhase::DiscardFailed
+        LoginPhase::Unfinished
+            | LoginPhase::Unconfirmed
+            | LoginPhase::SaveFailed
+            | LoginPhase::CallbackBlocked
+            | LoginPhase::CodeStarted
+            | LoginPhase::DiscardFailed
     ) {
         widget::icon(Icon::Warning.handle())
             .size(design::ROW_ICON_SIZE)
@@ -1735,9 +1846,22 @@ pub(super) fn login_row<'a>(login: &'a Login) -> Element<'a, Message> {
     } else {
         crate::ui_controls::activity_spinner(f32::from(design::ROW_ICON_SIZE), design::accent_color)
     };
+    // The sign-in goes on, or stops, with the keyboard in its terminal or a
+    // menu. One that couldn't be discarded has a notice, which says so.
+    let region = widget::Id::new(format!("accounts.sign-in.{}", login.key));
+    let words = (login.phase != LoginPhase::DiscardFailed).then(|| phase.to_owned());
+    let said = if login.phase == LoginPhase::CallbackBlocked {
+        crate::interaction::said(region, words)
+    } else {
+        crate::interaction::said_on_change(region, words)
+    };
     let account = widget::column::with_children(vec![
         design::body(format!("New {} account", login.provider.label())).into(),
-        crate::interaction::tooltip(crate::ui_controls::FadeText::caption(phase), phase),
+        widget::row::with_children(vec![
+            crate::interaction::tooltip(crate::ui_controls::FadeText::caption(phase), phase),
+            said,
+        ])
+        .into(),
     ])
     .spacing(1)
     .width(Length::Fill)
@@ -1770,7 +1894,21 @@ pub(super) fn login_row<'a>(login: &'a Login) -> Element<'a, Message> {
             .compact()
             .on_press(cancel())
             .into()
-    } else if login.phase == LoginPhase::Waiting {
+    } else if matches!(
+        login.phase,
+        LoginPhase::Unconfirmed | LoginPhase::SaveFailed
+    ) {
+        widget::row::with_children(vec![
+            crate::ui_controls::button::quiet("Try again")
+                .on_press(Message::AccountUi(Action::CheckLogin(login.key)))
+                .into(),
+            crate::ui_controls::icon_button(Icon::Close, "Leave it for later")
+                .compact()
+                .on_press(cancel())
+                .into(),
+        ])
+        .into()
+    } else if matches!(login.phase, LoginPhase::Waiting | LoginPhase::Unfinished) {
         crate::ui_controls::icon_button(Icon::Close, "Cancel sign-in")
             .compact()
             .on_press(cancel())
