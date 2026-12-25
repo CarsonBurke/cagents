@@ -2993,7 +2993,13 @@ fn upgrade_restore_stops_only_the_conversations_whose_restart_fails() {
     let recorded_inputs = |thread| fs::read_to_string(fixture_input_log(&root, thread)).unwrap();
     assert_eq!(
         recorded_inputs(restarted).lines().collect::<Vec<_>>(),
-        [CONTINUED, FIRST_MESSAGE, QUEUED_PROMPT, SECOND_MESSAGE],
+        [
+            CONTINUED,
+            FIRST_MESSAGE,
+            QUEUED_PROMPT,
+            SECOND_MESSAGE,
+            QUEUED_PROMPT
+        ],
         "the restored provider must carry on the stopped turn, then get each queued prompt and message once, on the exact conversation and in order",
     );
     assert_eq!(
@@ -3160,7 +3166,7 @@ fn upgrade_restore_stops_only_the_conversations_whose_restart_fails() {
 const HELD_PROMPT: &str = "Work until this test interrupts the turn";
 const FIRST_MESSAGE: &str = "first accepted message";
 const SECOND_MESSAGE: &str = "second accepted message";
-/// A prompt the person queued behind the run the update stops.
+/// A prompt the person queues behind each of those messages.
 const QUEUED_PROMPT: &str = "queued direct prompt";
 /// How the fake provider logs the prompt that carries on the stopped turn.
 const CONTINUED: &str = "carried on";
@@ -3179,7 +3185,7 @@ fn verify_agent_run_warning(
     use super::super::agent_execution as execution;
     use crate::agent_execution::{
         Authority, Destination, HostedSession, Origin, Spec, Start, State, Submit, Surface, Target,
-        mailbox::{Handoff, Outgoing, To},
+        mailbox::{Outgoing, To},
     };
 
     let project = root.join("project");
@@ -3230,53 +3236,47 @@ fn verify_agent_run_warning(
         "the original turn did not start",
     );
 
-    // With messages queued, the person also queues a prompt of their own
-    // between them, which the update must keep as it keeps the messages.
-    let direct = |body: &str| {
-        let (accepted, start) = execution::prompt(
+    // The agent would hear a message in the turn it is at work on. A prompt
+    // the person queues behind it has the message become a run first, so runs
+    // of both kinds wait in turn, and the update must keep each.
+    for (index, &body) in messages.iter().enumerate() {
+        let handed = execution::mailbox::hand(
+            host,
+            &Authority::default(),
+            Outgoing {
+                to: To::Session(agent.to_string()),
+                body: body.into(),
+                wait_ms: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(handed.agent, None, "the message waits for the turn");
+        let (_, start) = execution::prompt(
             host,
             &Authority::default(),
             Submit {
                 name: None,
                 destination: Destination::Existing(agent),
-                prompt: body.into(),
-                idempotency_key: format!("queued-prompt-{id}"),
+                prompt: QUEUED_PROMPT.into(),
+                idempotency_key: format!("queued-prompt-{id}-{index}"),
             },
             false,
         )
         .unwrap();
         assert!(matches!(start, Start::Queued { .. }), "{start:?}");
-        accepted.run.id
-    };
-    let queued: Vec<_> = messages
-        .iter()
-        .enumerate()
-        .flat_map(|(index, &body)| {
-            let handed = execution::mailbox::hand(
-                host,
-                &Authority::default(),
-                Outgoing {
-                    to: To::Session(agent.to_string()),
-                    body: body.into(),
-                    wait_ms: None,
-                },
-            )
-            .unwrap();
-            let Some(Handoff::Run {
-                run,
-                start: Start::Queued { .. },
-                ..
-            }) = handed.agent
-            else {
-                panic!(
-                    "the message did not become a queued run: {:?}",
-                    handed.agent
-                );
-            };
-            assert!(registry.lock().unwrap().agent_run_is_queued(run).unwrap());
-            std::iter::once(run).chain((index == 0).then(|| direct(QUEUED_PROMPT)))
-        })
-        .collect();
+    }
+    let unfinished = registry
+        .lock()
+        .unwrap()
+        .unfinished_agent_runs(agent)
+        .unwrap();
+    let runs: Vec<_> = unfinished.into_iter().map(|run| run.id).collect();
+    assert_eq!(runs[0], run);
+    assert_eq!(
+        runs.len(),
+        1 + 2 * messages.len(),
+        "each message and prompt waits as a run behind the original one",
+    );
 
     use crate::update::impact::{Disposition, Policy, QueuedPrompts, SessionCause};
     let idle_disposition = if disposition == Disposition::Interrupted {
@@ -3387,11 +3387,10 @@ fn verify_agent_run_warning(
     let stopped = registry.lock().unwrap().agent_run(run).unwrap();
     assert_eq!(stopped.state, State::Accepted);
     assert_eq!(stopped.result.diagnostic, None);
-    let queued: Vec<_> = std::iter::once(run).chain(queued).collect();
-    for run in &queued {
+    for run in &runs {
         assert!(registry.lock().unwrap().agent_run_is_queued(*run).unwrap());
     }
-    (agent, queued, drain)
+    (agent, runs, drain)
 }
 
 #[cfg(target_os = "linux")]
