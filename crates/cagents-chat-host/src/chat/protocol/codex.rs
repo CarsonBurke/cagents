@@ -1008,9 +1008,6 @@ enum Pending {
         /// Only the reply's turn ID may promote one of these bounded frames.
         early: BTreeMap<String, EarlyNotification>,
         terminal_ids_overflowed: bool,
-        /// It carries a message steered into a turn that had ended, whose
-        /// sender waits for Codex's answer as for any steer's.
-        steered: bool,
     },
     /// Acknowledges the asynchronous start and triggers the existing
     /// history/context refresh. The provider reports the turn separately.
@@ -1372,8 +1369,8 @@ struct Codex {
     ready: bool,
     attached: bool,
     direct_input: bool,
-    /// Codex's answer to the courier's last steer, until the actor takes it.
-    courier_steer: Option<Result<(), String>>,
+    /// What became of the courier's last steer, until the actor takes it.
+    courier_steer: Option<Result<(), crate::chat::runtime::Rejection>>,
     /// The turn that last refused a courier's steer, which is not asked
     /// again: Codex refuses a review or compaction turn for as long as it
     /// runs.

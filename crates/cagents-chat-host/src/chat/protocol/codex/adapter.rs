@@ -220,8 +220,9 @@ impl Adapter for Codex {
 
     fn courier_steers(&self) -> bool {
         // A turn Codex has named, with nothing about to start or compact
-        // ahead of the message. Once it answers `turn/steer`, it records
-        // what it took into that turn even if the turn then ends.
+        // ahead of the message. Once it answers `turn/steer`, it records what
+        // it took before that turn ends by itself; one stopped first drops it
+        // unread.
         let Some(turn) = self.confirmed_turn() else {
             return false;
         };
@@ -256,10 +257,10 @@ impl Adapter for Codex {
             &mut step,
             "turn/steer",
             json!({"threadId":self.thread,"expectedTurnId":turn,"clientUserMessageId":client,"input":input}),
-            Pending::CourierSteer { turn },
+            Pending::CourierSteer { turn: turn.clone() },
         )?;
         self.submissions
-            .sent(client, sent_request(&step, "turn/steer")?, None);
+            .steered(turn, client, sent_request(&step, "turn/steer")?, None);
         Ok(step)
     }
 
@@ -267,12 +268,11 @@ impl Adapter for Codex {
         self.pending
             .values()
             .any(|pending| matches!(pending, Pending::CourierSteer { .. }))
+            || self.submissions.courier_unread()
     }
 
     fn take_courier_steer(&mut self) -> Option<Result<(), crate::chat::runtime::Rejection>> {
-        self.courier_steer
-            .take()
-            .map(|outcome| outcome.map_err(crate::chat::runtime::Rejection::Refused))
+        self.courier_steer.take()
     }
 
     fn compaction_admission_pending(&self) -> bool {
@@ -589,7 +589,6 @@ impl Codex {
             return Err("This Codex thread does not advertise direct input support".into());
         }
         let input = self.input(text, attachments.clone())?;
-        let steered = matches!(mode, PromptMode::Steer);
         let mode = match mode {
             PromptMode::Send if self.activity.is_busy() => {
                 return Err("A Codex turn is active; explicitly steer or queue instead".into());
@@ -634,14 +633,11 @@ impl Codex {
                         tier: self.service_tier.clone(),
                         early: BTreeMap::new(),
                         terminal_ids_overflowed: false,
-                        steered,
                     },
                 )?;
                 let request = sent_request(step, "turn/start")?;
-                self.submissions.sent(client, request.clone(), Some(input));
-                if steered {
-                    step.prompt_acknowledgement = Some(PromptAcknowledgement::Pending(request));
-                }
+                self.submissions.sent(client, request.clone(), input);
+                step.prompt_acknowledgement = Some(PromptAcknowledgement::Pending(request));
                 self.activity.set_reserved(true);
                 self.turn_boundary.retire();
                 step.notification_preview = Some(Default::default());
@@ -652,10 +648,12 @@ impl Codex {
             PromptMode::Steer => {
                 let turn = self
                     .turn()
-                    .ok_or("There is no known active Codex turn to steer")?;
+                    .ok_or("There is no known active Codex turn to steer")?
+                    .to_owned();
                 self.call(step, "turn/steer", json!({"threadId":self.thread,"expectedTurnId":turn,"clientUserMessageId":client,"input":input}), Pending::Steer)?;
                 let request = sent_request(step, "turn/steer")?;
-                self.submissions.sent(client, request.clone(), Some(input));
+                self.submissions
+                    .steered(turn, client, request.clone(), Some(input));
                 step.prompt_acknowledgement = Some(PromptAcknowledgement::Pending(request));
             }
             PromptMode::Queue => {
