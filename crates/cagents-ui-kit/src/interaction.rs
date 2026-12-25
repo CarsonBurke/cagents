@@ -2693,6 +2693,26 @@ pub fn focus_holding_layer<'a, Message: 'a>(
     })
 }
 
+/// As [`focus_holding_layer`], and while `front_exclusive` the front owns
+/// input, keyboard traversal, accessibility and drag destinations as
+/// [`covering_layer`] does while keeping `base` drawn beneath it.
+///
+/// Keeping one [`Layers`] node whether `front_exclusive` is set or not
+/// preserves retained widget state in both layers across the transition.
+pub fn focus_holding_covering_layer<'a, Message: 'a>(
+    base: Element<'a, Message>,
+    front: Element<'a, Message>,
+    holds_focus: bool,
+    front_exclusive: bool,
+) -> Element<'a, Message> {
+    Element::new(Layers {
+        children: [base, front],
+        front_exclusive,
+        base_shows: true,
+        front_holds_focus: holds_focus,
+    })
+}
+
 /// Retain the base tree while a pane-local chooser owns input, accessibility
 /// and drawing. A stable second slot prevents opening/closing it from replacing
 /// the transcript, and nothing of the base, such as a scrollbar beside a

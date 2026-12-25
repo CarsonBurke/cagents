@@ -3609,12 +3609,17 @@ struct ObservedStatus {
 }
 
 impl ObservedStatus {
+    /// Takes the state of the agent's live turn, if that isn't this run's own:
+    /// this run is over, or waits behind it. The listing names the newest run,
+    /// which can have been queued since.
     fn observe_turn(&mut self, summary: Option<&Summary>) {
         self.state = self.run.state;
         if !self.agent.closed
             && self.run.state != State::Interrupted
             && let Some(summary) = summary
-            && (summary.run == self.run.id || self.run.state.is_terminal())
+            && (summary.run == self.run.id
+                || self.run.state == State::Accepted
+                || self.run.state.is_terminal())
             && matches!(summary.state, State::Running | State::Waiting)
         {
             self.state = summary.state;
@@ -3824,8 +3829,7 @@ fn requests_lines(agent: AgentId, requests: &[cagents::chat::Request], handles: 
             }
             lines.push(line);
         }
-        for (index, field) in request.fields.iter().enumerate() {
-            let (key, used_label) = displayed_field_key(&request.fields, index, field);
+        for (field, key, used_label) in request.displayed_field_keys() {
             // A key beginning with '-' needs '=' so clap does not see another flag.
             let flag_separator = if key.starts_with('-') { '=' } else { ' ' };
             let mut line = format!("  --field{flag_separator}{}", field_flag_value(key));
@@ -3882,51 +3886,13 @@ fn requests_lines(agent: AgentId, requests: &[cagents::chat::Request], handles: 
     printable_lines(&lines.join("\n"))
 }
 
-/// The key `requests` shows for `field`, and whether it came from `field.label`
-/// rather than `field.id`. Prefers a shorter, unambiguous `label` when `id`
-/// needs shell quoting (such as Claude's full-sentence question keys) or
-/// contains `=` (which `--field KEY=VALUE` cannot pass by ID), so the user can
-/// pass `--field Style=…` instead of quoting the whole question.
-fn displayed_field_key<'a>(
-    fields: &[cagents::chat::Field],
-    index: usize,
-    field: &'a cagents::chat::Field,
-) -> (&'a str, bool) {
-    let label = field.label.trim();
-    let prefer_label = field.id.contains('=')
-        || (super::format::shell_word(&field.id) != field.id && label.len() < field.id.len());
-    if prefer_label
-        && !label.is_empty()
-        && !label.contains('=')
-        && !label.chars().any(char::is_control)
-        && label_is_unique_alias(fields, index, label)
-    {
-        (label, true)
-    } else {
-        (&field.id, false)
-    }
-}
-
-fn label_is_unique_alias(fields: &[cagents::chat::Field], index: usize, label: &str) -> bool {
-    let mut matches = 0usize;
-    for (other_index, other) in fields.iter().enumerate() {
-        if other_index != index && other.id.eq_ignore_ascii_case(label) {
-            return false;
-        }
-        if other.label.trim().eq_ignore_ascii_case(label) {
-            matches += 1;
-        }
-    }
-    matches == 1
-}
-
 /// `--field` argument placeholder for `key`, shell-quoted when `key` contains
 /// spaces or shell metacharacters so pasting it into a shell keeps it one word.
 fn field_flag_value(key: &str) -> String {
-    if super::format::shell_word(key) == key {
+    if cagents::process::shell_quote(key) == key {
         format!("{key}=…")
     } else {
-        super::format::shell_word(&format!("{key}=…"))
+        cagents::process::shell_quote(&format!("{key}=…"))
     }
 }
 
