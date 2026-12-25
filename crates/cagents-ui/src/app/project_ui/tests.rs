@@ -6550,7 +6550,6 @@ fn project_close_dialog_lists_agents_working_in_it_from_other_projects_channels(
             Vec::new(),
         ),
     ];
-    app.refresh_worktree_paths();
 
     let make_agent = |name: &str, channel: ChannelId, closed: bool| crate::agent_execution::Agent {
         name: Some(name.into()),
