@@ -16788,6 +16788,114 @@ fn the_composer_menu_search_names_the_marked_row_to_assistive_technologies() {
     assert_eq!(option.node().is_selected(), Some(true));
 }
 
+#[test]
+fn composer_plus_and_completion_menus_omit_redundant_command_and_file_badges() {
+    let (mut runtime, _handle) = frame_cost::live_runtime(&[]);
+    let snapshot = Arc::make_mut(&mut runtime.snapshot);
+    snapshot.capabilities.attachments = true;
+    snapshot.commands = vec![chat::SlashCommand {
+        name: "permissions".into(),
+        description: "Resolve blocked tools and manage permissions".into(),
+    }];
+    snapshot.skills = vec![chat::Skill {
+        name: "review".into(),
+        invocation: "$review".into(),
+        description: "Review the current branch".into(),
+    }];
+    runtime.composer_actions = true;
+    runtime.composer_search_focused = true;
+    let mut menu = runtime.composer_menu_view(false, false);
+    let shown = texts(&mut menu, iced::Size::new(500.0, 600.0));
+    assert!(
+        !shown.iter().any(|text| text == "Command"),
+        "+ menu must not repeat 'Command' on every slash-command row: {shown:?}"
+    );
+    assert!(
+        shown.iter().any(|text| text == "Skill"),
+        "+ menu keeps a quiet 'Skill' tag beside commands: {shown:?}"
+    );
+
+    // `@` file completion omits "Worktree file" / "File" and splits nested
+    // paths into filename + parent directory, while root files stay whole.
+    let nested = completion::Candidate {
+        kind: completion::Kind::File,
+        name: "crates/cagents-ui/src/app/chat_ui/view.rs",
+        also: &[],
+        insertion: std::borrow::Cow::Borrowed("crates/cagents-ui/src/app/chat_ui/view.rs"),
+        description: "",
+    };
+    let mut file_row = completion_row(
+        nested,
+        crate::ui_controls::listbox::option_id("test.file"),
+        false,
+        false,
+        None,
+    );
+    let file_texts = texts(&mut file_row, iced::Size::new(400.0, 80.0));
+    assert!(
+        file_texts.iter().any(|text| text == "view.rs")
+            && file_texts
+                .iter()
+                .any(|text| text == "crates/cagents-ui/src/app/chat_ui"),
+        "@ file row should show filename and parent directory: {file_texts:?}"
+    );
+    assert!(
+        !file_texts
+            .iter()
+            .any(|text| text == "File" || text == "Worktree file"),
+        "@ file row must not repeat File / Worktree file: {file_texts:?}"
+    );
+
+    let root_file = completion::Candidate {
+        kind: completion::Kind::File,
+        name: "Cargo.toml",
+        also: &[],
+        insertion: std::borrow::Cow::Borrowed("Cargo.toml"),
+        description: "",
+    };
+    let mut root_row = completion_row(
+        root_file,
+        crate::ui_controls::listbox::option_id("test.root"),
+        false,
+        false,
+        None,
+    );
+    let root_texts = texts(&mut root_row, iced::Size::new(400.0, 80.0));
+    assert!(
+        root_texts.iter().any(|text| text == "Cargo.toml"),
+        "@ root file row should keep its filename whole: {root_texts:?}"
+    );
+
+    // A long skill name keeps its trailing Skill badge intact at narrow widths.
+    let long_skill = completion::Candidate {
+        kind: completion::Kind::Skill,
+        name: "/mcp__github__create_or_update_file_contents_long_skill_name",
+        also: &[],
+        insertion: std::borrow::Cow::Borrowed(
+            "/mcp__github__create_or_update_file_contents_long_skill_name",
+        ),
+        description: "Update repository files",
+    };
+    let mut skill_row = completion_row(
+        long_skill,
+        crate::ui_controls::listbox::option_id("test.skill"),
+        false,
+        true,
+        None,
+    );
+    let renderer = crate::app::tests::headless_renderer();
+    let (_tree, node) = super::super::test_support::laid_out(
+        &mut skill_row,
+        &renderer,
+        iced::Size::new(240.0, 40.0),
+    );
+    assert!(
+        node.size().height <= COMPLETION_ROW + 0.5,
+        "long skill row must stay one line tall without wrapping Skill: {:?}",
+        node.size()
+    );
+}
+
 /// The composer is one row, `+ | draft | send | stop`, at every width.
 /// Send is offered only for a draft, and a busy conversation always
 /// offers Stop after it.

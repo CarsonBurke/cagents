@@ -3515,6 +3515,9 @@ impl Runtime {
             // names the highlighted row to a screen reader.
             let ids = completion_row_ids(target.card, &rows);
             suggestions = source.is_some().then(|| ids[highlighted].clone());
+            let show_skill_badge = source.as_ref().is_some_and(|source| {
+                source.token.sigil == completion::COMMAND_SIGIL && source.token.leading
+            });
             let rows = rows
                 .into_iter()
                 .zip(ids)
@@ -3523,7 +3526,7 @@ impl Runtime {
                     let message = source
                         .as_ref()
                         .map(|source| action(Action::Complete(target, choice(source, &row), None)));
-                    completion_row(row, id, index == highlighted, message)
+                    completion_row(row, id, index == highlighted, show_skill_badge, message)
                 })
                 .collect::<Vec<_>>();
             Some(crate::interaction::overflow_fade_y(
