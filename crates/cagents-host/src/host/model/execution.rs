@@ -1092,8 +1092,9 @@ impl Registry {
     }
 
     /// Sessions whose accepted prompts can wait for the successor. A matching
-    /// older run with an unproved outcome disables automatic dispatch even
-    /// when its accepted successor is now the latest directory row.
+    /// older run with an unproved outcome that nobody acknowledged disables
+    /// automatic dispatch even when its accepted successor is now the latest
+    /// directory row.
     pub(in crate::host) fn agent_queues_ready_for_update(
         &self,
     ) -> Result<BTreeSet<TerminalId>, String> {
@@ -1104,7 +1105,7 @@ impl Registry {
                  WHERE a.session_id IS NOT NULL
                    AND EXISTS(SELECT 1 FROM agent_runs r WHERE r.agent = a.id AND {UNSENT})
                    AND NOT EXISTS(SELECT 1 FROM agent_runs r WHERE r.agent = a.id AND
-                       (r.state IN ('running', 'waiting', 'interrupted')
+                       (r.state IN ('running', 'waiting') OR ({UNACKNOWLEDGED_INTERRUPTION})
                         OR (r.state = 'accepted' AND NOT ({UNSENT}))))"
             ))
             .map_err(|error| error.to_string())?;
@@ -3945,7 +3946,9 @@ impl Registry {
     /// Both processes must come from boots before `boot`, so neither can still
     /// act; the agent then follows the pane, which records the later reopen,
     /// and authority left to either is dropped. An agent with unsettled work
-    /// is left for that work's own recovery. Returns how many were rebound.
+    /// is left for that work's own recovery, and so is a finished automation
+    /// run whose pane a window will show as its saved transcript: following
+    /// the pane would forget that the run ended. Returns how many were rebound.
     pub(in crate::host) fn adopt_reopened_panes(
         &mut self,
         boot: &crate::model::BootId,
@@ -3989,6 +3992,9 @@ impl Registry {
                 || shown.launch.provider != bound.launch.provider
                 || shown.launch.recipe.working_directory != bound.launch.recipe.working_directory
                 || unsettled(&tx, agent.id)?
+                || (matches!(agent.origin, Origin::Automation { .. })
+                    && crate::workspace_model::views::reads_finished_run(&agent, &shown)
+                    && process_ended(&tx, agent.id)?)
             {
                 continue;
             }
@@ -4356,13 +4362,14 @@ impl Registry {
             )?;
             return Ok(());
         }
-        if suspension.is_none() && self.cut_off_agent_run(run, now_ms)? {
+        let went_down = limits::went_down(&self.db, run, now_ms)?;
+        if suspension.is_none() && self.cut_off_agent_run(run, went_down, now_ms)? {
             return Ok(());
         }
         let (state, diagnostic) = if let Some(suspension) = suspension {
             (State::Cancelled, suspension.unconfirmed().to_owned())
         } else {
-            let over = limits::cut_and_over(&self.db, run)?;
+            let over = limits::cut_and_over(&self.db, run, went_down, now_ms)?;
             (
                 State::Interrupted,
                 over.unwrap_or_else(|| unproven.to_owned()),
@@ -4384,12 +4391,17 @@ impl Registry {
     }
 
     /// Has `run` go on from where it was cut off. False where it can't.
-    fn cut_off_agent_run(&mut self, run: &Run, now_ms: u64) -> Result<bool, String> {
+    fn cut_off_agent_run(
+        &mut self,
+        run: &Run,
+        went_down: bool,
+        now_ms: u64,
+    ) -> Result<bool, String> {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|error| error.to_string())?;
-        let goes_on = limits::cut_off(&tx, run, now_ms)?.is_some();
+        let goes_on = limits::cut_off(&tx, run, went_down, now_ms)?.is_some();
         tx.commit().map_err(|error| error.to_string())?;
         Ok(goes_on)
     }
@@ -4661,6 +4673,7 @@ fn apply_run_update(
             run.provider_key = Some(provider_key);
             // A run carrying on the turn an update stopped began then.
             run.started_ms.get_or_insert(now_ms);
+            limits::went_on(tx, id, now_ms)?;
             run.state = State::Running;
         }
         Update::Waiting => run.state = State::Waiting,
@@ -4812,7 +4825,12 @@ fn apply_run_update(
             };
             if let Some(left) = left {
                 let provider = read_agent(tx, run.agent)?.spec.provider;
+                let went_on = left.went_on_by_itself();
                 result = left.followed_by(provider, result);
+                // Nothing else in the result says that nobody asked for this.
+                if result.diagnostic.is_none() {
+                    result.diagnostic = went_on;
+                }
             }
             result.bound();
             run.result = result;
