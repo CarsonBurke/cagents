@@ -1936,6 +1936,11 @@ impl Residence {
             let (control, _) = match crate::descriptor::accept(&self.listener.socket) {
                 Ok(pair) => pair,
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                // Giving up here would end the provider.
+                Err(error) if crate::descriptor::transient_accept_error(&error) => {
+                    std::thread::sleep(Duration::from_millis(100));
+                    continue;
+                }
                 Err(_) => return false,
             };
             let request = match receive(&control, TIMEOUT) {

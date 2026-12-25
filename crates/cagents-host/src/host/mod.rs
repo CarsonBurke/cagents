@@ -2343,6 +2343,11 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
                 daemon::wait_for_activity_until(&listener, deadline, holders).err()
             }
             Err(error) if error.kind() == io::ErrorKind::Interrupted => None,
+            Err(error) if crate::descriptor::transient_accept_error(&error) => {
+                tracing::warn!(%error, "could not accept a client; retrying");
+                listener_retry_at = Some(Instant::now() + Duration::from_millis(100));
+                None
+            }
             Err(error) => Some(error),
         };
         if let Some(error) = fatal {

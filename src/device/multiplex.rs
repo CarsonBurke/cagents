@@ -13,6 +13,7 @@
 //! bridge (#5654).
 use super::shared_ssh::{Admission, DIAL_POLL, Plan};
 use super::*;
+use crate::descriptor::transient_accept_error;
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     fs::File,

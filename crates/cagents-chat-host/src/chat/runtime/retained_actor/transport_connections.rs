@@ -16,7 +16,7 @@ use std::{
     io::{Read, Write},
     os::{
         fd::{AsFd, AsRawFd, RawFd},
-        unix::net::{UnixListener, UnixStream},
+        unix::net::{SocketAddr, UnixListener, UnixStream},
     },
     sync::{Arc, Mutex},
     thread,
@@ -28,6 +28,8 @@ use std::{
 pub(super) const CAPACITY: usize = 32;
 /// How long a worker waits for another client before exiting.
 const IDLE: Duration = Duration::from_secs(30);
+/// How long the acceptor waits after an accept error that passes on its own.
+const ACCEPT_PAUSE: Duration = Duration::from_millis(100);
 
 /// One authorized request waiting for the serve loop.
 pub(super) struct Call {
@@ -148,6 +150,15 @@ impl Connections {
         listener: &UnixListener,
         reads: Arc<Reads>,
     ) -> Result<Listening, String> {
+        self.listen_with(listener, reads, crate::descriptor::accept)
+    }
+    /// [`Self::listen`], taking each client with `take`.
+    pub(super) fn listen_with(
+        &self,
+        listener: &UnixListener,
+        reads: Arc<Reads>,
+        take: impl FnMut(&UnixListener) -> std::io::Result<(UnixStream, SocketAddr)> + Send + 'static,
+    ) -> Result<Listening, String> {
         let listener = listener.try_clone().map_err(|error| error.to_string())?;
         let capacity = self
             .capacity_ready
@@ -161,7 +172,9 @@ impl Connections {
         let worker = thread::Builder::new()
             .name("retained-listener".into())
             .spawn(move || {
-                if let Err(error) = accept(&listener, &pool, &stopped, &capacity, &accept_reads) {
+                if let Err(error) =
+                    accept(&listener, &pool, &stopped, &capacity, &accept_reads, take)
+                {
                     *failure.lock().unwrap_or_else(|p| p.into_inner()) = Some(error.to_string());
                     wake(&pool.wake);
                 }
@@ -226,7 +239,9 @@ fn accept(
     stopped: &UnixStream,
     capacity: &UnixStream,
     reads: &Arc<Reads>,
+    mut take: impl FnMut(&UnixListener) -> std::io::Result<(UnixStream, SocketAddr)>,
 ) -> std::io::Result<()> {
+    let mut paused = false;
     loop {
         drain(capacity);
         let accepting = pool.has_capacity();
@@ -247,9 +262,16 @@ fn accept(
                 revents: 0,
             },
         ];
+        // The listener stays readable through a shortage, so a pause leaves
+        // only the stop socket to wake for.
+        let (watched, wait) = if paused {
+            (1, ACCEPT_PAUSE.as_millis() as libc::c_int)
+        } else {
+            (events.len() as libc::nfds_t, -1)
+        };
         // SAFETY: poll borrows the initialized array and the sockets live
         // through the call.
-        if unsafe { libc::poll(events.as_mut_ptr(), events.len() as libc::nfds_t, -1) } < 0 {
+        if unsafe { libc::poll(events.as_mut_ptr(), watched, wait) } < 0 {
             let error = std::io::Error::last_os_error();
             if error.kind() == std::io::ErrorKind::Interrupted {
                 continue;
@@ -259,16 +281,22 @@ fn accept(
         if events[0].revents != 0 {
             return Ok(());
         }
+        paused = false;
         if events[2].revents != 0 {
             // Return to poll after each admission so a steady stream of
             // clients cannot keep shutdown from waking the acceptor.
-            match crate::descriptor::accept(listener) {
+            match take(listener) {
                 Ok((control, _)) => pool.admit(control, Some(reads.clone())),
                 Err(error)
                     if matches!(
                         error.kind(),
                         std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
                     ) => {}
+                // Ending here would end the provider and its commands with it.
+                Err(error) if crate::descriptor::transient_accept_error(&error) => {
+                    tracing::warn!(%error, "the retained helper could not accept a connection; retrying");
+                    paused = true;
+                }
                 Err(error) => return Err(error),
             }
         }

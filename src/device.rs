@@ -2070,14 +2070,6 @@ fn evict_stopped(bridge: &mut Option<Bridge>) {
         drop(bridge.take());
     }
 }
-/// Accept errors that pass on their own: the process or system is out of
-/// descriptors or memory for the moment, or a client gave up while queued.
-fn transient_accept_error(error: &io::Error) -> bool {
-    matches!(
-        error.raw_os_error(),
-        Some(libc::EMFILE | libc::ENFILE | libc::ENOBUFS | libc::ENOMEM | libc::ECONNABORTED)
-    )
-}
 /// The longest a bridge waits before accepting again after a transient error.
 const ACCEPT_BACKOFF_LIMIT: Duration = Duration::from_secs(1);
 fn record_bridge_error(transport: &Transport, error: &io::Error) {
