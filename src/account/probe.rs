@@ -18,7 +18,6 @@
 use std::{
     ffi::{OsStr, OsString},
     io,
-    os::unix::ffi::OsStringExt,
     path::{Path, PathBuf},
     process::Stdio,
     time::Duration,
@@ -44,7 +43,10 @@ pub use acp::{AntigravitySignInCheck, AntigravitySignInLaunch};
 mod antigravity_usage;
 pub mod conversations;
 mod inputs;
-pub mod login_path;
+pub use super::login_path;
+#[cfg(not(target_os = "linux"))]
+use super::login_path::{MAX_SHELL_OUTPUT, SHELL_PATH_COMMAND, SHELL_TIMEOUT, path_from_output};
+use super::login_path::{SCRUBBED_ENVIRONMENT, SHELL_SCRUBBED_ENVIRONMENT};
 mod models;
 pub use models::read_models;
 mod muse;
@@ -72,8 +74,6 @@ pub fn confirms_login(identity: Option<&Identity>, status: UsageStatus) -> bool 
                 UsageStatus::Ok | UsageStatus::Warning | UsageStatus::Limited
             ))
 }
-/// How long the reader's shell is given to say what `PATH` it sets up.
-const SHELL_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long a CLI is given to exit after its input closes.
 const EXIT_GRACE: Duration = Duration::from_secs(2);
 /// How much longer than its usage a probe waits for the CLI's list of
@@ -83,14 +83,6 @@ const MODELS_GRACE: Duration = Duration::from_secs(3);
 const EXIT_POLL: Duration = Duration::from_millis(20);
 /// Async Antigravity probes wait this long between unsuccessful lock attempts.
 const ANTIGRAVITY_LOCK_RETRY: Duration = Duration::from_millis(100);
-
-/// Variables that would make a probe behave unlike the user's own shell:
-/// cagents' own launch handshake. A provider session's markers, such as
-/// Claude Code's "running inside Claude Code", go too (see [`scrub`]).
-const SCRUBBED_ENVIRONMENT: &[&str] = &[
-    crate::instance::UI_LAUNCH_HANDSHAKE_ENV,
-    crate::instance::UI_LAUNCH_RECOVERY_PROGRESS_ENV,
-];
 
 /// Removes [`SCRUBBED_ENVIRONMENT`], `extra` and every provider session
 /// variable this process holds from `command`'s environment.
@@ -104,36 +96,6 @@ fn scrub(command: &mut Command, extra: &[&str]) {
         }
     }
 }
-
-/// What the reader's shell is asked to run: print its `PATH`, and nothing
-/// else of its environment, after [`SHELL_PATH_MARKER`] and its length in
-/// bytes, and before a NUL that ends it. One `printf` writes it all at once,
-/// so nothing a startup file printed, or a job it left running prints, lands
-/// in between.
-///
-/// The printing is left to `/bin/sh`, whose `printf` is the same whatever
-/// the reader's shell; theirs only has to run it, and every shell reads
-/// single quotes as literal. `LC_ALL=C` makes `${#PATH}` count bytes where
-/// `/bin/sh` would otherwise count a UTF-8 locale's characters.
-const SHELL_PATH_COMMAND: &str =
-    r#"exec /bin/sh -c 'LC_ALL=C; printf "__cagents_path__%d:%s\0" "${#PATH}" "$PATH"'"#;
-/// What the shell prints in front of its `PATH`.
-const SHELL_PATH_MARKER: &[u8] = b"__cagents_path__";
-/// The most a shell may print before its `PATH`: a startup file that prints
-/// more is not waited out.
-const MAX_SHELL_OUTPUT: usize = 1 << 20;
-
-/// Variables the shell asked for its `PATH` goes without as well, so that a
-/// startup file that wants a password or a key's passphrase cannot put a
-/// prompt in front of the reader.
-const SHELL_SCRUBBED_ENVIRONMENT: &[&str] = &[
-    "SSH_ASKPASS",
-    "SSH_ASKPASS_REQUIRE",
-    "SUDO_ASKPASS",
-    "GIT_ASKPASS",
-    "DISPLAY",
-    "WAYLAND_DISPLAY",
-];
 
 pub use super::observations::{Failure, Outcome, cli_name};
 #[cfg(feature = "host")]
@@ -1103,38 +1065,6 @@ async fn shell_path_in_mode(shell: &Path, mode: &str, timeout: Duration) -> Opti
     }
     group.finish().await;
     read.ok()?
-}
-
-/// The `PATH` in what the shell printed, after whatever a startup file
-/// printed first: the first marker followed by a length, a colon, a value of
-/// that many bytes and a NUL. The length is what tells the value apart from
-/// startup output that happens to hold the marker or a NUL, and from a
-/// `PATH` that holds the marker itself.
-fn path_from_output(output: &[u8]) -> Option<OsString> {
-    let mut from = 0;
-    while let Some(found) = output[from..]
-        .windows(SHELL_PATH_MARKER.len())
-        .position(|window| window == SHELL_PATH_MARKER)
-    {
-        from += found + SHELL_PATH_MARKER.len();
-        if let Some(value) = length_prefixed(&output[from..]) {
-            return (!value.is_empty()).then(|| OsString::from_vec(value.to_vec()));
-        }
-    }
-    None
-}
-
-/// The value at the start of `text`, written as its length in decimal, a
-/// colon, the value and a NUL, if `text` holds all of it.
-fn length_prefixed(text: &[u8]) -> Option<&[u8]> {
-    let colon = text.iter().position(|byte| *byte == b':')?;
-    let digits = &text[..colon];
-    if digits.is_empty() || !digits.iter().all(u8::is_ascii_digit) {
-        return None;
-    }
-    let length: usize = std::str::from_utf8(digits).ok()?.parse().ok()?;
-    let value = &text[colon + 1..];
-    (value.get(length) == Some(&0)).then(|| &value[..length])
 }
 
 /// The first executable named `name` on `search_path`.

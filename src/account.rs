@@ -43,6 +43,7 @@ pub mod install;
 pub mod login;
 pub mod login_activity;
 pub mod login_history;
+pub mod login_path;
 pub mod observations;
 pub mod omp;
 pub mod preferences;

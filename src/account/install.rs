@@ -84,7 +84,7 @@ pub fn recipe(provider: Provider, mut shell: LaunchRecipe) -> LaunchRecipe {
     // An ordinary terminal here isn't a login, so startup files that attach
     // `tmux` or start a compositor on one would do it now.
     shell.unset_environment.extend(
-        super::probe::login_path::LOGIN_SESSION_ENVIRONMENT
+        super::login_path::LOGIN_SESSION_ENVIRONMENT
             .iter()
             .map(|name| (*name).to_owned()),
     );

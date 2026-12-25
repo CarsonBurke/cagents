@@ -118,7 +118,7 @@ case $STEP in
     system)
         suite os cagents-os host
         suite git-watch cagents-git-watch ''
-        suite tools cagents '' account::probe::
+        suite tools cagents ui account::probe:: account::login_path::
         suite loopback cagents ui device::loopback::
         suite folders cagents-host '' --include-ignored host::automations::target::
         ;;

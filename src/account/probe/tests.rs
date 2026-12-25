@@ -1389,38 +1389,6 @@ fn the_persons_own_programs_are_searched_last() {
     assert_eq!(with_directory(listed.into(), own), listed);
 }
 
-#[test]
-fn the_path_is_read_past_a_greeting() {
-    assert_eq!(
-        path_from_output(b"Hello\nthere, no newline__cagents_path__5:/a:/b\0"),
-        Some(OsString::from("/a:/b"))
-    );
-    assert_eq!(
-        path_from_output(b"a NUL\0and __cagents_path__ named__cagents_path__2:/c\0late"),
-        Some(OsString::from("/c")),
-        "a greeting's NUL or marker is not the value"
-    );
-    assert_eq!(
-        path_from_output(b"__cagents_path__22:/x__cagents_path__2:/y\0"),
-        Some(OsString::from("/x__cagents_path__2:/y")),
-        "a PATH that holds the marker is read whole"
-    );
-    assert_eq!(path_from_output(b"__cagents_path__0:\0"), None);
-    assert_eq!(path_from_output(b"/a:/b\0"), None, "no marker, no value");
-    assert_eq!(
-        path_from_output(b"__cagents_path__4:/d\0"),
-        None,
-        "a value of the wrong length is not taken"
-    );
-    assert_eq!(
-        path_from_output(b"__cagents_path__4:/d/e"),
-        None,
-        "a value cut off is not taken"
-    );
-    assert_eq!(path_from_output(b"__cagents_path__+2:/f\0"), None);
-    assert_eq!(path_from_output(b""), None);
-}
-
 fn make_executable(path: &Path) {
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
