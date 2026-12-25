@@ -1040,7 +1040,8 @@ fn an_automation_answering_prompts_stays_on_when_it_cannot_start() {
     let handle = idle_handle(&host, &registry, &path);
     let project = spec.target.directory.clone();
     let away = project.with_extension("away");
-    for answers in [true, false] {
+    // Also where the daemon before left the run unsent.
+    for (answers, left) in [(true, false), (false, false), (true, true), (false, true)] {
         let automation = service::create(
             &host,
             Definition {
@@ -1092,8 +1093,32 @@ fn an_automation_answering_prompts_stays_on_when_it_cannot_start() {
             };
         }
         let firing = claim.firing.id;
+        if left && answers {
+            let registry = registry.lock().unwrap();
+            let mut saved = registry.automation(automation.id).unwrap();
+            saved.definition.when = claim.definition.when.clone();
+            registry
+                .fixture_connection()
+                .execute(
+                    "UPDATE automations SET record=?2 WHERE id=?1",
+                    [
+                        automation.id.to_string(),
+                        serde_json::to_string(&saved).unwrap(),
+                    ],
+                )
+                .unwrap();
+        }
         std::fs::rename(&project, &away).unwrap();
-        let launched = handle.launch(&host, claim);
+        let launched = if left {
+            // Its first try comes a while after it is found.
+            let found = handle.retry_unsent(&host, 210);
+            for unsent in handle.0.unsent.lock().unwrap().values_mut() {
+                unsent.retry = Instant::now();
+            }
+            found.and_then(|_| handle.retry_unsent(&host, 220).map(|_| ()))
+        } else {
+            handle.launch(&host, claim)
+        };
         std::fs::rename(&away, &project).unwrap();
         launched.unwrap();
         let registry = registry.lock().unwrap();
