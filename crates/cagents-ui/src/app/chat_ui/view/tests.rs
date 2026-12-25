@@ -8594,6 +8594,34 @@ fn a_draft_shows_one_send_in_place_of_stop() {
     );
 }
 
+/// A mode that waits for the turn under way never reads as the one that turn
+/// runs in.
+#[test]
+fn a_permission_mode_for_the_next_turn_says_so_in_the_footer() {
+    let (mut runtime, _handle) = furnished_runtime();
+    let snapshot = Arc::make_mut(&mut runtime.snapshot);
+    snapshot.busy = true;
+    snapshot.next_permission_mode = Some("default".into());
+    // A narrow footer cuts off the end, so what it leaves says it too.
+    for width in [900.0, 320.0] {
+        let laid = lay_out(&runtime, width, None, &["chat-permission-picker"]);
+        let text = laid.footer_text.join(" | ");
+        assert!(text.contains("Next turn: Ask before edits"), "{text}");
+        let names = laid.footer_names.join(" | ");
+        assert!(
+            names.contains("Choose permissions, now Auto-accept edits, next turn Ask before edits"),
+            "{names}"
+        );
+    }
+
+    // With no turn left to wait for, it is the one that counts.
+    Arc::make_mut(&mut runtime.snapshot).busy = false;
+    let laid = lay_out(&runtime, 900.0, None, &["chat-permission-picker"]);
+    let text = laid.footer_text.join(" | ");
+    assert!(text.contains("Ask before edits"), "{text}");
+    assert!(!text.contains("Next turn"), "{text}");
+}
+
 #[test]
 fn narrow_footer_keeps_its_controls_on_one_line_without_an_overflow() {
     let roles = ["chat-model-picker", "chat-permission-picker"];
@@ -16535,12 +16563,14 @@ fn composer_is_one_row_and_offers_stop_while_busy_with_an_empty_draft() {
     }
 }
 
-/// The label and description of everything `runtime` shows.
-fn described(runtime: &Runtime) -> Vec<(String, String)> {
+/// The label and description of every accessible node inside `element`.
+fn described_element(
+    element: &mut Element<'_, Message>,
+    size: iced::Size,
+) -> Vec<(String, String)> {
     use iced::advanced::Layout;
     let renderer = crate::app::tests::headless_renderer();
-    let mut element = view_at(runtime, 960.0);
-    let (tree, node) = laid_out(&mut element, &renderer, iced::Size::new(960.0, 900.0));
+    let (tree, node) = laid_out(element, &renderer, size);
     let accessible =
         element
             .as_widget()
@@ -16553,6 +16583,11 @@ fn described(runtime: &Runtime) -> Vec<(String, String)> {
             )
         })
         .collect()
+}
+
+/// The label and description of everything `runtime` shows.
+fn described(runtime: &Runtime) -> Vec<(String, String)> {
+    described_element(&mut view_at(runtime, 960.0), iced::Size::new(960.0, 900.0))
 }
 
 /// Where the provider spares background subagents, Stop asks nothing and
@@ -16628,6 +16663,110 @@ fn stop_and_send_now_each_say_what_the_other_does() {
             .1
             .ends_with("With nothing typed, Enter does the same."),
         "{send_now:?}"
+    );
+}
+
+/// When the queue heading counts more rows than Send now can deliver (such as
+/// app-held follow-ups, other senders' work, or messages already with the
+/// provider), the Send now tooltip explains why the counts differ.
+#[test]
+fn send_now_tooltip_explains_when_fewer_messages_can_go_now() {
+    let send_now_tip = |runtime: &Runtime| {
+        described(runtime)
+            .into_iter()
+            .find(|(label, _)| {
+                label == "Send the queued message now"
+                    || (label.starts_with("Send the ") && label.ends_with(" queued messages now"))
+            })
+            .expect("Send now button")
+            .1
+    };
+
+    // App-held follow-up beside two provider-queued messages -> "3 queued" / "Send 2 now".
+    let (mut runtime, _handle) = frame_cost::live_runtime(&[]);
+    let snapshot = Arc::make_mut(&mut runtime.snapshot);
+    snapshot.busy = true;
+    snapshot.capabilities.queue_remove = true;
+    snapshot.capabilities.send_queued_now = true;
+    snapshot.queued_messages = vec![
+        chat::QueuedMessage::new("a".into(), "First".into()),
+        chat::QueuedMessage::new("b".into(), "Second".into()),
+    ];
+    let equal_tip = send_now_tip(&runtime);
+    assert!(
+        !equal_tip.contains("held here") && !equal_tip.contains("Only "),
+        "{equal_tip}"
+    );
+
+    runtime.followups.push(super::super::Followup::new(
+        1,
+        "Local follow-up".into(),
+        Vec::new(),
+        None,
+    ));
+    let held_one = send_now_tip(&runtime);
+    assert!(
+        held_one
+            .contains("The other message is held here until this turn ends, so it can't go early."),
+        "{held_one}"
+    );
+    assert!(
+        held_one.ends_with("With nothing typed, Enter does the same."),
+        "{held_one}"
+    );
+
+    runtime.followups.push(super::super::Followup::new(
+        2,
+        "Second follow-up".into(),
+        Vec::new(),
+        None,
+    ));
+    let held_two = send_now_tip(&runtime);
+    assert!(
+        held_two
+            .contains("The other 2 are held here until this turn ends, so they can't go early."),
+        "{held_two}"
+    );
+
+    // Mixed excluded causes (app-held follow-ups + another sender's work).
+    runtime.waiting_work = waiting_on([(lead(), "From lead")]);
+    let mixed = send_now_tip(&runtime);
+    assert!(
+        mixed.contains("Only 2 of the 5 queued messages can be sent now."),
+        "{mixed}"
+    );
+
+    // Only another sender's work excluded -> matches Stop's wording.
+    runtime.followups.clear();
+    let others_only = send_now_tip(&runtime);
+    assert!(
+        others_only.contains("What others sent stays queued."),
+        "{others_only}"
+    );
+
+    // Already with the provider.
+    runtime.waiting_work = Default::default();
+    let mut with_agent = chat::QueuedMessage::new("c".into(), "Already handed over".into());
+    with_agent.delivery = chat::QueueDelivery::WithAgent;
+    Arc::make_mut(&mut runtime.snapshot)
+        .queued_messages
+        .push(with_agent);
+    let handed_over = send_now_tip(&runtime);
+    assert!(
+        handed_over.contains("The other message is already with Claude Code."),
+        "{handed_over}"
+    );
+
+    // Transitioning keeps only the transitioning reason.
+    let mut control = runtime
+        .send_now_control(true, true, 3, 900.0)
+        .expect("transitioning control");
+    let transitioning_nodes = described_element(&mut control, iced::Size::new(900.0, 100.0));
+    assert!(
+        transitioning_nodes
+            .iter()
+            .any(|(_, tip)| tip.contains("finish changing") && !tip.contains("already with")),
+        "{transitioning_nodes:?}"
     );
 }
 
@@ -18985,6 +19124,125 @@ fn the_effort_control_selects_a_level() {
     assert!(rows.windows(2).all(|pair| pair[0] == pair[1]), "{rows:?}");
     assert_eq!(effort_segment_label("xhigh"), "XHigh");
     assert_eq!(effort_segment_label("medium"), "Med");
+}
+
+/// An ACP catalog with a dozen reasoning levels, or a long provider-defined
+/// label, switches from narrow segments to full-width scrollable rows inside
+/// the picker width so every level stays readable and selectable.
+#[test]
+fn large_or_long_reasoning_catalog_uses_full_width_rows() {
+    let target = Target {
+        card: CardId::new(),
+        generation: 1,
+    };
+
+    // 12 levels + Default (13 choices), including a long provider-defined label.
+    let levels: Vec<String> = (1..=11)
+        .map(|index| format!("Budget {index}"))
+        .chain([String::from("Extended deep analysis (32k budget)")])
+        .collect();
+    let dozen = chat::Model {
+        id: "acp-model".into(),
+        label: "ACP Model".into(),
+        reasoning: levels,
+    };
+    let mut control: Element<'_, Message> = widget::container(reasoning_control(
+        target,
+        &dozen,
+        Some("Budget 3"),
+        Some("Budget 2"),
+    ))
+    .width(design::MODEL_POPUP_WIDTH)
+    .into();
+    let target_id = card_control_id(target.card, "chat-reasoning-choice-1");
+    let (laid, messages) = PickerLayout::with_messages(&mut control, Some(&target_id));
+    assert_eq!(laid.description("Budget 2"), Some("Selected"));
+    assert_eq!(laid.description("Default (Budget 3)"), None);
+    assert!(
+        laid.names
+            .iter()
+            .any(|(name, _)| name == "Extended deep analysis (32k budget)"),
+        "{:?}",
+        laid.names
+    );
+    assert!(
+        messages.iter().any(|message| matches!(message,
+            Message::ChatUi(Action::Reasoning(actual, id, Some(effort)))
+                if *actual == target && id == "acp-model" && effort == "Budget 2")),
+        "{messages:?}"
+    );
+    // Every choice gets a full-width row on its own vertical slot (never < 22 px).
+    let choice_bounds: Vec<_> = std::iter::once(card_control_id(
+        target.card,
+        "chat-reasoning-choice-default",
+    ))
+    .chain(
+        (0..12)
+            .map(|index| card_control_id(target.card, &format!("chat-reasoning-choice-{index}"))),
+    )
+    .map(|id| {
+        laid.controls
+            .iter()
+            .find(|(found, _)| *found == id)
+            .unwrap_or_else(|| panic!("missing reasoning choice {id:?}"))
+            .1
+    })
+    .collect();
+    assert!(
+        choice_bounds.iter().all(|bounds| bounds.width >= 200.0),
+        "expected full-width rows, got {choice_bounds:?}"
+    );
+    assert!(
+        choice_bounds.windows(2).all(|pair| pair[1].y > pair[0].y),
+        "expected stacked rows, got {choice_bounds:?}"
+    );
+
+    // Even a small catalog switches to full-width rows when a label is too long
+    // for a horizontal segment.
+    let long_label = chat::Model {
+        id: "acp-long".into(),
+        label: "ACP Long".into(),
+        reasoning: ["Fast", "Extended reasoning budget"]
+            .map(str::to_owned)
+            .into(),
+    };
+    let mut control: Element<'_, Message> = widget::container(reasoning_control(
+        target,
+        &long_label,
+        None,
+        Some("Extended reasoning budget"),
+    ))
+    .width(design::MODEL_POPUP_WIDTH)
+    .into();
+    let long_id = card_control_id(target.card, "chat-reasoning-choice-1");
+    let (laid, messages) = PickerLayout::with_messages(&mut control, Some(&long_id));
+    assert_eq!(
+        laid.description("Extended reasoning budget"),
+        Some("Selected")
+    );
+    assert!(
+        messages.iter().any(|message| matches!(message,
+            Message::ChatUi(Action::Reasoning(actual, id, Some(effort)))
+                if *actual == target && id == "acp-long" && effort == "Extended reasoning budget")),
+        "{messages:?}"
+    );
+    let default_bounds = laid
+        .controls
+        .iter()
+        .find(|(found, _)| *found == card_control_id(target.card, "chat-reasoning-choice-default"))
+        .unwrap()
+        .1;
+    let long_bounds = laid
+        .controls
+        .iter()
+        .find(|(found, _)| *found == long_id)
+        .unwrap()
+        .1;
+    assert!(long_bounds.width >= 200.0, "{long_bounds:?}");
+    assert!(
+        long_bounds.y > default_bounds.y,
+        "{default_bounds:?} vs {long_bounds:?}"
+    );
 }
 
 /// The rail keeps the providers' own order whichever one the conversation

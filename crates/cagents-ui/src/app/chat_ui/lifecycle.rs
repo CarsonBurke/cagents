@@ -1478,7 +1478,7 @@ impl Cagents {
             };
         let opening = self.open_chat(card, session, intent);
         if intent == chat::Intent::Start {
-            self.show_page_while_starting(card);
+            self.show_page_while_starting(card, saved_view::Connect::Asked);
         }
         opening
     }
@@ -2241,6 +2241,28 @@ impl Cagents {
         self.chat_ui.draft_deliveries.remove(&card);
         self.chat_ui.sending_on_close.remove(&card);
         self.chat_ui.started_elsewhere.remove(&card);
+    }
+
+    /// Drops chat state that does not belong on a pane once it has become a
+    /// terminal and its chat's work is kept apart: whether a message may have
+    /// arrived, prompts held for an update, provider queues and attachments
+    /// owed to a device. Only an ordinary draft mirror stays for older saves.
+    pub(super) fn forget_terminal_chat_state(&mut self, card: CardId) {
+        if self.chat_ui.draft_deliveries.contains_key(&card)
+            || self.chat_ui.sending_on_close.contains_key(&card)
+        {
+            self.chat_ui.drafts.remove(&card);
+            self.chat_ui.draft_attachments.remove(&card);
+        }
+        self.forget_saved_draft_echo(card);
+        self.chat_ui.unconfirmed.remove(&card);
+        self.chat_ui.held_for_start.remove(&card);
+        self.chat_ui.held_for_update.remove(&card);
+        self.chat_ui.waiting.remove(&card);
+        self.chat_ui.restored_queues.remove(&card);
+        self.chat_ui.restored_draft_queues.remove(&card);
+        self.chat_ui.draft_models.remove(&card);
+        self.chat_ui.unsent_attachments.remove(&card);
     }
 
     /// Moves the unsent text and attachments of chat `from`, about to be
@@ -3858,7 +3880,7 @@ impl Cagents {
         };
         let mode = snapshot
             .as_deref()
-            .and_then(|snapshot| snapshot.permission_mode.as_deref());
+            .and_then(|snapshot| snapshot.permission_mode_ahead());
         let launch = match local_return_launch(&session, mode) {
             Ok(launch) => launch,
             Err(error) => {

@@ -956,14 +956,17 @@ catalog changes. Keep the last one a watch sent:
   models keep the current level by sending it, if the new model offers it.
 - `permission_modes` lists the modes in the provider's order, named and
   described as the desktop names them. `state.permission_mode` is the
-  current one, when the provider has said.
+  one chosen last, when the provider has said.
 - `state.fast_mode` is present when the provider has a fast mode. Its `state`
   is `off`, `on` or `cooldown`, which means on but resting after heavy use.
   While `disabled_reason` is present, it can only be turned off; the reason
   is written for the person, such as "Fast mode is disabled by the
   organization."
-- Codex takes a permission mode only between turns, so it refuses one chosen
-  during a turn.
+- A Codex turn keeps the permission mode it began in. One chosen meanwhile
+  counts from the next turn, and is refused where it allows more than the turn
+  has. `state.permission_mode` names it at once, and the `description` of the
+  mode the turn keeps says that it is in force until the turn ends. Choosing
+  that one again takes the choice back.
 - With `slash_commands`, `commands` are the provider's own, named without
   their `/`, and `conversation.send` resolves a message as the desktop
   composer resolves a draft. Sent with mode `send`, a message that is `/`, a

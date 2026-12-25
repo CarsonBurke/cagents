@@ -833,15 +833,15 @@ fn close_fences_replacement_before_retirement_and_after_resident_removal() {
         .subscribers
         .insert(0, false);
     let registry = host.services().execution_registry().unwrap();
-    // Internal execution client 0 dispatches directly to the shared close
-    // handler, avoiding the interactive ownership lookup's earlier lock.
+    // This is the shared close handler. What a request looks up before it,
+    // such as the permission mode to keep, reads the registry too, and retires
+    // nothing.
     // Hold the real preflight boundary: close must reserve before waiting
     // on durable retirement, so replacement cannot run provider setup.
     let locked = registry.lock().unwrap();
     let closing_host = host.clone();
     let id = source.id;
-    let close =
-        thread::spawn(move || process(&closing_host, 0, ClientRequest::ChatClose { chat_id: id }));
+    let close = thread::spawn(move || commands::close_attached(&closing_host, 0, id, true));
     let deadline = Instant::now() + Duration::from_secs(5);
     while !host.lock().unwrap().chat_spawning.contains_key(&id) {
         assert!(

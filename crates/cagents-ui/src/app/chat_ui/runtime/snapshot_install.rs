@@ -120,6 +120,7 @@ impl Runtime {
         // number it first appeared with for as long as it stays listed.
         self.child_ordinals.observe(&snapshot.subagents);
         self.observe_stopped_followups(&snapshot);
+        self.observe_access_failure(&snapshot);
         self.reveal_draft(&snapshot);
         self.follow_placed_offer(&snapshot);
         // The turn that was told to stop has ended. An agent started again
@@ -165,6 +166,25 @@ impl Runtime {
             Snapshot::evict_shared_transcript(&mut snapshot);
             // Evicted, its agents have no transcripts to scan.
             self.agent_work.observe(&snapshot.subagents);
+            if self
+                .snapshot
+                .error
+                .as_deref()
+                .is_some_and(|error| chat::requires_sign_in(self.session.launch.provider, error))
+                && snapshot.error.is_none()
+                && !self.snapshot.busy
+                && !snapshot.busy
+                && snapshot.ready
+                && !snapshot.exited
+                && snapshot.turn_generation == self.snapshot.turn_generation
+                && snapshot.session_id == self.snapshot.session_id
+                && self.error.as_deref().is_some_and(|error| {
+                    Self::access_failure_kind(self.session.launch.provider, error)
+                        == Some(chat::failure::FailureKind::Authentication)
+                })
+            {
+                self.error = None;
+            }
             self.snapshot = snapshot;
             self.set_source_clock(source_clock);
             self.follow_agents_hold();
@@ -748,6 +768,12 @@ impl Runtime {
             let provider = self.session.launch.provider;
             self.signed_in_turn = Some(snapshot.turn_generation);
             self.signed_in_at = chat::now_ms();
+            if self.error.as_deref().is_some_and(|error| {
+                Self::access_failure_kind(provider, error)
+                    == Some(chat::failure::FailureKind::Authentication)
+            }) {
+                self.error = None;
+            }
             if self.is_visible() {
                 self.ending.get_mut().watch();
             }
@@ -779,6 +805,39 @@ impl Runtime {
             // the conversation, and a read that succeeds withdraws it.
             self.failures.retain(|note| note.text != *previous);
             self.unplaced_failures.retain(|notice| notice != previous);
+        }
+        if snapshot.error != self.snapshot.error
+            && let Some(previous) = &self.snapshot.error
+        {
+            // That the permission mode is still to come is true only while the
+            // chat says so, so its note keeps only what the provider reported.
+            let reported = chat::failure::without_mode_notice(previous);
+            let waited = reported != Some(previous.as_str());
+            // As it begins to wait, one note says both.
+            let begins = !waited
+                && snapshot.error.as_deref().is_some_and(|error| {
+                    error != previous && chat::failure::without_mode_notice(error) == reported
+                });
+            if waited || begins {
+                let stays = reported.filter(|_| waited);
+                if let Some(index) = self
+                    .failures
+                    .iter()
+                    .rposition(|note| note.text == *previous)
+                {
+                    match stays {
+                        Some(reported) => self.failures[index].text = reported.to_owned(),
+                        None => drop(self.failures.remove(index)),
+                    }
+                }
+                let mut unplaced = self.unplaced_failures.iter();
+                if let Some(index) = unplaced.position(|notice| notice == previous) {
+                    match stays {
+                        Some(reported) => self.unplaced_failures[index] = reported.to_owned(),
+                        None => drop(self.unplaced_failures.remove(index)),
+                    }
+                }
+            }
         }
         if snapshot.error != self.snapshot.error
             && let Some(error) = &snapshot.error

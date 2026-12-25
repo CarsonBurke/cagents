@@ -356,6 +356,21 @@ enum ActorCommand {
     },
 }
 
+impl ActorCommand {
+    fn chooses_mode(&self) -> bool {
+        matches!(
+            self,
+            Self::Provider {
+                command: Command::SetPermissionMode { .. },
+                ..
+            } | Self::RetainedProvider {
+                command: Command::SetPermissionMode { .. },
+                ..
+            }
+        )
+    }
+}
+
 struct SourceUpdate {
     source: super::Session,
     execution_console: Option<crate::model::LaunchRecipe>,
@@ -638,6 +653,16 @@ pub enum Update {
     /// [`super::Snapshot::latest`]. For the daemon alone, as the commands are.
     #[serde(skip)]
     Latest(Arc<super::latest::Latest>),
+    /// What the conversation's next process has to finish changed; see
+    /// [`super::Snapshot::left_to_do`]. For the daemon alone, which saves it
+    /// at once. No provider that says any has a retained helper.
+    #[serde(skip)]
+    LeftToDo,
+    /// A fork was made, or it is known what that lacks; see
+    /// [`super::Snapshot::fork_made`]. For the daemon alone, which saves it
+    /// before the fork opens.
+    #[serde(skip)]
+    ForkMade(super::ForkMade),
     #[cfg(test)]
     #[serde(skip)]
     LoginVerificationFinished {
@@ -814,6 +839,12 @@ struct Inner {
     completed: Arc<AtomicBool>,
     exited_recovery_queue: Arc<Mutex<Option<Arc<[super::QueuedMessage]>>>>,
     stopped_continuity: Arc<Mutex<super::protocol::StoppedContinuity>>,
+    /// [`super::protocol::Adapter::permission_mode_settled`] as the provider
+    /// stopped.
+    stopped_mode_settled: Arc<AtomicBool>,
+    /// Whether a permission mode was refused because the chat was ending or had
+    /// ended, so the one the provider had isn't the person's last choice.
+    mode_refused: Arc<AtomicBool>,
     /// [`super::protocol::Adapter::unanswered_permission_mode`] as the provider
     /// stopped.
     unanswered_mode: Arc<Mutex<Option<String>>>,
@@ -1151,6 +1182,8 @@ impl super::protocol::LaunchCleanup for LocalHandle {
 }
 
 struct Actor {
+    /// See [`Inner::mode_refused`].
+    mode_refused: Arc<AtomicBool>,
     /// A restart the adapter asked for, which ends [`Actor::run`] for the
     /// worker to carry out; see [`Adapter::take_restart`].
     restart: Option<super::protocol::ProviderRestart>,
@@ -1260,6 +1293,10 @@ struct Actor {
     published_schedule: super::Schedule,
     /// The commands last published with [`Update::BackgroundCommands`].
     published_commands: Vec<String>,
+    /// What was left to do as [`Update::LeftToDo`] was last published.
+    published_left: Option<String>,
+    /// The fork last published with [`Update::ForkMade`].
+    published_fork: Option<super::ForkMade>,
     published_error: Option<String>,
     last_present: Instant,
     /// Whether [`READ_ON_SLICE`] ended before the pages did, so that the next

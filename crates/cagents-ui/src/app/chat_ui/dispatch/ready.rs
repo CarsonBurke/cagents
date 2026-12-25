@@ -173,7 +173,14 @@ impl Cagents {
             }),
             _ => result,
         };
-        if result.is_err() && attempt.shared_attachment.is_some() {
+        if let Err(failure) = &result
+            && attempt.shared_attachment.is_some()
+        {
+            tracing::warn!(
+                card = %target.card,
+                error = %failure.message,
+                "a chat its shared view moved on did not reattach"
+            );
             // Unproved lineage cannot bind the saved Content to the
             // canonical actor. Keep it as an inert copy and leave
             // reconnection explicit; no provider restart is authorized.
@@ -192,9 +199,18 @@ impl Cagents {
                 })
                 .cloned()
             {
-                let retained = self.retain_unresolved_shared_upgrade(&pane);
+                // The card already shows what its view lists, and storage
+                // still holds the source this attempt saved in its place.
+                // Where storage itself refused the change, what it holds
+                // stays.
+                if !attempt.upgrade_unsaved
+                    && let CardKind::Chat(canonical) = &pane.kind
+                {
+                    self.adopt_shared_chat_identity(target.card, &attempt.session, canonical);
+                }
+                let (retained, _) = self.retain_unresolved_shared_upgrade(&pane);
                 self.persist();
-                return retained.0;
+                return retained;
             }
             return Task::none();
         }
@@ -433,11 +449,17 @@ impl Cagents {
                 handle.take_observed();
                 let visible =
                     self.workspace.visibility(target.card) == Some(VisibilityClass::Visible);
+                // The daemon also keeps what a Codex that ended had queued,
+                // and can offer it once more.
+                let mut offered_again = false;
                 let mut keeps_place = false;
                 if let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&target.card) {
                     // A provider that ended took its queue with it,
                     // whichever daemon starts the next one.
                     let previous = runtime.latest_snapshot();
+                    offered_again = previous.exited
+                        && runtime.session.id == session.id
+                        && runtime.session.owned_codex_listener.is_some();
                     let mut asked_back = Vec::new();
                     if previous.exited
                         || runtime.resume_failed
@@ -639,7 +661,7 @@ impl Cagents {
                 if let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&target.card) {
                     draft_echo_settled = std::mem::take(&mut runtime.draft_echo_settled);
                     accepted_changed = runtime.commands.take_accepted_changed();
-                    if stopped_in_place {
+                    if stopped_in_place || offered_again {
                         restored_waiting |= runtime.restore_confirmed_queue(
                             &snapshot,
                             &waiting,

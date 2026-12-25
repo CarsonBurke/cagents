@@ -19,7 +19,7 @@ impl Cagents {
             && ready.connects()
             && self.page_waits_for_attachments(*target)
         {
-            self.chat_ui.held_ready.push((*target, ready.clone()));
+            self.hold_ready(*target, ready.clone());
             return Task::none();
         }
         if self.workspace_write_held() {
@@ -432,7 +432,12 @@ impl Cagents {
         if runtime.send_now_skips_usage() {
             return self.send_queue_before_usage(target);
         }
-        if runtime.followups_wait_for_reader() {
+        if runtime.followups_wait_for_reader()
+            || (!runtime.update_holds
+                && runtime
+                    .followups_wait_for_access(&runtime.snapshot)
+                    .is_some())
+        {
             runtime.send_followups();
             // What the provider holds has waited longer: the turn it
             // starts sends these when it ends.
@@ -685,7 +690,9 @@ impl Cagents {
             && (self.chat_awaiting_admission(target.card)
                 || (self.chat_start_pending(target.card)
                     && !self.page_takes_while_connecting(target.card, &action)
-                    && !(action.only_writes() && self.chat_rejoins_quietly(target.card)))
+                    && !(action.only_writes()
+                        && self.chat_rejoins_quietly(target.card)
+                        && (!action.writes_draft() || !self.chat_composer_read_only(target.card))))
                 || self.waits_for_chat_return(target.card)
                 || self
                     .card_state(target.card)
@@ -1478,7 +1485,7 @@ impl Cagents {
             }
             Action::Wake(target, wake) => return self.handle_chat_wake(target, wake),
             Action::SavedViewOpened(view, ready) => return self.saved_view_opened(view, &ready),
-            Action::PageWaited(start) => self.page_waited(start),
+            Action::PageWaited(start) => return self.page_waited(start),
             Action::SignIn(target, account) => return self.sign_in_chat(target, account),
             Action::ResumeAfterSignIn(target) => {
                 return self.resume_after_sign_in(target);
@@ -3523,6 +3530,9 @@ impl Cagents {
                         // unconnected as it was, for the reason it was, and
                         // one cut short by a new start is superseded by it.
                         } else if !(unasked || reading && (runtime.disconnected || starting)) {
+                            if Runtime::access_failure_kind(provider, &error).is_some() {
+                                runtime.followups_go = None;
+                            }
                             runtime.note(error.clone());
                             runtime.error = Some(error);
                         }

@@ -927,7 +927,6 @@ fn published_eighteen_adds_only_empty_attention_outbox_and_preserves_audit() {
             "agent_run_update_forgone",
             "agent_run_limits",
             "chat_limit_waits",
-            "chat_owed_modes",
             "chat_accounts_left",
             "automation_sign_in_waits",
             "automation_sign_in_notices",
@@ -953,6 +952,8 @@ fn published_eighteen_adds_only_empty_attention_outbox_and_preserves_audit() {
                 0
             );
         }
+        // An older store owes no mode. Its chats are only noted as such.
+        assert!(registry.owed_modes().unwrap().is_empty());
         // These migrations extend existing tables. Strip the exact
         // added columns and compare the remaining published DDL.
         use super::super::native_actor_retirement::{CENSUS_ALLOCATION, CENSUS_BOOT};

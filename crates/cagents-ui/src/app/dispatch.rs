@@ -1391,6 +1391,8 @@ impl Cagents {
                 }
                 Task::none()
             }
+            #[cfg(target_os = "macos")]
+            Message::MacOsQuitRequested => self.handle_macos_quit_request(),
             Message::VerifyStartupPanes => self.verify_startup_gate(),
             Message::StartupStateInspected(state) => self.startup_state_inspected(state),
             Message::LateStartupStateInspected(state) => self.late_restore_inspected(*state),
@@ -2272,15 +2274,25 @@ impl Cagents {
                     geometry.observe_position(position, ui_scale);
                 })
             }
+            Message::WindowStateChanged(window) => {
+                projection = Projection::Unchanged;
+                if self.core.main_window_id() != Some(window) {
+                    return Task::none();
+                }
+                self.query_window_filled()
+            }
             Message::WindowFilled {
                 window,
                 fill,
                 asked_at,
+                generation,
             } => {
                 if self.core.main_window_id() != Some(window) {
                     return Task::none();
                 }
-                self.window_observed(|geometry, _| geometry.observe_queried_fill(fill, asked_at))
+                self.window_observed(|geometry, _| {
+                    geometry.observe_queried_fill(fill, asked_at, generation);
+                })
             }
             Message::WindowResized { window, size } => {
                 // A popup is sized to its menu: taken for the window, it
@@ -2314,7 +2326,7 @@ impl Cagents {
                         filled,
                         measured(),
                         macos_window::after_transition(Task::batch([
-                            self.query_window_filled(),
+                            Task::done(cosmic::Action::App(Message::WindowStateChanged(window))),
                             measured(),
                         ])),
                     ])
@@ -3415,6 +3427,7 @@ impl Cagents {
                     exit.closing = None;
                 }
             }),
+            Message::FinishApplicationExit => self.finish_application_exit(),
             Message::SessionSaveHealthChanged(event) => {
                 let chat_close_acks_waiting_for_save = !self.chat_close_acknowledgement_save_ready();
                 if let Some(health) = &mut self.save_health {
@@ -4046,6 +4059,8 @@ impl Cagents {
         let activation = self.retry_notification_activation();
         let visibility = projection_stage!("visible_attention", self.sync_visible_attention());
         projection_stage!("notification_presence", self.sync_notification_presence());
+        // Ahead of the keyboard, which a page's message box can take.
+        let restoring = projection_stage!("chat_restoring_pages", self.show_restoring_pages());
         let keyboard = Task::batch([
             self.settle_owed_keyboard(),
             self.settle_opened_file(),
@@ -4083,6 +4098,7 @@ impl Cagents {
             task,
             activation,
             visibility,
+            restoring,
             keyboard,
             preview,
             limit_usage,

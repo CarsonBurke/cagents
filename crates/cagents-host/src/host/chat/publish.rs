@@ -218,19 +218,17 @@ fn start_publishing_inner(
         return Err(error(PROJECT_NOT_CHOSEN));
     }
     let restart_launch = upgrade_restart.map(|restart| restart.launch);
-    let login_resume = direct_resume.is_some_and(|(_, resume, _)| resume.login_refusal);
-    let parked_resume =
-        direct_resume.is_some_and(|(_, resume, _)| resume.parked_settings.is_some());
-    let parked_codex_direct = parked_resume && session.launch.provider == Provider::Codex;
-    let replacing_completed = direct_resume
-        .and_then(|(owner, resume, _)| resume.login_refusal.then_some(owner))
-        .or(replacing_completed);
+    let restores_stopped = direct_resume.is_some_and(|(_, resume, _)| resume.restores_stopped());
+    let codex_direct = restores_stopped && session.launch.provider == Provider::Codex;
+    let crashed_resume = direct_resume.filter(|(_, resume, _)| resume.crashed());
+    let replacing_failed =
+        direct_resume.and_then(|(owner, resume, _)| resume.replaces_failed().then_some(owner));
+    let replacing_completed = replacing_failed.or(replacing_completed);
     if let Some((original, _, _)) = direct_resume {
         original.require_current(host)?;
         direct_resume_account(&original.handle)?;
     }
-    let antigravity_policy = if (login_resume || parked_resume)
-        && session.launch.provider == Provider::Antigravity
+    let antigravity_policy = if restores_stopped && session.launch.provider == Provider::Antigravity
     {
         Some(direct_resume
                 .and_then(|(original, _, _)| original.handle.stopped_antigravity_policy())
@@ -252,7 +250,7 @@ fn start_publishing_inner(
             "This conversation was stopped for the update, and this start cannot continue it. Its saved files are kept; nothing was restarted.",
         ));
     }
-    if (login_resume || parked_resume || reconnect.is_some_and(|reopen| reopen.parked.is_some()))
+    if (restores_stopped || reconnect.is_some_and(|reopen| reopen.parked.is_some()))
         && super::super::agent_execution::mailbox::defers_for_update(host)
     {
         return Err(retryable_unavailable(
@@ -260,7 +258,7 @@ fn start_publishing_inner(
         ));
     }
     let login_registry = direct_resume
-        .filter(|(_, resume, _)| resume.login_refusal && resume.source.launch.session_id.is_none())
+        .filter(|(_, resume, _)| resume.signs_in() && resume.source.launch.session_id.is_none())
         .map(|_| super::super::agent_execution::registry(host).map_err(retryable_unavailable))
         .transpose()?;
     // One whose helper was killed leaves a record that reads as an owner.
@@ -635,7 +633,7 @@ fn start_publishing_inner(
     let mut resume_launch = None;
     let mut resume_environment = None;
     if let Some((original, resume, _)) = direct_resume
-        && (resume.permission_mode.is_some() || resume.login_refusal || parked_resume)
+        && (resume.permission_mode.is_some() || restores_stopped)
     {
         let mut launch = recorded_process_launch.clone();
         if let Some(mode) = &resume.permission_mode
@@ -645,12 +643,14 @@ fn start_publishing_inner(
                 "The stopped conversation's permission mode cannot be restored.",
             ));
         }
-        if let Some(settings) = &resume.parked_settings
-            && session.launch.provider == Provider::Antigravity
+        // A Codex thread is asked for its own as it is taken up again.
+        if let Some(settings) = resume.settings()
+            && launch.provider != Provider::Codex
         {
+            let provider = launch.provider;
             super::super::agent_execution::settings::apply_recorded_model_settings(
                 &mut launch.recipe,
-                Provider::Antigravity,
+                provider,
                 settings.model.as_deref(),
                 settings.reasoning.as_deref(),
             );
@@ -790,7 +790,7 @@ fn start_publishing_inner(
         }
         _ => None,
     };
-    if (reconnect.is_some() || parked_codex_direct) && owned_socket.is_none() {
+    if (reconnect.is_some() || codex_direct) && owned_socket.is_none() {
         return Err(retryable_unavailable(
             "The agent's Codex listener is still serving or cannot be restarted",
         ));
@@ -825,9 +825,12 @@ fn start_publishing_inner(
             &allocator,
         )
         .map_err(setup_error)?
+        .map(|settings| settings_to_open_with(host, &requested_source, &process_launch, settings))
     } else {
         None
     };
+    // They come with the mode its last process had, if that changed at all.
+    let mode_saved = kept.is_some();
     let follows_unnamed = !saved_history_only
         && source.is_none()
         && restart_launch.is_none()
@@ -861,13 +864,37 @@ fn start_publishing_inner(
             }
             (None, Some(settings.policy))
         }
-        None => (None, antigravity_policy),
+        // One that ran in here left its policy with its handle. What was chosen
+        // since counts for it as for the others.
+        None => {
+            let policy = antigravity_policy.map(|policy| {
+                let had = policy.mode().to_owned();
+                policy.in_mode(mode_to_open_with(
+                    host,
+                    &requested_source,
+                    &process_launch,
+                    had,
+                ))
+            });
+            if let Some(policy) = &policy
+                && !chat::apply_native_permission_mode(
+                    &mut process_launch.recipe,
+                    Provider::Antigravity,
+                    policy.mode(),
+                )
+            {
+                return Err(unavailable(
+                    "The stopped conversation's permission mode cannot be restored.",
+                ));
+            }
+            (None, policy)
+        }
     };
     if !saved_history_only
         && source.is_none()
         && direct_resume
             .as_ref()
-            .is_none_or(|(_, resume, _)| resume.parked_settings.is_none())
+            .is_none_or(|(_, resume, _)| resume.settings().is_none())
         && process_launch.session_id.is_some()
         && process_launch.provider != Provider::Codex
         && let Some((model, effort)) = recorded_agent_model_settings_for_resume(
@@ -896,7 +923,33 @@ fn start_publishing_inner(
         )
         .map_err(retryable_unavailable)?;
     let (mut spec, mut adapter) = if let Some(owned_socket) = owned_socket {
-        chat::protocol::codex::create_with_listener_for_start(&process_launch, owned_socket)
+        if let Some((original, resume, _)) = crashed_resume {
+            // The stopped chat was admitted with a policy. Ask for it by name:
+            // Codex alone restores only some of what changed in the chat.
+            let policy = original.handle.stopped_codex_policy().ok_or_else(|| {
+                retryable_unavailable(
+                    "The stopped Codex conversation's permissions could not be verified. The draft is kept.",
+                )
+            })?;
+            let settings = resume.settings().cloned();
+            let (model, reasoning) =
+                settings.map_or((None, None), |settings| (settings.model, settings.reasoning));
+            chat::protocol::codex::create_with_listener_after_crash(
+                &process_launch,
+                owned_socket,
+                policy,
+                model,
+                reasoning,
+                original
+                    .handle
+                    .stopped_queue()
+                    .into_iter()
+                    .map(|message| message.id)
+                    .collect(),
+            )
+        } else {
+            chat::protocol::codex::create_with_listener_for_start(&process_launch, owned_socket)
+        }
     } else if source.is_some() {
         chat::protocol::create_for_terminal_handoff(&process_launch)
     } else if let Some(policy) = &antigravity_policy {
@@ -935,6 +988,45 @@ fn start_publishing_inner(
         adapter.as_mut(),
     )
     .map_err(error)?;
+    if process_launch.provider == Provider::Codex && !saved_history_only {
+        super::super::agent_execution::continuation::opens_fork(host, &requested_source);
+    }
+    if process_launch.provider == Provider::Codex && source.is_none() && !saved_history_only {
+        // What the last process changed to before it ended counts too.
+        super::super::agent_execution::continuation::last_look(host, requested_source.id);
+        super::super::agent_execution::continuation::narrowed_elsewhere(
+            host,
+            &requested_source,
+            &process_launch,
+            chosen_mode_within_limits(host, &requested_source, &process_launch),
+        );
+        if let Some(mode) = chosen_mode_within_limits(host, &requested_source, &process_launch) {
+            adapter.await_permission_mode(&mode);
+            if super::super::agent_execution::continuation::is_recorded(host, &requested_source) {
+                adapter.awaited_mode_is_recorded();
+            }
+            if super::super::agent_execution::continuation::is_most(host, &requested_source) {
+                adapter.awaited_mode_is_most();
+            }
+        }
+        if let Some(mode) = mode_started_by_agent(host, &requested_source) {
+            adapter.started_by_agent(mode.as_deref());
+        }
+        if let Some(mode) = super::super::agent_execution::continuation::mode_left(host, &session) {
+            adapter.left_permission_mode(&mode);
+        }
+    }
+    if process_launch.provider == Provider::Codex
+        && !saved_history_only
+        && let Some(left) =
+            super::super::agent_execution::continuation::left_to_do(host, &requested_source)
+    {
+        adapter.take_over(&left);
+    }
+    let begins_codex_thread = process_launch.provider == Provider::Codex
+        && process_launch.session_id.is_none()
+        && source.is_none()
+        && !saved_history_only;
     let remote = retained_actor::enabled(session.launch.provider, &spec.transport);
     if direct_resume.is_some()
         && (remote
@@ -965,7 +1057,7 @@ fn start_publishing_inner(
         (None, Some((_, opened))) => Some(Arc::new(chat::protocol::ExecutionContext::new(Some(
             opened.directory.clone(),
         )))),
-        (None, None) if remote || login_resume => Some(Arc::new(
+        (None, None) if remote || replacing_failed.is_some() => Some(Arc::new(
             chat::protocol::ExecutionContext::capture_for_start(&spec.working_directory)
                 .map_err(setup_error)?,
         )),
@@ -1182,6 +1274,12 @@ fn start_publishing_inner(
             original.require_current(host)?;
             require_same_account_for_direct_resume(original, &spec, session.launch.provider)?;
         }
+        // Also for a window, which may end before it has saved its draft.
+        if let Some((original, _, _)) = crashed_resume
+            && session.launch.provider == Provider::Codex
+        {
+            archive_crashed_queue(host, original, session.clone())?;
+        }
         if let Some((previous, current)) = &replacing {
             previous.require_current(host)?;
             super::super::agent_execution::flush_observations(
@@ -1342,6 +1440,14 @@ fn start_publishing_inner(
             // ended while this start held its reservation. Never replay its work.
             reconnect.stop_previous()?;
         }
+        if source.is_none() && !saved_history_only {
+            super::super::agent_execution::continuation::recall_mode(
+                host,
+                &requested_source,
+                &process_launch,
+                mode_saved || agent_mode_for_resume(host, &requested_source).is_some(),
+            );
+        }
         let delegated_source = session.clone();
         let mut authority_registered = false;
         // Capability is transient process context, never a public launch
@@ -1479,7 +1585,7 @@ fn start_publishing_inner(
             );
         } else if let Some(context) = execution
             .as_ref()
-            .filter(|_| agent_directory.is_some() || login_resume)
+            .filter(|_| agent_directory.is_some() || replacing_failed.is_some())
         {
             managed_startup = Some(retained_actor::Startup {
                 source: startup_source.clone(),
@@ -1498,6 +1604,12 @@ fn start_publishing_inner(
                 }),
                 failed_close: None,
             });
+        }
+        if crashed_resume.is_some() {
+            crashed::starting(
+                &mut host.lock().unwrap_or_else(|p| p.into_inner()),
+                &requested_source,
+            );
         }
         // Capture Claude Code's sandbox.enabled state before spawning the
         // provider process and off `HostMutex<HostState>`, closing both the
@@ -1664,12 +1776,20 @@ fn start_publishing_inner(
                     })
                     .and_then(|()| confirm_reopened_conversation(host, &handle, &session))
                     .and_then(|()| {
-                        if parked_codex_direct {
+                        // A crashed one's own connection asks for what it had,
+                        // and starts nothing before it has that.
+                        if codex_direct && crashed_resume.is_none() {
                             require_codex_idle_policy(&original.handle, &handle)?;
                         }
-                        if (resume.login_refusal || resume.parked_settings.is_some())
-                            && let Some(mode) = &resume.permission_mode
-                            && handle.permission_mode().as_ref() != Some(mode)
+                        // Antigravity opened in a mode picked since it stopped,
+                        // where there is one.
+                        let opened_in = antigravity_policy
+                            .as_ref()
+                            .map(|policy| policy.mode())
+                            .or(resume.permission_mode.as_deref());
+                        if resume.restores_stopped()
+                            && let Some(mode) = opened_in
+                            && handle.permission_mode().as_deref() != Some(mode)
                         {
                             return Err(retryable_unavailable(
                                 "The provider did not confirm the stopped conversation's permission mode",
@@ -1794,6 +1914,8 @@ fn start_publishing_inner(
             stream,
             completion_observed: false,
         };
+        record.set_mode_known(true);
+        record.set_starts_unnoted(begins_codex_thread);
         let reservation = state
             .chat_spawning
             .get(&reservation_id)
@@ -1829,6 +1951,21 @@ fn start_publishing_inner(
                     &record.handle(),
                 )
             });
+
+        // What the conversation's last process had says nothing of this one,
+        // which nothing can reach yet.
+        if source.is_some() {
+            super::super::agent_execution::continuation::taken_over(host, &record.session());
+        } else if !saved_history_only {
+            // Except what it changed to before it ended by itself.
+            super::super::agent_execution::continuation::last_look(host, requested_source.id);
+            super::super::agent_execution::continuation::opens(
+                host,
+                &record.session(),
+                chosen_mode_within_limits(host, &requested_source, &record.session().launch)
+                    .as_deref(),
+            );
+        }
 
         // Agent and pane must follow the new provider before it becomes
         // attachable, so the store is written under the host lock. The
@@ -1899,7 +2036,7 @@ fn start_publishing_inner(
         let mut learned_login_identity = false;
         let mut accepted_login_prompt = None;
         if let Some((original, requested, retry_origin)) = direct_resume {
-            if requested.login_refusal || requested.parked_settings.is_some() {
+            if requested.restores_stopped() {
                 let Some(ServerResponse::ChatAttached { snapshot, .. }) = &response else {
                     unreachable!("direct login recovery requires a confirmed snapshot");
                 };
@@ -1913,19 +2050,18 @@ fn start_publishing_inner(
                     return Err(retryable_unavailable(failure));
                 }
                 if requested
-                    .parked_settings
-                    .as_ref()
+                    .settings()
                     .is_some_and(|settings| !settings.matches(snapshot))
                 {
                     drop(state);
                     drop(publication_store);
                     let _ = record.handle().close();
                     return Err(retryable_unavailable(
-                        "The provider did not confirm the paused conversation's model settings",
+                        "The provider did not confirm the stopped conversation's model settings",
                     ));
                 }
             }
-            if !requested.login_refusal
+            if !requested.restores_stopped()
                 && requested.permission_mode.is_some()
                 && original.source.terminal.is_some()
             {
@@ -2021,7 +2157,12 @@ fn start_publishing_inner(
             let _ = record.handle().close();
             return Err(retryable_unavailable(failure));
         }
-        if let Some(previous) = state.chats.get(&id) {
+        // A window that showed a crashed chat connects to it again when its
+        // reader asks. That is when it puts what was queued back in the draft,
+        // and until then it sends nothing it holds.
+        if crashed_resume.is_none()
+            && let Some(previous) = state.chats.get(&id)
+        {
             record.carry_subscribers(previous, installed_handle.observe_next_update());
         }
         let retired = state.chats.insert(id, record);
@@ -2067,8 +2208,13 @@ fn start_publishing_inner(
             extra.push(reconnect.previous_id());
         }
         super::super::state::forget_deliberate_close_for_reopened(host, id, extra);
-        let previous_park = if parked_codex_direct {
-            direct_resume.map(|(original, _, _)| &original.source)
+        if !saved_history_only {
+            super::super::agent_execution::continuation::give_owed_mode(host, id);
+        }
+        let previous_park = if codex_direct {
+            direct_resume
+                .filter(|_| crashed_resume.is_none())
+                .map(|(original, _, _)| &original.source)
         } else {
             reconnect.and_then(codex_reconnect::Reconnect::parked_previous)
         };
@@ -2172,7 +2318,97 @@ fn recorded_agent_model_settings_for_resume(
 ) -> Option<(Option<String>, Option<String>)> {
     let registry = super::super::agent_execution::registry(host).ok()?;
     let store = registry.lock().unwrap_or_else(|p| p.into_inner());
-    let agent = match store.agent_for_session(session_id).ok().flatten() {
+    let agent = recorded_agent_for_resume(&store, session_id, provider)?;
+    Some((agent.spec.model, agent.spec.reasoning_effort))
+}
+
+/// The permission mode the person chose for the saved conversation of
+/// `session`, whether or not an agent has it. Whatever opens that in a new
+/// process asks here.
+pub(in crate::host) fn chosen_mode_for_resume(
+    host: &SharedHost,
+    session: &Session,
+) -> Option<String> {
+    session.launch.session_id.as_ref()?;
+    let agent_mode = agent_mode_for_resume(host, session);
+    super::super::agent_execution::continuation::chosen_mode(host, session, agent_mode)
+}
+
+/// The permission mode an agent or an automation started the saved
+/// conversation of `session` in, which its starter's own bounded then. The
+/// inner `None` is a start that named none, the outer a conversation nobody but
+/// the person started.
+pub(super) fn mode_started_by_agent(
+    host: &SharedHost,
+    session: &Session,
+) -> Option<Option<String>> {
+    session.launch.session_id.as_ref()?;
+    let registry = super::super::agent_execution::registry(host).ok()?;
+    let store = registry.lock().unwrap_or_else(|p| p.into_inner());
+    let agent = recorded_agent_for_resume(&store, session.id, session.launch.provider)?;
+    matches!(
+        agent.origin,
+        crate::agent_execution::Origin::Child { .. }
+            | crate::agent_execution::Origin::Automation { .. }
+    )
+    .then_some(agent.spec.permission_mode)
+}
+
+/// [`chosen_mode_for_resume`], or what a project that is off leaves of it in a
+/// process that `launch` starts. The caller doesn't hold the registry.
+fn chosen_mode_within_limits(
+    host: &SharedHost,
+    session: &Session,
+    launch: &chat::Launch,
+) -> Option<String> {
+    chosen_mode_for_resume(host, session)
+        .map(|mode| trust::mode_within_limits(host, session, launch, mode))
+}
+
+/// `settings`, which the last process of `session` had, for the one that
+/// `launch` starts. The caller holds neither the host nor the registry.
+fn settings_to_open_with(
+    host: &SharedHost,
+    session: &Session,
+    launch: &chat::Launch,
+    settings: retained_resume::SuccessorSettings,
+) -> retained_resume::SuccessorSettings {
+    let Some(had) = settings.permission_mode().map(str::to_owned) else {
+        return settings;
+    };
+    settings.in_permission_mode(mode_to_open_with(host, session, launch, had))
+}
+
+/// The permission mode the process that `launch` starts opens in, where the
+/// last one of `session` `had` one. The caller holds neither the host nor the
+/// registry.
+fn mode_to_open_with(
+    host: &SharedHost,
+    session: &Session,
+    launch: &chat::Launch,
+    had: String,
+) -> String {
+    use super::super::agent_execution::continuation;
+    // What the last process changed to before it ended counts too.
+    continuation::last_look(host, session.id);
+    let chosen = chosen_mode_for_resume(host, session);
+    continuation::mode_to_open_in(host, session, launch, chosen, had)
+}
+
+/// The permission mode saved of the agent whose conversation `session` has.
+fn agent_mode_for_resume(host: &SharedHost, session: &Session) -> Option<String> {
+    let registry = super::super::agent_execution::registry(host).ok()?;
+    let store = registry.lock().unwrap_or_else(|p| p.into_inner());
+    let agent = recorded_agent_for_resume(&store, session.id, session.launch.provider)?;
+    store.agent_chosen_mode(agent.id).ok().flatten()
+}
+
+fn recorded_agent_for_resume(
+    store: &super::super::model::Registry,
+    session_id: TerminalId,
+    provider: Provider,
+) -> Option<crate::agent_execution::Agent> {
+    match store.agent_for_session(session_id).ok().flatten() {
         Some(agent) if !agent.closed && agent.spec.provider == provider => Some(agent),
         _ => store
             .session_predecessors(session_id)
@@ -2186,6 +2422,5 @@ fn recorded_agent_model_settings_for_resume(
                     .flatten()
                     .filter(|agent| !agent.closed && agent.spec.provider == provider)
             }),
-    }?;
-    Some((agent.spec.model, agent.spec.reasoning_effort))
+    }
 }

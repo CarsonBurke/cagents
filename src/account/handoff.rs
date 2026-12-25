@@ -795,6 +795,8 @@ pub use sweep::sweep_interrupted;
 mod inventory;
 #[cfg(feature = "host")]
 pub(crate) use inventory::Inventory;
+#[cfg(feature = "host")]
+pub use inventory::codex::{histories as codex_histories, history as codex_history};
 
 #[cfg(test)]
 mod tests {

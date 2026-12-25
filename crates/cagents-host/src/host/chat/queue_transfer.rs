@@ -1,7 +1,7 @@
 use super::{ClientId, error, retryable_unavailable};
 use crate::digest::DigestWriter;
 use crate::{
-    chat::{ExitedQueue, Session},
+    chat::{ExitedQueue, QueuedMessage, Session, exited_queue_fingerprint},
     fs_safety::{self, Root},
     model::{BootId, TerminalId},
     terminal_ipc::{
@@ -247,8 +247,24 @@ struct Receipt {
 
 impl Receipt {
     fn names(&self, source: &Session) -> bool {
-        &self.original == source || &self.current == source
+        [&self.original, &self.current]
+            .into_iter()
+            .any(|saved| saved == source || same_codex_chat(saved, source))
     }
+}
+
+/// Only a crashed Codex chat leaves a receipt, and it is described otherwise
+/// once it runs again, or under another daemon. Under another account, or once
+/// closed and reopened, it has a new ID too. Its conversation stays.
+fn same_codex_chat(saved: &Session, source: &Session) -> bool {
+    let boot = |session: &Session| session.proof.as_ref().map(|proof| proof.boot_id.clone());
+    saved.launch.provider == crate::agent::Provider::Codex
+        && source.launch.provider == saved.launch.provider
+        && saved.launch.session_id.is_some()
+        && saved.launch.session_id == source.launch.session_id
+        && saved.terminal.is_none()
+        && source.terminal.is_none()
+        && boot(saved) == boot(source)
 }
 
 struct ArchivedTransfer {
@@ -284,6 +300,22 @@ impl ArchivedTransfer {
         }
         Ok(())
     }
+}
+
+fn read_queue(file: &File, offset: u64, size: usize) -> Result<Vec<u8>, ProtocolError> {
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(size)
+        .map_err(|_| retryable_unavailable("Could not allocate the retired input queue"))?;
+    bytes.resize(size, 0);
+    file.read_exact_at(&mut bytes, offset).map_err(|failure| {
+        retryable_unavailable(format!("Could not read retained queued input: {failure}"))
+    })?;
+    Ok(bytes)
+}
+
+fn unavailable(failure: io::Error) -> ProtocolError {
+    retryable_unavailable(format!("Could not retain ended provider input: {failure}"))
 }
 
 impl Storage {
@@ -706,10 +738,103 @@ impl Archive {
         queue_identity: [u8; 32],
         bytes: &[u8],
     ) -> Result<(), ProtocolError> {
-        let unavailable = |failure: io::Error| {
-            retryable_unavailable(format!("Could not retain ended provider input: {failure}"))
-        };
         let _writer = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+        let storage = self.writable()?;
+        self.retain_beside(
+            storage,
+            original,
+            current,
+            execution,
+            queue_identity,
+            bytes,
+            &[],
+        )
+    }
+
+    /// Retains what a crashed Codex still had queued, behind what the same
+    /// conversation left at an earlier crash and no window has taken since.
+    /// One receipt then holds all of it, as a window reads only a few.
+    pub(super) fn retain_after_earlier(
+        &self,
+        original: Session,
+        current: Session,
+        execution: Uuid,
+        mut queue: ExitedQueue,
+    ) -> Result<(), ProtocolError> {
+        let _writer = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+        let storage = self.writable()?;
+        let mut merged = Vec::new();
+        let mut kept = Vec::new();
+        {
+            let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if state.returned.contains(&execution) {
+                return Ok(());
+            }
+            // Oldest first. This crash can have a receipt already, from an
+            // attempt that did not start.
+            for entry in state.entries.iter().filter(|entry| {
+                entry.receipt.execution == execution
+                    || entry.receipt.names(&original)
+                    || entry.receipt.names(&current)
+            }) {
+                merged.push(entry.receipt.execution);
+                if !state.returned.contains(&entry.receipt.execution) {
+                    let file = entry.file.try_clone().map_err(unavailable)?;
+                    kept.push((file, entry.offset, entry.receipt.size));
+                }
+            }
+        }
+        let mut messages = Vec::new();
+        for (file, offset, size) in &kept {
+            let earlier: ExitedQueue = postcard::from_bytes(&read_queue(file, *offset, *size)?)
+                .map_err(|_| retryable_unavailable("Could not read earlier queued input"))?;
+            messages.extend(earlier.messages);
+        }
+        messages.append(&mut queue.messages);
+        let mut seen = BTreeSet::new();
+        messages.retain(|message| seen.insert(message.id.clone()));
+        queue.messages = messages;
+        let too_many = || {
+            error(if kept.is_empty() {
+                "They are more than cagents can keep for a draft"
+            } else {
+                "With those kept from an earlier crash, they are more than cagents can keep for a draft. Show the chat in a window to get the earlier ones back, then try again"
+            })
+        };
+        if queue.messages.len() > QueuedMessage::LIMIT {
+            return Err(too_many());
+        }
+        let bytes = encode(&queue).map_err(|failure| {
+            if failure.retryable {
+                failure
+            } else {
+                too_many()
+            }
+        })?;
+        let identity =
+            exited_queue_fingerprint(queue.messages.iter().map(|message| message.id.as_str()));
+        self.retain_beside(
+            storage, original, current, execution, identity, &bytes, &merged,
+        )?;
+        // Should the daemon end before this, both remain, and a window skips
+        // the messages it already took.
+        for earlier in merged.into_iter().filter(|earlier| *earlier != execution) {
+            let index = {
+                let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                let mut entries = state.entries.iter();
+                entries.position(|entry| entry.receipt.execution == earlier)
+            };
+            if let Some(index) = index
+                && let Err(failure) = self.remove_entry(index)
+            {
+                tracing::warn!(%failure, "could not remove an earlier queue receipt");
+            }
+        }
+        Ok(())
+    }
+
+    /// Called with the writer held.
+    fn writable(&self) -> Result<&Storage, ProtocolError> {
         let storage = self
             .storage
             .as_ref()
@@ -717,6 +842,22 @@ impl Archive {
         self.load().map_err(unavailable)?;
         self.recover_directory(storage, false)
             .map_err(unavailable)?;
+        Ok(storage)
+    }
+
+    /// Called with the writer held. `bytes` include what the receipts of
+    /// `merged` hold, so those don't stand in the way.
+    #[allow(clippy::too_many_arguments)]
+    fn retain_beside(
+        &self,
+        storage: &Storage,
+        original: Session,
+        current: Session,
+        execution: Uuid,
+        queue_identity: [u8; 32],
+        bytes: &[u8],
+        merged: &[Uuid],
+    ) -> Result<(), ProtocolError> {
         {
             let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if state.returned.contains(&execution)
@@ -732,7 +873,9 @@ impl Archive {
             // An execution's own receipt gives way below to one naming the
             // chat as it is described now.
             if state.entries.iter().any(|entry| {
-                if entry.receipt.execution == execution {
+                if merged.contains(&entry.receipt.execution) {
+                    false
+                } else if entry.receipt.execution == execution {
                     entry.receipt.queue_identity != queue_identity
                 } else {
                     entry.receipt.names(&original) || entry.receipt.names(&current)
@@ -924,32 +1067,28 @@ impl Archive {
         }
         let (file, offset, size) = {
             let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            let Some(entry) = state
+            // The latest one holds what an earlier one did.
+            let mut named = state
                 .entries
                 .iter()
-                .find(|entry| entry.receipt.names(source))
-            else {
+                .rev()
+                .filter(|entry| entry.receipt.names(source))
+                .peekable();
+            if named.peek().is_none() {
                 return Ok(ReceiptLookup::MissingSource);
-            };
-            if state.returned.contains(&entry.receipt.execution)
-                || execution.is_some_and(|execution| execution != entry.receipt.execution)
-            {
-                return Ok(ReceiptLookup::MissingExecution);
             }
+            let Some(entry) = named.find(|entry| {
+                execution.is_none_or(|execution| execution == entry.receipt.execution)
+                    && !state.returned.contains(&entry.receipt.execution)
+            }) else {
+                return Ok(ReceiptLookup::MissingExecution);
+            };
             let file = entry.file.try_clone().map_err(|failure| {
                 retryable_unavailable(format!("Could not open retained queued input: {failure}"))
             })?;
             (file, entry.offset, entry.receipt.size)
         };
-        let mut bytes = Vec::new();
-        bytes
-            .try_reserve_exact(size)
-            .map_err(|_| retryable_unavailable("Could not allocate the retired input queue"))?;
-        bytes.resize(size, 0);
-        file.read_exact_at(&mut bytes, offset).map_err(|failure| {
-            retryable_unavailable(format!("Could not read retained queued input: {failure}"))
-        })?;
-        Ok(ReceiptLookup::Found(bytes))
+        read_queue(&file, offset, size).map(ReceiptLookup::Found)
     }
 
     pub(super) fn prior_execution(
@@ -958,11 +1097,18 @@ impl Archive {
         attached: &Session,
         resident: Uuid,
     ) -> Option<Uuid> {
+        if !self.is_loaded() {
+            let _writer = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+            if let Err(error) = self.load() {
+                tracing::warn!(%error, "could not look for an earlier provider's queued input");
+            }
+        }
         self.state
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .entries
             .iter()
+            .rev()
             .map(|entry| &entry.receipt)
             .find(|receipt| {
                 receipt.execution != resident && receipt.names(requested) && receipt.names(attached)

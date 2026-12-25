@@ -506,7 +506,7 @@ impl Cagents {
                 .await
                 .map_err(|error| error.to_string())
                 .and_then(|result| result.map_err(|error| error.to_string()));
-            Message::AccountUi(Action::RegistryLoaded(result))
+            Message::AccountUi(Action::RegistryLoaded(result.map(Box::new)))
         })
     }
 
@@ -2130,7 +2130,7 @@ impl Cagents {
                         .map(|state| state.account.clone())
                         .collect();
                     let was_ready = self.account_ui.registry_ready;
-                    self.account_ui.set_registry(registry);
+                    self.account_ui.set_registry(*registry);
                     for id in std::mem::take(&mut self.account_ui.login_changes_unconfirmed) {
                         self.report_login_change(&id);
                     }

@@ -18,7 +18,7 @@ mod publish;
 pub(super) mod trust;
 use publish::*;
 pub(super) use publish::{LaunchFence, StartExecutionError};
-pub(in crate::host) use trust::mode_within_limits;
+pub(in crate::host) use trust::{mode_within_limits, off_notice};
 mod account_recovery;
 #[cfg(all(test, target_os = "linux"))]
 pub(in crate::host) use account_recovery::BEFORE_RETAINED_UPGRADE_CONFIRMATION;
@@ -50,11 +50,13 @@ pub(super) use upgrade::{
 };
 pub(super) mod codex_reconnect;
 mod console_relaunch;
+mod crashed;
 mod stopped_login;
 pub(super) use console_relaunch::{
     checkpoint as console_checkpoint, end_unpaired as end_unpaired_console, matched_cli,
     require_ended as require_console_ended,
 };
+pub(in crate::host) use crashed::{CrashResume, crash_resume};
 #[cfg(test)]
 pub(super) mod console_relaunch_tests;
 #[cfg(test)]
@@ -292,6 +294,24 @@ impl Record {
         let mut stream = self.stream();
         stream.returning_terminal = value;
         stream.returning_to = None;
+    }
+
+    /// See [`presentation::ChatStream::mode_known`].
+    pub(in crate::host) fn mode_known(&self) -> bool {
+        self.stream().mode_known
+    }
+
+    pub(in crate::host) fn set_mode_known(&self, known: bool) {
+        self.stream().mode_known = known;
+    }
+
+    /// See [`presentation::ChatStream::starts_unnoted`].
+    pub(in crate::host) fn starts_unnoted(&self) -> bool {
+        self.stream().starts_unnoted
+    }
+
+    pub(in crate::host) fn set_starts_unnoted(&self, unnoted: bool) {
+        self.stream().starts_unnoted = unnoted;
     }
 
     /// The terminal this stopped chat still waits for, where that one started
@@ -878,6 +898,18 @@ fn changed_for_instance(
             let handle = stream.handle.clone();
             drop(stream);
             save_ended_queue(&host, &original, current, execution, &handle);
+            return;
+        }
+        if let Update::ForkMade(fork) = &update {
+            drop(stream);
+            super::agent_execution::continuation::fork_made(&host, fork);
+            return;
+        }
+        if matches!(update, Update::LeftToDo) {
+            let execution = stream.execution_instance;
+            let handle = stream.handle.clone();
+            drop(stream);
+            super::agent_execution::continuation::left_to_do_changed(&host, id, execution, &handle);
             return;
         }
         if let Update::TurnStarted { generation } = &update {

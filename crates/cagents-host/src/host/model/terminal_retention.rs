@@ -831,7 +831,6 @@ mod tests {
                 "agent_run_update_forgone",
                 "agent_run_limits",
                 "chat_limit_waits",
-                "chat_owed_modes",
                 "chat_accounts_left",
                 "automation_sign_in_waits",
                 "automation_sign_in_notices",
@@ -856,6 +855,10 @@ mod tests {
             .chain(super::super::COMMAND_RUNTIME_TABLES.iter().copied())
             {
                 assert_eq!(after.remove(table).unwrap(), Vec::<Vec<_>>::new());
+            }
+            // Schema 68 notes whose permission mode an older store never kept.
+            for row in after.remove("chat_owed_modes").unwrap() {
+                assert_eq!(row[1], rusqlite::types::Value::Text(String::new()));
             }
             // The build that opened the store, which none did before.
             assert_eq!(after.remove("last_opened").unwrap().len(), 1);

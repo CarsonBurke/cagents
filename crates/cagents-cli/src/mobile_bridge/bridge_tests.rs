@@ -998,26 +998,45 @@ fn send_now_is_asked_for_only_when_the_queue_can_go() {
     assert!(answerable(&stopping, Command::SendQueuedNow).is_err());
 }
 
-/// Codex takes a permission change only between turns; the phone hears so
-/// at once, in the desktop's words, rather than the daemon's.
+/// During a turn Codex takes only permissions that allow less than it has, for
+/// the next one; the phone hears so at once, in the desktop's words, rather
+/// than the daemon's.
 #[test]
-fn a_codex_permission_change_waits_for_the_turn() {
-    let change = chat::Command::SetPermissionMode {
-        mode: "plan".into(),
+fn a_codex_turn_takes_only_permissions_that_allow_less() {
+    let choose = |busy: bool, now: Option<&str>, mode: &str| {
+        let mut snapshot = capable();
+        snapshot.busy = busy;
+        snapshot.permission_mode = now.map(str::to_owned);
+        snapshot.capabilities.permission_modes = ["readOnly", "workspaceWrite", "yolo"]
+            .map(String::from)
+            .to_vec();
+        let change = chat::Command::SetPermissionMode { mode: mode.into() };
+        conversation::admissible(&snapshot, cagents::agent::Provider::Codex, change.clone())
+            .map(|admitted| assert_eq!(admitted, change))
     };
-    let refused =
-        conversation::admissible(&capable(), cagents::agent::Provider::Codex, change.clone())
-            .unwrap_err();
-    assert_eq!(refused.code, api::ErrorCode::NotAllowed);
-    assert!(
-        refused
-            .message
-            .starts_with("Codex takes a permission change between turns")
-    );
-    assert_eq!(
-        conversation::admissible(&idle(), cagents::agent::Provider::Codex, change.clone()).unwrap(),
-        change
-    );
+    for (now, mode, says) in [
+        (
+            Some("workspaceWrite"),
+            "yolo",
+            "YOLO allows more than this turn does.",
+        ),
+        (
+            None,
+            "readOnly",
+            "Codex takes a permission change between turns.",
+        ),
+        (
+            Some("readOnly"),
+            "readOnly",
+            "This turn already has Read only.",
+        ),
+    ] {
+        let refused = choose(true, now, mode).unwrap_err();
+        assert_eq!(refused.code, api::ErrorCode::NotAllowed);
+        assert!(refused.message.starts_with(says), "{}", refused.message);
+        choose(false, now, mode).unwrap();
+    }
+    choose(true, Some("workspaceWrite"), "readOnly").unwrap();
 }
 
 /// A message from the phone goes out as the same draft would from the

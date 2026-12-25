@@ -287,7 +287,18 @@ impl State {
     }
 
     fn enter(&mut self, stage: Stage) -> u64 {
-        STANDS_STILL.store(matches!(stage, Stage::Leaving { .. }), Ordering::Relaxed);
+        let stands_still = matches!(stage, Stage::Leaving { .. });
+        STANDS_STILL.store(stands_still, Ordering::Relaxed);
+        if stands_still {
+            let say = self.say.clone();
+            iced::runtime::window::hold_input(move |event| {
+                if let Some(Message::Succession(event)) = notices_with(event, true) {
+                    let _ = say.try_send(event);
+                }
+            });
+        } else {
+            iced::runtime::window::release_input();
+        }
         self.stage = stage;
         self.step += 1;
         self.step
@@ -373,6 +384,10 @@ impl Drop for State {
     /// Says nothing of the window, which may not close at all: an event loop
     /// that fails drops this too.
     fn drop(&mut self) {
+        if matches!(self.stage, Stage::Leaving { .. }) {
+            STANDS_STILL.store(false, Ordering::Relaxed);
+            iced::runtime::window::release_input();
+        }
         if let Some(Host { speaker, own }) = self.host.take() {
             speaker.hang_up();
             // Whether a program that prepares for this window is ended or
@@ -406,6 +421,8 @@ fn tell(speaker: &Speaker, word: Word) {
 fn closes(message: &Message, main: Option<window::Id>) -> bool {
     match message {
         Message::TerminationRequested => true,
+        #[cfg(target_os = "macos")]
+        Message::MacOsQuitRequested => true,
         Message::WindowCloseRequested(window) => main == Some(*window),
         _ => false,
     }
@@ -414,6 +431,10 @@ fn closes(message: &Message, main: Option<window::Id>) -> bool {
 /// Keeps in mind what the person does, for when the window could go to its next
 /// program, and answers what the window has to hear of now.
 fn notices(event: &iced::Event) -> Option<Message> {
+    notices_with(event, STANDS_STILL.load(Ordering::Relaxed))
+}
+
+fn notices_with(event: &iced::Event, stands_still: bool) -> Option<Message> {
     if let Some(holds) = hand(event) {
         HANDS.store(holds, Ordering::Relaxed);
     }
@@ -426,8 +447,7 @@ fn notices(event: &iced::Event) -> Option<Message> {
         iced::Event::Mouse(iced::mouse::Event::ButtonPressed(_))
             | iced::Event::Touch(iced::touch::Event::FingerPressed { .. })
     );
-    ((types || presses) && STANDS_STILL.load(Ordering::Relaxed))
-        .then_some(Message::Succession(Event::Touched))
+    ((types || presses) && stands_still).then_some(Message::Succession(Event::Touched))
 }
 
 /// Whether `event` is a key that does something by itself, or text from an
@@ -1030,5 +1050,95 @@ mod tests {
             since[..],
             [Message::WindowCloseRequested(window), Message::LifecycleSweep] if window == menu
         ));
+    }
+
+    /// Keys pressed while the window stands still are held by the shell so
+    /// controlled one-line fields do not overwrite earlier keys against a
+    /// frozen view, while still withdrawing the hand-over at once.
+    #[test]
+    fn standing_still_holds_input_until_the_window_resumes_and_withdraws_on_key() {
+        use keyboard::key::{Code, Named, Physical};
+
+        let (mut app, _) = alt_tab_test_app();
+        assert!(!iced::runtime::window::is_holding_input());
+        let mut host = leaves(&mut app);
+        assert!(iced::runtime::window::is_holding_input());
+
+        // A bare modifier does not withdraw the hand-over.
+        let shift = iced::Event::Keyboard(keyboard::Event::KeyPressed {
+            key: keyboard::Key::Named(Named::Shift),
+            modified_key: keyboard::Key::Named(Named::Shift),
+            physical_key: Physical::Code(Code::ShiftLeft),
+            location: keyboard::Location::Left,
+            modifiers: keyboard::Modifiers::SHIFT,
+            text: None,
+            repeat: false,
+        });
+        iced::runtime::window::observe_held_input(&shift);
+        assert!(app.succession.said.try_recv().is_err());
+
+        // A typed key notifies `Event::Touched` so the window withdraws at once.
+        let press_a = iced::Event::Keyboard(keyboard::Event::KeyPressed {
+            key: keyboard::Key::Character("a".into()),
+            modified_key: keyboard::Key::Character("a".into()),
+            physical_key: Physical::Code(Code::KeyA),
+            location: keyboard::Location::Standard,
+            modifiers: keyboard::Modifiers::empty(),
+            text: Some("a".into()),
+            repeat: false,
+        });
+        iced::runtime::window::observe_held_input(&press_a);
+        let touched = app
+            .succession
+            .said
+            .try_recv()
+            .expect("held key must signal Event::Touched");
+        assert!(matches!(touched, Event::Touched));
+        drop(app.update(Message::Succession(touched)));
+        assert_eq!(word(&mut host), Some(Word::Withdraw));
+
+        drop(app.left(Left {
+            settings: Err("nothing to save".into()),
+            how: How::Kept,
+        }));
+        assert!(!iced::runtime::window::is_holding_input());
+    }
+
+    #[test]
+    fn dropping_a_standing_still_window_releases_held_input() {
+        let (mut app, _) = alt_tab_test_app();
+        let _host = leaves(&mut app);
+        assert!(iced::runtime::window::is_holding_input());
+        drop(app);
+        assert!(!iced::runtime::window::is_holding_input());
+    }
+
+    /// When a button press is followed by Unfocused while standing still,
+    /// Unfocused stays ordered after the press so HANDS clears immediately and
+    /// does not get stuck true after ordered replay.
+    #[test]
+    fn button_press_then_unfocused_while_standing_still_clears_hands_after_replay() {
+        let (mut app, _) = alt_tab_test_app();
+        let _host = leaves(&mut app);
+
+        let press =
+            iced::Event::Mouse(iced::mouse::Event::ButtonPressed(iced::mouse::Button::Left));
+        let unfocused = iced::Event::Window(window::Event::Unfocused);
+
+        iced::runtime::window::observe_held_input(&press);
+        assert!(HANDS.load(Ordering::Relaxed));
+        iced::runtime::window::observe_held_input(&unfocused);
+        assert!(!HANDS.load(Ordering::Relaxed));
+
+        drop(app.left(Left {
+            settings: Err("nothing to save".into()),
+            how: How::Kept,
+        }));
+        assert!(!iced::runtime::window::is_holding_input());
+
+        // Ordered replay broadcasts the press first, then Unfocused.
+        assert!(notices(&press).is_none());
+        assert!(notices(&unfocused).is_none());
+        assert!(!HANDS.load(Ordering::Relaxed));
     }
 }

@@ -14981,6 +14981,7 @@ fn a_refused_model_restore_uses_the_launch_model_and_delivers_the_prompt() {
         session_id: uuid::Uuid::new_v4().to_string(),
         resumed: true,
         settings: saved.clone(),
+        limits: serde_json::Map::new(),
     };
     let session_id = identity.session_id.clone();
     let mut adapter = Claude {
@@ -15086,6 +15087,7 @@ fn restored_settings_keep_what_a_project_that_is_off_forbids() {
             session_id: uuid::Uuid::new_v4().to_string(),
             resumed: true,
             settings: saved,
+            limits: serde_json::Map::new(),
         }),
         ..Claude::default()
     };
@@ -16041,6 +16043,29 @@ fn auto_and_yolo_modes_are_advertised_and_sent_to_claude() {
                 .contains(&Event::PermissionMode(Some(mode.into())))
         );
     }
+    let ask = |adapter: &mut Claude, mode: &str| {
+        let step = adapter
+            .command(Command::SetPermissionMode { mode: mode.into() })
+            .unwrap();
+        let id = step.writes[0]["request_id"].clone();
+        move |adapter: &mut Claude| {
+            adapter
+                .receive(json!({"type":"control_response", "response":{
+                    "subtype":"error", "request_id":id, "error":"no"
+                }}))
+                .unwrap()
+                .events
+        }
+    };
+    let first = ask(&mut adapter, "plan");
+    let last = ask(&mut adapter, "manual");
+    let refused = |mode: &str| Event::PermissionModeRefused(mode.into());
+    assert!(!first(&mut adapter).contains(&refused("plan")));
+    assert!(last(&mut adapter).contains(&refused("manual")));
+
+    let during = ask(&mut adapter, "plan");
+    adapter.activity.start_turn();
+    assert!(!during(&mut adapter).contains(&refused("plan")));
 }
 
 #[test]

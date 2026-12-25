@@ -535,6 +535,8 @@ impl Claude {
             session_id: session.clone(),
             resumed: saved,
             settings: confirmed,
+            // Read from the adapter, which goes on being held to them.
+            limits: serde_json::Map::new(),
         });
         fresh.session_id = Some(session);
         fresh.resumed = saved;

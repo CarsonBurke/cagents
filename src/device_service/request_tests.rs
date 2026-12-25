@@ -1088,7 +1088,7 @@ fn a_cancelled_named_request_or_upload_stops_before_during_and_after_connect() {
     ); 4] = [
         (
             "named request",
-            Capabilities::only(Capability::ProjectTrust),
+            Capabilities::only(Capability::ProjectTrustV2),
             &named,
         ),
         ("chat file upload", Capabilities::default(), &chat_file),
@@ -1157,7 +1157,7 @@ fn a_cancelled_named_request_or_upload_stops_before_during_and_after_connect() {
                                         Frame::Named(asked) => assert!(matches!(
                                             asked.capability(),
                                             Some(
-                                                Capability::ProjectTrust
+                                                Capability::ProjectTrustV2
                                                     | Capability::DeviceTerminalFilePart
                                             )
                                         )),

@@ -38,6 +38,52 @@ pub(in crate::app) struct Chats {
     /// The panes the window's store had when this process started.
     stored: HashSet<CardId>,
     kept: Option<Kept>,
+    /// What the window's store last saved of [`KEPT`].
+    kept_stored: SavedKept,
+    /// Whether [`KEPT`] was missed when this process started and has not been
+    /// handed over again yet.
+    kept_missed: bool,
+}
+
+/// Digests of what the window's store had of [`KEPT`] when it was written.
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
+struct SavedKept {
+    #[serde(skip_serializing_if = "HashMap::is_empty")]
+    drafts: HashMap<CardId, String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    prompts: Vec<String>,
+}
+
+impl SavedKept {
+    fn of(workspace: &WorkspaceState) -> Self {
+        Self {
+            drafts: workspace
+                .kept_chat_drafts
+                .iter()
+                .map(|(card, draft)| (*card, digest(draft)))
+                .collect(),
+            prompts: workspace
+                .recovered_chat_prompts
+                .iter()
+                .map(digest)
+                .collect(),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.drafts.is_empty() && self.prompts.is_empty()
+    }
+
+    fn has_draft(&self, card: CardId, draft: &KeptChatDraft) -> bool {
+        self.drafts
+            .get(&card)
+            .is_some_and(|saved| *saved == digest(draft))
+    }
+
+    fn has_prompts(&self, prompts: &RecoveredChatPrompts) -> bool {
+        self.prompts.contains(&digest(prompts))
+    }
 }
 
 #[derive(Default)]
@@ -77,12 +123,17 @@ impl Kept {
         self.prompts.is_empty() && self.drafts.values().all(KeptChatDraft::is_empty)
     }
 
-    fn carried<'a>(&'a self, cards: &'a [&'a CardState]) -> KeptChats<'a> {
+    fn carried<'a>(
+        &'a self,
+        cards: &'a [&'a CardState],
+        saved: Option<&'a SavedKept>,
+    ) -> KeptChats<'a> {
         KeptChats {
             draft: !self.is_empty(),
             drafts: &self.drafts,
             prompts: &self.prompts,
             cards,
+            saved,
         }
     }
 }
@@ -410,6 +461,9 @@ struct KeptChats<'a> {
     /// The closed chats among them that the window's store didn't have when
     /// this process started, by which their drafts are found.
     cards: &'a [&'a CardState],
+    /// What the window's store had of this when it was written.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    saved: Option<&'a SavedKept>,
 }
 
 #[derive(Default, Deserialize)]
@@ -421,6 +475,8 @@ struct FoundKept {
     prompts: Option<Vec<RecoveredChatPrompts>>,
     #[serde(deserialize_with = "readable")]
     cards: Option<Vec<serde_json::Value>>,
+    #[serde(deserialize_with = "readable")]
+    saved: Option<SavedKept>,
 }
 
 impl FoundKept {
@@ -468,6 +524,7 @@ impl State {
         }
         let mut chats = Chats {
             stored: workspace.cards.iter().map(|card| card.id).collect(),
+            kept_stored: SavedKept::of(workspace),
             ..Chats::default()
         };
         let was_saved = self.found.was_saved(CarriedKey::Window, KEPT);
@@ -481,15 +538,34 @@ impl State {
                 });
             }
             Some((mut kept, true)) => {
-                let cards = kept.cards();
-                let kept = Kept {
-                    drafts: kept.drafts.unwrap_or_default(),
-                    prompts: kept.prompts.unwrap_or_default(),
-                    cards: Vec::new(),
-                };
-                if !was_saved && !kept.is_empty() && !kept.is_in(workspace) {
-                    let cards: Vec<_> = cards.iter().collect();
-                    self.set_aside(CarriedKey::Window, KEPT_ASIDE, &kept.carried(&cards));
+                chats.kept_missed = true;
+                if !was_saved {
+                    let cards = kept.cards();
+                    let saved = kept.saved.unwrap_or_default();
+                    let mut drafts = kept.drafts.unwrap_or_default();
+                    drafts.retain(|card, draft| {
+                        !draft.is_empty()
+                            && workspace.kept_chat_drafts.get(card) != Some(&*draft)
+                            && !saved.has_draft(*card, draft)
+                    });
+                    let mut prompts = kept.prompts.unwrap_or_default();
+                    prompts.retain(|prompt| {
+                        !prompt.prompts.is_empty()
+                            && !workspace.recovered_chat_prompts.contains(prompt)
+                            && !saved.has_prompts(prompt)
+                    });
+                    let kept = Kept {
+                        drafts,
+                        prompts,
+                        cards: Vec::new(),
+                    };
+                    if !kept.is_empty() {
+                        let cards: Vec<_> = cards
+                            .iter()
+                            .filter(|card| kept.drafts.contains_key(&card.id))
+                            .collect();
+                        self.set_aside(CarriedKey::Window, KEPT_ASIDE, &kept.carried(&cards, None));
+                    }
                 }
             }
             None => chats.kept = Some(Kept::saved(workspace)),
@@ -501,13 +577,19 @@ impl State {
             }
         }
         chats.restore_places(&mut self.found, workspace, unrestored);
+        let mut unsaved = HashSet::new();
         for card in self.found.cards(DRAFT) {
             if unrestored.contains(&card) {
                 continue;
             }
             let key = CarriedKey::Card(card);
+            let was_saved = self.found.was_saved(key, DRAFT);
             match chats.restore_draft(&mut self.found, workspace, card) {
-                Restored::Here => {}
+                Restored::Here => {
+                    if !was_saved && chats.panes.contains_key(&card) {
+                        unsaved.insert(card);
+                    }
+                }
                 Restored::GaveWay(composer) => self.set_aside(key, DRAFT_ASIDE, &composer),
                 Restored::Over(composer) => {
                     if let Some(composer) = composer {
@@ -518,12 +600,29 @@ impl State {
             }
         }
         self.put_back_attachments(workspace, unrestored);
-        // The window's store may still have the terminal that a chat replaced,
-        // in which nothing would be unsent.
+        // The window's store may still have the terminal that a chat replaced
+        // when its carried draft is newer than the store. Once the store has
+        // saved it as a terminal, settle_unsent clears chat-only state.
         workspace.settle_unsent(
-            |card| unrestored.contains(card) || chats.panes.contains_key(card),
+            |card| unrestored.contains(card) || unsaved.contains(card),
             unix_millis(),
         );
+        let restored: Vec<_> = chats.panes.keys().copied().collect();
+        for card in restored {
+            let settled = UnsentInPane::saved(workspace, card);
+            let changed = chats.panes.get(&card).is_some_and(|pane| {
+                !pane.closed && pane.unsent.as_ref().is_some_and(|had| *had != settled)
+            });
+            if !changed {
+                continue;
+            }
+            if settled == UnsentInPane::default() {
+                self.set::<()>(CarriedKey::Card(card), DRAFT, None);
+                chats.panes.remove(&card);
+            } else if let Some(pane) = chats.panes.get_mut(&card) {
+                pane.unsent = None;
+            }
+        }
         for card in workspace
             .cards
             .iter()
@@ -721,7 +820,7 @@ impl Cagents {
                 self.carry_pane(card, &self.unsent_in_pane(card));
             }
         }
-        if any {
+        if any || self.carried.chats.kept_missed {
             self.carry_kept();
         }
     }
@@ -758,6 +857,7 @@ impl Cagents {
             pane.stored = None;
         }
         self.carry_kept();
+        self.carried.chats.kept_stored = SavedKept::of(&self.durable);
         self.carry_attachments();
         store.release();
     }
@@ -874,7 +974,10 @@ impl Cagents {
         }) {
             return;
         }
-        let new = |card: &CardId| !before.is_some_and(|kept| kept.drafts.contains_key(card));
+        let new = |card: &CardId| {
+            !before.is_some_and(|kept| kept.drafts.contains_key(card))
+                && !chats.kept_stored.drafts.contains_key(card)
+        };
         let closed: Vec<_> = (self.durable.cards.iter())
             .filter(|card| !card.existence.is_open())
             .map(|card| card.id)
@@ -884,8 +987,10 @@ impl Cagents {
             cards: cards.iter().map(|card| card.id).collect(),
             ..Kept::saved(&self.durable)
         };
-        store.keep(CarriedKey::Window, KEPT, &kept.carried(&cards));
+        let saved = (!chats.kept_stored.is_empty()).then_some(&chats.kept_stored);
+        store.keep(CarriedKey::Window, KEPT, &kept.carried(&cards, saved));
         self.carried.chats.kept = Some(kept);
+        self.carried.chats.kept_missed = false;
         for card in closed {
             self.carried.chats.panes.entry(card).or_default();
             self.carry_closed(card);

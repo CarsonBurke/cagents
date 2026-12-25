@@ -40,6 +40,7 @@ pub mod clipboard;
 pub mod conversion;
 pub mod frame_pacing;
 pub mod handoff;
+pub mod input_hold;
 pub mod option_key;
 pub mod platform_specific;
 pub mod recovery;
@@ -515,6 +516,15 @@ where
 
                                 let visible = settings.visible;
                                 let maximized = settings.maximized;
+                                let restored_fullscreen =
+                                    if platform_specific::is_x11() {
+                                        visibility::X11RestoredFullscreen::new(
+                                            settings.fullscreen,
+                                            settings.position,
+                                        )
+                                    } else {
+                                        visibility::X11RestoredFullscreen::None
+                                    };
 
                                 #[cfg(target_arch = "wasm32")]
                                 let target =
@@ -623,6 +633,7 @@ where
                                         exit_on_close_request,
                                         make_visible: visible,
                                         maximized,
+                                        restored_fullscreen,
                                         on_open,
                                         resize_border,
                                     }),
@@ -669,6 +680,11 @@ where
                             Control::WindowHidden { id, hidden } => {
                                 self.sender
                                     .start_send(Event::WindowHidden { id, hidden })
+                                    .unwrap();
+                            }
+                            Control::WindowWmState { id, fill } => {
+                                self.sender
+                                    .start_send(Event::WindowWmState { id, fill })
                                     .unwrap();
                             }
                             #[cfg(feature = "a11y")]
@@ -951,6 +967,7 @@ enum Event<Message: 'static> {
         exit_on_close_request: bool,
         make_visible: bool,
         maximized: bool,
+        restored_fullscreen: visibility::X11RestoredFullscreen,
         on_open: oneshot::Sender<window::Id>,
         resize_border: u32,
     },
@@ -963,6 +980,10 @@ enum Event<Message: 'static> {
     WindowHidden {
         id: window::Id,
         hidden: bool,
+    },
+    WindowWmState {
+        id: window::Id,
+        fill: visibility::X11FillState,
     },
     #[cfg(feature = "a11y")]
     Accessibility(window::Id, iced_accessibility::accesskit::ActionRequest),
@@ -1007,6 +1028,11 @@ enum Control {
     WindowHidden {
         id: window::Id,
         hidden: bool,
+    },
+    #[allow(dead_code)]
+    WindowWmState {
+        id: window::Id,
+        fill: visibility::X11FillState,
     },
     #[cfg(feature = "a11y")]
     Accessibility(window::Id, iced_accessibility::accesskit::ActionRequest),
@@ -1074,6 +1100,7 @@ async fn run_instance<P>(
 
     let mut compositor = None;
     let mut recovery = recovery::Recovery::default();
+    let mut input_hold = input_hold::InputHoldQueue::default();
     let mut events = Vec::new();
     let mut messages = Vec::new();
     let mut actions = 0;
@@ -1181,6 +1208,7 @@ async fn run_instance<P>(
                 exit_on_close_request,
                 make_visible,
                 maximized,
+                restored_fullscreen,
                 on_open,
                 resize_border,
             } => {
@@ -1241,6 +1269,7 @@ async fn run_instance<P>(
                     system_theme,
                     resize_border,
                 );
+                window.restored_fullscreen = restored_fullscreen;
 
                 window.raw.set_theme(conversion::window_theme(
                     window.state.theme_mode(),
@@ -1271,6 +1300,8 @@ async fn run_instance<P>(
                 );
                 let _ = ui_caches.remove(&id);
 
+                x11_visibility.watch(id, window.raw.as_ref());
+
                 // X11 window managers disregard what a window asked for before
                 // it was shown.
                 let maximize_when_shown =
@@ -1284,7 +1315,6 @@ async fn run_instance<P>(
                     window.visibility.withhold();
                     window.maximize_when_shown = maximize_when_shown;
                 }
-                x11_visibility.watch(id, window.raw.as_ref());
 
                 events.push((
                     Some(id),
@@ -1859,6 +1889,21 @@ async fn run_instance<P>(
                     winit::event::WindowEvent::SurfaceResized(_) => {
                         window.request_frame();
                     }
+                    winit::event::WindowEvent::PointerButton {
+                        state: winit::event::ElementState::Pressed,
+                        ..
+                    }
+                    | winit::event::WindowEvent::KeyboardInput {
+                        event:
+                            winit::event::KeyEvent {
+                                state: winit::event::ElementState::Pressed,
+                                ..
+                            },
+                        is_synthetic: false,
+                        ..
+                    } => {
+                        window.restored_fullscreen.cancel_pending();
+                    }
                     winit::event::WindowEvent::Occluded(occluded) => {
                         log::debug!(
                             target: "iced::winit::visibility",
@@ -1995,7 +2040,26 @@ async fn run_instance<P>(
                     proxy.free_slots(actions);
                     actions = 0;
                 }
-                let skip = events.is_empty() && messages.is_empty();
+                let holding = runtime::window::is_holding_input();
+                if !events.is_empty() && (holding || !input_hold.is_empty()) {
+                    input_hold.hold_from(
+                        &mut events,
+                        |id| {
+                            window_manager
+                                .get(id)
+                                .map_or(mouse::Cursor::Unavailable, |w| {
+                                    w.state.cursor()
+                                })
+                        },
+                        |event| {
+                            if holding {
+                                runtime::window::observe_held_input(event);
+                            }
+                        },
+                    );
+                }
+                let has_replay = !holding && !input_hold.is_empty();
+                let skip = events.is_empty() && messages.is_empty() && !has_replay;
 
                 if skip && window_manager.is_idle() {
                     window_manager.input_handled();
@@ -2010,6 +2074,9 @@ async fn run_instance<P>(
                 let mut uis_stale = false;
                 let mut resized = false;
                 for (id, window) in window_manager.iter_mut() {
+                    if !holding && input_hold.is_empty() {
+                        input_hold.track_cursor(id, window.state.cursor());
+                    }
                     if skip && !window.resize_enabled {
                         continue;
                     }
@@ -2198,7 +2265,9 @@ async fn run_instance<P>(
                     clock.dispatch_key_presses();
                 }
 
+                let mut exited = false;
                 if !messages.is_empty() || uis_stale {
+                    uis_stale = false;
                     let cached_interfaces: FxHashMap<_, _> =
                         ManuallyDrop::into_inner(user_interfaces)
                             .into_iter()
@@ -2217,9 +2286,9 @@ async fn run_instance<P>(
                     ));
 
                     for action in actions {
-                        let exited = run_action!(action);
-                        if exited {
+                        if run_action!(action) {
                             runtime.track(None.into_iter());
+                            exited = true;
                         }
                     }
 
@@ -2230,6 +2299,255 @@ async fn run_instance<P>(
 
                     for (_id, window) in window_manager.iter_mut() {
                         window.request_frame();
+                    }
+                }
+
+                const MAX_SETTLE_TURNS: usize = 32;
+                if !exited
+                    && !runtime::window::is_holding_input()
+                    && !input_hold.is_empty()
+                {
+                    let mut replayed_any = false;
+                    let mut replay_exited = false;
+                    loop {
+                        let mut settle_turns = 0;
+                        while (!messages.is_empty() || uis_stale)
+                            && settle_turns < MAX_SETTLE_TURNS
+                        {
+                            settle_turns += 1;
+                            uis_stale = false;
+                            let cached_interfaces: FxHashMap<_, _> =
+                                ManuallyDrop::into_inner(user_interfaces)
+                                    .into_iter()
+                                    .map(|(id, ui)| (id, ui.into_cache()))
+                                    .collect();
+
+                            let actions = update(
+                                &mut program,
+                                &mut runtime,
+                                &mut messages,
+                            );
+
+                            user_interfaces = ManuallyDrop::new(
+                                build_user_interfaces_with_deferral(
+                                    &program,
+                                    &mut window_manager,
+                                    cached_interfaces,
+                                    &mut ui_caches,
+                                    &mut clipboard,
+                                ),
+                            );
+
+                            for action in actions {
+                                if run_action!(action) {
+                                    runtime.track(None.into_iter());
+                                    replay_exited = true;
+                                }
+                            }
+
+                            platform_specific_handler.retain_subsurfaces(|id| {
+                                window_manager.get(id).is_some()
+                                    || dnd_surface_id == Some(id)
+                            });
+
+                            if replay_exited
+                                || runtime::window::is_holding_input()
+                            {
+                                break;
+                            }
+                        }
+
+                        if replay_exited
+                            || runtime::window::is_holding_input()
+                        {
+                            break;
+                        }
+                        if !messages.is_empty() || uis_stale {
+                            proxy.raw.wake_up();
+                            break;
+                        }
+
+                        let Some(held) = input_hold.pop_next() else {
+                            break;
+                        };
+                        replayed_any = true;
+
+                        let mut single = vec![(held.window, held.event)];
+                        platform_specific_handler.route_keyboard_grabs(
+                            &mut single,
+                            |id| window_manager.get(id).is_some(),
+                        );
+
+                        for (target_window, event) in single {
+                            if let Some(id) = target_window {
+                                if let Some(window) =
+                                    window_manager.get_mut(id)
+                                {
+                                    clipboard.set_read_window(id);
+                                    if ensure_window_interface(
+                                        id,
+                                        window,
+                                        &program,
+                                        &mut user_interfaces,
+                                        &mut ui_caches,
+                                        &mut clipboard,
+                                    )
+                                    .is_some()
+                                    {
+                                        let (ui_state, statuses) =
+                                            user_interfaces
+                                                .get_mut(&id)
+                                                .expect("Get user interface")
+                                                .update(
+                                                    slice::from_ref(&event),
+                                                    held.cursor,
+                                                    &mut window.renderer,
+                                                    &mut clipboard,
+                                                    &mut messages,
+                                                );
+                                        let status = statuses
+                                            .into_iter()
+                                            .next()
+                                            .unwrap_or(
+                                                core::event::Status::Ignored,
+                                            );
+                                        if let Some(requested_size) = clipboard
+                                            .requested_logical_size
+                                            .lock()
+                                            .unwrap()
+                                            .take()
+                                        {
+                                            let requested_physical_size: PhysicalSize<u32> =
+                                                winit::dpi::PhysicalSize::new(
+                                                    (requested_size.width
+                                                        as f64
+                                                        * window
+                                                            .state
+                                                            .scale_factor())
+                                                    .ceil()
+                                                        as u32,
+                                                    (requested_size.height
+                                                        as f64
+                                                        * window
+                                                            .state
+                                                            .scale_factor())
+                                                    .ceil()
+                                                        as u32,
+                                                );
+                                            let physical_size =
+                                                window.state.physical_size();
+                                            if requested_physical_size.width
+                                                != physical_size.width
+                                                || requested_physical_size
+                                                    .height
+                                                    != physical_size.height
+                                            {
+                                                window.resize_enabled = true;
+                                                let s = winit::dpi::Size::Physical(
+                                                    requested_physical_size,
+                                                );
+                                                _ = window
+                                                    .raw
+                                                    .request_surface_size(s);
+                                                window
+                                                    .raw
+                                                    .set_min_surface_size(Some(
+                                                        s,
+                                                    ));
+                                                window
+                                                    .raw
+                                                    .set_max_surface_size(Some(
+                                                        s,
+                                                    ));
+                                                let _ = window.state.update(
+                                                    &program,
+                                                    window.raw.as_ref(),
+                                                    &WindowEvent::SurfaceResized(
+                                                        requested_physical_size,
+                                                    ),
+                                                );
+                                                window.state.synchronize(
+                                                    &program,
+                                                    id,
+                                                    window.raw.as_ref(),
+                                                );
+                                                window.request_redraw(
+                                                    core::window::RedrawRequest::NextFrame,
+                                                );
+                                            }
+                                        }
+                                        #[cfg(
+                                            feature = "unconditional-rendering"
+                                        )]
+                                        window.request_redraw(
+                                            core::window::RedrawRequest::NextFrame,
+                                        );
+                                        match ui_state {
+                                            user_interface::State::Updated {
+                                                redraw_request: _redraw_request,
+                                                mouse_interaction,
+                                                ..
+                                            } => {
+                                                let mouse_changed = window
+                                                    .mouse_interaction
+                                                    != mouse_interaction;
+                                                window.update_mouse(
+                                                    mouse_interaction,
+                                                );
+                                                if mouse_changed {
+                                                    window.request_redraw(
+                                                        core::window::RedrawRequest::NextFrame,
+                                                    );
+                                                }
+                                                #[cfg(not(
+                                                    feature = "unconditional-rendering"
+                                                ))]
+                                                window.request_redraw(
+                                                    _redraw_request,
+                                                );
+                                            }
+                                            user_interface::State::Outdated => {
+                                                uis_stale = true;
+                                            }
+                                        }
+                                        runtime.broadcast(
+                                            subscription::Event::Interaction {
+                                                window: id,
+                                                event,
+                                                status,
+                                            },
+                                        );
+                                    }
+                                }
+                            } else if !matches!(
+                                event,
+                                core::Event::Keyboard(_)
+                                    | core::Event::Touch(_)
+                                    | core::Event::Mouse(_)
+                            ) {
+                                runtime.broadcast(
+                                    subscription::Event::Interaction {
+                                        window: window::Id::NONE,
+                                        event,
+                                        status: core::event::Status::Ignored,
+                                    },
+                                );
+                            }
+                        }
+                    }
+
+                    if input_hold.is_empty() {
+                        input_hold.retain_windows(|id| {
+                            window_manager.get(id).is_some()
+                        });
+                        for (id, window) in window_manager.iter_mut() {
+                            input_hold.track_cursor(id, window.state.cursor());
+                        }
+                    }
+                    if replayed_any {
+                        for (_id, window) in window_manager.iter_mut() {
+                            window.request_frame();
+                        }
                     }
                 }
 
@@ -2287,6 +2605,33 @@ async fn run_instance<P>(
                             status: core::event::Status::Ignored,
                         });
                     }
+                }
+            }
+            Event::WindowWmState { id, fill } => {
+                if let Some(window) = window_manager.get_mut(id) {
+                    if let Some(corner) =
+                        window.restored_fullscreen.on_fill(fill)
+                        && window
+                            .raw
+                            .current_monitor()
+                            .and_then(|monitor| {
+                                conversion::monitor_bounds(&monitor)
+                            })
+                            .is_some_and(|bounds| bounds.contains(corner))
+                    {
+                        window.raw.set_outer_position(
+                            winit::dpi::LogicalPosition {
+                                x: corner.x,
+                                y: corner.y,
+                            }
+                            .into(),
+                        );
+                    }
+                    runtime.broadcast(subscription::Event::Interaction {
+                        window: id,
+                        event: core::Event::Window(window::Event::StateChanged),
+                        status: core::event::Status::Ignored,
+                    });
                 }
             }
             Event::Dnd(e) => {
@@ -3094,6 +3439,7 @@ where
             }
             window::Action::Move(id, position) => {
                 if let Some(window) = window_manager.get_mut(id) {
+                    window.restored_fullscreen.clear();
                     window.raw.set_outer_position(
                         winit::dpi::LogicalPosition {
                             x: position.x,

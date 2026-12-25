@@ -343,6 +343,23 @@ class Others(unittest.TestCase):
         self.assertEqual(run.failures, [("chat_did_not_start", "agy-2: no")])
 
 
+class Modes(unittest.TestCase):
+    def test_only_an_accepted_prompt_can_be_stuck(self):
+        failures = []
+        run = SimpleNamespace(
+            modes={"chat-1": "plan", "chat-2": "plan", "chat-3": "plan"}, idle={"chat-2"},
+            options=SimpleNamespace(hold=4.0),
+            send_all=lambda kind, work, kill_index: {"chat-1": "t1", "chat-2": "t2"},
+            started_in=lambda tokens, seconds: {"chat-1": "plan"},
+            record_failure=lambda kind, category, message, kill_index=None: failures.append((kind, message)),
+        )
+        self.assertEqual(proof.Proof.verify_modes(run, 1), 1)
+        self.assertEqual(failures, [("prompt_stuck", "chat-2, idle during the switch and changed to plan: "
+                                     "its next prompt wasn't done after 64.0 s"),
+                                    ("mode_unchecked", "chat-3, at work during the switch: "
+                                     "its next prompt wasn't accepted")])
+
+
 class Strikes(unittest.TestCase):
     def test_every_victim_there_is_is_hit_at_every_moment(self):
         rng = random.Random(1)
@@ -370,6 +387,38 @@ class Strikes(unittest.TestCase):
         self.assertEqual(first, second)
 
 
+class SavedText(unittest.TestCase):
+    PRINTED = "".join(f"T1-LINE-{number:06}\r\n" for number in range(1, 269))
+
+    def lost(self, saved, **options):
+        run = proof.Proof.__new__(proof.Proof)
+        run.options = SimpleNamespace(**{"way": "update", "strikes": None, "install": None, **options})
+        run.transcript_metrics = {"term-1": {**proof.torture.check_transcript_repeats(saved, "T1"), "printed": 268}}
+        failures = []
+        run.record_failure = lambda kind, area, detail, **_: failures.append((kind, detail))
+        run.verify_saved_text()
+        return failures
+
+    def test_what_was_not_written_out_is_a_failure(self):
+        lines = self.PRINTED.splitlines(keepends=True)
+        for saved, missing in (
+            (lines, None),
+            (lines[:179] + lines[180:], "line 180"),
+            (lines[:179] + lines[190:], "lines 180 to 190"),
+            (lines[1:], "line 1"),
+            (lines[:179], "lines 180 to 268"),
+            ([], "lines 1 to 268"),
+        ):
+            with self.subTest(missing=missing):
+                self.assertEqual(self.lost("".join(saved)), [] if missing is None else [
+                    ("terminal_text_lost", f"term-1: {missing} of 268 missing from what is saved of it")])
+
+    def test_only_a_killed_service_may_leave_some_out(self):
+        self.assertEqual(len(self.lost("", way="kill", install="release")), 1)
+        self.assertEqual(self.lost("", strikes=1), [])
+        self.assertEqual(self.lost("", way="kill"), [])
+
+
 class Steps(unittest.TestCase):
     def test_the_last_start_that_is_over_names_its_parts(self):
         said = "".join(
@@ -379,6 +428,10 @@ class Steps(unittest.TestCase):
         )
         self.assertEqual(proof.start_steps(said + "2026 INFO cagents_host::host: starting cagentsd\n"),
                          {"answering_ms": 14, "ready_ms": 529, "parts_ms": {"process": 0.2, "Work board": 1.3}})
+        parting = ("2026-12-25T13:24:13Z  INFO cagents_host::host::parting: let go for the daemon that takes this one's "
+                   "place closed_ms=3 took_ms=21 sessions=111 windows=1 without=[] remembered=true\n")
+        self.assertEqual(proof.start_steps(parting + said)["let_go"],
+                         {"closed_ms": 3, "took_ms": 21, "sessions": 111, "windows": 1})
         for half in ("", "starting cagentsd\n", "cagents daemon is ready ready_ms=5\n", said.rstrip()[:-3]):
             self.assertIsNone(proof.start_steps(half.splitlines(keepends=True)[-1] if half else half))
 

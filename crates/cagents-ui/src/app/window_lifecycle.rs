@@ -78,6 +78,8 @@ pub(super) struct ExitState {
     /// Set once the application has committed to exiting. No later close
     /// request may start the exit again.
     pub(super) exit: Option<ApplicationExit>,
+    /// Set once all exit steps completed and the final flush grace was scheduled.
+    pub(super) exit_finishing: bool,
 }
 
 impl ExitState {
@@ -164,9 +166,14 @@ pub(super) struct WindowGeometry {
     position: Option<iced::Point>,
     /// Whether `query_window_filled` has answered for the current size.
     fill_answered: bool,
+    /// Monotonic counter for `query_window_filled` requests (and resizes), so
+    /// an earlier in-flight answer at the same `size_there` cannot overwrite a
+    /// newer query's answer.
+    pub(super) fill_query_generation: u64,
     /// Whether a Wayland window state has arrived for the main window. Those
     /// events then report maximized and fullscreen, so only a backend without
-    /// them, such as X11, needs `query_window_filled` on every resize.
+    /// them, such as X11, needs `query_window_filled` on resizes and state
+    /// changes.
     pub(super) state_observed: bool,
     /// Whether the compositor reports the main window's right edge as tiled,
     /// so the shell offers no resize border there.
@@ -196,6 +203,7 @@ impl Default for WindowGeometry {
             position_filled: false,
             position: None,
             fill_answered: false,
+            fill_query_generation: 0,
             state_observed: false,
             right_edge_tiled: false,
             tiled: false,
@@ -366,11 +374,26 @@ impl WindowGeometry {
         self.right_edge_tiled = right_edge_tiled;
     }
 
+    /// Advances and returns the generation for the next `query_window_filled`
+    /// request, invalidating any earlier in-flight query.
+    pub(super) fn next_fill_query_generation(&mut self) -> u64 {
+        self.fill_query_generation = self.fill_query_generation.wrapping_add(1);
+        self.fill_query_generation
+    }
+
     /// The backend's answer to `query_window_filled`, asked while the window
-    /// had the size `asked_at`. One that a later size or a Wayland state has
-    /// overtaken says nothing any more.
-    pub(super) fn observe_queried_fill(&mut self, fill: WindowFill, asked_at: Option<iced::Size>) {
-        if self.state_observed || self.size_there != asked_at {
+    /// had the size `asked_at` at `generation`. One that a later size, a newer
+    /// query, or a Wayland state has overtaken says nothing any more.
+    pub(super) fn observe_queried_fill(
+        &mut self,
+        fill: WindowFill,
+        asked_at: Option<iced::Size>,
+        generation: u64,
+    ) {
+        if self.state_observed
+            || self.size_there != asked_at
+            || generation != self.fill_query_generation
+        {
             return;
         }
         self.fill_answered = true;
@@ -455,6 +478,7 @@ impl WindowGeometry {
             self.keep_free_size();
         } else {
             self.fill_answered = false;
+            self.fill_query_generation = self.fill_query_generation.wrapping_add(1);
         }
     }
 
@@ -1414,6 +1438,7 @@ impl Cagents {
         let permission_changes_finished = !self.prompt_answering.changes_pending();
         #[cfg(target_os = "macos")]
         macos_window::exit_began();
+        self.window_exit.exit_finishing = false;
         self.window_exit.exit = Some(ApplicationExit {
             closing: close.as_ref().map(|(window, _)| *window),
             servers_reaped: false,
@@ -1457,15 +1482,73 @@ impl Cagents {
             return Task::none();
         };
         advance(exit);
-        if !exit.is_complete() {
+        if !exit.is_complete() || self.window_exit.exit_finishing {
             return Task::none();
         }
+        self.window_exit.exit_finishing = true;
         // The window's closed report and this exit can land in the very
         // event-loop pass that destroyed the window, and iced would then tear
         // down before winit flushed that destruction to the compositor.
-        iced::Task::future(async { tokio::time::sleep(EXIT_FLUSH_GRACE).await })
-            .discard()
-            .chain(iced::exit())
+        cosmic::task::future(async {
+            tokio::time::sleep(EXIT_FLUSH_GRACE).await;
+            Message::FinishApplicationExit
+        })
+    }
+
+    pub(super) fn finish_application_exit(&mut self) -> Task<Message> {
+        if self.window_exit.exit.is_none_or(|exit| !exit.is_complete()) {
+            return Task::none();
+        }
+        #[cfg(target_os = "macos")]
+        if macos_window::finish_exit() {
+            return Task::none();
+        }
+        iced::exit()
+    }
+
+    /// Whether the main window can close right now without asking a question,
+    /// is already closing/exiting, or must ask the person first.
+    #[cfg(any(target_os = "macos", test))]
+    pub(super) fn quit_readiness(&self) -> macos_termination::QuitReadiness {
+        use macos_termination::QuitReadiness;
+
+        if self.window_exit.exit.is_some() {
+            return QuitReadiness::ClosingOrExiting;
+        }
+        if self.window_exit.update_prepared
+            || self.dialogs.dirty_repository_close.is_some()
+            || self.dialogs.transient_work_close.is_some()
+        {
+            return QuitReadiness::NeedsQuestion;
+        }
+        if self.window_exit.window_close_save.is_some() {
+            return QuitReadiness::ClosingOrExiting;
+        }
+        if self.window_close_transient_blocker().is_some()
+            || self.has_unsent_changes_at_close()
+            || self.dirty_window_editors().next().is_some()
+        {
+            return QuitReadiness::NeedsQuestion;
+        }
+        QuitReadiness::CanClose
+    }
+
+    /// Routes a macOS `applicationShouldTerminate:` request through the main
+    /// window's close flow so saving, confirmation, and cleanup match a close.
+    #[cfg(any(target_os = "macos", test))]
+    pub(super) fn handle_macos_quit_request(&mut self) -> Task<Message> {
+        #[cfg(target_os = "macos")]
+        macos_window::quit_dispatched();
+        if self.window_exit.update_prepared {
+            return Task::none();
+        }
+        if let Some(window) = self.core.main_window_id() {
+            return self.dispatch(Message::WindowCloseRequested(window));
+        }
+        if self.window_exit.exit.is_some() {
+            return Task::none();
+        }
+        self.commit_application_exit(None)
     }
 
     /// Closes the main window while the application keeps running, or

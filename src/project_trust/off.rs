@@ -1,13 +1,17 @@
 //! What a chat starts with in a project the person turned off.
 //!
 //! The provider is told to leave out what the project brings, whatever the
-//! person answered it before. What the project forbids is taken along, so
-//! that a chat may never do more with a project off than with it on: a limit
-//! is handed back, and one that can't be is named in the chat, or keeps it
-//! from starting. Nothing handed back takes the place of a stricter choice of
-//! the person's own.
+//! person answered it before. What the project forbids is taken along where
+//! it can be: a limit is handed back, and the chat names what can't be read
+//! or passed on. Nothing handed back takes the place of a stricter choice of
+//! the person's own, and a chat somebody set not to ask isn't made to ask
+//! because of what can't be told.
 
 use super::*;
+use crate::{
+    agent_execution::permission::codex_launch,
+    chat::{clear_claude_mode_options, permission_mode::spec_mode},
+};
 use std::ffi::OsStr;
 
 /// The row of a chat in a project that is off. `settings_unread` says that it
@@ -217,20 +221,58 @@ fn strictness(mode: &str) -> Option<usize> {
     MODES.iter().position(|names| names.contains(&mode))
 }
 
-/// `mode`, or the stricter one that `limits` restrict a chat to, by
-/// [`start_claude_off`], as Claude Code takes it for a running chat.
-pub fn claude_mode_within(limits: &Map<String, Value>, mode: String) -> String {
-    let limit = limits
-        .get("permissions")
-        .and_then(|permissions| permissions["defaultMode"].as_str());
-    match limit {
-        Some(limit) if strictness(limit) < strictness(&mode) => match limit {
-            "default" => "manual".into(),
-            limit => limit.into(),
-        },
-        _ => mode,
+/// Whether `mode` allows more than `other`, as far as cagents knows them.
+fn looser(mode: &str, other: &str) -> bool {
+    strictness(mode)
+        .zip(strictness(other))
+        .is_some_and(|(mode, other)| mode > other)
+}
+
+/// How a Claude Code chat starts without the project's files.
+#[derive(Debug, Default)]
+pub struct ClaudeOff {
+    /// What the chat is restricted to besides its own settings.
+    pub limits: Map<String, Value>,
+    /// The person's own mode, where the project sets one that allows more and
+    /// nobody chose the chat's. The chat goes no further.
+    pub held: Option<String>,
+    /// The project's mode, where the chat is `held`.
+    projects: Option<String>,
+    /// Its row.
+    pub notice: Option<Item>,
+}
+
+impl ClaudeOff {
+    /// `mode`, which the chat had before, or the stricter one it is held to, as
+    /// Claude Code takes it for a running chat. Where the launch `named` a mode,
+    /// a stricter one of the project's doesn't count.
+    pub fn mode_within(&self, named: bool, mode: String) -> String {
+        let projects = self
+            .limits
+            .get("permissions")
+            .and_then(|permissions| permissions["defaultMode"].as_str())
+            .filter(|_| !named);
+        // One that allows more than the project's didn't come from the project.
+        if self
+            .projects
+            .as_deref()
+            .is_some_and(|projects| looser(&mode, projects))
+        {
+            return mode;
+        }
+        match self.held.as_deref().or(projects) {
+            Some("default") if looser(&mode, "default") => "manual".into(),
+            Some(limit) if looser(&mode, limit) => limit.into(),
+            _ => mode,
+        }
     }
 }
+
+/// Said where the project's file allows more than the person's own mode, and
+/// the chat may have been in the project's.
+const HELD_TO_OWN: &str = "The project sets a permission mode that allows more than yours, so this chat doesn’t start in it. Choose a mode in the chat to change it.";
+/// The same where the person's own can't be told.
+const OWN_UNTOLD: &str = "The project sets a permission mode that may allow more than yours, and cagents couldn’t tell what yours is. Check the mode in the chat.";
 
 /// Settings that are only looked into.
 const GROUPS: [&str; 6] = [
@@ -294,11 +336,13 @@ struct File {
 
 /// Starts Claude Code without the project's files: rewrites `arguments`, a
 /// chat's own ones, and says what that chat is restricted to besides its own
-/// settings, and its row. An error is why it can't start: a limit the project
-/// sets couldn't be kept.
+/// settings, and its row. A file of the project's that can't be read adds
+/// nothing, and the row names it. An error is why the chat can't start: a limit
+/// that was read couldn't be handed over.
 ///
 /// `own_mode` is the permission mode the person's own settings start it in, for
-/// a launch that names none.
+/// a launch that names none. `unasked` is that mode where nobody chose the
+/// chat's, also where the launch names the one of the agent that started it.
 ///
 /// Claude Code runs a project's hooks, variables, helpers and MCP servers in a
 /// chat whether or not anyone trusted it, so its files are left out whole. Its
@@ -308,20 +352,24 @@ pub fn start_claude_off(
     recipe: &LaunchRecipe,
     place: &Place,
     own_mode: Option<&str>,
+    unasked: Option<&str>,
     settings_unread: bool,
-) -> Result<(Map<String, Value>, Option<Item>), String> {
+) -> Result<ClaudeOff, String> {
     let options = claude::Options::of(arguments);
     if !["project", "local"]
         .iter()
         .any(|source| options.sources.contains(source))
     {
-        return Ok((Map::new(), None));
+        return Ok(ClaudeOff::default());
     }
     let own_sources = match fresh::claude_option(arguments, "--setting-sources") {
         Some(_) if !options.sources.contains("user") => "",
         _ => "user",
     };
-    let files = files(recipe, place, &options, settings_unread)?;
+    let Files {
+        read: files,
+        unread,
+    } = files(recipe, place, &options);
     let mut project = Value::Null;
     for file in &files {
         merge(&mut project, file.settings.clone());
@@ -345,6 +393,33 @@ pub fn start_claude_off(
         launch.as_ref().unwrap_or(&Value::Null),
         &place.directory,
     );
+    let sets = |settings: &Value| {
+        let mode = settings.pointer(DEFAULT_MODE).and_then(Value::as_str);
+        mode.map(str::to_owned)
+    };
+    let inherited = if arguments
+        .iter()
+        .any(|argument| argument == "--dangerously-skip-permissions")
+    {
+        Some("bypassPermissions")
+    } else {
+        fresh::claude_option(arguments, "--permission-mode")
+    };
+    let projects = sets(&project).filter(|projects| {
+        // A launch that allows more than the project didn't get that from it.
+        !inherited.is_some_and(|mode| looser(mode, projects))
+    });
+    let held = unasked
+        .filter(|_| launch.as_ref().and_then(sets).is_none())
+        .filter(|own| projects.as_deref().is_some_and(|mode| looser(mode, own)));
+    if let Some(own) = held
+        && inherited.is_some_and(|mode| looser(mode, own))
+    {
+        clear_claude_mode_options(arguments);
+        arguments.extend(["--permission-mode", own].map(str::to_owned));
+    }
+    let held = held.map(str::to_owned);
+    let projects = projects.filter(|_| held.is_some());
     // A project that sets a mode kept the person's own from being named with
     // the launch. Their settings in the account's folder may be out of date.
     if let Some(mode) = own_mode
@@ -384,12 +459,36 @@ pub fn start_claude_off(
         arguments.extend(["--settings".into(), settings]);
     }
     let own_servers = has_own_servers(recipe, place);
-    if files.is_empty() && matches!(own_servers, Ok(false)) && !brings_anything(recipe, place) {
-        return Ok((object(handed), None));
+    if files.is_empty()
+        && unread.is_empty()
+        && matches!(own_servers, Ok(false))
+        && !brings_anything(recipe, place)
+    {
+        return Ok(ClaudeOff {
+            limits: object(handed),
+            held,
+            projects,
+            notice: None,
+        });
     }
     let mut sentences = vec![
-        "This chat started without the project’s hooks, variables, MCP servers, allow rules, extra folders and CLAUDE.md. Its deny and ask rules still apply. Hooks that block commands don’t run, and your “always allow” answers for this project are off.".to_owned(),
+        "This chat started without the project’s hooks, variables, MCP servers, allow rules, extra folders and CLAUDE.md.".to_owned(),
     ];
+    if !unread.is_empty() {
+        let unread: Vec<_> = unread.iter().map(|path| shown(path)).collect();
+        sentences.push(format!(
+            "cagents couldn’t read {}, so the deny and ask rules, permission mode and sandbox set there don’t hold in this chat.",
+            enumerated(&unread)
+        ));
+    }
+    if unread.is_empty() {
+        sentences.push("Its deny and ask rules still apply.".into());
+    } else if !files.is_empty() {
+        sentences.push("Those in the project’s other settings files still apply.".into());
+    }
+    sentences.push(
+        "Hooks that block commands don’t run, and your “always allow” answers for this project are off.".into(),
+    );
     match own_servers {
         Ok(true) => {
             sentences.push("MCP servers you added for this project only are off too.".into());
@@ -400,11 +499,14 @@ pub fn start_claude_off(
             shown(&record)
         )),
     }
+    sentences.extend(held.is_some().then(|| HELD_TO_OWN.to_owned()));
     sentences.extend(not_passed_on(&left));
-    Ok((
-        object(handed),
-        Some(off(Some(place), settings_unread, sentences)),
-    ))
+    Ok(ClaudeOff {
+        limits: object(handed),
+        held,
+        projects,
+        notice: Some(off(Some(place), settings_unread, sentences)),
+    })
 }
 
 /// Keeps the MCP servers of the folders around `place` that the person turned
@@ -464,16 +566,20 @@ pub fn without_servers_around(
     Ok(())
 }
 
+/// The settings files of a project.
+#[derive(Default)]
+struct Files {
+    read: Vec<File>,
+    /// Those that couldn't be read, or not as Claude Code takes them. Nothing
+    /// in them counts.
+    unread: Vec<PathBuf>,
+}
+
 /// The project's settings files, each after those it comes before. Claude Code
 /// keeps the person's answers for a project at the main checkout as well as
 /// where a chat starts. What the folders between and around them forbid counts
 /// too, in case it reads those, and never comes before the others.
-fn files(
-    recipe: &LaunchRecipe,
-    place: &Place,
-    options: &claude::Options<'_>,
-    settings_unread: bool,
-) -> Result<Vec<File>, String> {
+fn files(recipe: &LaunchRecipe, place: &Place, options: &claude::Options<'_>) -> Files {
     let sources = [
         ("project", "settings.json"),
         ("local", "settings.local.json"),
@@ -502,37 +608,27 @@ fn files(
     }
     // A project in the folder the person's own settings are in has those.
     let own = claude::own_settings(recipe).and_then(|path| fs::canonicalize(path).ok());
-    let mut files = Vec::new();
+    let mut files = Files::default();
     for (folder, path) in paths {
         if own.is_some() && fs::canonicalize(&path).ok() == own {
             continue;
         }
-        let refused = || {
-            refusal(
-                settings_unread,
-                &format!(
-                    "cagents couldn’t read {}, which may forbid things",
-                    shown(&path)
-                ),
-                "Correct the file",
-            )
+        let settings = match look(&path, MAX_FILE_BYTES) {
+            Ok(None) => continue,
+            Ok(Some(text)) if text.trim().is_empty() => continue,
+            Ok(Some(text)) => serde_json::from_str::<Value>(&text).ok().filter(readable),
+            Err(_) => None,
         };
-        let Some(text) = look(&path, MAX_FILE_BYTES).map_err(|_| refused())? else {
+        let Some(mut settings) = settings else {
+            files.unread.push(path);
             continue;
         };
-        if text.trim().is_empty() {
-            continue;
-        }
-        let mut settings: Value = serde_json::from_str(&text).map_err(|_| refused())?;
-        if !readable(&settings) {
-            return Err(refused());
-        }
         if folder != place.directory {
             anchor(&mut settings, folder);
         }
-        files.push(File { path, settings });
+        files.read.push(File { path, settings });
     }
-    Ok(files)
+    files
 }
 
 /// Whether `folder` is the person's home around a project that is off with it.
@@ -915,19 +1011,66 @@ fn brings_anything(recipe: &LaunchRecipe, place: &Place) -> bool {
         })
 }
 
+/// Which of the modes that a Codex launch names somebody asked for. An agent
+/// started without one is launched with the mode of the agent that started it,
+/// which the project can have set while it was on. Claude Code has one mode,
+/// which nobody asked for only where this is `Neither`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Asked {
+    Both,
+    Approval,
+    Neither,
+}
+
+impl Asked {
+    /// For a launch whose agent was started with `mode`, if with any.
+    pub fn with(mode: Option<&str>) -> Self {
+        match mode.map(codex_launch) {
+            Some((_, Some(_))) => Self::Both,
+            Some((_, None)) => Self::Approval,
+            None => Self::Neither,
+        }
+    }
+
+    fn takes_in(self, choice: &codex::Choice) -> bool {
+        match self {
+            Self::Both => true,
+            Self::Approval => choice.key == codex::APPROVAL.key,
+            Self::Neither => false,
+        }
+    }
+}
+
 /// Settles a Codex thread of `recipe` in a project that is off, and its row.
+/// `asked` says which modes its launch names because somebody asked for them.
+/// Those stand where what the project forbids can't be told, and so does the
+/// mode `picked` for the conversation since, in place of what the launch names.
 pub fn start_codex_off(
     recipe: &LaunchRecipe,
     place: &Place,
+    asked: Asked,
     settings_unread: bool,
+    picked: Option<&str>,
 ) -> (CodexTrust, Item) {
-    codex_off(recipe, place, settings_unread, Path::new(codex::SYSTEM))
+    let system = Path::new(codex::SYSTEM);
+    codex_off(recipe, place, asked, settings_unread, picked, system)
+}
+
+/// `mode`, a chat's, by the names of its settings in `thread/start`.
+fn codex_modes(mode: &str) -> Option<BTreeMap<&'static str, &'static str>> {
+    let (approval, sandbox) = codex_launch(spec_mode(Provider::Codex, mode));
+    [(&codex::APPROVAL, approval), (&codex::SANDBOX, sandbox?)]
+        .into_iter()
+        .map(|(choice, mode)| Some((choice.setting, choice.mode(choice.rank(mode)?))))
+        .collect()
 }
 
 fn codex_off(
     recipe: &LaunchRecipe,
     place: &Place,
+    asked: Asked,
     settings_unread: bool,
+    picked: Option<&str>,
     system: &Path,
 ) -> (CodexTrust, Item) {
     let mut unread = BTreeSet::new();
@@ -953,14 +1096,41 @@ fn codex_off(
     };
     // What the chat isn't sure to be held to.
     let mut loose = BTreeSet::new();
-    match codex::Own::read(recipe, system) {
+    // Whether the project's modes allow more than the person's own, and whether
+    // that can't be told.
+    let (mut held, mut untold) = (false, false);
+    let picked = picked.and_then(codex_modes).unwrap_or_default();
+    let mut launched = codex::launched(&recipe.arguments);
+    launched.extend(picked.clone());
+    let asked = if picked.is_empty() {
+        asked
+    } else {
+        Asked::Both
+    };
+    // The rank of a mode that somebody asked for with the launch, where it isn't
+    // the strictest. A resumed thread can have a looser one from the project.
+    let chosen = |choice: &codex::Choice| {
+        let mode = launched.get(choice.setting);
+        mode.filter(|_| asked.takes_in(choice))
+            .and_then(|mode| choice.rank(mode))
+            .filter(|rank| *rank > 0)
+    };
+    let own = codex::Own::read(recipe, system);
+    let mut saved = saved_sandbox(&project, own.as_ref().ok(), &launched, recipe);
+    if let Ok(own) = &own {
+        let known = [&codex::SANDBOX, &codex::APPROVAL]
+            .into_iter()
+            .filter_map(|choice| own.known(choice, chosen(choice)));
+        saved.known.extend(known);
+    }
+    match own {
         Ok(own) => {
             trust.modes = own.defaults();
             (trust.settings, trust.left) = codex_limits(&project, &own);
-            let launched = codex::launched(&recipe.arguments);
             for choice in [&codex::SANDBOX, &codex::APPROVAL] {
                 // A limit that can't be told, or that Codex takes from the
-                // project's own files only, is held to by the strictest mode.
+                // project's own files only, is held to by the strictest mode,
+                // unless somebody chose another for this chat.
                 let mut unknown = !unread.is_empty();
                 if choice.key == codex::SANDBOX.key {
                     for key in ["default_permissions", "permissions"] {
@@ -972,18 +1142,50 @@ fn codex_off(
                 } else {
                     unknown |= rules;
                 }
+                if unknown && let Some(rank) = chosen(choice) {
+                    trust.limits.extend(choice.limit(rank));
+                    loose.insert(choice.setting);
+                    continue;
+                }
                 let mode = if unknown {
                     own.strictest(choice, &launched).map(|mode| {
                         trust.resumed.insert(choice.setting, mode);
                         Some(mode)
                     })
-                } else if launched.contains_key(choice.setting) {
-                    // The launch's comes before a project's either way.
-                    Ok(None)
                 } else {
-                    choice
-                        .asked(&project)
-                        .map_or(Ok(None), |asked| own.stricter(choice, asked, &launched))
+                    let wanted = choice.asked(&project);
+                    let named = launched.contains_key(choice.setting);
+                    // The launch's comes before a project's either way.
+                    let stricter = wanted
+                        .filter(|_| !named)
+                        .map_or(Ok(None), |wanted| own.stricter(choice, wanted, &launched));
+                    // A launch that allows more than the project didn't get
+                    // that from it.
+                    let beyond = launched
+                        .get(choice.setting)
+                        .and_then(|mode| choice.rank(mode))
+                        .zip(wanted)
+                        .is_some_and(|(mode, wanted)| mode > wanted);
+                    let unasked = wanted.filter(|_| !beyond && !(named && asked.takes_in(choice)));
+                    match (stricter, unasked) {
+                        // The chat can have got its mode from the project while
+                        // that was on, or from an agent that did.
+                        (Ok(None), Some(wanted)) => match own.looser(choice, wanted) {
+                            Ok(Some(mode)) => {
+                                held = true;
+                                if mode == choice.modes[0] {
+                                    trust.resumed.insert(choice.setting, mode);
+                                }
+                                Ok(Some(mode))
+                            }
+                            Ok(None) => Ok(None),
+                            Err(codex::Left) => {
+                                untold = true;
+                                Ok(None)
+                            }
+                        },
+                        (stricter, _) => stricter,
+                    }
                 };
                 match mode {
                     Ok(Some(mode)) => {
@@ -995,22 +1197,50 @@ fn codex_off(
                             trust.left.insert(choice.key.into());
                         }
                     }
-                    Ok(None) => {}
+                    // It can ask for one that cagents doesn't know.
+                    Ok(None) => {
+                        let named = project.get(choice.key);
+                        let known = |mode: &toml::Value| choice.rank(mode.as_str()?);
+                        if named.is_some_and(|mode| known(mode).is_none()) {
+                            trust.left.insert(choice.key.into());
+                        }
+                    }
                 }
             }
         }
         Err(Unread(path)) => {
             unread.insert(path);
             for choice in [&codex::SANDBOX, &codex::APPROVAL] {
-                trust.limits.insert(choice.setting, choice.modes[0]);
-                trust.resumed.insert(choice.setting, choice.modes[0]);
+                if let Some(rank) = chosen(choice) {
+                    trust.limits.extend(choice.limit(rank));
+                    loose.insert(choice.setting);
+                } else {
+                    trust.limits.insert(choice.setting, choice.modes[0]);
+                    trust.resumed.insert(choice.setting, choice.modes[0]);
+                }
             }
         }
     }
+    trust.saved = Some(SavedSandbox {
+        mode: saved
+            .mode
+            .filter(|_| !trust.limits.contains_key(codex::SANDBOX.setting)),
+        ..saved
+    });
     // Nothing is stricter than only reading, whatever the thread has now.
     let sandbox = codex::SANDBOX.setting;
     if trust.limits.get(sandbox) == Some(&codex::SANDBOX.modes[0]) {
         trust.resumed.insert(sandbox, codex::SANDBOX.modes[0]);
+    }
+    // It may have what was picked and no more. That isn't sent with a resume: the
+    // thread can have been made stricter elsewhere since, and stays so.
+    for choice in [&codex::SANDBOX, &codex::APPROVAL] {
+        let rank = picked
+            .get(choice.setting)
+            .and_then(|mode| choice.rank(mode));
+        trust
+            .limits
+            .extend(rank.and_then(|rank| choice.limit(rank)));
     }
     let mut sentences = vec![
         "This chat started without the project’s settings, MCP servers and AGENTS.md. Its skills may still be offered.".to_owned(),
@@ -1018,10 +1248,12 @@ fn codex_off(
     if !unread.is_empty() {
         let files: Vec<_> = unread.iter().map(|path| shown(path)).collect();
         let files = enumerated(&files);
-        sentences.push(if loose.is_empty() {
-            format!("cagents couldn’t read {files}, so this chat can only read files, and asks before most commands.")
-        } else {
-            format!("cagents couldn’t read {files}, so it can’t tell what else the project forbids.")
+        let free = |choice: &codex::Choice| loose.contains(choice.setting);
+        sentences.push(match (free(&codex::SANDBOX), free(&codex::APPROVAL)) {
+            (false, false) => format!("cagents couldn’t read {files}, so this chat can only read files, and asks before most commands."),
+            (true, false) => format!("cagents couldn’t read {files}, so this chat asks before most commands. What else the project forbids there doesn’t hold."),
+            (false, true) => format!("cagents couldn’t read {files}, so this chat can only read files. What else the project forbids there doesn’t hold."),
+            (true, true) => format!("cagents couldn’t read {files}, so what the project forbids there doesn’t hold in this chat."),
         });
     }
     if rules {
@@ -1032,8 +1264,96 @@ fn codex_off(
             "The project’s command rules are off too, so what they forbid doesn’t hold in this chat.".into()
         });
     }
+    if untold {
+        sentences.push(OWN_UNTOLD.into());
+    } else if held {
+        sentences.push(HELD_TO_OWN.into());
+    }
     sentences.extend(trust.left());
     (trust, off(Some(place), settings_unread, sentences))
+}
+
+/// What a resumed thread of `recipe` is held to of the sandbox it was saved
+/// with. The person's `own` is `None` where it can't be read.
+fn saved_sandbox(
+    project: &toml::Table,
+    own: Option<&codex::Own>,
+    launched: &codex::Launched,
+    recipe: &LaunchRecipe,
+) -> SavedSandbox {
+    const TABLE: &str = "sandbox_workspace_write";
+    let asked = |name: &str| project.get(TABLE)?.get(name)?.as_bool();
+    let mine = |name: &str| own?.value(&[TABLE, name])?.as_bool();
+    // An option of the launch comes before the person's configuration. What
+    // `profile` names holds a mode at most, never this table, and a thread that
+    // goes by a permission profile says so as it is resumed.
+    let named = recipe.arguments.iter().rev().find_map(|argument| {
+        let option = argument.strip_prefix("--config=").unwrap_or(argument);
+        let option = option.parse::<toml::Table>().ok()?;
+        option.get(TABLE)?.get("network_access")?.as_bool()
+    });
+    let mut workspace = BTreeMap::new();
+    if asked("network_access") == Some(false)
+        || named.or_else(|| mine("network_access")) != Some(true)
+    {
+        workspace.insert("networkAccess", false);
+    }
+    for (name, setting) in [
+        ("exclude_tmpdir_env_var", "excludeTmpdirEnvVar"),
+        ("exclude_slash_tmp", "excludeSlashTmp"),
+    ] {
+        if asked(name) == Some(true) || mine(name) == Some(true) {
+            workspace.insert(setting, true);
+        }
+    }
+    let sandbox = &codex::SANDBOX;
+    let mode = launched
+        .get(sandbox.setting)
+        .and_then(|mode| sandbox.rank(mode))
+        .filter(|named| {
+            match own.map(|own| own.rank(sandbox, &codex::Launched::new())) {
+                // In a project it trusted before, Codex lets a chat write.
+                Some(Ok(own)) => own.unwrap_or(1) > *named,
+                Some(Err(codex::Left)) | None => true,
+            }
+        })
+        .map(|named| sandbox.modes[named]);
+    SavedSandbox {
+        mode,
+        known: BTreeMap::new(),
+        workspace,
+        profiles: own.map(codex::Own::profiles).unwrap_or_default(),
+        folders: own_folders(own, recipe),
+    }
+}
+
+/// The folders that the person's `own` configuration and the launch let a chat
+/// write to.
+fn own_folders(own: Option<&codex::Own>, recipe: &LaunchRecipe) -> BTreeSet<PathBuf> {
+    let configured = own
+        .and_then(|own| own.value(&["sandbox_workspace_write", "writable_roots"]))
+        .and_then(toml::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(toml::Value::as_str)
+        .filter_map(|folder| match folder.strip_prefix("~/") {
+            Some(below) => Some(directory_from(recipe, "HOME")?.join(below)),
+            None => Some(codex::home(recipe)?.join(folder)),
+        });
+    let mut arguments = recipe.arguments.iter();
+    let mut launched = Vec::new();
+    while let Some(argument) = arguments.next() {
+        let folder = match argument.strip_prefix("--add-dir") {
+            Some("") => arguments.next().map(String::as_str),
+            Some(inline) => inline.strip_prefix('='),
+            None => None,
+        };
+        launched.extend(folder.map(|folder| recipe.working_directory.join(folder)));
+    }
+    configured
+        .chain(launched)
+        .map(|folder| fs::canonicalize(&folder).unwrap_or(folder))
+        .collect()
 }
 
 /// Adds the configuration of a closer folder as Codex does.

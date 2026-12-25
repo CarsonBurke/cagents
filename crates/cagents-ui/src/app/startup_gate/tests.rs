@@ -1813,6 +1813,38 @@ fn notices_tell_apart_panes_titled_alike_as_their_tabs_do() {
     );
 }
 
+/// A saved terminal that fails to reconnect during startup produces one notice
+/// in Application notices: the startup report replaces its per-pane start error
+/// rather than leaving both with the same reason.
+#[test]
+fn one_failed_startup_pane_leaves_one_notice() {
+    let (mut app, cards) = waiting(1);
+    let card = cards[0];
+    let per_pane = app
+        .fail_runtime_notice(
+            Raised::Background,
+            card,
+            "terminal_daemon_restarted: daemon restarted".into(),
+            PaneFailure::Open,
+        )
+        .with_key(NoticeKey::TerminalStart(card));
+    app.report_notice(per_pane);
+    assert!(app.notice_stands(NoticeKey::TerminalStart(card)));
+
+    let Err(outcome) = app.inspect_startup_panes() else {
+        panic!("failed pane should produce a startup report");
+    };
+    drop(app.finish_startup_with_notice(outcome));
+    if let Some(status) = app.status.take() {
+        app.report_notice(status);
+    }
+
+    assert!(!app.notice_stands(NoticeKey::TerminalStart(card)));
+    assert!(app.notice_stands(NoticeKey::StartupPaneRecovery));
+    assert_eq!(app.notices.entries.len(), 1, "{:?}", app.notices.entries);
+    assert!(app.startup_pane_notice_covers(card));
+}
+
 #[test]
 fn an_inspection_that_sees_panes_settle_leaves_the_save_to_the_running_check() {
     let (mut app, cards) = waiting(3);

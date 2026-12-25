@@ -21,8 +21,11 @@ mod editors;
 mod looks;
 mod open;
 mod places;
+mod terminals;
 mod typed;
 mod window;
+
+pub(super) use terminals::KeptTerminalFind;
 
 /// Every facet this version keeps up to date. A facet that isn't listed is
 /// marked as missed when this version opens the window.
@@ -41,6 +44,8 @@ const FACETS: &[&str] = &[
     places::PLACES,
     looks::PLACES,
     looks::LOOK,
+    looks::ROWS,
+    terminals::LOOK,
     open::CLONE,
     open::FILES,
     open::WORKTREE,
@@ -54,6 +59,8 @@ const FACETS: &[&str] = &[
 
 /// Those of them that hold what a person typed and hasn't sent.
 const UNSENT: &[&str] = &[chats::DRAFT, chats::KEPT, typed::UNSENT];
+/// Those of them that hold what the window saves separately as its view.
+const VIEW_FACETS: &[&str] = &[window::VIEW, window::STRIP];
 
 /// How much of a text that gave way is kept.
 const ASIDE_BYTES: usize = 1 << 20;
@@ -80,6 +87,9 @@ pub(super) struct State {
     /// What each snapshot says instead where the file could be read and nothing
     /// more.
     later: Option<u64>,
+    /// What a save of the window's view says instead where the file could be
+    /// read and nothing more.
+    view_later: Option<u64>,
     /// What the process before this one left, until its owner takes it.
     found: CarriedState,
     /// Which change put something [aside](Aside) last, or one that never comes
@@ -94,6 +104,7 @@ pub(super) struct State {
     /// Where the editors were when that was last handed over.
     editor_places: HashMap<CardId, crate::model::RepositoryNavigation>,
     looks: looks::Looks,
+    terminals: terminals::Terminals,
     /// What [`Cagents::window_view_stamp`] was when the window's view was last
     /// handed over.
     view: Option<u64>,
@@ -107,12 +118,13 @@ pub(super) struct State {
 impl State {
     /// Opens what the window that saves `workspace` in `store` carries.
     pub(super) fn open(store: &StateStore, workspace: crate::model::WorkspaceId) -> Self {
-        let (opened, found) = Carried::open(store, workspace, FACETS);
+        let (opened, found) = Carried::open_with_view_facets(store, workspace, FACETS, VIEW_FACETS);
         if let Err(error) = &opened {
             tracing::error!(%error, "this window can't keep its latest changes apart");
         }
         Self {
             later: found.later().filter(|_| opened.is_err()),
+            view_later: found.view_later().filter(|_| opened.is_err()),
             store: opened.ok().map(Rc::new),
             found,
             attachments: attachments::Attachments::beside(store),
@@ -181,6 +193,15 @@ impl State {
         }
     }
 
+    /// Which change a save of the window's view made now has, or `None` when
+    /// this window carries nothing.
+    pub(super) fn view_changes(&self) -> Option<u64> {
+        match &self.store {
+            Some(store) => Some(store.changes()),
+            None => self.view_later,
+        }
+    }
+
     /// What a task waits with for what was handed over by then to be on disk.
     /// A task that an update returns starts after its
     /// [`Cagents::carry_changes`].
@@ -200,11 +221,14 @@ impl Cagents {
     pub(super) fn restore_carried(&mut self) {
         self.carried.restore_places();
         self.restore_looks();
+        self.restore_terminals();
     }
 
     /// Goes on with what waited for what this update brought: chats that are
-    /// shown now, the accounts and projects, or the daemon.
+    /// shown now, terminals whose grid has arrived, the accounts and projects,
+    /// or the daemon.
     pub(super) fn take_up_carried(&mut self) -> Option<Task<Message>> {
+        self.take_up_terminals();
         let tasks: Vec<_> = [
             self.take_up_looks(),
             self.relist_resume(),
@@ -229,6 +253,7 @@ impl Cagents {
         self.carry_editor_places();
         self.carry_view();
         self.carry_looks();
+        self.carry_terminals();
         self.carry_open();
         store.release();
     }

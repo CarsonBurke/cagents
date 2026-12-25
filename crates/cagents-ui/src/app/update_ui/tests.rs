@@ -2411,6 +2411,90 @@ fn the_service_offers_one_button_and_a_press_shows_at_once() {
     assert!(said(&app).is_empty());
 }
 
+/// A release as this window's own check finds it.
+fn found(version: &str) -> UpdateState {
+    let digest = [0u8; 32];
+    let asset = |name| serde_json::json!({"name": name, "size": 1, "sha256": digest});
+    let release = serde_json::from_value(serde_json::json!({
+        "version": version,
+        "url": "https://example.invalid/release",
+        "metadata": digest,
+        "archive": asset("cagents.tar.zst"),
+        "checksums": asset("SHA256SUMS"),
+        "installer": asset("install.sh"),
+    }))
+    .unwrap();
+    UpdateState::Available { release }
+}
+
+#[test]
+fn a_window_leaves_the_offer_to_a_service_that_gets_versions_itself() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    app.settings.check_for_updates = true;
+    app.update_ui.service_gets_versions = true;
+    app.update_ui.result = Some(found("0.2.21"));
+    assert!(app.has_update_control(), "an older service has none to say");
+    assert!(app.checks_by_itself());
+
+    // It is still fetching, or the version didn't work here.
+    for here in [
+        serde_json::json!({"running": "0.2.20", "preparing": "0.2.21"}),
+        serde_json::json!({
+            "running": "0.2.20",
+            "went_back": {"version": "0.2.21", "reason": ""},
+        }),
+        serde_json::json!({"running": "0.2.20"}),
+    ] {
+        stands(&mut app, serde_json::json!({ "here": here }));
+        assert!(!app.has_update_control(), "{here}");
+        assert!(app.update_control().is_none(), "{here}");
+        let about = app.summarize_updates(false).face.expect("About says it");
+        assert_eq!((about.offer, about.check), (None, None), "{here}");
+    }
+    assert!(!app.checks_by_itself());
+    assert!(!app.about_check_due());
+
+    // What still offers the found one gets it from the service.
+    drop(app.update_update_ui(Action::Apply));
+    assert!(!app.update_ui.applying);
+    let about = app.summarize_updates(false).face.unwrap();
+    assert_eq!(about.stands, "Updating to 0.2.21");
+}
+
+#[test]
+fn a_person_looks_for_a_version_where_nothing_else_does() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    app.settings.check_for_updates = false;
+    app.update_ui.service_gets_versions = true;
+    let status = serde_json::json!({"here": {"running": "0.2.21", "back": "0.2.20"}});
+    stands(&mut app, status);
+    let about = app.summarize_updates(false).face.unwrap();
+    assert_eq!(about.stands, "Not checked yet");
+    assert_eq!(about.check, Some("Check for updates"));
+    assert_eq!(about.back.as_deref(), Some("0.2.20"));
+
+    drop(app.update_update_ui(Action::Checked(Ok(found("0.2.22")))));
+    let about = app.summarize_updates(false).face.unwrap();
+    assert_eq!(about.stands, "cagents 0.2.22 is available");
+    assert_eq!(about.offer.as_deref(), Some("0.2.22"));
+    assert_eq!(about.check, None);
+    assert!(about.notes.is_some());
+
+    drop(app.update_update_ui(Action::UpdateTo("0.2.22".into())));
+    let about = app.summarize_updates(false).face.unwrap();
+    assert_eq!(about.stands, "Updating to 0.2.22");
+    assert_eq!((about.offer, about.check), (None, None));
+
+    let status = serde_json::json!({"here": {"running": "0.2.22", "back": "0.2.21"}});
+    stands(&mut app, status);
+    let about = app.summarize_updates(false).face.unwrap();
+    assert_eq!(about.stands, "Up to date");
+    assert_eq!(
+        (about.offer, about.check),
+        (None, Some("Check for updates"))
+    );
+}
+
 #[test]
 fn about_goes_back_to_the_version_before() {
     let mut app = crate::app::tests::context_inspector_test_app(false);

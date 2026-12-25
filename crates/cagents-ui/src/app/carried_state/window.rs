@@ -120,6 +120,22 @@ impl State {
 
 impl Cagents {
     pub(super) fn carry_view(&mut self) {
+        self.carry_view_inner(None);
+    }
+
+    /// Hands over `view` (captured without its strip scroll) and the strip
+    /// scroll before a save of the window's view marks itself with the
+    /// resulting change count.
+    pub(in crate::app) fn carry_view_snapshot(&mut self, view: &WindowView) {
+        let Some(store) = self.carried.store.clone() else {
+            return;
+        };
+        store.hold();
+        self.carry_view_inner(Some(view));
+        store.release();
+    }
+
+    fn carry_view_inner(&mut self, captured: Option<&WindowView>) {
         let strip = Strip {
             offset: Some(self.workspace.camera().offset()),
             slots: self.slots_ui.installed,
@@ -132,9 +148,16 @@ impl Cagents {
         if same && cfg!(not(test)) {
             return;
         }
-        let view = self.capture_view_but_strip();
+        let owned;
+        let view = match captured {
+            Some(view) => view,
+            None => {
+                owned = self.capture_view_but_strip();
+                &owned
+            }
+        };
         let carry = Carry {
-            view: Whole(&view),
+            view: Whole(view),
             place: self.shown_place(),
         };
         // Whatever a view gains has to move the stamp as well.
@@ -307,5 +330,111 @@ pub(super) mod tests {
         let again = serde_json::to_value(Whole(&view)).unwrap();
         assert_eq!(again["context_sections"]["work"], false);
         assert!(WindowView::read(again).is_ok());
+    }
+
+    #[test]
+    fn a_view_saved_by_an_older_version_alone_wins_over_what_was_carried() {
+        let directory = tempfile::tempdir().unwrap();
+        let database = directory.path().join("sessions.sqlite3");
+        let (session, _) = SessionRuntime::open(&database, BootId::new("test")).unwrap();
+        let store = session.operation_store();
+        let (mut app, channel) = alt_tab_test_app();
+        settle(&mut app);
+        app.carried = State::open(&store, app.durable.id);
+        app.carried.mark(&mut app.durable);
+        let saved_workspace = app.durable.as_ref().clone();
+        store
+            .save_workspace(
+                &saved_workspace,
+                cagents_window_store::SnapshotBase {
+                    workspace: 0,
+                    cards: &BTreeMap::new(),
+                },
+            )
+            .unwrap();
+        app.session = Some(session);
+        app.capture_window_view_save().unwrap().write().unwrap();
+        let _session = app.session.take();
+
+        // Change the view and move to a channel without saving either to
+        // sessions.sqlite3.
+        drop(app.navigate_to_channel(channel));
+        app.settings.sidebar_width = 301.0;
+        app.settings_ui.search = "carried".into();
+        let mut carried_next = killed(&mut app, &store);
+        let mut restored_workspace = saved_workspace.clone();
+        let carried_view = carried_next.take_view(&mut restored_workspace).unwrap();
+        assert_eq!(carried_view.sidebar_width.to_bits(), 301.0_f32.to_bits());
+        assert_eq!(carried_view.settings_search, "carried");
+        assert_eq!(restored_workspace.active_channel, Some(channel));
+        drop(carried_next);
+
+        // A version from before #10958 saves only window_view_v1, leaving the
+        // workspace generation, its carried mark, and carried.sqlite3 alone.
+        let mut older_view: serde_json::Value =
+            serde_json::from_str(&store.load_window_view().unwrap().unwrap()).unwrap();
+        older_view["sidebar_width"] = serde_json::json!(275.0);
+        older_view["settings_search"] = serde_json::json!("older");
+        store.save_window_view(&older_view.to_string()).unwrap();
+
+        // Even if the next process dies before carrying anything new, the
+        // stored view keeps winning and the carried place is left alone.
+        for _ in 0..2 {
+            let mut next = State::open(&store, saved_workspace.id);
+            let mut workspace = saved_workspace.clone();
+            assert!(next.take_view(&mut workspace).is_none());
+            assert_eq!(workspace, saved_workspace);
+        }
+
+        let stored_view = WindowView::read(
+            serde_json::from_str(&store.load_window_view().unwrap().unwrap()).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(stored_view.sidebar_width.to_bits(), 275.0_f32.to_bits());
+        assert_eq!(stored_view.settings_search, "older");
+
+        // Later edits on top of the stored view carry normally again.
+        app.carried = State::open(&store, saved_workspace.id);
+        app.settings.sidebar_width = 333.0;
+        app.settings_ui.search = "newest".into();
+        let mut next = killed(&mut app, &store);
+        let mut workspace = saved_workspace;
+        let view = next.take_view(&mut workspace).unwrap();
+        assert_eq!(view.sidebar_width.to_bits(), 333.0_f32.to_bits());
+        assert_eq!(view.settings_search, "newest");
+    }
+
+    #[test]
+    fn a_carried_view_written_without_newer_fields_still_reads() {
+        let (_directory, store) = store();
+        let (app, channel) = alt_tab_test_app();
+        let mut workspace = app.durable.as_ref().clone();
+        let in_channel = workspace.channels[0].cards[0];
+        let carried =
+            Carried::open_with_view_facets(&store, workspace.id, &[VIEW, STRIP], &[VIEW, STRIP])
+                .0
+                .unwrap();
+        let view = serde_json::to_value(Whole(&app.capture_window_view())).unwrap();
+        carried.keep(
+            CarriedKey::Window,
+            VIEW,
+            &serde_json::json!({
+                "view": view,
+                "place": {
+                    "channel": channel,
+                    "focused": in_channel,
+                },
+            }),
+        );
+        drop(carried);
+
+        let mut next = State::open(&store, workspace.id);
+        let restored = next.take_view(&mut workspace).unwrap();
+        assert_eq!(
+            restored.sidebar_width.to_bits(),
+            app.settings.sidebar_width.to_bits()
+        );
+        assert_eq!(workspace.active_channel, Some(channel));
+        assert_eq!(workspace.focused, Some(in_channel));
     }
 }

@@ -187,7 +187,10 @@ fn session_ceiling(
                 Some((handle, launched_sandbox)) => (Some(handle), launched_sandbox),
                 None => (None, None),
             };
-            let mode = handle.as_ref().and_then(|handle| handle.permission_mode());
+            let mode = handle
+                .as_ref()
+                .and_then(|handle| handle.permission_mode_ahead());
+            let mode = continuation::narrower_mode(host, source.id, mode);
             let ceiling = Ceiling::conversation(
                 source.launch.provider,
                 mode.as_deref(),
@@ -424,8 +427,9 @@ fn running_ceiling(
 }
 
 /// The ceiling of the agent of `lineage`, none of whose sessions runs now, by
-/// the permission mode it last had: the stricter one where the mode kept for
-/// it and the one its chat still shows differ. `None` when neither is known.
+/// the permission mode it last had: the strictest where the mode kept for it,
+/// the one its chat still shows and the one its next process is to be given
+/// differ. `None` when none is known.
 fn ended_ceiling(
     host: &SharedHost,
     registry: &SharedRegistry,
@@ -461,6 +465,12 @@ fn ended_ceiling(
             .handle(source.id())
             .and_then(|handle| handle.permission_mode())
     };
+    // One chosen since that its process didn't live to take. It counts beside
+    // what is known otherwise, so a wider one allows nothing more.
+    let owed = |source: &HostedSession| match source {
+        HostedSession::Chat(session) => continuation::mode_ahead(host, session),
+        HostedSession::Terminal(_) => None,
+    };
     let last = match agent {
         Some(Agent {
             session: Some(source),
@@ -474,11 +484,22 @@ fn ended_ceiling(
             if modes.is_empty() {
                 modes.extend(spec.permission_mode);
             }
+            modes.extend(owed(&source));
             Some((source, modes))
         }
-        _ => sources
-            .into_iter()
-            .find_map(|source| shown(&source).map(|mode| (source, vec![mode]))),
+        _ => {
+            let known = |mode: &dyn Fn(&HostedSession) -> Option<String>| {
+                sources
+                    .iter()
+                    .find_map(|source| Some((source.clone(), mode(source)?)))
+            };
+            known(&shown)
+                .or_else(|| known(&owed))
+                .map(|(source, mode)| {
+                    let modes = std::iter::once(mode).chain(owed(&source)).collect();
+                    (source, modes)
+                })
+        }
     };
     let last = last.and_then(|(source, modes)| match source {
         HostedSession::Chat(source) => Some((source.launch.provider, source.launch.recipe, modes)),
@@ -1586,7 +1607,34 @@ fn start_with_interrupt(
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .hosts_chat(source.id);
-            if let Err(error) = resume(host, &registry, &agent, &source) {
+            // Before it opens, so that it has the mode from the start. Given
+            // later, that would pass for the person's choice.
+            let owes = cut_off || (unseen && !resumes);
+            if owes {
+                // What its last process changed to since counts.
+                continuation::last_look(host, source.id);
+            }
+            let modes = host.services().owed_modes();
+            let conversation = source.launch.session_id.clone();
+            let conversation = conversation.unwrap_or_else(|| source.id.to_string());
+            let kept = modes.kept(&conversation);
+            let owed = if owes {
+                continuation::owe_chosen_mode(host, &agent)
+            } else {
+                Ok(())
+            };
+            let given = modes.kept(&conversation);
+            if let Err(error) =
+                owed.and_then(|()| resume(host, &registry, &agent, &source).map(drop))
+            {
+                // It is owed no more than before, unless someone chose since.
+                if owes
+                    && kept != given
+                    && modes.kept(&conversation) == given
+                    && let Err(error) = owed_modes::owe(host, &conversation, kept.as_deref())
+                {
+                    tracing::warn!(chat = %source.id, %error, "cannot save which permission mode a conversation is owed");
+                }
                 if resumes && reopens_later(host, agent.id, id, &error) {
                     return Ok((Start::Queued { behind: None }, None));
                 }
@@ -1596,11 +1644,6 @@ fn start_with_interrupt(
                 let store = registry.lock().unwrap_or_else(|p| p.into_inner());
                 (store.agent(agent.id)?, store.agent_run(id)?)
             };
-            if (cut_off || (unseen && !resumes))
-                && let Err(error) = continuation::owe_chosen_mode(host, &agent)
-            {
-                return give_up(hosted_chat(&agent), error);
-            }
             // An interrupt can withdraw it while its conversation is opened.
             if reopened.state.is_terminal() {
                 return Err(reopened
@@ -4109,7 +4152,46 @@ pub(super) fn admit_chat_input(
     chat: TerminalId,
     handle: &chat::runtime::Handle,
 ) -> Result<WorkAttempt, Rejection> {
+    admit_input(host, chat, handle, Gives::Turn)
+}
+
+/// As [`admit_chat_input`], for what goes to the turn that runs. That turn may
+/// go on in the permission mode it has, where one that begins may not.
+pub(super) fn admit_turn_input(
+    host: &SharedHost,
+    chat: TerminalId,
+    handle: &chat::runtime::Handle,
+) -> Result<WorkAttempt, Rejection> {
+    admit_input(host, chat, handle, Gives::ToTurn)
+}
+
+/// As [`admit_turn_input`], for an answer to what that turn asked. One that
+/// allows no more than the request never waits for a permission mode.
+pub(super) fn admit_answer(
+    host: &SharedHost,
+    chat: TerminalId,
+    handle: &chat::runtime::Handle,
+) -> Result<WorkAttempt, Rejection> {
+    admit_input(host, chat, handle, Gives::Answer)
+}
+
+/// What an input gives its conversation.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Gives {
+    Turn,
+    ToTurn,
+    Answer,
+}
+
+fn admit_input(
+    host: &SharedHost,
+    chat: TerminalId,
+    handle: &chat::runtime::Handle,
+    gives: Gives,
+) -> Result<WorkAttempt, Rejection> {
     let until = Instant::now() + SETTLING;
+    // The person's Stop and approvals wait behind what they send.
+    let starts = Instant::now() + continuation::STARTING;
     let taken_back = continuation::wrote(host, chat);
     loop {
         // Where a conversation goes on, it first gets back the settings it
@@ -4121,7 +4203,10 @@ pub(super) fn admit_chat_input(
             }
             return Err(Rejection::Refused(CHANGING_ACCOUNTS.into()));
         }
-        continuation::restored(host, chat, handle, until)?;
+        if gives != Gives::Answer {
+            let joins_turn = gives == Gives::ToTurn;
+            continuation::restored(host, chat, handle, starts, until, joins_turn)?;
+        }
         let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
         // Waiting for a conversation that changes accounts would only find it
         // closed. Once it is, its original refuses input itself. A move the
@@ -4194,9 +4279,34 @@ pub(super) fn submit_work(
     submit: impl FnOnce() -> Result<(), Rejection>,
 ) -> Result<(), Rejection> {
     if let Some(host) = host {
-        continuation::restored(host, chat, handle, Instant::now() + SETTLING)?;
+        let until = Instant::now() + SETTLING;
+        continuation::restored(host, chat, handle, until, until, false)?;
     }
     let work = host.map_or_else(WorkAttempt::default, |host| begin_work(host, chat, handle));
+    submit_begun(work, submit)
+}
+
+/// As [`submit_work`], for an answer, which goes to the turn that asked. One
+/// that allows no more than the request never waits for a permission mode, as
+/// one that `widens` the mode does.
+pub(super) fn submit_answer(
+    host: &SharedHost,
+    chat: TerminalId,
+    handle: &chat::runtime::Handle,
+    widens: bool,
+    submit: impl FnOnce() -> Result<(), Rejection>,
+) -> Result<(), Rejection> {
+    if widens {
+        let until = Instant::now() + SETTLING;
+        continuation::restored(host, chat, handle, until, until, true)?;
+    }
+    submit_begun(begin_work(host, chat, handle), submit)
+}
+
+fn submit_begun(
+    work: WorkAttempt,
+    submit: impl FnOnce() -> Result<(), Rejection>,
+) -> Result<(), Rejection> {
     let result = submit();
     work.finish(!matches!(result, Err(Rejection::Refused(_))));
     result
@@ -6696,11 +6806,19 @@ fn operate_console(
                 && let Err(error) = claim(None)
             {
                 if let Some(choosing) = choosing {
-                    choosing.refused(host);
+                    choosing.undone(host);
                 }
                 return Err(error.into());
             }
-            if let Err(error) = handle.try_command(command) {
+            // Asking for another plan begins a turn, as a message does.
+            let told = if matches!(command, Command::RevisePlan { .. }) {
+                submit_work(Some(host), terminal.id, &handle, || {
+                    handle.try_command(command)
+                })
+            } else {
+                handle.try_command(command)
+            };
+            if let Err(error) = told {
                 if let (Rejection::Refused(_), Some(choosing)) = (&error, choosing) {
                     choosing.refused(host);
                 }

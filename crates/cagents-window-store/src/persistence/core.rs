@@ -1119,12 +1119,12 @@ impl StateStore {
         Ok(())
     }
 
-    /// The generation `workspace` is stored at, and what the save that made it
-    /// says of [`Carried`].
-    fn carried_mark(&self, workspace: WorkspaceId) -> Result<(u64, Option<CarriedMark>)> {
+    /// The generation `workspace` is stored at, what the save that made it
+    /// says of [`Carried`], and the same for the window's view.
+    fn carried_marks(&self, workspace: WorkspaceId) -> Result<carried::Saved> {
         let mut inner = self.lock_inner()?;
         ensure_open(&inner)?;
-        // Both of the same save.
+        // All of the same read snapshot.
         let transaction = inner.connection.transaction()?;
         let workspace = workspace.to_string();
         let generation = transaction
@@ -1137,16 +1137,35 @@ impl StateStore {
             .map_or(Ok(0), |generation| {
                 i64_to_u64(generation, "stored generation")
             })?;
-        Ok((generation, CarriedMark::read(&transaction, &workspace)?))
+        let mark = CarriedMark::read(&transaction, &workspace)?;
+        let view = metadata(&transaction, "window_view_v1")?;
+        let view_digest = WindowViewMark::digest_of(view.as_deref());
+        let view_mark = WindowViewMark::read(&transaction)?;
+        Ok(carried::Saved {
+            generation,
+            mark,
+            view_digest,
+            view_mark,
+        })
     }
 
-    fn set_carried_mark(&self, workspace: WorkspaceId, mark: CarriedMark) -> Result<()> {
+    fn set_carried_marks(
+        &self,
+        workspace: WorkspaceId,
+        mark: Option<CarriedMark>,
+        view_mark: Option<&WindowViewMark>,
+    ) -> Result<()> {
         let mut inner = self.lock_inner()?;
         ensure_open(&inner)?;
         let transaction = inner
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        mark.write(&transaction, &workspace.to_string())?;
+        if let Some(mark) = mark {
+            mark.write(&transaction, &workspace.to_string())?;
+        }
+        if let Some(view_mark) = view_mark {
+            view_mark.write(&transaction)?;
+        }
         transaction.commit()?;
         Ok(())
     }
@@ -1185,6 +1204,13 @@ impl StateStore {
     }
 
     pub fn save_window_view(&self, value: &str) -> Result<()> {
+        self.save_window_view_carried(value, None)
+    }
+
+    /// Saves the window's view, noting up to which [`Carried`] change it has
+    /// when `carried` is `Some`. A save without it leaves any prior mark
+    /// disagreeing with the stored view.
+    pub fn save_window_view_carried(&self, value: &str, carried: Option<u64>) -> Result<()> {
         let mut inner = self.lock_inner()?;
         ensure_open(&inner)?;
         let transaction = inner
@@ -1201,6 +1227,13 @@ impl StateStore {
             )?;
         }
         set_metadata(&transaction, "window_view_v1", value)?;
+        if let Some(changes) = carried {
+            WindowViewMark {
+                digest: WindowViewMark::digest_of(Some(value)),
+                changes,
+            }
+            .write(&transaction)?;
+        }
         transaction.commit()?;
         self.unread_window_view.store(false, Ordering::Release);
         Ok(())

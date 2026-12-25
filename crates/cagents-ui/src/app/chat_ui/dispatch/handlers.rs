@@ -1007,6 +1007,7 @@ impl Cagents {
             self.forget_unsent_answers(target.card, chat);
             self.stash_unsent_chat(target.card);
         }
+        self.forget_terminal_chat_state(target.card);
         if preserve && let Some(CardRuntime::Chat(mut runtime)) = self.cards.remove(&target.card) {
             runtime.deferred_hold = false;
             // Nothing follows a parked conversation back.
