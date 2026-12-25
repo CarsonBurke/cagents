@@ -2036,7 +2036,9 @@ pub(super) mod tests {
     }
 
     /// Every open dialog has something to show, so its surface is never an
-    /// invisible one over the window, taking its presses.
+    /// invisible one over the window, taking its presses. A screen reader is
+    /// told it is a dialog, which gives its surface the reader's focus from
+    /// its first frame, before the keyboard moves into it.
     #[test]
     fn an_open_dialog_has_a_view() {
         let opens: [(&str, fn(&mut Cagents)); 4] = [
@@ -2055,7 +2057,18 @@ pub(super) mod tests {
             let mut app = sized_app();
             open(&mut app);
             assert!(app.modal_is_open(), "{name} opens a dialog");
-            assert!(app.modal_view().is_some(), "the {name} dialog has a view");
+            let mut view = app
+                .modal_view()
+                .unwrap_or_else(|| panic!("the {name} dialog has a view"));
+            let modals = crate::app::tests::accessible_nodes(
+                &mut view,
+                &crate::app::tests::headless_renderer(),
+                iced::Size::new(1600.0, 1000.0),
+            )
+            .iter()
+            .filter(|node| node.node().is_modal())
+            .count();
+            assert_eq!(modals, 1, "the {name} dialog says it is one");
         }
     }
 

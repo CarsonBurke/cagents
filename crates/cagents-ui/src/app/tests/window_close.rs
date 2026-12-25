@@ -207,3 +207,36 @@ fn window_close_keeps_the_window_if_the_writer_is_unavailable() {
             .any(|entry| { entry.notice.key == Some(NoticeKey::WindowCloseSave) })
     );
 }
+
+/// Notices opens by itself when a window can't close, leaving the keyboard
+/// and a screen reader's focus where they were, so the window says why, with
+/// the status bar and without it.
+#[test]
+fn a_window_that_cannot_close_tells_a_screen_reader_why() {
+    use iced_accessibility::accesskit::Live;
+    for bar in [true, false] {
+        let mut app = context_inspector_test_app(true);
+        app.settings.show_status_bar = bar;
+        let window = window::Id::unique();
+        app.core.set_main_window_id(Some(window));
+        drop(app.resize_main_window(1_500.0, 900.0));
+        drop(app.update(Message::WindowCloseRequested(window)));
+        assert!(app.chrome_ui.popup_opened_itself());
+        let said = accessible_nodes(
+            &mut app.view(),
+            &headless_renderer(),
+            iced::Size::new(1_500.0, 900.0),
+        )
+        .iter()
+        .filter(|node| {
+            node.node().live() == Some(Live::Assertive)
+                && node.node().label().is_some_and(|label| {
+                    label.starts_with(
+                        "The window stayed open because its panes and drafts couldn't be saved.",
+                    )
+                })
+        })
+        .count();
+        assert_eq!(said, 1, "status bar: {bar}");
+    }
+}
