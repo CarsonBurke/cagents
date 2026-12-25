@@ -4264,6 +4264,49 @@ impl Request {
                         ..self.clone()
                     }
     }
+
+    /// Each field paired with the key to display or suggest for it and
+    /// whether that key came from `field.label` rather than `field.id`.
+    ///
+    /// Prefers a shorter, unambiguous `label` when `id` needs shell quoting
+    /// (such as Claude's full-sentence question keys) or contains `=` (which
+    /// `--field KEY=VALUE` cannot pass by ID), so callers can write
+    /// `--field Style=…` instead of quoting the whole question.
+    pub fn displayed_field_keys(&self) -> impl Iterator<Item = (&Field, &str, bool)> {
+        self.fields.iter().enumerate().map(move |(index, field)| {
+            let (key, used_label) = self.displayed_field_key(index, field);
+            (field, key, used_label)
+        })
+    }
+
+    fn displayed_field_key<'a>(&self, index: usize, field: &'a Field) -> (&'a str, bool) {
+        let label = field.label.trim();
+        let prefer_label = field.id.contains('=')
+            || (crate::process::shell_quote(&field.id) != field.id && label.len() < field.id.len());
+        if prefer_label
+            && !label.is_empty()
+            && !label.contains('=')
+            && !label.chars().any(char::is_control)
+            && self.label_is_unique_field_alias(index, label)
+        {
+            (label, true)
+        } else {
+            (&field.id, false)
+        }
+    }
+
+    fn label_is_unique_field_alias(&self, index: usize, label: &str) -> bool {
+        let mut matches = 0usize;
+        for (other_index, other) in self.fields.iter().enumerate() {
+            if other_index != index && other.id.eq_ignore_ascii_case(label) {
+                return false;
+            }
+            if other.label.trim().eq_ignore_ascii_case(label) {
+                matches += 1;
+            }
+        }
+        matches == 1
+    }
 }
 
 /// Omit the subject from a client before the protocol that added it. The

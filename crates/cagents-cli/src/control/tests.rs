@@ -188,27 +188,45 @@ fn protocol_error_classifies_reply_timeouts_and_unwraps_unsent_errors() {
     let timed_out = protocol_error(reply_timeout());
     assert_eq!(timed_out.kind, "timeout");
     assert_eq!(error_exit_code(&timed_out), ExitCode::from(3));
+    assert_eq!(timed_out.details, None);
 
     let unsent_closed = protocol_error(ControlError::NotSent(Box::new(
         ControlError::ConnectionClosed,
     )));
     assert_eq!(unsent_closed.kind, "connection");
     assert_eq!(error_exit_code(&unsent_closed), ExitCode::FAILURE);
+    assert_eq!(unsent_closed.details, Some(json!({ "sent": false })));
 
     let unsent_timeout = protocol_error(ControlError::NotSent(Box::new(reply_timeout())));
     assert_eq!(unsent_timeout.kind, "timeout");
     assert_eq!(error_exit_code(&unsent_timeout), ExitCode::from(3));
+    assert_eq!(unsent_timeout.details, Some(json!({ "sent": false })));
 
     let nested_unsent = protocol_error(ControlError::NotSent(Box::new(ControlError::NotSent(
         Box::new(ControlError::ConnectionClosed),
     ))));
     assert_eq!(nested_unsent.kind, "connection");
+    assert_eq!(nested_unsent.details, Some(json!({ "sent": false })));
+
+    let unsent_rejected = protocol_error(ControlError::NotSent(Box::new(
+        ControlError::ConnectionRejected {
+            code: ProtocolErrorCode::DaemonBusy,
+            message: "busy".into(),
+            retryable: true,
+        },
+    )));
+    assert_eq!(unsent_rejected.kind, "connection");
+    assert_eq!(
+        unsent_rejected.details,
+        Some(json!({ "code": ProtocolErrorCode::DaemonBusy, "retryable": true, "sent": false }))
+    );
 
     let timed_out_frame = protocol_error(ControlError::Frame(FrameError::Io(
         io::ErrorKind::TimedOut.into(),
     )));
     assert_eq!(timed_out_frame.kind, "timeout");
     assert_eq!(error_exit_code(&timed_out_frame), ExitCode::from(3));
+    assert_eq!(timed_out_frame.details, None);
 }
 
 #[test]

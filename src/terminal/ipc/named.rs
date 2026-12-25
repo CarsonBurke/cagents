@@ -2293,7 +2293,7 @@ mod tests {
         };
         let question = ChatSent(Question {
             key: uuid::Uuid::from_u128(1),
-            service: proof.clone(),
+            service: proof.clone().into(),
         });
         let reply = ChatSentReply(Became::NotSent);
         let request =

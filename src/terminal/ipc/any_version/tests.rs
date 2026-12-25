@@ -1,6 +1,7 @@
 use std::{
+    ffi::OsString,
     io::{Read, Write},
-    os::unix::net::UnixStream,
+    os::unix::{ffi::OsStringExt, net::UnixStream},
     thread,
     time::{Duration, Instant},
 };
@@ -22,10 +23,11 @@ const ASKS: &[&str] = &[
 ];
 const ANSWERS: &[&str] = &[
     // 0.2.20
-    r#"{"hello":{"version":"0.2.20","protocol":332,"oldest_protocol":332,"tree":"/versions/0.2.20","pid":7,"serving":true,"asks":["hello","status","work","stop"]}}"#,
+    r#"{"hello":{"version":"0.2.20","protocol":331,"oldest_protocol":331,"tree":"/versions/0.2.20","pid":7,"turn":3,"serving":true,"asks":["hello","status","work","stop"]}}"#,
     r#"{"status":{"serving":false,"stopping":false,"returning":2,"trouble":"No room on the disk","chats":3,"terminals":2,"working":1,"waiting":1,"left_running":1}}"#,
     r#"{"status":{"serving":true,"stopping":false,"returning":0,"chats":0,"terminals":0,"working":0,"waiting":0,"left_running":0,"next":{"version":"0.2.21","tree":"/versions/0.2.21-1f0c"},"preparing":{"state":"fetching","version":"0.2.22","received":7,"size":9}}}"#,
     r#"{"status":{"serving":true,"stopping":false,"returning":0,"chats":0,"terminals":0,"working":0,"waiting":0,"left_running":0,"preparing":{"state":"failed","version":"0.2.21","why":"It needs 3 MB more space"}}}"#,
+    r#"{"status":{"serving":true,"stopping":false,"returning":0,"updating":"/versions/0.2.22-9ab3","update_failed":{"to":"/versions/0.2.21-1f0c","why":"it wasn't ready in time"},"chats":0,"terminals":0,"working":0,"waiting":0,"left_running":0}}"#,
     r#"{"work":{"sessions":[{"id":"0b","kind":"chat","name":"Fix login","state":"working","agent":"Claude","directory":"/repo"},{"id":"0c","kind":"terminal"}],"more":4}}"#,
     r#"{"work":{"sessions":[]}}"#,
     r#"{"stop":{"accepted":true}}"#,
@@ -51,7 +53,33 @@ fn what_a_release_wrote_is_read_and_written_alike() {
 }
 
 #[test]
+fn a_path_that_isnt_unicode_costs_an_answer_only_itself() {
+    let path = Some(PathBuf::from(OsString::from_vec(vec![b'/', 0xff])));
+    let answer = Answer {
+        status: Some(Status {
+            updating: path.clone(),
+            update_failed: Some(UpdateFailed {
+                to: path.clone(),
+                why: "it wasn't ready in time".into(),
+            }),
+            next: Some(Next {
+                version: "0.2.21".into(),
+                tree: path,
+            }),
+            ..Status::default()
+        }),
+        ..Answer::default()
+    };
+    let read: Answer = serde_json::from_slice(&serde_json::to_vec(&answer).unwrap()).unwrap();
+    let status = read.status.unwrap();
+    assert_eq!(status.updating, None);
+    assert_eq!(status.update_failed.unwrap().to, None);
+    assert_eq!(status.next.unwrap().version, "0.2.21");
+}
+
+#[test]
 fn a_later_release_may_say_more_or_less() {
+    // It stops at once, which is why a stop with a condition can't be this one.
     let ask: Ask = serde_json::from_str(r#"{"ask":"stop","when":"tonight"}"#).unwrap();
     assert_eq!(ask, Ask::new(STOP));
     let answer: Answer =

@@ -6,7 +6,7 @@ use super::*;
 use crate::{
     automation_ui::RunRead,
     control::ControlClient,
-    model::RunId,
+    model::{DaemonRun, RunId},
     notifications::{Kind, Preferences, Presence, Side, Snapshot, Target, TestOutcome, Update},
 };
 use std::{
@@ -44,7 +44,7 @@ pub enum Action {
     CommandsChanged,
     /// The commands agents asked to save changed.
     CommandRequestsChanged,
-    HostBound(HostSessionProof),
+    HostBound(DaemonRun),
     /// The established notification watch disconnected before a fresh watch
     /// bound, so live panes owe one catch-up read on the next `HostBound`.
     HostDisconnected,
@@ -252,7 +252,7 @@ pub(super) struct State {
     device_desktop: Option<device_desktop::DeviceDesktop>,
     pending_run_read: Option<(CardId, ViewedRun)>,
     viewed_runs: indexmap::IndexMap<RunId, ViewedRun>,
-    host: Option<HostSessionProof>,
+    host: Option<DaemonRun>,
     // HostBound precedes its Snapshot on the one observer FIFO. Retained old
     // snapshots may still inform existing chrome, but cannot authorize a click.
     snapshot_host: Option<HostSessionProof>,
@@ -271,7 +271,7 @@ impl State {
         self.host.is_some()
     }
 
-    pub(super) fn bound_host(&self) -> Option<&HostSessionProof> {
+    pub(super) fn bound_host(&self) -> Option<&DaemonRun> {
         self.host.as_ref()
     }
 }
@@ -519,13 +519,13 @@ fn observe(
     waits: &mut Vec<crate::terminal_ipc::named::LimitWaitView>,
 ) -> Result<(), String> {
     let mut client = connect()?;
-    let proof = client.proof().clone();
+    let run = client.run().clone();
     let presence = presence.lock().unwrap_or_else(|p| p.into_inner()).clone();
     let snapshot = client
         .watch_notifications(presence)
         .map_err(|error| error.to_string())?;
     sender
-        .send_blocking(Action::HostBound(proof))
+        .send_blocking(Action::HostBound(run))
         .map_err(|error| error.to_string())?;
     *bound = true;
     observe_attended(&mut client, sender)?;
@@ -1356,9 +1356,9 @@ impl Cagents {
                 self.notification_ui.activation_generation.wrapping_add(1);
         }
         match action {
-            Action::HostBound(proof) => {
+            Action::HostBound(run) => {
                 self.notification_ui.snapshot_host = None;
-                self.notification_ui.host = Some(proof);
+                self.notification_ui.host = Some(run);
                 // The daemon is there, so what it didn't take while it was
                 // away needn't wait.
                 self.notification_ui.deliver_pending();
@@ -1444,7 +1444,11 @@ impl Cagents {
                 if let Some(desktop) = &self.notification_ui.device_desktop {
                     desktop.look();
                 }
-                self.notification_ui.snapshot_host = self.notification_ui.host.clone();
+                self.notification_ui.snapshot_host = self
+                    .notification_ui
+                    .host
+                    .as_ref()
+                    .map(|run| run.proof.clone());
                 self.notification_ui.snapshot_backend = lifecycle_backend();
                 if snapshot.diagnostic != self.notification_ui.snapshot.diagnostic
                     && let Some(diagnostic) = &snapshot.diagnostic

@@ -11,10 +11,13 @@ use crate::{
 };
 
 pub mod builtin;
+mod cadence;
 pub mod merges;
 pub mod prompts;
 #[cfg(any(feature = "host", feature = "ui"))]
 pub mod schedule;
+
+pub use cadence::cadence;
 
 pub const MAX_NAME_BYTES: usize = 160;
 pub const MAX_PRECHECK_BYTES: usize = 16 * 1024;
@@ -579,6 +582,38 @@ pub enum SchedulePattern {
 }
 
 impl SchedulePattern {
+    /// The schedule as a person reads it, in its own timezone: `Weekdays at
+    /// 08:30`, and a cron expression in words where it has them. The
+    /// expression itself is the editor's.
+    pub fn phrase(&self) -> String {
+        const WEEKDAYS: [&str; 7] = [
+            "Monday",
+            "Tuesday",
+            "Wednesday",
+            "Thursday",
+            "Friday",
+            "Saturday",
+            "Sunday",
+        ];
+        match self {
+            Self::Hourly { minute } => format!("Every hour at :{minute:02}"),
+            Self::Daily { hour, minute } => format!("Every day at {hour:02}:{minute:02}"),
+            Self::Weekdays { hour, minute } => format!("Weekdays at {hour:02}:{minute:02}"),
+            Self::Weekly {
+                weekday,
+                hour,
+                minute,
+            } => match WEEKDAYS.get(usize::from(*weekday).wrapping_sub(1)) {
+                Some(day) => format!("Every {day} at {hour:02}:{minute:02}"),
+                None => "Invalid schedule".into(),
+            },
+            Self::Cron { .. } => self.expression().map_or_else(
+                |_| "Invalid schedule".into(),
+                |cron| cadence(&cron).unwrap_or_else(|| format!("Cron {cron}")),
+            ),
+        }
+    }
+
     pub fn expression(&self) -> Result<String, String> {
         let (hour, minute) = match self {
             Self::Hourly { minute } => (0, *minute),
@@ -1657,9 +1692,90 @@ impl Firing {
     }
 }
 
+/// How long a run took, or has waited, to the unit a reader would give it in:
+/// `41 s`, `14 min`, `2 h 5 min`.
+pub fn took(milliseconds: u64) -> String {
+    let seconds = milliseconds / 1000;
+    match (seconds / 3600, seconds / 60 % 60, seconds % 60) {
+        (0, 0, 0) => "less than a second".into(),
+        (0, 0, seconds) => format!("{seconds} s"),
+        (0, minutes, _) => format!("{minutes} min"),
+        (hours, 0, _) => format!("{hours} h"),
+        (hours, minutes, _) => format!("{hours} h {minutes} min"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_schedule_reads_as_words_and_a_cron_without_them_as_its_expression() {
+        for (pattern, said) in [
+            (SchedulePattern::Hourly { minute: 5 }, "Every hour at :05"),
+            (
+                SchedulePattern::Weekdays { hour: 8, minute: 0 },
+                "Weekdays at 08:00",
+            ),
+            (
+                SchedulePattern::Weekly {
+                    weekday: 1,
+                    hour: 10,
+                    minute: 15,
+                },
+                "Every Monday at 10:15",
+            ),
+            (
+                SchedulePattern::Weekly {
+                    weekday: 7,
+                    hour: 20,
+                    minute: 0,
+                },
+                "Every Sunday at 20:00",
+            ),
+            (
+                SchedulePattern::Weekly {
+                    weekday: 8,
+                    hour: 20,
+                    minute: 0,
+                },
+                "Invalid schedule",
+            ),
+            (
+                SchedulePattern::Cron {
+                    expression: "0  9 * * 1-5".into(),
+                },
+                "Weekdays at 09:00",
+            ),
+            (
+                SchedulePattern::Cron {
+                    expression: "0 9 1 * 1".into(),
+                },
+                "Cron 0 9 1 * 1",
+            ),
+            (
+                SchedulePattern::Cron {
+                    expression: "0 9 * *".into(),
+                },
+                "Invalid schedule",
+            ),
+        ] {
+            assert_eq!(pattern.phrase(), said);
+        }
+    }
+
+    #[test]
+    fn how_long_a_run_took_reads_in_one_or_two_units() {
+        for (milliseconds, said) in [
+            (400, "less than a second"),
+            (41_900, "41 s"),
+            (14 * 60_000 + 59_000, "14 min"),
+            (3_600_000, "1 h"),
+            (2 * 3_600_000 + 5 * 60_000, "2 h 5 min"),
+        ] {
+            assert_eq!(took(milliseconds), said);
+        }
+    }
 
     #[test]
     fn a_run_whose_turn_ended_reads_as_finished_and_keeps_its_saved_state() {

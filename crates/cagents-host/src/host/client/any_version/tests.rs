@@ -3,12 +3,15 @@ use std::{os::unix::net::UnixStream, sync::Arc, thread};
 use super::{super::serve_fixture_user, *};
 use crate::{
     chat::runtime::Handle,
-    host::{agent_execution::fixture_chat, service::test_host},
+    host::{
+        agent_execution::{begin_work, fixture_chat},
+        service::test_host,
+    },
     model::{LaunchRecipe, TerminalId},
     terminal::RenderStreamFixture,
     terminal_ipc::{
         ServerEnvelope, ServerMessage, TerminalDescriptor,
-        any_version::{Ask, ask_on},
+        any_version::{Ask, PREPARE, UPDATE, ask_on},
     },
 };
 
@@ -49,6 +52,7 @@ fn a_client_of_any_version_learns_who_serves_and_what_runs() {
     assert_eq!(hello.version, crate::version());
     assert_eq!(hello.protocol, PROTOCOL_VERSION);
     assert_eq!(hello.pid, std::process::id());
+    assert_eq!(hello.turn, host.turn());
     assert!(hello.serving);
     // The rest on the same connection, however many.
     let status = asked(&mut stream, &Ask::new(STATUS)).status.unwrap();
@@ -65,12 +69,11 @@ fn a_client_of_any_version_learns_who_serves_and_what_runs() {
     assert_eq!(session.kind, "terminal");
     assert_eq!(session.state, None);
     assert_eq!(session.directory.as_deref(), Some("/repo".as_ref()));
-    assert_eq!(
-        asked(&mut stream, &Ask::new("dance"))
-            .unsupported
-            .as_deref(),
-        Some("dance")
-    );
+    // A word this service doesn't answer leaves the connection open for others.
+    for word in ["dance", UPDATE, PREPARE] {
+        let answer = asked(&mut stream, &Ask::new(word));
+        assert_eq!(answer.unsupported.as_deref(), Some(word));
+    }
     drop(stream);
     service.join().unwrap();
 }
@@ -105,6 +108,28 @@ fn a_stop_says_what_it_would_end_and_goes_on_only_when_told_to() {
     assert_eq!(accepted.stop, Some(Accepted { accepted: true }));
     service.join().unwrap();
     assert!(host.lock().unwrap().is_shutting_down());
+}
+
+#[test]
+fn a_stop_waits_for_a_message_that_no_chat_shows_yet() {
+    let host = test_host();
+    let id = TerminalId::new();
+    let (at_rest, _provider) = Handle::fixture_remote_attachment_pair();
+    fixture_chat(&host, id, at_rest.clone());
+    let (mut stream, peer) = UnixStream::pair().unwrap();
+    let served = Arc::clone(&host);
+    let service = thread::spawn(move || serve_fixture_user(peer, 1, served));
+
+    let sending = begin_work(&host, id, &at_rest);
+    let refused = asked(&mut stream, &Ask::new(STOP)).refused.unwrap();
+    assert_eq!(refused.why, "A message is just being sent");
+    assert!(refused.retry);
+    assert!(!host.lock().unwrap().is_shutting_down());
+
+    sending.finish(false);
+    let accepted = asked(&mut stream, &Ask::new(STOP));
+    assert_eq!(accepted.stop, Some(Accepted { accepted: true }));
+    service.join().unwrap();
 }
 
 #[test]

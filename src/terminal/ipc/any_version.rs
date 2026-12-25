@@ -4,7 +4,7 @@
 //! those who know that number. An update, a linked computer that slept through
 //! one and a window whose service was replaced all meet a number they don't
 //! know, and must still learn who is there, see what is at work, and stop or
-//! update it. These five never depend on the number.
+//! update it. These never depend on the number.
 //!
 //! They travel on the service's ordinary socket in ordinary frames. A payload
 //! that begins with `{` is one of them: a JSON object asks, a JSON object
@@ -14,7 +14,11 @@
 //!
 //! What was released stays readable for good, so every field is optional,
 //! unknown fields are ignored, words are plain text rather than enums, and a
-//! field is only ever added. `tests` holds what each release wrote.
+//! field is only ever added. A field with nothing to say is left out, as `null`
+//! makes an earlier release fail to read all of it. And since that release
+//! does what it was asked without what it doesn't know, whatever limits or
+//! delays a question needs a word of its own. `tests` holds what each release
+//! wrote.
 
 #[cfg(feature = "host")]
 use std::io::Read;
@@ -33,6 +37,7 @@ use super::{
     client_session::{DeadlineReader, DeadlineWriter, connect_until},
     framing::{read_frame_decoding, write_payload},
 };
+use crate::model::DaemonTurn;
 
 /// The first byte of every payload of this contract, and of no other this
 /// build can read.
@@ -118,9 +123,14 @@ pub struct Hello {
     pub oldest_protocol: u16,
     /// The folder of the version that runs, which holds `bin`. Absent for a
     /// service that runs from anywhere else.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "has_no_text")]
     pub tree: Option<PathBuf>,
     pub pid: u32,
+    /// Which of the services it is that took over from each other in this
+    /// boot. Absent for one that doesn't count them, and the next after that
+    /// begins anew, so only together with `pid` does it name one service.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub turn: Option<DaemonTurn>,
     /// Whether it answers ordinary requests: not yet while it takes over from
     /// another, and no longer once it stops.
     pub serving: bool,
@@ -128,6 +138,9 @@ pub struct Hello {
     pub asks: Vec<String>,
 }
 
+/// What it says of updates is told by a service whose [`Hello::asks`] has
+/// [`UPDATE`], and of getting them ready by one that has [`PREPARE`]. From any
+/// other, a missing field means that it doesn't know.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Status {
@@ -138,6 +151,12 @@ pub struct Status {
     /// Why it doesn't go on by itself, in one sentence.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub trouble: Option<String>,
+    /// The version folder that is about to take this one's place.
+    #[serde(skip_serializing_if = "has_no_text")]
+    pub updating: Option<PathBuf>,
+    /// The last one that was to and didn't, until another is asked for.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub update_failed: Option<UpdateFailed>,
     pub chats: u64,
     /// Every terminal that runs, also one that shows a chat counted above.
     pub terminals: u64,
@@ -161,7 +180,8 @@ pub struct Status {
 pub struct Next {
     pub version: String,
     /// The folder [`Ask::to`] names to go on with it.
-    pub tree: PathBuf,
+    #[serde(skip_serializing_if = "has_no_text")]
+    pub tree: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -169,7 +189,8 @@ pub struct Next {
 pub struct Preparing {
     /// `looking` for a version, `fetching`, `verifying`, `trying` it out,
     /// `offline` when it goes on once there is a network, or `failed`. A
-    /// reader takes a word it doesn't know for one that goes on.
+    /// reader takes a word it doesn't know for one that goes on, unless there
+    /// is a `why`.
     pub state: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
@@ -178,7 +199,7 @@ pub struct Preparing {
     pub received: u64,
     #[serde(skip_serializing_if = "is_zero")]
     pub size: u64,
-    /// Why it doesn't go on, in one sentence.
+    /// Why it stopped, in one sentence. Present only when it did.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub why: Option<String>,
 }
@@ -190,6 +211,16 @@ impl Preparing {
     pub const TRYING: &str = "trying";
     pub const OFFLINE: &str = "offline";
     pub const FAILED: &str = "failed";
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UpdateFailed {
+    /// The version folder it was to go on with.
+    #[serde(skip_serializing_if = "has_no_text")]
+    pub to: Option<PathBuf>,
+    /// One clause for a person, such as "it wasn't ready in time".
+    pub why: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -220,7 +251,7 @@ pub struct Session {
     /// The provider's name, for an agent.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub agent: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "has_no_text")]
     pub directory: Option<PathBuf>,
 }
 
@@ -435,6 +466,12 @@ pub fn write_any_version<T: Serialize>(
 ) -> Result<(), FrameError> {
     let payload = serde_json::to_vec(value).map_err(io::Error::from)?;
     write_payload(writer, &payload)
+}
+
+/// A path that isn't Unicode can't be said in JSON. Left out, it costs the
+/// answer one field and not the rest.
+fn has_no_text(path: &Option<PathBuf>) -> bool {
+    path.as_deref().and_then(Path::to_str).is_none()
 }
 
 fn is_false(value: &bool) -> bool {
