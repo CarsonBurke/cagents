@@ -2336,14 +2336,20 @@ mod tests {
     fn said_above_changes(app: &Cagents, card: CardId, source: &SourceControlModel) -> Vec<String> {
         use super::super::{chat_ui::test_support::texts, context_sections::WorkspaceView};
 
-        app.workspace_panel_for(card, WorkspaceView::SourceControl, Some(source), true)
-            .notices
-            .map_or_else(Vec::new, |notices| {
-                texts(
-                    &mut notices.map(Message::Sidebar),
-                    iced::Size::new(400.0, 400.0),
-                )
-            })
+        app.workspace_panel_for(
+            card,
+            WorkspaceView::SourceControl,
+            Some(source),
+            true,
+            false,
+        )
+        .notices
+        .map_or_else(Vec::new, |notices| {
+            texts(
+                &mut notices.map(Message::Sidebar),
+                iced::Size::new(400.0, 400.0),
+            )
+        })
     }
 
     /// A device that reports changes is read when it does and otherwise

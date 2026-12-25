@@ -1747,10 +1747,8 @@ mod action_tests {
         assert_ne!(here, there);
         assert_eq!(last(), at(here));
         assert_eq!(sent(&app), [at(here)]);
-        assert_eq!(
-            app.status.as_ref().unwrap().message,
-            format!("Port {there} on links-test opens as port {here} on this computer.")
-        );
+        let said = format!("Port {there} on links-test opens as port {here} on this computer.");
+        assert!(notice_messages(&app).contains(&said.as_str()));
 
         // A window that is at the device already keeps what it loaded.
         drop(app.update(popup(at(here))));
