@@ -1491,6 +1491,22 @@ impl Registry {
     /// The runs that were cut off and that the daemon has go on by themselves,
     /// this one or a later version once it is back.
     pub(in crate::host) fn cut_off_runs_going_on(&self) -> Result<Vec<CutRun>, String> {
+        self.cut_off_runs(false)
+    }
+
+    /// Every unfinished run that was cut off and may still go on by itself,
+    /// including one already running again in the same session ID.
+    pub(in crate::host) fn cut_off_runs_active(&self) -> Result<Vec<CutRun>, String> {
+        self.cut_off_runs(true)
+    }
+
+    fn cut_off_runs(&self, include_same_session: bool) -> Result<Vec<CutRun>, String> {
+        let active = if include_same_session {
+            "r.state IN ('accepted', 'running', 'waiting')"
+        } else {
+            "(r.state = 'accepted'
+              OR r.state IN ('running', 'waiting') AND a.session_id IS NOT l.session)"
+        };
         let rows = self
             .db
             .prepare_cached(&format!(
@@ -1498,8 +1514,7 @@ impl Registry {
                         r.state = 'accepted' AND {newer}, a.id FROM agent_run_limits l
                  JOIN agent_runs r ON r.id = l.run JOIN live_agents a ON a.id = r.agent
                  WHERE l.cut IN ({CUT}, {CUT_COUNTED})
-                   AND (r.state = 'accepted'
-                        OR r.state IN ('running', 'waiting') AND a.session_id IS NOT l.session)",
+                   AND {active}",
                 newer = holds::WAITS_FOR_NEWER,
             ))
             .map_err(|error| error.to_string())?
