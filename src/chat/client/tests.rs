@@ -536,7 +536,6 @@ fn recovery_restore_reports_a_conversation_the_update_stopped() {
         false,
         None,
         None,
-        None,
         |_| {},
     )
     .err()
@@ -787,7 +786,6 @@ fn attach_to_a_daemon_that(intent: Intent, refusal: Option<ipc::ProtocolError>) 
         false,
         None,
         None,
-        None,
         |_| {},
     )
     .err()
@@ -903,7 +901,6 @@ fn a_device_windows_rejoin_uses_only_the_no_start_bridge_and_says_what_it_found(
                 intent,
                 None,
                 false,
-                None,
                 |_| {},
             )
             .err()
@@ -1105,7 +1102,6 @@ fn switch_on(
             Intent::Start,
             None,
             false,
-            None,
             Some(AccountMove {
                 source,
                 automatic: Some((7, cancel)),
@@ -1234,7 +1230,6 @@ fn a_move_without_an_answer_is_told_from_one_that_was_refused() {
             Intent::Start,
             None,
             false,
-            None,
             Some(AccountMove {
                 source,
                 automatic: Some((7, SwitchCancel::default())),
@@ -2313,7 +2308,6 @@ fn pane_first_send_keeps_its_basis_and_candidate_while_publication_is_pending() 
         false,
         None,
         None,
-        None,
         Some(PaneConnection::FirstSend(pane)),
         |_| {},
     )
@@ -2588,7 +2582,6 @@ fn failed_saved_claude_restore_sends_no_start_request() {
         false,
         None,
         None,
-        None,
         |_| {},
     );
     assert!(result.is_err());
@@ -2777,7 +2770,6 @@ fn an_explicit_shared_pane_resume_does_not_fall_back_to_history() {
         false,
         None,
         None,
-        None,
         Some(PaneConnection::Resume(origin)),
         |_| {},
     )
@@ -2889,7 +2881,6 @@ fn direct_same_id_start_waits_for_the_exact_queue_and_keeps_it_on_start_refusal(
             false,
             None,
             None,
-            None,
             move |wake| {
                 if let Wake::ExitedQueue(source, messages) = wake {
                     let _ = send.send((source, messages));
@@ -2976,7 +2967,6 @@ fn acp_sign_in_resume_keeps_its_pane_and_learns_an_unnamed_conversation() {
             Intent::Resume,
             None,
             false,
-            None,
             None,
             None,
             |_| {},
@@ -3145,7 +3135,6 @@ fn a_hidden_native_reader_finishes_the_prior_queue_before_reading_a_new_exit() {
         false,
         None,
         None,
-        None,
         move |wake| {
             if let Wake::CompletedQueue {
                 source,
@@ -3292,7 +3281,6 @@ fn a_refused_completed_queue_page_allows_exact_recovery_after_reattach() {
             Intent::Restore,
             None,
             false,
-            None,
             None,
             None,
             move |wake| {
@@ -3941,7 +3929,6 @@ fn recovery_restore_does_not_autostart_a_missing_daemon() {
             Intent::RestoreExisting,
             None,
             false,
-            None,
             |_| {},
         );
         let failure = result.err().expect("missing daemon must refuse attachment");
@@ -3975,7 +3962,6 @@ fn recovery_restore_does_not_autostart_a_missing_daemon() {
             Intent::RestoreExisting,
             None,
             false,
-            None,
             |_| {},
         )
         .err()
@@ -3991,7 +3977,6 @@ fn recovery_restore_does_not_autostart_a_missing_daemon() {
             Intent::Restore,
             None,
             false,
-            None,
             |_| {},
         )
         .err()
@@ -4103,7 +4088,6 @@ fn recovery_restore_missing_claude_and_codex_never_prepare_or_start_a_provider()
                     false,
                     None,
                     None,
-                    None,
                     |_| {},
                 );
                 let failure = result.err().expect("missing exact lineage must refuse");
@@ -4195,7 +4179,6 @@ fn recovery_restore_preserves_typed_refusals_without_provider_requests() {
             false,
             None,
             None,
-            None,
             |_| {},
         )
         .err()
@@ -4275,7 +4258,6 @@ fn recovery_restore_keeps_permanent_attach_refusals_as_they_are() {
             Intent::RestoreExisting,
             None,
             false,
-            None,
             None,
             None,
             |_| {},
@@ -4385,7 +4367,6 @@ fn existing_only_restore_does_not_use_restart_capable_lookup_on_an_older_daemon(
         Intent::RestoreExisting,
         None,
         false,
-        None,
         None,
         None,
         |_| {},
@@ -4650,7 +4631,6 @@ fn parked_codex_retry_prepares_the_exact_saved_pane_or_managed_chat() {
             false,
             None,
             None,
-            None,
             origin.map(PaneConnection::Resume),
             |_| {},
         )
@@ -4716,7 +4696,6 @@ fn parked_codex_restore_existing_and_older_retry_never_prepare() {
             intent,
             None,
             false,
-            None,
             None,
             None,
             |_| {},
@@ -5140,7 +5119,6 @@ fn exact_existing_attachment_sends_nothing_past_a_mismatched_daemon_handshake() 
         None,
         false,
         None,
-        None,
         Some(AttachmentTarget::Exact),
         |_| {},
     );
@@ -5266,7 +5244,6 @@ fn canonical_upgrade_requires_exact_lineage_before_attach_and_never_starts() {
             Intent::Restore,
             None,
             false,
-            None,
             None,
             Some(AttachmentTarget::Upgrade(Box::new(expected.clone()))),
             |_| {},
@@ -5659,7 +5636,6 @@ fn a_read_ahead_is_one_quiet_read_of_a_hidden_chat() {
         false,
         None,
         None,
-        None,
         move |wake| {
             let _ = wake_tx.send(wake);
         },
@@ -5881,7 +5857,6 @@ fn hidden_wire_client_releases_history_and_reveals_at_the_same_generation() {
         Intent::Start,
         None,
         false,
-        None,
         None,
         None,
         move |wake| {
@@ -6117,7 +6092,6 @@ fn a_read_refused_because_the_chat_just_hid_leaves_its_kept_body_unmarked() {
         false,
         None,
         None,
-        None,
         move |wake| {
             let _ = wake_tx.send(wake);
         },
@@ -6323,7 +6297,6 @@ fn a_read_refused_after_a_hide_the_chat_has_undone_is_made_again() {
         Intent::Start,
         None,
         false,
-        None,
         None,
         None,
         move |wake| {
@@ -6551,7 +6524,6 @@ fn read_fails_once(retryable: bool) {
         Intent::Start,
         None,
         false,
-        None,
         None,
         None,
         move |wake| {
@@ -6878,7 +6850,6 @@ fn hidden_control_subscribers_advance_metadata_without_rehydration_loops() {
         false,
         None,
         None,
-        None,
         move |wake| {
             let _ = wake_tx.send(wake);
         },
@@ -7068,7 +7039,6 @@ fn final_wire_body_respects_frozen_handoff_and_keeps_ordinary_cold_fallback() {
             Intent::Start,
             None,
             false,
-            None,
             None,
             None,
             move |wake| {
@@ -7315,7 +7285,6 @@ fn paused_wire_publication(visibility: Option<bool>) {
         Intent::Start,
         None,
         false,
-        None,
         None,
         None,
         move |wake| {
@@ -7605,7 +7574,6 @@ fn second_hide_reveal_fences_full_hydration_derived_from_metadata() {
         false,
         None,
         None,
-        None,
         move |wake| {
             let _ = wake_tx.send(wake);
         },
@@ -7871,7 +7839,6 @@ fn wire_updates_share_retained_items_and_request_full_resync_on_invalid_patch() 
         false,
         None,
         None,
-        None,
         move |wake| {
             let _ = wake_tx.send(wake);
         },
@@ -8077,7 +8044,6 @@ fn a_conversation_prefix_can_visit_pages_over_the_clipboard_limit_and_cancel() {
         false,
         None,
         None,
-        None,
         |_| {},
     )
     .unwrap();
@@ -8159,7 +8125,6 @@ fn requests_parked_before_reply_admission_fail_after_the_reader_drains() {
         Intent::Start,
         None,
         false,
-        None,
         None,
         None,
         move |wake| {
@@ -8330,7 +8295,6 @@ fn attached_for_find(
         Intent::Start,
         None,
         false,
-        None,
         None,
         None,
         |_| {},
@@ -8727,7 +8691,6 @@ fn text_copy_pending_requests_fail_on_disconnect_and_explicit_close() {
             false,
             None,
             None,
-            None,
             |_| {},
         )
         .unwrap();
@@ -8828,7 +8791,6 @@ fn manually_retrying_text_copy_after_an_interrupted_page_starts_at_offset_zero()
         Intent::Start,
         None,
         false,
-        None,
         None,
         None,
         |_| {},
@@ -9045,7 +9007,6 @@ fn text_copy_wire_is_request_specific_bounded_and_pages_exact_raw_utf8() {
                 false,
                 None,
                 None,
-                None,
                 |_| {},
             )
             .unwrap(),
@@ -9232,7 +9193,6 @@ fn file_changes_replies_are_request_specific_across_clients_and_coalesced_update
                 Intent::Start,
                 None,
                 false,
-                None,
                 None,
                 None,
                 |_| {},
@@ -9497,7 +9457,6 @@ fn unavailable_presentation_disables_readiness_but_preserves_body_and_copy_autho
         false,
         None,
         None,
-        None,
         move |wake| {
             if matches!(wake, Wake::Changed) {
                 let _ = changed.send(());
@@ -9631,7 +9590,6 @@ fn retirement_wire(
         Intent::Start,
         None,
         false,
-        None,
         None,
         None,
         wake,
@@ -9869,7 +9827,6 @@ fn retirement_worker_start_failure_refuses_before_handshake_or_payload_admission
         false,
         None,
         None,
-        None,
         |_| {},
     );
     let Err(error) = result else {
@@ -9986,7 +9943,6 @@ fn an_idle_hide_reports_the_installed_policy_without_another_source_frame() {
         Intent::Start,
         None,
         false,
-        None,
         None,
         None,
         |_| {},
@@ -10267,7 +10223,6 @@ fn a_chat_on_its_readiness_connection_handshakes_once() {
         false,
         None,
         None,
-        None,
         |_| {},
     )
     .err()
@@ -10314,7 +10269,6 @@ fn a_proven_connection_to_another_daemon_fails_as_its_refusal_would() {
             Intent::Start,
             Some(expected.clone()),
             false,
-            None,
             None,
             None,
             |_| {},
@@ -10390,7 +10344,6 @@ fn starting_a_chat_connects_to_the_daemon_once() {
             Intent::Start,
             None,
             false,
-            None,
             |_| {},
         )
         .err()

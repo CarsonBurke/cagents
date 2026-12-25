@@ -559,7 +559,7 @@ fn a_fenced_reanchor_receipt_can_finish_while_an_unrelated_modal_is_open() {
     let callback = crate::pull_request_review::Action::Discussion(Action::Reanchored {
         generation: state.generation,
         composer_revision: state.discussion.composer_revision,
-        context: state.context.clone().unwrap(),
+        context: Box::new(state.context.clone().unwrap()),
         result: Ok(mapped.clone()),
         away: false,
     });
@@ -587,7 +587,7 @@ fn late_reanchor_cannot_retarget_a_replacement_reply() {
     drop(state.update_discussion(Action::Reanchored {
         generation: state.generation,
         composer_revision,
-        context,
+        context: Box::new(context),
         result: Ok(anchor()),
         away: false,
     }));
@@ -612,7 +612,7 @@ fn selecting_another_gutter_anchor_invalidates_an_inflight_mapping() {
     drop(state.update_discussion(Action::Reanchored {
         generation: state.generation,
         composer_revision,
-        context,
+        context: Box::new(context),
         result: Ok(anchor()),
         away: false,
     }));
@@ -639,7 +639,7 @@ fn same_draft_mapping_preserves_text_typed_while_git_runs() {
     drop(state.update_discussion(Action::Reanchored {
         generation: state.generation,
         composer_revision,
-        context,
+        context: Box::new(context),
         result: Ok(mapped.clone()),
         away: false,
     }));
@@ -1559,7 +1559,7 @@ fn putting_a_moved_comment_on_the_latest_changes_goes_to_it() {
     let answered = state.update_discussion(Action::Reanchored {
         generation: state.generation,
         composer_revision: state.discussion.composer_revision,
-        context: state.context.clone().unwrap(),
+        context: Box::new(state.context.clone().unwrap()),
         result: Ok(anchor()),
         away: false,
     });
@@ -1586,7 +1586,7 @@ fn putting_a_moved_comment_on_the_latest_changes_goes_to_it() {
     let answer = Action::Reanchored {
         generation: state.generation,
         composer_revision: state.discussion.composer_revision,
-        context: state.context.clone().unwrap(),
+        context: Box::new(state.context.clone().unwrap()),
         result: Ok(anchor()),
         away: false,
     };
@@ -2459,6 +2459,30 @@ fn review_popover_is_disclosed_on_demand_and_closing_it_drops_a_confirmation() {
         state.discussion.confirmation.is_none(),
         "reopening must not land on a stale confirmation"
     );
+}
+
+/// On your own pull request the popover says once, beside the choices it
+/// greys, that you can only comment, and on another's not at all.
+#[test]
+fn a_review_of_your_own_pull_request_says_once_what_you_cannot_do() {
+    for own in [true, false] {
+        let mut state = ready();
+        state.context.as_mut().unwrap().viewer_is_author = own;
+        drop(state.update_discussion(Action::ToggleReview));
+        let texts = crate::pull_request_review::tests::element_texts(state.review_popup_for_test());
+        let said: Vec<_> = texts
+            .iter()
+            .filter(|text| text.contains("your own pull request"))
+            .collect();
+        if own {
+            assert_eq!(
+                said,
+                ["You can’t approve or request changes on your own pull request."]
+            );
+        } else {
+            assert!(said.is_empty(), "{said:?}");
+        }
+    }
 }
 
 #[test]

@@ -7,6 +7,15 @@ thread_local! {
 mod lifecycle;
 mod snapshot_install;
 
+/// Whether taking in a publication passed over the transcript's prepared
+/// messages ([`Runtime::prepare_transcript_cache`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::app) enum TranscriptPass {
+    Made,
+    /// It showed nothing new, or the chat is hidden and prepares nothing.
+    Skipped,
+}
+
 impl Runtime {
     pub(in crate::app) fn completion_token(&self) -> Option<completion::Token> {
         let caret = self.composer.cursor();
@@ -532,6 +541,7 @@ impl Runtime {
             return false;
         }
         let changed = draft.changed;
+        self.withdraw_dictated_send();
         if !edited {
             self.mutate_attachment_draft(draft_input::Mutation::Attachments);
         }
@@ -797,7 +807,8 @@ impl Runtime {
         if self.has_unsent_words_or_attachments() || self.history.is_browsing() {
             self.history.remember_recoverable(text, attachments);
             self.note(
-                "At the start of the composer, press Up to recall the refused prompt.".into(),
+                "At the start of the composer, press Up to recall the message that wasn't sent."
+                    .into(),
             );
         } else {
             self.show_refused_prompt(text, attachments);
@@ -1141,6 +1152,30 @@ impl Runtime {
             .filter(|followup| followup.restored != Some(update_held::Restored::Doubtful))
     }
 
+    /// Those of [`Self::going_followups`] that go next, as one prompt: a
+    /// command by itself, or else all before the next command.
+    pub(super) fn next_followups(&self, snapshot: &Snapshot) -> Vec<&Followup> {
+        let mut going = self.going_followups();
+        let Some(first) = going.next() else {
+            return Vec::new();
+        };
+        let mut next = vec![first];
+        if !is_command(&first.text, snapshot) {
+            next.extend(going.take_while(|followup| !is_command(&followup.text, snapshot)));
+        }
+        next
+    }
+
+    /// Whether a command is among several messages held here, which the
+    /// composer would make one message of.
+    pub(super) fn holds_command_among_others(&self) -> bool {
+        self.followups.len() > 1
+            && self
+                .followups
+                .iter()
+                .any(|followup| is_command(&followup.text, &self.snapshot))
+    }
+
     /// Whether what this window holds waits for its account to have usage
     /// again, or for the conversation to move to one that has. The turn these
     /// messages follow would only fail them there.
@@ -1318,6 +1353,27 @@ impl Runtime {
         for recall in &mut self.recalling {
             recall.doubtful = true;
         }
+    }
+
+    /// The messages asked back whose text has not returned, in the order they
+    /// waited. What the provider last said comes first: an answer, or that it
+    /// ended with its queue, returns the text to the draft here.
+    pub(super) fn unanswered_take_backs(&mut self) -> Vec<chat::QueuedMessage> {
+        let last = self.latest_snapshot();
+        self.settle_recalls(&last);
+        self.restore_exited_queue();
+        let mut unanswered: Vec<_> = self
+            .recalling
+            .iter()
+            .filter(|recall| recall.returns && !self.queue_taken_back(&recall.message.id))
+            .map(|recall| recall.message.clone())
+            .collect();
+        unanswered.sort_by_key(|message| {
+            last.queued_messages
+                .iter()
+                .position(|queued| queued.id == message.id)
+        });
+        unanswered
     }
 
     /// Nothing more will be said of these: the queue they wait in ended, and
@@ -1963,7 +2019,13 @@ impl Runtime {
             return false;
         }
         self.dismiss_suggestion();
-        self.replace_edited_draft(text_editor::Content::with_text(&expected.text));
+        // What is still loading into the empty draft follows it.
+        self.insert_in_draft(
+            text_editor::Content::with_text(&expected.text),
+            0,
+            attachment_draft::Side::After,
+        );
+        self.end_history_walk();
         true
     }
 
@@ -1982,8 +2044,10 @@ impl Runtime {
             self.end_colour_waits();
             self.selection_document.get_mut().retarget();
             self.file_suggestions.clear();
-            self.attachment_inserts.keep_reopened();
-            self.mutate_attachment_draft(draft_input::Mutation::Replace(target.into()));
+            self.keep_reopened_attachments();
+            // The draft stays as it is, and so does a Send waiting for the
+            // last dictated words, unless something it was to carry goes.
+            self.follow_draft_change(draft_input::Mutation::Replace(target.into()));
             if self.draft_permission.pending.is_some() {
                 // A failed first send can restore this recipe under the new
                 // target. The old target's worker cannot answer it.
@@ -1991,6 +2055,7 @@ impl Runtime {
             }
             // The same goes for the model its settings name.
             self.configured_model.retarget();
+            self.limit_wait.retarget();
             self.target = target;
         }
     }
@@ -2026,6 +2091,21 @@ impl Runtime {
             None => draft_input::Mutation::Attachments,
         });
         self.set_draft(composer);
+    }
+
+    /// Adds `text` after what the composer shows, with `apart` between them.
+    /// What is still loading keeps its place.
+    pub(super) fn append_to_draft(&mut self, text: &str, apart: &str) {
+        // A recalled message is the draft from here on, so what loads into
+        // it stays too.
+        self.adopt_recalled_prompt();
+        let written = self.composer.text();
+        let apart = if written.trim().is_empty() { "" } else { apart };
+        self.insert_in_draft(
+            text_editor::Content::with_text(&format!("{written}{apart}{text}")),
+            written.len(),
+            attachment_draft::Side::Before,
+        );
     }
 
     fn set_draft(&mut self, composer: quotes::Composer) {
@@ -2695,7 +2775,7 @@ impl Runtime {
                         field.id != chat::DENIAL_NOTE
                             || (action == chat::DENY && self.denial_notes.contains(&request.id))
                     })
-                    .cloned()
+                    .map(|value| value.sent(field))
                     .unwrap_or_default(),
             })
             .collect()
@@ -3279,6 +3359,17 @@ impl Runtime {
         self.account_picker = false;
         self.account_query = None;
     }
+
+    /// Closes the lists of where and how a chat starts, which are not drawn
+    /// once it has: one left open would go on taking the composer's keys.
+    pub(in crate::app) fn close_start_pickers(&mut self) {
+        self.model_picker = None;
+        self.close_account_picker();
+        self.close_scope_picker();
+        // The permissions stay open, with the keyboard if they have it.
+        self.picker_keyboard &= self.permission_picker;
+    }
+
     /// Whether this draft's provider, model and account can still change: it
     /// has not started, and its first message is not on its way.
     pub(in crate::app) fn choosing(&self) -> bool {
@@ -3433,11 +3524,8 @@ impl Runtime {
                 changed = true;
             }
         }
-        if changed && self.visible.load(Ordering::Relaxed) {
-            let snapshot = self.snapshot.clone();
-            self.prepare_transcript_cache(&snapshot);
-        }
         if changed {
+            self.prepare_again();
             // A search reads links as their labels, which have just changed.
             self.refresh_find_work();
         }
@@ -3487,10 +3575,7 @@ impl Runtime {
                 cached.rehighlight(theme);
             }
         }
-        if self.visible.load(Ordering::Relaxed) {
-            let snapshot = self.snapshot.clone();
-            self.prepare_transcript_cache(&snapshot);
-        }
+        self.prepare_again();
     }
 
     /// Whether a turn runs, as the provider last said.
@@ -4219,8 +4304,47 @@ impl Runtime {
         &mut self,
         snapshot: &Snapshot,
     ) -> preparation::MetadataRetirement {
+        #[cfg(test)]
+        TRANSCRIPT_PASSES.with(|passes| passes.set(passes.get() + 1));
         self.preparation.take_deferred();
         self.prepare_transcript_cache_from(snapshot, None)
+    }
+
+    /// Prepares the shown transcript again after a change to what it was
+    /// prepared with. A warm hidden chat puts that off until it is shown.
+    pub(super) fn prepare_again(&mut self) {
+        if self.visible.load(Ordering::Relaxed) {
+            let snapshot = self.snapshot.clone();
+            self.prepare_transcript_cache(&snapshot);
+        } else if self.warm.is_some() {
+            self.preparation.defer(0);
+        }
+    }
+
+    /// Whether a warm chat shown again with nothing new still has messages to
+    /// prepare: work put off or unfinished when it hid, or a row waiting for
+    /// the text before it.
+    pub(super) fn owes_return_pass(&self) -> bool {
+        self.preparation.owes_pass(self.target)
+            || self
+                .prose_layout
+                .missing_prefix
+                .values()
+                .any(|status| *status == logical_prose::MissingPrefix::Reading)
+    }
+
+    /// Whether an open launch shows a report that was never prepared open.
+    /// Grouping finds what folds where only after an install's pass, and does
+    /// not prepare it while the chat is hidden.
+    pub(super) fn folded_report_unprepared(&self) -> bool {
+        self.selected_subagent.is_none()
+            && self.reports.values().any(|&(launch, _)| {
+                self.snapshot.items.get(launch).is_some_and(|launch| {
+                    self.folded_report(launch).is_some_and(|(_, cached)| {
+                        !cached.diagnostic && cached.report_expanded != Some(true)
+                    }) && self.row_expanded(launch)
+                })
+            })
     }
 
     pub(in crate::app) fn prepare_local_prompt(&mut self) {
@@ -4284,10 +4408,14 @@ impl Runtime {
         let mut dirty_parent_all =
             is_parent && self.cache_synced_stamp.get() != Some(self.cache.stamp());
         let mut dirty_parent_items: Vec<usize> = Vec::new();
+        // Whether an entry changed that no dirty row accounts for. A pass that
+        // changes nothing keeps the cache's stamp, and with it whatever was
+        // derived from the cache.
+        let mut entries_changed = false;
         let cache = if context.is_some() {
             &mut self.child_cache
         } else {
-            self.cache.edit()
+            self.cache.edit_unstamped()
         };
         // Each transcript has its own streaming lifecycle: a child can keep
         // running after the parent finishes. Only its newest item can grow;
@@ -4414,6 +4542,7 @@ impl Runtime {
             if is_parent {
                 dirty_parent_all = true;
             }
+            entries_changed = true;
             // Reused rows must belong to the exact source in this context, at
             // their current key. A duplicate ID's alias may have disappeared.
             let current: HashSet<_> = items.iter().map(Arc::as_ptr).collect();
@@ -4466,7 +4595,7 @@ impl Runtime {
                     self.preparation.forget(key);
                     let mut cached = CachedItem::preparing(item, theme);
                     cached.reader_memory = self.scroll_memory.clone();
-                    cached.figures = self.figures.shared(false).finished(item.at);
+                    cached.figures = self.figures.shared(false).finished(key, item.at);
                     cache.insert(key.to_owned(), cached);
                     presentation_changed = true;
                     if is_parent {
@@ -4512,7 +4641,10 @@ impl Runtime {
                     cached.diagnostic = true;
                     cached.item = Some(item.clone());
                     cached.reader_memory = self.scroll_memory.clone();
-                    cached.figures = self.figures.shared(context.is_some()).finished(item.at);
+                    cached.figures = self
+                        .figures
+                        .shared(context.is_some())
+                        .finished(key, item.at);
                     cached.reader_context.clone_from(&context);
                     cache.insert(key.to_owned(), cached);
                     presentation_changed = true;
@@ -4536,7 +4668,10 @@ impl Runtime {
                         CachedItem::updated(&item.content, theme, previous, false, false, None);
                     cached.item = Some(item.clone());
                     cached.reader_memory = self.scroll_memory.clone();
-                    cached.figures = self.figures.shared(context.is_some()).finished(item.at);
+                    cached.figures = self
+                        .figures
+                        .shared(context.is_some())
+                        .finished(key, item.at);
                     cached.reader_context.clone_from(&context);
                     cache.insert(key.to_owned(), cached);
                     presentation_changed = true;
@@ -4620,6 +4755,7 @@ impl Runtime {
                         .replace(item.clone())
                         .unwrap();
                     retired_metadata.push(old);
+                    entries_changed = true;
                 }
                 let current = cache.get(key);
                 let exact = current
@@ -4702,6 +4838,7 @@ impl Runtime {
                     let cached = cache
                         .entry(key.to_owned())
                         .or_insert_with(|| CachedItem::preparing(item, theme));
+                    entries_changed |= !cached.preparing || report_reveal;
                     cached.preparing = true;
                     if report {
                         cached.report_expanded = Some(true);
@@ -4710,7 +4847,10 @@ impl Runtime {
                         cached.placeholder |= report_reveal;
                     }
                     cached.reader_memory = self.scroll_memory.clone();
-                    cached.figures = self.figures.shared(context.is_some()).finished(item.at);
+                    cached.figures = self
+                        .figures
+                        .shared(context.is_some())
+                        .finished(key, item.at);
                     cached.reader_context.clone_from(&context);
                     if self.preparation.was_deferred() {
                         // A saved row that waits is met again at the head of
@@ -4740,7 +4880,10 @@ impl Runtime {
                 });
             if let Some(cached) = cache.get_mut(key) {
                 cached.reader_memory = self.scroll_memory.clone();
-                cached.figures = self.figures.shared(context.is_some()).finished(item.at);
+                cached.figures = self
+                    .figures
+                    .shared(context.is_some())
+                    .finished(key, item.at);
                 cached.reader_context.clone_from(&context);
                 if is_picture(&item.content) {
                     // Snapshot items are immutable. A retained Arc makes the
@@ -4750,15 +4893,28 @@ impl Runtime {
                     image_changed = cached.image_item.as_ref().is_none_or(|previous| {
                         !Arc::ptr_eq(previous, item) && previous.content != item.content
                     });
-                    if !image_changed {
+                    if !image_changed
+                        && cached
+                            .image_item
+                            .as_ref()
+                            .is_none_or(|previous| !Arc::ptr_eq(previous, item))
+                    {
                         cached.image_item = Some(item.clone());
+                        entries_changed = true;
                     }
                 }
                 let unchanged = cached.item.as_ref().is_some_and(|previous| {
                     Arc::ptr_eq(previous, item) || previous.content == item.content
                 });
                 if unchanged {
-                    cached.item = Some(item.clone());
+                    if cached
+                        .item
+                        .as_ref()
+                        .is_none_or(|previous| !Arc::ptr_eq(previous, item))
+                    {
+                        cached.item = Some(item.clone());
+                        entries_changed = true;
+                    }
                     if !growing {
                         // Prose whose source is provisional went to the worker above;
                         // other items never have a provisional source.
@@ -4799,7 +4955,10 @@ impl Runtime {
             }
             cached.item = Some(item.clone());
             cached.reader_memory = self.scroll_memory.clone();
-            cached.figures = self.figures.shared(context.is_some()).finished(item.at);
+            cached.figures = self
+                .figures
+                .shared(context.is_some())
+                .finished(key, item.at);
             cached.reader_context.clone_from(&context);
             cache.insert(key.to_owned(), cached);
             presentation_changed = true;
@@ -4831,6 +4990,10 @@ impl Runtime {
         }
         self.child_cache_context.clone_from(&context);
         if is_parent {
+            // Rows are marked dirty only for the state their stamp names.
+            if entries_changed || !dirty_parent_items.is_empty() {
+                self.cache.restamp();
+            }
             let mut dirty = self.dirty_transcript_items.borrow_mut();
             if dirty_parent_all {
                 dirty.mark_all();
@@ -4995,13 +5158,10 @@ impl Runtime {
                 .any(|key| !parsed_with.reads_alike(&labels, key));
         if stale && cached.relabel() {
             self.preparation.forget(id);
-            if self.visible.load(Ordering::Relaxed) {
-                if self.selected_subagent.is_none() {
-                    self.mark_cache_synced();
-                }
-                let snapshot = self.snapshot.clone();
-                self.prepare_transcript_cache(&snapshot);
+            if self.visible.load(Ordering::Relaxed) && self.selected_subagent.is_none() {
+                self.mark_cache_synced();
             }
+            self.prepare_again();
         }
         if self.selected_subagent.is_none() {
             let mut dirty = self.dirty_transcript_items.borrow_mut();
@@ -5025,5 +5185,6 @@ impl Runtime {
         self.presentation_revision = self.presentation_revision.wrapping_add(1);
         self.find_navigation.changed_document();
         self.refresh_find();
+        images::sync_answer_viewer(self);
     }
 }
