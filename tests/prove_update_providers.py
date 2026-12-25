@@ -514,6 +514,13 @@ class OhMyPiTests(LinesConversation, PrivateRoot):
             return {"completed": "completed", "aborted": "stopped"}[result["status"]]
         return ended
 
+    def hold(self, text):
+        """A prompt whose first command runs. Until then the turn would read
+        at once what is sent into it, and hold nothing back."""
+        ended = self.prompt(text)
+        self.client.wait(lambda frame: frame["type"] == "tool_execution_start")
+        return ended
+
     def stop(self):
         self.client.request({"type": "abort"})
 
@@ -528,8 +535,7 @@ class OhMyPiTests(LinesConversation, PrivateRoot):
 
     def test_messages_sent_into_a_turn_are_read_in_their_turn(self):
         self.open()
-        ended = self.prompt("Hold [torture-prompt: A steps=2 sleep=0.3]")
-        self.await_event("prompt_start", "A")
+        ended = self.hold("Hold [torture-prompt: A steps=2 sleep=0.3]")
         self.client.request({"type": "follow_up", "message": "Later [torture-prompt: F steps=1 sleep=0.05]"})
         self.client.request({"type": "steer", "message": "Mail [torture-mail: M]"})
         self.assertEqual(self.client.request({"type": "get_state"})["data"]["queuedMessageCount"], 2)
@@ -541,9 +547,7 @@ class OhMyPiTests(LinesConversation, PrivateRoot):
 
     def test_a_stop_hands_back_what_was_not_read(self):
         self.open()
-        ended = self.prompt("Hold [torture-prompt: A steps=2 sleep=2]")
-        # Before its first command runs, the turn would still read the mail.
-        self.client.wait(lambda frame: frame["type"] == "tool_execution_start")
+        ended = self.hold("Hold [torture-prompt: A steps=2 sleep=2]")
         self.client.request({"type": "steer", "message": "Mail [torture-mail: M]"})
         reply = self.client.request({"type": "abort_and_restore_queue"})
         self.assertEqual(reply["data"], {"steering": [{"text": "Mail [torture-mail: M]"}], "followUp": []})
