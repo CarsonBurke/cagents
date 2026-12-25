@@ -66,6 +66,8 @@ enum MakeWorktree {
     MakeAndRefuse,
     /// Makes it and closes the connection without answering.
     MakeAndLose,
+    /// Refuses without making it, as when Git can't.
+    Refuse,
     /// Closes the connection without making it or answering, as a daemon
     /// that stops does.
     Lose,
@@ -172,6 +174,19 @@ impl Computer {
 
     fn project_id(&self) -> String {
         self.checkout.repository.to_string_lossy().into_owned()
+    }
+
+    /// What the daemon is asked for a worktree that is there already.
+    fn finds_a_worktree(&self) -> [ClientRequest; 2] {
+        [
+            ClientRequest::ReadWorkspaceModel,
+            ClientRequest::DeviceOperation {
+                operation: device_service::Operation::Git {
+                    root: self.checkout.main.clone(),
+                    operation: device_service::GitOperation::Worktrees,
+                },
+            },
+        ]
     }
 
     fn channel(
@@ -358,38 +373,60 @@ impl Computer {
                     ClientRequest::DeviceOperation {
                         operation:
                             device_service::Operation::Git {
+                                operation: device_service::GitOperation::Worktrees,
+                                ..
+                            },
+                    } => ServerMessage::Response {
+                        response: ServerResponse::DeviceOperation {
+                            reply: device_service::Reply::Text(String::new()),
+                        },
+                    },
+                    ClientRequest::DeviceOperation {
+                        operation:
+                            device_service::Operation::Git {
                                 root,
                                 operation:
                                     device_service::GitOperation::CreateWorktree { name, branch },
                             },
                     } => {
-                        if let MakeWorktree::Lose = make_worktree {
-                            break;
-                        }
+                        let refused = ServerMessage::Error(ProtocolError {
+                            code: ProtocolErrorCode::InvalidRequest,
+                            message: format!("a branch named '{branch}' already exists"),
+                            retryable: false,
+                        });
                         let folder = root.join(".worktrees").join(name);
-                        git(
-                            &root,
-                            &[
-                                "worktree",
-                                "add",
-                                "--quiet",
-                                "-b",
-                                &branch,
-                                &folder.to_string_lossy(),
-                            ],
-                        );
+                        let make = || {
+                            git(
+                                &root,
+                                &[
+                                    "worktree",
+                                    "add",
+                                    "--quiet",
+                                    "-b",
+                                    &branch,
+                                    &folder.to_string_lossy(),
+                                ],
+                            );
+                        };
                         match make_worktree {
-                            MakeWorktree::Make => ServerMessage::Response {
-                                response: ServerResponse::DeviceOperation {
-                                    reply: device_service::Reply::Text("Created".into()),
-                                },
-                            },
-                            MakeWorktree::MakeAndRefuse => ServerMessage::Error(ProtocolError {
-                                code: ProtocolErrorCode::InvalidRequest,
-                                message: format!("a branch named '{branch}' already exists"),
-                                retryable: false,
-                            }),
-                            MakeWorktree::MakeAndLose | MakeWorktree::Lose => break,
+                            MakeWorktree::Make => {
+                                make();
+                                ServerMessage::Response {
+                                    response: ServerResponse::DeviceOperation {
+                                        reply: device_service::Reply::Text("Created".into()),
+                                    },
+                                }
+                            }
+                            MakeWorktree::MakeAndRefuse => {
+                                make();
+                                refused
+                            }
+                            MakeWorktree::MakeAndLose => {
+                                make();
+                                break;
+                            }
+                            MakeWorktree::Refuse => refused,
+                            MakeWorktree::Lose => break,
                         }
                     }
                     ClientRequest::Agent {
@@ -769,7 +806,7 @@ fn a_new_worktree_is_made_as_the_desktop_makes_one_and_a_retry_finds_it() {
         json!({"project": computer.project_id(), "branch": "feature"}),
     );
     assert_eq!(done.unwrap(), Done::Worktree("feature".into()));
-    assert_eq!(asked, [ClientRequest::ReadWorkspaceModel]);
+    assert_eq!(asked, computer.finds_a_worktree());
 }
 
 #[test]
@@ -1520,13 +1557,38 @@ fn a_worktree_whose_answer_was_lost_is_found_when_asked_again() {
     computer.make_worktree = MakeWorktree::Make;
     let (done, asked) = ask(&computer, "lost");
     assert_eq!(done.unwrap(), Done::Worktree("lost".into()));
-    assert_eq!(asked, [ClientRequest::ReadWorkspaceModel]);
+    // It waits for the daemon, which may still be setting the worktree up.
+    assert_eq!(asked, computer.finds_a_worktree());
 
     // A repeat sent while the first was still being made is refused by
     // Git, and answers with what the first made.
     computer.make_worktree = MakeWorktree::MakeAndRefuse;
     let (done, _) = ask(&computer, "raced");
     assert_eq!(done.unwrap(), Done::Worktree("raced".into()));
+}
+
+#[test]
+fn a_worktree_git_is_still_filling_is_not_answered_as_made() {
+    let mut computer = Computer::new();
+    // Git names a new worktree's branch before it writes the files, and
+    // writes the index once they are all there.
+    std::fs::remove_file(computer.checkout.repository.join("worktrees/feature/index")).unwrap();
+    computer.make_worktree = MakeWorktree::Refuse;
+    let (code_, asked) = code(computer.ask(
+        "worktree.create",
+        json!({"project": computer.project_id(), "branch": "feature"}),
+    ));
+    assert_eq!(code_, api::ErrorCode::BadRequest);
+    assert!(
+        matches!(
+            asked[..],
+            [
+                ClientRequest::ReadWorkspaceModel,
+                ClientRequest::DeviceOperation { .. }
+            ]
+        ),
+        "{asked:?}"
+    );
 }
 
 #[test]
@@ -1930,6 +1992,123 @@ fn options_offer_the_models_of_the_account_a_start_runs_as() {
         panic!("options");
     };
     assert_eq!(options.providers[0].offer.model.as_deref(), Some("opus"));
+}
+
+/// With accounts chosen automatically, a model only the second one lists is
+/// offered and started, with that account's efforts, and no account is named.
+/// Where the daemon could start it on one without the model, it isn't.
+#[test]
+fn an_automatic_start_offers_a_model_only_another_account_lists() {
+    use cagents::account::{Identity, UsageSnapshot, UsageStatus, observations::Entry};
+    let mut computer = Computer::new();
+    let repository = computer.checkout.repository.clone();
+    let channel = computer.channel(&repository, None, false);
+    let own = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    let (mut automatic, linked) = two_claude_accounts(own.path(), work.path());
+    let signed_in = |email: &str| Identity {
+        email: Some(email.into()),
+        ..Default::default()
+    };
+    let owner = signed_in("owner@example.com");
+    let key = automatic.registered()[0].key;
+    automatic.observe_identity(key, &owner);
+    let system = cagents::account::Account::system(Provider::Claude);
+    let now = cagents::chat::now_ms().unwrap();
+    let accounts_as = |registry: &cagents::account::registry::Registry,
+                       own_listed_at: u64,
+                       status: UsageStatus,
+                       identity: Option<Identity>| {
+        let list = |models: serde_json::Value, at: u64| json!({"models": models, "observed_at": at, "probed": true});
+        let mut accounts = claude_accounts(registry, own.path(), json!([]));
+        accounts["cache_keys"] = json!(
+            [(system.id(), "own"), (linked.clone(), "work")]
+                .into_iter()
+                .collect::<std::collections::BTreeMap<_, _>>()
+        );
+        accounts["entries"] = json!({"work": Entry {
+            identity,
+            snapshot: UsageSnapshot {
+                ordinary_usage_allowed: Some(true),
+                ..UsageSnapshot::state(status, "", now)
+            },
+            inventory_observed_at: None,
+        }});
+        accounts["account_catalogs"] = json!({
+            "own": list(json!([{"id": "opus", "label": "Opus", "reasoning": ["high"]}]), own_listed_at),
+            "work": list(json!([
+                {"id": "opus", "label": "Opus", "reasoning": ["low"]},
+                {"id": "fable", "label": "Fable", "reasoning": ["low"]},
+            ]), now),
+        });
+        accounts
+    };
+    let accounts = |registry: &cagents::account::registry::Registry,
+                    own_listed_at: u64,
+                    status: UsageStatus| {
+        accounts_as(registry, own_listed_at, status, Some(owner.clone()))
+    };
+    let offered = |computer: &Computer| {
+        let (done, _) = computer.ask("work.options", json!({"project": computer.project_id()}));
+        let Done::Options(options) = done.unwrap() else {
+            panic!("options");
+        };
+        options.providers[0]
+            .offer
+            .models
+            .iter()
+            .map(|model| (model.id.clone(), model.reasoning.join(",")))
+            .collect::<Vec<_>>()
+    };
+    let start = |computer: &Computer, reasoning: &str| {
+        let mut params = start_params(channel, "claude");
+        params["model"] = json!("fable");
+        params["reasoning"] = json!(reasoning);
+        computer.ask("session.start", params)
+    };
+    let opus = ("opus".to_owned(), "high".to_owned());
+
+    computer.accounts = accounts(&automatic, now, UsageStatus::Ok);
+    assert_eq!(
+        offered(&computer),
+        [opus.clone(), ("fable".into(), "low".into())]
+    );
+    assert_eq!(code(start(&computer, "high")).0, api::ErrorCode::BadRequest);
+    let (done, asked) = start(&computer, "low");
+    assert!(done.is_ok());
+    let Some(ClientRequest::Agent {
+        operation:
+            Operation::Submit(Submit {
+                destination: Destination::New(spec),
+                ..
+            }),
+        ..
+    }) = asked.last()
+    else {
+        panic!("{asked:?}");
+    };
+    assert_eq!(
+        (spec.model.as_deref(), spec.account.as_ref()),
+        (Some("fable"), None)
+    );
+
+    // Too old a list doesn't tell the daemon to pass its account over.
+    computer.accounts = accounts(&automatic, 1, UsageStatus::Ok);
+    assert_eq!(offered(&computer), [opus.clone()]);
+    // Nor does it start work on another account without knowing its usage.
+    computer.accounts = accounts(&automatic, now, UsageStatus::Unavailable);
+    assert_eq!(offered(&computer), [opus.clone()]);
+    // Nor where nobody, or another login than its own, is signed in there.
+    for identity in [None, Some(signed_in("someone.else@example.com"))] {
+        computer.accounts = accounts_as(&automatic, now, UsageStatus::Ok, identity);
+        assert_eq!(offered(&computer), [opus.clone()]);
+    }
+    // Nor does work leave the person's default for a model.
+    let mut chosen = automatic.clone();
+    chosen.set_default(&system);
+    computer.accounts = accounts(&chosen, now, UsageStatus::Ok);
+    assert_eq!(offered(&computer), [opus]);
+    assert_eq!(code(start(&computer, "low")).0, api::ErrorCode::BadRequest);
 }
 
 /// Asked for the current models, the computer reads those of every account the

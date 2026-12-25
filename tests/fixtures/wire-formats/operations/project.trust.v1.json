@@ -1,0 +1,88 @@
+{
+  "client": {
+    "Container": "cagents::device_service::project_trust::Request"
+  },
+  "server": {
+    "Container": "cagents::device_service::project_trust::Reply"
+  },
+  "containers": {
+    "cagents::device_service::project_trust::Answers": {
+      "Struct": [
+        [
+          "automatic",
+          "Bool"
+        ],
+        [
+          "projects",
+          {
+            "Map": [
+              "Str",
+              {
+                "Container": "cagents::device_service::project_trust::InForce"
+              }
+            ]
+          }
+        ]
+      ]
+    },
+    "cagents::device_service::project_trust::InForce": {
+      "Struct": [
+        [
+          "trusted",
+          "Bool"
+        ],
+        [
+          "off_with",
+          {
+            "Option": "Str"
+          }
+        ]
+      ]
+    },
+    "cagents::device_service::project_trust::Reply": {
+      "Enum": [
+        [
+          "Answers",
+          {
+            "Newtype": {
+              "Container": "cagents::device_service::project_trust::Answers"
+            }
+          }
+        ],
+        [
+          "Unusable",
+          "Unit"
+        ]
+      ]
+    },
+    "cagents::device_service::project_trust::Request": {
+      "Enum": [
+        [
+          "Read",
+          "Unit"
+        ],
+        [
+          "SetAutomatic",
+          {
+            "Newtype": "Bool"
+          }
+        ],
+        [
+          "SetProject",
+          {
+            "Struct": [
+              [
+                "project",
+                "Str"
+              ],
+              [
+                "trusted",
+                "Bool"
+              ]
+            ]
+          }
+        ]
+      ]
+    }
+  }
+}

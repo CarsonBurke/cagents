@@ -13,10 +13,9 @@ impl Drop for Server {
     }
 }
 
-// Fixture clients exist only in builds with debug assertions.
-#[cfg_attr(not(debug_assertions), ignore = "reset fixtures need debug assertions")]
-#[tokio::test]
-async fn reads_consumes_refreshes_and_reuses_keys_against_fake_providers() {
+/// The root of the fake providers, in the process that runs `test` against
+/// them. None in the one that starts it, once it has passed.
+async fn fake_providers(test: &str) -> Option<PathBuf> {
     if std::env::var_os(CHILD).is_none() {
         let fixture = tempfile::tempdir().unwrap();
         // The offload TMPDIR can traverse symlinked ancestors; the fake
@@ -107,32 +106,57 @@ for line in sys.stdin:
         // when the test runs inside a hosted conversation.
         let claude_home = root.join("home/.claude");
         let output = StdCommand::new(std::env::current_exe().unwrap())
-            .args(["--exact","account::probe::reset_contract_tests::reads_consumes_refreshes_and_reuses_keys_against_fake_providers","--nocapture"])
-            .env(CHILD, root).env("HOME",root.join("home"))
-            .env("XDG_DATA_HOME",root.join("data")).env("XDG_CONFIG_HOME",root.join("config"))
-            .env("XDG_CACHE_HOME",root.join("cache")).env("XDG_STATE_HOME",root.join("state"))
-            .env("SHELL","/bin/sh").env("PATH",format!("{}:/usr/bin:/bin",bin.display()))
-            .env("CLAUDE_CONFIG_DIR", &claude_home).env("CODEX_HOME",root.join("home/.codex"))
-            .env(super::super::SYSTEM_HOME_MARKER, format!("CLAUDE_CONFIG_DIR={}", claude_home.display()))
-            .env("CAGENTS_USAGE_RESETS_FIXTURE_ROOT",root)
-            .output().unwrap();
+            .args([
+                "--exact",
+                &format!("account::probe::reset_contract_tests::{test}"),
+                "--nocapture",
+            ])
+            .env(CHILD, root)
+            .env("HOME", root.join("home"))
+            .env("XDG_DATA_HOME", root.join("data"))
+            .env("XDG_CONFIG_HOME", root.join("config"))
+            .env("XDG_CACHE_HOME", root.join("cache"))
+            .env("XDG_STATE_HOME", root.join("state"))
+            .env("SHELL", "/bin/sh")
+            .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+            .env("CLAUDE_CONFIG_DIR", &claude_home)
+            .env("CODEX_HOME", root.join("home/.codex"))
+            .env(
+                super::super::SYSTEM_HOME_MARKER,
+                format!("CLAUDE_CONFIG_DIR={}", claude_home.display()),
+            )
+            .env("CAGENTS_USAGE_RESETS_FIXTURE_ROOT", root)
+            .output()
+            .unwrap();
         assert!(
             output.status.success(),
             "{}\n{}",
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
-        return;
+        return None;
     }
-    let root = PathBuf::from(std::env::var_os(CHILD).unwrap());
+    Some(PathBuf::from(std::env::var_os(CHILD).unwrap()))
+}
+
+fn identity(email: &str) -> Option<Identity> {
+    Some(Identity {
+        email: Some(email.into()),
+        ..Identity::default()
+    })
+}
+
+// Fixture clients exist only in builds with debug assertions.
+#[cfg_attr(not(debug_assertions), ignore = "reset fixtures need debug assertions")]
+#[tokio::test]
+async fn reads_consumes_refreshes_and_reuses_keys_against_fake_providers() {
+    let Some(root) =
+        fake_providers("reads_consumes_refreshes_and_reuses_keys_against_fake_providers").await
+    else {
+        return;
+    };
     let claude = Account::system(Provider::Claude);
     let codex = Account::system(Provider::Codex);
-    let identity = |email: &str| {
-        Some(Identity {
-            email: Some(email.into()),
-            ..Identity::default()
-        })
-    };
     let claude_identity = identity("fixture@example.test");
     let codex_identity = identity("codex@fixture.invalid");
     let cache_directory = root.join("production-cache");
@@ -257,6 +281,7 @@ for line in sys.stdin:
     let timed_out = run_forced(
         claude.clone(),
         cache.clone(),
+        Reuse::Refresh,
         None,
         Duration::from_millis(75),
     )
@@ -265,6 +290,14 @@ for line in sys.stdin:
         matches!(timed_out, Outcome::Failed(_)),
         "a held read lock must respect the explicit-refresh deadline"
     );
+    // Another of this login's resets was just sent, so the reading above says
+    // nothing certain of this one, and it is checked first.
+    reset_consume::record_sent(
+        Provider::Claude,
+        claude_identity.as_ref().unwrap(),
+        now_ms(),
+    )
+    .unwrap();
     let mut pending_reset = Box::pin(consume(
         claude.clone(),
         "cedar_ember/fable-fixture".into(),
@@ -528,8 +561,8 @@ for line in sys.stdin:
     assert_eq!(response.status, ConsumeStatus::Unavailable);
     std::fs::remove_file(root.join("home/.claude/fixture-auth-email")).unwrap();
 
-    // A failed inventory lookup may retain disabled metadata only for the
-    // same confirmed login; changing accounts cannot inherit another's grants.
+    // A failed inventory lookup keeps what was read before only for the same
+    // confirmed login; changing accounts cannot inherit another's grants.
     let marker = root.join("home/.claude/fixture-reset-api.json");
     let saved_marker = std::fs::read(&marker).unwrap();
     std::fs::write(&marker, "invalid fixture marker").unwrap();
@@ -544,6 +577,7 @@ for line in sys.stdin:
         unused_limit_hold: None,
         restriction: None,
         claude_usage: None,
+        read_at: None,
     });
     previous.resets.push(super::super::UsageReset {
         id: "held-for-unused-limits".into(),
@@ -599,11 +633,24 @@ for line in sys.stdin:
                     .iter()
                     .map(|group| (group.count, group.availability))
                     .collect::<Vec<_>>(),
-                [(27, super::super::resets::ResetAvailability::Unread)]
+                [
+                    (9, super::super::resets::ResetAvailability::Usable),
+                    (18, super::super::resets::ResetAvailability::Unread)
+                ]
             );
-            assert!(
-                snapshot.resets.iter().all(|reset| !reset.usable),
-                "failed inventory must disable the old action"
+            let usable = |snapshot: &UsageSnapshot| {
+                snapshot
+                    .resets
+                    .iter()
+                    .filter(|reset| reset.usable)
+                    .map(|reset| (reset.id.clone(), reset.read_at))
+                    .collect::<Vec<_>>()
+            };
+            let kept = [("previous-login".to_owned(), Some(previous.observed_at))];
+            assert_eq!(
+                usable(&snapshot),
+                kept,
+                "a failed check says nothing of a reset read as usable"
             );
             assert!(
                 snapshot
@@ -617,8 +664,9 @@ for line in sys.stdin:
             .unwrap();
             let later = snapshot.observed_at + 1;
             assert!(super::super::LiveReport::Claude(update).apply(&mut snapshot, later, later));
-            assert!(
-                snapshot.resets.iter().all(|reset| !reset.usable),
+            assert_eq!(
+                usable(&snapshot),
+                kept,
                 "live usage cannot re-enable a grant after the provider inventory failed"
             );
         }
@@ -808,7 +856,7 @@ for line in sys.stdin:
     )
     .await
     .unwrap();
-    assert_eq!(response, ConsumeStatus::NoCredit);
+    assert_eq!(response, (ConsumeStatus::NoCredit, None));
     // Exercise the production transport's guard against the same shared
     // eligibility rules used before dispatch. Missing credit cannot spend.
     for (expected, eligible) in [
@@ -864,7 +912,7 @@ for line in sys.stdin:
         .await
         .unwrap();
         assert_eq!(
-            response,
+            response.0,
             if eligible {
                 ConsumeStatus::NoCredit
             } else {
@@ -886,6 +934,199 @@ for line in sys.stdin:
     .await;
     assert_eq!(response.status, ConsumeStatus::Unavailable);
     assert_eq!(state(&root, "codex")["consume_count"], 2);
+}
+
+/// Claude refuses usage reads that follow each other closely, so a reset is
+/// sent on a reading from moments before, and a refused read changes nothing
+/// that reading said.
+#[cfg_attr(not(debug_assertions), ignore = "reset fixtures need debug assertions")]
+#[tokio::test]
+async fn a_reading_from_moments_ago_sends_a_reset_while_claude_refuses_another() {
+    let Some(root) =
+        fake_providers("a_reading_from_moments_ago_sends_a_reset_while_claude_refuses_another")
+            .await
+    else {
+        return;
+    };
+    const REFUSED: &str = "Claude is limiting checks (HTTP 429)";
+    const FABLE: &str = "cedar_ember/fable-fixture";
+    const ACCOUNT: &str = "cedar_ember/account-fixture";
+    let claude = Account::system(Provider::Claude);
+    let login = identity("fixture@example.test");
+    let cache = Cache::at(root.join("recent-cache"));
+    let read = || async {
+        match run(claude.clone(), Some(cache.clone()), true).await {
+            Outcome::Answered { snapshot, .. } => *snapshot,
+            outcome => panic!("fake Claude usage read failed: {outcome:?}"),
+        }
+    };
+    let refuse_reads = |refused: Value| {
+        change_state(&root, "claude", |state| state["refused_reads"] = refused);
+    };
+    let send = |reset: &str, key: &str, login: Option<Identity>| {
+        consume(
+            claude.clone(),
+            reset.into(),
+            key.into(),
+            login,
+            Some(cache.clone()),
+            None,
+        )
+    };
+    let row = |snapshot: &UsageSnapshot, id: &str| {
+        let reset = snapshot.resets.iter().find(|reset| reset.id == id).unwrap();
+        (reset.usable, reset.read_at)
+    };
+
+    let first = read().await;
+    assert_eq!(row(&first, FABLE), (true, None));
+    refuse_reads(json!(["cedar_ember", "at_wall"]));
+    // However many checks fail, each reset keeps the age of its reading.
+    for _ in 0..2 {
+        let failed = read().await;
+        assert_eq!(failed.resets_unread.as_deref(), Some(REFUSED));
+        for reset in [FABLE, ACCOUNT, "juniper_tide"] {
+            assert_eq!(row(&failed, reset), (true, Some(first.observed_at)));
+        }
+    }
+
+    // Another login's reading doesn't count, nor does one of a reset whose
+    // request has no key to tell a second from the first.
+    let other = send(FABLE, "other-login", identity("other@example.test")).await;
+    assert_eq!(other.status, ConsumeStatus::Unavailable, "{other:?}");
+    let session = send("juniper_tide", "session", login.clone()).await;
+    assert_eq!(session.status, ConsumeStatus::Unavailable, "{session:?}");
+    let unread = format!("The reset couldn't be checked, so none was used. {REFUSED}");
+    assert_eq!(session.message.as_deref(), Some(unread.as_str()));
+
+    // Nor is anything sent while another account of this login sends one, or
+    // where Claude names another login for it.
+    let attempts = crate::instance::project_dirs()
+        .unwrap()
+        .data_local_dir()
+        .join("reset-attempts");
+    let sending =
+        reset_consume::login_lock(&attempts, Provider::Claude, login.as_ref().unwrap()).unwrap();
+    let meanwhile = send(FABLE, "meanwhile", login.clone()).await;
+    assert_eq!(
+        (meanwhile.status, meanwhile.message.as_deref()),
+        (
+            ConsumeStatus::Unavailable,
+            Some("Another reset attempt is still being checked")
+        )
+    );
+    drop(sending);
+    let sign_in = |email: &str| {
+        change_state(&root, "claude", |state| {
+            state["profile"]["account"]["email"] = email.into();
+        });
+    };
+    sign_in("other@example.test");
+    let changed = send(FABLE, "changed-login", login.clone()).await;
+    assert_eq!(
+        (changed.status, changed.message.as_deref()),
+        (
+            ConsumeStatus::Unavailable,
+            Some(
+                "This account couldn't be verified, so none was used. This account's login \
+                 changed; refresh and confirm again"
+            )
+        )
+    );
+    sign_in("fixture@example.test");
+    assert_eq!(state(&root, "claude")["consume_count"], 0);
+
+    // The provider applies it but its answer is lost. Asking again repeats
+    // the same request, which spends nothing more.
+    change_state(&root, "claude", |state| state["mode"] = "disconnect".into());
+    let lost = send(FABLE, "recent", login.clone()).await;
+    assert_eq!(lost.status, ConsumeStatus::Unconfirmed, "{lost:?}");
+    assert_eq!(state(&root, "claude")["consume_count"], 1);
+    let settled = send(FABLE, "recent", login.clone()).await;
+    assert_eq!(settled.status, ConsumeStatus::Reset, "{settled:?}");
+    let sent = state(&root, "claude");
+    assert_eq!(sent["consume_count"], 1);
+    assert_eq!(
+        sent["claims"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .collect::<Vec<_>>(),
+        ["recent"]
+    );
+
+    // The other resets are as they were read, but a reading from before a
+    // sent reset isn't enough to send another.
+    let settled = settled.snapshot.unwrap();
+    let fable = settled.resets.iter().find(|reset| reset.id == FABLE);
+    assert_eq!(
+        fable.map(|reset| (reset.available_count, reset.usable)),
+        Some((1, false)),
+        "one of two was used, and no check has read the other since"
+    );
+    assert_eq!(row(&settled, ACCOUNT), (true, Some(first.observed_at)));
+    let next = send(ACCOUNT, "after-another", login.clone()).await;
+    assert_eq!(next.status, ConsumeStatus::Unavailable, "{next:?}");
+    assert_eq!(next.message.as_deref(), Some(unread.as_str()));
+
+    // A reading from just after it may not show it yet, so it stays shown but
+    // isn't enough to send another.
+    refuse_reads(json!([]));
+    let after = read().await;
+    assert_eq!(row(&after, ACCOUNT), (true, None));
+    refuse_reads(json!(["cedar_ember", "at_wall"]));
+    let next = send(ACCOUNT, "too-soon", login.clone()).await;
+    assert_eq!(next.message.as_deref(), Some(unread.as_str()));
+    assert_eq!(
+        row(&next.snapshot.unwrap(), ACCOUNT),
+        (true, Some(after.observed_at))
+    );
+    assert_eq!(state(&root, "claude")["grant_post_count"], 2);
+
+    // Once that was a while ago it is enough. The reset it spends isn't
+    // offered from the reading before, though no check can follow, and is
+    // again as soon as the provider reports one.
+    reset_consume::record_sent(
+        Provider::Claude,
+        login.as_ref().unwrap(),
+        now_ms() - 60 * 60_000,
+    )
+    .unwrap();
+    let one_left = || {
+        change_state(&root, "claude", |state| {
+            state["mode"] = "success".into();
+            state["refused_reads"] = json!([]);
+            let limits = &mut state["usage"]["rate_limits"];
+            limits["seven_day"]["utilization"] = 96.into();
+            let grant = &mut limits["cedar_ember"]["grants"][1];
+            grant["resets_left"] = 1.into();
+            grant["usable_now"] = true.into();
+        });
+    };
+    one_left();
+    assert_eq!(row(&read().await, ACCOUNT), (true, None));
+    refuse_reads(json!(["cedar_ember", "at_wall"]));
+    let used = send(ACCOUNT, "last-one", login.clone()).await;
+    assert_eq!(used.status, ConsumeStatus::Reset, "{used:?}");
+    let offered = |snapshot: &UsageSnapshot| {
+        super::super::resets::inventory_lines(&snapshot.resets, true, 0)
+            .iter()
+            .any(|line| line.contains("Weekly reset"))
+    };
+    for snapshot in [used.snapshot.unwrap(), read().await] {
+        assert!(!offered(&snapshot), "{:?}", snapshot.resets);
+    }
+    one_left();
+    let reported = read().await;
+    assert!(offered(&reported), "{:?}", reported.resets);
+    assert_eq!(row(&reported, ACCOUNT), (true, None));
+
+    // A check that reads it and finds it paused does change it.
+    change_state(&root, "claude", |state| {
+        state["refused_reads"] = json!([]);
+        state["usage"]["rate_limits"]["cedar_ember"]["grants"][1]["paused"] = true.into();
+    });
+    assert_eq!(row(&read().await, ACCOUNT), (false, None));
 }
 
 fn state(root: &Path, provider: &str) -> Value {

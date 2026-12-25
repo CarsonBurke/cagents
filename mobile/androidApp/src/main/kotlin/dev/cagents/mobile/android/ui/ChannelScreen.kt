@@ -55,6 +55,7 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.LiveRegionMode
@@ -584,6 +585,8 @@ private fun TabsSheet(
 ) {
     val sheet = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     ModalBottomSheet(onDismissRequest = onDismiss, sheetState = sheet) {
+        // Of the sheet's own colour, not a band across it.
+        val onSheet = ListItemDefaults.colors(containerColor = Color.Transparent)
         Column(Modifier.keepSheetInView(sheet).verticalScroll(rememberScrollState()).navigationBarsPadding().padding(bottom = 8.dp)) {
             Box(Modifier.padding(start = 24.dp, end = 24.dp, bottom = 8.dp)) { PlaceTitle(place, place.key, among, short = false) }
             Column(Modifier.selectableGroup()) {
@@ -620,7 +623,7 @@ private fun TabsSheet(
                         colors = if (current) {
                             ListItemDefaults.colors(containerColor = MaterialTheme.colorScheme.secondaryContainer)
                         } else {
-                            ListItemDefaults.colors()
+                            onSheet
                         },
                         modifier = Modifier
                             .alpha(if (session.exited) 0.6f else 1f)
@@ -632,12 +635,14 @@ private fun TabsSheet(
                 ListItem(
                     leadingContent = { Box(Modifier.size(24.dp), Alignment.Center) { CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp) } },
                     headlineContent = { Text("Starting ${it.label}…") },
+                    colors = onSheet,
                 )
             }
             onNewTab?.let { start ->
                 ListItem(
                     leadingContent = { Box(Modifier.size(24.dp), Alignment.Center) { Icon(DesktopMark.Plus, null, Modifier.size(20.dp)) } },
                     headlineContent = { Text("New tab") },
+                    colors = onSheet,
                     modifier = Modifier.clickable(role = Role.Button, onClick = start),
                 )
             }

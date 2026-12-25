@@ -2,7 +2,7 @@
   "id": "fixture-update-review",
   "version": "9.8.7",
   "phase": "AwaitingConfirmation",
-  "message": "Review the update before continuing.",
+  "message": "Verified update is ready for review",
   "log_path": "/fixture/update.log",
   "confirmation": {
     "nonce": "fixture-review-nonce",

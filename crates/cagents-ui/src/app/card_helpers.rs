@@ -90,7 +90,12 @@ pub(super) fn sweep_needs_rearming(pending: Option<Instant>, requested: Instant)
 }
 
 pub(super) fn card_control_id(id: CardId, control: &str) -> widget::Id {
-    widget::Id::new(format!("card.{id}.{control}"))
+    widget::Id::new(format!("{}.{control}", card_name(id)))
+}
+
+/// What the names of a card's controls begin with.
+pub(super) fn card_name(id: CardId) -> String {
+    format!("card.{id}")
 }
 
 /// [`card_control_id`]'s ID for `control`, the same node in every

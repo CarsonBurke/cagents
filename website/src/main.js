@@ -315,7 +315,7 @@ function setUpHeroWindow(frame) {
     // The composer says what Enter does now, and offers Stop while the agent works.
     const input = pane.querySelector(".a-input");
     const hint = input.querySelector("span");
-    hint.textContent = working ? "Steer this turn" : "Message";
+    hint.textContent = working ? "Send while it works" : "Message";
     input.querySelector(".a-stop")?.remove();
     if (working) hint.insertAdjacentHTML("afterend", `<span class="a-stop"><svg class="i" aria-hidden="true"><use href="#app-icon-stop" /></svg></span>`);
     const mode = template.dataset.mode && [...pane.querySelectorAll("[data-menu=mode] + .a-menu [role=menuitemradio]")].find((item) => item.dataset.value === template.dataset.mode);

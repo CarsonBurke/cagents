@@ -43,6 +43,8 @@ struct FakeStore {
     /// Counts every write the lane offered, whatever its outcome.
     attempts: Arc<AtomicUsize>,
     shutdown_failure: bool,
+    sync_results: Mutex<VecDeque<Result<(), StoreError>>>,
+    exhausted_sync_failure: bool,
 }
 
 impl FakeStore {
@@ -55,6 +57,8 @@ impl FakeStore {
             syncs: Arc::new(AtomicUsize::new(0)),
             attempts: Arc::new(AtomicUsize::new(0)),
             shutdown_failure: false,
+            sync_results: Mutex::new(VecDeque::new()),
+            exhausted_sync_failure: false,
         }
     }
 
@@ -67,6 +71,8 @@ impl FakeStore {
             syncs: Arc::new(AtomicUsize::new(0)),
             attempts: Arc::new(AtomicUsize::new(0)),
             shutdown_failure: false,
+            sync_results: Mutex::new(VecDeque::new()),
+            exhausted_sync_failure: false,
         }
     }
 
@@ -182,8 +188,16 @@ impl SessionStore for FakeStore {
         Ok(None)
     }
 
-    fn sync_log(&self) {
+    fn sync_log(&self) -> Result<(), StoreError> {
         self.syncs.fetch_add(1, Ordering::Relaxed);
+        if let Some(result) = self.sync_results.lock().unwrap().pop_front() {
+            return result;
+        }
+        if self.exhausted_sync_failure {
+            Err(StoreError::Io(std::io::Error::from_raw_os_error(libc::EIO)))
+        } else {
+            Ok(())
+        }
     }
 
     fn shutdown(&self) -> Result<(), StoreError> {
@@ -206,6 +220,8 @@ fn fast_persistence_config(max_automatic_attempts: u32) -> PersistenceConfig {
         retry_initial: Duration::from_millis(1),
         retry_max: Duration::from_millis(1),
         max_automatic_attempts,
+        // Far longer than a test waits, so only one that shortens it sees it.
+        exhausted_retry: Duration::from_secs(3600),
         shutdown_flush_budget: Duration::from_millis(20),
     }
 }
@@ -230,6 +246,7 @@ fn workspace() -> WorkspaceState {
         schema_version: 1,
         id: WorkspaceId::new(),
         generation: 0,
+        carried: None,
         existence: Existence::Open,
         focused: None,
         active_worktree: None,
@@ -853,6 +870,169 @@ fn what_a_checkpoint_vouches_for_is_on_the_disk() {
 }
 
 #[test]
+fn checkpoint_fails_when_sync_log_fails_and_recovers_on_retry() {
+    let (response, receiver) = std::sync::mpsc::sync_channel(1);
+    let queue = Arc::new((
+        Mutex::new(QueueState {
+            latest: Some(Arc::new(workspace())),
+            checkpoints: vec![Checkpoint::Window(response)],
+            ..QueueState::default()
+        }),
+        Condvar::new(),
+    ));
+    let store = FakeStore::new([FakeWrite::Succeed]);
+    let io_error = StoreError::Io(std::io::Error::from_raw_os_error(libc::EIO));
+    store.sync_results.lock().unwrap().push_back(Err(io_error));
+    let (health_tx, health_rx) = async_channel::unbounded();
+    let worker_queue = Arc::clone(&queue);
+    let worker = thread::spawn(move || {
+        run_persistence_worker(
+            store,
+            PendingWrites::restored(0, BTreeMap::new(), HashMap::new(), HashMap::new()),
+            worker_queue,
+            Arc::new(Mutex::new(None)),
+            HealthPublisher::new(health_tx),
+            fast_persistence_config(3),
+        );
+    });
+
+    assert!(
+        receiver
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the checkpoint is answered")
+            .is_err(),
+        "a checkpoint must not report Ok when sync_log failed"
+    );
+    assert!(matches!(
+        next_health(&health_rx).health,
+        SessionSaveHealth::Healthy
+    ));
+    assert!(matches!(
+        next_health(&health_rx).health,
+        SessionSaveHealth::Retrying {
+            category: SaveFailureCategory::Io,
+            ..
+        }
+    ));
+    assert!(matches!(
+        next_health(&health_rx).health,
+        SessionSaveHealth::Recovered { .. }
+    ));
+
+    let (ok_response, ok_receiver) = std::sync::mpsc::sync_channel(1);
+    {
+        let (lock, changed) = &*queue;
+        lock.lock()
+            .unwrap()
+            .checkpoints
+            .push(Checkpoint::Window(ok_response));
+        changed.notify_one();
+    }
+    ok_receiver
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the follow-up checkpoint is answered")
+        .expect("a recovered sync_log satisfies the checkpoint");
+
+    let (lock, changed) = &*queue;
+    lock.lock().unwrap().shutdown = true;
+    changed.notify_one();
+    worker.join().unwrap();
+}
+
+#[test]
+fn one_shot_receipts_refuse_when_sync_log_fails() {
+    let state = workspace();
+    let source = staged_chat(&state);
+    let mut replacement = source.clone();
+    replacement.id = TerminalId::new();
+    let mut copied = state.cards[0].clone();
+    copied.id = CardId::new();
+    copied.kind = CardKind::Chat(source.clone());
+    let copy = crate::persistence::RetainedChatCopy {
+        workspace: state.id,
+        source_card: state.cards[0].id,
+        source: source.clone(),
+        copy: copied,
+        draft: "Keep exact bytes".into(),
+        attachments: Vec::new(),
+        draft_model: None,
+        scope: None,
+        channel: None,
+    };
+
+    let mut store = FakeStore::new([FakeWrite::Succeed]);
+    store.exhausted_sync_failure = true;
+    let (rebind_reply, rebound) = std::sync::mpsc::sync_channel(1);
+    let mut writes = empty_writes();
+    writes
+        .conversions
+        .push_back(ConversionCheckpoint::ChatRecovery(Box::new(
+            ChatRecoveryWrite {
+                kind: ChatRecoveryKind::Account,
+                card: CardId::new(),
+                source,
+                replacement,
+                reply: rebind_reply,
+            },
+        )));
+    assert_eq!(writes.flush(&store).len(), 1);
+    assert!(matches!(
+        rebound.try_recv().unwrap(),
+        Err(ChatRebindError::Failed(_))
+    ));
+
+    let mut store = FakeStore::new([FakeWrite::Succeed]);
+    store.exhausted_sync_failure = true;
+    let (copy_reply, copied) = std::sync::mpsc::sync_channel(1);
+    let mut writes = empty_writes();
+    writes
+        .conversions
+        .push_back(ConversionCheckpoint::RetainedChatCopy {
+            copy: Box::new(copy),
+            reply: Some(copy_reply),
+        });
+    assert_eq!(writes.flush(&store).len(), 1);
+    assert!(copied.try_recv().unwrap().is_err());
+}
+
+#[test]
+fn shutdown_does_not_mark_clean_when_sync_log_keeps_failing() {
+    let mut store = FakeStore::new([FakeWrite::Succeed]);
+    store.exhausted_sync_failure = true;
+    let shutdowns = Arc::clone(&store.shutdowns);
+    let queue = Arc::new((
+        Mutex::new(QueueState {
+            latest: Some(Arc::new(workspace())),
+            shutdown: true,
+            ..QueueState::default()
+        }),
+        Condvar::new(),
+    ));
+    let last_error = Arc::new(Mutex::new(None));
+    let (health_tx, _health_rx) = async_channel::unbounded();
+    let mut health = HealthPublisher::new(health_tx);
+    let outcome = persistence_loop(
+        store,
+        PendingWrites::restored(0, BTreeMap::new(), HashMap::new(), HashMap::new()),
+        queue,
+        Arc::clone(&last_error),
+        &mut health,
+        fast_persistence_config(1),
+    );
+    assert_eq!(shutdowns.load(Ordering::Relaxed), 0);
+    assert_eq!(
+        outcome,
+        WriterExit::Shutdown(crate::diagnostics::Event::FinalFlush {
+            complete: false,
+            unsaved: 0,
+            refused: 0,
+            category: Some(crate::diagnostics::Failure::Io),
+        })
+    );
+    assert!(last_error.lock().unwrap().is_some());
+}
+
+#[test]
 fn a_refused_checkpoint_names_the_cause_without_the_store_error() {
     let (response, receiver) = std::sync::mpsc::sync_channel(1);
     let queue = Arc::new((
@@ -975,6 +1155,103 @@ fn health_contract_reports_failure_exhaustion_retry_and_recovery() {
     lock.lock().unwrap().shutdown = true;
     changed.notify_one();
     worker.join().unwrap();
+}
+
+/// Runs the lane over `store` until it reports `RetryExhausted`, trying again
+/// by itself a millisecond after each failure from then on.
+fn exhausted_lane(
+    store: FakeStore,
+) -> (
+    Arc<(Mutex<QueueState>, Condvar)>,
+    async_channel::Receiver<SessionSaveHealthEvent>,
+    thread::JoinHandle<()>,
+) {
+    let queue = Arc::new((
+        Mutex::new(QueueState {
+            latest: Some(Arc::new(workspace())),
+            ..QueueState::default()
+        }),
+        Condvar::new(),
+    ));
+    let (health_tx, health_rx) = async_channel::unbounded();
+    let health = HealthPublisher::new(health_tx);
+    let worker_queue = Arc::clone(&queue);
+    let worker = thread::spawn(move || {
+        run_persistence_worker(
+            store,
+            PendingWrites::restored(0, BTreeMap::new(), HashMap::new(), HashMap::new()),
+            worker_queue,
+            Arc::new(Mutex::new(None)),
+            health,
+            PersistenceConfig {
+                exhausted_retry: Duration::from_millis(1),
+                ..fast_persistence_config(2)
+            },
+        );
+    });
+    while !matches!(
+        next_health(&health_rx).health,
+        SessionSaveHealth::RetryExhausted { .. }
+    ) {}
+    (queue, health_rx, worker)
+}
+
+fn end_lane(queue: &(Mutex<QueueState>, Condvar), worker: thread::JoinHandle<()>) {
+    let (lock, changed) = queue;
+    lock.lock().unwrap().shutdown = true;
+    changed.notify_one();
+    worker.join().unwrap();
+}
+
+#[test]
+fn saving_resumes_by_itself_once_a_full_disk_has_space() {
+    let store = FakeStore::new([FakeWrite::FailDiskFull; 6]);
+    let attempts = Arc::clone(&store.attempts);
+    let (queue, health, worker) = exhausted_lane(store);
+
+    // The attempts in between end the same way and are not reported again.
+    assert!(matches!(
+        next_health(&health).health,
+        SessionSaveHealth::Recovered { .. }
+    ));
+    assert_eq!(attempts.load(Ordering::Relaxed), 7);
+    end_lane(&queue, worker);
+}
+
+#[test]
+fn a_new_cause_is_reported_while_the_lane_keeps_trying() {
+    let (queue, health, worker) = exhausted_lane(FakeStore::new([
+        FakeWrite::FailDiskFull,
+        FakeWrite::FailDiskFull,
+        FakeWrite::FailDiskFull,
+        FakeWrite::Fail,
+    ]));
+
+    assert!(matches!(
+        next_health(&health).health,
+        SessionSaveHealth::RetryExhausted {
+            category: SaveFailureCategory::PermissionDenied,
+            ..
+        }
+    ));
+    assert!(matches!(
+        next_health(&health).health,
+        SessionSaveHealth::Recovered { .. }
+    ));
+    end_lane(&queue, worker);
+}
+
+#[test]
+fn a_conflict_waits_for_the_reader() {
+    let store = FakeStore::always(FakeWrite::FailStale);
+    let attempts = Arc::clone(&store.attempts);
+    let (queue, health, worker) = exhausted_lane(store);
+
+    let tried = attempts.load(Ordering::Relaxed);
+    thread::sleep(Duration::from_millis(50));
+    assert_eq!(attempts.load(Ordering::Relaxed), tried);
+    assert!(health.try_recv().is_err());
+    end_lane(&queue, worker);
 }
 
 #[test]
@@ -5215,6 +5492,66 @@ fn pruning_removes_nothing_when_the_daemon_cannot_name_its_terminals() {
         )
         .unwrap();
     assert_eq!(legacy_claims, 0);
+}
+
+#[test]
+fn pruning_keeps_transcripts_resident_only_before_or_only_after_window_scans() {
+    let (_root, runtime, transcripts) = transcript_pruner_fixture();
+    let exited_during_scan = TerminalId::new();
+    let started_during_scan = TerminalId::new();
+    let exited_path = transcript(&transcripts, exited_during_scan);
+    let started_path = transcript(&transcripts, started_during_scan);
+    let orphan_path = transcript(&transcripts, TerminalId::new());
+    let mut calls = 0usize;
+
+    let report = runtime
+        .transcript_pruner()
+        .prune(
+            &transcripts,
+            || {
+                calls += 1;
+                if calls == 1 {
+                    Ok(HashSet::from([exited_during_scan.to_string()]))
+                } else {
+                    Ok(HashSet::from([started_during_scan.to_string()]))
+                }
+            },
+            || Ok::<_, std::io::Error>(Vec::new()),
+        )
+        .unwrap();
+
+    assert_eq!(calls, 2);
+    assert_eq!(report.removed_orphaned, 1);
+    assert!(exited_path.is_file());
+    assert!(started_path.is_file());
+    assert!(!orphan_path.exists());
+}
+
+#[test]
+fn pruning_with_grace_keeps_recently_modified_unclaimed_transcripts() {
+    let (_root, runtime, transcripts) = transcript_pruner_fixture();
+    let fresh = transcript(&transcripts, TerminalId::new());
+    let stale = transcript(&transcripts, TerminalId::new());
+    std::fs::File::options()
+        .write(true)
+        .open(&stale)
+        .unwrap()
+        .set_modified(SystemTime::now() - Duration::from_secs(60))
+        .unwrap();
+
+    let report = runtime
+        .transcript_pruner()
+        .prune_with_grace(
+            &transcripts,
+            || Ok(HashSet::new()),
+            || Ok::<_, std::io::Error>(Vec::new()),
+            TRANSCRIPT_PRUNE_GRACE,
+        )
+        .unwrap();
+
+    assert_eq!(report.removed_orphaned, 1);
+    assert!(fresh.is_file());
+    assert!(!stale.exists());
 }
 
 /// Whether `reason`, as a caller shows it with its first letter capitalized,

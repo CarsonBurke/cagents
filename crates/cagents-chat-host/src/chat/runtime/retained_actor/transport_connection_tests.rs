@@ -196,6 +196,16 @@ fn reads_finish_while_the_serve_loop_and_store_writer_are_held() {
             request_id: 7,
             after: None,
         };
+        // A reader's own window is built from the store without the serve loop.
+        let (scope, own): (chat::own_window::Scope, crate::terminal_ipc::ServerResponse) = serving
+            .query(
+                "own_window",
+                json!([tests::own_window(id, 256)]),
+                Instant::now() + TIMEOUT,
+            )
+            .unwrap();
+        assert!(matches!(scope, chat::own_window::Scope::Own { .. }));
+        assert_eq!(presentation_metadata(&own).unwrap().items, snapshot.items);
         let mut write_store = actor.0.store.lock().unwrap();
         let before_refresh = changed.load(Ordering::Acquire);
         let budget = Duration::from_secs(2);
@@ -375,4 +385,54 @@ fn a_half_closed_client_gets_its_reply_and_frees_its_worker() {
         drop(client);
         assert_eq!(next("peer close").method(), "state");
     });
+}
+
+/// A helper that stops accepting ends its provider and every command it runs.
+#[test]
+fn a_shortage_while_accepting_does_not_end_the_helper() {
+    let (server, root) = tests::resident_server(None);
+    let (startup, _daemon) = UnixStream::pair().unwrap();
+    let reads = Arc::new(reads::Reads::new(&server, &startup).unwrap());
+    let path = root.path().join("accept.sock");
+    let listener = crate::descriptor::bind(&path).unwrap();
+    let connections = connections::Connections::new().unwrap();
+    let (admitted, accepted) = crossbeam_channel::unbounded();
+    let mut refusals = [
+        libc::ENFILE,
+        libc::EMFILE,
+        libc::ENOBUFS,
+        libc::ENOMEM,
+        libc::ECONNABORTED,
+    ]
+    .into_iter();
+    let listening = connections
+        .listen_with(&listener, reads.clone(), move |listener| {
+            if let Some(refusal) = refusals.next() {
+                return Err(std::io::Error::from_raw_os_error(refusal));
+            }
+            let client = crate::descriptor::accept(listener)?;
+            admitted.send(()).unwrap();
+            Ok(client)
+        })
+        .unwrap();
+    let client = UnixStream::connect(&path).unwrap();
+    accepted
+        .recv_timeout(TIMEOUT)
+        .expect("the client was never accepted");
+    listening.check().unwrap();
+    drop(client);
+    drop(listening);
+
+    // An error that doesn't pass still ends it.
+    let listening = connections
+        .listen_with(&listener, reads, |_| {
+            Err(std::io::Error::from_raw_os_error(libc::EINVAL))
+        })
+        .unwrap();
+    let _client = UnixStream::connect(&path).unwrap();
+    let deadline = Instant::now() + TIMEOUT;
+    while listening.check().is_ok() {
+        assert!(Instant::now() < deadline, "the acceptor went on");
+        thread::sleep(Duration::from_millis(1));
+    }
 }

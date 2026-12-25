@@ -10,10 +10,35 @@ use super::{
     FrameError, MAX_FRAME_BYTES, ServerEnvelope, capabilities::Capability, read_frame_decoding,
 };
 
+/// What a request whose answer was lost is to the daemon that takes over from
+/// the one it was sent to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Asked {
+    /// It reads, or leaves everything as the first time did.
+    Again,
+    /// It does something each time, so only the first daemon may be asked.
+    Once,
+    /// It concerns the connection or the daemon it was sent to. A connection
+    /// that has asked it can't be replaced by one to another daemon.
+    Here,
+}
+
+impl Asked {
+    /// [`Self::Again`] for what only reads.
+    pub fn reading(reads: bool) -> Self {
+        if reads { Self::Again } else { Self::Once }
+    }
+}
+
 /// Connects a capability's stable name to both ends of its wire contract.
 pub trait Operation: Serialize + DeserializeOwned {
     const CAPABILITY: Capability;
     type Reply: Serialize + DeserializeOwned;
+
+    /// Whether a client that lost the answer may ask the next daemon.
+    fn asked(&self) -> Asked {
+        Asked::Once
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -28,6 +53,10 @@ pub struct WorkspaceSequenceReply {
 impl Operation for WorkspaceSequence {
     const CAPABILITY: Capability = Capability::WorkspaceSequenceNamed;
     type Reply = WorkspaceSequenceReply;
+
+    fn asked(&self) -> Asked {
+        Asked::Again
+    }
 }
 
 /// Refreshes the selected device's stale usage for one registered account.
@@ -43,6 +72,10 @@ impl Operation for RoutingUsage {
     // Outcome is shared with the ordinary account probe; it uses JSON to
     // represent optional inventory fields.
     type Reply = String;
+
+    fn asked(&self) -> Asked {
+        Asked::Again
+    }
 }
 
 /// The models each of these accounts can choose from now, by its ID in the
@@ -64,6 +97,10 @@ impl Operation for AccountModels {
     const CAPABILITY: Capability = Capability::DeviceAccountModels;
     // `ListedModels` as JSON, whose optional fields postcard cannot leave out.
     type Reply = String;
+
+    fn asked(&self) -> Asked {
+        Asked::Again
+    }
 }
 
 /// Checks one of the device's accounts, as
@@ -323,6 +360,10 @@ impl Operation for crate::workspace_model::arrange::Arrangement {
 impl Operation for crate::work::PlanClearing {
     const CAPABILITY: Capability = Capability::WorktreeClearing;
     type Reply = crate::work::ClearingPlan;
+
+    fn asked(&self) -> Asked {
+        Asked::Again
+    }
 }
 
 /// Makes a removed worktree again from the snapshot its removal kept.
@@ -348,6 +389,10 @@ impl Operation for UpdateInterruptionImpact {
     const CAPABILITY: Capability = Capability::UpdateInterruptionImpact;
     /// No projection was possible within the supplied inventory generation.
     type Reply = Option<UpdateInterruptionImpactReply>;
+
+    fn asked(&self) -> Asked {
+        Asked::Again
+    }
 }
 
 /// Earlier update sources always use the frozen lifecycle handshake.
@@ -359,6 +404,10 @@ pub struct AccountsHistory;
 impl Operation for AccountsHistory {
     const CAPABILITY: Capability = Capability::DeviceAccountsHistory;
     type Reply = crate::account::history::UsageHistory;
+
+    fn asked(&self) -> Asked {
+        Asked::Again
+    }
 }
 
 /// Carries the visibility setting alongside the original automation request.
@@ -388,6 +437,10 @@ impl AutomationWithVisibility {
 impl Operation for AutomationWithVisibility {
     const CAPABILITY: Capability = Capability::AutomationVisibility;
     type Reply = AutomationWithVisibilityReply;
+
+    fn asked(&self) -> Asked {
+        Asked::reading(self.operation.only_reads())
+    }
 }
 
 /// Any automation request and its reply, whole, in their saved JSON form, so
@@ -397,13 +450,17 @@ impl Operation for AutomationWithVisibility {
 #[derive(Serialize, Deserialize)]
 pub struct AutomationJson {
     pub authority: crate::agent_execution::Authority,
-    #[serde(with = "automation_reply_json")]
+    #[serde(with = "automation_request_json")]
     pub operation: crate::automations::Request,
 }
 
 impl Operation for AutomationJson {
     const CAPABILITY: Capability = Capability::AutomationJson;
     type Reply = AutomationWithVisibilityReply;
+
+    fn asked(&self) -> Asked {
+        Asked::reading(self.operation.only_reads())
+    }
 }
 
 /// Use the map-based representation so definitions and rows carry visibility.
@@ -433,6 +490,10 @@ pub struct AutomationRunDetailReply(
 impl Operation for AutomationRunDetail {
     const CAPABILITY: Capability = Capability::AutomationRunDetail;
     type Reply = AutomationRunDetailReply;
+
+    fn asked(&self) -> Asked {
+        Asked::Again
+    }
 }
 
 /// Opens an exact automation conversation on explicit user request.
@@ -532,6 +593,63 @@ mod automation_reply_json {
     }
 }
 
+/// [`automation_reply_json`] for a request, with the ID to create an
+/// automation under, which the positional layout has no place for.
+mod automation_request_json {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
+    use uuid::Uuid;
+
+    use crate::automations::{Definition, Request};
+
+    #[derive(Serialize)]
+    enum WithId<'a> {
+        Create {
+            id: Uuid,
+            definition: &'a Definition,
+        },
+    }
+
+    #[derive(Deserialize)]
+    enum IdOf {
+        Create {
+            #[serde(default)]
+            id: Option<Uuid>,
+        },
+    }
+
+    pub(super) fn serialize<S: Serializer>(
+        request: &Request,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        match request {
+            Request::Create {
+                id: Some(id),
+                definition,
+            } => super::automation_reply_json::serialize(
+                &WithId::Create {
+                    id: *id,
+                    definition,
+                },
+                serializer,
+            ),
+            _ => super::automation_reply_json::serialize(request, serializer),
+        }
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Request, D::Error> {
+        let json = String::deserialize(deserializer)?;
+        let mut request: Request = serde_json::from_str(&json).map_err(de::Error::custom)?;
+        if let Request::Create { id, .. } = &mut request {
+            let IdOf::Create { id: sent } =
+                serde_json::from_str(&json).map_err(de::Error::custom)?;
+            *id = sent;
+        }
+        Ok(request)
+    }
+}
+
 /// Reads what stopped agents left unfinished, or settles it as the person;
 /// see [`crate::chat::unfinished`]. As JSON, so a fact can gain fields.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -547,6 +665,10 @@ pub struct ChatUnfinishedReply(
 impl Operation for ChatUnfinished {
     const CAPABILITY: Capability = Capability::ChatUnfinished;
     type Reply = ChatUnfinishedReply;
+
+    fn asked(&self) -> Asked {
+        Asked::reading(matches!(self.0, crate::chat::unfinished::Request::Read))
+    }
 }
 
 /// Settles what stopped agents left unfinished, as the person, where it is
@@ -560,6 +682,23 @@ pub struct ChatSettle(
 impl Operation for ChatSettle {
     const CAPABILITY: Capability = Capability::ChatSettle;
     type Reply = ChatUnfinishedReply;
+}
+
+/// Says that the person can resume `chat` after this connection closes it, as
+/// after an update. Without it a close is for good, and ends the
+/// conversation's schedule.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatReopens {
+    pub chat: TerminalId,
+}
+
+impl Operation for ChatReopens {
+    const CAPABILITY: Capability = Capability::ChatReopens;
+    type Reply = ();
+
+    fn asked(&self) -> Asked {
+        Asked::Here
+    }
 }
 
 /// Reads what each chat was last asked and last said, as far as it changed;
@@ -576,6 +715,10 @@ pub struct ChatLatestReply(
 impl Operation for ChatLatest {
     const CAPABILITY: Capability = Capability::ChatLatest;
     type Reply = ChatLatestReply;
+
+    fn asked(&self) -> Asked {
+        Asked::Again
+    }
 }
 
 /// Reads the commands agents run in the background, for a confirmation that
@@ -592,6 +735,36 @@ pub struct ChatRunningCommandsReply(
 impl Operation for ChatRunningCommands {
     const CAPABILITY: Capability = Capability::ChatRunningCommands;
     type Reply = ChatRunningCommandsReply;
+
+    fn asked(&self) -> Asked {
+        Asked::Again
+    }
+}
+
+/// Reads what others gave the agent of a chat that still waits, or drops one
+/// of it as the person; see [`crate::chat::waiting_work`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatWaitingWork(
+    #[serde(with = "automation_reply_json")] pub crate::chat::waiting_work::Request,
+);
+
+/// In the order it goes; empty for a chat that is no agent's. As JSON, so an
+/// entry can gain fields.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatWaitingWorkReply(
+    #[serde(with = "automation_reply_json")] pub Vec<crate::chat::waiting_work::Entry>,
+);
+
+impl Operation for ChatWaitingWork {
+    const CAPABILITY: Capability = Capability::ChatWaitingWork;
+    type Reply = ChatWaitingWorkReply;
+
+    fn asked(&self) -> Asked {
+        Asked::reading(matches!(
+            self.0,
+            crate::chat::waiting_work::Request::Read(_)
+        ))
+    }
 }
 
 /// Asks what became of a message whose answer was lost; see
@@ -605,6 +778,10 @@ pub struct ChatSentReply(#[serde(with = "automation_reply_json")] pub crate::cha
 impl Operation for ChatSent {
     const CAPABILITY: Capability = Capability::ChatSent;
     type Reply = ChatSentReply;
+
+    fn asked(&self) -> Asked {
+        Asked::Again
+    }
 }
 
 /// Finds text in a conversation the client has attached and shown; see
@@ -621,6 +798,25 @@ pub struct ChatFindReply(
 impl Operation for ChatFind {
     const CAPABILITY: Capability = Capability::ChatFind;
     type Reply = ChatFindReply;
+
+    fn asked(&self) -> Asked {
+        Asked::Here
+    }
+}
+
+/// Reads a conversation the client has attached and shown from a place of its
+/// own; see [`crate::chat::own_window`]. The question is JSON, so it can gain
+/// fields.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatOwnWindow(#[serde(with = "automation_reply_json")] pub crate::chat::own_window::Ask);
+
+impl Operation for ChatOwnWindow {
+    const CAPABILITY: Capability = Capability::ChatOwnWindow;
+    type Reply = crate::chat::own_window::Reply;
+
+    fn asked(&self) -> Asked {
+        Asked::Here
+    }
 }
 
 /// Stops a conversation the client has attached, as
@@ -665,6 +861,10 @@ pub struct ChatChildren {
 impl Operation for ChatChildren {
     const CAPABILITY: Capability = Capability::ChatChildren;
     type Reply = crate::agent_execution::children::Children;
+
+    fn asked(&self) -> Asked {
+        Asked::Again
+    }
 }
 
 /// Lists the automations related to a conversation: those it requested and
@@ -682,6 +882,10 @@ pub struct ChatAutomations {
 impl Operation for ChatAutomations {
     const CAPABILITY: Capability = Capability::ChatAutomations;
     type Reply = crate::automations::RelatedAutomations;
+
+    fn asked(&self) -> Asked {
+        Asked::Again
+    }
 }
 
 /// A native chat's scheduling tool call, made by its agent session under
@@ -697,6 +901,13 @@ pub struct AgentSchedule {
 impl Operation for AgentSchedule {
     const CAPABILITY: Capability = Capability::AgentSchedule;
     type Reply = crate::agent_execution::schedule::Outcome;
+
+    fn asked(&self) -> Asked {
+        Asked::reading(matches!(
+            self.request,
+            crate::agent_execution::schedule::Request::List
+        ))
+    }
 }
 
 /// Changes the model, reasoning effort or fast mode of an agent `authority`
@@ -767,6 +978,10 @@ pub struct AgentLost {
 impl Operation for AgentsLost {
     const CAPABILITY: Capability = Capability::AgentsLost;
     type Reply = AgentsLostReply;
+
+    fn asked(&self) -> Asked {
+        Asked::Again
+    }
 }
 
 /// Reads what each hosted agent is doing, decided by the daemon from
@@ -793,6 +1008,10 @@ pub struct AgentStanding {
 impl Operation for AgentStandings {
     const CAPABILITY: Capability = Capability::AgentStandings;
     type Reply = AgentStandingsReply;
+
+    fn asked(&self) -> Asked {
+        Asked::Again
+    }
 }
 
 /// Starts a new agent as `Submit` does, on the defaults the person set for
@@ -869,6 +1088,10 @@ impl Operation for SessionListing {
     const CAPABILITY: Capability = Capability::SessionListing;
     type Reply =
         Recorded<crate::agent_execution::directory::ListingWithAnswerers, BEFORE_BACKGROUND_WORK>;
+
+    fn asked(&self) -> Asked {
+        Asked::Again
+    }
 }
 
 /// [`SessionListing`] with what each session left running or has scheduled.
@@ -881,6 +1104,10 @@ impl Operation for SessionListingV2 {
         crate::agent_execution::directory::ListingWithAnswerers,
         { super::BACKGROUND_WORK },
     >;
+
+    fn asked(&self) -> Asked {
+        Asked::Again
+    }
 }
 
 /// Carries a linked computer's sessions' mail: see
@@ -895,6 +1122,20 @@ impl Operation for crate::device_trust::Relay {
 impl Operation for crate::device_trust::RelayStatuses {
     const CAPABILITY: Capability = Capability::DeviceRelayStatus;
     type Reply = Vec<crate::device_trust::DeviceRelayStatus>;
+
+    fn asked(&self) -> Asked {
+        Asked::Again
+    }
+}
+
+/// Lists sessions on linked devices: see [`crate::device_trust::Sessions`].
+impl Operation for crate::device_trust::Sessions {
+    const CAPABILITY: Capability = Capability::DeviceSessions;
+    type Reply = crate::device_trust::SessionsReply;
+
+    fn asked(&self) -> Asked {
+        Asked::Again
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -903,6 +1144,10 @@ pub struct CandidateRevision;
 impl Operation for CandidateRevision {
     const CAPABILITY: Capability = Capability::CandidateRevision;
     type Reply = crate::candidates::Revision;
+
+    fn asked(&self) -> Asked {
+        Asked::Again
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -915,6 +1160,10 @@ pub struct CandidateList {
 impl Operation for CandidateList {
     const CAPABILITY: Capability = Capability::CandidateList;
     type Reply = crate::candidates::ListRowsPage;
+
+    fn asked(&self) -> Asked {
+        Asked::Again
+    }
 }
 
 /// Which session holds each card on the Work board of `scope`; see
@@ -934,6 +1183,10 @@ pub struct WorkHoldersReply(
 impl Operation for WorkHolders {
     const CAPABILITY: Capability = Capability::WorkHolders;
     type Reply = WorkHoldersReply;
+
+    fn asked(&self) -> Asked {
+        Asked::Again
+    }
 }
 
 /// What became of the problems of the pull requests on the Work board of
@@ -955,11 +1208,15 @@ pub struct WorkSentBackReply(
 impl Operation for WorkSentBack {
     const CAPABILITY: Capability = Capability::WorkSentBack;
     type Reply = WorkSentBackReply;
+
+    fn asked(&self) -> Asked {
+        Asked::Again
+    }
 }
 
-/// Asks about merging a pull request, or merges it, for the person; see
-/// [`crate::github::merging`]. No agent may, whatever its approvals. JSON, so
-/// a reason added later is refused by name rather than misread.
+/// Asks about merging a pull request, or merges it, for the person or an agent
+/// with Full approvals; see [`crate::github::merging`]. JSON, so a reason added
+/// later is refused by name rather than misread.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MergePullRequest(
     #[serde(with = "automation_reply_json")] pub cagents_repository::github::merging::Request,
@@ -973,6 +1230,49 @@ pub struct MergePullRequestReply(
 impl Operation for MergePullRequest {
     const CAPABILITY: Capability = Capability::PullRequestMerge;
     type Reply = MergePullRequestReply;
+}
+
+/// Has the background service start an update, for the person or an agent with
+/// Full approvals; see [`crate::update::direct`]. What a chat or terminal runs
+/// can't start one itself. JSON, so either side can gain fields.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StartUpdate(#[serde(with = "automation_reply_json")] pub StartUpdateRequest);
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StartUpdateRequest {
+    /// The release to update to, or the newest.
+    pub version: Option<String>,
+    /// Go back to the version this computer came from, instead. `version` then
+    /// says which one the person was shown, if they were.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub back: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StartUpdateReply(
+    #[serde(with = "automation_reply_json")] pub crate::update::direct::Answer,
+);
+
+impl Operation for StartUpdate {
+    const CAPABILITY: Capability = Capability::StartUpdate;
+    type Reply = StartUpdateReply;
+}
+
+/// Asks where updates stand, for the person or an agent with Full approvals,
+/// and waits for news; see [`crate::update::face`]. JSON, so either side can
+/// gain fields.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateStatus(#[serde(with = "automation_reply_json")] pub crate::update::face::Question);
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateStatusReply(
+    #[serde(with = "automation_reply_json")] pub crate::update::face::Status,
+);
+
+impl Operation for UpdateStatus {
+    const CAPABILITY: Capability = Capability::UpdateStatus;
+    type Reply = UpdateStatusReply;
 }
 
 /// One pull request or card, and who worked on it; see
@@ -991,6 +1291,23 @@ pub struct WorkShowReply(#[serde(with = "automation_reply_json")] pub crate::wor
 impl Operation for WorkShow {
     const CAPABILITY: Capability = Capability::WorkShow;
     type Reply = WorkShowReply;
+
+    fn asked(&self) -> Asked {
+        Asked::Again
+    }
+}
+
+/// Fetches the remotes of the project `scope` names so work that landed
+/// upstream counts as landed before `cagents work rm --landed --fetch` reads
+/// the Work board and plans clearing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkFetch {
+    pub scope: crate::work::Scope,
+}
+
+impl Operation for WorkFetch {
+    const CAPABILITY: Capability = Capability::WorkFetch;
+    type Reply = ();
 }
 
 /// Reads and keeps what the person did with items of the Work board: the
@@ -1012,6 +1329,10 @@ pub struct CandidateItemsReply(
 impl Operation for CandidateItems {
     const CAPABILITY: Capability = Capability::CandidateItems;
     type Reply = CandidateItemsReply;
+
+    fn asked(&self) -> Asked {
+        Asked::reading(self.request.only_reads())
+    }
 }
 
 /// Reads and changes the steward queue; see [`crate::candidates::steward`].
@@ -1031,6 +1352,13 @@ pub struct StewardQueueReply(
 impl Operation for StewardQueue {
     const CAPABILITY: Capability = Capability::StewardQueue;
     type Reply = StewardQueueReply;
+
+    fn asked(&self) -> Asked {
+        Asked::reading(matches!(
+            self.request,
+            crate::candidates::steward::Request::Read
+        ))
+    }
 }
 
 /// Reads what every conversation this computer has records of used over a
@@ -1049,6 +1377,10 @@ pub struct UsageReportReply(#[serde(with = "automation_reply_json")] pub crate::
 impl Operation for UsageReport {
     const CAPABILITY: Capability = Capability::UsageReport;
     type Reply = UsageReportReply;
+
+    fn asked(&self) -> Asked {
+        Asked::Again
+    }
 }
 
 /// Reads account usage as [`crate::agent_execution::Operation::AccountInfo`]
@@ -1071,6 +1403,10 @@ pub struct AccountReportReply(
 impl Operation for AccountReport {
     const CAPABILITY: Capability = Capability::AccountReport;
     type Reply = AccountReportReply;
+
+    fn asked(&self) -> Asked {
+        Asked::Again
+    }
 }
 
 /// A root Antigravity hook reports whether the lead has a turn in progress.
@@ -1102,6 +1438,10 @@ pub struct ChatOpenHistoryReply {
 impl Operation for ChatOpenHistory {
     const CAPABILITY: Capability = Capability::ChatOpenHistory;
     type Reply = ChatOpenHistoryReply;
+
+    fn asked(&self) -> Asked {
+        Asked::Here
+    }
 }
 
 /// Resolves an authenticated conversation across daemon proofs without
@@ -1114,6 +1454,10 @@ pub struct ResolveExistingChat {
 impl Operation for ResolveExistingChat {
     const CAPABILITY: Capability = Capability::ResolveExistingChat;
     type Reply = crate::chat::Session;
+
+    fn asked(&self) -> Asked {
+        Asked::Here
+    }
 }
 
 /// Finds one conversation the daemon hosts, for a client that shows it without
@@ -1132,6 +1476,10 @@ pub struct HostedChat {
 impl Operation for HostedChat {
     const CAPABILITY: Capability = Capability::HostedChat;
     type Reply = crate::chat::Session;
+
+    fn asked(&self) -> Asked {
+        Asked::Here
+    }
 }
 
 /// Reopen a project only through the close this window observed at selection.
@@ -1250,6 +1598,10 @@ pub struct TerminalRecoveryAttachment {
 impl Operation for RecoverTerminal {
     const CAPABILITY: Capability = Capability::RecoverTerminal;
     type Reply = Option<Box<TerminalRecoveryAttachment>>;
+
+    fn asked(&self) -> Asked {
+        Asked::Here
+    }
 }
 
 /// Confirm the individual worker under the host lock before subscribing to
@@ -1271,6 +1623,10 @@ pub struct AttachCheckedTerminalReply {
 impl Operation for AttachCheckedTerminal {
     const CAPABILITY: Capability = Capability::AttachCheckedTerminal;
     type Reply = AttachCheckedTerminalReply;
+
+    fn asked(&self) -> Asked {
+        Asked::Here
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -1390,6 +1746,10 @@ pub struct ChatPendingRequestsReply {
 impl Operation for ChatPendingRequests {
     const CAPABILITY: Capability = Capability::ChatPendingRequests;
     type Reply = ChatPendingRequestsReply;
+
+    fn asked(&self) -> Asked {
+        Asked::Again
+    }
 }
 
 /// A phone's session listing with answer tokens from the same read.
@@ -1401,6 +1761,10 @@ impl Operation for MobileSessions {
     // When the combined listing exceeds the frame limit, use the separate
     // baseline listing and ChatPendingRequests reads.
     type Reply = Recorded<Option<Vec<MobileSession>>, BEFORE_BACKGROUND_WORK>;
+
+    fn asked(&self) -> Asked {
+        Asked::Again
+    }
 }
 
 /// [`MobileSessions`] with what each session left running or has scheduled.
@@ -1410,6 +1774,10 @@ pub struct MobileSessionsV2;
 impl Operation for MobileSessionsV2 {
     const CAPABILITY: Capability = Capability::MobileSessionsV2;
     type Reply = Recorded<Option<Vec<MobileSession>>, { super::BACKGROUND_WORK }>;
+
+    fn asked(&self) -> Asked {
+        Asked::Again
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -1566,6 +1934,10 @@ pub struct PhoneWatchingReply;
 impl Operation for PhoneWatching {
     const CAPABILITY: Capability = Capability::PhoneWatching;
     type Reply = PhoneWatchingReply;
+
+    fn asked(&self) -> Asked {
+        Asked::Here
+    }
 }
 
 /// Reads and changes which phones the person allowed, and answers a phone's
@@ -1573,6 +1945,19 @@ impl Operation for PhoneWatching {
 impl Operation for crate::mobile::access::Request {
     const CAPABILITY: Capability = Capability::PhoneAccess;
     type Reply = crate::mobile::access::Reply;
+}
+
+/// Reads and changes which projects chats on the daemon's computer trust: see
+/// [`crate::device_service::project_trust`].
+impl Operation for crate::device_service::project_trust::Request {
+    const CAPABILITY: Capability = Capability::ProjectTrustV2;
+    type Reply = crate::device_service::project_trust::Reply;
+}
+
+/// The same for a window that predates a project without an answer.
+impl Operation for crate::device_service::project_trust::v1::Request {
+    const CAPABILITY: Capability = Capability::ProjectTrust;
+    type Reply = crate::device_service::project_trust::v1::Reply;
 }
 
 /// How long a [`PhoneWatching`] report that the phone is watching holds
@@ -1774,6 +2159,28 @@ impl NamedEnvelope {
     }
 }
 
+/// The daemon's last word on a connection, before it closes it: what it has not
+/// answered by then, it has not taken, so a client can ask the next daemon the
+/// same without doing it twice. A connection that ends without this word leaves
+/// open what became of the rest.
+///
+/// Only a client that offered [`Capability::DaemonLeaving`] is told. The name
+/// says all of it: a reader leaves the payload alone, which can gain facts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Leaving;
+
+impl Leaving {
+    /// The frame that says it, which answers no request, on a connection that
+    /// speaks `protocol`.
+    pub fn envelope(protocol: u16, proof: HostSessionProof) -> Result<NamedEnvelope, FrameError> {
+        NamedEnvelope::new(protocol, 0, proof, Capability::DaemonLeaving, Self)
+    }
+
+    pub fn is_said_by(frame: &NamedEnvelope) -> bool {
+        frame.request_id == 0 && frame.capability() == Some(Capability::DaemonLeaving)
+    }
+}
+
 pub enum Frame<T> {
     Baseline(T),
     Named(NamedEnvelope),
@@ -1797,9 +2204,8 @@ fn exact<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, postcard::Error> {
     }
 }
 
-pub(crate) fn read_response(
-    reader: &mut impl Read,
-) -> Result<Option<Frame<ServerEnvelope>>, FrameError> {
+/// Reads what the daemon sends a connection that asks named requests.
+pub fn read_response(reader: &mut impl Read) -> Result<Option<Frame<ServerEnvelope>>, FrameError> {
     read_frame_decoding(reader, MAX_FRAME_BYTES, Frame::decode)
 }
 
@@ -1823,6 +2229,10 @@ pub struct WatchFiles(pub String);
 impl Operation for WatchFiles {
     const CAPABILITY: Capability = Capability::WatchFiles;
     type Reply = String;
+
+    fn asked(&self) -> Asked {
+        Asked::Here
+    }
 }
 
 /// Searches a folder on the daemon's computer: a
@@ -1841,6 +2251,67 @@ mod tests {
     use super::*;
     use crate::digest::hex;
     use crate::terminal_ipc::{ClientEnvelope, write_frame};
+
+    #[test]
+    fn a_daemon_that_leaves_says_so_as_recorded() {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/wire-formats/daemon-leaving.json"
+        ))
+        .unwrap();
+        let proof = HostSessionProof {
+            host_session_id: "session".into(),
+            boot_id: "boot".into(),
+            host_incarnation: "incarnation".into(),
+        };
+        assert_eq!(fixture["feature"], Capability::DaemonLeaving.name());
+        let leaving = Leaving::envelope(331, proof.clone()).unwrap();
+        let mut bytes = Vec::new();
+        write_frame(&mut bytes, &leaving.wire()).unwrap();
+        assert_eq!(hex(&bytes), fixture["event"].as_str().unwrap());
+
+        let said = |request_id, capability| {
+            // What a later daemon may add doesn't change what the name says.
+            let later = "and when the next one is there";
+            let frame = NamedEnvelope::new(331, request_id, proof.clone(), capability, later);
+            Leaving::is_said_by(&frame.unwrap())
+        };
+        assert!(said(0, Capability::DaemonLeaving));
+        assert!(!said(1, Capability::DaemonLeaving), "a reply to a request");
+        assert!(!said(0, Capability::WorkspaceSequenceNamed));
+    }
+
+    #[test]
+    fn work_fetch_roundtrips_through_named_envelope() {
+        let proof = HostSessionProof {
+            host_session_id: "session".into(),
+            boot_id: "boot".into(),
+            host_incarnation: "incarnation".into(),
+        };
+        let request = WorkFetch {
+            scope: crate::work::Scope::Project("/project".into()),
+        };
+        let frame = NamedEnvelope::new(
+            crate::terminal_ipc::PROTOCOL_VERSION,
+            49,
+            proof.clone(),
+            WorkFetch::CAPABILITY,
+            &request,
+        )
+        .unwrap();
+        assert_eq!(frame.capability(), Some(Capability::WorkFetch));
+        assert_eq!(frame.decode_payload::<WorkFetch>().unwrap(), request);
+
+        let reply = NamedEnvelope::new(
+            crate::terminal_ipc::PROTOCOL_VERSION,
+            49,
+            proof,
+            WorkFetch::CAPABILITY,
+            (),
+        )
+        .unwrap();
+        assert_eq!(reply.capability(), Some(Capability::WorkFetch));
+        reply.decode_payload::<()>().unwrap();
+    }
 
     #[test]
     fn routing_usage_frames_match_the_recording() {
@@ -1996,6 +2467,17 @@ mod tests {
     }
 
     #[test]
+    fn chat_reopens_frames_match_the_recording() {
+        exchange_matches_its_recording(
+            330,
+            &ChatReopens {
+                chat: TerminalId::from_uuid(uuid::Uuid::from_u128(1)),
+            },
+            &(),
+        );
+    }
+
+    #[test]
     fn chat_unfinished_frames_match_the_recording() {
         use crate::chat::unfinished::{CUT_OFF, Chat, Fact, Reply, Request};
         // Recorded with CAGENTS_RECORD_WIRE_FORMAT=1. The payload is JSON, so
@@ -2031,6 +2513,8 @@ mod tests {
             }],
             unchecked: Vec::new(),
             settled: Vec::new(),
+            waiting: Vec::new(),
+            waiting_for_newer: Vec::new(),
         });
         let mut frames = serde_json::Map::new();
         frames.insert("feature".into(), ChatUnfinished::CAPABILITY.name().into());
@@ -2187,7 +2671,7 @@ mod tests {
         };
         let question = ChatSent(Question {
             key: uuid::Uuid::from_u128(1),
-            service: proof.clone(),
+            service: proof.clone().into(),
         });
         let reply = ChatSentReply(Became::NotSent);
         let request =
@@ -2211,6 +2695,39 @@ mod tests {
         let recorded: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(current, recorded);
+    }
+
+    #[test]
+    fn chat_own_window_frames_match_the_recording() {
+        use crate::chat::{
+            find::Earlier,
+            own_window::{Ask, Held, Reply, Scope},
+        };
+        exchange_matches_its_recording(
+            330,
+            &ChatOwnWindow(Ask {
+                chat: TerminalId::from_uuid(uuid::Uuid::from_u128(1)),
+                rows: 256,
+                from: Some("first".into()),
+                before: Some("middle".into()),
+                after: Some(7),
+                more: true,
+                held: Some(Held {
+                    last: "last".into(),
+                    rows: 5,
+                }),
+            }),
+            &Reply {
+                scope: Scope::Own {
+                    full: true,
+                    earlier: Earlier::Loading,
+                    rows: 5,
+                },
+                // Whatever the protocol's own encoding of a transcript is, it
+                // is passed on as it came.
+                response: vec![1, 2, 3],
+            },
+        );
     }
 
     #[test]
@@ -3018,7 +3535,7 @@ mod tests {
                 };
                 if !negotiated {
                     write_frame(&mut daemon, &welcome).unwrap();
-                    assert_eq!(daemon.read(&mut [0]).unwrap(), 0);
+                    assert_eq!(daemon.read_to_end(&mut Vec::new()).unwrap(), 0);
                     return;
                 }
                 write_frame(
@@ -3123,6 +3640,47 @@ mod tests {
         }
     }
 
+    /// Either side may be the older one, which neither sends nor reads the ID.
+    #[test]
+    fn an_automation_is_created_under_the_id_sent_with_it() {
+        use crate::automations::{Request, builtin};
+
+        let definition = builtin::default_at(
+            builtin::PERMISSION_REVIEWER,
+            1,
+            crate::agent_execution::Target {
+                repository: "/repo".into(),
+                directory: "/repo".into(),
+                placement: None,
+            },
+        )
+        .unwrap();
+        for id in [None, Some(uuid::Uuid::from_u128(7))] {
+            let operation = Request::Create {
+                id,
+                definition: definition.clone(),
+            };
+            let sent = postcard::to_stdvec(&AutomationJson {
+                authority: crate::agent_execution::Authority::default(),
+                operation: operation.clone(),
+            })
+            .unwrap();
+            let read: AutomationJson = postcard::from_bytes(&sent).unwrap();
+            assert_eq!(read.operation, operation);
+
+            let (_, json): (crate::agent_execution::Authority, String) =
+                postcard::from_bytes(&sent).unwrap();
+            assert_eq!(
+                serde_json::from_str::<Request>(&json).unwrap(),
+                Request::Create {
+                    id: None,
+                    definition: definition.clone(),
+                },
+                "an older daemon still creates it"
+            );
+        }
+    }
+
     #[test]
     fn automation_json_frames_match_the_recording() {
         use crate::automations::{
@@ -3153,7 +3711,10 @@ mod tests {
             },
         )
         .unwrap();
-        let operation = Request::Create { definition };
+        let operation = Request::Create {
+            id: None,
+            definition,
+        };
         let request = NamedEnvelope::new(
             305,
             41,
@@ -3345,6 +3906,48 @@ mod tests {
     }
 
     #[test]
+    fn start_update_frames_match_the_recording() {
+        use crate::update::direct::Answer;
+        exchange_matches_its_recording(
+            331,
+            &StartUpdate(StartUpdateRequest {
+                version: Some("0.2.21".into()),
+                back: false,
+            }),
+            &StartUpdateReply(Answer::Newest),
+        );
+    }
+
+    #[test]
+    fn update_status_frames_match_the_recording() {
+        use crate::update::face::{Computer, Here, Offer, Question, Status};
+        exchange_matches_its_recording(
+            331,
+            &UpdateStatus(Question {
+                known: Some("5f0c-1".into()),
+                told: None,
+                hold_seconds: 120,
+            }),
+            &UpdateStatusReply(Status {
+                revision: "5f0c-2".into(),
+                here: Here {
+                    running: "0.2.20".into(),
+                    ..Here::default()
+                },
+                offer: Some(Offer {
+                    version: "0.2.21".into(),
+                    notes: None,
+                }),
+                computers: vec![Computer {
+                    name: "laptop".into(),
+                    state: Computer::ASLEEP.into(),
+                    says: None,
+                }],
+            }),
+        );
+    }
+
+    #[test]
     fn work_show_frames_match_the_recording() {
         use crate::{
             agent_execution::Authority,
@@ -3458,6 +4061,7 @@ mod tests {
                     revision: 0,
                     place: Some(place),
                     head: Some(head.into()),
+                    by: None,
                     pull_request: Some("https://github.com/owner/repo/pull/7".into()),
                     given: None,
                 },
@@ -3475,6 +4079,7 @@ mod tests {
                         }),
                     }),
                     head: None,
+                    by: None,
                     pull_request: Some("https://github.com/owner/repo/pull/6".into()),
                     given: Some(Given {
                         revision: 0,
@@ -3517,6 +4122,7 @@ mod tests {
                     mode: Mode::Merge,
                     state: State::NeedsMe,
                     queued_at_unix_ms: 1_000,
+                    queued_by: None,
                     finished_at_unix_ms: Some(2_000),
                     automation: Some(Taker {
                         id: uuid::Uuid::from_u128(2),
@@ -3532,6 +4138,7 @@ mod tests {
                     mode: Mode::Soft,
                     state: State::Queued,
                     queued_at_unix_ms: 3_000,
+                    queued_by: None,
                     finished_at_unix_ms: None,
                     automation: None,
                     firing: None,
@@ -3699,6 +4306,7 @@ mod tests {
             unused_limit_hold: None,
             restriction: Some(ResetRestriction::Paused),
             claude_usage: None,
+            read_at: None,
         };
         let reply = AccountReportReply(Report {
             sampled_at: 1_800_000_000_000,
@@ -3748,10 +4356,23 @@ mod tests {
         R: Operation + PartialEq + std::fmt::Debug,
         R::Reply: PartialEq + std::fmt::Debug,
     {
+        exchange_matches_the_recording_of(R::CAPABILITY, version, request, reply);
+    }
+
+    /// The same for what `R` answers only a client that offered `recorded`.
+    fn exchange_matches_the_recording_of<R>(
+        recorded: Capability,
+        version: u16,
+        request: &R,
+        reply: &R::Reply,
+    ) where
+        R: Operation + PartialEq + std::fmt::Debug,
+        R::Reply: PartialEq + std::fmt::Debug,
+    {
         let feature = R::CAPABILITY;
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("tests/fixtures/wire-formats/capabilities")
-            .join(format!("{}.json", feature.name()));
+            .join(format!("{}.json", recorded.name()));
         let proof = HostSessionProof {
             host_session_id: "session".into(),
             boot_id: "boot".into(),
@@ -3762,7 +4383,7 @@ mod tests {
         let response = NamedEnvelope::new(version, 46, proof, feature, reply).unwrap();
         assert_eq!(&response.decode_payload::<R::Reply>().unwrap(), reply);
         let mut frames = serde_json::Map::new();
-        frames.insert("feature".into(), feature.name().into());
+        frames.insert("feature".into(), recorded.name().into());
         for (name, envelope) in [("request", framed), ("response", response)] {
             let mut bytes = Vec::new();
             write_frame(&mut bytes, &envelope.wire()).unwrap();
@@ -3980,6 +4601,124 @@ mod tests {
         );
     }
 
+    /// Two linked computers' daemons may be of different releases, and so may
+    /// a CLI and its daemon, so both lists of sessions are pinned.
+    #[test]
+    fn device_sessions_frames_match_the_recordings() {
+        use crate::{
+            agent_execution::{Authority, Lineage},
+            device_trust::{
+                DeviceSessions, DirectoryRow, ElsewhereRow, RelayDirectory, RelayNews, RelayState,
+                RelayWatch, RelayedMail, RowOwner, RowState, Sessions, SessionsReply,
+            },
+            model::{AgentId, MessageId, RunId},
+        };
+
+        let session = |number| TerminalId::from_uuid(uuid::Uuid::from_u128(number));
+        let yours = DirectoryRow {
+            session: session(10),
+            lineage: Lineage(session(11)),
+            agent: Some(AgentId::from_uuid(uuid::Uuid::from_u128(12))),
+            run: Some(RunId::from_uuid(uuid::Uuid::from_u128(13))),
+            name: Some("tests".into()),
+            provider: Some("codex".into()),
+            title: Some("Fix login".into()),
+            project: Some("cagents".into()),
+            terminal: true,
+            state: RowState::Working,
+            owner: RowOwner::Yours(Lineage(session(1))),
+        };
+        let other = DirectoryRow {
+            session: session(14),
+            lineage: Lineage(session(14)),
+            agent: None,
+            run: None,
+            name: None,
+            provider: None,
+            title: None,
+            project: None,
+            terminal: false,
+            state: RowState::Stopping,
+            owner: RowOwner::Other,
+        };
+        let news = (
+            Sessions::Watch(RelayWatch {
+                refused: vec![Lineage(session(8))],
+                seen: Some([5; 32]),
+            }),
+            SessionsReply::News(RelayNews {
+                mail: vec![RelayedMail {
+                    lineage: Lineage(session(1)),
+                    id: MessageId::from_uuid(uuid::Uuid::from_u128(2)),
+                    sender_lineage: Some(Lineage(session(4))),
+                    sender_title: Some("Review".into()),
+                    reply_to: Some(MessageId::from_uuid(uuid::Uuid::from_u128(6))),
+                    body: "Done".into(),
+                    waiting_ms: Some(9),
+                }],
+                directory: Some(RelayDirectory {
+                    digest: [7; 32],
+                    rows: vec![yours.clone(), other.clone()],
+                    left_out: 3,
+                }),
+            }),
+        );
+        let elsewhere = (
+            Sessions::Elsewhere {
+                authority: Authority::default(),
+            },
+            SessionsReply::Elsewhere(vec![
+                DeviceSessions {
+                    device: "buildbox".into(),
+                    state: RelayState::Connected,
+                    rows: vec![
+                        ElsewhereRow {
+                            row: yours,
+                            yours: true,
+                        },
+                        ElsewhereRow {
+                            row: other,
+                            yours: false,
+                        },
+                    ],
+                    left_out: 3,
+                },
+                DeviceSessions {
+                    device: "lab".into(),
+                    state: RelayState::BackingOff {
+                        reason: "connection refused".into(),
+                    },
+                    rows: Vec::new(),
+                    left_out: 0,
+                },
+            ]),
+        );
+
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/wire-formats/capabilities/device.sessions.v1.json"
+        ))
+        .unwrap();
+        let proof = HostSessionProof {
+            host_session_id: "session".into(),
+            boot_id: "boot".into(),
+            host_incarnation: "incarnation".into(),
+        };
+        let feature = Sessions::CAPABILITY;
+        assert_eq!(fixture["feature"], feature.name());
+        for (index, (request, reply)) in [news, elsewhere].into_iter().enumerate() {
+            let sent = NamedEnvelope::new(311, 42, proof.clone(), feature, &request).unwrap();
+            let answered = NamedEnvelope::new(311, 42, proof.clone(), feature, &reply).unwrap();
+            for (name, envelope) in [("requests", &sent), ("responses", &answered)] {
+                let mut bytes = Vec::new();
+                write_frame(&mut bytes, &envelope.wire()).unwrap();
+                let recorded = fixture[name][index].as_str().unwrap();
+                assert_eq!(hex(&bytes), recorded, "{name} {index}");
+            }
+            assert_eq!(sent.decode_payload::<Sessions>().unwrap(), request);
+            assert_eq!(answered.decode_payload::<SessionsReply>().unwrap(), reply);
+        }
+    }
+
     #[test]
     fn chat_activity_frames_match_the_recordings() {
         use crate::{
@@ -4163,6 +4902,51 @@ mod tests {
         let recorded: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(current, recorded);
+    }
+
+    #[test]
+    fn chat_waiting_work_frames_match_the_recording() {
+        use crate::chat::waiting_work::{Entry, For, Request, Sender};
+        let proof = HostSessionProof {
+            host_session_id: "session".into(),
+            boot_id: "boot".into(),
+            host_incarnation: "incarnation".into(),
+        };
+        let feature = ChatWaitingWork::CAPABILITY;
+        let request = ChatWaitingWork(Request::Read(TerminalId::from_uuid(uuid::Uuid::from_u128(
+            1,
+        ))));
+        let framed = NamedEnvelope::new(319, 47, proof.clone(), feature, &request).unwrap();
+        assert_eq!(framed.decode_payload::<ChatWaitingWork>().unwrap(), request);
+        let entry = |id, from: Option<Sender>, text: &str, files, waits| Entry {
+            id: uuid::Uuid::from_u128(id),
+            after_person: from == Some(Sender::Cagents),
+            from,
+            text: text.into(),
+            files,
+            waits,
+        };
+        let reply = ChatWaitingWorkReply(vec![
+            entry(2, Some(Sender::Person), "Go on", 0, For::Turn),
+            entry(3, Some(Sender::Cagents), "Merged", 0, For::Slot),
+            entry(
+                4,
+                Some(Sender::Chat {
+                    title: Some("Lead".into()),
+                }),
+                "",
+                2,
+                For::Usage,
+            ),
+            entry(5, None, "Check", 0, For::Turn),
+            entry(6, None, "Test", 0, For::Access),
+        ]);
+        let response = NamedEnvelope::new(319, 47, proof, feature, &reply).unwrap();
+        assert_eq!(
+            response.decode_payload::<ChatWaitingWorkReply>().unwrap(),
+            reply
+        );
+        check_recorded_frames(feature, &framed, &response);
     }
 
     #[test]
@@ -5652,6 +6436,155 @@ mod tests {
     }
 
     #[test]
+    fn project_trust_frames_for_an_older_window_match_the_recording() {
+        use crate::device_service::project_trust::{
+            self,
+            v1::{Answers, InForce, Reply, Request},
+        };
+
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/wire-formats/capabilities/project.trust.v1.json");
+        let proof = HostSessionProof {
+            host_session_id: "session".into(),
+            boot_id: "boot".into(),
+            host_incarnation: "incarnation".into(),
+        };
+        let feature = Request::CAPABILITY;
+        // Fixed at the baseline this feature was introduced beside.
+        let version = 322;
+        let frame = |envelope: NamedEnvelope| {
+            let mut bytes = Vec::new();
+            write_frame(&mut bytes, &envelope.wire()).unwrap();
+            hex(&bytes)
+        };
+        let requests = [
+            project_trust::Request::Read,
+            project_trust::Request::SetAutomatic(false),
+            project_trust::Request::SetProject {
+                project: "/work/example".into(),
+                trusted: true,
+            },
+        ]
+        .map(Request);
+        let replies = [
+            Reply::Answers(Answers {
+                automatic: true,
+                projects: [
+                    (
+                        "/work/example".to_owned(),
+                        InForce {
+                            trusted: false,
+                            off_with: Some("/work".into()),
+                        },
+                    ),
+                    (
+                        "/work/other".to_owned(),
+                        InForce {
+                            trusted: true,
+                            off_with: None,
+                        },
+                    ),
+                ]
+                .into(),
+            }),
+            Reply::Unusable,
+        ];
+        let recording = serde_json::json!({
+            "feature": feature.name(),
+            "requests": requests.iter().map(|request| {
+                frame(NamedEnvelope::new(version, 48, proof.clone(), feature, request).unwrap())
+            }).collect::<Vec<_>>(),
+            "responses": replies.iter().map(|reply| {
+                frame(NamedEnvelope::new(version, 48, proof.clone(), feature, reply).unwrap())
+            }).collect::<Vec<_>>(),
+        });
+        if std::env::var_os("CAGENTS_RECORD_WIRE_FORMAT").is_some() {
+            let text = serde_json::to_string_pretty(&recording).unwrap() + "\n";
+            std::fs::write(&path, &text).unwrap();
+            return;
+        }
+        let recorded: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(recording, recorded);
+    }
+
+    #[test]
+    fn project_trust_frames_match_the_recording() {
+        use crate::device_service::project_trust::{Answers, InForce, Reply, Request};
+
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/wire-formats/capabilities/project.trust.v2.json");
+        let proof = HostSessionProof {
+            host_session_id: "session".into(),
+            boot_id: "boot".into(),
+            host_incarnation: "incarnation".into(),
+        };
+        let feature = Request::CAPABILITY;
+        // Fixed at the baseline this feature was introduced beside.
+        let version = 322;
+        let frame = |envelope: NamedEnvelope| {
+            let mut bytes = Vec::new();
+            write_frame(&mut bytes, &envelope.wire()).unwrap();
+            hex(&bytes)
+        };
+        let requests = [
+            Request::Read,
+            Request::SetAutomatic(false),
+            Request::SetProject {
+                project: "/work/example".into(),
+                trusted: true,
+            },
+        ];
+        let replies = [
+            Reply::Answers(Answers {
+                automatic: true,
+                projects: [
+                    (
+                        "/work/example".to_owned(),
+                        InForce {
+                            trusted: Some(false),
+                            off_with: Some("/work".into()),
+                        },
+                    ),
+                    (
+                        "/work/other".to_owned(),
+                        InForce {
+                            trusted: Some(true),
+                            off_with: None,
+                        },
+                    ),
+                    (
+                        "/work/unanswered".to_owned(),
+                        InForce {
+                            trusted: None,
+                            off_with: None,
+                        },
+                    ),
+                ]
+                .into(),
+            }),
+            Reply::Unusable,
+        ];
+        let recording = serde_json::json!({
+            "feature": feature.name(),
+            "requests": requests.iter().map(|request| {
+                frame(NamedEnvelope::new(version, 48, proof.clone(), feature, request).unwrap())
+            }).collect::<Vec<_>>(),
+            "responses": replies.iter().map(|reply| {
+                frame(NamedEnvelope::new(version, 48, proof.clone(), feature, reply).unwrap())
+            }).collect::<Vec<_>>(),
+        });
+        if std::env::var_os("CAGENTS_RECORD_WIRE_FORMAT").is_some() {
+            let text = serde_json::to_string_pretty(&recording).unwrap() + "\n";
+            std::fs::write(&path, &text).unwrap();
+            return;
+        }
+        let recorded: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(recording, recorded);
+    }
+
+    #[test]
     fn device_worktree_removal_frames_match_the_recording() {
         use crate::device_service::worktree_removal::{
             CheckOutcome, CheckoutIdentity, Reply, Request,
@@ -5838,6 +6771,65 @@ mod tests {
         let recorded: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(current, recorded);
+    }
+
+    #[test]
+    fn a_review_of_a_disconnected_worktree_matches_its_recording() {
+        use crate::worktree_deletion::{Content, Reply, Request, Review};
+
+        let request = Request::Review {
+            repository: "/project".into(),
+            path: "/project/.worktrees/feature".into(),
+        };
+        let reply = Reply::Reviewed(Box::new(Review {
+            content: Content::Disconnected {
+                branch: Some("feature".into()),
+                token: "missing".into(),
+            },
+            merged_pull_request: None,
+            unpushed: Some(2),
+            sessions: Vec::new(),
+        }));
+        exchange_matches_the_recording_of(Capability::WorktreeDisconnected, 330, &request, &reply);
+    }
+
+    #[test]
+    fn a_review_that_names_discards_matches_its_recording() {
+        use crate::{
+            worktree_content::{Inspection, Verdict},
+            worktree_deletion::{Content, Reply, Request, Review},
+        };
+
+        let request = Request::Review {
+            repository: "/project".into(),
+            path: "/project/.worktrees/feature".into(),
+        };
+        let content = Content::WithDiscards {
+            inspection: Inspection {
+                path: "/project/.worktrees/feature".into(),
+                branch: Some("feature".into()),
+                head: Some("1".repeat(40)),
+                verdict: Verdict::CommitsKept,
+                landed_in: None,
+                staged: 0,
+                modified: 0,
+                untracked: 0,
+                untracked_bytes: 0,
+                filtered: Vec::new(),
+                nested: Vec::new(),
+                ignored: Vec::new(),
+                ignored_total: 0,
+                token: Some("token".into()),
+            },
+            discarded: "discarded".into(),
+        };
+        let reply = Reply::Reviewed(Box::new(Review {
+            content,
+            merged_pull_request: None,
+            unpushed: Some(2),
+            sessions: Vec::new(),
+        }));
+        exchange_matches_the_recording_of(Capability::WorktreeDiscards, 330, &request, &reply);
     }
 
     #[test]

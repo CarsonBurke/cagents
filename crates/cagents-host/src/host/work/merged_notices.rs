@@ -146,6 +146,9 @@ enum CachedVerdict {
     Notify {
         event: Box<Event>,
         checked_at: Instant,
+        /// Whether the notice was given these words: one with the same target
+        /// may still say what an earlier check found.
+        recorded: bool,
     },
     Unavailable {
         event: Box<Event>,
@@ -277,6 +280,10 @@ impl Handle {
         if self.0.cancellation.is_cancelled() {
             return Ok(None);
         }
+        // Keep what was checked even if its outcome is dropped below, or
+        // facts that change faster than Git answers have every worktree
+        // checked again and again.
+        self.0.state.lock().unwrap_or_else(|p| p.into_inner()).cache = cache;
 
         // Phase 3: re-acquire short control guard before committing outcomes.
         // If a wake arrived while Git ran (e.g. `notify_merged_worktrees` was
@@ -293,7 +300,7 @@ impl Handle {
         {
             return Ok(Some(RETRY));
         }
-        self.0.state.lock().unwrap_or_else(|p| p.into_inner()).cache = cache;
+        mark_recorded(&mut self.0.state.lock().unwrap_or_else(|p| p.into_inner()).cache);
         for event in outcome.emit {
             notifications.record(event);
         }
@@ -301,6 +308,15 @@ impl Handle {
             notifications.retire_target(target);
         }
         Ok(outcome.next_retry)
+    }
+}
+
+/// Notes that the notices of the last [`reconcile_scan`] are being recorded.
+fn mark_recorded(cache: &mut BTreeMap<PathBuf, (InspectionKey, CachedVerdict)>) {
+    for (_, verdict) in cache.values_mut() {
+        if let CachedVerdict::Notify { recorded, .. } = verdict {
+            *recorded = true;
+        }
     }
 }
 
@@ -503,12 +519,19 @@ fn reconcile_scan(
         if let Some((verdict, ttl, checked_at)) = cached {
             let remaining = ttl.saturating_sub(now.saturating_duration_since(checked_at));
             again(remaining.max(Duration::from_secs(1)));
+            let unrecorded = matches!(
+                verdict,
+                CachedVerdict::Notify {
+                    recorded: false,
+                    ..
+                }
+            );
             match verdict {
                 CachedVerdict::Clean { .. } | CachedVerdict::Skipped { .. } => {}
                 CachedVerdict::Notify { event, .. } | CachedVerdict::Unavailable { event, .. } => {
                     keep.insert(candidate.worktree.clone());
                     let already_present = active.iter().any(|target| target == &event.target);
-                    if !already_present {
+                    if unrecorded || !already_present {
                         outcome.emit.push(*event);
                     }
                 }
@@ -554,6 +577,7 @@ fn reconcile_scan(
                             CachedVerdict::Notify {
                                 event: Box::new(event.clone()),
                                 checked_at: now,
+                                recorded: false,
                             },
                         ),
                     );
@@ -716,7 +740,7 @@ mod tests {
         };
         let mut cache = BTreeMap::new();
         let mut calls = 0usize;
-        let outcome = reconcile_scan(&scan, &[], &[], &mut cache, first_read, |_| {
+        let mut outcome = reconcile_scan(&scan, &[], &[], &mut cache, first_read, |_| {
             calls += 1;
             Ok((
                 status("feat/fix", &cand.head_oid, true),
@@ -747,8 +771,22 @@ mod tests {
         );
         assert!(outcome.retire.is_empty());
 
-        // Within RECHECK_TTL and with unchanged `status_read_at`, reuses cache without running git.
+        // A pass whose outcome was dropped keeps what it checked, and the next
+        // one records it, though a notice with older words is there.
         let active = vec![emitted.target.clone()];
+        let dropped = outcome.emit;
+        outcome = reconcile_scan(
+            &scan,
+            &active,
+            &[],
+            &mut cache,
+            first_read + Duration::from_secs(5),
+            |_| panic!("should not check again what a dropped pass checked"),
+        );
+        assert_eq!(outcome.emit, dropped);
+        mark_recorded(&mut cache);
+
+        // Within RECHECK_TTL and with unchanged `status_read_at`, reuses cache without running git.
         let again = reconcile_scan(
             &scan,
             &active,

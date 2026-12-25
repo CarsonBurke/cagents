@@ -74,6 +74,21 @@ impl DeliveredFrames {
             .map_err(|e| e.to_string())
     }
 
+    /// Whether delivery evidence for `digest` of `recipient` is recorded.
+    pub fn contains(&self, recipient: TerminalId, digest: [u8; 32]) -> Result<bool, String> {
+        self.db
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .query_row(
+                "SELECT EXISTS(
+                     SELECT 1 FROM delivered_frames WHERE recipient = ?1 AND digest = ?2
+                 )",
+                params![recipient.as_uuid().as_bytes(), digest],
+                |row| row.get(0),
+            )
+            .map_err(|e| e.to_string())
+    }
+
     /// Delete only a record added by this offer, which was proved unsent.
     pub fn forget(&self, recipient: TerminalId, digest: [u8; 32]) -> Result<(), String> {
         self.db
@@ -520,5 +535,29 @@ mod tests {
         assert_eq!(reader.lengths(&seal, &digest), Some(vec![11]));
         let db = reader.reader.db.into_inner().unwrap().unwrap();
         assert!(db.is_readonly("main").unwrap());
+    }
+
+    #[test]
+    fn contains_reports_recorded_and_forgotten_digests() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("frames.sqlite3");
+        let frames = writer(&path);
+        let recipient = TerminalId::new();
+        let other = TerminalId::new();
+        let seal = Seal::new([23; 32]);
+        let digest = seal.delivery_key(recipient, &[31; 32]);
+        let evidence = FrameEvidence {
+            digest,
+            lengths: vec![11],
+        };
+
+        assert!(!frames.contains(recipient, digest).unwrap());
+        assert!(frames.record(recipient, &evidence).unwrap());
+        assert!(frames.contains(recipient, digest).unwrap());
+        assert!(!frames.contains(other, digest).unwrap());
+        assert!(!frames.contains(recipient, [99; 32]).unwrap());
+
+        frames.forget(recipient, digest).unwrap();
+        assert!(!frames.contains(recipient, digest).unwrap());
     }
 }
