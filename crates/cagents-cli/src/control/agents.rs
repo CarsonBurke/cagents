@@ -3725,13 +3725,8 @@ fn with_standing_once(
             super::sessions::limit_phrase(limit, now)
         ));
         // Its daemon holds such a run rather than end it, and says so of one
-        // that usage alone doesn't bring back. Avoid duplicating a wait line
-        // when the run's diagnostic already states why it waits.
-        let says_wait = lines.contains(cagents::agent_execution::WAITS_FOR_NEWER)
-            || lines.lines().skip(1).any(|line| {
-                line.starts_with("Waiting ") || line.starts_with("Queued behind an earlier run")
-            });
-        if !says_wait
+        // that usage alone doesn't bring back.
+        if !lines.contains(cagents::agent_execution::WAITS_FOR_NEWER)
             && member
                 .session
                 .delegation
