@@ -459,9 +459,9 @@ while IFS= read -r frame; do
           continue
           ;;
       esac
-      # Refuses the turn as a provider does for a sign-in that ended, or
-      # a model with no capacity.
-      for refusal in 'SIGNED_OUT Invalid API key · Please run /login' 'NO_CAPACITY Selected model is at capacity. Please try a different model.'; do
+      # Refuses the turn as a provider does for a sign-in that ended, a
+      # model with no capacity, or a network it can't get through.
+      for refusal in 'SIGNED_OUT Invalid API key · Please run /login' 'NO_CAPACITY Selected model is at capacity. Please try a different model.' 'NO_NETWORK API Error: Unable to connect to API (ConnectionRefused)'; do
         name=${refusal%% *}
         case "$frame" in
           *"$name"*) ;;
@@ -10104,7 +10104,7 @@ fn cagents_says(host: &SharedHost, agent: AgentId) -> crate::model::MessageId {
         state: Delivery::Pending,
         created_ms: now(),
     };
-    registry.keep_relayed_message(&message).unwrap();
+    registry.keep_message_once(&message).unwrap();
     message.id
 }
 
@@ -10354,6 +10354,49 @@ fn busy_agent(host: &SharedHost, mut request: Submit, root: &Path) -> Accepted {
         "the provider never began its held turn",
     );
     accepted
+}
+
+/// The daemon went away before its answer arrived, so the sender asks again.
+#[test]
+fn a_message_sent_again_under_its_id_starts_one_run() {
+    use crate::agent_execution::mailbox::{Handoff, Outgoing, To};
+    if isolated("a_message_sent_again_under_its_id_starts_one_run").is_some() {
+        return;
+    }
+    let (host, request, path) = fixture();
+    let root = path.parent().unwrap();
+    let first = submit(&host, &Authority::default(), request).unwrap();
+    settled(&host, first.run.id);
+    let before = prompts(root);
+
+    let id = crate::model::MessageId::new();
+    let send = |body: &str| {
+        mailbox::hand_once(
+            &host,
+            &Authority::default(),
+            id,
+            Outgoing {
+                to: To::Session(first.agent.id.to_string()),
+                body: body.into(),
+                wait_ms: None,
+            },
+        )
+    };
+    let sent = send("Also check the docs").unwrap();
+    assert_eq!(sent.delivery.sent.message.id, id);
+    let Some(Handoff::Run { run, .. }) = sent.agent else {
+        panic!("a settled agent takes the message as a run: {sent:?}");
+    };
+    assert_eq!(settled(&host, run).state, State::Succeeded);
+
+    let again = send("Also check the docs").unwrap();
+    assert_eq!(again.delivery.sent.message.id, id);
+    assert!(
+        matches!(again.agent, Some(Handoff::Run { run: same, .. }) if same == run),
+        "{again:?}"
+    );
+    assert!(send("Something else").is_err(), "one ID names one message");
+    assert_eq!(prompts(root), before + 1);
 }
 
 #[test]
@@ -10936,6 +10979,283 @@ fn a_new_agent_that_waits_for_a_slot_ends_with_its_channel() {
         ended.result.diagnostic.as_deref(),
         Some("Not started: The channel is no longer open")
     );
+}
+
+/// An account isn't removed from under an agent that waits to start on it,
+/// whoever chose the account, and no agent is accepted on it meanwhile.
+#[test]
+fn an_account_is_not_removed_while_an_agent_waits_to_start_on_it() {
+    use super::account_selection::tests::Accounts;
+    use crate::{
+        account::{UsageStatus, remote::Operation as Lifecycle},
+        host::AccountReservation,
+    };
+    if isolated("an_account_is_not_removed_while_an_agent_waits_to_start_on_it").is_some() {
+        return;
+    }
+    let (host, request, _path) = fixture();
+    let accounts = Accounts::of(Provider::Claude);
+    accounts.keep(&accounts.default, UsageStatus::Ok, 0.1);
+    accounts.keep(&accounts.other, UsageStatus::Ok, 0.1);
+    take_the_only_slot(&host, &request);
+    let ask = |key: &str, named: Option<&Account>| {
+        let mut request = Submit {
+            name: Some(key.into()),
+            idempotency_key: key.into(),
+            ..request.clone()
+        };
+        let Destination::New(spec) = &mut request.destination else {
+            unreachable!()
+        };
+        spec.account = named.map(Account::id);
+        submit(&host, &Authority::default(), request)
+    };
+    let archive = |account: &Account| {
+        AccountReservation::for_operation(
+            &host,
+            &Lifecycle::Archive {
+                id: account.id(),
+                move_to: None,
+            },
+        )
+    };
+    for (key, named, account) in [
+        ("picked", None, &accounts.default),
+        ("named", Some(&accounts.other), &accounts.other),
+    ] {
+        let waiting = ask(key, named).unwrap();
+        assert!(waits_for_slot(&host, waiting.run.id));
+        assert_eq!(waiting.agent.spec.account, Some(account.id()));
+        let Err(refused) = archive(account) else {
+            panic!("the account was let go of under its agent");
+        };
+        assert!(refused.retryable, "{refused:?}");
+        let close = format!("`cagents agent close {}`", waiting.agent.id);
+        let title = {
+            let registry = registry(&host).unwrap();
+            let registry = registry.lock().unwrap();
+            let channel = waiting.agent.channel().unwrap();
+            registry.channel(channel).unwrap().unwrap().title
+        };
+        let shown = format!("in the channel “{title}” is waiting to start");
+        for said in [key, &close, &shown] {
+            assert!(refused.message.contains(said), "{refused:?}");
+        }
+        assert!(waits_for_slot(&host, waiting.run.id), "it still waits");
+        let second = ask(&format!("{key}-second"), Some(account)).unwrap();
+        let refused = archive(account).err().unwrap().message;
+        assert!(refused.starts_with("2 agents are waiting"), "{refused}");
+        process(
+            &host,
+            Authority::default(),
+            Operation::Close(second.agent.id),
+        )
+        .unwrap();
+
+        process(
+            &host,
+            Authority::default(),
+            Operation::Close(waiting.agent.id),
+        )
+        .unwrap();
+        let removing = archive(account).unwrap();
+        let late = ask("late", Some(account)).unwrap_err().to_string();
+        assert!(late.contains("being removed"), "{late}");
+        drop(removing);
+    }
+}
+
+/// An agent that a killed daemon left with its launch reserved can't be
+/// closed. Its run was interrupted, so it keeps no account from being removed.
+/// One with a prompt queued for its conversation does, though no pane shows it.
+#[test]
+fn an_account_is_kept_for_an_agents_unfinished_work_only() {
+    use super::account_selection::tests::Accounts;
+    use crate::{account::remote::Operation as Lifecycle, host::AccountReservation};
+    if isolated("an_account_is_kept_for_an_agents_unfinished_work_only").is_some() {
+        return;
+    }
+    let (host, request, path) = fixture();
+    let accounts = Accounts::of(Provider::Claude);
+    let account = &accounts.other;
+    let archive = || {
+        AccountReservation::for_operation(
+            &host,
+            &Lifecycle::Archive {
+                id: account.id(),
+                move_to: None,
+            },
+        )
+    };
+    let session = || {
+        HostedSession::Chat(chat::Session {
+            id: TerminalId::new(),
+            launch: chat::Launch {
+                provider: Provider::Claude,
+                session_id: Some(uuid::Uuid::new_v4().to_string()),
+                recipe: crate::model::LaunchRecipe {
+                    program: "claude".into(),
+                    arguments: Vec::new(),
+                    working_directory: path.parent().unwrap().join("project"),
+                    environment: [(
+                        "CLAUDE_CONFIG_DIR".to_owned(),
+                        account.resolved_home().unwrap().display().to_string(),
+                    )]
+                    .into(),
+                    unset_environment: Default::default(),
+                },
+                draft_model: None,
+            },
+            proof: None,
+            terminal: None,
+            owned_codex_listener: None,
+            native_continuity: Default::default(),
+        })
+    };
+    let registry = registry(&host).unwrap();
+    let accept = |key: &str| {
+        let mut request = Submit {
+            name: Some(key.into()),
+            idempotency_key: key.into(),
+            ..request.clone()
+        };
+        let Destination::New(spec) = &mut request.destination else {
+            unreachable!()
+        };
+        spec.account = Some(account.id());
+        registry
+            .lock()
+            .unwrap()
+            .submit_agent(&Origin::User, &request, now())
+            .unwrap()
+    };
+
+    let lost = accept("lost");
+    {
+        let mut registry = registry.lock().unwrap();
+        assert!(registry.claim_agent_dispatch(&lost, now()).unwrap());
+        registry
+            .reserve_agent_launch(lost.agent.id, &session())
+            .unwrap();
+        registry.interrupt_unproven_agent_runs(now()).unwrap();
+        assert_eq!(
+            registry.agent_run(lost.run.id).unwrap().state,
+            State::Interrupted
+        );
+        assert!(
+            registry
+                .active_agents()
+                .unwrap()
+                .iter()
+                .any(|agent| agent.id == lost.agent.id),
+            "its launch is still reserved"
+        );
+    }
+    drop(archive().unwrap());
+
+    let queued = accept("queued");
+    registry
+        .lock()
+        .unwrap()
+        .bind_agent(queued.agent.id, None, session())
+        .unwrap();
+    let refused = archive().err().unwrap();
+    assert!(refused.retryable, "{refused:?}");
+    for said in ["queued", "still has work to do on this account"] {
+        assert!(refused.message.contains(said), "{refused:?}");
+    }
+}
+
+/// A saved command starts no agent on an account being removed, not even one
+/// that would only wait for a slot.
+#[test]
+fn a_saved_command_is_refused_on_an_account_being_removed() {
+    use super::account_selection::tests::Accounts;
+    use crate::{
+        account::{UsageStatus, remote::Operation as Lifecycle},
+        commands::{
+            Accepts, Accounts as Choice, Definition, Request, Response, RunError, RunRequest,
+            Session, Variant,
+        },
+        host::AccountReservation,
+    };
+    use uuid::Uuid;
+    if isolated("a_saved_command_is_refused_on_an_account_being_removed").is_some() {
+        return;
+    }
+    let (host, original, _path) = fixture();
+    let accounts = Accounts::of(Provider::Claude);
+    accounts.keep(&accounts.default, UsageStatus::Ok, 0.1);
+    accounts.keep(&accounts.other, UsageStatus::Ok, 0.1);
+    take_the_only_slot(&host, &original);
+    let Destination::New(spec) = original.destination else {
+        unreachable!()
+    };
+    let request = |operation| {
+        let ServerResponse::Command(response) = super::super::client::process_request(
+            &host,
+            1,
+            ClientRequest::Command {
+                authority: Authority::default(),
+                operation,
+            },
+        )
+        .unwrap()
+        .0
+        else {
+            panic!("expected a saved command reply");
+        };
+        response
+    };
+    let command = Uuid::new_v4();
+    let created = request(Request::Create {
+        request: command,
+        definition: Definition {
+            name: "Read".into(),
+            description: String::new(),
+            accepts: Accepts::Nothing,
+            prompt: "Read the owned fixture".into(),
+            input_label: None,
+            variants: vec![Variant {
+                provider: Provider::Claude,
+                model: None,
+                reasoning_effort: None,
+                permission_mode: None,
+            }],
+            accounts: Choice::Auto,
+            session: Session::Background,
+        },
+    });
+    assert!(matches!(created, Response::Command(_)), "{created:?}");
+    let run = || {
+        request(Request::Run(RunRequest {
+            command,
+            revision: 1,
+            subject: None,
+            input: None,
+            project: Some(spec.target.repository.clone()),
+            agent: None,
+            idempotency_key: Uuid::new_v4(),
+            account: Some(accounts.other.id()),
+        }))
+    };
+    let removing = AccountReservation::for_operation(
+        &host,
+        &Lifecycle::Archive {
+            id: accounts.other.id(),
+            move_to: None,
+        },
+    )
+    .unwrap();
+    let refused = run();
+    assert!(
+        matches!(&refused, Response::Refused(RunError::Unavailable(why))
+            if why.contains("being removed")),
+        "{refused:?}"
+    );
+    drop(removing);
+    let accepted = run();
+    assert!(matches!(accepted, Response::Run(_)), "{accepted:?}");
 }
 
 /// Raising the limit changes no run, so the courier has to look by itself.

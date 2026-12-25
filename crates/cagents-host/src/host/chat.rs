@@ -2407,10 +2407,11 @@ pub(super) fn reopen_codex_terminal(
                 "The resumed Codex conversation has no shared server for its terminal",
             ));
         }
+        // The thread, which this resumes, holds the mode its chat is in.
         let recipe = session
             .launch
-            .terminal_recipe()
-            .expect("checked terminal recipe");
+            .terminal_recipe_with_permission_mode(None)
+            .map_err(unavailable)?;
         let owners = paired_close::Owners::capture(&state, record)?;
         let closing = capacity::Reservation::closing(host, &mut state, &session)?;
         (owners, closing, session, recipe)
@@ -3637,6 +3638,15 @@ pub(super) fn settle_fresh_automation(
     };
     if !handle.is_completed() {
         return Err("The automation provider has not confirmed its stop".into());
+    }
+    if handle.awaits_close() {
+        // Its provider exited by itself. Only a close makes the helper publish
+        // the conversation's end, which its retirement and the transcript
+        // below are read from.
+        handle.decide_detached_work(super::agent_execution::detached_work_on_close(
+            host, source.id,
+        ));
+        handle.close_for_resume()?;
     }
     if handle.actor_identity().is_none() {
         // A completed local worker can still own a detached Codex app-server

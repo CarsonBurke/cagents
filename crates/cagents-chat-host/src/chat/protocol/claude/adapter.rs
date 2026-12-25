@@ -96,6 +96,11 @@ impl Adapter for Claude {
     fn control_pending(&self) -> bool {
         !self.controls.is_empty()
     }
+    fn mode_pending(&self) -> bool {
+        self.controls
+            .values()
+            .any(|request| request["subtype"] == "set_permission_mode")
+    }
     fn outcome_deadline(&self) -> Option<Instant> {
         self.deferred_attention
             .values()

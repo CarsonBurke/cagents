@@ -142,6 +142,7 @@ impl Runtime {
                 .retain(|stop| stop.scheduled(&snapshot.schedule, now));
         }
         if !self.presents() {
+            self.settle_recalls(&snapshot);
             self.observe_plan(&snapshot);
             self.keep_answers_of_gone_questions(&snapshot);
             self.release_transcript_presentation();
@@ -584,7 +585,7 @@ impl Runtime {
             for field in &request.fields {
                 self.answers
                     .entry((request.id.clone(), field.id.clone()))
-                    .or_insert_with(|| unsent_answers::initial(field));
+                    .or_insert_with(|| FieldValue::initial(field));
             }
         }
         self.request_cards
@@ -595,7 +596,12 @@ impl Runtime {
             && self.composer.text().trim().is_empty()
             && let Some(text) = &snapshot.composer
         {
-            self.replace_draft(text_editor::Content::with_text(text));
+            // A picture may still be loading into the empty draft.
+            self.insert_in_draft(
+                text_editor::Content::with_text(text),
+                0,
+                attachment_draft::Side::Before,
+            );
         }
         if snapshot.session_id.is_some() || self.snapshot.session_id.is_some() {
             self.session.launch.session_id = snapshot.session_id.clone();
