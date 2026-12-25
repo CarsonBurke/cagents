@@ -1,6 +1,15 @@
 use super::*;
 use crate::github::ReviewDiffSide;
 
+/// How often a comparison has moved, by what moved it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DiffMoves {
+    /// Measurements of its comments, each of which may have.
+    pub(crate) measures: u64,
+    /// The person scrolling it up or down.
+    pub(crate) by_hand: u64,
+}
+
 impl RepositoryRuntime {
     /// The state of one comparison, or `None` when it has never been asked for.
     pub(super) fn diff_state(&self, basis: &DiffBasis) -> Option<&DiffState> {
@@ -1487,10 +1496,30 @@ impl RepositoryRuntime {
         if mode != self.diff_mode || (!changed && self.pending_diff_anchor.is_none()) {
             return Task::none();
         }
+        self.annotation_measures += 1;
         self.move_diff_viewport(anchor, rests);
         self.pending_diff_anchor = None;
         self.capture_diff_viewport();
         self.restore_visible_scroll()
+    }
+
+    /// Tells whether the comparison has moved under its comments since.
+    pub(crate) fn diff_moves(&self) -> DiffMoves {
+        DiffMoves {
+            measures: self.annotation_measures,
+            by_hand: self.diff_scrolls.get(),
+        }
+    }
+
+    /// How high the comparison was when it was last drawn.
+    pub(crate) fn diff_height(&self) -> f32 {
+        self.live_diff_viewport().height
+    }
+
+    /// Counts a scroll as the comparison's own widget does.
+    #[cfg(test)]
+    pub(crate) fn scrolled_by_hand(&self) {
+        self.diff_scrolls.set(self.diff_scrolls.get() + 1);
     }
 
     pub(super) fn change_count(&self) -> usize {

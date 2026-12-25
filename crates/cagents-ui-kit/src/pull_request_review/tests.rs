@@ -1348,19 +1348,27 @@ fn browser_texts(state: &State) -> Vec<String> {
     element_texts(state.browser(false))
 }
 
-pub(super) fn element_texts(mut element: Element<'_, Action>) -> Vec<String> {
+pub(super) fn element_texts(element: Element<'_, Action>) -> Vec<String> {
+    texts_within(element, 900.0)
+        .into_iter()
+        .map(|(text, _)| text)
+        .collect()
+}
+
+/// The texts of `element` in a `width` wide pane, and how wide each is.
+fn texts_within(mut element: Element<'_, Action>, width: f32) -> Vec<(String, f32)> {
     use cosmic::iced::advanced::{
         Layout, layout,
         widget::{Operation, Tree},
     };
     #[derive(Default)]
-    struct Texts(Vec<String>);
+    struct Texts(Vec<(String, f32)>);
     impl Operation for Texts {
         fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
             visit(self);
         }
-        fn text(&mut self, _: Option<&widget::Id>, _: iced::Rectangle, text: &str) {
-            self.0.push(text.to_owned());
+        fn text(&mut self, _: Option<&widget::Id>, bounds: iced::Rectangle, text: &str) {
+            self.0.push((text.to_owned(), bounds.width));
         }
     }
     let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
@@ -1368,7 +1376,7 @@ pub(super) fn element_texts(mut element: Element<'_, Action>) -> Vec<String> {
     let node = element.as_widget_mut().layout(
         &mut tree,
         &renderer,
-        &layout::Limits::new(iced::Size::ZERO, iced::Size::new(900.0, 900.0)),
+        &layout::Limits::new(iced::Size::ZERO, iced::Size::new(width, 900.0)),
     );
     let mut texts = Texts::default();
     element
@@ -3801,6 +3809,153 @@ fn a_step_past_a_files_changes_goes_to_the_next_file() {
         step_change(&mut state, &mut runtime, true);
         assert_eq!(state.selected, Some(path(shows)));
     }
+}
+
+/// The name tells the files apart, so at the list's usual width it is whole,
+/// whatever else its row has to say. The words come back where there is room.
+#[test]
+fn a_file_name_stays_whole_beside_its_marks() {
+    let (mut state, _) = state();
+    let mut file = entry("src/cache.rs", ChangeKind::Modified);
+    file.added_lines = Some(9);
+    file.removed_lines = Some(7);
+    open_with(
+        &mut state,
+        loaded(
+            vec![file],
+            vec![crate::github::PullRequestFile {
+                viewer_viewed_state: FileViewedState::Dismissed,
+                ..remote_file("src/cache.rs", false)
+            }],
+        ),
+    );
+    drop(state.update(Action::SelectFile(path("src/cache.rs"))));
+    let whole = texts_within(crate::ui_controls::file_label("cache.rs").into(), 900.0)[0].1;
+    let shown = |state: &State, width| {
+        let texts = texts_within(state.file_scrollable(false, 600.0, None), width);
+        let name = texts.iter().find(|(text, _)| text == "cache.rs");
+        assert!(name.unwrap().1 >= whole - 0.5, "{width}: {texts:?}");
+        let says = |word: &str| texts.iter().any(|(text, _)| text == word);
+        [says("Draft"), says("Updated")]
+    };
+    assert_eq!(shown(&state, 600.0), [false, true]);
+    shown(&state, 236.0);
+
+    let write = state.review_action(discussion_ui::Action::BeginFile("src/cache.rs".into()));
+    drop(state.update(write));
+    assert_eq!(state.draft_path(), Some("src/cache.rs"));
+    assert_eq!(shown(&state, 600.0), [true, true]);
+    assert_eq!(shown(&state, 236.0), [false, false]);
+    let names = crate::ui_controls::accessibility_probe::control_bounds(
+        state.file_scrollable(false, 600.0, None),
+        236.0,
+    );
+    let says = "Review src/cache.rs, modified, 9 lines added, 7 lines removed, \
+                your comment here isn't sent yet, changed since you viewed it";
+    assert!(names.iter().any(|(name, _)| name == says), "{names:?}");
+}
+
+/// A list row's path seldom fits, but the file's name at its end does, beside
+/// the row's line counts.
+#[test]
+fn a_path_shortens_before_its_row_says_less() {
+    let (mut state, _) = state();
+    let long = "crates/a-long-package-name/src/a_long_module/cache.rs";
+    let mut file = entry(long, ChangeKind::Modified);
+    file.added_lines = Some(9);
+    open_with(
+        &mut state,
+        loaded(vec![file], vec![remote_file(long, false)]),
+    );
+    drop(state.update(Action::SetFileListMode(FileListMode::Flat)));
+    let shown = |width| texts_within(state.file_scrollable(false, 600.0, None), width);
+    let has = |texts: &[(String, f32)], word: &str| texts.iter().any(|(text, _)| text == word);
+    let whole = texts_within(crate::ui_controls::file_label(long).into(), 900.0)[0].1;
+    let texts = shown(300.0);
+    let (_, path) = texts.iter().find(|(text, _)| text == long).unwrap();
+    assert!(*path < whole, "{texts:?}");
+    assert!(has(&texts, "+9"), "{texts:?}");
+    let texts = shown(110.0);
+    assert!(!has(&texts, "+9") && has(&texts, "M"), "{texts:?}");
+}
+
+/// The diff learns how high a comment's box is once it is on screen, and may
+/// move it then, so it is scrolled to again. That is once, and not while the
+/// person types.
+#[test]
+fn a_comments_box_is_scrolled_to_again_once_it_is_measured() {
+    use crate::diff_view::DiffMode;
+    use cosmic::iced::widget::text_editor;
+    use discussion_ui::Action as Discussion;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut runtime =
+        crate::repository_widget::RepositoryRuntime::new(crate::model::RepositoryView {
+            project: crate::model::ProjectId::new(),
+            repository: dir.path().to_path_buf(),
+            worktree: dir.path().to_path_buf(),
+            selected_file: None,
+            reveal: None,
+        });
+    let (mut state, _) = state();
+    open_with(
+        &mut state,
+        loaded(
+            vec![entry("c.rs", ChangeKind::Modified)],
+            vec![remote_file("c.rs", false)],
+        ),
+    );
+    drop(state.take_effects());
+    let card = crate::model::CardId::new();
+    let _ = state.apply_action(card, Action::SelectFile(path("c.rs")), &mut runtime);
+    read_changes(&mut runtime);
+    type Runtime = crate::repository_widget::RepositoryRuntime;
+    let discuss = |state: &mut State, runtime: &mut Runtime, action| {
+        let action = state.review_action(action);
+        let _ = state.apply_action(card, action, runtime);
+    };
+    let begin = Discussion::Begin(discussion::Anchor {
+        path: "c.rs".into(),
+        side: crate::github::ReviewDiffSide::Right,
+        start_line: 10,
+        line: 10,
+    });
+    let mut height = 0.0;
+    let mut measured = |state: &mut State, runtime: &mut Runtime, since| {
+        height += 10.0;
+        state.scrolled_to_at(since);
+        drop(runtime.set_diff_annotation_heights(DiffMode::Inline, height, &[]));
+        state.changes_read(runtime).units() > 0
+    };
+    discuss(&mut state, &mut runtime, begin);
+    assert_eq!(
+        state.changes_read(&runtime).units(),
+        0,
+        "nothing is measured"
+    );
+    // A time still to come is no time ago, however slow the test.
+    let now = std::time::Instant::now() + std::time::Duration::from_secs(3600);
+    assert!(measured(&mut state, &mut runtime, now));
+    assert!(!measured(&mut state, &mut runtime, now), "once");
+
+    discuss(&mut state, &mut runtime, Discussion::Preview);
+    assert!(measured(&mut state, &mut runtime, now));
+    discuss(&mut state, &mut runtime, Discussion::Preview);
+    runtime.scrolled_by_hand();
+    assert!(
+        !measured(&mut state, &mut runtime, now),
+        "someone scrolls on"
+    );
+    if let Some(long_ago) =
+        std::time::Instant::now().checked_sub(std::time::Duration::from_secs(60))
+    {
+        discuss(&mut state, &mut runtime, Discussion::Preview);
+        assert!(!measured(&mut state, &mut runtime, long_ago), "too late");
+    }
+    discuss(&mut state, &mut runtime, Discussion::Preview);
+    let write = text_editor::Action::Edit(text_editor::Edit::Insert('?'));
+    discuss(&mut state, &mut runtime, Discussion::Composer(write));
+    assert!(!measured(&mut state, &mut runtime, now), "someone types");
 }
 
 /// Every key goes on from a comment that has words in it. They stay with their

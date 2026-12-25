@@ -18,7 +18,9 @@ mod editable;
 mod fade_text;
 #[cfg(test)]
 pub(crate) use fade_text::SHAPED as TWO_LINE_TITLES_SHAPED;
-pub use fade_text::{FadeEdge, FadeText, MeasuredWidth, Stretch, fade_text, file_label};
+pub use fade_text::{
+    FadeEdge, FadeText, MeasuredWidth, Stretch, fade_text, file_label, file_name_room,
+};
 pub mod field;
 mod find_options;
 mod first_fit;
@@ -64,7 +66,7 @@ mod usage_chart;
 pub use usage_chart::{UsageChartData, usage_chart};
 mod yielding;
 pub use crate::moment::{Calendar, Recent, recorded_ms, timestamp_ms};
-pub use yielding::yielding;
+pub use yielding::{yielding, yielding_to};
 
 pub use display::{
     COUNT_BADGE_HEIGHT, CountShape, CountTone, badge, bounded_badge, change_counts, comment_card,

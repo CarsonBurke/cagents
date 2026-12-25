@@ -5983,6 +5983,7 @@ fn diff_scroll_observer_policy_suppresses_per_frame_messages_within_overscan() {
         height: 200.0,
     };
     let visible = visible_diff_rows(&rows, viewport);
+    let by_hand = Cell::new(0);
     let make = |pending_anchor, current_change, change_offsets: Vec<f32>| {
         let scrollable = widget::scrollable(
             iced::widget::Space::new()
@@ -5997,21 +5998,24 @@ fn diff_scroll_observer_policy_suppresses_per_frame_messages_within_overscan() {
         .width(300.0);
         Element::new(DiffScrollObserver {
             content: scrollable.into(),
-            policy: Some(DiffScrollPolicy::new(
-                &seen,
-                &rows,
-                &visible,
-                viewport,
-                20.0,
-                0.0,
-                300.0,
-                Some(DiffViewportReport {
-                    card,
-                    pending_anchor,
-                    current_change,
-                    change_offsets,
-                }),
-            )),
+            policy: Some(
+                DiffScrollPolicy::new(
+                    &seen,
+                    &rows,
+                    &visible,
+                    viewport,
+                    20.0,
+                    0.0,
+                    300.0,
+                    Some(DiffViewportReport {
+                        card,
+                        pending_anchor,
+                        current_change,
+                        change_offsets,
+                    }),
+                )
+                .counting(&by_hand),
+            ),
         })
     };
 
@@ -6045,6 +6049,7 @@ fn diff_scroll_observer_policy_suppresses_per_frame_messages_within_overscan() {
     assert!(messages.is_empty());
     assert!(!layout_invalid);
     assert!(seen.get().is_none());
+    assert_eq!(by_hand.get(), 0);
 
     // Scrolling within the mounted overscan band (without crossing change #1 at y=1200)
     // updates `seen` with ZERO DiffViewport messages and ZERO layout invalidation.
@@ -6072,6 +6077,7 @@ fn diff_scroll_observer_policy_suppresses_per_frame_messages_within_overscan() {
         "scrolling within overscan must not invalidate layout"
     );
     assert!(seen.get().unwrap().offset >= 39.0);
+    assert_eq!(by_hand.get(), 1, "a small scroll counts without a message");
 
     // Scrolling horizontally triggers a local layout invalidation with ZERO messages.
     let mut messages = Vec::new();
@@ -6098,6 +6104,7 @@ fn diff_scroll_observer_policy_suppresses_per_frame_messages_within_overscan() {
         "horizontal scrolling must invalidate layout locally"
     );
     assert!(seen.get().unwrap().horizontal >= 49.0);
+    assert_eq!(by_hand.get(), 1);
 
     // Crossing the hunk boundary at y=1200 emits exactly one user-initiated DiffViewport.
     let mut messages = Vec::new();

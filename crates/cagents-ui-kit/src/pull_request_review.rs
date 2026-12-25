@@ -62,6 +62,9 @@ struct QuestionIds {
     discard_in_composer: widget::Id,
     /// The comment being written beside the code.
     composer: widget::Id,
+    /// All of that comment's box, with its buttons.
+    composer_box: widget::Id,
+    composer_buttons: widget::Id,
     /// The review popover's summary, and what submits it.
     summary: widget::Id,
     submit: widget::Id,
@@ -87,6 +90,8 @@ impl Default for QuestionIds {
             discard_in_review: widget::Id::unique(),
             discard_in_composer: widget::Id::unique(),
             composer: widget::Id::unique(),
+            composer_box: widget::Id::unique(),
+            composer_buttons: widget::Id::unique(),
             summary: widget::Id::unique(),
             submit: widget::Id::unique(),
             review: widget::Id::unique(),
@@ -1848,6 +1853,10 @@ impl State {
         }
         let mut applied = self.apply_repository_effects(card, runtime);
         applied.focus = self.changes_read(runtime);
+        let task = match self.stays_in_view(runtime) {
+            Some(stays) => ActionTask::batch([task, stays]),
+            None => task,
+        };
         (task, applied)
     }
 
@@ -3509,6 +3518,7 @@ impl State {
         self.landing = None;
         self.mark_wait.end();
         self.discussion.focus_waits = false;
+        self.discussion.settling = None;
         self.selected = Some(path);
         if matches!(
             self.notice.as_deref(),
@@ -4234,59 +4244,92 @@ impl State {
     ) -> Element<'a, Action> {
         let selected = self.selected.as_ref() == Some(&row.path);
         let counts = line_change_counts(file.entry.added_lines, file.entry.removed_lines);
-        let mut trailing: Vec<Element<'a, Action>> = Vec::with_capacity(6);
-        if draft {
-            trailing.push(
-                widget::tooltip(
-                    design::caption("Draft"),
-                    design::caption("Your comment here isn't sent yet"),
-                    widget::tooltip::Position::Top,
-                )
-                .into(),
-            );
-        }
         let updated = self.updated_since_viewed(file);
-        if updated {
-            trailing.push(
-                widget::tooltip(
-                    design::caption("Updated"),
-                    design::caption("Changed since you viewed it"),
-                    widget::tooltip::Position::Top,
-                )
-                .into(),
-            );
-        }
-        if let Some(letter) = change_letter(&file.entry.kind) {
-            trailing.push(
-                design::caption(letter)
-                    .class(cosmic::theme::Text::Custom(change_text_style(
-                        &file.entry.kind,
-                    )))
-                    .into(),
-            );
-        }
-        if !counts.is_empty() {
-            trailing.push(crate::ui_controls::change_counts(&counts));
-        }
         let (comments, unresolved) = self.discussion_counts(&row.path.display());
-        if comments > 0 {
-            trailing.push(
-                widget::tooltip(
+        let talks = (comments > 0).then(|| {
+            let mut talks = tallied(comments as u64, "comment");
+            if unresolved > 0 {
+                talks.push_str(", ");
+                talks.push_str(&tallied(unresolved as u64, "unresolved thread"));
+            }
+            talks
+        });
+        // The name is what tells the rows apart, so what stands after it says
+        // less where they don't fit side by side. What is left out is in the
+        // tooltip of the change's letter, which always shows.
+        let trail = |marks: Marks, lines: bool, talk: bool| -> Element<'a, Action> {
+            let mut parts: Vec<Element<'a, Action>> = Vec::with_capacity(5);
+            let mut mark = |there: bool, word: &'static str, glyph: Icon, says: &'static str| {
+                let shown: Element<'a, Action> = match marks {
+                    Marks::Words => design::caption(word).into(),
+                    Marks::Glyphs => {
+                        crate::ui_controls::passive_icon(glyph, design::COMPACT_ICON_SIZE)
+                    }
+                    Marks::None => return,
+                };
+                if there {
+                    parts.push(row_tip(shown, says));
+                }
+            };
+            mark(draft, "Draft", Icon::Edit, UNSENT_HERE);
+            mark(updated, "Updated", Icon::Changes, CHANGED_SINCE);
+            let unmarked = matches!(marks, Marks::None);
+            let left_out: Vec<&str> = [
+                (draft && unmarked).then_some(UNSENT_HERE),
+                (updated && unmarked).then_some(CHANGED_SINCE),
+                (!lines && !counts.is_empty()).then_some(counts.as_str()),
+                talks.as_deref().filter(|_| !talk),
+            ]
+            .into_iter()
+            .flatten()
+            .collect();
+            if let Some(letter) = change_letter(&file.entry.kind) {
+                let letter = design::caption(letter).class(cosmic::theme::Text::Custom(
+                    change_text_style(&file.entry.kind),
+                ));
+                parts.push(if left_out.is_empty() {
+                    letter.into()
+                } else {
+                    row_tip(letter, left_out.join("\n"))
+                });
+            }
+            if lines && !counts.is_empty() {
+                parts.push(crate::ui_controls::change_counts(&counts));
+            }
+            if let Some(talks) = talks.as_ref().filter(|_| talk) {
+                parts.push(row_tip(
                     design::caption(if unresolved > 0 {
                         format!("{comments} · {unresolved} open")
                     } else {
                         format!("{comments}")
                     }),
-                    design::caption(format!(
-                        "{comments} comments, {unresolved} unresolved threads"
-                    )),
-                    widget::tooltip::Position::Top,
-                )
-                .into(),
-            );
+                    talks.clone(),
+                ));
+            }
+            widget::row::with_children(parts)
+                .spacing(space::S)
+                .align_y(Alignment::Center)
+                .into()
+        };
+        let marked = draft || updated;
+        let mut trails = Vec::with_capacity(6);
+        if marked {
+            trails.push(trail(Marks::Words, true, true));
+        }
+        trails.push(trail(Marks::Glyphs, true, true));
+        trails.push(trail(Marks::Glyphs, false, true));
+        if comments > 0 {
+            trails.push(trail(Marks::Glyphs, false, false));
+        }
+        if marked {
+            trails.push(trail(Marks::None, false, false));
+        }
+        if marked || comments > 0 {
+            // A name that is cut either way costs the row none of them.
+            trails.push(trail(Marks::Glyphs, false, true));
         }
         let known = !matches!(file.sync, ViewedSync::Unknown | ViewedSync::Unlisted);
-        trailing.push(viewed_control(
+        let viewed = viewed_control(
             &row.path,
             known.then(|| file.viewed.into()),
             match (file.sync, file.viewed) {
@@ -4301,7 +4344,7 @@ impl State {
             // it isn't dimmed until it is there.
             (self.context.is_some() && !modal_open)
                 .then(|| self.fenced(Action::ToggleViewed(row.path.clone()))),
-        ));
+        );
         let name = crate::ui_controls::file_label(&*row.label).width(Length::Fill);
         let name: Element<'a, Action> = if file.viewed {
             name.class(cosmic::theme::Text::Custom(design::muted_text))
@@ -4320,22 +4363,40 @@ impl State {
             widget::container(crate::file_icon::icon(row.path.as_path()))
                 .center_x(Length::Fixed(ROW_ICON_WIDTH))
                 .into(),
-            name,
-            widget::row::with_children(trailing)
-                .spacing(space::S)
-                .align_y(Alignment::Center)
-                .into(),
+            widget::row::with_children(vec![
+                crate::ui_controls::yielding_to(
+                    name,
+                    crate::ui_controls::file_name_room(&row.label),
+                    trails,
+                    space::XS,
+                ),
+                viewed,
+            ])
+            .spacing(space::S)
+            .align_y(Alignment::Center)
+            .into(),
         ])
         .spacing(space::XS)
         .align_y(Alignment::Center)
         .height(Length::Fill);
+        // Whatever the row has room to show.
+        let changed = |lines: Option<u64>, how: &str| {
+            let lines = lines.filter(|lines| *lines > 0)?;
+            Some(format!("{} {how}", tallied(lines, "line")))
+        };
+        let says = [
+            Some(format!("Review {}", row.path.display())),
+            change_word(&file.entry.kind).map(str::to_owned),
+            changed(file.entry.added_lines, "added"),
+            changed(file.entry.removed_lines, "removed"),
+            talks,
+            draft.then(|| "your comment here isn't sent yet".to_owned()),
+            updated.then(|| "changed since you viewed it".to_owned()),
+        ];
+        let says: Vec<String> = says.into_iter().flatten().collect();
         button::custom(content)
             .class(sidebar_button_style(selected))
-            .name(if updated {
-                format!("Review {}, changed since you viewed it", row.path.display())
-            } else {
-                format!("Review {}", row.path.display())
-            })
+            .name(says.join(", "))
             .selected(selected)
             .padding([0.0, space::XS])
             .height(Length::Fixed(design::DENSE_ROW_HEIGHT))
@@ -5294,6 +5355,52 @@ fn viewed_control<'a>(
     // The accent is for what someone marked.
     let mark = if viewed.is_some() { mark } else { mark.quiet() };
     mark.tip(crate::interaction::TipBody::from(tip).shortcut(chord.map(str::to_owned)))
+}
+
+/// What a file's row says of a comment on it that isn't sent.
+const UNSENT_HERE: &str = "Your comment here isn't sent yet";
+/// And of one that isn't as it was when it was marked viewed.
+const CHANGED_SINCE: &str = "Changed since you viewed it";
+
+/// `count` of what `one` names, in words.
+fn tallied(count: u64, one: &str) -> String {
+    format!("{count} {one}{}", if count == 1 { "" } else { "s" })
+}
+
+/// How a file's row says that it has an unsent comment or was updated.
+#[derive(Clone, Copy)]
+enum Marks {
+    Words,
+    /// Their meaning is in the tooltip.
+    Glyphs,
+    None,
+}
+
+/// `content`, part of a file's row, with what it means above it on hover.
+fn row_tip<'a>(
+    content: impl Into<Element<'a, Action>>,
+    says: impl Into<std::borrow::Cow<'a, str>> + 'a,
+) -> Element<'a, Action> {
+    widget::tooltip(
+        content,
+        design::caption(says),
+        widget::tooltip::Position::Top,
+    )
+    .into()
+}
+
+/// What [`change_letter`] stands for.
+fn change_word(kind: &ChangeKind) -> Option<&'static str> {
+    Some(match kind {
+        ChangeKind::Added | ChangeKind::Untracked => "added",
+        ChangeKind::Modified => "modified",
+        ChangeKind::Deleted => "deleted",
+        ChangeKind::Renamed => "renamed",
+        ChangeKind::Copied => "copied",
+        ChangeKind::TypeChanged => "type changed",
+        ChangeKind::Unmerged => "unmerged",
+        ChangeKind::Ignored | ChangeKind::Unknown(_) => return None,
+    })
 }
 
 /// A one-letter change status, as review tools conventionally show it.

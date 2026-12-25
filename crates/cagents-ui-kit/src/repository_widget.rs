@@ -33,6 +33,7 @@ mod update;
 mod view;
 pub use device_host::{EarlierSaves, SelectedDevice, UnreachableDevice};
 pub use diff_selection::LinesRef;
+pub(crate) use diff_viewport::DiffMoves;
 pub use file_host::{DeviceFiles, FileHost};
 pub use match_target::{MatchMiss, MatchTarget};
 pub use runtime::ClosingSave;
@@ -1307,6 +1308,13 @@ pub enum ClipboardOp {
 }
 
 impl RepositoryAction {
+    /// Whether it says how high the comments in a comparison are. What
+    /// [`RepositoryRuntime::update`] returns for it scrolls the comparison,
+    /// before anything that scrolls to one of them.
+    pub fn measures_comments(&self) -> bool {
+        matches!(self, Self::DiffAnnotations { .. })
+    }
+
     pub fn recovery_authority(&self) -> Option<&crate::recovery_authority::RecoveryAuthority> {
         match self {
             Self::RetainedSaveFinished { result, .. } => match result {
@@ -3570,6 +3578,11 @@ pub struct RepositoryRuntime {
     /// Where the comparison on screen starts, until its rows exist.
     pending_start: Option<DiffStart>,
     diff_layout_revision: u64,
+    /// How often the heights of its comments were measured to be others.
+    annotation_measures: u64,
+    /// How often the person scrolled it up or down, counted by
+    /// `DiffScrollObserver`.
+    diff_scrolls: Cell<u64>,
     review_line_anchor: Option<(
         AsyncIdentity,
         DiffBasis,
