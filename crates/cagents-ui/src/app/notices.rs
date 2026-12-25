@@ -754,7 +754,7 @@ pub(super) fn device_layouts_restore_notice(unread: usize) -> Option<TransientNo
 }
 
 pub(super) fn chat_return_unsaved_notice(card: CardId) -> TransientNotice {
-    TransientNotice::error(Raised::Background, "Return to terminal is not saved")
+    TransientNotice::error(Raised::Background, "Open in terminal is not saved")
         .with_details(
             "The terminal keeps running in this pane, but the change is not saved. If saving does not recover, close the pane: that ends the terminal and clears this notice.",
         )

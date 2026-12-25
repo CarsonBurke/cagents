@@ -91,7 +91,7 @@ impl Cagents {
         }
         match self.chat_ui.phases.get(&card) {
             Some(Phase::Returning { .. }) => {
-                Some("This chat is going back to its terminal, so its settings can't change here.")
+                Some("This chat is opening in a terminal, so its settings can't change here.")
             }
             Some(Phase::Closing { .. }) => {
                 Some("This chat is closing, so its settings can't change.")

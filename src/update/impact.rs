@@ -495,7 +495,7 @@ impl SessionImpact {
             Disposition::Blocked => match &self.reason {
                 SessionCause::BackgroundWork => BACKGROUND_WORK.into(),
                 SessionCause::UnsettledProvider => "Its provider stopped with unfinished work. Close this chat before updating.".into(),
-                SessionCause::ReturningToTerminal => "Finish returning to the terminal or close this chat before updating.".into(),
+                SessionCause::ReturningToTerminal => "This chat is opening in a terminal. Wait for it to finish, or close the chat, before updating.".into(),
                 SessionCause::ProviderStarting => "Its provider is still starting. Wait for it to finish, then try the update again.".into(),
                 SessionCause::UnrecordedConversation => "This chat has not been recorded yet. Send it a message or close it before updating.".into(),
                 SessionCause::TerminalCannotCarry => "Its running processes cannot be preserved through this update. Finish their work or close this terminal before updating.".into(),
@@ -694,7 +694,7 @@ impl DaemonImpact {
                     "Chats and terminals are still starting. Wait for them to finish opening before updating."
                 }
                 "Finish saving the pending return to terminal." => {
-                    "Finish saving the pending return to terminal."
+                    "A chat opened in a terminal is not saved yet. Wait for it to save before updating."
                 }
                 "Additional agent launches must settle before updating" => {
                     "Agents are still starting. Wait for them to finish opening before updating."

@@ -1503,7 +1503,7 @@ finishes. Agents may read plans, but only you can remove a worktree.
 
 New windows copy the window they came from once, then keep their own selection, pane
 widths, inspector, and scroll positions. Chats and terminals are
-owned by the daemon, so input and explicit process closure affect every window
+owned by the background service, so input and explicit process closure affect every window
 showing that chat or terminal. Closing a window leaves its processes running.
 
 ## Scheduled automations
@@ -2866,11 +2866,9 @@ Supported OMP, Claude, Codex, Antigravity and Muse terminal sessions offer
 **Switch to chat**,
 and the New tab menu starts a chat without a terminal.
 The focused tab has a switch button next to its close control; the same action
-is in its context menu. **Return to terminal** resumes a chat that came
-from a terminal in the provider's TUI. A chat that never was in one offers
-**Open in terminal** instead, which resumes it there the same way, or starts
-the selected provider's CLI when the chat has not started, preserving its
-account and permission settings.
+is in its context menu. On a chat it is **Open in terminal**, which resumes
+the chat in the provider's TUI. When the chat has not started, it starts the
+selected provider's CLI, preserving its account and permission settings.
 
 The switch uses the provider's exact chat identity, never terminal-text
 scraping, a most-recent-session lookup, or a fork, and there is no
@@ -2883,15 +2881,15 @@ terminal without a proven identity is never touched. Managed Codex threads keep 
 across native and CLI views automatically.
 
 - **OMP and Claude** use a stop-and-resume handoff: active work is interrupted,
-  the CLI stops, and the chat goes on in the chat view. Returning to
-  the terminal interrupts active work and stops the native writer before
+  the CLI stops, and the chat goes on in the chat view. Opening a chat in
+  a terminal interrupts active work and stops the native writer before
   resuming the CLI, preserving the confirmed Claude permission mode. Every chat whose
   work would stop asks first, whether a turn is running, waiting for your answer,
   or has left something running in the background. Unsent drafts,
-  attachments, and pending commands block the return so they are not lost.
+  attachments, and pending commands block the switch so they are not lost.
   This is a handoff, not a simultaneous live view: only one side runs at a
   time, and available history depends on the provider. The original launch
-  recipe and terminal descriptor are kept for the return.
+  recipe and terminal descriptor are kept for switching back.
 - **Antigravity** uses the same stop-and-resume handoff, through its Agent
   Client Protocol server, `agy acp`, which cagents always runs with telemetry
   off. A terminal offers **Switch to chat** only once its command names its
@@ -2902,13 +2900,13 @@ across native and CLI views automatically.
   `~/.gemini`, and **Sign in** on its row in the Accounts pane runs
   `agy acp --login`. **Add account** there adds more.
 - **Muse** uses the same stop-and-resume handoff, except on macOS, where its
-  terminal can't switch for the same reason as Antigravity's. Before returning
-  to the terminal, choose a permission mode in chat that Muse's terminal also
+  terminal can't switch for the same reason as Antigravity's. Before opening
+  one in a terminal, choose a permission mode in chat that Muse's terminal also
   has.
 - **Codex** threads use a cagents-owned local server, so native and CLI views
   attach to the same thread, even mid-response, and switching keeps drafts,
   attachments, and pending native commands. A Codex terminal can switch to
-  chat when it is such a CLI view: a chat returned to its terminal, or an
+  chat when it is such a CLI view: a chat opened in a terminal, or an
   agent run in one. Codex started any other way in a terminal, such as by
   typing `codex` in a shell, keeps its chat inside its own
   process, so its switch is unavailable and says what to do instead: quit

@@ -1631,7 +1631,9 @@ mod tests {
         ];
         let review = render_review(&preview);
         assert!(
-            review.contains("Finish saving the pending return to terminal."),
+            review.contains(
+                "A chat opened in a terminal is not saved yet. Wait for it to save before updating."
+            ),
             "{review}"
         );
         assert!(

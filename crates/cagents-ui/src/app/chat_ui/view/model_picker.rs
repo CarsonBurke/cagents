@@ -483,9 +483,6 @@ pub(super) fn reasoning_control<'a>(
                     model.id.clone(),
                     effort.map(str::to_owned),
                 )));
-            if selected {
-                segment = segment.description("Selected");
-            }
             // The default's segment is too narrow to say which level it is.
             if effort.is_none() && default.is_some() {
                 segment = segment.tooltip(title);

@@ -14990,7 +14990,7 @@ fn enter_while_a_pane_changes_says_what_it_waits_for() {
         ),
         (
             &returning,
-            "This chat is going back to its terminal, so it can't take messages here. Your message is kept for when you open it in chat again.",
+            "This chat is opening in a terminal, so it can't take messages here. Your message is kept for when you open it in chat again.",
         ),
         (
             &starting_fresh,
@@ -27085,7 +27085,7 @@ fn assert_replaced_by_terminal(app: &mut Cagents, card: CardId, launch: &LaunchR
     assert!(!app.chat_ui.transition_pending());
 }
 
-/// "Return to terminal" refused a conversation the provider had not named
+/// "Open in terminal" refused a conversation the provider had not named
 /// yet, and silently did nothing for one that never started, so a chat
 /// that could not go back had no terminal to offer at all.
 #[test]
@@ -27144,19 +27144,6 @@ fn a_chat_with_no_conversation_to_return_to_opens_its_provider_cli() {
         let _ = app.update(Message::ChatUi(Action::Retired(retry, Ok(()))));
         assert_replaced_by_terminal(&mut app, card, &cli);
     }
-}
-
-/// Only a chat that came from a terminal has one to return to. One that
-/// began as a chat offers to open it in a terminal, named or not.
-#[test]
-fn a_chat_that_never_was_a_terminal_offers_to_open_one() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = live_chat(&mut app, Some(KNOWN_THREAD));
-    assert_eq!(app.chat_switch_label(card), "Open in terminal");
-    let runtime = chat_runtime_mut(&mut app, card);
-    let recipe = runtime.session.launch.recipe.clone();
-    runtime.session.terminal = Some(Box::new(crate::app::fresh_terminal_session(recipe)));
-    assert_eq!(app.chat_switch_label(card), "Return to terminal");
 }
 
 /// A failed card whose conversation the provider did name goes back to

@@ -135,7 +135,7 @@ fn transition_status(transition: ViewTransition<'_>, card: CardId) -> Element<'s
         ),
         ViewTransition::Connecting => "Connecting to this chat…".into(),
         ViewTransition::Resuming => "Resuming chat…".into(),
-        ViewTransition::Returning => "Returning this chat to its terminal…".into(),
+        ViewTransition::Returning => "Opening this chat in a terminal…".into(),
         ViewTransition::Closing => "Closing this chat…".into(),
         ViewTransition::WaitingForWorkspace => WAITING_FOR_WORKSPACE.into(),
         _ => "Updating this chat…".into(),
@@ -3552,7 +3552,7 @@ impl Cagents {
                     .into()
             }
             ViewTransition::Returning => {
-                "This chat is going back to its terminal, so it can't take messages here. Your message is kept for when you open it in chat again."
+                "This chat is opening in a terminal, so it can't take messages here. Your message is kept for when you open it in chat again."
                     .into()
             }
             // Start a new conversation closes this one and takes the draft

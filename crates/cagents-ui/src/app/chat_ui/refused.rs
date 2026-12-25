@@ -230,7 +230,7 @@ impl Cagents {
             }) => Some(Refusal::new("A new chat was still starting", ONCE_READY)),
             Some(Phase::Closing { .. }) => Some(Refusal::lasting("This chat is closing")),
             Some(Phase::Returning { .. }) => {
-                Some(Refusal::lasting("This chat was going back to its terminal"))
+                Some(Refusal::lasting("This chat was opening in a terminal"))
             }
             Some(Phase::Starting(attempt)) if attempt.recovery.is_some() => Some(Refusal::new(
                 "This chat was still moving to another account",
