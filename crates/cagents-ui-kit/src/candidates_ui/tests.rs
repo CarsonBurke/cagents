@@ -3151,39 +3151,44 @@ fn a_row_says_where_its_work_is_in_the_steward_queue() {
     assert!(!row_name(&state).contains("steward"));
 }
 
-/// Work that was to be merged and has no pull request says so once GitHub was
-/// read after its run ended.
+/// Work that was to be merged says that no pull request was found from its
+/// branch once GitHub was read after its run ended.
 #[test]
-fn a_row_to_be_merged_says_that_github_has_no_pull_request_for_it() {
+fn a_row_to_be_merged_says_that_no_pull_request_was_found_for_it() {
     use crate::steward_ui::test_support::entry;
     use steward::{Mode, Queue, State as Stage};
     let item = branch("atlas", "a", "First", 1);
-    let mut done = entry(ItemRef::of(&item), Stage::Done);
-    done.mode = Mode::Merge;
-    done.finished_at_unix_ms = Some(NOW);
-    let queue = Arc::new(Queue {
-        entries: vec![done],
-    });
-    let name = |forge: work::Forge| {
+    let detached = Item {
+        key: work::ItemKey::Worktree("/trees/atlas-a".into()),
+        ..item.clone()
+    };
+    let name = |item: &Item, forge: work::Forge| {
+        let mut done = entry(ItemRef::of(item), Stage::Done);
+        done.mode = Mode::Merge;
+        done.finished_at_unix_ms = Some(NOW);
         let mut board = board(&["atlas"], vec![item.clone()]);
         board.projects[0].forge = forge;
         let mut state = viewing(board, Vec::new());
-        state.set_steward(Some(Arc::clone(&queue)));
+        state.set_steward(Some(Arc::new(Queue {
+            entries: vec![done],
+        })));
         row_name(&state)
     };
     let synced = |at_unix_ms| work::Forge::Synced {
         at_unix_ms,
         error: None,
     };
-    let known = "Finished · no pull request in the steward queue";
+    let known = "Finished · no pull request found in the steward queue";
     let unknown = "Finished in the steward queue";
-    for (forge, said) in [
-        (synced(NOW + 5 * 60_000), known),
-        (synced(NOW), unknown),
-        (work::Forge::Pending, unknown),
-        (work::Forge::NotGitHub, unknown),
+    let later = NOW + 5 * 60_000;
+    for (item, forge, said) in [
+        (&item, synced(later), known),
+        (&item, synced(NOW), unknown),
+        (&item, work::Forge::Pending, unknown),
+        (&item, work::Forge::NotGitHub, unknown),
+        (&detached, synced(later), unknown),
     ] {
-        let name = name(forge);
+        let name = name(item, forge);
         assert!(name.contains(said), "{name}");
     }
 }

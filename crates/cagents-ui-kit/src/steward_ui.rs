@@ -220,15 +220,16 @@ pub fn choices_for_all(queue: &Queue, items: &[ItemRef]) -> Vec<Choice> {
 pub enum Landing {
     Merged,
     NotMerged,
-    /// GitHub has none from its branch.
-    NoPullRequest,
+    /// None was found from its branch.
+    NoneFound,
 }
 
 /// How long GitHub may take to list a pull request that was just opened.
 const LISTED_WITHIN_MS: u64 = 60 * 1000;
 
 /// What came of the pull request of `item`, which `entry` is about, where that
-/// is known. That there is none is known once GitHub was read after its run.
+/// is known. That none was found is said of a branch once GitHub was read after
+/// its run; without a branch, nothing says which would be its own.
 pub fn landing(entry: &Entry, item: &Item, projects: &[Project]) -> Option<Landing> {
     if let Some(shown) = &item.pull_request {
         // One that lacks some of the work doesn't speak for it.
@@ -239,6 +240,9 @@ pub fn landing(entry: &Entry, item: &Item, projects: &[Project]) -> Option<Landi
             Landing::NotMerged
         });
     }
+    if matches!(item.key, ItemKey::Worktree(_)) {
+        return None;
+    }
     let finished = entry.finished_at_unix_ms?;
     let project = projects
         .iter()
@@ -247,7 +251,7 @@ pub fn landing(entry: &Entry, item: &Item, projects: &[Project]) -> Option<Landi
         return None;
     };
     (entry.item.pull_request.is_none() && *at_unix_ms >= finished.saturating_add(LISTED_WITHIN_MS))
-        .then_some(Landing::NoPullRequest)
+        .then_some(Landing::NoneFound)
 }
 
 /// Whether `entry`'s run ended and it was to be merged.
@@ -274,7 +278,7 @@ pub fn words(queue: &Queue, entry: &Entry, landing: Option<Landing>) -> Cow<'sta
         return match landing {
             Landing::Merged => "Merged".into(),
             Landing::NotMerged => format!("{label} · not merged").into(),
-            Landing::NoPullRequest => format!("{label} · no pull request").into(),
+            Landing::NoneFound => format!("{label} · no pull request found").into(),
         };
     }
     if entry.state != State::Queued {
@@ -335,11 +339,9 @@ pub fn tip(entry: &Entry, landing: Option<Landing>) -> RichTip<'static> {
                 "“{name}” worked on it, and its pull request hasn’t merged. Its chat says how far it came"
             ))
         }
-        (State::Done, Some(name))
-            if was_to_merge(entry) && landing == Some(Landing::NoPullRequest) =>
-        {
+        (State::Done, Some(name)) if was_to_merge(entry) && landing == Some(Landing::NoneFound) => {
             Some(format!(
-                "“{name}” worked on it, and GitHub shows no pull request for it. Its chat says how far it came"
+                "“{name}” worked on it, and cagents found no pull request from its branch. One opened by another account can take half an hour to show. Its chat says how far it came"
             ))
         }
         (State::NeedsMe | State::Done | State::Failed, Some(name)) => {
@@ -636,11 +638,14 @@ mod tests {
             tip(&done, Some(Landing::NotMerged)).plain(),
             "Steward and merge\n“Nightly” worked on it, and its pull request hasn’t merged. Its chat says how far it came"
         );
-        let none = Some(Landing::NoPullRequest);
-        assert_eq!(words(&queue, &done, none), "Finished · no pull request");
+        let none = Some(Landing::NoneFound);
+        assert_eq!(
+            words(&queue, &done, none),
+            "Finished · no pull request found"
+        );
         assert_eq!(
             tip(&done, none).plain(),
-            "Steward and merge\n“Nightly” worked on it, and GitHub shows no pull request for it. Its chat says how far it came"
+            "Steward and merge\n“Nightly” worked on it, and cagents found no pull request from its branch. One opened by another account can take half an hour to show. Its chat says how far it came"
         );
         done.mode = Mode::Soft;
         assert_eq!(words(&queue, &done, none), "Finished", "none was asked for");
