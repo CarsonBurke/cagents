@@ -10,9 +10,8 @@ use cagents::{
     model::{OperationId, ProjectKind},
     process::ProcessFailure,
     repository::{
-        BaseRevision, CreateWorktreeRequest, ValidationError, WorktreeCreationOutcome,
-        WorktreeInput, WorktreeOperationReport, WorktreeOperationState, WorktreeRecord,
-        WorktreeSetupIntent,
+        CreateWorktreeRequest, ValidationError, WorktreeCreationOutcome, WorktreeInput,
+        WorktreeOperationReport, WorktreeOperationState, WorktreeRecord, WorktreeSetupIntent,
     },
     workspace_model::{ModelProject, primary_checkout},
     worktree_creation::{FOLLOW, Progress, Refusal, Reply, Request as Step, Setup},
@@ -30,6 +29,17 @@ pub(super) fn new(
     arguments: NewArgs,
     context: &ServiceRequestContext,
 ) -> Result<CommandOutput, AppError> {
+    // An unset variable, say, which must not quietly mean the default branch.
+    if arguments
+        .base
+        .as_ref()
+        .is_some_and(|base| base.trim().is_empty())
+    {
+        return Err(AppError::new(
+            "usage",
+            "--base is empty. Name what the branch starts from, or leave --base out for the default branch",
+        ));
+    }
     let mut daemon = Daemon::connect(context, true)?;
     let repository = project(&mut daemon, arguments.project)?;
     let client = &mut daemon.client;
@@ -73,11 +83,12 @@ pub(super) fn new(
         None if arguments.no_setup => SetupOutcome::of(SetupStatus::Skipped),
         None => SetupOutcome::of(SetupStatus::None),
     };
+    // Whether the branch is new, and what it started from, are left out: the
+    // daemon doesn't say, and the request can't, as `origin/x` checks out a
+    // local `x` with commits of its own.
     let data = json!({
         "path": worktree.path,
         "branch": request.branch.as_str(),
-        "new_branch": request.base != BaseRevision::LocalBranch(request.branch.clone()),
-        "base": request.base.revision_argument(),
         "head": worktree.head_oid,
         "project": repository,
         "warnings": warnings,
@@ -169,26 +180,51 @@ fn named(projects: &[ModelProject], given: &Path, local: bool) -> Result<PathBuf
     Ok(project.repository.clone())
 }
 
-/// Asks the daemon for one step; `failed` says what losing the answer means.
-fn ask(
-    client: &mut ControlClient,
-    step: &Step,
-    within: Duration,
-    failed: fn(ControlError) -> AppError,
-) -> Result<Reply, AppError> {
+/// Why a step has no usable answer.
+#[derive(Debug)]
+enum Failure {
+    /// The daemon refused it or never got it, so it did nothing.
+    Refused(AppError),
+    /// It may have been carried out.
+    Lost(AppError),
+}
+
+impl From<Failure> for AppError {
+    fn from(failure: Failure) -> Self {
+        match failure {
+            Failure::Refused(error) | Failure::Lost(error) => error,
+        }
+    }
+}
+
+/// Asks the daemon for one step.
+fn ask(client: &mut ControlClient, step: &Step, within: Duration) -> Result<Reply, Failure> {
     let step = step
         .encode()
-        .map_err(|error| AppError::new("work_new_refused", error))?;
-    let reply = client
-        .worktree_creation(step, within)
-        .map_err(failed)?
-        .ok_or_else(|| {
-            AppError::new(
-                "unsupported",
-                "The running background service is older than this command. Restart cagents to update it",
-            )
-        })?;
-    Reply::decode(&reply).map_err(|error| AppError::new("protocol", error))
+        .map_err(|error| Failure::Refused(AppError::new("work_new_refused", error)))?;
+    answer(client.worktree_creation(step, within))
+}
+
+fn answer(reply: Result<Option<String>, ControlError>) -> Result<Reply, Failure> {
+    let reply = reply.map_err(|error| {
+        let refused = matches!(
+            error,
+            ControlError::Remote { .. } | ControlError::NotSent(_)
+        );
+        let error = protocol_error(error);
+        if refused {
+            Failure::Refused(error)
+        } else {
+            Failure::Lost(error)
+        }
+    })?;
+    let reply = reply.ok_or_else(|| {
+        Failure::Refused(AppError::new(
+            "unsupported",
+            "The running background service is older than this command. Restart cagents to update it",
+        ))
+    })?;
+    Reply::decode(&reply).map_err(|error| Failure::Lost(AppError::new("protocol", error)))
 }
 
 fn unexpected() -> AppError {
@@ -204,7 +240,7 @@ fn configured_setup(
     let step = Step::Project {
         repository: repository.to_owned(),
     };
-    let Reply::Project(project) = ask(client, &step, STEP_TIMEOUT, protocol_error)? else {
+    let Reply::Project(project) = ask(client, &step, STEP_TIMEOUT)? else {
         return Err(unexpected());
     };
     project.setup.map_err(|error| {
@@ -223,7 +259,7 @@ fn resolve(
         input,
         consent: None,
     };
-    let Reply::Resolved(resolved) = ask(client, &step, RESOLVE_TIMEOUT, protocol_error)? else {
+    let Reply::Resolved(resolved) = ask(client, &step, RESOLVE_TIMEOUT)? else {
         return Err(unexpected());
     };
     resolved.map(|request| *request).map_err(refusal)
@@ -258,10 +294,14 @@ fn create(
         consent: None,
         issue: None,
     };
+    let mut started = false;
     loop {
-        let Reply::Progress(progress) = ask(client, &step, within, unanswered)? else {
-            return Err(unexpected());
+        let progress = match ask(client, &step, within) {
+            Ok(Reply::Progress(progress)) => progress,
+            Ok(_) => return Err(unanswered(unexpected())),
+            Err(failure) => return Err(interrupted(failure, started)),
         };
+        started = true;
         let seen = match progress {
             Progress::Finished(report) => return Ok(*report),
             Progress::Unknown => {
@@ -280,19 +320,24 @@ fn create(
     }
 }
 
-/// A creation's failed request. Without an answer it may still be running.
-fn unanswered(error: ControlError) -> AppError {
-    if matches!(error, ControlError::ReplyTimeout { .. }) || error.is_connection_closed() {
-        AppError::new(
-            "work_new_unanswered",
-            format!(
-                "{error}. The worktree may still be created. Look for it in `{} work list` before you try again",
-                program()
-            ),
-        )
-    } else {
-        protocol_error(error)
+/// A creation whose request failed. Only a start that was refused is known to
+/// have made nothing: one that has `started` goes on without this command.
+fn interrupted(failure: Failure, started: bool) -> AppError {
+    match failure {
+        Failure::Refused(error) if !started => error,
+        Failure::Refused(error) | Failure::Lost(error) => unanswered(error),
     }
+}
+
+fn unanswered(error: AppError) -> AppError {
+    AppError::new(
+        "work_new_unanswered",
+        format!(
+            "{}. The worktree may still be created. Look for it in `{} work list` before you try again",
+            error.message.trim_end_matches('.'),
+            program()
+        ),
+    )
 }
 
 /// The worktree a finished creation made, and what went wrong beside it.
@@ -318,6 +363,13 @@ fn made(
                 format!("No worktree was created for {branch}: {detail}"),
             ))
         }
+        // Refused before it did anything, for what another one has under way.
+        (WorktreeOperationState::LeaseConflict, _) => Err(AppError::new(
+            "work_new_failed",
+            format!(
+                "Nothing was created for {branch}, because an earlier creation of this worktree isn't settled: {detail}"
+            ),
+        )),
         _ => Err(AppError::new(
             "work_new_unconfirmed",
             format!(
@@ -410,12 +462,18 @@ impl SetupOutcome {
             SetupStatus::Elsewhere => {
                 Some("A cagents window is doing its setup, so this left it alone".into())
             }
-            SetupStatus::Failed => Some(format!(
-                "{}. The worktree stays. To set it up again, run {run}",
-                self.error.as_deref().unwrap_or_default()
+            SetupStatus::Failed => Some(set_up_again(
+                self.error.as_deref().unwrap_or_default(),
+                &run,
+                cagents::device::is_remote(),
             )),
         }
     }
+}
+
+fn set_up_again(error: &str, run: &str, remote: bool) -> String {
+    let place = if remote { " in a terminal there" } else { "" };
+    format!("{error}. The worktree stays. To set it up again, run {run}{place}")
 }
 
 /// Names the commands that wait for trust, and what to run to have them run.
@@ -453,10 +511,10 @@ fn set_up(
         worktree: worktree.to_owned(),
         plan: setup.plan.clone(),
     };
-    let prepared = match ask(client, &step, PREPARE_TIMEOUT, protocol_error) {
+    let prepared = match ask(client, &step, PREPARE_TIMEOUT) {
         Ok(Reply::SetupPrepared(prepared)) => *prepared,
         Ok(_) => return failed(outcome, unexpected().message),
-        Err(error) => return failed(outcome, error.message),
+        Err(error) => return failed(outcome, AppError::from(error).message),
     };
     outcome.copied = prepared.copied;
     outcome.left_out = prepared.skipped_paths;
@@ -484,9 +542,11 @@ fn failed(outcome: SetupOutcome, error: String) -> SetupOutcome {
 }
 
 /// Runs the commands. With `live`, what they print goes to standard error as
-/// it comes, since standard output is the path's; else it is kept.
+/// it comes, since standard output is the path's; else it is kept. They get no
+/// input: this command's may be the list a script's loop reads.
 fn run(mut outcome: SetupOutcome, recipe: &str, worktree: &Path, live: bool) -> SetupOutcome {
     let mut command = setup_recipe(recipe, worktree);
+    command.stdin(Stdio::null());
     let status = if live {
         command.stdout(io::stderr()).status()
     } else {

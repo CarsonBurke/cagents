@@ -117,9 +117,59 @@ fn a_creation_that_may_have_done_something_is_not_called_failed() {
         error.message,
         "No worktree was created for feature: Git stopped"
     );
+    // Another creation holds the worktree, so this one never began.
+    assert_eq!(
+        ended(WorktreeOperationState::LeaseConflict).kind,
+        "work_new_failed"
+    );
     let error = ended(WorktreeOperationState::OutcomeUnknown);
     assert_eq!(error.kind, "work_new_unconfirmed");
     assert!(error.message.contains("work list"), "{}", error.message);
+}
+
+/// Once a creation was asked for, only a refusal of that says that nothing
+/// was made.
+#[test]
+fn a_creation_without_a_readable_answer_may_have_made_the_worktree() {
+    let refusal = || {
+        answer(Err(ControlError::Remote {
+            code: cagents::terminal_ipc::ProtocolErrorCode::InvalidRequest,
+            message: "Not allowed.".into(),
+            retryable: false,
+        }))
+        .unwrap_err()
+    };
+    let error = interrupted(refusal(), false);
+    assert_eq!(
+        (error.kind, error.message.as_str()),
+        ("protocol", "Not allowed.")
+    );
+    for (failure, started) in [
+        (refusal(), true),
+        (answer(Ok(Some("nonsense".into()))).unwrap_err(), false),
+        (
+            answer(Err(ControlError::ConnectionClosed)).unwrap_err(),
+            false,
+        ),
+    ] {
+        let error = interrupted(failure, started);
+        assert_eq!(error.kind, "work_new_unanswered");
+        assert!(
+            error.message.contains("The worktree may still be created"),
+            "{}",
+            error.message
+        );
+    }
+}
+
+#[test]
+fn a_failed_setup_on_a_device_is_done_again_there() {
+    let run = "`cagents work setup run /wt`";
+    assert_eq!(
+        set_up_again("No space", run, true),
+        format!("No space. The worktree stays. To set it up again, run {run} in a terminal there")
+    );
+    assert!(set_up_again("No space", run, false).ends_with(run));
 }
 
 #[test]

@@ -1178,7 +1178,8 @@ cagents work new fix/login --no-setup        # leave out .cagents/worktree.toml
 ```
 
 - A branch that exists, here or on a remote, is checked out with its history,
-  so it takes no `--base`.
+  so it takes no `--base`. `origin/fix/login` checks out a local `fix/login` if
+  there is one, and keeps commits only it has.
 - A branch that has a worktree already is refused, with where that worktree is.
 - The worktree goes where the settings say, by default in `.worktrees/`.
 - A base on a remote is fetched first. Without a connection the worktree starts
@@ -1191,9 +1192,12 @@ Only the path goes to standard output. Warnings and what setup prints go to
 standard error. The exit status isn't zero if no worktree was made or if its
 setup failed; a worktree whose setup failed stays.
 
+Setup commands get no input, so the command is safe in a `while read` loop.
+
 The background service makes the worktree. If you press Ctrl+C, it finishes a
-worktree it has started, without its setup. `cagents work setup run PATH` does
-the setup then. With `--device`, the worktree is made on that device and its
+worktree it has started, and its setup is left waiting. A cagents window
+connected from another computer may start that setup or offer to. Otherwise,
+`cagents work setup run PATH` does it. With `--device`, the worktree is made on that device and its
 files are copied there, but its setup commands wait until you run them there.
 
 In a cagents chat or terminal, an agent may make a worktree if it has full
@@ -1205,8 +1209,6 @@ With `--json`, `data` holds:
 | --- | --- |
 | `path` | The worktree's folder |
 | `branch` | The branch checked out in it |
-| `new_branch` | Whether the command created that local branch |
-| `base` | The full ref or commit ID it was made from |
 | `head` | The commit it is at |
 | `project` | The project's repository, as `cagents project list` names it |
 | `warnings` | What went wrong without stopping it, such as a failed fetch |

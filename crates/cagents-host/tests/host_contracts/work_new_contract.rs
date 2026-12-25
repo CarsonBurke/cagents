@@ -64,6 +64,17 @@ impl Project {
         String::from_utf8(output.stdout).unwrap().trim().to_owned()
     }
 
+    /// A remote with the project's `main`, already fetched.
+    fn add_origin(&self) -> PathBuf {
+        let remote = self.fixture.root.path().join("remote.git");
+        let path = remote.to_str().unwrap();
+        self.git(&["init", "--quiet", "--bare", "--template=", path]);
+        self.git(&["remote", "add", "origin", path]);
+        self.git(&["push", "--quiet", "origin", "main"]);
+        self.git(&["fetch", "--quiet", "origin"]);
+        remote
+    }
+
     fn arguments<'a>(&'a self, rest: &[&'a str]) -> Vec<&'a str> {
         let project = self.path.to_str().unwrap();
         let mut arguments = vec!["work", "new", "--project", project];
@@ -119,8 +130,6 @@ fn work_new_makes_a_worktree_where_the_settings_say() {
     let login = places.join("fix/login");
     assert_eq!(path(&made), login, "{made}");
     assert_eq!(made["branch"], "fix/login");
-    assert_eq!(made["new_branch"], true);
-    assert_eq!(made["base"], "refs/heads/main");
     assert_eq!(made["head"], head.as_str());
     assert_eq!(made["warnings"], serde_json::json!([]));
     assert_eq!(made["setup"]["status"], "none");
@@ -141,8 +150,15 @@ fn work_new_makes_a_worktree_where_the_settings_say() {
     let refused = project.refused(&["waiting", "--base", "main"]);
     assert_eq!(refused["kind"], "work_new_refused");
     let waiting = project.new_worktree(&["waiting"]);
-    assert_eq!(waiting["new_branch"], false);
+    assert_eq!(waiting["branch"], "waiting");
     assert_eq!(path(&waiting), places.join("waiting"));
+
+    // A base that is only blank, as from an unset variable, isn't the default.
+    for base in ["", " "] {
+        let refused = project.refused(&["blank", "--base", base]);
+        assert_eq!(refused["kind"], "usage");
+    }
+    assert!(!places.join("blank").exists());
 
     // Without --json, only the path is printed, so `cd "$(…)"` works.
     let arguments = project.arguments(&["plain"]);
@@ -220,21 +236,67 @@ fn work_new_runs_setup_commands_only_once_they_are_trusted() {
     project.new_worktree(&["unread", "--no-setup"]);
 }
 
+/// A script's `while read` loop goes on with its next line.
+#[test]
+fn setup_commands_leave_the_input_of_their_script_alone() {
+    let project = Project::new();
+    project.setup_file("setup = [\"cat > seen\"]\n");
+    let project = project.open();
+    let root = project.path.to_str().unwrap();
+    project
+        .fixture
+        .cli(&["work", "setup", "trust", "--project", root]);
+    // Without --json, which lets the commands print as they run.
+    let command = PERSON
+        .spec(project.fixture.root.path(), crate::cli::cagents())
+        .args(project.arguments(&["looped"]))
+        .stdin("next\n");
+    let output = capture(command, Instant::now() + TIMEOUT).unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let made = PathBuf::from(String::from_utf8(output.stdout).unwrap().trim_end());
+    assert_eq!(fs::read(made.join("seen")).unwrap(), b"");
+}
+
+/// `origin/foo` checks out the local `foo`, whose own commits a script must
+/// not be told are new.
+#[test]
+fn work_new_for_a_remote_branch_keeps_what_the_local_one_is_ahead() {
+    let project = Project::new();
+    project.add_origin();
+    project.git(&["push", "--quiet", "origin", "main:refs/heads/foo"]);
+    let ahead = project.git(&[
+        "-c",
+        "user.name=Fixture",
+        "-c",
+        "user.email=fixture@example.invalid",
+        "commit-tree",
+        "main^{tree}",
+        "-p",
+        "main",
+        "-m",
+        "ahead",
+    ]);
+    project.git(&["branch", "--no-track", "foo", &ahead]);
+    let project = project.open();
+
+    let made = project.new_worktree(&["origin/foo"]);
+    assert_eq!(made["branch"], "foo");
+    assert_eq!(made["head"], ahead.as_str());
+    assert_eq!(project.git(&["rev-parse", "foo"]), ahead);
+    for claim in ["new_branch", "base"] {
+        assert!(made.get(claim).is_none(), "{made}");
+    }
+}
+
 #[test]
 fn work_new_without_a_connection_starts_from_the_last_fetch() {
     let project = Project::new();
-    let remote = project.fixture.root.path().join("remote.git");
-    let remote_arg = remote.to_str().unwrap();
-    project.git(&["init", "--quiet", "--bare", "--template=", remote_arg]);
-    project.git(&["remote", "add", "origin", remote_arg]);
-    project.git(&["push", "--quiet", "origin", "main"]);
-    project.git(&["fetch", "--quiet", "origin"]);
+    let remote = project.add_origin();
     fs::rename(&remote, remote.with_extension("away")).unwrap();
     let head = project.git(&["rev-parse", "origin/main"]);
     let project = project.open();
 
     let made = project.new_worktree(&["offline"]);
-    assert_eq!(made["base"], "refs/remotes/origin/main");
     assert_eq!(made["head"], head.as_str());
     // First, as it says what the worktree holds.
     let warning = made["warnings"][0].as_str().unwrap();
