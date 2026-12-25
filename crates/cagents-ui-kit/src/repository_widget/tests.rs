@@ -20151,3 +20151,70 @@ fn editor_context_menu_exposes_lsp_navigation_when_attached_and_tracks_right_cli
         "all three replacements must be captured, not only the first"
     );
 }
+
+/// The diff header reserves a 14×14 spinner slot so controls beside it never
+/// jump, and must not show a "Refreshing diff" tooltip over that blank space
+/// while the diff is idle.
+#[test]
+fn idle_diff_header_has_no_refreshing_diff_tooltip() {
+    use cosmic::iced::advanced::widget::Tree;
+    use cosmic::iced::advanced::{Layout, Shell, clipboard, layout};
+    use cosmic::iced::{Event, Rectangle, Size, mouse, window};
+    use std::time::{Duration, Instant};
+
+    let open_on_hover = |refreshing: bool| {
+        let card = CardId::new();
+        let mut runtime = RepositoryRuntime::shown_diff_fixture(card);
+        runtime.source_surface = SourceSurface::Diff;
+        runtime.mutation_refresh_pending = refreshing;
+        let mut slot = view::diff_review_controls(
+            card,
+            &runtime,
+            &crate::shortcut_hints::EditorChords::default(),
+            [false; 2],
+            true,
+        )
+        .remove(0);
+        let renderer = headless_renderer();
+        let mut tree = Tree::new(&slot);
+        let viewport = Rectangle::with_size(Size::new(32.0, 32.0));
+        let node = slot.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, viewport.size()),
+        );
+        let at = node.bounds().center();
+        let now = Instant::now();
+        for event in [
+            Event::Mouse(mouse::Event::CursorMoved { position: at }),
+            Event::Window(window::Event::RedrawRequested(now)),
+            Event::Window(window::Event::RedrawRequested(now + Duration::from_secs(2))),
+        ] {
+            slot.as_widget_mut().update(
+                &mut tree,
+                &event,
+                Layout::new(&node),
+                mouse::Cursor::Available(at),
+                &renderer,
+                &mut clipboard::Null,
+                &mut Shell::new(&mut Vec::new()),
+                &viewport,
+            );
+        }
+        (
+            crate::interaction::has_tooltip(&tree),
+            crate::interaction::open_tooltips(&tree),
+        )
+    };
+
+    assert_eq!(
+        open_on_hover(false),
+        (true, 0),
+        "idle slot keeps tree shape with no tooltip"
+    );
+    assert_eq!(
+        open_on_hover(true),
+        (true, 1),
+        "refreshing slot opens its tooltip"
+    );
+}
