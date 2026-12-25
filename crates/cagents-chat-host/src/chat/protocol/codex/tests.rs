@@ -3100,6 +3100,162 @@ fn a_message_queued_after_reopening_a_stopped_chat_starts_its_queue() {
     }
 }
 
+/// Stops a goal between two of its turns, and sends "since" in `mode` before
+/// Codex answers. Returns the ID of the stop's request, and the message as
+/// Codex's queue lists it.
+fn message_right_after_a_goal_stop(mode: PromptMode) -> (Codex, Value, Value) {
+    let mut adapter = adapter();
+    adapter
+        .receive(
+            json!({"method":"thread/goal/updated","params":{"threadId":"thread-exact","turnId":null,
+            "goal":{"threadId":"thread-exact","objective":"Fix the build","status":"active"}}}),
+        )
+        .unwrap();
+    queue_turn(&mut adapter, "first", "inProgress");
+    queue_turn(&mut adapter, "first", "completed");
+    let stop = adapter.interrupt_by_reader().unwrap();
+    assert_eq!(stop.writes[0]["method"], "thread/goal/set");
+    let sent = adapter
+        .command(Command::Prompt {
+            text: "since".into(),
+            attachments: Vec::new(),
+            mode,
+        })
+        .unwrap();
+    assert_eq!(sent.writes.len(), 1);
+    // Sent as a turn's message, it could join the goal's next turn and end
+    // with it.
+    assert_eq!(sent.writes[0]["method"], "thread/queue/add", "{mode:?}");
+    assert!(sent.prompt_acknowledgement.is_some());
+    let since = json!({"id":"since",
+        "clientUserMessageId":sent.writes[0]["params"]["clientUserMessageId"],
+        "input":[{"type":"text","text":"since"}]});
+    let answered = adapter
+        .receive(json!({"id":sent.writes[0]["id"],"result":{}}))
+        .unwrap();
+    assert!(
+        answered
+            .writes
+            .iter()
+            .all(|write| write["method"] != "turn/start")
+    );
+    assert!(queue_started(&mut adapter, &[&since]).is_none());
+    (adapter, stop.writes[0]["id"].clone(), since)
+}
+
+/// Codex took the start of the queue, which it can still list.
+fn queue_start_taken(adapter: &mut Codex, queue: &[&Value]) {
+    let start = adapter
+        .pending
+        .iter()
+        .find(|(_, pending)| matches!(pending, Pending::QueueStart))
+        .map(|(id, _)| serde_json::from_str::<Value>(id).unwrap())
+        .unwrap();
+    adapter.receive(json!({"id":start,"result":{}})).unwrap();
+    assert!(queue_started(adapter, queue).is_none(), "sent once");
+}
+
+/// The goal's next turn can have begun by then, and the stop ends it.
+#[test]
+fn a_message_right_after_a_goal_stop_outlives_the_goals_next_turn() {
+    for mode in [PromptMode::Steer, PromptMode::Queue] {
+        let (mut adapter, stop, since) = message_right_after_a_goal_stop(mode);
+        queue_turn(&mut adapter, "second", "inProgress");
+        let answered = adapter
+            .receive(json!({"id":stop,"result":{"goal":{"objective":"Fix the build","status":"paused"}}}))
+            .unwrap();
+        assert_eq!(answered.writes[0]["method"], "turn/interrupt");
+        assert_eq!(answered.writes[0]["params"]["turnId"], "second");
+        assert!(queue_started(&mut adapter, &[&since]).is_none());
+        queue_turn(&mut adapter, "second", "interrupted");
+        let started = queue_started(&mut adapter, &[&since]);
+        assert_eq!(started.as_deref(), Some("since"), "{mode:?}");
+        queue_start_taken(&mut adapter, &[&since]);
+    }
+}
+
+#[test]
+fn a_message_right_after_a_goal_stop_goes_however_codex_answers_it() {
+    for mut answer in [
+        json!({"result":{"goal":{"objective":"Fix the build","status":"paused"}}}),
+        json!({"error":{"code":-32600,"message":"cannot update goal for thread one: no goal exists"}}),
+        json!({"error":{"code":-32600,"message":"the database is locked"}}),
+    ] {
+        let (mut adapter, stop, since) = message_right_after_a_goal_stop(PromptMode::Queue);
+        answer["id"] = stop;
+        adapter.receive(answer.clone()).unwrap();
+        let started = queue_started(&mut adapter, &[&since]);
+        assert_eq!(started.as_deref(), Some("since"), "{answer}");
+        queue_start_taken(&mut adapter, &[&since]);
+    }
+}
+
+/// Codex found nothing to stop, so it is not to wait for the reader.
+#[test]
+fn a_message_after_a_goal_stop_goes_when_the_turn_ended_first() {
+    let mut adapter = adapter();
+    adapter
+        .receive(
+            json!({"method":"thread/goal/updated","params":{"threadId":"thread-exact","turnId":null,
+            "goal":{"threadId":"thread-exact","objective":"Fix the build","status":"active"}}}),
+        )
+        .unwrap();
+    queue_turn(&mut adapter, "first", "inProgress");
+    let stop = adapter.interrupt_by_reader().unwrap();
+    queue_turn(&mut adapter, "first", "completed");
+    let (request, since) = queue_message(&mut adapter, "since");
+    adapter
+        .receive(json!({"id":stop.writes[0]["id"],"result":{"goal":{"objective":"Fix the build","status":"paused"}}}))
+        .unwrap();
+    adapter.receive(json!({"id":request,"result":{}})).unwrap();
+    let started = queue_started(&mut adapter, &[&since]);
+    assert_eq!(started.as_deref(), Some("since"));
+    queue_start_taken(&mut adapter, &[&since]);
+}
+
+/// Neither can wait in the queue, so they are refused before anything is sent.
+#[test]
+fn what_starts_a_turn_is_refused_until_codex_answers_a_goal_stop() {
+    let (mut adapter, stop, _) = message_right_after_a_goal_stop(PromptMode::Queue);
+    let start = || Command::StartQueued { id: "since".into() };
+    let pending = adapter.pending.len();
+    for command in [
+        Command::Prompt {
+            text: "next".into(),
+            attachments: Vec::new(),
+            mode: PromptMode::Send,
+        },
+        start(),
+    ] {
+        let refused = adapter.command(command).unwrap_err();
+        assert!(refused.contains("still stopping"), "{refused}");
+    }
+    assert_eq!(adapter.pending.len(), pending);
+    adapter
+        .receive(
+            json!({"id":stop,"result":{"goal":{"objective":"Fix the build","status":"paused"}}}),
+        )
+        .unwrap();
+    assert!(adapter.command(start()).is_ok());
+}
+
+/// Asking what the goal is ends no turn, so nothing waits for the answer.
+#[test]
+fn a_message_does_not_wait_for_a_goal_that_is_only_read() {
+    let mut adapter = adapter();
+    let mut sent = |text: &str| {
+        adapter
+            .command(Command::Prompt {
+                text: text.into(),
+                attachments: Vec::new(),
+                mode: PromptMode::Queue,
+            })
+            .unwrap()
+    };
+    assert_eq!(sent("/goal").writes[0]["method"], "thread/goal/get");
+    assert_eq!(sent("next").writes[0]["method"], "turn/start");
+}
+
 /// The listing can still hold a message Codex is about to take out.
 #[test]
 fn the_queue_starts_only_once_a_message_being_removed_is_gone() {

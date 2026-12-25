@@ -1279,6 +1279,10 @@ exec /usr/bin/python3 -I "{}" "$@" 2>>"$CAGENTS_TOOL_ROWS_FIXTURE_ROOT/codex.std
             );
         }
         let session = if replace_daemon {
+            use crate::{
+                host::chat::codex_reconnect::CONFIRMING,
+                upgrade::handoff::CODEX_RECONNECT_CONFIRMATION,
+            };
             let prepare = || -> chat::Session {
                 let ServerResponse::ChatResumePrepared { session } = crate::host::chat::process(
                     &host,
@@ -1292,7 +1296,24 @@ exec /usr/bin/python3 -I "{}" "$@" 2>>"$CAGENTS_TOOL_ROWS_FIXTURE_ROOT/codex.std
                 };
                 session
             };
+            // A long conversation: Codex is asked for the thread, and has not
+            // answered after the whole wait an update allows it.
+            let hold = home.join("fixture-hold-thread-resume");
+            std::fs::write(&hold, "").unwrap();
+            CONFIRMING.set(Some(Box::new(move |patience: Duration| {
+                assert_eq!(patience, crate::host::chat::OPENING_SAVED);
+                agent_execution::tests::eventually(
+                    || std::fs::read_to_string(&hold).unwrap() == format!("{thread}\n"),
+                    "Codex was not asked for its original thread",
+                );
+                std::fs::remove_file(&hold).unwrap();
+                patience.saturating_sub(CODEX_RECONNECT_CONFIRMATION)
+            })));
             let reopened = prepare();
+            assert!(
+                CONFIRMING.take().is_none(),
+                "the reopening never waited for Codex"
+            );
             assert_ne!(reopened.proof, source.proof);
             assert_eq!(
                 prepare(),

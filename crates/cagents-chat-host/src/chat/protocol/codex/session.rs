@@ -1221,11 +1221,7 @@ impl Codex {
                 self.stop_queue();
             }
             self.read_stopped_queue(step);
-        } else if !self
-            .pending
-            .values()
-            .any(|pending| matches!(pending, Pending::GoalStop { .. }))
-        {
+        } else if !self.stop_unconfirmed() {
             // A goal can have begun another turn, which such a stop is for.
             self.stopped = None;
         }
