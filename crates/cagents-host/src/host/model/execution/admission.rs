@@ -9,9 +9,9 @@ use super::super::{
 };
 use super::{
     Registry, SCHEDULED, Settler, UNACKNOWLEDGED_INTERRUPTION, UNSENT, UNVERIFIED_BEHIND,
-    active_run, advance_agent_run_in, channel_open, decode, encode, is_live_agent, limits,
-    pin_agent_directory_in, read_agent, read_agent_run, require_checkout, require_placement,
-    run_is_unsent,
+    active_run, advance_agent_run_in, channel_open, decode, encode, interrupted_process_gone,
+    is_live_agent, limits, pin_agent_directory_in, read_agent, read_agent_run, require_checkout,
+    require_placement, run_is_unsent,
     sandbox::{self, Led},
     saved_conversation,
 };
@@ -407,12 +407,17 @@ impl Registry {
         };
         // Last, so that the limit is reported only for a request that would be
         // accepted once a slot frees; the transaction's owner drops what the
-        // request created so far. A continuation takes the slot already held
-        // by the interrupted run, and a queued run adds no slot. One queued
-        // behind a run that waits for a slot takes the agent's slot with it.
+        // request created so far. A continuation takes the slot the
+        // interrupted run still holds, if it does, and a queued run adds no
+        // slot. One queued behind a run that waits for a slot takes the
+        // agent's slot with it.
+        let transfers_slot = match acknowledge_interrupted {
+            Some(interrupted) => !interrupted_process_gone(tx, agent.id, interrupted)?,
+            None => false,
+        };
         let waits_for_slot = match ahead {
             Some(head) => run_waits_for_slot(tx, head)?,
-            None if acknowledge_interrupted.is_some() => false,
+            None if transfers_slot => false,
             None => match concurrency_refusal(tx, origin, slots)? {
                 None => false,
                 Some(_)
@@ -537,7 +542,16 @@ impl Registry {
 
     /// Whether an unacknowledged interruption blocks further work.
     pub(crate) fn agent_has_unverified_run(&self, agent: AgentId) -> Result<bool, String> {
-        Ok(unacknowledged_interruption(&self.db, agent)?.is_some())
+        Ok(self.unacknowledged_interruption(agent)?.is_some())
+    }
+
+    /// The run of `agent` that was interrupted without proof of its outcome
+    /// and that no later prompt has gone on from.
+    pub(crate) fn unacknowledged_interruption(
+        &self,
+        agent: AgentId,
+    ) -> Result<Option<RunId>, String> {
+        unacknowledged_interruption(&self.db, agent)
     }
 
     pub(crate) fn validate_agent_follow_up(
@@ -798,8 +812,8 @@ pub(super) fn run_waits_for_slot(db: &Connection, run: RunId) -> Result<bool, St
 /// the caller's own runs among those that hold them and counting the rest:
 /// another caller's agents are not this caller's to wait on or close. A run
 /// holds one while it is its agent's head and unfinished, or while its
-/// interruption is unacknowledged and its agent is open. Runs queued behind a
-/// head wait for it and hold nothing. Neither does a head that waits for a
+/// interruption is unacknowledged, its agent is open, and its process may
+/// still run. Runs queued behind a head wait for it and hold nothing. Neither does a head that waits for a
 /// slot, nor an automation's run that waits for its account, which may take
 /// days.
 fn concurrency_refusal(
@@ -844,17 +858,29 @@ fn concurrency_refusal(
         .map_err(|error| error.to_string())?
         .collect::<rusqlite::Result<Vec<_>>>()
         .map_err(|error| error.to_string())?;
-    let running = rows.len();
-    if running < slots {
+    if rows.len() < slots {
         return Ok(None);
     }
+    let mut running = 0;
     let mut holders = Vec::new();
-    for (agent, run, state, _) in rows.into_iter().filter(|(.., mine)| *mine) {
-        holders.push(Holder {
+    for (agent, run, state, mine) in rows {
+        let holder = Holder {
             agent: agent.parse().map_err(|_| "corrupt agent ID".to_owned())?,
             run: run.parse().map_err(|_| "corrupt run ID".to_owned())?,
             state: State::from_key(&state).ok_or_else(|| format!("corrupt run state {state}"))?,
-        });
+        };
+        if holder.state == State::Interrupted
+            && interrupted_process_gone(db, holder.agent, holder.run)?
+        {
+            continue;
+        }
+        running += 1;
+        if mine {
+            holders.push(holder);
+        }
+    }
+    if running < slots {
+        return Ok(None);
     }
     let yours = holders.len();
     holders.truncate(concurrency::MAX_NAMED_HOLDERS);
@@ -938,7 +964,7 @@ fn validate_follow_up(
     }
     if acknowledge_interrupted != Some(run) {
         return Err(format!(
-            "Run {run} was interrupted without proof of its outcome. Inspect the conversation, then continue with cagents agent send {id} --acknowledge-interrupted {run} PROMPT"
+            "Run {run} was interrupted without proof of its outcome. `cagents transcript {id}` shows what it did; its owner goes on from there with `cagents agent send {id} PROMPT`"
         ));
     }
     Ok(agent)
@@ -1078,6 +1104,9 @@ fn same_callers_acceptance(
     Ok(None)
 }
 
+/// What `origin` submitted as `request` before. A request that names the
+/// interrupted run it goes on from must name the one it was accepted for; one
+/// that names none was accepted for whichever there was.
 fn previous_acceptance(
     db: &Connection,
     origin: &Origin,
@@ -1115,7 +1144,9 @@ fn previous_acceptance(
         // A run found under the caller's key as another of its lineage's
         // sessions, or an older daemon, kept it is this request's own.
         stored.idempotency_key.clone_from(&request.idempotency_key);
-        if stored != *request || interrupted != acknowledge_interrupted.map(|id| id.to_string()) {
+        let same_run = acknowledge_interrupted
+            .is_none_or(|run| interrupted.as_deref() == Some(run.to_string().as_str()));
+        if stored != *request || !same_run {
             return Err("The idempotency key already identifies a different agent request".into());
         }
         let run: Run = decode(&run)?;

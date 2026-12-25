@@ -116,10 +116,11 @@ fn exited_outdated_candidate(
 }
 
 impl Candidate {
+    /// Whether the provider has been idle past its prompt cache. A helper from
+    /// another version waits as long as any other: after an update every helper
+    /// is one, and stopping them all then would have every chat start its
+    /// provider again for its next prompt.
     fn due(&self, state: &HostState, now: u64, observed_idle_at: u64) -> bool {
-        if self.outdated_actor {
-            return true;
-        }
         let cache_expires_at = if matches!(self.provider, Provider::Claude | Provider::Codex) {
             let (activity, context_tokens) = self.handle.prompt_cache();
             state
@@ -546,7 +547,13 @@ mod tests {
         }
     }
 
-    /// Sweeps until the outdated provider of chat `id` has stopped. The helper
+    /// A time by which any idle provider is due.
+    fn long_idle() -> u64 {
+        agent_execution::now() + Duration::from_secs(24 * 60 * 60).as_millis() as u64
+    }
+
+    /// Sweeps until the outdated provider of chat `id` has stopped, as if it had
+    /// been idle for long. The helper
     /// refuses a conversation that moved on since the daemon last read it, and
     /// the app then sweeps again later. One that doesn't answer is a failure.
     fn stop_outdated(host: &SharedHost, id: TerminalId, handle: &Handle) {
@@ -555,7 +562,7 @@ mod tests {
         loop {
             let mut sweep = Sweep::default();
             let started = Instant::now();
-            sweep.collect(host, agent_execution::now());
+            sweep.collect(host, long_idle());
             if handle.is_completed() {
                 return;
             }
@@ -1905,7 +1912,7 @@ exec /usr/bin/python3 -I "{}" "$@" 2>>"$CAGENTS_TOOL_ROWS_FIXTURE_ROOT/codex.std
     }
 
     #[test]
-    fn outdated_idle_retained_actor_rotates_immediately_and_resumes_on_current_helper() {
+    fn outdated_actor_stays_until_long_idle_then_rotates_and_resumes_on_current_helper() {
         if isolated_retained() {
             return;
         }
@@ -1932,9 +1939,9 @@ exec /usr/bin/python3 -I "{}" "$@" 2>>"$CAGENTS_TOOL_ROWS_FIXTURE_ROOT/codex.std
         at_rest(&host, source.id);
 
         // Even with stale terminal-origin metadata (no live terminal attached),
-        // an outdated idle actor is eligible immediately on startup. Restore
-        // the real helper's issued session before retiring so final receipt
-        // verification matches the helper's actual issued source.
+        // an outdated idle actor is eligible once it is due. Restore the real
+        // helper's issued session before retiring so final receipt verification
+        // matches the helper's actual issued source.
         {
             let mut state = host.lock().unwrap();
             let record = state.chats.get_mut(&source.id).unwrap();
@@ -1952,7 +1959,12 @@ exec /usr/bin/python3 -I "{}" "$@" 2>>"$CAGENTS_TOOL_ROWS_FIXTURE_ROOT/codex.std
             let candidate = idle_candidate(&state, source.id, &state.chats[&source.id])
                 .expect("stale terminal-origin metadata must not pin an outdated idle actor");
             assert!(candidate.outdated_actor);
-            assert!(candidate.due(&state, agent_execution::now(), agent_execution::now()));
+            let now = agent_execution::now();
+            assert!(
+                !candidate.due(&state, now, now),
+                "an update must not stop a provider that just finished"
+            );
+            assert!(candidate.due(&state, long_idle(), now));
             state
                 .chats
                 .get_mut(&source.id)
@@ -1960,9 +1972,13 @@ exec /usr/bin/python3 -I "{}" "$@" 2>>"$CAGENTS_TOOL_ROWS_FIXTURE_ROOT/codex.std
                 .set_terminal(saved_terminal);
         }
 
-        // Rotating at the current timestamp (no 30-minute idle wait) stops the
-        // provider, exits the outdated helper process, and records deliberate close.
+        // The sweep after an update leaves it running.
+        Sweep::default().collect(&host, agent_execution::now());
         assert!(!handle.is_completed());
+        assert!(provider.is_current());
+
+        // Once long idle, its provider stops, the outdated helper process exits,
+        // and the close is recorded as deliberate.
         stop_outdated(&host, source.id, &handle);
         assert!(handle.is_completed());
         assert!(
@@ -2078,7 +2094,7 @@ exec /usr/bin/python3 -I "{}" "$@" 2>>"$CAGENTS_TOOL_ROWS_FIXTURE_ROOT/codex.std
         let _outdated = super::outdated_test_override::mark(source.id);
         assert_eq!(handle.requests().len(), 1);
 
-        Sweep::default().collect(&host, agent_execution::now());
+        Sweep::default().collect(&host, long_idle());
         assert!(
             handle.provider_process().unwrap().is_current(),
             "outdated actor with a pending permission must never be retired"

@@ -547,6 +547,7 @@ impl SidebarModel {
             device: self.device.as_deref(),
             primary: false,
             known_pull_request: false,
+            unborn: false,
             steward: self.steward_queue,
         }
     }
@@ -2025,6 +2026,9 @@ pub struct SidebarWorktree {
     pub branch: Option<String>,
     pub head_repository: Option<crate::github::GitHubRepoKey>,
     pub detached: bool,
+    /// Confirmed unborn `HEAD` (zero commits on the checked-out branch), set
+    /// only from an observed [`HeadState::Unborn`] status snapshot.
+    pub unborn: bool,
     pub locked: bool,
     pub dirty: Option<DirtyState>,
     pub untracked_omitted: bool,
@@ -2059,6 +2063,7 @@ impl SidebarWorktree {
             path,
             branch,
             detached,
+            unborn,
             locked,
             dirty,
             untracked_omitted,
@@ -2092,6 +2097,7 @@ impl SidebarWorktree {
             && *path == other.path
             && *branch == other.branch
             && *detached == other.detached
+            && *unborn == other.unborn
             && *created_at_unix_ms == other.created_at_unix_ms
             && *checkout_birth_time == other.checkout_birth_time
             && *deletion == other.deletion
@@ -2162,6 +2168,7 @@ impl SidebarWorktree {
             path,
             branch,
             detached,
+            unborn: false,
             locked,
             dirty,
             untracked_omitted: false,
@@ -2211,6 +2218,7 @@ impl SidebarWorktree {
             ahead,
             behind,
         );
+        row.unborn = status.is_some_and(|status| matches!(status.head, HeadState::Unborn { .. }));
         row.untracked_omitted = status.is_some_and(|status| status.untracked_omitted);
         row.refresh_status_chrome();
         row.created_at_unix_ms = record.created_at_unix_ms;
@@ -2239,7 +2247,11 @@ impl SidebarWorktree {
             self.behind = None;
             self.branch = branch;
             self.detached = record.detached;
+            self.unborn = false;
             self.chrome.folded_branch = self.branch.as_deref().map(fold);
+        }
+        if record.head_oid.is_some() {
+            self.unborn = false;
         }
         self.locked = record.lock.locked;
         self.created_at_unix_ms = record.created_at_unix_ms;
@@ -2261,25 +2273,39 @@ impl SidebarWorktree {
     /// Whether the row already shows what [`Self::apply_status`] would.
     pub fn shows_status(&self, status: &StatusSnapshot) -> bool {
         let (ahead, behind) = compared(&status.tracking);
-        self.shows(status, ahead, behind)
+        self.shows(
+            status,
+            ahead,
+            behind,
+            matches!(status.head, HeadState::Unborn { .. }),
+        )
     }
 
-    fn shows(&self, changes: &StatusSnapshot, ahead: Option<u64>, behind: Option<u64>) -> bool {
+    fn shows(
+        &self,
+        changes: &StatusSnapshot,
+        ahead: Option<u64>,
+        behind: Option<u64>,
+        unborn: bool,
+    ) -> bool {
         self.untracked_omitted == changes.untracked_omitted
             && self.dirty.as_ref() == Some(&changes.dirty)
             && self.ahead == ahead
             && self.behind == behind
+            && self.unborn == unborn
     }
 
     fn apply_status_parts(&mut self, status: &StatusSnapshot, changes: &StatusSnapshot) {
         let (ahead, behind) = compared(&status.tracking);
-        if self.shows(changes, ahead, behind) {
+        let unborn = matches!(status.head, HeadState::Unborn { .. });
+        if self.shows(changes, ahead, behind, unborn) {
             return;
         }
         self.dirty = Some(changes.dirty.clone());
         self.untracked_omitted = changes.untracked_omitted;
         self.ahead = ahead;
         self.behind = behind;
+        self.unborn = unborn;
         self.refresh_status_chrome();
     }
 

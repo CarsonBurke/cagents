@@ -57,12 +57,13 @@ A session can also start and drive agents on a linked device with `--device NAME
 ```sh
 cagents agent list
 cagents agent status 1a2b --tail 40
+cagents agent wait --timeout 300
 cagents agent wait 1a2b 9f8e --any --timeout 300
 cagents agent send 1a2b 'Investigate the first finding' --wait
-cagents agent requests 1a2b
+cagents agent requests
 cagents agent answer 1a2b REQUEST_ID submit --field choice='review first'
 cagents agent interrupt 1a2b
-cagents agent close 1a2b
+cagents agent close 1a2b 9f8e
 cagents agent close --interrupted
 ```
 
@@ -217,16 +218,22 @@ with its `session`, `provider`, `title`, `agent` and the `failure` that stopped
 it, and `data.in_app_only`, how many more only their panes in the app can
 reopen. `agent close` still retires a stopped agent.
 
-Every command takes an agent by its exact name, or an agent or run by its whole ID or a unique prefix of one, at least four characters long, matched against the caller's open agents and their latest runs; an ambiguous prefix fails and names the candidates. An agent handle stands for its latest run, and a run handle for its agent. A whole ID outside that list is passed on as an agent, or to `wait` as an older run. Names resolve without case sensitivity and take precedence over ID prefixes. People read eight-character IDs; JSON always carries whole ones.
+`agent status`, `agent wait` and `agent close` take several agents.
 
-Human output is compact: one line per agent, and a run's state followed by the last 20 lines of its result (`--tail N`, or `--full`). Lines before those that show a picture in Markdown are printed too, up to eight. `--json` before `agent` selects the regular CLI envelope. Spawn/send return `data.agent`, `data.run`, `data.created`, and `data.idempotency_key`, plus `data.timed_out` with `--wait`; status returns `data.agent`, `data.run`, and `data.timed_out`; wait always returns `data.results` (each with `agent`, `run`, and `outcome`), `data.timed_out`, `data.ended_by`, and the aggregate `data.outcome`; list returns `data.agents`, a compact row per agent: its `id`, `name`, `provider`, `model`, `account`, lowercase `state`, `taken_over` where a person took the agent over after its run was interrupted, latest `run`, `project` name, `directory`, `channel` or `worktree`, hosted `session` and `console` IDs, `stopped` where work was cut off, and `created_at` in Unix seconds, leaving out what an agent lacks, such as a name or model it was not given. There `id` is the agent's ID and `session` its session's, where a session listing's `id` is the session's and `agent` the agent's. `agent status` prints an agent's whole record, its hosted session's and console's launch recipes included, though no recipe includes its `environment`, whose values can be credentials. `agent list --fields name,state,run` returns only those fields of each row, stating every field named; requests, answer, and interrupt return `data.requests`, the requests still pending.
+Every command takes an agent by its exact name, or an agent or run by its whole ID or a unique prefix of one, at least four characters long, matched against the caller's open agents and their latest runs; an ambiguous prefix fails and names the candidates. An agent handle stands for its latest run, and a run handle for its agent. A whole ID outside that list is passed on as an agent, or to `wait` as an older run. The ID of an agent's session, as `cagents ls` lists it, names the agent too. Names resolve without case sensitivity and take precedence over ID prefixes. People read eight-character IDs; JSON always carries whole ones.
+
+Human output is compact: one line per agent, and a run's state followed by the last 400 lines of its result (`--tail N`, or `--full`). Lines before those that show a picture in Markdown are printed too, up to eight. `--json` before `agent` selects the regular CLI envelope. Spawn/send return `data.agent`, `data.run`, `data.created`, and `data.idempotency_key`, plus `data.timed_out` with `--wait`; status returns `data.agent`, `data.run`, and `data.timed_out`, or one such entry per agent in `data.agents` when several are named; wait always returns `data.results` (each with `agent`, `run`, and `outcome`), `data.timed_out`, `data.ended_by`, and the aggregate `data.outcome`; list returns `data.agents`, a compact row per agent: its `id`, `name`, `provider`, `model`, `account`, lowercase `state`, `taken_over` where a person took the agent over after its run was interrupted, latest `run`, `project` name, `directory`, `channel` or `worktree`, hosted `session` and `console` IDs, `stopped` where work was cut off, `background` where an agent left a command running or will go on by itself (the STILL GOING column in the text; `data.background_unknown` is true when the sessions could not be listed), and `created_at` in Unix seconds, leaving out what an agent lacks, such as a name or model it was not given. There `id` is the agent's ID and `session` its session's, where a session listing's `id` is the session's and `agent` the agent's. `agent status` prints an agent's whole record, its hosted session's and console's launch recipes included, though no recipe includes its `environment`, whose values can be credentials. `agent list --fields name,state,run` returns only those fields of each row, stating every field named; requests, answer, and interrupt return `data.requests`, the requests still pending; `agent requests` without an agent returns `data.agents` instead, each with its `agent` and `requests`, or the `error` that kept them from being read.
 
 An agent can start another turn on its own after its last run ends. While that
 turn is active, `list` reports the agent's current state. `status` and `wait`
 report the current activity alongside the saved run. Their JSON includes a
 `state` field alongside `run` when the live state differs from `run.state`.
 
-`wait` returns once every handle has settled or is waiting for input, or with `--any` once one has. An agent handle waits for its standing run and checks the live turn. An explicit run ID waits for that run's recorded outcome. `--wait` on spawn or send does the same for the run just accepted. Both are bounded by `--timeout` seconds (60 by default) and report the last known state when it passes; a waiting run is polled until then, so one answered meanwhile is not reported stale.
+`agent requests` without an agent lists what each of your agents waiting for input asks, and `--all` what every session's agent and chat asks.
+
+`agent close` takes several agents, and closes none if a name or a shortened ID among them matches nothing. If some can't be closed the others still are, and the error names both. With `--json`, one handle gives `data.agent`, or `data.chat` for a chat that is no agent's, and several give `data.agents` and `data.chats`; an error has `closed`, `chats` and the IDs in `failed`.
+
+`wait` without a handle is for every agent of yours that is working, queued or waiting for input. It returns once every handle has settled or is waiting for input, or with `--any` once one has. An agent handle waits for its standing run and checks the live turn. An explicit run ID waits for that run's recorded outcome. `--wait` on spawn or send does the same for the run just accepted. Both are bounded by `--timeout` seconds (60 by default) and report the last known state when it passes; a waiting run is polled until then, so one answered meanwhile is not reported stale.
 
 Waiting commands outlast the background service. When an update, a crash or `cagents daemon restart` replaces it, `agent wait`, `agent spawn --wait`, `agent send --wait`, `ask`, `reply --wait`, `inbox --wait`, `command run --wait`, `automation propose --wait`, `automation proposal --wait`, `terminal wait` and `transcript --follow` go on with the one that takes over, still bounded by their timeout. They never start it on this computer, and give up once none has answered for five minutes, or at once when the new one no longer speaks their protocol. `send`, `ask` and `reply` also look for the service that takes over, for 90 seconds, and leave their message once even if the first had already kept it. Where that can't be told, as with an older service, the error says the message may or may not have been sent. `agent spawn`, `agent send` and `command run`, `create` and `edit` in a session look for it as long, and their key does the work once.
 
@@ -289,21 +296,26 @@ whether their provider still runs.
 
 If a daemon restart loses proof of a prompt's outcome and the run can't go on,
 as when its conversation can't be reopened or its earlier process may still be
-writing it, the run becomes `Interrupted`. Its effects may already have happened. `agent send` refuses a
-new prompt and shows the full interrupted run ID. Inspect the conversation with
-`cagents transcript AGENT`. If the stopped conversation requires an explicit
-resume, run `cagents resume AGENT` first. Then give the same agent a fresh prompt:
+writing it, the run becomes `Interrupted`. Its effects may already have happened,
+and the agent does nothing more until its owner's next prompt or a person's
+message in its chat. `cagents transcript AGENT` shows what it did. A prompt goes
+on from there in the same conversation:
 
 ```sh
-cagents agent send AGENT --acknowledge-interrupted RUN 'Continue from the work already present' --wait
+cagents agent send AGENT 'Check what is already done, then finish the rest' --wait
 ```
 
-RUN is the interrupted run's ID, or at least four characters of it, as `agent
-list` shows it. Use a fresh idempotency key if you supply one, and the whole run
-ID to retry with that key. Acceptance transfers the reserved slot to the new run. `agent status` and
+The output says that the last run was cut off, and `data.continues` names it.
+If the stopped conversation requires an explicit resume, run
+`cagents resume AGENT` first. `--acknowledge-interrupted RUN` sends the prompt
+only if RUN, its ID or at least four characters of it, is the run that was cut
+off. The new run takes the slot the interrupted one held. If that slot was freed
+because the process is gone, the new run needs one of its own and may wait for
+it. `agent status` and
 `agent wait AGENT` then follow the new run, and `agent wait RUN_ID` still shows
-the original interrupted result. Prompts previously queued behind the
-interruption are marked unsent. Pending mailbox messages can follow the new run.
+the original interrupted result. Prompts already queued behind the interruption
+are not sent; their runs say so, and you can send them again. Messages waiting
+for the agent follow the new run.
 
 A private pending launch record preserves ownership if a process started but
 its final descriptor could not be committed. Such a record is not exposed as
@@ -312,7 +324,7 @@ reports that descriptor. Inspect or close it before deciding how to proceed.
 
 ### Concurrent runs
 
-A run holds an agent slot while it is accepted, running or waiting. An interrupted run keeps its slot until its owner acknowledges it with a new prompt or closes the agent. Runs queued behind their agent's current run hold none until it finishes. A computer has one slot for each GiB of its memory, at least 32 and at most 128, which everyone shares: a computer with 64 GB allows about 62 runs at once. The limit stops agents that start agents without end from using up the computer's memory. It is the daemon's own, separate from a provider's limit on its subagents. An automation started by permission prompts, such as the Permission reviewer, starts past it: the agents holding the slots may be stopped on the prompts it answers. It still runs once at a time.
+A run holds an agent slot while it is accepted, running or waiting. An interrupted run keeps its slot only while its process may still be running, until its owner goes on with a new prompt or closes the agent. Once that process is known to be gone, as after the computer restarts, the run holds no slot. It is still not sent again by itself, and the agent does nothing more until its owner's next prompt or a person's message in its chat. Runs queued behind their agent's current run hold none until it finishes. A computer has one slot for each GiB of its memory, at least 32 and at most 128, which everyone shares: a computer with 64 GB allows about 62 runs at once. The limit stops agents that start agents without end from using up the computer's memory. It is the daemon's own, separate from a provider's limit on its subagents. An automation started by permission prompts, such as the Permission reviewer, starts past it: the agents holding the slots may be stopped on the prompts it answers. It still runs once at a time.
 
 A new agent, or a follow-up for an idle one, submitted while every slot is taken is accepted and waits, unsent and without a slot. It starts once one is free, and `cagents agent status` says that is what it waits for. A free slot goes first to what a person started from their own shells or the app, then to the session with the least unfinished work, and then to what has waited longest, so an agent that starts others without end can't keep a person or another agent waiting behind its own. The daemon looks when a run ends and about every 15 seconds, so a raised limit starts what waits too. What is submitted just as a slot frees may take it first. `cagents agent interrupt` withdraws a run that waits, and an update leaves it for the daemon that serves next. A new agent whose channel is deleted while it waits fails instead of starting. So does one whose permission mode is above what the agent that started it may give when its turn comes. This is compared for agents started from the same computer. If the agent that started it has ended, the last mode it had counts, or the stricter of the mode cagents kept for it and the one its chat still shows. No mode is kept for a chat or terminal that was not itself started as an agent: once it is closed, what it started and still waits begins in the mode it was accepted in. If an agent had started that terminal, the mode of that agent counts instead. With `--interrupt`, nothing is stopped for a prompt that has no slot. `agent spawn --wait --json` and `agent send --wait --json` print nothing until the run ends or the wait times out; meanwhile the run's `result.diagnostic` in `agent status --json` says that it waits for a slot.
 
@@ -324,12 +336,12 @@ Yours:
   1a2b3c4d  reviewer  running
   5e6f7a8b  interrupted
   and 30 held by other callers
-Retry once one finishes (`cagents agent wait AGENT`), or close one you no longer need (`cagents agent close AGENT`). Use `cagents agent close --interrupted` to close your interrupted agents, or inspect a chat and transfer its slot to a new run with `cagents agent send AGENT --acknowledge-interrupted RUN PROMPT`.
+Retry once one finishes (`cagents agent wait AGENT`), or close one you no longer need (`cagents agent close AGENT`). Use `cagents agent close --interrupted` to close your interrupted agents, or go on with one, in the slot it holds, with `cagents agent send AGENT PROMPT`.
 ```
 
 With `--json`, `error.details` has `running`, `limit`, `retryable: true`, `yours` (how many of the runs are the caller's) and `holders`: up to 64 of the caller's own runs, each with its `agent`, `run` and `state`. The daemon sends the refusal as `QueueFull` with `retryable: true`, and its message carries the same fields, so an older client still sees a refusal it can retry.
 
-`cagents agent close --interrupted` closes every open agent of yours whose interruption still needs acknowledgment, freeing its slot.
+`cagents agent close --interrupted` closes every open agent of yours whose interrupted run nobody has continued, freeing any slot it holds.
 
 An automation's run waits in its own way. Its firing stays queued without a run and gives the counts in its details. It remains the automation's active firing, so later occurrences are skipped as overlapping and only the automation's name can be edited while it waits. The scheduler starts the run when another run's end frees a slot. It also asks after 2 seconds, doubling the delay up to a minute, which covers a slot freed another way, such as a raised limit. `cagents automation cancel` ends the wait. Pausing the automation, or closing its project, skips the firing, and resuming the automation doesn't bring it back. A firing you requested while the automation was paused keeps waiting, also when you resume it.
 
@@ -500,13 +512,21 @@ couldn't do another way; it only stopped legitimate work, such as a lead agent
 arranging its workers' panes and channels. Such a session may also change
 other sessions and the shared workspace: move, rename, resize and close their
 panes, terminals and channels, and use the daemon's other workspace, file and
-lifecycle requests. Its permission is read again on every request, so a
-session whose mode is lowered loses this at once. Each such change is written
-to the daemon log with the agent's lineage, and a request that names an
-authority must carry the session's own, so commands, candidates, messages and
-account resets record the agent rather than the person. A linked computer's
-session keeps the lineage rule whatever its permission, since it does not run
-as this computer's user.
+lifecycle requests. It may merge a pull request (`cagents work merge`), remove
+a worktree and bring it back (`cagents work rm`, `cagents work restore`) and
+approve a project's worktree setup commands (`cagents work setup trust`), each
+with the checks the person gets. Its permission is read again on every
+request, so a session whose mode is lowered loses this at once. Each such
+change is written to the daemon log with the agent's lineage, and a request
+that names an authority must carry the session's own, so commands, candidates,
+messages and account resets record the agent rather than the person. A merge,
+a removal, a restore and an approval are logged once each, when they are over,
+with the pull request, worktree or project and whether it was done, refused or
+unknown. The CLI also lets it change the saved Linear key once the daemon
+confirms its permission; the key is in the desktop keyring, not the daemon, so
+the log doesn't name that change. A linked computer's session keeps the
+lineage rule whatever its permission, since it does not run as this computer's
+user.
 
 Some requests stay the person's even for a session with Full permission. They
 are consent guardrails, not security boundaries: an unsandboxed agent could
@@ -534,8 +554,7 @@ from taking the person's decision or voice. They are:
 - reporting where the person is watching or what they have seen, such as
   notification presence and acknowledgement, which decides whether a request
   for their decision reaches them, and sending them test notifications;
-- reviewing a candidate and giving the go-ahead to land it;
-- accepting what removing a worktree from the Work board would lose.
+- reviewing a candidate and giving the go-ahead to land it.
 
 Each refusal says which, and what to do instead. Browser panes keep their own
 rules: an agent moves one only while its lineage controls it. It closes one,

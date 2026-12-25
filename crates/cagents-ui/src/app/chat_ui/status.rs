@@ -655,6 +655,7 @@ impl State {
             chat::failure::FailureKind::CommandOutOfMemory => None,
             chat::failure::FailureKind::Exited => Some("Stopped unexpectedly"),
             chat::failure::FailureKind::Unresponsive => Some("Not responding"),
+            chat::failure::FailureKind::NotInstalled => Some("Not installed"),
         });
         let mut parts = Vec::new();
         if let Some(label) = limit_label.or(failure_label.map(str::to_owned)) {

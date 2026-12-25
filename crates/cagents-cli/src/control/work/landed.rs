@@ -149,14 +149,7 @@ pub(super) fn remove(
     arguments: RemoveArgs,
     context: &ServiceRequestContext,
 ) -> Result<CommandOutput, AppError> {
-    // The daemon would refuse each removal, after minutes of checking them.
-    if arguments.yes && context.hosted_agent() {
-        return Err(AppError::new(
-            "work_removal_user_only",
-            "Only the person can remove worktrees. Run this with --dry-run and tell them what it would clear",
-        ));
-    }
-    let mut daemon = Daemon::connect(context, false)?;
+    let mut daemon = Daemon::connect_to_remove(&arguments, context)?;
     let scope = match daemon.scope(arguments.project)? {
         Scope::All => {
             return Err(AppError::new(

@@ -188,10 +188,25 @@ pub(super) fn capture_document_link(
 }
 
 pub(super) fn body<'a>(text: impl Into<Cow<'a, str>> + 'a) -> Element<'a, Message> {
+    body_text(text).into()
+}
+
+/// The room a scroll area leaves around its content for the focus ring of a
+/// [`copied_body`], which it would cut off otherwise: the ring stands 3 pixels
+/// off the text.
+pub(super) const FOCUS_RING_ROOM: f32 = space::XS;
+
+/// [`body`] that nothing else copies, such as a path or a rule: Tab stops on
+/// it, for Ctrl+A and Ctrl+C. At the edge of a scroll area it needs
+/// [`FOCUS_RING_ROOM`].
+pub(super) fn copied_body<'a>(text: impl Into<Cow<'a, str>> + 'a) -> Element<'a, Message> {
+    body_text(text).focus_stop(true).into()
+}
+
+fn body_text<'a>(text: impl Into<Cow<'a, str>> + 'a) -> widget::SelectableText<'a> {
     widget::selectable_text(text)
         .size(design::TEXT_BODY)
         .width(Length::Fill)
-        .into()
 }
 
 fn transcript_body(text: impl Into<String>, target: Target) -> Element<'static, Message> {
@@ -3857,6 +3872,7 @@ impl Cagents {
                     reset_controls,
                     self.chat_offers_fresh_conversation(card),
                     self.draft_provider_note(card),
+                    self.missing_cli_action(current),
                     self.antigravity_account_recovery_required(card),
                     self.workspace_holds_chat_start(card),
                     self.composer_send_refusal(runtime.target),
@@ -4574,6 +4590,7 @@ fn field_view<'a>(
                 .into(),
         );
     }
+    let mut offers: Vec<Element<'a, Message>> = Vec::with_capacity(field.choices.len());
     for (offered, choice) in field.choices.iter().enumerate() {
         let selected = answer.is_some_and(|answer| answer.chosen.contains(&choice.id));
         let mut label: Vec<Element<'a, Message>> = vec![
@@ -4624,10 +4641,34 @@ fn field_view<'a>(
         if with_keys {
             control = control.id(question_choice_id(target, request, index, offered));
         }
-        rows.push(if field.multiple {
+        offers.push(if field.multiple {
             crate::interaction::pressed(control, selected)
         } else {
             crate::interaction::radio(control, selected)
+        });
+    }
+    if !offers.is_empty() {
+        // The question isn't a stop for Tab, so its answers say it.
+        let question = if field.description.is_empty() {
+            field.label.as_str()
+        } else {
+            field.description.as_str()
+        };
+        let offers = widget::column::with_children(offers)
+            .spacing(step::GAP_S)
+            .width(Length::Fill);
+        rows.push(if question.is_empty() {
+            offers.into()
+        } else {
+            crate::ui_controls::named_group(
+                offers,
+                question,
+                if field.multiple {
+                    crate::ui_controls::Answers::Several
+                } else {
+                    crate::ui_controls::Answers::One
+                },
+            )
         });
     }
     if field_value::takes_typed(field) {
