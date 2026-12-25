@@ -72,7 +72,7 @@ pub(super) fn delete(
         .prefix("cagents-branch-delete-")
         .tempdir()
         .map_err(|error| error.to_string())?;
-    let registration_guard = guards.write_proof(temporary.path())?;
+    let registration_guard = guards.write_proof(temporary.path(), full_ref)?;
     let hook = temporary.path().join("reference-transaction");
     let proof = temporary.path().join("prepared");
     super::write_executable(&hook, PROBE.as_bytes(), true)?;

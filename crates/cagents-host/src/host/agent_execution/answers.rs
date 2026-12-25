@@ -90,6 +90,10 @@ impl Answers {
         self.provider
     }
 
+    pub fn ceiling(&self) -> Option<&Ceiling> {
+        self.ceiling.as_ref()
+    }
+
     /// Whether the caller is an agent whose own approvals are limited.
     pub fn is_limited(&self) -> bool {
         match &self.ceiling {

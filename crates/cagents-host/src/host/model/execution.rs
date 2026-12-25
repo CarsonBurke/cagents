@@ -38,6 +38,14 @@ use uuid::Uuid;
 /// Prefixes the key of the run that sends an agent's first prompt again after
 /// its provider asked it to sign in; the first run's ID follows.
 pub(in crate::host) const RESUMED_SIGN_IN_KEY: &str = "resume-sign-in:";
+/// What the key of a run begins with whose Codex turn has no name. When it was
+/// asked for follows, a colon, and when the service that asked for it ended,
+/// both in Unix milliseconds.
+pub(in crate::host) const UNNAMED_CODEX_TURN: &str = "codex-asked:";
+/// What the key begins with of a run whose Codex turn its conversation can't be
+/// asked for by.
+#[cfg(target_os = "linux")]
+const EARLIER_CODEX_KEY: &str = "codex-request:";
 
 /// How the diagnostic begins of a run that another agent than its owner
 /// stopped; that agent's session follows.
@@ -975,6 +983,62 @@ impl Registry {
             })
     }
 
+    /// Has the run under way in `chat` go on, although an update killed the
+    /// service that asked for it: its Codex process outlived that, and nobody
+    /// was seen asking it to stop. That service kept neither this nor a name for
+    /// the turn that Codex saves too, so the turn is known by when it was asked
+    /// for and when that service ended. Its agent keeps the permission `mode` it
+    /// had.
+    #[cfg(target_os = "linux")]
+    pub(in crate::host) fn follow_codex_that_stayed(
+        &mut self,
+        chat: crate::model::TerminalId,
+        mode: Option<&str>,
+        service_ended_ms: u64,
+    ) -> Result<(), String> {
+        let Some(agent) = self.agent_for_session(chat)? else {
+            return Ok(());
+        };
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|error| error.to_string())?;
+        let Some(run) = active_run(&tx, agent.id)? else {
+            return Ok(());
+        };
+        let mut run = read_agent_run(&tx, run)?;
+        if !matches!(run.state, State::Running | State::Waiting)
+            || !run
+                .provider_key
+                .as_ref()
+                .is_some_and(|key| key.starts_with(EARLIER_CODEX_KEY))
+        {
+            return Ok(());
+        }
+        let Some(asked_ms) = run.started_ms else {
+            return Ok(());
+        };
+        run.provider_key = Some(format!("{UNNAMED_CODEX_TURN}{asked_ms}:{service_ended_ms}"));
+        run.revision = run
+            .revision
+            .checked_add(1)
+            .ok_or("Agent run revision exhausted")?;
+        tx.execute(
+            "UPDATE agent_runs SET revision = ?2, record = ?3 WHERE id = ?1",
+            params![
+                run.id.to_string(),
+                run.revision,
+                run_over_stored(&tx, &run)?
+            ],
+        )
+        .map_err(|error| error.to_string())?;
+        limits::nobody_asked_to_stop(&tx, run.id)?;
+        if mode.is_some() {
+            limits::choose_mode(&tx, agent.id, mode)?;
+        }
+        tx.commit().map_err(|error| error.to_string())
+    }
+
     /// Saves what a provider called the conversation that `ended` with a service
     /// which may have kept the name to itself. Neither its agent nor its pane
     /// can be opened again without it. False where the agent has one, or a
@@ -1442,6 +1506,21 @@ impl Registry {
         let changed = Self::adopt_authenticated_agent_session_in(&tx, retained, successor, None)?;
         tx.commit().map_err(|error| error.to_string())?;
         Ok(changed)
+    }
+
+    /// [`Self::adopt_authenticated_agent_session`] for a terminal that went on
+    /// under this daemon. A power cut that undoes it ends the terminal too, so
+    /// a start, which does this for one after another, doesn't wait for the
+    /// disk here.
+    pub(in crate::host) fn adopt_carried_terminal(
+        &mut self,
+        retained: &[HostedSession],
+        successor: crate::model::TerminalSession,
+    ) -> Result<bool, String> {
+        let successor = HostedSession::Terminal(successor);
+        self.commit_without_sync(|tx| {
+            Self::adopt_authenticated_agent_session_in(tx, retained, &successor, None)
+        })
     }
 
     /// Adopt an authenticated retained native actor's durable agent/authority

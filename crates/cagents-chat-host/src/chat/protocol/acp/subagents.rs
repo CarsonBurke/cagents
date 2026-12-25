@@ -713,6 +713,13 @@ impl Subagents {
         Some(&child.subagent)
     }
 
+    /// Whether the subagent whose call `id` is was found among those the
+    /// conversation started, rather than listed for want of a match.
+    pub fn is_matched(&self, id: &str) -> bool {
+        self.owner(id)
+            .is_some_and(|owner| child_of(id) != Some(owner))
+    }
+
     /// The subagent's calls that `id` is one of.
     pub fn calls(&self, id: &str) -> Option<&Calls> {
         Some(&self.children.get(child_of(id)?)?.calls)

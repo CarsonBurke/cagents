@@ -1230,10 +1230,12 @@ mod tests {
         let pr_worktree = repo.path().join(".worktrees/pr-7");
         std::fs::create_dir_all(&pr_worktree).unwrap();
         ask.target.worktree = repo.path().to_owned();
-        app.known_worktree_roots
-            .extend([repo.path().to_owned(), pr_worktree.clone()]);
         let unrelated = live_chat_in(&mut app, Provider::Claude, repo.path(), Some("unrelated"));
         let beside = draft_chat_in(&mut app, Provider::Claude, &pr_worktree);
+        // Known once both are open: a chat in a worktree that is listed already
+        // would open that worktree's own view, without the pull request.
+        app.known_worktree_roots
+            .extend([repo.path().to_owned(), pr_worktree.clone()]);
         app.workspace.focus(card).unwrap();
         assert_eq!(app.chat_beside(card, repo.path()), Some(unrelated));
         assert_eq!(app.chat_beside(card, &pr_worktree), Some(beside));
@@ -1273,10 +1275,12 @@ mod tests {
         let pr_worktree = repo.path().join(".worktrees/pr-7");
         std::fs::create_dir_all(&pr_worktree).unwrap();
         ask.target.worktree = repo.path().to_owned();
-        app.known_worktree_roots
-            .extend([repo.path().to_owned(), pr_worktree.clone()]);
         let unrelated = live_chat_in(&mut app, Provider::Claude, repo.path(), Some("unrelated"));
         let beside = draft_chat_in(&mut app, Provider::Claude, &pr_worktree);
+        // Known once both are open: a chat in a worktree that is listed already
+        // would open that worktree's own view, without the pull request.
+        app.known_worktree_roots
+            .extend([repo.path().to_owned(), pr_worktree.clone()]);
         app.workspace.focus(card).unwrap();
 
         drop(app.put_in_agents_chat(card, ask, &[], Some(pr_worktree)));

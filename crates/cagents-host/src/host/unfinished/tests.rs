@@ -691,6 +691,11 @@ fn what_nobody_went_back_to_is_forgotten_after_a_month() {
     let day = 24 * 60 * 60 * 1000;
     assert_eq!(store.load(NOW + 29 * day).unwrap().len(), 1);
     assert_eq!(store.load(NOW + 31 * day).unwrap().len(), 0);
+    // A start only passes over it, so that it doesn't wait for the disk.
+    assert_eq!(on_disk(&path, "unfinished"), 1);
+    drop(store);
+    drop(Handle::at(&path).unwrap());
+    assert_eq!(on_disk(&path, "unfinished"), 0);
 }
 
 /// A daemon restart keeps what each chat was asked and said.
@@ -1208,6 +1213,47 @@ fn planning_neither_picks_nor_drops_a_mode() {
         assert_eq!(handle.has_pick(&chat), stands, "{left_for}");
         assert!(!handle.is_picked(&chat, "auto"));
     }
+}
+
+/// The daemon looks at the chats' modes now and then, and a mode can be picked
+/// and be there while it does.
+#[test]
+fn an_older_mode_noted_late_does_not_drop_the_picked_one() {
+    let directory = tempfile::tempdir().unwrap();
+    let (handle, _writer) = Handle::at(&directory.path().join("chats.sqlite3")).unwrap();
+    let chat = session(Some("conversation"));
+    let process = uuid::Uuid::new_v4();
+    let looks = || handle.pick_of(&chat).unwrap();
+    handle.pick_mode("conversation", "acceptEdits");
+    let before = looks();
+    handle.mode_seen(&chat, process, "acceptEdits");
+    handle.mode_read(&chat, process, "manual", &before);
+    assert_eq!(handle.picked_mode(&chat).as_deref(), Some("acceptEdits"));
+
+    // Left for another one, and picked again.
+    let before = looks();
+    handle.pick_mode("conversation", "acceptEdits");
+    handle.mode_seen(&chat, process, "acceptEdits");
+    handle.mode_read(&chat, process, "manual", &before);
+    assert_eq!(handle.picked_mode(&chat).as_deref(), Some("acceptEdits"));
+
+    // Two picked in a row: that the first one came can be noted last.
+    handle.pick_mode("conversation", "auto");
+    handle.pick_mode("conversation", "bypassPermissions");
+    for _ in 0..2 {
+        handle.picked_mode_came(&chat, process, "auto");
+    }
+    assert!(handle.is_picked(&chat, "bypassPermissions"));
+    handle.picked_mode_came(&chat, process, "bypassPermissions");
+    handle.picked_mode_came(&chat, process, "auto");
+    assert_eq!(
+        handle.picked_mode(&chat).as_deref(),
+        Some("bypassPermissions")
+    );
+
+    // With nothing picked since, the conversation has left it.
+    handle.mode_read(&chat, process, "manual", &looks());
+    assert!(!handle.has_pick(&chat));
 }
 
 /// One its provider never takes doesn't stay picked, and leaves the one before.

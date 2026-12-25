@@ -3,8 +3,8 @@ use crate::{
     fs_safety::{self, Root},
     process::shell_quote,
     repository::{
-        CancellationToken, CommandSpec, GitFileLock, ProcessExecutor, RepositoryService,
-        WorktreeRecord,
+        CancellationToken, CommandSpec, GitFileLock, ProcessExecutor, RefStorage,
+        RepositoryService, WorktreeRecord,
     },
 };
 use std::{
@@ -164,14 +164,40 @@ fn read_regular(root: &Root, name: &OsStr) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
+fn query_reftable_head<E: ProcessExecutor>(
+    service: &RepositoryService<E>,
+    repository: &Path,
+    common: &Root,
+    admin: &Root,
+    arguments: &[&str],
+    cancel: &CancellationToken,
+) -> Result<Option<Vec<u8>>, String> {
+    let command = direct(
+        service.git_read(repository, arguments.iter().copied()),
+        &anchor(admin),
+        None,
+    )
+    .env("GIT_COMMON_DIR", anchor(common));
+    let output = service.executor().execute(&command, cancel).map_err(io)?;
+    match output.exit_code {
+        Some(0) => Ok(Some(strip_line(&output.stdout).to_vec())),
+        Some(1) => Ok(None),
+        _ => match output.require_success(&command.program) {
+            Ok(_) => Err("Git exited unexpectedly while checking HEAD".into()),
+            Err(error) => Err(error.reported_detail()),
+        },
+    }
+}
+
 /// Retained through the native command and its synchronous policy callbacks.
 /// This is a registered HEAD fence, not a certificate of descendant-family exit.
 pub(crate) struct RegisteredHeads {
     roots: Vec<NamedRoot>,
     files: Vec<MetadataFile>,
-    heads: Vec<usize>,
+    lock_targets: Vec<(usize, &'static str)>,
     locks: Vec<GitFileLock>,
     lock_ids: Vec<(u64, u64)>,
+    reftable_primary_head: Option<Vec<u8>>,
     namespace: Option<usize>,
     names: Vec<OsString>,
     marker_directories: Vec<(usize, usize)>,
@@ -194,12 +220,14 @@ impl RegisteredHeads {
         let common = NamedRoot::new(Root::open(&common).map_err(io)?)?;
         let records = service.list_worktrees(repository, cancel).map_err(io)?;
         let source = service.git_dir(repository, cancel).map_err(io)?;
+        let mut heads = vec![0];
         let mut result = Self {
             roots: vec![common],
             files: vec![],
-            heads: vec![0],
+            lock_targets: vec![],
             locks: vec![],
             lock_ids: vec![],
+            reftable_primary_head: None,
             namespace: None,
             names: vec![],
             marker_directories: vec![],
@@ -208,16 +236,37 @@ impl RegisteredHeads {
             source_checkout: None,
         };
         let common_path = result.roots[0].root.path().to_owned();
-        if !service
-            .uses_files_ref_storage(repository, cancel)
-            .map_err(io)?
-        {
-            return Err(
-                "Registered HEAD fencing requires Git's files reference backend; branch retained"
-                    .into(),
-            );
-        }
-        result.file(0, "HEAD")?;
+        let is_reftable = match service.ref_storage(repository, cancel).map_err(io)? {
+            RefStorage::Files => false,
+            RefStorage::Reftable => true,
+            RefStorage::Unsupported => {
+                return Err(
+                    "Registered HEAD fencing requires Git's files or reftable reference backend; \
+                     branch retained"
+                        .into(),
+                );
+            }
+        };
+        let primary_head = result.file(0, "HEAD")?;
+        let primary_symref = if is_reftable {
+            if strip_line(&primary_head) != b"ref: refs/heads/.invalid" {
+                return Err(
+                    "Primary HEAD does not match Git's reftable placeholder; branch retained"
+                        .into(),
+                );
+            }
+            Some(query_reftable_head(
+                service,
+                repository,
+                &result.roots[0].root,
+                &result.roots[0].root,
+                &["symbolic-ref", "-q", "HEAD"],
+                cancel,
+            )?)
+        } else {
+            result.lock_targets.push((0, "HEAD"));
+            None
+        };
         let registry = match fs_safety::open_directory_beneath(
             &result.roots[0].root,
             Path::new("worktrees"),
@@ -236,7 +285,7 @@ impl RegisteredHeads {
                     fs_safety::open_directory_beneath(&result.roots[index].root, Path::new(&name))
                         .map_err(io)?;
                 let admin = result.root(admin)?;
-                result.heads.push(admin);
+                heads.push(admin);
                 let backlink = result.file(admin, "gitdir")?;
                 let marker = backlink_target(result.roots[admin].root.path(), &backlink);
                 let record = records
@@ -269,14 +318,60 @@ impl RegisteredHeads {
                 }
                 result.associate(record, admin)?;
                 let head = result.file(admin, "HEAD")?;
-                if let Some(branch) = &record.branch {
-                    if strip_line(&head) != format!("ref: {branch}").as_bytes() {
-                        return Err("Registered branch changed during its HEAD census".into());
+                if is_reftable {
+                    if strip_line(&head) != b"ref: refs/heads/.invalid" {
+                        return Err(
+                            "Registered worktree HEAD does not match Git's reftable placeholder"
+                                .into(),
+                        );
                     }
-                } else if record.detached
-                    && record.head_oid.as_deref().map(str::as_bytes) != Some(strip_line(&head))
-                {
-                    return Err("Registered detached HEAD changed during its census".into());
+                    let stack = fs_safety::open_directory_beneath(
+                        &result.roots[admin].root,
+                        Path::new("reftable"),
+                    )
+                    .map_err(io)?;
+                    let stack = result.root(stack)?;
+                    result.lock_targets.push((stack, "tables.list"));
+                    result.file(stack, "tables.list")?;
+                    let symref = query_reftable_head(
+                        service,
+                        repository,
+                        &result.roots[0].root,
+                        &result.roots[admin].root,
+                        &["symbolic-ref", "-q", "HEAD"],
+                        cancel,
+                    )?;
+                    if let Some(branch) = &record.branch {
+                        if symref.as_deref() != Some(branch.as_bytes()) {
+                            return Err("Registered branch changed during its HEAD census".into());
+                        }
+                    } else if record.detached {
+                        if symref.is_some() {
+                            return Err("Registered detached HEAD changed during its census".into());
+                        }
+                        let oid = query_reftable_head(
+                            service,
+                            repository,
+                            &result.roots[0].root,
+                            &result.roots[admin].root,
+                            &["rev-parse", "-q", "--verify", "HEAD"],
+                            cancel,
+                        )?;
+                        if oid.as_deref() != record.head_oid.as_deref().map(str::as_bytes) {
+                            return Err("Registered detached HEAD changed during its census".into());
+                        }
+                    }
+                } else {
+                    result.lock_targets.push((admin, "HEAD"));
+                    if let Some(branch) = &record.branch {
+                        if strip_line(&head) != format!("ref: {branch}").as_bytes() {
+                            return Err("Registered branch changed during its HEAD census".into());
+                        }
+                    } else if record.detached
+                        && record.head_oid.as_deref().map(str::as_bytes) != Some(strip_line(&head))
+                    {
+                        return Err("Registered detached HEAD changed during its census".into());
+                    }
                 }
             }
         }
@@ -288,6 +383,28 @@ impl RegisteredHeads {
             return Err("Primary checkout registration is ambiguous".into());
         }
         for record in primary {
+            if let Some(symref) = &primary_symref {
+                if let Some(branch) = &record.branch {
+                    if symref.as_deref() != Some(branch.as_bytes()) {
+                        return Err("Primary branch changed during its HEAD census".into());
+                    }
+                } else if record.detached {
+                    if symref.is_some() {
+                        return Err("Primary detached HEAD changed during its census".into());
+                    }
+                    let oid = query_reftable_head(
+                        service,
+                        repository,
+                        &result.roots[0].root,
+                        &result.roots[0].root,
+                        &["rev-parse", "-q", "--verify", "HEAD"],
+                        cancel,
+                    )?;
+                    if oid.as_deref() != record.head_oid.as_deref().map(str::as_bytes) {
+                        return Err("Primary detached HEAD changed during its census".into());
+                    }
+                }
+            }
             // Native worktree-list can report the metadata directory itself
             // for a separate primary Git directory. Resolve only that special
             // case from common-local core.worktree, then still verify its
@@ -310,8 +427,10 @@ impl RegisteredHeads {
             }
             result.associate(&record, 0)?;
         }
-        result.source_admin = result
-            .heads
+        if let Some(symref) = primary_symref {
+            result.reftable_primary_head = Some(symref.unwrap_or_default());
+        }
+        result.source_admin = heads
             .iter()
             .copied()
             .find(|index| result.roots[*index].root.path() == source)
@@ -452,8 +571,8 @@ impl RegisteredHeads {
 
     pub(crate) fn acquire(&mut self) -> Result<(), String> {
         self.check()?;
-        for index in &self.heads {
-            let lock = GitFileLock::acquire_beneath(&self.roots[*index].root, OsStr::new("HEAD"))?;
+        for (index, name) in &self.lock_targets {
+            let lock = GitFileLock::acquire_beneath(&self.roots[*index].root, OsStr::new(name))?;
             self.lock_ids.push(lock.retained_identity()?);
             self.locks.push(lock);
         }
@@ -495,8 +614,20 @@ impl RegisteredHeads {
         Ok(())
     }
 
-    pub(crate) fn write_proof(&self, directory: &Path) -> Result<PathBuf, String> {
+    pub(crate) fn write_proof(
+        &self,
+        directory: &Path,
+        target_ref: &str,
+    ) -> Result<PathBuf, String> {
         self.check()?;
+        if let Some(expected_primary_head) = &self.reftable_primary_head
+            && expected_primary_head.as_slice() == target_ref.as_bytes()
+        {
+            return Err(format!(
+                "Branch {} is checked out at the primary worktree",
+                target_ref.strip_prefix("refs/heads/").unwrap_or(target_ref)
+            ));
+        }
         let quote = |bytes: &[u8]| {
             let mut out = vec![b'\''];
             for byte in bytes {
@@ -552,9 +683,14 @@ impl RegisteredHeads {
                 true,
             );
         }
-        for ((head, id), _) in self.heads.iter().zip(&self.lock_ids).zip(&self.locks) {
+        for (((root, name), id), _) in self
+            .lock_targets
+            .iter()
+            .zip(&self.lock_ids)
+            .zip(&self.locks)
+        {
             stat(
-                &anchor(&self.roots[*head].root).join("HEAD.lock"),
+                &anchor(&self.roots[*root].root).join(format!("{name}.lock")),
                 *id,
                 false,
             );
@@ -639,6 +775,17 @@ impl RegisteredHeads {
             script.extend(quote(namespace.as_os_str().as_bytes()));
             script.extend_from_slice(b" ] && [ ! -L ");
             script.extend(quote(namespace.as_os_str().as_bytes()));
+            script.extend_from_slice(b" ]\n");
+        }
+        if let Some(expected_primary_head) = &self.reftable_primary_head {
+            // Under reftable, `git branch -D` holds common `reftable/tables.list.lock`
+            // while this prepared-phase proof runs, so the primary worktree's HEAD is
+            // frozen here. Verify it is neither the deleted branch nor changed since
+            // the census.
+            script.extend_from_slice(
+                b"primary_head_status=0\nprimary_head=$(GIT_DIR=\"$GIT_COMMON_DIR\" GIT_COMMON_DIR=\"$GIT_COMMON_DIR\" \"$CAGENTS_DELETE_GIT\" symbolic-ref -q HEAD) || primary_head_status=$?\n[ \"$primary_head_status\" -eq 0 ] || [ \"$primary_head_status\" -eq 1 ]\n[ \"$primary_head\" != \"$CAGENTS_DELETE_REF\" ]\n[ \"$primary_head\" = ",
+            );
+            script.extend(quote(expected_primary_head));
             script.extend_from_slice(b" ]\n");
         }
         let proof = directory.join("check-registered-heads");
