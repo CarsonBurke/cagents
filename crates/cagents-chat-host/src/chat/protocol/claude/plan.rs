@@ -470,7 +470,7 @@ fn read(plans: &Path, path: &Path) -> Option<Vec<u8>> {
 
 /// `path` with its `.` and `..` components resolved as written, without
 /// asking the file system what they lead to.
-fn lexical(path: &Path) -> PathBuf {
+pub(super) fn lexical(path: &Path) -> PathBuf {
     use std::path::Component;
     let mut resolved = PathBuf::new();
     for component in path.components() {

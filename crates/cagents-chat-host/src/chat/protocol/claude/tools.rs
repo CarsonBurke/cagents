@@ -541,44 +541,59 @@ pub(super) fn search_links(text: String) -> String {
 /// reader is shown the result. Only whole elements at either end are
 /// framing; the same tags inside are what the tool returned.
 pub(super) fn harness_framing(text: String) -> String {
-    fn element<'a>(text: &'a str, name: &str) -> Option<(&'a str, &'a str)> {
-        let rest = text
-            .strip_prefix('<')?
-            .strip_prefix(name)?
-            .strip_prefix('>')?;
-        rest.split_once(&format!("</{name}>"))
-    }
     // Whitespace is the tool's own unless framing is taken from beside it:
     // a listing's first line may be indented.
     // A line of its own is left whole, so only line breaks go with a tag.
     const BREAKS: &[char] = &['\n', '\r'];
-    let mut body = text.as_str();
-    let mut framed = false;
-    // Reminders follow everything else, persisted output included.
-    loop {
-        let trimmed = body.trim_end();
-        let Some(open) = ["usage", "system-reminder"].into_iter().find_map(|name| {
-            let open = trimmed
-                .strip_suffix(&format!("</{name}>"))?
-                .rfind(&format!("<{name}>"))?;
-            element(&trimmed[open..], name)
-                .is_some_and(|(_, after)| after.is_empty())
-                .then_some(open)
-        }) else {
-            break;
-        };
-        (body, framed) = (&trimmed[..open], true);
-    }
-    if let Some((inner, "")) = element(body.trim(), "persisted-output") {
+    let mut body = without_reminders(&text);
+    let mut framed = body.len() != text.len();
+    if let Some(inner) = persisted_output(body) {
         (body, framed) = (inner.trim_start_matches(BREAKS), true);
     }
-    if let Some((_, rest)) = element(body.trim_start(), "tools-used-before-summary") {
+    if let Some((_, rest)) = framing_element(body.trim_start(), "tools-used-before-summary") {
         (body, framed) = (rest.trim_start_matches(BREAKS), true);
     }
     if framed {
         body.trim_end().to_owned()
     } else {
         text
+    }
+}
+
+/// The body of the `name` element `text` starts with, and what follows it.
+fn framing_element<'a>(text: &'a str, name: &str) -> Option<(&'a str, &'a str)> {
+    let rest = text
+        .strip_prefix('<')?
+        .strip_prefix(name)?
+        .strip_prefix('>')?;
+    rest.split_once(&format!("</{name}>"))
+}
+
+/// A result without the token usage and reminders that end it. They follow
+/// everything else, persisted output included.
+pub(super) fn without_reminders(text: &str) -> &str {
+    let mut body = text;
+    loop {
+        let trimmed = body.trim_end();
+        let Some(open) = ["usage", "system-reminder"].into_iter().find_map(|name| {
+            let open = trimmed
+                .strip_suffix(&format!("</{name}>"))?
+                .rfind(&format!("<{name}>"))?;
+            framing_element(&trimmed[open..], name)
+                .is_some_and(|(_, after)| after.is_empty())
+                .then_some(open)
+        }) else {
+            return body;
+        };
+        body = &trimmed[..open];
+    }
+}
+
+/// What the `<persisted-output>` element holds that is all of `result`.
+pub(super) fn persisted_output(result: &str) -> Option<&str> {
+    match framing_element(result.trim(), "persisted-output")? {
+        (inner, "") => Some(inner),
+        _ => None,
     }
 }
 
