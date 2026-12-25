@@ -3233,7 +3233,7 @@ fn terminal_wait_cancels_unfinished_exchanges_and_preserves_an_observed_match() 
             }
             // The client cancels the unfinished exchange, handing
             // attachment cleanup back to the daemon.
-            assert_eq!(server_stream.read(&mut [0; 1]).unwrap(), 0);
+            assert_eq!(server_stream.read_to_end(&mut Vec::new()).unwrap(), 0);
         });
         let mut client = ControlClient::from_stream(client_stream).unwrap();
         let knows_match = matches!(case, Case::Acknowledge | Case::Detach | Case::Complete);

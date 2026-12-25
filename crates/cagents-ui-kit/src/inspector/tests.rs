@@ -548,7 +548,7 @@ fn a_retry_keeps_the_section_with_a_spinner_until_the_server_settles() {
     let card = CardId::new();
     let mut lsp = typescript_missing();
     // What the application does when the user presses Retry.
-    lsp.restarting = true;
+    lsp.begin_retry();
     lsp.set_status(LspStatus::Starting);
     assert!(has_problems(&lsp), "the section vanished while retrying");
     let lines = status_lines(card, &lsp);
@@ -562,6 +562,59 @@ fn a_retry_keeps_the_section_with_a_spinner_until_the_server_settles() {
     lsp.set_status(LspStatus::Ready);
     lsp.set_status(LspStatus::Starting);
     assert!(!has_problems(&lsp));
+}
+
+/// A server that isn't there fails again before the spinner can be seen, and
+/// the same line coming back would look as if Retry did nothing.
+#[test]
+fn a_retry_that_fails_the_same_way_says_that_it_ran() {
+    let card = CardId::new();
+    let missing = || typescript_missing().status.unwrap();
+    let summary = |lsp: &LspInspectorContext| status_lines(card, lsp)[0].summary.clone();
+    let retry = |lsp: &mut LspInspectorContext, outcome: LspStatus| {
+        lsp.begin_retry();
+        lsp.set_status(LspStatus::Starting);
+        lsp.set_status(outcome);
+    };
+    let mut lsp = typescript_missing();
+    retry(&mut lsp, missing());
+    assert_eq!(
+        summary(&lsp),
+        "Retried: TypeScript language server not found"
+    );
+    // The same state reported again is no other try.
+    lsp.set_status(missing());
+    assert_eq!(
+        summary(&lsp),
+        "Retried: TypeScript language server not found"
+    );
+    retry(&mut lsp, missing());
+    assert_eq!(
+        summary(&lsp),
+        "Retried 2 times: TypeScript language server not found"
+    );
+    // The account of what to do stays as it was.
+    assert_eq!(
+        status_lines(card, &lsp)[0].reason,
+        status_lines(card, &typescript_missing())[0].reason
+    );
+    // Another failure is a new line anyway, and named by its own button.
+    let stopped = || LspStatus::Failed {
+        server: "typescript-language-server".into(),
+        reason: "exited".into(),
+        stderr_tail: Vec::new(),
+    };
+    retry(&mut lsp, stopped());
+    assert_eq!(summary(&lsp), "TypeScript language server stopped");
+    retry(&mut lsp, stopped());
+    assert_eq!(
+        summary(&lsp),
+        "Restarted: TypeScript language server stopped"
+    );
+    // One that ran in between failed afresh.
+    retry(&mut lsp, LspStatus::Ready);
+    lsp.set_status(stopped());
+    assert_eq!(summary(&lsp), "TypeScript language server stopped");
 }
 
 #[test]

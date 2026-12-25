@@ -654,6 +654,14 @@ pub const PROTOCOL_VERSION: u16 = 331;
 /// notification is added by name (see `capabilities`), never as a variant,
 /// and an added field is left out for an older peer (see `peer_encoding`).
 pub const OLDEST_PROTOCOL: u16 = 331;
+
+/// Whether this version and one whose service answers `theirs` understand each
+/// other, whichever of them is the client: the newer one speaks the number of
+/// the older.
+pub fn shares_a_protocol(theirs: &std::ops::RangeInclusive<u32>) -> bool {
+    *theirs.start() <= u32::from(PROTOCOL_VERSION) && u32::from(OLDEST_PROTOCOL) <= *theirs.end()
+}
+
 const TERMINAL_COPY_ERRORS: u16 = 297;
 pub const FILE_DOWNLOAD_PROTOCOL: u16 = 281;
 /// Version 284 appends the `ListPage` device operation and its

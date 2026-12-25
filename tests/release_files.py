@@ -376,6 +376,11 @@ class ReleaseFiles(unittest.TestCase):
                 self.assertRefused("cannot read the oldest protocol", made(self.commit_protocols(line)))
         self.assertRefused("cannot read src/terminal/ipc.rs", made("a" * 40))
 
+    def test_this_source_names_the_oldest_protocol(self):
+        # Under another name it would be missing from the list, and the new
+        # version would seem to answer nobody from before its own protocol.
+        self.assertIn("oldest_protocol", release_files.describe_source("HEAD", 65535))
+
     def test_a_frame_states_its_size_and_a_window_updates_can_read(self):
         frame = self.root / "frame"
 
