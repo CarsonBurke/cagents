@@ -2027,7 +2027,7 @@ fn summary(agent: &str, run: &str) -> Summary {
 }
 
 #[test]
-fn readable_agent_list_labels_waiting_and_uncertain_results_with_an_empty_state() {
+fn readable_agent_list_labels_waiting_and_unknown_results_with_an_empty_state() {
     assert_eq!(list_human(&[], &[], &[], "cagents"), "No open agents");
     let mut entry = summary(
         "abcdef00-0000-4000-8000-000000000001",
@@ -2045,7 +2045,7 @@ fn readable_agent_list_labels_waiting_and_uncertain_results_with_an_empty_state(
              `cagents agent requests abcdef00` lists what it asks"
     );
     entry.state = cagents::agent_execution::State::Interrupted;
-    assert!(list_human(&[entry], &[], &[], "cagents").contains("Outcome uncertain"));
+    assert!(list_human(&[entry], &[], &[], "cagents").contains("Outcome unknown"));
 }
 
 /// What an agent lost when the computer stopped shows beside a run that
