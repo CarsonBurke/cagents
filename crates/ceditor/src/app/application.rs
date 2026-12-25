@@ -1841,6 +1841,32 @@ impl Application for Editor {
                             FileCommand::Rename | FileCommand::CopyFile | FileCommand::Delete => {
                                 self.begin_file_command(id, path.as_path(), command)
                             }
+                            FileCommand::AddToGitignore => self.git_command_reporting(
+                                id,
+                                MutationKind::AddToGitignore,
+                                move |service, root| {
+                                    cagents_source_control::add_to_gitignore(
+                                        service,
+                                        root,
+                                        path,
+                                        None,
+                                        &CancellationToken::default(),
+                                    )
+                                },
+                                // The rule can be in place and the file still
+                                // listed, which the report has words for.
+                                move |result| {
+                                    let report = sidebar::mutation_report(
+                                        sidebar::MutationOperation::AddToGitignore,
+                                        result,
+                                    );
+                                    let result = match report {
+                                        None => Ok(MutationOutcome::Applied { paths: Vec::new() }),
+                                        Some(report) => Err(report.into_single_text(None)),
+                                    };
+                                    Message::Mutation(id, result)
+                                },
+                            ),
                         },
                         SidebarAction::NewEntry {
                             parent, directory, ..

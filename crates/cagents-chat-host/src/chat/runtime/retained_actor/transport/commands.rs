@@ -1338,6 +1338,12 @@ impl RemoteActor {
         self.request_stop(InputPayload::InterruptTurn { generation })
     }
 
+    /// Stops one task left running, for a helper that
+    /// [`stops_one_task`](super::Resident::stops_one_task).
+    pub fn stop_task(&self, item: String) -> Result<(), Rejection> {
+        self.request_stop(InputPayload::StopTask(item))
+    }
+
     fn request_stop(&self, payload: InputPayload) -> Result<(), Rejection> {
         let receiver = self.enqueue_payload(payload).map_err(Rejection::Refused)?;
         receiver
@@ -1459,6 +1465,16 @@ impl RemoteActor {
         if snapshot.exited && !snapshot.provider_parked {
             let state = self.state();
             snapshot.provider_parked = state.completed && state.provider_parked;
+        }
+        if !snapshot.requests.is_empty() && snapshot.request_asked_at.is_empty() {
+            let state = self.state();
+            if !state.request_asked_at.is_empty() {
+                for request in &snapshot.requests {
+                    if let Some(&at) = state.request_asked_at.get(&request.id) {
+                        snapshot.request_asked_at.insert(request.id.clone(), at);
+                    }
+                }
+            }
         }
         if let Some(frames) = self.0.frames.get() {
             frames.recognize_snapshot(snapshot);

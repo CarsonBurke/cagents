@@ -131,7 +131,13 @@ fn isolated_child(name: &str, private_proc: bool, console_cli: bool) -> Option<t
         return None;
     }
     use crate::{host::fixture_test, process::CommandSpec};
-    let directory = fixture_test::root(".tmp", &std::env::temp_dir());
+    // Darwin's usual per-user TMPDIR can exceed Unix socket address limits
+    // once runtime and Codex listener paths are appended.
+    #[cfg(target_os = "macos")]
+    let base = std::path::PathBuf::from("/var/tmp");
+    #[cfg(not(target_os = "macos"))]
+    let base = std::env::temp_dir();
+    let directory = fixture_test::root(".tmp", &base);
     let root = directory.path();
     for path in [
         "bin",
@@ -252,6 +258,10 @@ while [ "$#" -gt 0 ]; do
   esac
   shift
 done
+# Starts in another one, as settings above its launch can have it.
+if [ -e "$HOME/../starts-in-mode" ]; then
+  confirmed="{\"current_permission_mode\":\"$(cat "$HOME/../starts-in-mode")\"}"
+fi
 if [ -e "$HOME/../runtime-settings" ]; then
   confirmed='{"current_permission_mode":"manual","model":"launch-model","models":[{"value":"updated-model","supportedEffortLevels":["high"]}],"fast_mode_state":"off"}'
 fi
@@ -1805,6 +1815,7 @@ fn cancelled_automation_waits_for_its_starting_provider_before_release() {
             session_mode: crate::automations::SessionMode::Fresh,
             reuse_minutes: None,
             account_chosen: false,
+            command: None,
             precheck: None,
         },
     )
@@ -2009,6 +2020,7 @@ fn exercise_automation_takeover(deferred: bool) {
             session_mode: crate::automations::SessionMode::Reuse,
             reuse_minutes: None,
             account_chosen: false,
+            command: None,
             precheck: None,
         },
     )
@@ -2332,6 +2344,7 @@ pub(in crate::host) fn automation_fixture(
             session_mode: crate::automations::SessionMode::Reuse,
             reuse_minutes: None,
             account_chosen: false,
+            command: None,
             precheck: None,
         },
     )
@@ -2394,6 +2407,7 @@ fn delegating_run(host: &SharedHost, spec: Spec) -> Accepted {
             session_mode: crate::automations::SessionMode::Fresh,
             reuse_minutes: None,
             account_chosen: false,
+            command: None,
             precheck: None,
         },
     )
@@ -2563,6 +2577,7 @@ fn a_reused_agent_idle_past_its_reuse_time_stops_and_the_next_run_starts_anew() 
             session_mode: crate::automations::SessionMode::Reuse,
             reuse_minutes: Some(1),
             account_chosen: false,
+            command: None,
             precheck: None,
         },
     )
@@ -7079,6 +7094,7 @@ fn the_person_answers_what_an_automations_run_asks() {
                 session_mode: crate::automations::SessionMode::Fresh,
                 reuse_minutes: None,
                 account_chosen: false,
+                command: None,
                 precheck: None,
             },
         )
@@ -9345,6 +9361,7 @@ fn a_prompt_answering_automations_sessions_list_only_when_everything_is_asked_fo
             session_mode: crate::automations::SessionMode::Reuse,
             reuse_minutes: None,
             account_chosen: false,
+            command: None,
             precheck: None,
         },
     )
@@ -12669,6 +12686,117 @@ fn a_prompt_past_the_agent_limit_waits_unsent_and_runs_when_a_slot_frees() {
     drop(courier);
 }
 
+/// With every agent slot taken, asking an idle agent whose queued prompt waits
+/// for a slot wakes the courier and starts that prompt and then the question
+/// past the limit without waiting for unrelated runs to end.
+#[test]
+fn a_question_behind_a_slot_waiting_prompt_starts_both_past_the_limit() {
+    use crate::agent_execution::{
+        WAITS_FOR_SLOT,
+        concurrency::Setting,
+        mailbox::{Handoff, Outgoing, To},
+    };
+    if isolated("a_question_behind_a_slot_waiting_prompt_starts_both_past_the_limit").is_some() {
+        return;
+    }
+    let (host, request, path) = fixture();
+    let root = path.parent().unwrap();
+    let helper = submit(&host, &Authority::default(), request.clone()).unwrap();
+    assert_eq!(settled(&host, helper.run.id).state, State::Succeeded);
+    registry(&host)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .use_concurrency(Setting::fixed(1));
+    let other = Submit {
+        idempotency_key: "takes-the-slot".into(),
+        ..request.clone()
+    };
+    let busy = busy_agent(&host, other, root);
+    let sent = prompts(root);
+
+    let courier = mailbox::Courier::start(&host).unwrap();
+    let (waiting, start) = super::prompt(
+        &host,
+        &Authority::default(),
+        Submit {
+            destination: Destination::Existing(helper.agent.id),
+            prompt: "Do this next".into(),
+            idempotency_key: "past-the-limit".into(),
+            ..request.clone()
+        },
+        false,
+    )
+    .unwrap();
+    assert_eq!(start, Start::Queued { behind: None });
+    assert_eq!(
+        waiting.run.result.diagnostic.as_deref(),
+        Some(WAITS_FOR_SLOT)
+    );
+    let bystander = submit(
+        &host,
+        &Authority::default(),
+        Submit {
+            idempotency_key: "bystander".into(),
+            ..request
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        bystander.run.result.diagnostic.as_deref(),
+        Some(WAITS_FOR_SLOT)
+    );
+    courier.wake_and_wait_for_scan();
+    assert_eq!(prompts(root), sent, "nothing starts without a slot");
+
+    let asked = mailbox::hand(
+        &host,
+        &Authority::default(),
+        Outgoing {
+            to: To::Session(helper.agent.id.to_string()),
+            body: "Which one?".into(),
+            wait_ms: Some(60_000),
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        asked.agent,
+        Some(Handoff::Waiting {
+            agent: helper.agent.id,
+            behind: Some(waiting.run.id),
+        })
+    );
+
+    // Without releasing `busy`, both the queued prompt and the question behind
+    // it run past the limit, while the unrelated bystander still waits.
+    let ran = settled(&host, waiting.run.id);
+    assert_eq!(ran.state, State::Succeeded, "{ran:?}");
+    assert_eq!(ran.result.diagnostic, None);
+    eventually(
+        || prompts(root) == sent + 2,
+        "the question behind the queued prompt never ran",
+    );
+    let question_id = asked.delivery.sent.message.id;
+    let question_key = format!("{}{question_id}", crate::agent_execution::MESSAGE_RUN_KEY);
+    let question_run = registry(&host)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .submitted(&Origin::User, &question_key)
+        .unwrap()
+        .expect("the question became a run")
+        .accepted
+        .run
+        .id;
+    assert_eq!(settled(&host, question_run).state, State::Succeeded);
+    assert!(waits_for_slot(&host, bystander.run.id));
+
+    std::fs::write(root.join("cleanup-release"), "").unwrap();
+    assert_eq!(settled(&host, busy.run.id).state, State::Succeeded);
+    assert_eq!(settled(&host, bystander.run.id).state, State::Succeeded);
+    drop(courier);
+}
+
 /// Lets the person have one agent run at once, which another agent has. The
 /// run is never sent, so nothing but the test ends it.
 fn take_the_only_slot(host: &SharedHost, request: &Submit) -> Accepted {
@@ -14390,6 +14518,110 @@ fn an_update_suspension_keeps_the_queue_for_whichever_daemon_serves_next() {
     drop(courier);
 }
 
+/// `stop` asks the agent to stop, which its provider leaves unanswered until an
+/// update stops it too. The turn stays stopped once the update is over, and the
+/// agent takes its next prompt, after what `stop` had sent as `QUEUE_ORDER_`
+/// of `sent`.
+fn a_stop_outlives_an_update(stop: impl FnOnce(&SharedHost, &Submit), sent: &[usize]) {
+    let (host, mut request, path) = fixture();
+    let root = path.parent().unwrap();
+    request.prompt = "HOLD_UNTIL_INTERRUPT".into();
+    let first = submit(&host, &Authority::default(), request.clone()).unwrap();
+    let agent = first.agent.id;
+    let store = registry(&host).unwrap();
+    eventually(
+        || {
+            root.join("turn-open").exists()
+                && store.lock().unwrap().agent_run(first.run.id).unwrap().state == State::Running
+        },
+        "the provider never began its open turn",
+    );
+    let chat = chat_of(&host, agent);
+    request.destination = Destination::Existing(agent);
+    std::fs::write(root.join("withhold-first-interrupt"), "").unwrap();
+    stop(&host, &request);
+    eventually(
+        || root.join("interrupts").exists(),
+        "the provider never got the stop",
+    );
+    assert_eq!(
+        store.lock().unwrap().agent_run(first.run.id).unwrap().state,
+        State::Running
+    );
+
+    let drain = crate::instance::UpdateDrain::acquire().unwrap();
+    process(
+        &host,
+        Authority::default(),
+        Operation::SuspendForUpdate { chat },
+    )
+    .unwrap();
+    let ended = settled(&host, first.run.id);
+    assert_eq!(ended.state, State::Cancelled, "{ended:?}");
+    let courier = mailbox::Courier::start_with_update_fence(&host).unwrap();
+    drop(drain);
+    courier.wake_and_wait_for_scan();
+    let next = submit(
+        &host,
+        &Authority::default(),
+        Submit {
+            prompt: "QUEUE_ORDER_1".into(),
+            idempotency_key: "after-the-stop".into(),
+            ..request
+        },
+    )
+    .unwrap();
+    assert_eq!(settled(&host, next.run.id).state, State::Succeeded);
+    assert_eq!(
+        provider_order(root),
+        [sent, &[1]].concat(),
+        "nothing carried the stopped turn on"
+    );
+    assert_eq!(prompts(root), 2 + sent.len());
+    drop(courier);
+}
+
+#[test]
+fn an_owners_interrupt_outlives_an_update() {
+    if isolated("an_owners_interrupt_outlives_an_update").is_some() {
+        return;
+    }
+    let stop = |host: &SharedHost, request: &Submit| {
+        let Destination::Existing(agent) = request.destination else {
+            unreachable!()
+        };
+        process(
+            host,
+            Authority::default(),
+            Operation::Control {
+                agent,
+                command: Control::Interrupt {
+                    including_subagents: false,
+                },
+            },
+        )
+        .unwrap();
+    };
+    a_stop_outlives_an_update(stop, &[]);
+}
+
+/// It goes in place of the turn it interrupts, not after that went on.
+#[test]
+fn a_prompt_that_interrupts_outlives_an_update() {
+    if isolated("a_prompt_that_interrupts_outlives_an_update").is_some() {
+        return;
+    }
+    let stop = |host: &SharedHost, request: &Submit| {
+        let next = Submit {
+            prompt: "QUEUE_ORDER_3".into(),
+            idempotency_key: "takes-over".into(),
+            ..request.clone()
+        };
+        super::prompt(host, &Authority::default(), next, true).unwrap();
+    };
+    a_stop_outlives_an_update(stop, &[3]);
+}
+
 /// A person takes the agent over while its run waits to carry on the turn
 /// an update stopped. Carrying it on is then theirs to decide, so the run
 /// ends as the update stopped it, saying why, and the turn stays stopped.
@@ -15492,6 +15724,7 @@ fn a_codex_agent_s_launch_names_its_approval_and_sandbox() {
 /// Driving browser panes is a session's own work, which its provider gates:
 /// one the person moves to a mode that asks keeps its open CDP connection,
 /// and may still mint another (#7855).
+#[cfg(target_os = "linux")]
 #[test]
 fn a_session_that_asks_keeps_driving_its_browser_panes() {
     if isolated("a_session_that_asks_keeps_driving_its_browser_panes").is_some() {

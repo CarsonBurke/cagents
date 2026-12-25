@@ -98,13 +98,16 @@ impl Cagents {
         match task {
             Some(task) => Task::batch([repository_task(task), self.note_editor_place(card)]),
             None => {
-                self.status = Some(TransientNotice::warning(
-                    Raised::Asked,
-                    format!(
-                        "Line {} can be shown once the file finishes saving or comparing.",
-                        target.line
+                self.report_wait(
+                    Wait::Line(card),
+                    TransientNotice::warning(
+                        Raised::Asked,
+                        format!(
+                            "Line {} can be shown once the file finishes saving or comparing.",
+                            target.line
+                        ),
                     ),
-                ));
+                );
                 Task::none()
             }
         }

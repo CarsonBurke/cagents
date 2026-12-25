@@ -1123,7 +1123,6 @@ fn compaction_waits_behind_person_input_and_coalesces_queued_requests() {
         state
             .services
             .set_execution_registry(Some(fixture.registry.clone()));
-        state.services.set_mailbox(Some(fixture.courier.clone()));
     }
     let target = fixture.session.to_string();
     let operation = || Operation::Compact(target[..8].into());
@@ -1185,7 +1184,6 @@ fn tracked_compaction_preserves_the_receipt_across_busy_delivery() {
         state
             .services
             .set_execution_registry(Some(fixture.registry.clone()));
-        state.services.set_mailbox(Some(fixture.courier.clone()));
     }
     let request = |operation| {
         let Reply::TrackedCompaction(result) =
@@ -1238,7 +1236,6 @@ fn compaction_queue_never_transfers_to_a_replacement_actor() {
         state
             .services
             .set_execution_registry(Some(fixture.registry.clone()));
-        state.services.set_mailbox(Some(fixture.courier.clone()));
     }
     let compact = || {
         super::super::process(
@@ -1373,6 +1370,11 @@ impl Delivering {
             scanned: Condvar::new(),
             answering: Default::default(),
         }));
+        // As the daemon publishes its courier before the first pass. Without
+        // one, a pass goes by the update locks of the user's runtime
+        // directory, which every other test there shares, and gives nothing
+        // while one of them is held.
+        host.services().set_mailbox(Some(courier.clone()));
         Self {
             courier,
             host,
@@ -1499,7 +1501,6 @@ fn candidate_feedback_follows_the_resumed_author_as_user_text_once() {
         state
             .services
             .set_execution_registry(Some(fixture.registry.clone()));
-        state.services.set_mailbox(Some(fixture.courier.clone()));
     }
     drop(
         fixture
@@ -3126,8 +3127,10 @@ impl Delivering {
         self.actor.set_state("busy");
         self.actor.set_state("steer-late");
         self.pass();
-        self.actor.wait_for_held_steer();
+        // Claimed before the provider has it: this tells a pass that gave
+        // nothing from a provider that never got it.
         assert_eq!(self.states(), self.all(State::Delivered));
+        self.actor.wait_for_held_steer();
     }
 
     /// Restarts the conversation with a fresh provider, idle.

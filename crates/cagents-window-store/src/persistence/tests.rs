@@ -14,6 +14,7 @@ use super::*;
 #[cfg(feature = "host")]
 #[path = "../../../../tests/support/cleared_claude_recovery.rs"]
 mod cleared_claude_recovery;
+mod keep_unknown;
 mod worktree_setup;
 
 /// The refusal storage attributed to `card`: within a failed snapshot, or
@@ -2251,6 +2252,13 @@ fn unsent_feedback_and_command_text_survive_a_restart() {
             builtin: None,
             name: "Morning review".into(),
             prompt: "Read the failed checks.".into(),
+            command: Some(crate::automations::CommandChoice {
+                id: uuid::Uuid::from_u128(7),
+                name: "Ask the codebase".into(),
+                revision: None,
+                input: Some("Which checks fail?".into()),
+                question: Some("Question".into()),
+            }),
             agent: crate::commands::UnsentAgent {
                 provider: crate::agent::Provider::Claude,
                 model: "opus".into(),

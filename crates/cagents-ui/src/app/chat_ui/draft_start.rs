@@ -1650,6 +1650,7 @@ impl Cagents {
             runtime.snapshot.selected_model.clone(),
             runtime.snapshot.reasoning.clone(),
         );
+        runtime.finish_history_walk_after_send(&attachments);
         runtime.queued = Some(Queued {
             automatic_account: pending.automatic_account,
             prompt: prompt::LocalPrompt::new(pending.text, attachments),
@@ -1671,7 +1672,6 @@ impl Cagents {
             rechecking: false,
             admission: None,
         });
-        runtime.replace_edited_draft(text_editor::Content::new());
         runtime.error = None;
         runtime.view_refused = None;
         runtime.close_start_pickers();
@@ -2215,7 +2215,8 @@ impl Cagents {
                         && runtime.draft_model_chosen
                     {
                         runtime.note(format!(
-                            "This chat doesn't offer {dropped} effort for {}, so this message will use its default effort.",
+                            "This chat doesn't offer {} effort for {}, so this message will use its default effort.",
+                            view::effort_label(dropped).to_lowercase(),
                             listed.label
                         ));
                     }
@@ -2245,9 +2246,13 @@ impl Cagents {
                 queued.model = None;
                 // A draft this message goes back to offers what it ran on.
                 queued.chosen = (None, None);
-                runtime.note(format!(
-                    "This chat doesn't offer {model}, so this message will use its default model."
-                ));
+                let note = format!(
+                    "This chat doesn't offer {}, so this message will use its default model.",
+                    self.account_ui.model_label(provider, &model)
+                );
+                if let Some(runtime) = self.chat_card_runtime_mut(target) {
+                    runtime.note(note);
+                }
                 self.reject_draft_model(provider, &model);
             } else {
                 // The models it lists arrive in a later snapshot, which
@@ -2308,9 +2313,11 @@ impl Cagents {
             }
             (QueuedStep::Model, Err(error)) if runtime.draft_model_chosen => {
                 let model = queued.model.as_ref().map(|(model, _)| model.clone());
-                let named = model.as_deref().map_or("The model", |model| {
-                    self.account_ui.model_label(provider, model)
-                });
+                let named = model
+                    .as_deref()
+                    .map_or(Cow::Borrowed("The model"), |model| {
+                        self.account_ui.model_label(provider, model)
+                    });
                 let outcome = chat::failure::DeliveryOutcome::parse(&error);
                 let unsent = match &outcome {
                     Some(outcome) if outcome.unknown => format!(
@@ -2333,30 +2340,51 @@ impl Cagents {
             }
             (QueuedStep::Model, Err(error)) => {
                 let model = queued.model.take().map(|(model, _)| model);
-                let name = model.as_deref().unwrap_or("the model");
-                match chat::failure::DeliveryOutcome::parse(&error) {
+                let outcome = chat::failure::DeliveryOutcome::parse(&error);
+                if outcome.is_none() {
+                    tracing::warn!(%error, "a queued model choice was refused");
+                    queued.chosen = (None, None);
+                }
+                let note = match outcome {
                     // Claude did not take the request; the model itself may
                     // be fine, so it stays on offer.
                     // Whether the message itself is sent is reported apart.
-                    Some(outcome) if outcome.unknown => runtime.note(format!(
-                        "Claude hasn't confirmed the switch to {name} yet, so this message might not use it."
-                    )),
-                    Some(_) => runtime.note(format!(
-                        "Claude didn't take the switch to {name}, so this message won't use it."
-                    )),
-                    None => {
-                        tracing::warn!(%error, "a queued model choice was refused");
-                        runtime.note(format!(
-                            "{} couldn't be chosen, so this message won't use it.",
-                            model.as_deref().unwrap_or("The model")
-                        ));
-                        if let Some(queued) = runtime.queued.as_mut() {
-                            queued.chosen = (None, None);
-                        }
-                        if let Some(model) = model {
-                            self.reject_draft_model(provider, &model);
-                        }
+                    Some(outcome) if outcome.unknown => {
+                        let name = model
+                            .as_deref()
+                            .map_or(Cow::Borrowed("the model"), |model| {
+                                self.account_ui.model_label(provider, model)
+                            });
+                        format!(
+                            "Claude hasn't confirmed the switch to {name} yet, so this message might not use it."
+                        )
                     }
+                    Some(_) => {
+                        let name = model
+                            .as_deref()
+                            .map_or(Cow::Borrowed("the model"), |model| {
+                                self.account_ui.model_label(provider, model)
+                            });
+                        format!(
+                            "Claude didn't take the switch to {name}, so this message won't use it."
+                        )
+                    }
+                    None => {
+                        let subject = model
+                            .as_deref()
+                            .map_or(Cow::Borrowed("The model"), |model| {
+                                self.account_ui.model_label(provider, model)
+                            });
+                        format!("{subject} couldn't be chosen, so this message won't use it.")
+                    }
+                };
+                if let Some(runtime) = self.chat_card_runtime_mut(target) {
+                    runtime.note(note);
+                }
+                if outcome.is_none()
+                    && let Some(model) = model
+                {
+                    self.reject_draft_model(provider, &model);
                 }
                 None
             }

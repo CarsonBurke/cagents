@@ -1753,7 +1753,99 @@ impl Session {
                 self.connection = None;
             }
         }
+        if super::sessions::has_pending_requests(listing.caller.as_ref(), &listing.sessions) {
+            let times = self.request_times();
+            super::sessions::tell_request_times(&mut listing.caller, &mut listing.sessions, &times);
+        }
         Ok(listing.caller.into_iter().chain(listing.sessions).collect())
+    }
+
+    /// What every session visible here asked to save or schedule that waits for
+    /// the person, keyed by its agent ID (or chat session ID for a plain chat).
+    /// Best effort, as [`Self::members`] is.
+    fn saved_requests(&mut self) -> std::collections::HashMap<AgentId, String> {
+        let authority = self.context.authority.clone();
+        let Ok(mut agents) = self
+            .client()
+            .ok()
+            .and_then(|c| c.agents_doing(authority).ok())
+            .ok_or(())
+        else {
+            // Its reply may still come, and is no answer to what is asked next.
+            self.connection = None;
+            return std::collections::HashMap::new();
+        };
+        agents.retain(|agent| agent.saved_request.is_some());
+        if agents.is_empty() {
+            return std::collections::HashMap::new();
+        }
+        let by_session: std::collections::HashMap<cagents::model::TerminalId, AgentId> =
+            match self.call(Operation::Sessions(Scope::All)) {
+                Ok(Reply::Sessions(listing)) => listing
+                    .caller
+                    .iter()
+                    .chain(&listing.sessions)
+                    .map(|member| {
+                        let agent = member.session.delegation.as_ref().map_or_else(
+                            || AgentId::from_uuid(member.session.id.as_uuid()),
+                            |delegation| delegation.agent,
+                        );
+                        (member.session.id, agent)
+                    })
+                    .collect(),
+                _ => return std::collections::HashMap::new(),
+            };
+        agents
+            .into_iter()
+            .filter_map(|asking| {
+                let agent = by_session.get(&asking.session).copied()?;
+                Some((agent, asking.saved_request?))
+            })
+            .collect()
+    }
+
+    /// What `agent` asked to save or schedule that waits for the person, which
+    /// its provider knows nothing of. Best effort, as [`Self::members`] is.
+    fn saved_request(&mut self, agent: AgentId) -> Option<String> {
+        self.saved_requests().remove(&agent)
+    }
+
+    /// Unix milliseconds when each currently pending request was first
+    /// observed; empty if the daemon predates it or the read fails.
+    fn request_times(&mut self) -> BTreeMap<(TerminalId, String), u64> {
+        let authority = self.context.authority.clone();
+        match self
+            .client()
+            .and_then(|client| client.chat_request_times(authority).map_err(protocol_error))
+        {
+            Ok(times) => times,
+            Err(error) => {
+                tracing::debug!(
+                    error = error.message,
+                    "cannot read when pending requests were asked"
+                );
+                // Its reply may still come, and is no answer to what is asked next.
+                self.connection = None;
+                BTreeMap::new()
+            }
+        }
+    }
+
+    /// The hosted chat ID of `named`, when already known without another
+    /// daemon call.
+    fn chat_id_of(&self, named: &Named) -> Option<TerminalId> {
+        match named {
+            Named::Chat(member) => Some(member.session.id),
+            Named::Agent(agent) => self.summaries.as_deref().and_then(|summaries| {
+                summaries
+                    .iter()
+                    .find(|summary| summary.agent.id == *agent)
+                    .and_then(|summary| match summary.agent.session.as_ref() {
+                        Some(HostedSession::Chat(chat)) => Some(chat.id),
+                        _ => None,
+                    })
+            }),
+        }
     }
 
     /// The daemon's Accounts, which says what new agents start with there.
@@ -2556,12 +2648,34 @@ fn wait_command(
 }
 
 fn requests_command(session: &mut Session, agent: &str) -> Result<CommandOutput, AppError> {
-    let agent = session.any_agent(agent)?.id();
-    let requests = requests_reply(session.call(Operation::Requests(agent))?)?;
+    let named = session.any_agent(agent)?;
+    let chat_id = session.chat_id_of(&named);
+    let agent = named.id();
+    let requests = session
+        .call(Operation::Requests(agent))
+        .and_then(requests_reply);
+    let saved = session.saved_request(agent);
+    // A provider that is gone asks nothing, and the agent still waits.
+    let requests = match requests {
+        Err(_) if saved.is_some() => Vec::new(),
+        requests => requests?,
+    };
+    let asked_at = if requests.is_empty() {
+        BTreeMap::new()
+    } else {
+        let times = session.request_times();
+        request_asked_at_for(&requests, &times, chat_id)
+    };
+    let now = super::sessions::now_ms();
+    let handles = session.handles_about(agent, None);
+    let mut data = json!({"agent": agent, "requests": requests_json(&requests, &asked_at)});
+    if let Some(saved) = &saved {
+        data["saved_request"] = json!(saved);
+    }
     Ok(CommandOutput {
         command: "agent.requests",
-        human: requests_lines(agent, &requests, session.handles_about(agent, None)),
-        data: json!({"agent": agent, "requests": requests}),
+        human: asks_lines(agent, &requests, saved.as_deref(), handles, &asked_at, now),
+        data,
     })
 }
 
@@ -2572,7 +2686,9 @@ fn answer_command(
     action: String,
     fields: &[String],
 ) -> Result<CommandOutput, AppError> {
-    let agent = session.any_agent(agent)?.id();
+    let named = session.any_agent(agent)?;
+    let chat_id = session.chat_id_of(&named);
+    let agent = named.id();
     if let Some(field) = fields.iter().find(|field| !field.contains('=')) {
         return Err(AppError::new(
             "agent.answer",
@@ -2612,18 +2728,27 @@ fn answer_command(
             return Err(unanswered(error, &handles.name(agent)));
         }
     };
+    let asked_at = if requests.is_empty() {
+        BTreeMap::new()
+    } else {
+        let times = session.request_times();
+        request_asked_at_for(&requests, &times, chat_id)
+    };
+    let now = super::sessions::now_ms();
     let mut human = answered_line(title.as_deref(), &request, &action);
     if !requests.is_empty() {
         human.push_str("\n\n");
-        human.push_str(&requests_lines(
+        human.push_str(&requests_lines_at(
             agent,
             &requests,
             session.handles_about(agent, None),
+            &asked_at,
+            now,
         ));
     }
     Ok(CommandOutput {
         command: "agent.answer",
-        data: json!({"agent": agent, "requests": requests}),
+        data: json!({"agent": agent, "requests": requests_json(&requests, &asked_at)}),
         human,
     })
 }
@@ -2726,26 +2851,61 @@ fn status(
 fn chat_status(session: &mut Session, member: &Member) -> Result<CommandOutput, AppError> {
     let chat = member.session.id;
     let agent = AgentId::from_uuid(chat.as_uuid());
-    let requests = requests_reply(session.call(Operation::Requests(agent))?)?;
-    let mut human = super::sessions::format_member_line(member);
-    if !requests.is_empty() {
+    let requests = session
+        .call(Operation::Requests(agent))
+        .and_then(requests_reply);
+    let saved = session.saved_request(agent);
+    // A provider that is gone asks nothing, and the chat still waits.
+    let requests = match requests {
+        Err(_) if saved.is_some() => Vec::new(),
+        requests => requests?,
+    };
+    let mut member = member.clone();
+    let needs_times = !requests.is_empty()
+        || member
+            .request
+            .as_ref()
+            .is_some_and(|request| request.asked_at_ms.is_none());
+    let times = if needs_times {
+        session.request_times()
+    } else {
+        BTreeMap::new()
+    };
+    if member
+        .request
+        .as_ref()
+        .is_some_and(|request| request.asked_at_ms.is_none())
+    {
+        super::sessions::tell_request_times(&mut None, std::slice::from_mut(&mut member), &times);
+    }
+    let asked_at = request_asked_at_for(&requests, &times, Some(chat));
+    let now = super::sessions::now_ms();
+    let mut human = super::sessions::format_member_line_at(&member, now);
+    if !requests.is_empty() || saved.is_some() {
         human.push_str("\n\n");
-        human.push_str(&requests_lines(
+        human.push_str(&asks_lines(
             agent,
             &requests,
+            saved.as_deref(),
             session.handles(&[chat.to_string()]),
+            &asked_at,
+            now,
         ));
     }
     human.push_str(&format!(
         "\nRead its conversation with `{} transcript {chat}`",
         super::format::program()
     ));
+    let mut data = json!({
+        "session": super::sessions::session_json(&member, now),
+        "requests": requests_json(&requests, &asked_at),
+    });
+    if let Some(saved) = &saved {
+        data["saved_request"] = json!(saved);
+    }
     Ok(CommandOutput {
         command: "agent.status",
-        data: json!({
-            "session": super::sessions::session_json(member, super::sessions::now_ms()),
-            "requests": requests,
-        }),
+        data,
         human,
     })
 }
@@ -2824,52 +2984,88 @@ fn settings_line(name: &str, applied: &cagents::agent_execution::AppliedSettings
 /// every session's agent and chat. One whose requests can't be read here,
 /// such as a terminal's, says why and hides none of the others.
 fn all_requests(session: &mut Session, all: bool) -> Result<CommandOutput, AppError> {
-    let waiting: Vec<(AgentId, String)> = if all {
+    let saved_requests = session.saved_requests();
+    let now = super::sessions::now_ms();
+    let waiting: Vec<(AgentId, Option<TerminalId>, String)> = if all {
         session
             .listing()?
             .iter()
             .filter(|member| member.session.relation != Relation::Myself && !member.exited)
-            .filter(|member| member.request.is_some() || member.session.state.waits_on_user())
+            .filter(|member| member.request.is_some() || member.waits_on_user())
             .map(|member| {
                 let agent = member.session.delegation.as_ref().map_or_else(
                     || AgentId::from_uuid(member.session.id.as_uuid()),
                     |delegation| delegation.agent,
                 );
-                (agent, super::sessions::format_member_line(member))
+                (
+                    agent,
+                    Some(member.session.id),
+                    super::sessions::format_member_line_at(member, now),
+                )
             })
             .collect()
     } else {
         let waiting: Vec<_> = session
             .summaries()?
             .iter()
-            .filter(|summary| summary.state == State::Waiting)
-            .map(|summary| (summary.agent.id, summary.agent.name.clone()))
+            .filter(|summary| {
+                summary.state == State::Waiting || saved_requests.contains_key(&summary.agent.id)
+            })
+            .map(|summary| {
+                let chat = match summary.agent.session.as_ref() {
+                    Some(HostedSession::Chat(chat)) => Some(chat.id),
+                    _ => None,
+                };
+                (summary.agent.id, chat, summary.agent.name.clone())
+            })
             .collect();
         let handles = session.handles(&[]);
         waiting
             .into_iter()
-            .map(|(agent, name)| {
+            .map(|(agent, chat, name)| {
                 let name = name.map(|name| format!(" {name}")).unwrap_or_default();
-                (agent, format!("agent {}{name}", handles.name(agent)))
+                (agent, chat, format!("agent {}{name}", handles.name(agent)))
             })
             .collect()
     };
+    let times = if waiting.is_empty() {
+        BTreeMap::new()
+    } else {
+        session.request_times()
+    };
     let mut asked = Vec::with_capacity(waiting.len());
     let mut blocks = Vec::with_capacity(waiting.len());
-    for (agent, line) in waiting {
+    for (agent, chat_id, line) in waiting {
+        let saved = saved_requests.get(&agent).map(String::as_str);
         let read = session
             .call(Operation::Requests(agent))
             .and_then(requests_reply);
         match read {
             // Answered since the listing.
-            Ok(requests) if requests.is_empty() => {}
+            Ok(requests) if requests.is_empty() && saved.is_none() => {}
             Ok(requests) => {
+                let handles = session.handles_about(agent, None);
+                let asked_at = request_asked_at_for(&requests, &times, chat_id);
+                blocks.push(format!(
+                    "{line}\n{}",
+                    asks_lines(agent, &requests, saved, handles, &asked_at, now)
+                ));
+                let mut entry = json!({
+                    "agent": agent,
+                    "requests": requests_json(&requests, &asked_at),
+                });
+                if let Some(saved) = saved {
+                    entry["saved_request"] = json!(saved);
+                }
+                asked.push(entry);
+            }
+            Err(_) if saved.is_some() => {
                 let handles = session.handles_about(agent, None);
                 blocks.push(format!(
                     "{line}\n{}",
-                    requests_lines(agent, &requests, handles)
+                    asks_lines(agent, &[], saved, handles, &BTreeMap::new(), now)
                 ));
-                asked.push(json!({"agent": agent, "requests": requests}));
+                asked.push(json!({"agent": agent, "requests": [], "saved_request": saved}));
             }
             Err(error) => {
                 blocks.push(format!("{line}\nCan't be answered here: {}", error.message));
@@ -3568,6 +3764,15 @@ fn provider_line(member: &Member) -> Option<&'static str> {
     if member.standing == Some(Standing::NotConnected) && !member.exited {
         return Some("The provider can't be reached. It may still be working.");
     }
+    // Its provider knows nothing of what it asked to save or schedule.
+    if member.standing == Some(Standing::Approval)
+        && !member.session.state.waits_on_user()
+        && !member.exited
+    {
+        return Some(
+            "It asked to save or schedule something, which waits for the person's approval in the cagents window.",
+        );
+    }
     let run_failed = member
         .session
         .delegation
@@ -3925,13 +4130,105 @@ fn runs_steps(
         .collect()
 }
 
+/// Everything the agent waits for: its provider's `requests`, and the one it
+/// `saved`, which only the window can decide.
+fn asks_lines(
+    agent: AgentId,
+    requests: &[cagents::chat::Request],
+    saved: Option<&str>,
+    handles: Handles,
+    asked_at: &BTreeMap<String, u64>,
+    now_ms: u64,
+) -> String {
+    let Some(saved) = saved else {
+        return requests_lines_at(agent, requests, handles, asked_at, now_ms);
+    };
+    let saved = printable_lines(&format!(
+        "waits for the person's approval: {saved}\n  They decide it with Review request in its chat, in the cagents window on its computer"
+    ));
+    if requests.is_empty() {
+        saved
+    } else {
+        format!(
+            "{saved}\n{}",
+            requests_lines_at(agent, requests, handles, asked_at, now_ms)
+        )
+    }
+}
+
+/// Matches `requests` against daemon-reported request observation times,
+/// preferring an exact `(chat_id, request.id)` lookup when `chat_id` is known
+/// and falling back to a unique `request.id` match otherwise.
+fn request_asked_at_for(
+    requests: &[cagents::chat::Request],
+    times: &BTreeMap<(TerminalId, String), u64>,
+    chat_id: Option<TerminalId>,
+) -> BTreeMap<String, u64> {
+    let mut matched = BTreeMap::new();
+    for request in requests {
+        let found = chat_id
+            .and_then(|chat_id| times.get(&(chat_id, request.id.clone())).copied())
+            .or_else(|| {
+                let mut matches = times
+                    .iter()
+                    .filter(|((_, id), _)| id.as_str() == request.id.as_str())
+                    .map(|(_, &at)| at);
+                let first = matches.next()?;
+                matches.next().is_none().then_some(first)
+            });
+        if let Some(at) = found {
+            matched.insert(request.id.clone(), at);
+        }
+    }
+    matched
+}
+
+/// Serializes `requests` as JSON, adding `"asked_at_ms"` to each object only
+/// when its first-observed timestamp is known.
+fn requests_json(
+    requests: &[cagents::chat::Request],
+    asked_at: &BTreeMap<String, u64>,
+) -> Vec<Value> {
+    requests
+        .iter()
+        .map(|request| {
+            let mut value = json!(request);
+            if let Some(&ms) = asked_at.get(&request.id)
+                && let Some(object) = value.as_object_mut()
+            {
+                object.insert("asked_at_ms".into(), json!(ms));
+            }
+            value
+        })
+        .collect()
+}
+
+#[cfg(test)]
 fn requests_lines(agent: AgentId, requests: &[cagents::chat::Request], handles: Handles) -> String {
+    requests_lines_at(agent, requests, handles, &BTreeMap::new(), 0)
+}
+
+fn requests_lines_at(
+    agent: AgentId,
+    requests: &[cagents::chat::Request],
+    handles: Handles,
+    asked_at: &BTreeMap<String, u64>,
+    now_ms: u64,
+) -> String {
     if requests.is_empty() {
         return format!("Agent {} is not waiting on anything", handles.name(agent));
     }
     let mut lines = Vec::new();
     for request in requests {
-        lines.push(format!("request {}: {}", request.id, request.title));
+        match asked_at.get(&request.id).copied() {
+            Some(since_ms) => lines.push(format!(
+                "request {}: {} (waiting {})",
+                request.id,
+                request.title,
+                super::format::elapsed(since_ms, now_ms),
+            )),
+            None => lines.push(format!("request {}: {}", request.id, request.title)),
+        }
         // A description, such as a plan, may run to many lines.
         lines.extend(
             request

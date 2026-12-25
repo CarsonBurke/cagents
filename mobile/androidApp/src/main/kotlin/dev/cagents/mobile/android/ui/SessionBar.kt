@@ -101,13 +101,16 @@ internal data class SessionHeading(
             listed: AgentStanding? = null,
         ): SessionHeading {
             val provider = view.provider
-            val stopped = state.activity == Activity.Idle && !state.exited
+            // What the conversation asks itself comes first.
+            val saved = view.savedRequest?.takeIf { !state.exited && state.activity != Activity.Waiting }
+            val stopped = state.activity == Activity.Idle && !state.exited && saved == null
             // Only its subagents go on.
-            val limited = limit != null && (stopped || listed == AgentStanding.Limited && state.activity == Activity.Working && !state.exited)
+            val limited = limit != null && saved == null && (stopped || listed == AgentStanding.Limited && state.activity == Activity.Working && !state.exited)
             // What it last said may be over.
-            val lost = listed == AgentStanding.NotConnected && !state.exited && state.activity != Activity.Waiting
+            val lost = saved == null && listed == AgentStanding.NotConnected && !state.exited && state.activity != Activity.Waiting
             val said = when {
                 state.exited || state.activity == Activity.Waiting -> null
+                saved != null -> saved
                 lost -> standingText(listed, null)
                 limited -> limit
                 stopped && failed -> wentWrong(listed)
@@ -118,9 +121,9 @@ internal data class SessionHeading(
                 title = state.title ?: view.listedName?.text ?: "Chat",
                 provider = provider,
                 providerName = view.providerLabel ?: provider,
-                activity = if (lost) Activity.Unknown else state.activity,
+                activity = if (saved != null) Activity.Waiting else if (lost) Activity.Unknown else state.activity,
                 exited = state.exited,
-                asksPermission = asksPermission(state.exited, state.requests),
+                asksPermission = saved != null || asksPermission(state.exited, state.requests),
                 status = headingStatus(
                     said ?: conversationStatus(state.activity, state.exited, state.requests),
                     state.subagents,
@@ -131,7 +134,7 @@ internal data class SessionHeading(
                 worktree = worktree,
                 failed = stopped && failed && !limited && !lost,
                 limited = limited && !lost,
-                background = !state.exited && !lost && inBackground(state.activity, state.standing, state.background),
+                background = !state.exited && !lost && saved == null && inBackground(state.activity, state.standing, state.background),
             )
         }
 
@@ -148,7 +151,7 @@ internal data class SessionHeading(
                 exited = session.exited,
                 asksPermission = false,
                 status = listOfNotNull(
-                    said ?: stateText(session),
+                    said ?: session.savedRequest?.takeUnless { session.exited } ?: stateText(session),
                     name.besideIt(session.providerLabel).takeUnless { hasProviderMark(session.provider) },
                     kind,
                 ).joinToString(" · "),

@@ -12,6 +12,16 @@
 //! Once a process has the mode, it stays kept for the next one, and follows
 //! what this one changes to, for as long as the launch would allow more.
 //!
+//! A process can also [go](Held::went_to) to a mode that nobody chose here, as
+//! where the person types `/plan` or approves a plan, or its agent plans by
+//! itself. That is kept too, and so is what the process goes to from there, but
+//! only where the launch is known to allow more. Once it has what it was launched
+//! in again, nothing is kept.
+//!
+//! A daemon can end before it hears of the last change. So where the process that
+//! the next one finds has a mode that allows less than the one saved, it has gone
+//! on to that since, and isn't given the older one.
+//!
 //! Codex can also open a conversation in a wider mode that nobody chose. So
 //! that such a one is told from the person's, also by the next daemon, the
 //! last mode they chose that a Codex process had is saved beside these, or else
@@ -126,6 +136,19 @@ impl Origin {
     }
 }
 
+/// How a mode came to be kept. Not saved.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KeptBy {
+    /// The person chose it, or it is what the conversation is to have anyway.
+    Choice,
+    /// A process [went](Held::went_to) to it, and nobody chose one here since.
+    /// The next daemon follows it as one that was chosen.
+    Process,
+    /// An earlier daemon saved it, and no process was opened here or had it
+    /// since.
+    EarlierDaemon,
+}
+
 /// The mode one conversation is to have.
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct Owed {
@@ -137,6 +160,7 @@ pub(super) struct Owed {
     /// Whether that is only the most it is to have. So a process that opens
     /// with less has what it is to, and isn't told this one.
     most: bool,
+    kept_by: KeptBy,
     /// What is known of it in the conversation's process. The next process
     /// has yet to be given it.
     process: Option<Process>,
@@ -199,6 +223,13 @@ impl Owed {
         let process = self.process.as_ref()?;
         let waits = process.instance == instance && !process.goes_on();
         process.asked.filter(|_| waits)
+    }
+
+    /// Whether an earlier daemon saved it, and nobody has told the process a mode
+    /// here since. That can have gone on to another before it was heard of.
+    fn is_from_before(&self) -> bool {
+        let told = |process: &Process| process.told.is_some() || process.wider.is_some();
+        self.kept_by == KeptBy::EarlierDaemon && !self.process.as_ref().is_some_and(told)
     }
 
     /// Whether the process, which rests as `shown` without the mode, had its
@@ -276,10 +307,11 @@ impl Process {
     }
 
     /// Whether it can still report `mode`, which an earlier choice asked for.
-    /// Once it `had` the last one, only for a moment: from then on what it
-    /// changes to is new.
+    /// Once it `had` the last one, only for a moment, or while a later choice is
+    /// on its way: from then on what it changes to is new.
     fn reports_late(&self, mode: &str, same: &dyn Fn(&str, &str) -> bool) -> bool {
-        (!self.had || self.told.is_some_and(|told| told.elapsed() < TOLD_LATELY))
+        let lately = |at: Option<Instant>, time: Duration| at.is_some_and(|at| at.elapsed() < time);
+        (!self.had || lately(self.told, TOLD_LATELY) || lately(self.wider_since, WIDER_ARRIVES))
             && self.earlier.iter().any(|earlier| same(earlier, mode))
     }
 
@@ -323,6 +355,8 @@ pub(super) struct Shown<'a> {
     pub within: &'a dyn Fn(&str, &str) -> bool,
     /// Whether the next process could allow more than a mode.
     pub outlasts: &'a dyn Fn(&str) -> bool,
+    /// Whether the next process is known to start in one that allows more.
+    pub starts_in_more: &'a dyn Fn(&str) -> bool,
     /// Whether the conversation goes on in the mode it has where the process
     /// doesn't take this one.
     pub goes_on_without: &'a dyn Fn(&str) -> bool,
@@ -435,6 +469,7 @@ impl Held {
             mode: mode.to_owned(),
             recorded: false,
             most: false,
+            kept_by: KeptBy::Choice,
             process: Some(Process {
                 turn,
                 earlier: Owed::overtaken(before, instance, late),
@@ -471,6 +506,7 @@ impl Held {
                 mode: mode.to_owned(),
                 recorded: state.is_recorded(&self.conversation, mode),
                 most: false,
+                kept_by: KeptBy::Choice,
                 process: Some(Process {
                     had: true,
                     earlier,
@@ -482,6 +518,22 @@ impl Held {
         } else {
             state.owed.remove(&self.conversation);
         }
+    }
+
+    /// The process `instance` went to `mode`, which nobody chose here. The next
+    /// one is known to start in one that allows more.
+    pub(super) fn went_to(&self, mode: &str, instance: Uuid) {
+        let owed = Owed {
+            mode: mode.to_owned(),
+            recorded: false,
+            most: false,
+            kept_by: KeptBy::Process,
+            process: Some(Process {
+                had: true,
+                ..Process::new(instance)
+            }),
+        };
+        self.modes.put_back(&self.conversation, Some(owed));
     }
 
     /// The provider said that it doesn't take the mode it was told.
@@ -578,6 +630,7 @@ impl State {
             mode: mode.clone(),
             recorded: false,
             most: true,
+            kept_by: KeptBy::Choice,
             process: None,
         };
         self.owed.insert(conversation.to_owned(), owed);
@@ -679,6 +732,7 @@ impl OwedModes {
                     mode: mode.clone(),
                     recorded: recorded.is_some(),
                     most: most.is_some(),
+                    kept_by: KeptBy::EarlierDaemon,
                     process: None,
                 });
         }
@@ -718,6 +772,7 @@ impl OwedModes {
                     mode,
                     recorded: false,
                     most: false,
+                    kept_by: KeptBy::Choice,
                     process: None,
                 };
                 state.owed.insert(fork.id.clone(), owed);
@@ -772,6 +827,7 @@ impl OwedModes {
             mode: offer.instead.as_ref().unwrap_or(&offer.mode).clone(),
             recorded: false,
             most: offer.instead.is_none(),
+            kept_by: KeptBy::Choice,
             process: None,
         };
         state.owed.insert(conversation.to_owned(), owed);
@@ -993,6 +1049,7 @@ impl OwedModes {
             mode: mode.to_owned(),
             recorded: self.state().is_recorded(conversation, mode),
             most: false,
+            kept_by: KeptBy::Choice,
             process: None,
         });
         self.put_back(conversation, row);
@@ -1005,6 +1062,7 @@ impl OwedModes {
             mode: mode.to_owned(),
             recorded: true,
             most: false,
+            kept_by: KeptBy::Choice,
             process: None,
         };
         self.put_back(conversation, Some(row));
@@ -1164,6 +1222,14 @@ impl OwedModes {
         state.chosen.get(conversation).is_some_and(|mode| !is(mode))
     }
 
+    /// Whether the mode kept for `conversation` can be
+    /// [older](Owed::is_from_before) than the one its process has.
+    pub(super) fn is_from_before(&self, conversation: &str) -> bool {
+        let state = self.state();
+        let owed = state.owed.get(conversation);
+        owed.is_some_and(Owed::is_from_before)
+    }
+
     /// The process `instance` that `conversation` has now, if anything is
     /// noted of it there.
     pub(super) fn is_in(&self, conversation: &str, instance: Uuid) -> bool {
@@ -1188,6 +1254,9 @@ impl OwedModes {
     pub(super) fn opens(&self, conversation: &str) {
         if let Some(owed) = self.state().owed.get_mut(conversation) {
             owed.process = None;
+            if owed.kept_by == KeptBy::EarlierDaemon {
+                owed.kept_by = KeptBy::Choice;
+            }
         }
     }
 
@@ -1244,19 +1313,31 @@ impl OwedModes {
                         .is_none_or(|told| told.elapsed() >= TOLD_LATELY)))
     }
 
+    /// Whether the process went on to `mode` from the one `owed` before that was
+    /// heard of. One it refused is still to be given to the next process, and one
+    /// that allows more than that starts in was never had.
+    fn went_on(owed: &Owed, mode: &str, shown: &Shown<'_>) -> bool {
+        let refused = shown.refused;
+        owed.is_from_before()
+            && !owed.most
+            && !refused.is_some_and(|refused| (shown.same)(refused, &owed.mode))
+            && (shown.outlasts)(&owed.mode)
+            && (shown.within)(mode, &owed.mode)
+    }
+
     /// Looks at the process of `conversation` as `shown`. Returns the mode it
     /// still has to be given before anything begins a turn there, and whether
-    /// that changed. Nothing is noted unless it `settles`, nor while someone
-    /// holds the mode, since they may be about to give the conversation
+    /// that changed. Nothing is noted unless what it shows `counts`, nor while
+    /// someone holds the mode, since they may be about to give the conversation
     /// another process.
     pub(super) fn shows(
         &self,
         conversation: &str,
         shown: &Shown<'_>,
-        settles: bool,
+        counts: bool,
     ) -> (Option<String>, bool) {
         let mut state = self.state();
-        let settles = settles && !state.held.contains(conversation);
+        let settles = counts && !state.held.contains(conversation);
         let arrives = state
             .leaves
             .get(conversation)
@@ -1293,16 +1374,18 @@ impl OwedModes {
             || shown.turn.is_some() && shown.joins_turn && (shown.goes_on_without)(&owed.mode);
         let wider = process.and_then(|process| process.wider.as_deref());
         let is_wider = |mode: &str| wider.is_some_and(|wider| (shown.same)(mode, wider));
+        let is_owed = |mode: &str| {
+            (shown.same)(mode, &owed.mode)
+                || is_wider(mode)
+                || counts && Self::went_on(owed, mode, shown)
+                || process
+                    .is_some_and(|process| Self::chosen_elsewhere(process, &owed.mode, mode, shown))
+        };
         if let Some(next) = shown.next {
             // Where the process took the mode, it sees to what begins in it.
             // What it took is noted once it is in force.
-            let took = (shown.same)(next, &owed.mode)
-                || is_wider(next)
-                || process.is_some_and(|process| {
-                    Self::chosen_elsewhere(process, &owed.mode, next, shown)
-                });
             return (
-                (!had && !took && !goes_on).then(|| owed.mode.clone()),
+                (!had && !is_owed(next) && !goes_on).then(|| owed.mode.clone()),
                 false,
             );
         }
@@ -1338,12 +1421,6 @@ impl OwedModes {
             }
             return (shown.turn.is_none().then_some(still), false);
         }
-        let is_owed = |mode: &str| {
-            (shown.same)(mode, &owed.mode)
-                || is_wider(mode)
-                || process
-                    .is_some_and(|process| Self::chosen_elsewhere(process, &owed.mode, mode, shown))
-        };
         let Some(mode) = shown.mode.filter(|mode| had || is_owed(mode)) else {
             // A turn can have begun since the process let go of one that only the
             // record names. Told again, that would pass for a choice.
@@ -1381,7 +1458,14 @@ impl OwedModes {
         let chosen = is_wider(mode);
         let changed = settles && (!had || chosen || !(shown.same)(mode, &owed.mode));
         if changed {
-            if (shown.outlasts)(mode) {
+            if chosen || owed.kept_by == KeptBy::EarlierDaemon {
+                owed.kept_by = KeptBy::Choice;
+            }
+            let stays = match owed.kept_by {
+                KeptBy::Process => (shown.starts_in_more)(mode),
+                _ => (shown.outlasts)(mode),
+            };
+            if stays {
                 let process = owed.running(shown.instance);
                 *process = Process {
                     had: true,
@@ -1578,6 +1662,7 @@ mod tests {
             same: &|one, other| one == other,
             within: &within,
             outlasts: &|mode| !within("acceptEdits", mode),
+            starts_in_more: &|mode| !within("acceptEdits", mode),
             goes_on_without: &|asked| mode.is_some_and(|mode| within(mode, asked)),
             stays_within: &|most| mode.is_some_and(|mode| within(mode, most)),
         };
@@ -1597,6 +1682,7 @@ mod tests {
             same: &|one, other| one == other,
             within: &within,
             outlasts: &|mode| !within("acceptEdits", mode),
+            starts_in_more: &|mode| !within("acceptEdits", mode),
             goes_on_without: &|asked| within(mode, asked),
             stays_within: &|most| within(mode, most),
         };
@@ -1622,9 +1708,14 @@ mod tests {
     /// Looks at a process that rests in the mode it was launched in and has
     /// `refused` another. Returns the mode it is still to be given.
     fn refuses(modes: &OwedModes, instance: Uuid, refused: &str) -> Option<String> {
+        refuses_in(modes, instance, "acceptEdits", refused)
+    }
+
+    /// As [`refuses`], of one that rests in `mode`.
+    fn refuses_in(modes: &OwedModes, instance: Uuid, mode: &str, refused: &str) -> Option<String> {
         let shown = Shown {
             instance,
-            mode: Some("acceptEdits"),
+            mode: Some(mode),
             next: None,
             refused: Some(refused),
             turn: None,
@@ -1632,8 +1723,9 @@ mod tests {
             same: &|one, other| one == other,
             within: &within,
             outlasts: &|mode| !within("acceptEdits", mode),
-            goes_on_without: &|asked| within("acceptEdits", asked),
-            stays_within: &|most| within("acceptEdits", most),
+            starts_in_more: &|mode| !within("acceptEdits", mode),
+            goes_on_without: &|asked| within(mode, asked),
+            stays_within: &|most| within(mode, most),
         };
         modes.shows(CHAT, &shown, true).0
     }
@@ -1644,6 +1736,44 @@ mod tests {
         let process = state.owed.get_mut(CHAT).unwrap().process.as_mut().unwrap();
         process.tried = Instant::now().checked_sub(ago);
         process.asked = process.asked.and(process.tried);
+    }
+
+    /// Its launch names no mode, so nobody can say that it allows less than
+    /// `acceptEdits`, nor that it allows more.
+    #[test]
+    fn a_mode_nobody_chose_is_kept_only_where_the_launch_is_known_to_allow_more() {
+        let modes = Arc::new(OwedModes::default());
+        let process = Uuid::new_v4();
+        let goes_to = |mode: &str| {
+            let shown = Shown {
+                instance: process,
+                mode: Some(mode),
+                next: None,
+                refused: None,
+                turn: None,
+                joins_turn: false,
+                same: &|one, other| one == other,
+                within: &within,
+                outlasts: &|_| true,
+                starts_in_more: &|mode| within(mode, "manual"),
+                goes_on_without: &|asked| within(mode, asked),
+                stays_within: &|most| within(mode, most),
+            };
+            modes.shows(CHAT, &shown, true);
+            modes.kept(CHAT)
+        };
+        hold(&modes).went_to("plan", process);
+        assert_eq!(goes_to("plan").as_deref(), Some("plan"));
+        assert_eq!(goes_to("manual").as_deref(), Some("manual"));
+        assert_eq!(goes_to("acceptEdits"), None);
+
+        hold(&modes).has("plan", process, true, None);
+        assert_eq!(goes_to("acceptEdits").as_deref(), Some("acceptEdits"));
+
+        // Nor is one the person chose there since.
+        hold(&modes).went_to("plan", process);
+        hold(&modes).choose_wider("acceptEdits", process);
+        assert_eq!(goes_to("acceptEdits").as_deref(), Some("acceptEdits"));
     }
 
     #[test]
@@ -1909,6 +2039,7 @@ mod tests {
                 same: &|one, other| one == other,
                 within: &within,
                 outlasts: &|_| true,
+                starts_in_more: &|_| true,
                 goes_on_without: &|_| false,
                 stays_within: &|_| false,
             };
@@ -2330,6 +2461,45 @@ mod tests {
         assert!(!chose("bypass"));
     }
 
+    /// The last daemon can have ended before it heard of that. What it saved is
+    /// still given to a process that has more, that refused it, that was told it
+    /// here or that this daemon opens, and so is one that no process had yet.
+    #[test]
+    fn a_saved_mode_gives_way_to_a_narrower_one_the_process_has() {
+        let home = tempfile::tempdir().unwrap();
+        let mut registry = Registry::at(&home.path().join("registry.sqlite3")).unwrap();
+        let modes = Arc::new(OwedModes::default());
+        let process = Uuid::new_v4();
+        let mut saved = |mode: &str| {
+            modes.note(CHAT, Some(mode));
+            modes.save(&mut registry).unwrap();
+            modes.start_again(&registry);
+        };
+        saved("manual");
+        assert_eq!(begins(&modes, process, "plan"), None);
+        assert_eq!(modes.get(CHAT), None, "it goes on in that");
+        assert_eq!(modes.kept(CHAT).as_deref(), Some("plan"));
+        assert_eq!(begins(&modes, process, "manual"), None);
+        assert_eq!(modes.kept(CHAT).as_deref(), Some("manual"));
+
+        let stays = |mode: &str, owed: Option<String>| {
+            assert_eq!(owed.as_deref(), Some(mode));
+            assert_eq!(modes.kept(CHAT).as_deref(), Some(mode));
+        };
+        saved("manual");
+        stays("manual", begins(&modes, process, "acceptEdits"));
+        saved("manual");
+        stays("manual", refuses_in(&modes, process, "plan", "manual"));
+        saved("manual");
+        asks(&modes, process);
+        stays("manual", begins(&modes, process, "plan"));
+        saved("manual");
+        modes.opens(CHAT);
+        stays("manual", begins(&modes, process, "plan"));
+        saved("bypass");
+        stays("bypass", begins(&modes, process, "plan"));
+    }
+
     /// Also for the next daemon, which doesn't know that they chose it.
     #[test]
     fn choosing_the_mode_a_conversation_started_in_holds_it_to_that() {
@@ -2532,5 +2702,35 @@ mod tests {
         assert_eq!(modes.kept(CHAT).as_deref(), Some("manual"));
         assert_eq!(begins(&modes, process, "manual"), None);
         assert_eq!(modes.kept(CHAT).as_deref(), Some("manual"));
+    }
+
+    /// However long the process has had the mode that is kept, it can take up
+    /// one choice after the other. What it shows once the last one had its time
+    /// is new.
+    #[test]
+    fn a_wider_choice_does_not_count_while_a_later_one_is_on_its_way() {
+        let modes = Arc::new(OwedModes::default());
+        let choose_both = || {
+            let process = Uuid::new_v4();
+            modes.note(CHAT, Some("plan"));
+            assert_eq!(begins(&modes, process, "plan"), None);
+            hold(&modes).choose_wider("acceptEdits", process);
+            hold(&modes).choose_wider("manual", process);
+            process
+        };
+        let process = choose_both();
+        assert!(begins(&modes, process, "acceptEdits").is_some());
+        assert_eq!(modes.kept(CHAT).as_deref(), Some("plan"));
+        assert_eq!(begins(&modes, process, "manual"), None);
+        assert_eq!(modes.kept(CHAT).as_deref(), Some("manual"));
+
+        let process = choose_both();
+        {
+            let mut state = modes.state();
+            let chosen = state.owed.get_mut(CHAT).unwrap().process.as_mut().unwrap();
+            chosen.wider_since = Instant::now().checked_sub(WIDER_ARRIVES);
+        }
+        assert_eq!(begins(&modes, process, "acceptEdits"), None);
+        assert_eq!(modes.kept(CHAT), None, "it is launched in that");
     }
 }

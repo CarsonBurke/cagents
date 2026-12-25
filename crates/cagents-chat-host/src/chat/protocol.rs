@@ -32,6 +32,7 @@ pub use recorded_mode::{RecordedMode, recorded_mode};
 #[derive(Default)]
 pub struct HostedTranscriptSessions {
     pub claude: HashSet<String>,
+    pub codex: HashSet<String>,
     pub antigravity: HashSet<uuid::Uuid>,
     antigravity_scope_unknown: bool,
     antigravity_legacy_scopes: HashSet<String>,
@@ -41,6 +42,7 @@ impl HostedTranscriptSessions {
     pub fn include(&mut self, provider: crate::agent::Provider, id: Option<&str>) {
         match provider {
             crate::agent::Provider::Claude => self.claude.extend(id.map(str::to_owned)),
+            crate::agent::Provider::Codex => self.codex.extend(id.map(str::to_owned)),
             crate::agent::Provider::Antigravity => self.include_antigravity(id, None, None),
             _ => {}
         }
@@ -1069,7 +1071,11 @@ pub enum StoppedContinuity {
     None,
     Claude(claude::ResumeSettings),
     Antigravity(acp::antigravity::StartupPermissionPolicy),
-    Codex(codex::ThreadPolicy),
+    Codex {
+        policy: Option<codex::ThreadPolicy>,
+        /// The objective of a Codex goal that was neither done nor cleared.
+        unfinished_goal: Option<String>,
+    },
 }
 
 impl StoppedContinuity {
@@ -1086,10 +1092,18 @@ impl StoppedContinuity {
             _ => None,
         }
     }
-
     pub fn codex_policy(&self) -> Option<codex::ThreadPolicy> {
         match self {
-            Self::Codex(policy) => Some(policy.clone()),
+            Self::Codex { policy, .. } => policy.clone(),
+            _ => None,
+        }
+    }
+
+    pub fn unfinished_goal(&self) -> Option<String> {
+        match self {
+            Self::Codex {
+                unfinished_goal, ..
+            } => unfinished_goal.clone(),
             _ => None,
         }
     }
@@ -1141,6 +1155,12 @@ pub trait Adapter: Send {
         StoppedContinuity::None
     }
 
+    /// The conversation came from another account with `goal` unfinished,
+    /// which the provider keeps for each account apart.
+    fn goal_stayed_behind(&mut self, _goal: String) -> Step {
+        Step::default()
+    }
+
     /// Whether the mode the provider last reported is the one the person last
     /// chose. False while a choice waits or is unanswered: a provider that
     /// stops then must not be started again in the mode it had before.
@@ -1159,7 +1179,6 @@ pub trait Adapter: Send {
     fn may_begin_by_itself(&self) -> bool {
         false
     }
-
     /// Maintain the saved receipt for a turn whose outcome the provider
     /// could not confirm. An idle unknown outcome supplies its finish time.
     fn maintain_turn_outcome(&mut self, _unknown: Option<super::UnknownTurnOutcome>) {}
@@ -1300,6 +1319,12 @@ pub trait Adapter: Send {
         None
     }
     fn command(&mut self, command: Command) -> Result<Step, String>;
+    /// Stops the one task [`super::Snapshot::left_running`] lists as `item`,
+    /// and nothing else that runs. The step's acknowledgement is
+    /// [`PromptAcknowledgement::Pending`] until the provider says how it went.
+    fn stop_task(&mut self, _item: &str) -> Result<Step, String> {
+        Err("This agent can't stop one command".into())
+    }
     /// An earlier page nobody asked for, to fill a window that has room for
     /// it. `None` if it would take reading far more than a page, which waits
     /// until someone pages back.
@@ -1530,6 +1555,11 @@ pub trait Adapter: Send {
     }
     /// Releases an unprepared successor reservation while retaining its input.
     fn defer_queued_turn(&mut self) {}
+    /// The runtime verified that the conversation's sign-in failure recovered
+    /// while the conversation is idle. An adapter that held its queue for that
+    /// sign-in failure may release it here and reserve the queued turn for
+    /// [`Self::prepare_queued_turn`].
+    fn login_recovered(&mut self) {}
     /// A local send step with one `session/prompt` write. The events start
     /// with the new queue listing, followed by the transcript items and
     /// turn-start state. The actor commits them before releasing the writes.

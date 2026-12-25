@@ -16,19 +16,22 @@ mod request_plan;
 mod request_view;
 mod runtime_view;
 mod schedule;
+mod task_stops;
 mod transcript_memo;
 mod turn_view;
 use composer_view::{SessionControls, send_changes_control};
 use model_picker::*;
 pub(super) use model_picker::{
-    MODEL_LIST, advertised_default, default_display_parts, effort_label, model_choice_label,
+    MODEL_LIST, advertised_default, default_display_parts, model_choice_label,
 };
+pub(in crate::app) use model_picker::{ModelCatalogs, effort_label, resolve_model_label};
 use request_plan::*;
 pub(super) use request_view::{RequestCard, RequestSurface, highlighted_answer};
 pub(super) use schedule::{ScheduleStop, stop_prompt};
 pub(in crate::app) use schedule::{
     changes_at as schedule_changes_at, row_headline as schedule_row_headline,
 };
+pub(super) use task_stops::TaskStops;
 pub(super) use transcript_memo::{DirtyTranscript, TranscriptMemo};
 
 #[derive(Clone, Copy)]
@@ -4027,6 +4030,9 @@ impl Cagents {
                     }]
                 };
                 runtime.show_agents_beside(self.inspector_lists_agents(card));
+                runtime
+                    .model_catalogs
+                    .replace(self.account_ui.model_catalogs());
                 runtime.limit_ways.replace(self.limit_ways(runtime));
                 runtime
                     .continuing

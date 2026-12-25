@@ -59,6 +59,26 @@ impl Operation for WorkspaceSequence {
     }
 }
 
+/// Asks what an in-progress daemon shutdown is currently waiting on, if
+/// anything. Answered without taking the host lock so `daemon stop` and
+/// `daemon status` can report stalls while the daemon drains.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DaemonShutdownWaiting;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DaemonShutdownWaitingReply {
+    pub waiting: Option<String>,
+}
+
+impl Operation for DaemonShutdownWaiting {
+    const CAPABILITY: Capability = Capability::DaemonShutdownWaiting;
+    type Reply = DaemonShutdownWaitingReply;
+
+    fn asked(&self) -> Asked {
+        Asked::Here
+    }
+}
+
 /// Refreshes the selected device's stale usage for one registered account.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RoutingUsage {
@@ -391,6 +411,18 @@ impl Operation for crate::work::PlanClearing {
     }
 }
 
+/// Checks whether the card's worktree is currently blocked from removal by
+/// hosted work or a running process, attributed to the requesting caller with
+/// the same rules as `work::Request::Remove`.
+impl Operation for crate::work::RemovalBlocker {
+    const CAPABILITY: Capability = Capability::WorktreeRemovalBlocker;
+    type Reply = Option<String>;
+
+    fn asked(&self) -> Asked {
+        Asked::Again
+    }
+}
+
 /// Makes a removed worktree again from the snapshot its removal kept.
 impl Operation for crate::work::Restore {
     const CAPABILITY: Capability = Capability::WorktreeRestore;
@@ -618,13 +650,17 @@ mod automation_reply_json {
     }
 }
 
-/// [`automation_reply_json`] for a request, with the ID to create an
-/// automation under, which the positional layout has no place for.
+/// [`automation_reply_json`] for a request, carrying fields the positional
+/// layout has no place for: the ID to create an automation under, and the
+/// command revision the person was shown.
 mod automation_request_json {
-    use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
+    use serde::{Deserialize, Deserializer, Serialize, Serializer, de, ser};
+    use serde_json::Value;
     use uuid::Uuid;
 
     use crate::automations::{Definition, Request};
+
+    const SHOWN_COMMAND: &str = "shown_command";
 
     #[derive(Serialize)]
     enum WithId<'a> {
@@ -642,23 +678,36 @@ mod automation_request_json {
         },
     }
 
+    /// The fields of the request in `json`, which names its kind outside them.
+    fn fields(json: &mut Value) -> Option<&mut serde_json::Map<String, Value>> {
+        json.as_object_mut()?.values_mut().next()?.as_object_mut()
+    }
+
     pub(super) fn serialize<S: Serializer>(
         request: &Request,
         serializer: S,
     ) -> Result<S::Ok, S::Error> {
-        match request {
-            Request::Create {
-                id: Some(id),
-                definition,
-            } => super::automation_reply_json::serialize(
+        if let Request::Create {
+            id: Some(id),
+            definition,
+        } = request
+        {
+            return super::automation_reply_json::serialize(
                 &WithId::Create {
                     id: *id,
                     definition,
                 },
                 serializer,
-            ),
-            _ => super::automation_reply_json::serialize(request, serializer),
+            );
         }
+        let Some(shown) = request.shown_command() else {
+            return super::automation_reply_json::serialize(request, serializer);
+        };
+        let mut json = serde_json::to_value(request).map_err(ser::Error::custom)?;
+        if let Some(fields) = fields(&mut json) {
+            fields.insert(SHOWN_COMMAND.into(), shown.into());
+        }
+        json.to_string().serialize(serializer)
     }
 
     pub(super) fn deserialize<'de, D: Deserializer<'de>>(
@@ -670,6 +719,12 @@ mod automation_request_json {
             let IdOf::Create { id: sent } =
                 serde_json::from_str(&json).map_err(de::Error::custom)?;
             *id = sent;
+        }
+        if let Some(shown) = request.shown_command_mut() {
+            let mut json: Value = serde_json::from_str(&json).map_err(de::Error::custom)?;
+            *shown = fields(&mut json)
+                .and_then(|fields| fields.get(SHOWN_COMMAND))
+                .and_then(Value::as_u64);
         }
         Ok(request)
     }
@@ -870,6 +925,30 @@ impl Operation for ChatStop {
     type Reply = ChatStopReply;
 }
 
+/// Stops one task an agent left running in a conversation the client has
+/// attached, and nothing else that runs there: neither a turn nor another
+/// task. A daemon without this capability is never asked, and its chats show
+/// no control for it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatTaskStop {
+    pub chat: TerminalId,
+    /// The [`Task::item`](crate::agent::background::Task::item) of the task.
+    /// None only asks whether this conversation's agent can stop one.
+    pub item: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ChatTaskStopReply {
+    /// Whether one task can be stopped here.
+    Able(bool),
+    Stop(crate::chat::TaskStop),
+}
+
+impl Operation for ChatTaskStop {
+    const CAPABILITY: Capability = Capability::ChatTaskStop;
+    type Reply = ChatTaskStopReply;
+}
+
 /// Lists the agents a conversation started through cagents: those whose
 /// origin is its lineage, open or closed, newest first. The person's window
 /// may read any conversation's; an agent session only its own lineage's.
@@ -1033,6 +1112,12 @@ pub struct AgentStanding {
     pub session: TerminalId,
     /// A [`Standing::name`](crate::agent::standing::Standing::name).
     pub standing: String,
+    /// What it asked to save or schedule that waits for the person, in a line
+    /// such as `Save the command “Release notes”`. Its provider knows nothing
+    /// of it, so it is among no pending requests, and it is decided only in
+    /// the window.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub saved_request: Option<String>,
 }
 
 impl Operation for AgentStandings {
@@ -1782,6 +1867,36 @@ impl Operation for ChatPendingRequests {
     }
 }
 
+/// Reads when each currently pending request was first observed, by chat and
+/// request ID.
+///
+/// Admitted as the session listing it complements.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatRequestTimes {
+    pub authority: crate::agent_execution::Authority,
+}
+
+/// One entry per pending request with a known observation time. As JSON, so an
+/// entry can gain fields.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatRequestTimesReply(#[serde(with = "automation_reply_json")] pub Vec<ChatRequestTime>);
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatRequestTime {
+    pub chat_id: TerminalId,
+    pub request_id: String,
+    pub asked_at_ms: u64,
+}
+
+impl Operation for ChatRequestTimes {
+    const CAPABILITY: Capability = Capability::ChatRequestTimes;
+    type Reply = ChatRequestTimesReply;
+
+    fn asked(&self) -> Asked {
+        Asked::Again
+    }
+}
+
 /// A phone's session listing with answer tokens from the same read.
 #[derive(Serialize, Deserialize)]
 pub struct MobileSessions;
@@ -1935,6 +2050,7 @@ impl PendingRequestLine {
                     declines: quick.declines,
                 })
                 .collect(),
+            asked_at_ms: None,
         };
         (TerminalId::from_uuid(self.chat_id), summary)
     }
@@ -2172,7 +2288,7 @@ impl NamedEnvelope {
             request_id,
             proof,
             name: capability.name().to_owned(),
-            payload: postcard::to_stdvec(&payload)?,
+            payload: postcard::to_allocvec(&payload)?,
         })
     }
 
@@ -2820,6 +2936,18 @@ mod tests {
                     agent: crate::model::AgentId::from_uuid(uuid::Uuid::from_u128(3)),
                 }),
             }),
+        );
+    }
+
+    #[test]
+    fn chat_task_stop_frames_match_the_recording() {
+        exchange_matches_its_recording(
+            330,
+            &ChatTaskStop {
+                chat: TerminalId::from_uuid(uuid::Uuid::from_u128(1)),
+                item: Some("call".into()),
+            },
+            &ChatTaskStopReply::Stop(crate::chat::TaskStop::Refused("no".into())),
         );
     }
 
@@ -3691,6 +3819,7 @@ mod tests {
             paused_because: None,
             visibility: Visibility::Headfull,
             event: None,
+            command: None,
             builtin: None,
         }]);
         let request = NamedEnvelope::new(298, 41, proof.clone(), feature, request).unwrap();
@@ -3713,6 +3842,41 @@ mod tests {
             let mut bytes = Vec::new();
             write_frame(&mut bytes, &envelope.wire()).unwrap();
             assert_eq!(hex(&bytes), fixture[name].as_str().unwrap(), "{name}");
+        }
+    }
+
+    /// The command revision a person was shown travels with what they agreed
+    /// to, and only there.
+    #[test]
+    fn a_shown_command_travels_in_the_json_request_alone() {
+        use crate::automations::Request;
+        let run = |shown_command| Request::RunNow {
+            id: uuid::Uuid::from_u128(1),
+            execution_revision: 2,
+            request: uuid::Uuid::from_u128(3),
+            confirmed: true,
+            shown_command,
+        };
+        let enable = |shown_command| Request::SetEnabled {
+            id: uuid::Uuid::from_u128(1),
+            revision: 2,
+            enabled: true,
+            confirmed: true,
+            shown_command,
+        };
+        for (shown, plain) in [(run(Some(7)), run(None)), (enable(Some(7)), enable(None))] {
+            for operation in [&shown, &plain] {
+                let bytes = postcard::to_allocvec(&AutomationJson {
+                    authority: crate::agent_execution::Authority::default(),
+                    operation: operation.clone(),
+                })
+                .unwrap();
+                let read: AutomationJson = postcard::from_bytes(&bytes).unwrap();
+                assert_eq!(read.operation, *operation);
+            }
+            let bytes = postcard::to_allocvec(&shown).unwrap();
+            assert_eq!(bytes, postcard::to_allocvec(&plain).unwrap());
+            assert_eq!(postcard::from_bytes::<Request>(&bytes).unwrap(), plain);
         }
     }
 
@@ -3756,7 +3920,6 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn automation_json_frames_match_the_recording() {
         use crate::automations::{
@@ -4336,7 +4499,7 @@ mod tests {
             serde_json::to_value(&outcome).unwrap(),
             serde_json::json!({"Failed": "Claude Code could not read usage just now"})
         );
-        let sent = postcard::to_stdvec(&AccountCheckReply(AccountChecked::new(outcome.clone())));
+        let sent = postcard::to_allocvec(&AccountCheckReply(AccountChecked::new(outcome.clone())));
         let AccountCheckReply(read) = postcard::from_bytes(&sent.unwrap()).unwrap();
         assert_eq!(read.into_outcome(), outcome);
     }
@@ -4622,7 +4785,7 @@ mod tests {
             (crate::device_trust::RelayReach::Hooked, 3u8),
         ] {
             let reply = RelayReply::Replied { reach, waits: true };
-            let encoded = postcard::to_stdvec(&reply).unwrap();
+            let encoded = postcard::to_allocvec(&reply).unwrap();
             assert_eq!(encoded, vec![3, wire_index, 1]);
             assert_eq!(postcard::from_bytes::<RelayReply>(&encoded).unwrap(), reply);
         }
@@ -5096,10 +5259,60 @@ mod tests {
         let reply = AgentStandingsReply(vec![AgentStanding {
             session: TerminalId::from_uuid(uuid::Uuid::from_u128(1)),
             standing: Standing::Failed(Failure::CutOff).name().into(),
+            saved_request: None,
         }]);
         let response = NamedEnvelope::new(319, 47, proof, feature, &reply).unwrap();
         assert_eq!(
             response.decode_payload::<AgentStandingsReply>().unwrap(),
+            reply
+        );
+        check_recorded_frames(feature, &framed, &response);
+    }
+
+    /// A client reads what an agent asked to save, and an older one the rest.
+    #[test]
+    fn an_agent_standing_names_the_saved_request_it_waits_on() {
+        #[derive(Deserialize)]
+        struct Older {
+            standing: String,
+        }
+        let waits = AgentStanding {
+            session: TerminalId::from_uuid(uuid::Uuid::from_u128(1)),
+            standing: "approval".into(),
+            saved_request: Some("Save the command “Release notes”".into()),
+        };
+        let sent = serde_json::to_string(&waits).unwrap();
+        assert_eq!(serde_json::from_str::<AgentStanding>(&sent).unwrap(), waits);
+        let older: Older = serde_json::from_str(&sent).unwrap();
+        assert_eq!(older.standing, "approval");
+    }
+
+    #[test]
+    fn chat_request_times_frames_match_the_recording() {
+        let proof = HostSessionProof {
+            host_session_id: "session".into(),
+            boot_id: "boot".into(),
+            host_incarnation: "incarnation".into(),
+        };
+        let feature = ChatRequestTimes::CAPABILITY;
+        let request = ChatRequestTimes {
+            authority: crate::agent_execution::Authority::session(
+                "00000000-0000-0000-0000-000000000000".into(),
+            ),
+        };
+        let framed = NamedEnvelope::new(332, 47, proof.clone(), feature, &request).unwrap();
+        assert_eq!(
+            framed.decode_payload::<ChatRequestTimes>().unwrap(),
+            request
+        );
+        let reply = ChatRequestTimesReply(vec![ChatRequestTime {
+            chat_id: TerminalId::from_uuid(uuid::Uuid::from_u128(1)),
+            request_id: "r0123456789abcdef0123456789abcdef".into(),
+            asked_at_ms: 1_700_000_000_000,
+        }]);
+        let response = NamedEnvelope::new(332, 47, proof, feature, &reply).unwrap();
+        assert_eq!(
+            response.decode_payload::<ChatRequestTimesReply>().unwrap(),
             reply
         );
         check_recorded_frames(feature, &framed, &response);
@@ -6186,6 +6399,7 @@ mod tests {
                     answers: Vec::new(),
                     declines: false,
                 }],
+                asked_at_ms: None,
             }),
             background: None,
             standing: None,
@@ -6921,6 +7135,16 @@ mod tests {
             note: Some("moved".into()),
         };
         exchange_matches_its_recording(329, &request, &reply);
+    }
+
+    #[test]
+    fn worktree_removal_blocker_frames_match_the_recording() {
+        let request = crate::work::RemovalBlocker {
+            scope: crate::work::Scope::Project("/project".into()),
+            item: "/project/.worktrees/feature".into(),
+        };
+        let reply = Some(String::from("blocked"));
+        exchange_matches_its_recording(332, &request, &reply);
     }
 
     #[test]

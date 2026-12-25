@@ -111,10 +111,13 @@ impl Cagents {
                     // A terminal still starting may yet run its agent,
                     // and then switches to chat as that agent.
                     if self.pending_terminal_spawn(card) {
-                        self.status = Some(TransientNotice::warning(
-                            Raised::Asked,
-                            "This terminal is still starting. Switch once it has started or stopped.",
-                        ));
+                        self.report_wait(
+                            Wait::TerminalStart(card),
+                            TransientNotice::warning(
+                                Raised::Asked,
+                                "This terminal is still starting. Switch once it has started or stopped.",
+                            ),
+                        );
                         return Task::none();
                     }
                     let terminal = terminal.id;
@@ -506,6 +509,7 @@ impl Cagents {
                         Task::none()
                     },
                     self.list_chat_models(target.card),
+                    self.ask_stops_left_running(target),
                     self.resume_current_find(target, true),
                     // A command waiting for the turn a message
                     // starts goes once the conversation shows it.

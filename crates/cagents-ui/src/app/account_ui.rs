@@ -211,6 +211,11 @@ pub(super) struct State {
     /// provider can be offered different models and defaults, so `catalogs`
     /// only stands in for an account without a list here.
     account_catalogs: AccountCatalogs,
+    /// Bumped whenever `catalogs` or `account_catalogs` changes so shared
+    /// snapshots for chat views refresh only on catalog changes.
+    catalog_version: u64,
+    /// Cached cross-provider model lists keyed by [`Self::catalog_version`].
+    shared_catalogs: std::cell::RefCell<(u64, Arc<crate::app::chat_ui::ModelCatalogs>)>,
     /// Accounts whose list is being read again for a draft.
     pub(super) models_reading: BTreeSet<AccountId>,
     /// When the last read of an account's models failed, until one works.
@@ -536,6 +541,8 @@ impl State {
             login_changes_unconfirmed: BTreeSet::new(),
             catalogs: BTreeMap::new(),
             account_catalogs: BTreeMap::new(),
+            catalog_version: 1,
+            shared_catalogs: std::cell::RefCell::new((0, Arc::default())),
             models_reading: BTreeSet::new(),
             models_failed: BTreeMap::new(),
             catalogs_unsaved: BTreeSet::new(),
@@ -1406,8 +1413,9 @@ impl State {
     }
 
     /// What any account of `provider` calls `model`, or its identifier.
-    pub(super) fn model_label<'a>(&'a self, provider: Provider, model: &'a str) -> &'a str {
-        self.catalogs
+    pub(super) fn model_label<'a>(&'a self, provider: Provider, model: &'a str) -> Cow<'a, str> {
+        let catalogs = self
+            .catalogs
             .get(&provider)
             .into_iter()
             .chain(
@@ -1416,9 +1424,35 @@ impl State {
                     .into_iter()
                     .flat_map(|catalogs| catalogs.values()),
             )
-            .flat_map(|catalog| &catalog.models)
-            .find(|listed| listed.id == model)
-            .map_or(model, |listed| &listed.label)
+            .map(|catalog| catalog.models.as_slice());
+        crate::app::chat_ui::resolve_model_label(provider, model, catalogs)
+    }
+
+    /// Cached cross-provider model lists for chat transcripts and agent rows.
+    pub(super) fn model_catalogs(&self) -> Arc<crate::app::chat_ui::ModelCatalogs> {
+        let mut cached = self.shared_catalogs.borrow_mut();
+        if cached.0 == self.catalog_version {
+            return Arc::clone(&cached.1);
+        }
+        let mut by_provider: BTreeMap<Provider, Vec<crate::chat::Model>> = BTreeMap::new();
+        for (&provider, catalog) in &self.catalogs {
+            by_provider
+                .entry(provider)
+                .or_default()
+                .extend(catalog.models.iter().cloned());
+        }
+        for (&provider, accounts) in &self.account_catalogs {
+            let entry = by_provider.entry(provider).or_default();
+            for catalog in accounts.values() {
+                entry.extend(catalog.models.iter().cloned());
+            }
+        }
+        let built = Arc::new(crate::app::chat_ui::ModelCatalogs::new(
+            self.catalog_version,
+            by_provider,
+        ));
+        *cached = (self.catalog_version, Arc::clone(&built));
+        built
     }
 
     fn usage_available_for_routing(&self, candidate: &AccountState, now: Millis) -> bool {
@@ -1686,7 +1720,12 @@ impl State {
             &catalog,
             now,
         );
-        CatalogObservation::record(&mut self.catalogs, provider, catalog, now) || learned
+        let changed =
+            CatalogObservation::record(&mut self.catalogs, provider, catalog, now) || learned;
+        if changed {
+            self.catalog_version = self.catalog_version.saturating_add(1);
+        }
+        changed
     }
 
     /// Takes the list a probe of `account` read, for that account and as its
@@ -1706,7 +1745,11 @@ impl State {
             catalog.clone(),
             now,
         );
-        self.take_catalog(provider, catalog, now) || listed
+        let took = self.take_catalog(provider, catalog, now);
+        if listed && !took {
+            self.catalog_version = self.catalog_version.saturating_add(1);
+        }
+        took || listed
     }
 
     /// Why Omp's usage record could not be read, when it could not.

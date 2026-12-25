@@ -329,6 +329,8 @@ enum ActorCommand {
         written: Option<crossbeam_channel::Sender<()>>,
     },
     IdleCompact(Option<uuid::Uuid>),
+    /// See [`super::protocol::Adapter::goal_stayed_behind`].
+    GoalStayedBehind(String),
     CheckUpdateReadiness(crossbeam_channel::Sender<UpdateReadiness>),
     /// See [`super::protocol::Adapter::mode_wait`].
     ModeWait(crossbeam_channel::Sender<Option<String>>),
@@ -355,6 +357,9 @@ enum ActorCommand {
     InterruptTurn {
         generation: u64,
     },
+    /// Stops one task left running, by its `item`; see
+    /// [`super::protocol::Adapter::stop_task`].
+    StopTask(String),
 }
 
 impl ActorCommand {
@@ -1391,6 +1396,9 @@ struct Actor {
     /// The interactive callers waiting for the provider's exact reply to
     /// their prompt, by its request, oldest first.
     prompt_replies: VecDeque<(String, CommandReply)>,
+    /// Those waiting to hear whether one task stopped, by the request, each
+    /// until it has waited [`COMMAND_ACKNOWLEDGEMENT`].
+    task_stops: Vec<(String, Instant, CommandReply)>,
     /// The courier waiting to hear whether the provider took its steer.
     courier_reply: Option<CommandReply>,
     /// The provider's output ended and every frame of it was read, so it
@@ -1765,7 +1773,8 @@ fn accepts_prompt(state: &Snapshot) -> bool {
 /// The person's `command` as it goes now. A message written for an idle
 /// conversation asks for a turn of its own. When another turn began before it
 /// arrived, by itself or for another window, it waits for the next one. A
-/// slash command may only mean something between turns, so it is refused.
+/// command the conversation has may only mean something between turns, so it
+/// is refused. Other words that begin with `/`, such as a path, are a message.
 /// While `stopping`, as [`Adapter::stop_unconfirmed`] says, a message for the
 /// turn being stopped waits too.
 fn meets_turn(state: &Snapshot, stopping: bool, command: Command) -> Command {
@@ -1777,7 +1786,8 @@ fn meets_turn(state: &Snapshot, stopping: bool, command: Command) -> Command {
         } if state.capabilities.queue
             && match mode {
                 super::PromptMode::Send => {
-                    (state.busy || stopping) && !text.trim_start().starts_with('/')
+                    (state.busy || stopping)
+                        && crate::chat::compose::slash_invocation(&text, state).is_none()
                 }
                 super::PromptMode::Steer => stopping,
                 super::PromptMode::Queue => false,
