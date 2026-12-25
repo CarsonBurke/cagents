@@ -145,13 +145,13 @@ pub(super) fn typing_lost_notice(card: CardId, pane: &str) -> TransientNotice {
     .with_key(key(card, TerminalTopic::Typing))
 }
 
-/// A paste right after [`typing_lost_notice`]'s loss wasn't sent. It takes
+/// A paste or dropped file right after [`typing_lost_notice`]'s loss wasn't sent. It takes
 /// that notice's place, as it asks for the same check and more.
 pub(super) fn paste_held_notice(card: CardId, pane: &str) -> TransientNotice {
     TransientNotice::warning(
         Raised::Asked,
         format!(
-            "The connection to {pane} dropped, so your paste wasn't sent, and some of what you typed may not have arrived. Stop typing for a second, check its command line, then paste again."
+            "The connection to {pane} dropped, so your paste or dropped file wasn't sent, and some of what you typed may not have arrived. Stop typing for a second, check its command line, then try again."
         ),
     )
     .with_key(key(card, TerminalTopic::Typing))
@@ -631,7 +631,10 @@ mod tests {
         app.notices.record(paste_held_notice(card, PANE));
         let held = shown(&app);
         assert_eq!(held.len(), 1, "{held:?}");
-        assert!(held[0].contains("your paste wasn't sent"), "{held:?}");
+        assert!(
+            held[0].contains("your paste or dropped file wasn't sent"),
+            "{held:?}"
+        );
         assert!(held[0].contains("Stop typing for a second"), "{held:?}");
     }
 
