@@ -54,7 +54,7 @@ EDITOR_MEMBERS = (
 INSTALL_TIMEOUT_SECONDS = 60
 
 COORDINATOR = r'''
-import fcntl, hashlib, json, os, pathlib, subprocess, sys
+import fcntl, hashlib, json, os, pathlib, signal, subprocess, sys, time
 args = sys.argv[1:]
 log = pathlib.Path(os.environ['FIXTURE_CALLS'])
 def record(event, **fields):
@@ -104,6 +104,11 @@ elif args[0] == 'coordinate-install':
     child_args = args[args.index('--') + 1:]
     environment = dict(os.environ, CAGENTS_UI_UPDATE_GUARD_FD='fixture-only')
     result = subprocess.run(['/bin/sh', installer, *child_args], env=environment)
+    if os.environ.get('FIXTURE_CANCELLED_AS_IT_FINISHES'):
+        # The installer passes the signal on, too late to stop this.
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        os.kill(os.getppid(), signal.SIGTERM)
+        time.sleep(0.2)
     if result.returncode == 0 and os.environ.get('FIXTURE_SELECT_BEFORE_RETIRING_STAGE'):
         assert '--stage-for-upgrade' in child_args
         prefix = pathlib.Path(child_args[child_args.index('--prefix') + 1])
@@ -125,7 +130,7 @@ elif args[0] == 'verify-install-guard':
         sys.exit(1)
 elif args[:2] == ['record-deferred-install', '--stage-only']:
     assert len(args) == 6 and args[2] == '--prefix' and args[4] == '--version-root'
-    assert os.environ['CAGENTS_UI_UPDATE_GUARD_FD'] == 'fixture-only'
+    assert inherited_fence_is_valid()
     version_root = pathlib.Path(args[5])
     assert version_root.parent == pathlib.Path(args[3]) / 'versions'
     assert (version_root / 'bin/cagents').is_file()
@@ -139,7 +144,7 @@ elif args[:1] == ['ui']:
     record('open-ui', executable=str(pathlib.Path(sys.argv[0]).resolve()))
 elif args[0] == 'select-install':
     assert args[1::2] == ['--prefix', '--version-root', '--expect-current']
-    assert os.environ['CAGENTS_UI_UPDATE_GUARD_FD'] == 'fixture-only'
+    assert inherited_fence_is_valid()
     prefix, selected = pathlib.Path(args[2]), pathlib.Path(args[4])
     assert (prefix / 'current').readlink() == pathlib.Path(args[6])
     assert (selected / 'bin/cagents').is_file()
@@ -168,10 +173,12 @@ elif args == ['--version'] and os.environ.get('FIXTURE_UPDATE'):
     print('cagents ' + pathlib.Path(sys.argv[0]).resolve().parents[1].name)
 elif args == ['update', '--help'] and os.environ.get('FIXTURE_UPDATE'):
     print('Usage: cagents update')
-elif args == ['update']:
+elif args[0] == 'update':
     version_root = pathlib.Path(sys.argv[0]).resolve().parents[1]
+    assert args == ['update', version_root.name]
     current = version_root.parents[1] / 'current'
-    record('update', executable=str(version_root / 'bin/cagents'), current=str(current.readlink()))
+    record('update', executable=str(version_root / 'bin/cagents'), current=str(current.readlink()),
+           staged_beside=(version_root / '.cagents-local-candidate-v1').read_text().strip())
     if os.environ['FIXTURE_UPDATE'] == 'went-back':
         print("cagents: It didn't work here, so the old one is back.", file=sys.stderr)
         sys.exit(3)
@@ -412,6 +419,26 @@ class InstallerCoordinator(unittest.TestCase):
         for name in ("curl", "wget", "gh"):
             self.executable(self.tools / name, '#!/bin/sh\nexit 97\n')
         self.executable(self.tools / "cagentsd", '#!/bin/sh\nexit 96\n')
+        # The installer keeps every version while a program that may be ours hides which one it is.
+        # Some tests start such a program, and the suite's parts run side by side, so each test sees
+        # only those that it started itself.
+        find, awk = (shutil.which(name, path=os.defpath) for name in ("find", "awk"))
+        self.executable(self.tools / "find", f"""#!/bin/sh
+[ "$1" = /proc ] || exec {find} "$@"
+{find} "$@" | {awk} -F '\\t' '
+    $2 == "" {{
+        pid = $1
+        sub(".*/", "", pid)
+        while (pid + 0 > 1 && pid + 0 != {os.getpid()}) {{
+            status = "/proc/" pid "/status"
+            pid = 0
+            while ((getline line < status) > 0) if (split(line, field) == 2 && field[1] == "PPid:") pid = field[2]
+            close(status)
+        }}
+        if (pid + 0 != {os.getpid()}) next
+    }}
+    {{ print }}'
+""")
         # The real user manager must never see a fixture's boot unit.
         self.systemctl_calls = self.directory / "systemctl-calls"
         self.executable(
@@ -2618,7 +2645,8 @@ esac
                 self.calls.unlink()
                 self.assertEqual([e for e in events if e['event'] == 'update'],
                                  [dict(event='update', executable=str(candidate / 'bin/cagents'),
-                                       current='versions/9.9.8')], result.stdout + result.stderr)
+                                       current='versions/9.9.8', staged_beside='9.9.8')],
+                                 result.stdout + result.stderr)
                 self.assertEqual({e['stage_only'] for e in events if e['event'] == 'verify'}, {True},
                                  'no window closes before the update itself')
                 self.assertNotIn('daemon-start-fixture', [e['event'] for e in events])
@@ -2631,6 +2659,58 @@ esac
                     self.assertEqual((result.returncode, result.stdout), (3, f'Installing cagents {VERSION}\n'))
                     self.assertIn('so the old one is back', result.stderr)
                     self.assertEqual(os.readlink(self.prefix / 'current'), 'versions/9.9.8')
+
+    def running_older_version(self):
+        self.installed_cli(guarded=True, version='9.9.8')
+        Path(self.environment['FIXTURE_DAEMON_STATE']).write_text('original\n')
+        self.environment['FIXTURE_UPDATE'] = 'updated'
+
+    def test_a_running_version_takes_messages_while_an_installation_unpacks(self):
+        self.running_older_version()
+        with self.worker_with_launch_fence() as (held, while_unpacking):
+            result = self.install('--stage-for-upgrade', pass_fds=(held.fileno(),))
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual(while_unpacking(), {'free'})
+            self.assertEqual([(e['event'], e['versions']) for e in self.events() if e['event'] == 'verify'],
+                             [('verify', ['9.9.8'])])
+            with (self.directory / 'launch-fence').open() as other, self.assertRaises(BlockingIOError):
+                fcntl.flock(other, fcntl.LOCK_SH | fcntl.LOCK_NB)
+
+    def test_the_version_that_was_installed_by_its_own_command_is_left_alone(self):
+        self.running_older_version()
+        result = self.install()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        candidate = self.prefix / 'versions' / VERSION
+        (candidate / '.cagents-local-candidate-v1').unlink()
+        self.assertTrue((candidate / '.cagents-local-stage-archive-v1').exists())
+        self.calls.unlink()
+        again = self.install()
+        self.assertEqual((again.returncode, again.stderr),
+                         (1, f'cagents-install: cagents {VERSION} is already installed at {self.prefix}\n'))
+        self.assertFalse(self.calls.exists(), 'no window closes for it')
+
+    def test_an_installation_leaves_an_update_that_runs_alone(self):
+        self.running_older_version()
+        (self.prefix / '.update').mkdir(mode=0o700)
+        with (self.prefix / '.update/lock').open('w') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            result = self.install()
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn('cagents is already being updated', result.stderr)
+            self.assertNotIn('verify', [e['event'] for e in self.events()])
+            self.assertFalse((self.prefix / 'versions' / VERSION).exists())
+        result = self.install()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn('update', [e['event'] for e in self.events()])
+
+    def test_an_installation_that_is_cancelled_as_it_finishes_updates_nothing(self):
+        self.running_older_version()
+        self.environment['FIXTURE_CANCELLED_AS_IT_FINISHES'] = '1'
+        result = self.install()
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertTrue((self.prefix / 'versions' / VERSION / '.cagents-local-candidate-v1').exists())
+        self.assertNotIn('update', [e['event'] for e in self.events()])
+        self.assertEqual(os.readlink(self.prefix / 'current'), 'versions/9.9.8')
 
     def test_only_an_older_version_that_runs_is_updated_by_the_new_ones_command(self):
         running = Path(self.environment['FIXTURE_DAEMON_STATE'])

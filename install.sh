@@ -1362,15 +1362,17 @@ trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
 umask 077
 
-# An update's worker holds the launch fence while this script prepares the new
-# version, and cagents takes no message and starts no agent as long as it is
-# held. Checking and unpacking the archive changes nothing that is in use, so
-# the fence is free until the new version is put in place. The descriptor is
-# the worker's own open file: this lets go and takes hold for the worker too.
-# What an earlier update left of this version is only touched with it held.
+# An update holds the launch fence while this script puts the new version
+# beside the running one, and cagents takes no message and starts no agent as
+# long as it is held. Checking and unpacking the archive changes nothing that is
+# in use, so the fence is free until the new version is put in place. The
+# descriptor is the update's own open file: this lets go and takes hold for the
+# update too. What an earlier one left of this version is only touched with the
+# fence held.
 LAUNCH_FENCE_FREE=0
 free_launch_fence() {
-    [ -n "$PREPARE_CANDIDATE" ] && [ ! -e "$PREFIX/versions/$VERSION" ] \
+    [ -n "$PREPARE_CANDIDATE" ] || { [ "$STAGE_FOR_UPGRADE" -eq 1 ] && [ -L "$PREFIX/current" ]; } || return 0
+    [ -n "${CAGENTS_UI_UPDATE_GUARD_FD:-}" ] && [ ! -e "$PREFIX/versions/$VERSION" ] \
         && [ ! -L "$PREFIX/versions/$VERSION" ] || return 0
     # Without a flock that can take it back in time, it stays held.
     if flock -x -w 1 "$CAGENTS_UI_UPDATE_GUARD_FD" 2>/dev/null \
@@ -1923,6 +1925,21 @@ updates_running_version() {
     read_daemon_status "$PREFIX/current/bin/cagents"
     [ "$DAEMON_STATUS" = running ]
 }
+# The version in use is the one to install, and nothing is left to finish.
+is_installed() {
+    [ "$(readlink "$PREFIX/current" 2>/dev/null || :)" = "versions/$VERSION" ] || return 1
+    for unfinished in "$PREPARED_MARKER" "$RETAINED_MARKER" "$LOCAL_CANDIDATE_MARKER" "$LOCAL_FIRST_INSTALL_MARKER"; do
+        [ ! -e "$PREFIX/current/$unfinished" ] && [ ! -L "$PREFIX/current/$unfinished" ] || return 1
+    done
+    [ "$(installer_tool "$PREFIX/current/bin/cagents" --version 2>/dev/null)" = "cagents $VERSION" ]
+}
+# The application's updater holds this lock from its first step to its last.
+is_updating() {
+    [ -f "$PREFIX/.update/lock" ] && [ ! -L "$PREFIX/.update/lock" ] || return 1
+    update_lock=0
+    flock -n "$PREFIX/.update/lock" true || update_lock=$?
+    [ "$update_lock" -eq 1 ]
+}
 if [ -n "${CAGENTS_UI_UPDATE_GUARD_FD:-}" ]; then
     # Where it is free, unpacking comes first.
     [ "$LAUNCH_FENCE_FREE" -eq 1 ] || hold_launch_fence
@@ -1960,6 +1977,7 @@ else
     INTERRUPTED_UPDATE=
     if [ "$STAGE_ONLY" -eq 0 ]; then
         settle_interrupted_update
+        ! is_installed || fail "cagents $VERSION is already installed at $PREFIX"
     fi
     # What runs is updated by the new version's own command, which closes the
     # windows and replaces the background service at one go. Until then the
@@ -1967,6 +1985,8 @@ else
     # beside it.
     UPDATE_RUNNING=0
     if updates_running_version; then
+        ! is_updating \
+            || fail 'cagents is already being updated. Let that update finish, or cancel it in cagents, then run this again.'
         UPDATE_RUNNING=1
         STAGE_ONLY=1
         STAGE_FOR_UPGRADE=1
@@ -1991,7 +2011,8 @@ else
     # and window relaunch. A signal interrupts wait, so retry it after forwarding.
     COORDINATOR_PID=
     COORDINATOR_INTERRUPTED=0
-    trap 'COORDINATOR_INTERRUPTED=1; if [ -n "$COORDINATOR_PID" ]; then kill -TERM "$COORDINATOR_PID" 2>/dev/null || :; fi' HUP INT TERM
+    INSTALL_CANCELLED=0
+    trap 'COORDINATOR_INTERRUPTED=1; INSTALL_CANCELLED=1; if [ -n "$COORDINATOR_PID" ]; then kill -TERM "$COORDINATOR_PID" 2>/dev/null || :; fi' HUP INT TERM
     if [ "$STAGE_ONLY" -eq 1 ]; then
         set -- --stage-only --prefix "$PREFIX" --installer "$INSTALLER_SOURCE" -- "$@"
     else
@@ -2019,10 +2040,19 @@ else
         [ "$COORDINATOR_INTERRUPTED" -eq 1 ] || break
     done
     COORDINATOR_PID=
-    trap 'exit 1' HUP INT TERM
     if [ "$COORDINATOR_STATUS" -eq 0 ] && [ "$UPDATE_RUNNING" -eq 1 ]; then
-        installer_tool "$PREFIX/versions/$VERSION/bin/cagents" update || COORDINATOR_STATUS=$?
+        # Its result counts, also after a signal that came too late to cancel.
+        trap : HUP INT TERM
+        [ "$INSTALL_CANCELLED" -eq 0 ] || exit 1
+        # What it may have to ask is answered in the terminal, not in the pipe
+        # this script came through.
+        if [ ! -t 0 ] && (: </dev/tty) 2>/dev/null; then
+            installer_tool "$PREFIX/versions/$VERSION/bin/cagents" update "$VERSION" </dev/tty || COORDINATOR_STATUS=$?
+        else
+            installer_tool "$PREFIX/versions/$VERSION/bin/cagents" update "$VERSION" || COORDINATOR_STATUS=$?
+        fi
     fi
+    trap 'exit 1' HUP INT TERM
     if [ "$COORDINATOR_STATUS" -ne 0 ] && [ "$INTERRUPTED_UPDATE" = set-aside ]; then
         printf '%s: %s\n' "$PROGRAM" 'the update that was interrupted before stays set aside; your chats are kept' >&2
     fi
