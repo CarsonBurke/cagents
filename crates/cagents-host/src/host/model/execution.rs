@@ -2241,25 +2241,39 @@ impl Registry {
         conversation: &str,
         or_closed: bool,
     ) -> Result<Option<Agent>, String> {
+        let among = if or_closed { "1" } else { "closed = 0" };
+        self.agent_in(conversation, among, |agent| {
+            matches!(agent.origin, Origin::Child { .. })
+        })
+    }
+
+    /// The first `wanted` agent in the provider's `conversation`, open ones
+    /// first, `among` those whose rows meet that condition.
+    fn agent_in(
+        &self,
+        conversation: &str,
+        among: &str,
+        wanted: impl Fn(&Agent) -> bool,
+    ) -> Result<Option<Agent>, String> {
         let conversation = conversation.to_lowercase();
         if conversation.is_empty() {
             return Ok(None);
         }
         let candidates = self
             .db
-            .prepare_cached(
+            .prepare_cached(&format!(
                 "WITH seen(session) AS MATERIALIZED (
                      SELECT resource FROM panes
                      WHERE kind = 'terminal' AND instr(lower(descriptor), ?1) > 0
                  )
                  SELECT record, session_id IS NOT NULL AND session_id IN seen AS shown
                  FROM agents
-                 WHERE (closed = 0 OR ?2) AND (shown OR instr(lower(record), ?1) > 0)
-                 ORDER BY closed, closed * rowid DESC",
-            )
+                 WHERE {among} AND (shown OR instr(lower(record), ?1) > 0)
+                 ORDER BY closed, closed * rowid DESC"
+            ))
             .and_then(|mut query| {
                 query
-                    .query_map(params![conversation, or_closed], |row| {
+                    .query_map([&conversation], |row| {
                         Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?))
                     })?
                     .collect::<Result<Vec<_>, _>>()
@@ -2268,7 +2282,7 @@ impl Registry {
         for (record, shown) in candidates {
             let agent: Agent = decode(&record)?;
             // A prompt may name a conversation too, so only the session counts.
-            if matches!(agent.origin, Origin::Child { .. })
+            if wanted(&agent)
                 && (shown
                     || encode(&agent.session)?
                         .to_lowercase()

@@ -2525,6 +2525,16 @@ pub(super) fn restore_upgrade_checkpoint(
                 .transpose()?;
             if pair.is_none() {
                 session.launch = terminal.recipe.clone();
+                if let Err(error) = super::super::agent_execution::holds::admit_terminal(
+                    host,
+                    &session,
+                    &session.launch,
+                ) {
+                    tracing::warn!(terminal = %session.id, error = %error.message,
+                        "not restarting an agent's terminal after the upgrade; its pane reopens from its saved record");
+                    lost_terminals = true;
+                    continue;
+                }
             }
             session.continuity = TerminalContinuity::RelaunchAvailable {
                 recipe: session.launch.clone(),

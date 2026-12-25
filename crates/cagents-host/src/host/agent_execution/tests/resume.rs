@@ -334,6 +334,48 @@ fn a_prompt_reopens_a_conversation_an_earlier_boot_ran() {
     assert_eq!(after.proof.as_ref(), Some(host.lock().unwrap().proof()));
 }
 
+/// Neither the daemon nor the person, by command or from its pane, starts the
+/// provider of an agent that a later version marked.
+#[test]
+fn an_agent_that_needs_a_newer_version_is_not_reopened() {
+    if in_child("an_agent_that_needs_a_newer_version_is_not_reopened") {
+        return;
+    }
+    let (host, accepted, _) = stopped_agent(BootId::new("a-later-boot"));
+    let root = std::path::PathBuf::from(std::env::var_os("CAGENTS_EXECUTION_FIXTURE").unwrap());
+    registry(&host)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .hold_for_newer(&accepted.agent.id.to_string());
+    let shown = panes(&host);
+
+    let error = reopen_ended(&host, &accepted.agent).unwrap_err();
+    assert!(error.contains(holds::NEEDS_NEWER), "{error}");
+    let error = resume(&host, accepted.agent.id.to_string()).unwrap_err();
+    assert!(error.contains(holds::NEEDS_NEWER), "{error}");
+    let mut session = shown[0].clone();
+    session.proof = Some(host.lock().unwrap().proof().clone());
+    let refused = crate::host::chat::process(
+        &host,
+        17,
+        ClientRequest::ChatStart {
+            session,
+            source: None,
+            terminate_source: false,
+            execution_environment: Default::default(),
+        },
+    )
+    .unwrap_err();
+    assert_eq!(refused.message, holds::NEEDS_NEWER);
+    assert!(!refused.retryable);
+
+    assert!(host.lock().unwrap().chats.is_empty());
+    assert_eq!(panes(&host), shown);
+    let spawns = std::fs::read_to_string(root.join("spawns")).unwrap();
+    assert_eq!(spawns.lines().count(), 1, "only its first run started one");
+}
+
 /// A message from cagents itself reopens the agent, and the person stops it by `stop`
 /// before its provider can take the message: the courier gives it to nobody
 /// afterwards, not even once the person has the agent carry on.
