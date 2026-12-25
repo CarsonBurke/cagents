@@ -2481,6 +2481,11 @@ If Oh My Pi moves to another conversation before it has read a message, the chat
 says so and offers the message again. An empty message box takes it. If it isn't
 there, or you have a draft, press **Append provider's suggested draft**.
 
+A turn still going 10 seconds after you stopped it says so in the chat's status
+line. Some work takes that long to end. The line says when pressing **Stop**
+again, or `Esc` if you have a draft, can help. Otherwise choose **End chat** in
+the tab's menu to end the agent, which can take half a minute.
+
 ### Branches and child agents
 
 In a Codex or OMP chat, choose **Fork chat…** in the message box's **+** menu to
