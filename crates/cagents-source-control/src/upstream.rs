@@ -1,5 +1,6 @@
 //! Bringing a branch up to date with the remote branch it tracks.
 
+use crate::replaced_folders::{self, RAW_WRITTEN, Written, written};
 use cagents::{
     process::CommandSpec,
     repository::{
@@ -12,7 +13,6 @@ use cagents::{
 use std::{
     collections::BTreeSet,
     ffi::OsStr,
-    os::unix::ffi::OsStrExt as _,
     path::Path,
     sync::mpsc,
     time::{Duration, Instant},
@@ -123,7 +123,13 @@ fn pull_with_grace<E: ProcessExecutor>(
     if cancellation.is_cancelled() {
         return Ok(rejected("It was cancelled.".into()));
     }
-    let replaced = ignored_in_the_way(repository, worktree, &upstream, how, cancellation)?;
+    let files = written_by_joining(repository, worktree, &upstream, how, cancellation)?;
+    if let Some(refusal) =
+        replaced_folders::refusal(repository, worktree, "Pulling", &files, cancellation)?
+    {
+        return Ok(refusal);
+    }
+    let replaced = ignored_in_the_way(repository, worktree, &files, cancellation)?;
     if let Some(path) = replaced.first() {
         return Ok(rejected(format!(
             "Git ignores {path} here, and pulling would replace it with a file from the commits. Move yours away first."
@@ -283,64 +289,60 @@ pub(crate) fn join_arguments(how: PullHow) -> &'static [&'static str] {
     }
 }
 
-/// Files Git ignores here that joining with `upstream` would replace: it
-/// guards other untracked files, but takes an ignored one to be expendable.
-fn ignored_in_the_way<E: ProcessExecutor>(
+/// What joining with `upstream` puts where HEAD has nothing, or something of
+/// another type.
+fn written_by_joining<E: ProcessExecutor>(
     repository: &RepositoryService<E>,
     worktree: &Path,
     upstream: &str,
     how: PullHow,
     cancellation: &CancellationToken,
-) -> Result<Vec<RepoPath>, RepositoryError> {
-    let added = repository.run_checked(
-        &repository.git_literal_read(
-            worktree,
-            [
-                "diff-tree",
-                "-r",
-                "-z",
-                "--name-only",
-                "--no-renames",
-                "--diff-filter=A",
-                "HEAD",
-                upstream,
-            ],
-        ),
+) -> Result<Vec<Written>, RepositoryError> {
+    let mut arguments = vec!["diff-tree", "-r"];
+    arguments.extend(RAW_WRITTEN);
+    arguments.extend(["HEAD", upstream]);
+    let listed = repository.run_checked(
+        &repository.git_literal_read(worktree, arguments),
         cancellation,
     )?;
-    let mut added = added.stdout;
+    let mut files: Vec<Written> = written(&listed.stdout).collect();
     if how == PullHow::Merge {
-        added = changed_since_merge_base(repository, worktree, upstream, added, cancellation)?;
+        files = changed_since_merge_base(repository, worktree, upstream, files, cancellation)?;
     }
     if how == PullHow::Rebase {
         // Its commits are applied one by one, and a file that one of them
         // adds is written even if a later one stops tracking it.
+        let excluded = format!("^{upstream}");
+        let mut arguments = vec![
+            "log",
+            cagents::repository::git_read::NO_SIGNATURES,
+            "--format=",
+        ];
+        arguments.extend(RAW_WRITTEN);
+        arguments.extend(["HEAD", &excluded]);
         let replayed = repository.run_checked(
-            &repository.git_literal_read(
-                worktree,
-                [
-                    "log",
-                    cagents::repository::git_read::NO_SIGNATURES,
-                    "-z",
-                    "--format=",
-                    "--name-only",
-                    "--no-renames",
-                    "--diff-filter=A",
-                    "HEAD",
-                    &format!("^{upstream}"),
-                ],
-            ),
+            &repository.git_literal_read(worktree, arguments),
             cancellation,
         )?;
-        added.push(0);
-        added.extend(replayed.stdout);
+        files.extend(written(&replayed.stdout));
     }
+    Ok(files)
+}
+
+/// Files Git ignores here that `files` would replace: it guards other
+/// untracked files, but takes an ignored one to be expendable.
+fn ignored_in_the_way<E: ProcessExecutor>(
+    repository: &RepositoryService<E>,
+    worktree: &Path,
+    files: &[Written],
+    cancellation: &CancellationToken,
+) -> Result<Vec<RepoPath>, RepositoryError> {
     // What is there already, or a file where the new one needs a folder.
-    let taken: BTreeSet<&Path> = added
-        .split(|byte| *byte == 0)
-        .filter(|name| !name.is_empty())
-        .filter_map(|name| {
-            let path = Path::new(OsStr::from_bytes(name));
+    let taken: BTreeSet<&Path> = files
+        .iter()
+        .filter(|file| file.added)
+        .filter_map(|file| {
+            let path = file.path.as_path();
             path.ancestors().find(|at| {
                 !at.as_os_str().is_empty()
                     && worktree
@@ -381,7 +383,7 @@ fn ignored_in_the_way<E: ProcessExecutor>(
     Ok(ignored)
 }
 
-/// Those of `added`, files `upstream` has and HEAD doesn't, that a merge
+/// Those of `files`, which `upstream` has and HEAD doesn't, that a merge
 /// writes. One that is the same in the merge base is gone because this side
 /// removed or stopped tracking it, which the merge keeps. Git merges several
 /// merge bases into one that no commit holds, so all of them count then.
@@ -389,22 +391,22 @@ fn changed_since_merge_base<E: ProcessExecutor>(
     repository: &RepositoryService<E>,
     worktree: &Path,
     upstream: &str,
-    added: Vec<u8>,
+    mut files: Vec<Written>,
     cancellation: &CancellationToken,
-) -> Result<Vec<u8>, RepositoryError> {
-    if added.is_empty() {
-        return Ok(added);
+) -> Result<Vec<Written>, RepositoryError> {
+    if files.is_empty() {
+        return Ok(files);
     }
     let command = repository.git_literal_read(worktree, ["merge-base", "--all", "HEAD", upstream]);
     let bases = repository.run(&command, cancellation)?;
     // Git exits with 1 where there is none, and merges nothing then.
     if !bases.success {
-        return Ok(added);
+        return Ok(files);
     }
     let bases = String::from_utf8_lossy(&bases.stdout);
     let mut bases = bases.split_whitespace();
     let (Some(base), None) = (bases.next(), bases.next()) else {
-        return Ok(added);
+        return Ok(files);
     };
     let listed = repository.run_checked(
         &repository.git_literal_read(
@@ -422,15 +424,8 @@ fn changed_since_merge_base<E: ProcessExecutor>(
         cancellation,
     )?;
     let changed: BTreeSet<_> = listed.stdout.split(|byte| *byte == 0).collect();
-    let mut written = Vec::with_capacity(added.len());
-    for name in added
-        .split(|byte| *byte == 0)
-        .filter(|name| changed.contains(name))
-    {
-        written.extend_from_slice(name);
-        written.push(0);
-    }
-    Ok(written)
+    files.retain(|file| changed.contains(file.path.as_bytes()));
+    Ok(files)
 }
 
 fn rejected(reason: String) -> MutationOutcome {

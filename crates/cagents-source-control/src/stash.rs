@@ -136,7 +136,7 @@ fn listed_submodules(listed: &[u8]) -> impl Iterator<Item = RepoPath> {
         })
 }
 
-fn repository_in_the_way(doing: &str, repository: impl fmt::Display) -> String {
+pub(crate) fn repository_in_the_way(doing: &str, repository: impl fmt::Display) -> String {
     format!("{doing} could delete {repository}, a Git repository of its own. Move it away first.")
 }
 

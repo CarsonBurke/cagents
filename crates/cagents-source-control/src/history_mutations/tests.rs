@@ -557,3 +557,216 @@ fn only_a_window_that_can_cancel_waits_for_hooks_without_a_limit() {
         None
     );
 }
+
+/// A branch, the one it begins at, and what its one commit has in `file` and
+/// whether as a folder at `lib`.
+type Step<'a> = (&'a str, &'a str, &'a str, bool);
+
+/// A checkout with an operation that stopped at a conflict in `file`.
+struct Stopped {
+    directory: tempfile::TempDir,
+    kind: OperationKind,
+}
+
+impl Stopped {
+    /// The last of the commands in `begin` is the one that stops.
+    fn new(steps: &[Step], kind: OperationKind, begin: &[&[&str]]) -> Self {
+        let directory = tempfile::tempdir().unwrap();
+        let work = directory.path().join("work");
+        fs::create_dir(&work).unwrap();
+        git(&work, &["init", "--quiet", "-b", "start"]);
+        git(
+            &work,
+            &["commit", "--quiet", "--allow-empty", "-m", "start"],
+        );
+        for (name, parent, content, folder) in steps {
+            git(&work, &["checkout", "--quiet", "-b", name, parent]);
+            fs::write(work.join("file"), content).unwrap();
+            let lib = work.join("lib");
+            if lib.is_dir() {
+                fs::remove_dir_all(&lib).unwrap();
+            } else if lib.exists() {
+                fs::remove_file(&lib).unwrap();
+            }
+            if *folder {
+                fs::create_dir(&lib).unwrap();
+                fs::write(lib.join("a"), "a\n").unwrap();
+            } else {
+                fs::write(&lib, "a file\n").unwrap();
+            }
+            git(&work, &["add", "--all"]);
+            git(&work, &["commit", "--quiet", "-m", name]);
+        }
+        let (last, before) = begin.split_last().unwrap();
+        for arguments in before {
+            git(&work, arguments);
+        }
+        let service = service();
+        let stopped = service
+            .run(
+                &service.git_read(&work, last.iter().copied()),
+                &CancellationToken::new(),
+            )
+            .unwrap();
+        assert!(!stopped.success, "{last:?} stops at a conflict");
+        Self { directory, kind }
+    }
+
+    /// Makes the folder at `lib` a repository of its own.
+    fn nest(&self) {
+        let work = self.work();
+        git(&work, &["init", "--quiet", "lib"]);
+        git(
+            &work.join("lib"),
+            &["commit", "--quiet", "--allow-empty", "-m", "nested"],
+        );
+    }
+
+    fn work(&self) -> PathBuf {
+        self.directory.path().join("work")
+    }
+
+    /// `run` is refused for the repository at `named`, and goes through once
+    /// that is moved away as the refusal says.
+    fn refused_until_moved(
+        &self,
+        named: &str,
+        run: impl Fn(&Path) -> Result<MutationOutcome, RepositoryError>,
+    ) {
+        let work = self.work();
+        let head = git_output(&work, &["rev-parse", "HEAD"]);
+        let outcome = run(&work).unwrap();
+        let MutationOutcome::NotApplied {
+            failure: MutationFailure::Rejected { reason },
+        } = outcome
+        else {
+            panic!("{:?}: {outcome:?}", self.kind);
+        };
+        assert!(
+            reason.contains(&format!("could delete {named}, a Git repository")),
+            "{reason}"
+        );
+        assert_eq!(git_output(&work, &["rev-parse", "HEAD"]), head);
+        fs::rename(work.join(named), self.directory.path().join("moved")).unwrap();
+        let outcome = run(&work).unwrap();
+        assert!(
+            matches!(outcome, MutationOutcome::Applied { .. }),
+            "{:?}: {outcome:?}",
+            self.kind
+        );
+        assert!(work.join("lib").is_file());
+        assert_eq!(
+            service()
+                .operation_kind(&work, &CancellationToken::new())
+                .unwrap(),
+            None
+        );
+    }
+}
+
+/// Aborting puts back the file that the other side had replaced with a folder.
+#[test]
+fn an_abort_does_not_delete_a_repository_in_a_folder_it_replaces() {
+    let steps = [
+        ("base", "start", "base\n", false),
+        ("folder", "base", "base\n", true),
+        ("side", "folder", "side\n", true),
+        ("main", "base", "main\n", false),
+    ];
+    let cases: [(OperationKind, &[&str]); 4] = [
+        (OperationKind::Merge, &["merge", "--no-edit", "side"]),
+        (OperationKind::Rebase, &["rebase", "--merge", "side"]),
+        (OperationKind::Rebase, &["rebase", "--apply", "side"]),
+        // The first of them is committed by the time the second stops.
+        (OperationKind::CherryPick, &["cherry-pick", "base..side"]),
+    ];
+    for (kind, begin) in cases {
+        let stopped = Stopped::new(&steps, kind, &[begin]);
+        stopped.nest();
+        stopped.refused_until_moved("lib/.git", |work| {
+            HistoryMutations::new(&service()).abort_operation(work, kind, &CancellationToken::new())
+        });
+    }
+}
+
+/// A rebase can only begin without changes, so aborting one resets whatever
+/// took a tracked file's place since.
+#[test]
+fn a_rebase_abort_does_not_delete_a_repository_in_a_file_s_place() {
+    let steps = [
+        ("base", "start", "base\n", false),
+        ("side", "base", "side\n", false),
+        ("main", "base", "main\n", false),
+    ];
+    let kind = OperationKind::Rebase;
+    let stopped = Stopped::new(&steps, kind, &[&["rebase", "--merge", "side"]]);
+    fs::remove_file(stopped.work().join("lib")).unwrap();
+    stopped.nest();
+    stopped.refused_until_moved("lib", |work| {
+        HistoryMutations::new(&service()).abort_operation(work, kind, &CancellationToken::new())
+    });
+}
+
+/// Going on applies the steps that are left, and one of them has the file.
+#[test]
+fn a_later_step_does_not_delete_a_repository_in_a_folder_it_replaces() {
+    let picked = [
+        ("base", "start", "base\n", true),
+        ("first", "base", "side\n", true),
+        ("side", "first", "side\n", false),
+        ("main", "base", "main\n", true),
+    ];
+    // Reverting them puts back `base`, where `lib` is a file.
+    let reverted = [
+        ("base", "start", "base\n", false),
+        ("folder", "base", "base\n", true),
+        ("change", "folder", "change\n", true),
+        ("main", "change", "main\n", true),
+    ];
+    let on_side: &[&str] = &["checkout", "--quiet", "side"];
+    let cases: [(OperationKind, &[Step], &[&[&str]]); 4] = [
+        (
+            OperationKind::CherryPick,
+            &picked,
+            &[&["cherry-pick", "base..side"]],
+        ),
+        (
+            OperationKind::Revert,
+            &reverted,
+            &[&["revert", "--no-edit", "change", "folder"]],
+        ),
+        (
+            OperationKind::Rebase,
+            &picked,
+            &[on_side, &["rebase", "--merge", "main"]],
+        ),
+        (
+            OperationKind::Rebase,
+            &picked,
+            &[on_side, &["rebase", "--apply", "main"]],
+        ),
+    ];
+    for (kind, steps, begin) in cases {
+        for skip in [false, true] {
+            let stopped = Stopped::new(steps, kind, begin);
+            stopped.nest();
+            let work = stopped.work();
+            if skip {
+                git(&work, &["checkout", "--ours", "--", "file"]);
+            } else {
+                fs::write(work.join("file"), "resolved\n").unwrap();
+            }
+            git(&work, &["add", "file"]);
+            stopped.refused_until_moved("lib/.git", |work| {
+                let service = service();
+                let history = HistoryMutations::new(&service);
+                let cancel = CancellationToken::new();
+                if skip {
+                    history.skip_operation(work, kind, &cancel)
+                } else {
+                    history.continue_operation(work, kind, None, None, &cancel)
+                }
+            });
+        }
+    }
+}
