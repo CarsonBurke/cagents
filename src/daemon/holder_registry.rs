@@ -17,7 +17,7 @@ mod connection;
 #[cfg(feature = "host")]
 pub use connection::connect_until;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum Kind {
     #[default]
     Terminal,
@@ -67,12 +67,12 @@ impl Process {
     /// a later process does. [`Self::is_current`] also denies a process it
     /// failed to read, as when this one is out of descriptors, so nothing may
     /// discard a process's evidence on that answer.
-    #[cfg(feature = "host")]
+    #[cfg(any(feature = "host", feature = "ui"))]
     pub fn is_gone(&self) -> bool {
         self.absent_from(Self::read(self.pid))
     }
 
-    #[cfg(feature = "host")]
+    #[cfg(any(feature = "host", feature = "ui"))]
     fn absent_from(&self, read: io::Result<Self>) -> bool {
         match read {
             Ok(actual) => actual != *self,
@@ -317,6 +317,31 @@ impl OriginalRole {
         self.application == crate::instance::APPLICATION_ID && self.matches_original(record, proof)
     }
 
+    #[cfg(test)]
+    pub(crate) fn for_test(
+        record: Record,
+        original: crate::model::HostSessionProof,
+        successor: crate::model::HostSessionProof,
+        application: &'static str,
+    ) -> Self {
+        Self {
+            record,
+            original,
+            successor,
+            application,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn matches_for_application(
+        &self,
+        record: &Record,
+        proof: &crate::model::HostSessionProof,
+        current_application: &str,
+    ) -> bool {
+        self.application == current_application && self.matches_original(record, proof)
+    }
+
     fn matches_original(&self, record: &Record, proof: &crate::model::HostSessionProof) -> bool {
         self.record == *record
             && self.successor == *proof
@@ -328,9 +353,13 @@ impl OriginalRole {
     }
 }
 
+pub fn directory_in(runtime_directory: &Path, kind: Kind) -> PathBuf {
+    runtime_directory.join(kind.directory_name())
+}
+
 pub fn directory(kind: Kind) -> Result<PathBuf, String> {
     crate::daemon::RuntimePaths::discover()
-        .map(|paths| paths.directory.join(kind.directory_name()))
+        .map(|paths| directory_in(&paths.directory, kind))
         .map_err(|error| error.to_string())
 }
 
@@ -349,6 +378,49 @@ pub fn exit_note(directory: &Path, terminal: TerminalId) -> PathBuf {
 
 #[cfg(feature = "host")]
 const EXIT_NOTE: &str = "exit";
+
+/// Where the daemon that owns a terminal records what was typed into it, for
+/// the daemon that takes it up next. Private like the record beside it, and
+/// removed with it.
+#[cfg(feature = "host")]
+pub fn typed(directory: &Path, terminal: TerminalId) -> PathBuf {
+    directory.join(format!("{terminal}.{TYPED}"))
+}
+
+#[cfg(feature = "host")]
+const TYPED: &str = "typed";
+
+/// Suffix for terminal close-freeze recovery journals written beside holder
+/// records while processes are held in `SIGSTOP`.
+pub const FROZEN_NOTE: &str = "frozen";
+
+/// Whether `name` names a terminal close-freeze recovery journal:
+/// `<terminal-id>.<16-lowercase-hex>.frozen` or `anon.<16-lowercase-hex>.frozen`.
+pub fn is_frozen_journal_name(name: &std::ffi::OsStr) -> bool {
+    let Some(name) = name.to_str() else {
+        return false;
+    };
+    let Some(rest) = name
+        .strip_suffix(FROZEN_NOTE)
+        .and_then(|prefix| prefix.strip_suffix('.'))
+    else {
+        return false;
+    };
+    let Some((prefix, nonce)) = rest.rsplit_once('.') else {
+        return false;
+    };
+    let valid_nonce = nonce.len() == 16
+        && nonce
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'));
+    if !valid_nonce {
+        return false;
+    }
+    prefix == "anon"
+        || prefix
+            .parse::<TerminalId>()
+            .is_ok_and(|id| id.to_string() == prefix)
+}
 
 #[cfg(feature = "host")]
 pub use crate::descriptor::{socket_fits, with_socket_address};
@@ -387,6 +459,18 @@ impl Record {
             }
             read => self.holder.absent_from(read),
         }
+    }
+
+    /// Whether `other` names the same holder, whatever else the versions that
+    /// wrote and read the two records say of it.
+    #[cfg(feature = "host")]
+    pub fn same_holder(&self, other: &Self) -> bool {
+        self.kind == other.kind
+            && self.application == other.application
+            && self.boot == other.boot
+            && self.terminal == other.terminal
+            && self.holder == other.holder
+            && self.root == other.root
     }
 
     pub fn is_outdated(&self) -> bool {
@@ -455,6 +539,32 @@ impl Record {
         Ok(zombies)
     }
 
+    /// Names this holder and what it runs, alike for every daemon that reads
+    /// the record.
+    #[cfg(feature = "host")]
+    pub fn execution(&self) -> uuid::Uuid {
+        use sha2::{Digest, Sha256};
+        let mut digest = Sha256::new()
+            .chain_update(self.boot.to_string())
+            .chain_update([0])
+            .chain_update(self.terminal.to_string());
+        for process in [&self.holder, &self.root] {
+            digest.update(process.pid.to_le_bytes());
+            digest.update(process.start.to_le_bytes());
+        }
+        let digest = digest.finalize();
+        let (name, _) = digest.split_first_chunk().expect("a digest holds a name");
+        uuid::Builder::from_random_bytes(*name).into_uuid()
+    }
+
+    #[cfg(feature = "host")]
+    fn remove_notes_within(&self, directory: &crate::fs_safety::Root) {
+        let exit = format!("{}.{EXIT_NOTE}", self.terminal);
+        let ledger = format!("{}.{TYPED}", self.terminal);
+        let _ = unlink_entry(directory, &exit);
+        let _ = unlink_entry(directory, &ledger);
+    }
+
     fn supported_version(&self) -> bool {
         match self.kind {
             Kind::Terminal => matches!(self.version, 3..=5),
@@ -514,37 +624,297 @@ impl Record {
 
     #[cfg(feature = "host")]
     pub fn remove(&self, directory: &Path) {
-        // A stale cleanup can never erase the evidence of a replacement.
-        if read(&self.path(directory)).is_ok_and(|record| record == *self) {
-            let _ = fs::remove_file(exit_note(directory, self.terminal));
-            let _ = fs::remove_file(self.path(directory));
-            let _ = fs::remove_file(socket(directory, self.terminal));
+        let _ = self.remove_checked(directory, None, || {}, || {});
+    }
+
+    #[cfg(feature = "host")]
+    fn remove_checked(
+        &self,
+        directory: &Path,
+        expected_socket: Option<(u64, u64)>,
+        before_socket_unlink: impl FnOnce(),
+        before_record_unlink: impl FnOnce(),
+    ) -> io::Result<bool> {
+        use crate::fs_safety::Root;
+
+        let root = match Root::open_local(directory) {
+            Ok(root) => root,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        let record_name = self.file_name();
+        let record_path = directory.join(&record_name);
+        let (record, record_device, record_inode) = match read_with_identity(&record_path) {
+            Ok(found) => found,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        if record != *self {
+            return Ok(false);
         }
+        if check_record_entry(&root, &record_name, record_device, record_inode)? != EntryMatch::Same
+        {
+            return Ok(false);
+        }
+
+        // Unlink `<id>` socket FIRST while `<id>.json` still exists to fence
+        // concurrent `Residence::create`, refusing any live listener or
+        // mismatched/replaced socket inode.
+        let socket_name = self.terminal.to_string();
+        let socket_path = directory.join(&socket_name);
+        if let Some(entry) = stat_entry(&root, &socket_name)? {
+            if !entry.is_socket
+                || entry.uid != crate::daemon::current_uid()
+                || expected_socket.is_some_and(|expected| (entry.device, entry.inode) != expected)
+            {
+                return Ok(false);
+            }
+            let (socket_device, socket_inode) = (entry.device, entry.inode);
+            let probe = with_socket_address(&socket_path, move |address| {
+                match crate::agent::observe::socket::connect(address, socket_device, socket_inode) {
+                    Ok(_) => Ok(SocketProbe::Live),
+                    Err(error) if error.not_listening => Ok(SocketProbe::Stopped),
+                    Err(error) => Ok(SocketProbe::Failed(String::from(error))),
+                }
+            })?;
+            let unlink_socket = match probe {
+                SocketProbe::Live => return Ok(false),
+                SocketProbe::Stopped => true,
+                SocketProbe::Failed(message) => {
+                    match check_socket_entry(&root, &socket_name, socket_device, socket_inode)? {
+                        EntryMatch::Absent => false,
+                        EntryMatch::Changed => return Ok(false),
+                        EntryMatch::Same => return Err(io::Error::other(message)),
+                    }
+                }
+            };
+            if unlink_socket {
+                before_socket_unlink();
+                if check_record_entry(&root, &record_name, record_device, record_inode)?
+                    != EntryMatch::Same
+                {
+                    return Ok(false);
+                }
+                match check_socket_entry(&root, &socket_name, socket_device, socket_inode)? {
+                    EntryMatch::Same => match unlink_entry(&root, &socket_name) {
+                        Ok(()) => {}
+                        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                        Err(error) => return Err(error),
+                    },
+                    EntryMatch::Absent => {}
+                    EntryMatch::Changed => return Ok(false),
+                }
+            }
+        }
+
+        before_record_unlink();
+        self.remove_record_matching(&root, record_device, record_inode)
     }
 
     /// Retire discovery after the owner has independently unlinked its exact
     /// socket inode. Never touch a successor endpoint published in between.
     #[cfg(feature = "host")]
     pub fn remove_record(&self, directory: &Path) -> io::Result<()> {
+        self.remove_record_with_hook(directory, || {})
+    }
+
+    #[cfg(feature = "host")]
+    fn remove_record_with_hook(
+        &self,
+        directory: &Path,
+        before_unlink: impl FnOnce(),
+    ) -> io::Result<()> {
+        use crate::fs_safety::Root;
+
+        let root = match Root::open_local(directory) {
+            Ok(root) => root,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error),
+        };
         let path = self.path(directory);
-        match read(&path) {
-            Ok(record) if record == *self => {
-                // First, while the record still says the note is this holder's.
-                let _ = fs::remove_file(exit_note(directory, self.terminal));
-                match fs::remove_file(path) {
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-                    result => result,
-                }
-            }
-            Ok(_) => Ok(()),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        let (record, device, inode) = match read_with_identity(&path) {
+            Ok(found) => found,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        if record != *self {
+            return Ok(());
+        }
+        before_unlink();
+        self.remove_record_matching(&root, device, inode)?;
+        Ok(())
+    }
+
+    /// Retire notes and `<id>.json` only while `<id>.json` inside `root` still
+    /// names the exact `(device, inode)` already verified to equal `*self`.
+    /// Propagates non-`NotFound` I/O errors with `raw_os_error()` intact.
+    #[cfg(feature = "host")]
+    pub(crate) fn remove_record_matching(
+        &self,
+        root: &crate::fs_safety::Root,
+        device: u64,
+        inode: u64,
+    ) -> io::Result<bool> {
+        let file_name = self.file_name();
+        if check_record_entry(root, &file_name, device, inode)? != EntryMatch::Same {
+            return Ok(false);
+        }
+        // First, while the record still says they are this holder's.
+        self.remove_notes_within(root);
+        if check_record_entry(root, &file_name, device, inode)? != EntryMatch::Same {
+            return Ok(false);
+        }
+        match unlink_entry(root, &file_name) {
+            Ok(()) => Ok(true),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
             Err(error) => Err(error),
         }
     }
 }
 
+#[cfg(feature = "host")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct EntryStat {
+    pub(crate) device: u64,
+    pub(crate) inode: u64,
+    pub(crate) uid: u32,
+    pub(crate) nlink_is_one: bool,
+    pub(crate) is_file: bool,
+    pub(crate) is_socket: bool,
+}
+
+#[cfg(feature = "host")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum EntryMatch {
+    Same,
+    Absent,
+    Changed,
+}
+
+#[cfg(feature = "host")]
+pub(crate) enum SocketProbe {
+    Live,
+    Stopped,
+    Failed(String),
+}
+
+#[cfg(feature = "host")]
+fn validate_entry_name(name: &str) -> io::Result<std::ffi::CString> {
+    if name.is_empty() || name == "." || name == ".." || name.contains('/') {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid holder entry name",
+        ));
+    }
+    std::ffi::CString::new(name)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid holder entry name"))
+}
+
+/// Inspect a single directory entry via `fstatat(..., AT_SYMLINK_NOFOLLOW)`
+/// without allocating extra descriptors and while preserving `raw_os_error()`.
+/// Returns `Ok(None)` only on `ENOENT`.
+#[cfg(feature = "host")]
+pub(crate) fn stat_entry(
+    directory: &crate::fs_safety::Root,
+    name: &str,
+) -> io::Result<Option<EntryStat>> {
+    let raw = validate_entry_name(name)?;
+    let mut entry = std::mem::MaybeUninit::<libc::stat>::zeroed();
+    // SAFETY: `directory` owns its descriptor, `raw` is NUL-terminated for
+    // this call, and `entry` is writable for the kernel's stat buffer.
+    let status = unsafe {
+        libc::fstatat(
+            directory.descriptor(),
+            raw.as_ptr(),
+            entry.as_mut_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    if status < 0 {
+        let error = io::Error::last_os_error();
+        if error.kind() == io::ErrorKind::NotFound {
+            return Ok(None);
+        }
+        return Err(error);
+    }
+    // SAFETY: `fstatat` succeeded and initialized `entry`.
+    let entry = unsafe { entry.assume_init() };
+    #[cfg(target_os = "linux")]
+    let device = entry.st_dev;
+    // The standard library widens Darwin's signed `dev_t` the same way.
+    #[cfg(target_os = "macos")]
+    let device = entry.st_dev as u64;
+    let file_type = entry.st_mode & libc::S_IFMT;
+    Ok(Some(EntryStat {
+        device,
+        inode: entry.st_ino,
+        uid: entry.st_uid,
+        nlink_is_one: entry.st_nlink == 1,
+        is_file: file_type == libc::S_IFREG,
+        is_socket: file_type == libc::S_IFSOCK,
+    }))
+}
+
+#[cfg(feature = "host")]
+pub(crate) fn check_record_entry(
+    directory: &crate::fs_safety::Root,
+    name: &str,
+    device: u64,
+    inode: u64,
+) -> io::Result<EntryMatch> {
+    match stat_entry(directory, name)? {
+        None => Ok(EntryMatch::Absent),
+        Some(stat)
+            if stat.device == device
+                && stat.inode == inode
+                && stat.nlink_is_one
+                && stat.is_file
+                && stat.uid == crate::daemon::current_uid() =>
+        {
+            Ok(EntryMatch::Same)
+        }
+        Some(_) => Ok(EntryMatch::Changed),
+    }
+}
+
+#[cfg(feature = "host")]
+pub(crate) fn check_socket_entry(
+    directory: &crate::fs_safety::Root,
+    name: &str,
+    device: u64,
+    inode: u64,
+) -> io::Result<EntryMatch> {
+    match stat_entry(directory, name)? {
+        None => Ok(EntryMatch::Absent),
+        Some(stat)
+            if stat.is_socket
+                && stat.uid == crate::daemon::current_uid()
+                && stat.device == device
+                && stat.inode == inode =>
+        {
+            Ok(EntryMatch::Same)
+        }
+        Some(_) => Ok(EntryMatch::Changed),
+    }
+}
+
+#[cfg(feature = "host")]
+pub(crate) fn unlink_entry(directory: &crate::fs_safety::Root, name: &str) -> io::Result<()> {
+    let raw = validate_entry_name(name)?;
+    // SAFETY: `raw` is NUL-terminated for this call and `directory` owns its descriptor.
+    if unsafe { libc::unlinkat(directory.descriptor(), raw.as_ptr(), 0) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 fn read(path: &Path) -> io::Result<Record> {
     read_current(|| open_record(path)).map_err(|error| refusal_at(path, error))
+}
+
+#[cfg(feature = "host")]
+fn read_with_identity(path: &Path) -> io::Result<(Record, u64, u64)> {
+    read_current_with_identity(|| open_record(path)).map_err(|error| refusal_at(path, error))
 }
 
 fn open_record(path: &Path) -> io::Result<std::fs::File> {
@@ -602,17 +972,25 @@ const CURRENT_READ_ATTEMPTS: usize = 3;
 /// rejecting the retired inode as unsafe; repeated churn still is. One fstat
 /// both decides this and authorizes the read: an unlink after it leaves the
 /// held bytes intact.
-fn read_current(mut open: impl FnMut() -> io::Result<std::fs::File>) -> io::Result<Record> {
+fn read_current_with_identity(
+    mut open: impl FnMut() -> io::Result<std::fs::File>,
+) -> io::Result<(Record, u64, u64)> {
     for _ in 0..CURRENT_READ_ATTEMPTS {
         let file = open()?;
         let metadata = file.metadata()?;
         if metadata.nlink() != 0 {
-            return read_checked(file, &metadata, false);
+            let device = metadata.dev();
+            let inode = metadata.ino();
+            return read_checked(file, &metadata, false).map(|record| (record, device, inode));
         }
     }
     Err(unsafe_record(format_args!(
         "unlinked before it could be read on each of {CURRENT_READ_ATTEMPTS} opens"
     )))
+}
+
+fn read_current(open: impl FnMut() -> io::Result<std::fs::File>) -> io::Result<Record> {
+    read_current_with_identity(open).map(|(record, _, _)| record)
 }
 
 #[cfg(any(feature = "host", test))]
@@ -667,7 +1045,7 @@ fn unsafe_record(reason: impl std::fmt::Display) -> io::Error {
     )
 }
 
-#[cfg(all(feature = "host", any(test, target_os = "macos")))]
+#[cfg(feature = "host")]
 fn private_regular_file(metadata: &fs::Metadata) -> bool {
     metadata.is_file()
         && metadata.uid() == crate::daemon::current_uid()
@@ -677,14 +1055,14 @@ fn private_regular_file(metadata: &fs::Metadata) -> bool {
 /// Called with the exclusive runtime lease and proof that the recorded owner
 /// belongs to a previous boot. A same-boot restart can have surviving writers
 /// and must keep even unreadable discovery evidence.
-#[cfg(all(feature = "host", any(test, target_os = "macos")))]
-pub(super) fn retire_previous_boot(runtime: &crate::fs_safety::Root) {
+#[cfg(feature = "host")]
+pub(super) fn retire_previous_boot(runtime: &crate::fs_safety::Root, current_boot: &BootId) {
     use crate::fs_safety::open_directory_beneath;
 
     for kind in [Kind::Terminal, Kind::Native] {
         let directory = open_directory_beneath(runtime, Path::new(kind.directory_name()));
         let result = match directory {
-            Ok(directory) => retire_previous_boot_entries(&directory),
+            Ok(directory) => retire_previous_boot_entries(&directory, kind, current_boot),
             Err(error) if error.is_not_found() => continue,
             Err(error) => Err(io::Error::other(error)),
         };
@@ -694,8 +1072,12 @@ pub(super) fn retire_previous_boot(runtime: &crate::fs_safety::Root) {
     }
 }
 
-#[cfg(all(feature = "host", any(test, target_os = "macos")))]
-fn retire_previous_boot_entries(directory: &crate::fs_safety::Root) -> io::Result<()> {
+#[cfg(feature = "host")]
+fn retire_previous_boot_entries(
+    directory: &crate::fs_safety::Root,
+    kind: Kind,
+    current_boot: &BootId,
+) -> io::Result<()> {
     use crate::fs_safety::{any_entry_within, metadata_beneath, unlink_within};
 
     let metadata = directory.metadata()?;
@@ -707,7 +1089,8 @@ fn retire_previous_boot_entries(directory: &crate::fs_safety::Root) -> io::Resul
     }
     let mut retired = Vec::new();
     any_entry_within(directory, |name| {
-        if let Some(metadata) = previous_boot_entry(directory, Path::new(name)) {
+        if let Some(metadata) = previous_boot_entry(directory, Path::new(name), kind, current_boot)
+        {
             retired.push((name.to_owned(), metadata));
         }
         false
@@ -730,8 +1113,102 @@ fn retire_previous_boot_entries(directory: &crate::fs_safety::Root) -> io::Resul
     Ok(())
 }
 
-#[cfg(all(feature = "host", any(test, target_os = "macos")))]
-fn previous_boot_entry(directory: &crate::fs_safety::Root, name: &Path) -> Option<fs::Metadata> {
+/// Whether the daemon can have made a file of this name for a terminal.
+#[cfg(feature = "host")]
+fn is_named_for_terminal(name: &Path) -> bool {
+    name.file_stem()
+        .and_then(|stem| stem.to_str())
+        .is_some_and(|stem| {
+            stem.parse::<TerminalId>()
+                .is_ok_and(|id| id.to_string() == stem)
+        })
+}
+
+/// Whether `name` matches `<terminal-id>-<pid>-<start>.closed`.
+#[cfg(feature = "host")]
+fn is_closed_receipt_name(name: &std::ffi::OsStr) -> bool {
+    let Some(name) = name.to_str() else {
+        return false;
+    };
+    let Some(stem) = name.strip_suffix(".closed") else {
+        return false;
+    };
+    let Some((stem, start)) = stem.rsplit_once('-') else {
+        return false;
+    };
+    let Some((terminal, pid)) = stem.rsplit_once('-') else {
+        return false;
+    };
+    let Ok(terminal_id) = terminal.parse::<TerminalId>() else {
+        return false;
+    };
+    let Ok(pid_num) = pid.parse::<i32>() else {
+        return false;
+    };
+    let Ok(start_num) = start.parse::<u64>() else {
+        return false;
+    };
+    pid_num > 0 && name == format!("{terminal_id}-{pid_num}-{start_num}.closed")
+}
+
+/// Fails closed unless the opened `.closed` receipt decodes cleanly, matches
+/// its filename and registry kind, and carries a non-empty boot ID strictly
+/// distinct from `current_boot`.
+#[cfg(feature = "host")]
+fn closed_receipt_is_previous_boot(
+    file: fs::File,
+    metadata: &fs::Metadata,
+    name: &Path,
+    kind: Kind,
+    current_boot: &BootId,
+) -> bool {
+    const MAX_RECEIPT_BYTES: u64 = 256 * 1024;
+
+    #[derive(Deserialize)]
+    struct ReceiptEnvelope {
+        record: Record,
+    }
+
+    if metadata.len() > MAX_RECEIPT_BYTES {
+        return false;
+    }
+    let mut bytes = Vec::new();
+    if file
+        .take(MAX_RECEIPT_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .is_err()
+        || bytes.len() as u64 > MAX_RECEIPT_BYTES
+    {
+        return false;
+    }
+    let Ok(envelope) = serde_json::from_slice::<ReceiptEnvelope>(&bytes) else {
+        return false;
+    };
+    let expected_name = format!(
+        "{}-{}-{}.closed",
+        envelope.record.terminal, envelope.record.holder.pid, envelope.record.holder.start
+    );
+    if name.as_os_str() != std::ffi::OsStr::new(&expected_name) || envelope.record.kind != kind {
+        return false;
+    }
+    let receipt_boot = envelope.record.boot.as_str();
+    let active_boot = current_boot.as_str();
+    !receipt_boot.is_empty()
+        && receipt_boot == receipt_boot.trim()
+        && receipt_boot.len() <= 128
+        && !active_boot.is_empty()
+        && active_boot == active_boot.trim()
+        && active_boot.len() <= 128
+        && receipt_boot != active_boot
+}
+
+#[cfg(feature = "host")]
+fn previous_boot_entry(
+    directory: &crate::fs_safety::Root,
+    name: &Path,
+    kind: Kind,
+    current_boot: &BootId,
+) -> Option<fs::Metadata> {
     let staging = name
         .as_os_str()
         .as_encoded_bytes()
@@ -742,17 +1219,16 @@ fn previous_boot_entry(directory: &crate::fs_safety::Root, name: &Path) -> Optio
                     .iter()
                     .all(|&byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
         });
-    let named_for_terminal = name
-        .file_stem()
-        .and_then(|stem| stem.to_str())
-        .is_some_and(|stem| {
-            stem.parse::<TerminalId>()
-                .is_ok_and(|id| id.to_string() == stem)
-        });
+    let named_for_terminal = is_named_for_terminal(name);
     let discovery = is_discovery_record(name.as_os_str()) && named_for_terminal;
     // Its holder ended with that boot, and only a daemon of that boot read it.
-    let exit_note = name.extension() == Some(std::ffi::OsStr::new(EXIT_NOTE)) && named_for_terminal;
-    if !staging && !discovery && !exit_note {
+    let note = named_for_terminal
+        && name
+            .extension()
+            .is_some_and(|extension| extension == EXIT_NOTE || extension == TYPED);
+    let frozen_journal = is_frozen_journal_name(name.as_os_str());
+    let closed_receipt = is_closed_receipt_name(name.as_os_str());
+    if !staging && !discovery && !note && !frozen_journal && !closed_receipt {
         return None;
     }
 
@@ -761,8 +1237,12 @@ fn previous_boot_entry(directory: &crate::fs_safety::Root, name: &Path) -> Optio
     if !private_regular_file(&metadata) || metadata.nlink() != 1 {
         return None;
     }
-    if staging || exit_note {
+    if staging || note || frozen_journal {
         return Some(metadata);
+    }
+    if closed_receipt {
+        return closed_receipt_is_previous_boot(file, &metadata, name, kind, current_boot)
+            .then_some(metadata);
     }
     // Decodable records can still describe historical execution. I/O errors
     // and records refused as unsafe still block the census.
@@ -811,6 +1291,14 @@ pub fn recovery_candidate(socket: &Path, kind: Kind) -> Result<Option<Record>, S
     evidence_inner(socket, kind, true)
 }
 
+#[cfg(feature = "host")]
+pub(crate) fn recovery_candidate_with_identity(
+    socket: &Path,
+    kind: Kind,
+) -> Result<Option<(Record, u64, u64)>, String> {
+    evidence_inner_with_identity(socket, kind, true)
+}
+
 /// Read execution evidence without granting discovery or adoption authority.
 /// Old boots and foreign holders still describe execution; callers must check
 /// the boot before interpreting process identities that the kernel can reuse.
@@ -829,9 +1317,19 @@ pub fn execution_record(socket: &Path) -> io::Result<Option<Record>> {
 
 #[cfg(feature = "host")]
 fn evidence_inner(socket: &Path, kind: Kind, recovery: bool) -> Result<Option<Record>, String> {
+    evidence_inner_with_identity(socket, kind, recovery)
+        .map(|found| found.map(|(record, _, _)| record))
+}
+
+#[cfg(feature = "host")]
+fn evidence_inner_with_identity(
+    socket: &Path,
+    kind: Kind,
+    recovery: bool,
+) -> Result<Option<(Record, u64, u64)>, String> {
     let path = socket.with_extension("json");
-    let record = match read(&path) {
-        Ok(record) => record,
+    let (record, device, inode) = match read_with_identity(&path) {
+        Ok(found) => found,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error.to_string()),
     };
@@ -845,12 +1343,12 @@ fn evidence_inner(socket: &Path, kind: Kind, recovery: bool) -> Result<Option<Re
     {
         return Err("holder discovery evidence does not match this endpoint".into());
     }
-    Ok(Some(record))
+    Ok(Some((record, device, inode)))
 }
 
 /// Read-only runtime evidence for diagnostics. Unlike recovery discovery this
 /// never creates directories, removes stale files, or contacts a helper.
-pub(crate) fn observed(kind: Kind) -> io::Result<Vec<Record>> {
+pub fn observed(kind: Kind) -> io::Result<Vec<Record>> {
     let directory = directory(kind).map_err(io::Error::other)?;
     let Some(entries) = observed_directory(&directory)? else {
         return Ok(Vec::new());
@@ -1015,9 +1513,10 @@ pub(super) fn holders(runtime: &Path) -> io::Result<Registered> {
 /// The running process that holds a record for this terminal, for a caller
 /// that holds no authority over the registry. Unlike discovery this creates and
 /// removes nothing. Holders don't carry the terminal's environment markers, so
-/// this record is the only evidence of one. Any live record counts: a holder of
-/// another version, application or kind can't be adopted, but it is still alive.
-/// A record that can't be read is an error, not an absence.
+/// this record is the only evidence of one. Any same-boot live record counts: a
+/// holder of another version, application or kind can't be adopted, but it is
+/// still alive. Records from another boot cannot name a live process in this
+/// boot. A record that can't be read is an error, not an absence.
 #[cfg(any(feature = "ui", feature = "host"))]
 pub fn holding_process(terminal: TerminalId, kind: Kind) -> io::Result<Option<i32>> {
     let directory = directory(kind).map_err(io::Error::other)?;
@@ -1027,11 +1526,25 @@ pub fn holding_process(terminal: TerminalId, kind: Kind) -> io::Result<Option<i3
 
 #[cfg(any(feature = "ui", feature = "host"))]
 fn holding_process_in(directory: &Path, terminal: TerminalId) -> io::Result<Option<i32>> {
+    holding_process_in_boot(directory, terminal, crate::daemon::read_boot_id)
+}
+
+#[cfg(any(feature = "ui", feature = "host"))]
+fn holding_process_in_boot(
+    directory: &Path,
+    terminal: TerminalId,
+    read_boot_id: impl FnOnce() -> io::Result<BootId>,
+) -> io::Result<Option<i32>> {
     match read(&socket(directory, terminal).with_extension("json")) {
-        Ok(record) => Ok([record.holder, record.root]
-            .into_iter()
-            .find(Process::is_current)
-            .map(|process| process.pid)),
+        Ok(record) => {
+            if record.boot != read_boot_id()? {
+                return Ok(None);
+            }
+            Ok([record.holder, record.root]
+                .into_iter()
+                .find(Process::is_current)
+                .map(|process| process.pid))
+        }
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error),
     }
@@ -1117,7 +1630,31 @@ fn discover_inner(
             return Err("holder inventory exceeds session limit".into());
         }
     }
+    if kind == Kind::Terminal && !recovery {
+        remove_orphaned_ledgers(directory);
+    }
     Ok(records)
+}
+
+/// A holder of an older version removes its record and doesn't know of the
+/// ledger beside it. One is only ever begun beside a record.
+#[cfg(feature = "host")]
+fn remove_orphaned_ledgers(directory: &Path) {
+    let Ok(entries) = fs::read_dir(directory) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().is_some_and(|extension| extension == TYPED)
+            && is_named_for_terminal(&path)
+            && path
+                .with_extension("json")
+                .symlink_metadata()
+                .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+        {
+            let _ = fs::remove_file(path);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1224,12 +1761,26 @@ mod tests {
             let staging = staged_record(&directory);
             let note = exit_note(&directory, TerminalId::new());
             write_private(&note, b"note");
+            let ledger = typed(&directory, TerminalId::new());
+            write_private(&ledger, b"typed");
+            let frozen = directory.join(format!(
+                "{}.0123456789abcdef.{FROZEN_NOTE}",
+                TerminalId::new()
+            ));
+            let anon_frozen = directory.join(format!("anon.fedcba9876543210.{FROZEN_NOTE}"));
+            write_private(&frozen, b"v1 old-boot - - - 1 2\n");
+            write_private(&anon_frozen, b"v1 old-boot - - - 1 2\n");
             let receipt = directory.join("retained.closed");
             let unrelated = directory.join(".cagents-tmp-foreign");
             write_private(&receipt, b"receipt");
             write_private(&unrelated, b"other");
             let link = directory.join(".cagents-tmp-0123456789abcdef0123456789abcdef");
             std::os::unix::fs::symlink(&receipt, &link).unwrap();
+            let frozen_link = directory.join(format!(
+                "{}.aaaaaaaaaaaaaaaa.{FROZEN_NOTE}",
+                TerminalId::new()
+            ));
+            std::os::unix::fs::symlink(&receipt, &frozen_link).unwrap();
             let observe = || {
                 observe_records(
                     &directory,
@@ -1246,9 +1797,13 @@ mod tests {
             assert!(!torn.exists());
             assert!(!staging.exists());
             assert!(!note.exists());
+            assert!(!ledger.exists());
+            assert!(!frozen.exists());
+            assert!(!anon_frozen.exists());
             assert_eq!(read(&old).unwrap().boot, previous.boot_id);
             assert_eq!(fs::read(&unrelated).unwrap(), b"other");
             assert!(link.is_symlink());
+            assert!(frozen_link.is_symlink());
             assert_eq!(fs::read(&receipt).unwrap(), b"receipt");
             assert_eq!(
                 observe().unwrap_err().kind(),
@@ -1263,7 +1818,12 @@ mod tests {
     #[test]
     fn absent_torn_and_same_boot_leases_preserve_strict_discovery() {
         let proof = crate::daemon::new_host_session_proof().unwrap();
-        let same_boot = crate::daemon::lock_owner_bytes(std::process::id(), &proof).unwrap();
+        let same_boot = crate::daemon::lock_owner_bytes(
+            std::process::id(),
+            &proof,
+            crate::model::DaemonTurn::FIRST,
+        )
+        .unwrap();
         for lease in [None, Some(b"{".as_slice()), Some(&same_boot)] {
             let root = crate::test_fixture::tempdir_with_prefix("holder-reboot-").unwrap();
             let paths = fixture_runtime(root.path());
@@ -1778,18 +2338,19 @@ mod tests {
         assert!(holding_process_in(&directory, unreadable).is_err());
     }
 
-    /// Adoption can turn these down; none of them makes the holder less alive.
-    #[cfg(feature = "ui")]
+    /// Adoption can turn these down; none of them makes a same-boot holder less
+    /// alive. A record from a previous boot cannot match a process in this boot
+    /// even if its `(pid, start)` collides after reboot.
+    #[cfg(any(feature = "ui", feature = "host"))]
     #[test]
     fn a_live_holder_counts_whatever_its_record_says_about_itself() {
         let root = tempfile::tempdir().unwrap();
         let directory = root.path().join("holders");
         crate::secure_file::prepare_private_directory(&directory).unwrap();
-        let foreign: [fn(&mut Record); 4] = [
+        let foreign: [fn(&mut Record); 3] = [
             |record| record.version = u32::MAX,
             |record| record.application = "another.application".into(),
             |record| record.kind = Kind::Native,
-            |record| record.boot = BootId::new("another-boot"),
         ];
         for change in foreign {
             let mut record = record();
@@ -1813,6 +2374,35 @@ mod tests {
                     .is_none()
             );
         }
+
+        // A pre-reboot record whose `(pid, start)` collides with a live process
+        // in the current boot is ignored as dead.
+        let mut prior_boot = record();
+        prior_boot.boot = BootId::new("another-boot");
+        prior_boot.create(&directory).unwrap();
+        assert!(
+            holding_process_in(&directory, prior_boot.terminal)
+                .unwrap()
+                .is_none()
+        );
+
+        // Failing to read the current boot ID fails closed on an existing
+        // record, while a missing record takes the fast path without reading it.
+        let existing = record();
+        existing.create(&directory).unwrap();
+        assert!(
+            holding_process_in_boot(&directory, existing.terminal, || {
+                Err(io::Error::other("boot id unavailable"))
+            })
+            .is_err()
+        );
+        assert!(
+            holding_process_in_boot(&directory, TerminalId::new(), || {
+                panic!("missing record should not query boot id")
+            })
+            .unwrap()
+            .is_none()
+        );
 
         // Its terminal's root process outlived the holder.
         let mut orphaned = record();
@@ -1870,9 +2460,8 @@ mod tests {
             let (observer, _) = crate::descriptor::accept(&listener).unwrap();
             // Reaching a long endpoint leaves this thread where it was.
             assert_eq!(std::env::current_dir().unwrap(), working_directory);
-            drop((
-                client, server, deadline, bounded, observed, observer, listener,
-            ));
+            drop((client, server, deadline, bounded, observed, observer));
+            crate::daemon::shut_down_test_listener(listener);
             let mut proof = record();
             proof.terminal = endpoint
                 .file_name()
@@ -2166,7 +2755,9 @@ mod tests {
         let mut stale = record();
         stale.holder.start += 1;
         stale.create(directory.path()).unwrap();
-        fs::write(socket(directory.path(), stale.terminal), "stale endpoint").unwrap();
+        crate::daemon::shut_down_test_listener(
+            bind(&socket(directory.path(), stale.terminal)).unwrap(),
+        );
         let target = directory.path().join("untouched");
         fs::write(&target, "foreign file").unwrap();
         let link = directory.path().join(format!("{}.json", TerminalId::new()));
@@ -2226,6 +2817,63 @@ mod tests {
     }
 
     #[test]
+    fn frozen_journal_names_are_validated_and_ignored_by_discovery() {
+        let id = TerminalId::new();
+        for valid in [
+            format!("{id}.0123456789abcdef.{FROZEN_NOTE}"),
+            format!("anon.fedcba9876543210.{FROZEN_NOTE}"),
+        ] {
+            assert!(
+                is_frozen_journal_name(std::ffi::OsStr::new(&valid)),
+                "{valid}"
+            );
+            assert!(
+                !is_discovery_record(std::ffi::OsStr::new(&valid)),
+                "{valid}"
+            );
+        }
+        for invalid in [
+            format!("{id}.0123456789ABCDEF.{FROZEN_NOTE}"),
+            format!("{id}.0123456789abcde.{FROZEN_NOTE}"),
+            format!("{id}.0123456789abcdef0.{FROZEN_NOTE}"),
+            format!(
+                "{}.0123456789abcdef.{FROZEN_NOTE}",
+                id.to_string().to_uppercase()
+            ),
+            format!("other.0123456789abcdef.{FROZEN_NOTE}"),
+            format!("0123456789abcdef.{FROZEN_NOTE}"),
+            format!("{id}.extra.0123456789abcdef.{FROZEN_NOTE}"),
+            "anon.0123456789abcdef.json".to_owned(),
+            format!("{id}.{FROZEN_NOTE}"),
+        ] {
+            assert!(
+                !is_frozen_journal_name(std::ffi::OsStr::new(&invalid)),
+                "{invalid}"
+            );
+        }
+
+        let directory = crate::test_fixture::tempdir_with_prefix("holder-frozen-").unwrap();
+        let directory = directory.path();
+        let live = record();
+        live.create(directory).unwrap();
+        fs::write(
+            directory.join(format!("{}.0123456789abcdef.{FROZEN_NOTE}", live.terminal)),
+            b"v1 boot - - - 1 2\n",
+        )
+        .unwrap();
+        fs::write(
+            directory.join(format!("anon.fedcba9876543210.{FROZEN_NOTE}")),
+            b"v1 boot - - - 1 2\n",
+        )
+        .unwrap();
+        let entries = observed_directory(directory).unwrap().unwrap();
+        let discovered: Vec<PathBuf> = discovery_paths(entries)
+            .collect::<io::Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(discovered, vec![live.path(directory)]);
+    }
+
+    #[test]
     fn zombie_count_observes_children_without_consuming_status() {
         let mut child = std::process::Command::new("true").spawn().unwrap();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
@@ -2253,5 +2901,334 @@ mod tests {
             child.wait().unwrap().success(),
             "diagnostics consumed the exit status"
         );
+    }
+
+    #[cfg(feature = "host")]
+    #[test]
+    fn record_remove_unlinks_socket_before_record_and_refuses_live_or_replaced_entries() {
+        let root = crate::test_fixture::tempdir_with_prefix("holder-remove-").unwrap();
+        let directory = root.path();
+        crate::secure_file::prepare_private_directory(directory).unwrap();
+
+        let owner = record();
+        let endpoint = socket(directory, owner.terminal);
+        let record_path = owner.path(directory);
+        let exit = exit_note(directory, owner.terminal);
+        let ledger = typed(directory, owner.terminal);
+
+        // 1. Unlink order: `<id>` socket is unlinked while `<id>.json` still exists,
+        // and `<id>.json` is unlinked only after the socket is gone.
+        owner.create(directory).unwrap();
+        crate::daemon::shut_down_test_listener(bind(&endpoint).unwrap());
+        write_private(&exit, b"exit");
+        write_private(&ledger, b"typed");
+        let mut saw_socket_phase = false;
+        let mut saw_record_phase = false;
+        let removed = owner
+            .remove_checked(
+                directory,
+                None,
+                || {
+                    saw_socket_phase = true;
+                    assert!(
+                        record_path.exists(),
+                        "discovery record must still exist when unlinking socket"
+                    );
+                    assert!(endpoint.exists());
+                },
+                || {
+                    saw_record_phase = true;
+                    assert!(
+                        !endpoint.exists(),
+                        "socket must be unlinked before discovery record"
+                    );
+                    assert!(record_path.exists());
+                },
+            )
+            .unwrap();
+        assert!(removed);
+        assert!(saw_socket_phase && saw_record_phase);
+        assert!(!endpoint.exists());
+        assert!(!record_path.exists());
+        assert!(!exit.exists());
+        assert!(!ledger.exists());
+
+        // 2. Live listener refuses unlink of both socket and discovery record.
+        owner.create(directory).unwrap();
+        let listener = bind(&endpoint).unwrap();
+        assert!(!owner.remove_checked(directory, None, || {}, || {}).unwrap());
+        assert!(endpoint.exists());
+        assert_eq!(read(&record_path).unwrap(), owner);
+        let client = connect(&endpoint).unwrap();
+        let (server, _) = crate::descriptor::accept(&listener).unwrap();
+        drop((client, server));
+        crate::daemon::shut_down_test_listener(listener);
+
+        // 3. Mismatched expected socket `(dev, ino)` refuses unlink.
+        let socket_meta = fs::symlink_metadata(&endpoint).unwrap();
+        assert!(
+            !owner
+                .remove_checked(
+                    directory,
+                    Some((socket_meta.dev(), socket_meta.ino().wrapping_add(1))),
+                    || {},
+                    || {},
+                )
+                .unwrap()
+        );
+        assert!(endpoint.exists());
+        assert_eq!(read(&record_path).unwrap(), owner);
+
+        // 4. Socket replaced with a new inode between probe and unlink is preserved.
+        let parked_socket = directory.join("parked-old-socket");
+        let mut replacement_listener = None;
+        let removed = owner
+            .remove_checked(
+                directory,
+                Some((socket_meta.dev(), socket_meta.ino())),
+                || {
+                    fs::rename(&endpoint, &parked_socket).unwrap();
+                    replacement_listener = Some(bind(&endpoint).unwrap());
+                },
+                || panic!("record unlink must not run after socket replacement"),
+            )
+            .unwrap();
+        assert!(!removed);
+        assert!(endpoint.exists());
+        assert_eq!(read(&record_path).unwrap(), owner);
+        let listener = replacement_listener.take().unwrap();
+        let client = connect(&endpoint).unwrap();
+        let (server, _) = crate::descriptor::accept(&listener).unwrap();
+        drop((client, server));
+        crate::daemon::shut_down_test_listener(listener);
+        fs::remove_file(&endpoint).unwrap();
+        fs::remove_file(&parked_socket).unwrap();
+
+        // 5. Discovery record replaced with a new inode between read and unlink is
+        // preserved in both `remove_checked` and `remove_record_with_hook`.
+        let mut successor = owner.clone();
+        successor.holder.start += 1;
+        let parked_record = directory.join("parked-old-record");
+        write_private(&exit, b"exit");
+        let removed = owner
+            .remove_checked(
+                directory,
+                None,
+                || {},
+                || {
+                    fs::rename(&record_path, &parked_record).unwrap();
+                    successor.create(directory).unwrap();
+                },
+            )
+            .unwrap();
+        assert!(!removed);
+        assert_eq!(read(&record_path).unwrap(), successor);
+        assert!(exit.exists());
+        fs::remove_file(&record_path).unwrap();
+        fs::remove_file(&parked_record).unwrap();
+
+        owner.create(directory).unwrap();
+        owner
+            .remove_record_with_hook(directory, || {
+                fs::rename(&record_path, &parked_record).unwrap();
+                successor.create(directory).unwrap();
+            })
+            .unwrap();
+        assert_eq!(read(&record_path).unwrap(), successor);
+        assert!(exit.exists());
+        fs::remove_file(&record_path).unwrap();
+        fs::remove_file(&parked_record).unwrap();
+        fs::remove_file(&exit).unwrap();
+
+        // 6. A non-socket file at the socket path refuses removal of both files.
+        owner.create(directory).unwrap();
+        write_private(&endpoint, b"not a socket");
+        owner.remove(directory);
+        assert_eq!(fs::read(&endpoint).unwrap(), b"not a socket");
+        assert_eq!(read(&record_path).unwrap(), owner);
+        fs::remove_file(&endpoint).unwrap();
+        fs::remove_file(&record_path).unwrap();
+
+        // 7. Non-NotFound `fstatat` errors propagate with `raw_os_error()` intact.
+        if crate::daemon::current_uid() != 0 {
+            owner.create(directory).unwrap();
+            let dir_root = crate::fs_safety::Root::open_local(directory).unwrap();
+            let meta = fs::symlink_metadata(&record_path).unwrap();
+            fs::set_permissions(directory, fs::Permissions::from_mode(0o000)).unwrap();
+            let stat_err = owner.remove_record_matching(&dir_root, meta.dev(), meta.ino());
+            fs::set_permissions(directory, fs::Permissions::from_mode(0o700)).unwrap();
+            assert_eq!(stat_err.unwrap_err().raw_os_error(), Some(libc::EACCES));
+            assert!(record_path.exists());
+            fs::remove_file(&record_path).unwrap();
+        }
+    }
+
+    #[cfg(feature = "host")]
+    #[test]
+    fn previous_boot_cleanup_sweeps_only_verified_prior_boot_closed_receipts() {
+        let current = crate::daemon::new_host_session_proof().unwrap();
+        let previous = crate::model::HostSessionProof {
+            boot_id: BootId::new(uuid::Uuid::new_v4().to_string()),
+            ..current.clone()
+        };
+        let older = BootId::new(uuid::Uuid::new_v4().to_string());
+
+        for kind in [Kind::Terminal, Kind::Native] {
+            let root = crate::test_fixture::tempdir_with_prefix("holder-closed-gc-").unwrap();
+            let paths = fixture_runtime(root.path());
+            drop(crate::daemon::HostLease::acquire(&paths, &previous).unwrap());
+            let directory = paths.directory.join(kind.directory_name());
+            crate::secure_file::prepare_private_directory(&directory).unwrap();
+
+            let receipt_name = |rec: &Record| {
+                format!(
+                    "{}-{}-{}.closed",
+                    rec.terminal, rec.holder.pid, rec.holder.start
+                )
+            };
+            let receipt_json = |rec: &Record| {
+                serde_json::to_vec(&serde_json::json!({
+                    "record": rec,
+                    "sources": [],
+                }))
+                .unwrap()
+            };
+
+            let prev_record = Record {
+                kind,
+                boot: previous.boot_id.clone(),
+                ..record()
+            };
+            let prev_receipt = directory.join(receipt_name(&prev_record));
+            write_private(&prev_receipt, &receipt_json(&prev_record));
+
+            let older_record = Record {
+                kind,
+                boot: older.clone(),
+                ..record()
+            };
+            let older_receipt = directory.join(receipt_name(&older_record));
+            write_private(&older_receipt, &receipt_json(&older_record));
+
+            let current_record = Record {
+                kind,
+                boot: current.boot_id.clone(),
+                ..record()
+            };
+            let current_receipt = directory.join(receipt_name(&current_record));
+            let current_bytes = receipt_json(&current_record);
+            write_private(&current_receipt, &current_bytes);
+
+            let corrupt_record = Record {
+                kind,
+                boot: previous.boot_id.clone(),
+                ..record()
+            };
+            let corrupt_receipt = directory.join(receipt_name(&corrupt_record));
+            write_private(&corrupt_receipt, b"{");
+
+            let empty_boot_record = Record {
+                kind,
+                boot: BootId::new(""),
+                ..record()
+            };
+            let empty_boot_receipt = directory.join(receipt_name(&empty_boot_record));
+            write_private(&empty_boot_receipt, &receipt_json(&empty_boot_record));
+
+            let missing_boot_record = Record {
+                kind,
+                boot: previous.boot_id.clone(),
+                ..record()
+            };
+            let missing_boot_receipt = directory.join(receipt_name(&missing_boot_record));
+            let mut missing_boot_value = serde_json::json!({
+                "record": &missing_boot_record,
+                "sources": [],
+            });
+            missing_boot_value["record"]
+                .as_object_mut()
+                .unwrap()
+                .remove("boot");
+            write_private(
+                &missing_boot_receipt,
+                &serde_json::to_vec(&missing_boot_value).unwrap(),
+            );
+
+            let other_kind = match kind {
+                Kind::Terminal => Kind::Native,
+                Kind::Native => Kind::Terminal,
+            };
+            let wrong_kind_record = Record {
+                kind: other_kind,
+                boot: previous.boot_id.clone(),
+                ..record()
+            };
+            let wrong_kind_receipt = directory.join(receipt_name(&wrong_kind_record));
+            write_private(&wrong_kind_receipt, &receipt_json(&wrong_kind_record));
+
+            let mismatched_name_record = Record {
+                kind,
+                boot: previous.boot_id.clone(),
+                ..record()
+            };
+            let mismatched_name_receipt = directory.join(format!(
+                "{}-{}-{}.closed",
+                TerminalId::new(),
+                mismatched_name_record.holder.pid,
+                mismatched_name_record.holder.start
+            ));
+            write_private(
+                &mismatched_name_receipt,
+                &receipt_json(&mismatched_name_record),
+            );
+
+            let unsafe_record = Record {
+                kind,
+                boot: previous.boot_id.clone(),
+                ..record()
+            };
+            let unsafe_receipt = directory.join(receipt_name(&unsafe_record));
+            write_private(&unsafe_receipt, &receipt_json(&unsafe_record));
+            fs::set_permissions(&unsafe_receipt, fs::Permissions::from_mode(0o640)).unwrap();
+
+            let link_record = Record {
+                kind,
+                boot: previous.boot_id.clone(),
+                ..record()
+            };
+            let link_receipt = directory.join(receipt_name(&link_record));
+            std::os::unix::fs::symlink(&current_receipt, &link_receipt).unwrap();
+
+            let hardlinked_record = Record {
+                kind,
+                boot: previous.boot_id.clone(),
+                ..record()
+            };
+            let hardlinked_receipt = directory.join(receipt_name(&hardlinked_record));
+            let hardlinked_alias = directory.join("hardlinked-receipt-alias");
+            write_private(&hardlinked_receipt, &receipt_json(&hardlinked_record));
+            fs::hard_link(&hardlinked_receipt, &hardlinked_alias).unwrap();
+
+            let _lease = crate::daemon::HostLease::acquire(&paths, &current).unwrap();
+
+            assert!(
+                !prev_receipt.exists(),
+                "{kind:?} previous-boot receipt must be swept"
+            );
+            assert!(
+                !older_receipt.exists(),
+                "{kind:?} older-boot receipt must be swept"
+            );
+            assert_eq!(fs::read(&current_receipt).unwrap(), current_bytes);
+            assert_eq!(fs::read(&corrupt_receipt).unwrap(), b"{");
+            assert!(empty_boot_receipt.exists());
+            assert!(missing_boot_receipt.exists());
+            assert!(wrong_kind_receipt.exists());
+            assert!(mismatched_name_receipt.exists());
+            assert!(unsafe_receipt.exists());
+            assert!(link_receipt.is_symlink());
+            assert!(hardlinked_receipt.exists());
+            assert!(hardlinked_alias.exists());
+        }
     }
 }

@@ -1425,7 +1425,7 @@ fn an_account_phrase_says_when_its_reading_is_stale_or_missing() {
     unknown.label = None;
     assert_eq!(
         account_phrase(&unknown, 0),
-        "claude/system: allowance unknown"
+        "claude/system: usage limit unknown"
     );
     unknown.status = Some(cagents::account::UsageStatus::NeedsLogin);
     assert_eq!(account_phrase(&unknown, 0), "claude/system: needs sign-in");
@@ -1441,17 +1441,17 @@ fn an_account_phrase_shows_its_label_as_a_listing_does() {
     labelled.label = Some("team\n\u{202E}plan\u{200B}".into());
     assert_eq!(
         account_phrase(&labelled, 0),
-        "claude team plan: allowance unknown"
+        "claude team plan: usage limit unknown"
     );
     labelled.label = Some("Team plan shared with the design group".into());
     assert_eq!(
         account_phrase(&labelled, 0),
-        "claude Team plan shared with t…: allowance unknown"
+        "claude Team plan shared with t…: usage limit unknown"
     );
     labelled.label = Some("\u{200B} \t".into());
     assert_eq!(
         account_phrase(&labelled, 0),
-        "claude/system: allowance unknown"
+        "claude/system: usage limit unknown"
     );
 }
 
@@ -2190,7 +2190,11 @@ fn topology_and_rollup_human_format_nested_sessions_and_usage() {
     assert!(tree.contains("Lead"));
     assert!(tree.contains("└─ ") && tree.contains("Worker") && tree.contains("ctx 50.0k (50%)"));
 
-    let rollup = rollup_human(&cagents::agent_execution::topology::build_rollup(&sessions));
+    let rollup = rollup_human(
+        &cagents::agent_execution::topology::build_rollup(&sessions),
+        &BTreeMap::new(),
+        &[],
+    );
     assert!(rollup.contains("Total: 2 chats and terminals"));
     assert!(rollup.contains("ctx 90.0k (max 50%)"));
     assert!(rollup.contains("cagents"));
@@ -2222,7 +2226,11 @@ fn tree_and_rollup_show_control_characters_in_names_as_spaces() {
     let tree = topology_human(&cagents::agent_execution::topology::build_topology(
         &sessions,
     ));
-    let rollup = rollup_human(&cagents::agent_execution::topology::build_rollup(&sessions));
+    let rollup = rollup_human(
+        &cagents::agent_execution::topology::build_rollup(&sessions),
+        &BTreeMap::new(),
+        &[],
+    );
     // In its own line and among the pending approvals.
     assert_eq!(tree.matches("Fix [2Jit now").count(), 2, "{tree}");
     assert!(rollup.contains("cag ents"), "{rollup}");
@@ -2366,9 +2374,11 @@ fn rollup_and_topology_human_surface_cold_caches_providers_accounts_and_blocks()
     );
     assert!(tree.contains("Pending approvals (1):"));
 
-    let rollup = rollup_human(&cagents::agent_execution::topology::build_rollup_at(
-        &sessions, now,
-    ));
+    let rollup = rollup_human(
+        &cagents::agent_execution::topology::build_rollup_at(&sessions, now),
+        &BTreeMap::new(),
+        &[],
+    );
     assert!(
         rollup.contains("1 cold cache (180.0k)"),
         "expected cold cache summary in rollup:\n{rollup}"
@@ -2380,6 +2390,267 @@ fn rollup_and_topology_human_surface_cold_caches_providers_accounts_and_blocks()
     assert!(
         rollup.contains("Accounts: personal 1, work 1"),
         "expected account breakdown in rollup:\n{rollup}"
+    );
+}
+
+#[test]
+fn rollup_human_shows_channel_titles_and_short_unique_ids() {
+    let titled: ChannelId = "2d1a5c66-07b4-4c95-ae6c-dee2efafc907".parse().unwrap();
+    let blank: ChannelId = "8f3b19a0-1234-4c95-ae6c-dee2efafc907".parse().unwrap();
+    let unknown: ChannelId = "a4c901de-5678-4c95-ae6c-dee2efafc907".parse().unwrap();
+
+    let session_in = |channel: ChannelId, state: ActivityState| {
+        let mut session = entry();
+        session.id = TerminalId::new();
+        session.delegation = None;
+        session.state = state;
+        session.channel = Some(channel);
+        session.project = Some(PathBuf::from("/repos/cagents"));
+        session.project_name = Some("cagents".into());
+        session.worktree = Some(PathBuf::from("/repos/cagents"));
+        live(session)
+    };
+
+    let sessions = Sessions {
+        caller: None,
+        scope: Scope::All,
+        sessions: vec![
+            session_in(titled, ActivityState::Approval),
+            session_in(blank, ActivityState::Working),
+            session_in(unknown, ActivityState::Idle),
+        ],
+    };
+    let titles = BTreeMap::from([(titled, "Rate limiter".to_owned()), (blank, String::new())]);
+    let rollup = rollup_human(
+        &cagents::agent_execution::topology::build_rollup(&sessions),
+        &titles,
+        &[],
+    );
+
+    assert!(
+        rollup.contains("  Rate limiter (2d1a5c66)  1 chat or terminal  (1 waiting)"),
+        "expected titled channel with short ID:\n{rollup}"
+    );
+    assert!(
+        rollup.contains("  8f3b19a0  1 chat or terminal  (1 working)"),
+        "expected empty-titled channel to fall back to short ID:\n{rollup}"
+    );
+    assert!(
+        rollup.contains("  a4c901de  1 chat or terminal  (1 idle)"),
+        "expected unknown channel to fall back to short ID:\n{rollup}"
+    );
+    for full in [titled, blank, unknown] {
+        assert!(
+            !rollup.contains(&full.to_string()),
+            "expected abbreviated ID rather than full UUID {full}:\n{rollup}"
+        );
+    }
+}
+
+#[test]
+fn rollup_human_disambiguates_colliding_channel_prefixes_and_sanitizes_titles() {
+    let first: ChannelId = "2d1a5c66-07b4-4c95-ae6c-dee2efafc907".parse().unwrap();
+    let second: ChannelId = "2d1a5c66-9999-4c95-ae6c-dee2efafc907".parse().unwrap();
+    let long: ChannelId = "55aa1234-1111-4c95-ae6c-dee2efafc907".parse().unwrap();
+
+    let session_in = |channel: ChannelId| {
+        let mut session = entry();
+        session.id = TerminalId::new();
+        session.delegation = None;
+        session.state = ActivityState::Working;
+        session.channel = Some(channel);
+        session.project = Some(PathBuf::from("/repos/cagents"));
+        session.project_name = Some("cagents".into());
+        session.worktree = Some(PathBuf::from("/repos/cagents"));
+        live(session)
+    };
+
+    let long_title = "a".repeat(80);
+    let sessions = Sessions {
+        caller: None,
+        scope: Scope::All,
+        sessions: vec![session_in(first), session_in(second), session_in(long)],
+    };
+    let titles = BTreeMap::from([
+        (first, "Rate\u{1b}[2Jlimiter\u{9b}now".to_owned()),
+        (second, " \u{200b}\t ".to_owned()),
+        (long, long_title.clone()),
+    ]);
+    let rollup = rollup_human(
+        &cagents::agent_execution::topology::build_rollup(&sessions),
+        &titles,
+        &[],
+    );
+
+    assert!(
+        rollup.contains("  Rate [2Jlimiter now (2d1a5c66-0)  1 chat or terminal  (1 working)"),
+        "expected sanitized title and expanded unique prefix:\n{rollup}"
+    );
+    assert!(
+        rollup.contains("  2d1a5c66-9  1 chat or terminal  (1 working)"),
+        "expected invisible-only title to fall back to expanded unique prefix:\n{rollup}"
+    );
+    let expected_clipped = format!("{}…", "a".repeat(TITLE_WIDTH - 1));
+    assert!(
+        rollup.contains(&format!(
+            "  {expected_clipped} (55aa1234-1)  1 chat or terminal  (1 working)"
+        )),
+        "expected long channel title clipped to TITLE_WIDTH:\n{rollup}"
+    );
+    assert!(!rollup.contains(&long_title), "{rollup}");
+    assert!(
+        !rollup.contains(['\u{1b}', '\u{9b}', '\u{200b}']),
+        "{rollup:?}"
+    );
+}
+
+#[test]
+fn rollup_human_disambiguates_against_unlisted_workspace_and_directory_channels() {
+    let listed: ChannelId = "2d1a5c66-07b4-4c95-ae6c-dee2efafc907".parse().unwrap();
+    let unlisted_workspace: ChannelId = "2d1a5c66-9999-4c95-ae6c-dee2efafc907".parse().unwrap();
+    let filtered_out: ChannelId = "2d1a5c66-07bb-4c95-ae6c-dee2efafc907".parse().unwrap();
+    let clean: ChannelId = "55aa1234-1111-4c95-ae6c-dee2efafc907".parse().unwrap();
+    let unlisted_pair_a: ChannelId = "9999aaaa-1111-4c95-ae6c-dee2efafc907".parse().unwrap();
+    let unlisted_pair_b: ChannelId = "9999aaaa-1111-4c95-ae6c-dee2efafc908".parse().unwrap();
+
+    let session_in = |channel: ChannelId, provider: cagents::agent::Provider| {
+        let mut session = entry();
+        session.id = TerminalId::new();
+        session.delegation = None;
+        session.provider = Some(provider);
+        session.state = ActivityState::Working;
+        session.channel = Some(channel);
+        session.project = Some(PathBuf::from("/repos/cagents"));
+        session.project_name = Some("cagents".into());
+        session.worktree = Some(PathBuf::from("/repos/cagents"));
+        live(session)
+    };
+
+    let model_channel = |id: ChannelId, title: &str, ordinal: u32| ModelChannel {
+        id,
+        repository: PathBuf::from("/repos/cagents/.git"),
+        title: title.to_owned(),
+        title_source: Default::default(),
+        ordinal,
+        checkout: None,
+        internal: false,
+        agent_title: None,
+    };
+
+    // Only `listed` appears in the rollup, while `unlisted_workspace` exists in
+    // the workspace model with no active sessions and shares its 8-char prefix.
+    let single = Sessions {
+        caller: None,
+        scope: Scope::All,
+        sessions: vec![session_in(listed, cagents::agent::Provider::Claude)],
+    };
+    let titles = BTreeMap::from([
+        (listed, "Rate limiter".to_owned()),
+        (unlisted_workspace, "Empty channel".to_owned()),
+    ]);
+    let rollup = rollup_human(
+        &cagents::agent_execution::topology::build_rollup(&single),
+        &titles,
+        &[],
+    );
+    assert!(
+        rollup.contains("  Rate limiter (2d1a5c66-0)  1 chat or terminal  (1 working)"),
+        "expected prefix expanded past unlisted workspace channel collision:\n{rollup}"
+    );
+    let model = WorkspaceModel {
+        channels: vec![
+            model_channel(listed, "Rate limiter", 1),
+            model_channel(unlisted_workspace, "Empty channel", 2),
+        ],
+        ..WorkspaceModel::default()
+    };
+    assert_eq!(
+        super::super::channels::channel_in(
+            Some(&model),
+            "2d1a5c66"
+                .parse::<cagents::control::grammar::Handle<ChannelId>>()
+                .unwrap(),
+        )
+        .unwrap_err()
+        .kind,
+        "ambiguous"
+    );
+    assert_eq!(
+        super::super::channels::channel_in(
+            Some(&model),
+            "2d1a5c66-0"
+                .parse::<cagents::control::grammar::Handle<ChannelId>>()
+                .unwrap(),
+        )
+        .unwrap(),
+        listed
+    );
+
+    // Even when the workspace model cannot be read (`channel_titles` empty),
+    // channels filtered out of the session directory still disambiguate the
+    // displayed rollup IDs.
+    let unfiltered = Sessions {
+        caller: None,
+        scope: Scope::All,
+        sessions: vec![
+            session_in(listed, cagents::agent::Provider::Claude),
+            session_in(filtered_out, cagents::agent::Provider::Codex),
+        ],
+    };
+    let known = directory_channels(&unfiltered);
+    let filtered = cagents::agent_execution::topology::SessionFilter {
+        provider: Some(cagents::agent::Provider::Claude),
+        attention: false,
+    }
+    .filter_sessions(unfiltered);
+    let fallback_rollup = rollup_human(
+        &cagents::agent_execution::topology::build_rollup(&filtered),
+        &BTreeMap::new(),
+        &known,
+    );
+    assert!(
+        fallback_rollup.contains("  2d1a5c66-07b4  1 chat or terminal  (1 working)"),
+        "expected prefix expanded past filtered-out directory channel collision:\n{fallback_rollup}"
+    );
+
+    // Collisions only among unlisted workspace channels do not inflate a
+    // non-colliding displayed channel past the compact 8-char prefix.
+    let clean_sessions = Sessions {
+        caller: None,
+        scope: Scope::All,
+        sessions: vec![session_in(clean, cagents::agent::Provider::Claude)],
+    };
+    let clean_titles = BTreeMap::from([
+        (clean, "Clean".to_owned()),
+        (unlisted_pair_a, "Dormant A".to_owned()),
+        (unlisted_pair_b, "Dormant B".to_owned()),
+    ]);
+    let clean_rollup = rollup_human(
+        &cagents::agent_execution::topology::build_rollup(&clean_sessions),
+        &clean_titles,
+        &[],
+    );
+    assert!(
+        clean_rollup.contains("  Clean (55aa1234)  1 chat or terminal  (1 working)"),
+        "expected non-colliding displayed channel to stay compact:\n{clean_rollup}"
+    );
+    let clean_model = WorkspaceModel {
+        channels: vec![
+            model_channel(clean, "Clean", 1),
+            model_channel(unlisted_pair_a, "Dormant A", 2),
+            model_channel(unlisted_pair_b, "Dormant B", 3),
+        ],
+        ..WorkspaceModel::default()
+    };
+    assert_eq!(
+        super::super::channels::channel_in(
+            Some(&clean_model),
+            "55aa1234"
+                .parse::<cagents::control::grammar::Handle<ChannelId>>()
+                .unwrap(),
+        )
+        .unwrap(),
+        clean
     );
 }
 
@@ -2460,7 +2731,7 @@ fn watch_loop_deduplicates_frames_in_tty_and_non_tty_human_modes() {
         WatchOptions {
             interval: Duration::from_secs(3),
             json_output: false,
-            is_terminal: true,
+            clear_screen: true,
         },
         |duration| {
             sleeps.push(duration);
@@ -2493,7 +2764,7 @@ fn watch_loop_deduplicates_frames_in_tty_and_non_tty_human_modes() {
         WatchOptions {
             interval: Duration::from_secs(2),
             json_output: false,
-            is_terminal: false,
+            clear_screen: false,
         },
         |_| index.get() < snapshots.len(),
     )
@@ -2526,7 +2797,7 @@ fn watch_loop_emits_deduplicated_ndjson_and_handles_broken_pipe() {
         WatchOptions {
             interval: Duration::from_secs(1),
             json_output: true,
-            is_terminal: false,
+            clear_screen: false,
         },
         |_| index.get() < frames.len(),
     )
@@ -2564,9 +2835,77 @@ fn watch_loop_emits_deduplicated_ndjson_and_handles_broken_pipe() {
         WatchOptions {
             interval: Duration::from_secs(1),
             json_output: true,
-            is_terminal: false,
+            clear_screen: false,
         },
         |_| true,
     )
     .unwrap();
+}
+
+#[test]
+fn watch_suppresses_ansi_clear_screen_on_dumb_or_empty_term() {
+    assert!(supports_clear_screen(true, Some("xterm-256color")));
+    assert!(supports_clear_screen(true, Some("vt100")));
+    assert!(!supports_clear_screen(true, Some("dumb")));
+    assert!(!supports_clear_screen(true, Some("DUMB")));
+    assert!(!supports_clear_screen(true, Some(" dumb ")));
+    assert!(!supports_clear_screen(true, Some("")));
+    assert!(!supports_clear_screen(true, Some("   ")));
+    assert!(!supports_clear_screen(true, None));
+    assert!(!supports_clear_screen(false, Some("xterm-256color")));
+
+    for term in [Some("dumb"), Some(""), None] {
+        let snapshots = ["frame one", "frame two"];
+        let mut buf = Vec::new();
+        let index = std::cell::Cell::new(0usize);
+        watch_loop(
+            || {
+                let i = index.get();
+                index.set(i + 1);
+                Ok(CommandOutput {
+                    command: "sessions",
+                    data: Value::Null,
+                    human: snapshots[i].to_owned(),
+                })
+            },
+            &mut buf,
+            WatchOptions {
+                interval: Duration::from_secs(2),
+                json_output: false,
+                clear_screen: supports_clear_screen(true, term),
+            },
+            |_| index.get() < snapshots.len(),
+        )
+        .unwrap();
+        let rendered = String::from_utf8(buf).unwrap();
+        assert!(
+            !rendered.contains('\x1b'),
+            "term={term:?} must not emit ANSI escapes: {rendered:?}"
+        );
+        assert_eq!(rendered, "frame one\n---\nframe two\n", "term={term:?}");
+    }
+
+    let mut tty_buf = Vec::new();
+    watch_loop(
+        || {
+            Ok(CommandOutput {
+                command: "sessions",
+                data: Value::Null,
+                human: "frame one".to_owned(),
+            })
+        },
+        &mut tty_buf,
+        WatchOptions {
+            interval: Duration::from_secs(2),
+            json_output: false,
+            clear_screen: supports_clear_screen(true, Some("xterm-256color")),
+        },
+        |_| false,
+    )
+    .unwrap();
+    let tty_rendered = String::from_utf8(tty_buf).unwrap();
+    assert!(
+        tty_rendered.starts_with("\x1b[2J\x1b[HWatching chats and terminals every 2s"),
+        "{tty_rendered:?}"
+    );
 }

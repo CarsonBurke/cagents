@@ -8,10 +8,19 @@ use serde_json::Value;
 use std::{
     ffi::OsStr,
     fs,
-    os::unix::fs::PermissionsExt,
-    path::PathBuf,
+    io::{self, Read, Write},
+    os::{
+        fd::OwnedFd,
+        unix::{
+            fs::{PermissionsExt, symlink},
+            net::{UnixListener, UnixStream},
+        },
+    },
+    path::{Path, PathBuf},
+    process::{Child, Stdio},
     sync::{Mutex, MutexGuard},
-    time::Duration,
+    thread,
+    time::{Duration, Instant},
 };
 
 // A concurrent child spawn can inherit another fixture's still-writable
@@ -68,10 +77,30 @@ impl Fixture {
             .env("XDG_CACHE_HOME", self.root.path().join("cache"))
             .env("PATH", "/usr/bin:/bin")
             .cwd(self.root.path())
-            .timeout(Duration::from_secs(15))
+            // Longer than a command waits for a daemon that is taking over.
+            .timeout(cagents::control::TAKEOVER + Duration::from_secs(25))
             .output_limits(64 * 1024, 64 * 1024)
             .arg("--json")
             .args(args.iter().copied())
+    }
+    /// `program` in the same surroundings, for a test that talks to it.
+    fn process(&self, program: &Path) -> std::process::Command {
+        let mut command = std::process::Command::new(program);
+        for (name, _) in std::env::vars_os() {
+            if name != OsStr::new("CAGENTS_AGENT_AUTHORITY") {
+                command.env_remove(name);
+            }
+        }
+        let root = self.root.path();
+        command
+            .env("HOME", root.join("home"))
+            .env("XDG_RUNTIME_DIR", root.join("run"))
+            .env("XDG_DATA_HOME", root.join("data"))
+            .env("XDG_CONFIG_HOME", root.join("config"))
+            .env("XDG_CACHE_HOME", root.join("cache"))
+            .env("PATH", "/usr/bin:/bin")
+            .current_dir(root);
+        command
     }
     fn run(&self, command: CommandSpec) -> ProcessOutput {
         SystemProcessExecutor
@@ -270,7 +299,7 @@ fn daemon_requests_and_recovery_hints_keep_the_callers_device() {
         },
         work::{Column, Request as WorkRequest, Scope},
     };
-    use std::{io, os::unix::net::UnixListener, sync::mpsc, thread, time::Instant};
+    use std::sync::mpsc;
 
     if !user_fixture::enter() {
         return;
@@ -320,7 +349,9 @@ fn daemon_requests_and_recovery_hints_keep_the_callers_device() {
             stream
                 .set_write_timeout(Some(Duration::from_secs(5)))
                 .unwrap();
-            while let Some(request) = read_frame::<ClientEnvelope>(&mut stream).unwrap() {
+            // An installed CLI first asks which version serves, which the
+            // services before that question don't answer either.
+            while let Ok(Some(request)) = read_frame::<ClientEnvelope>(&mut stream) {
                 let message = match request.request {
                     ClientRequest::Connect { .. } => ServerMessage::Response {
                         response: ServerResponse::Connected {
@@ -591,6 +622,11 @@ fn daemon_requests_and_recovery_hints_keep_the_callers_device() {
             reported,
             "{device}: {value}"
         );
+        assert!(
+            output.stderr.is_empty(),
+            "{device}: {:?}",
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
     // The report listener may have gone away. Its address still names the
     // instance that served this terminal, but an explicit runtime wins.
@@ -698,6 +734,7 @@ fn local_lifecycle_refuses_remote_selection_before_local_or_remote_effects() {
                 "/missing-installer",
             ],
             vec!["restart-windows", "--instance", "missing-instance"],
+            vec!["network"],
         ] {
             let mut args = vec!["--device", device];
             args.extend(command);
@@ -1003,6 +1040,234 @@ exec /bin/sh -c "$last"
     );
 }
 
+/// What a window on another computer says to a bridge, and hears from it, in
+/// the frames any two versions speak: a kind, a stream, a length, and that
+/// many bytes.
+struct Window(UnixStream);
+impl Window {
+    const HELLO: u8 = 1;
+    const OPEN: u8 = 2;
+    const OPENED: u8 = 3;
+    const REFUSED: u8 = 4;
+    const DATA: u8 = 5;
+    const PING: u8 = 9;
+    const PONG: u8 = 10;
+    const GO_AWAY: u8 = 11;
+
+    /// Starts `program` as a bridge, with `options` before the command.
+    fn on(fixture: &Fixture, program: &Path, options: &[&str]) -> (Self, Child) {
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        ours.set_read_timeout(Some(Duration::from_secs(15)))
+            .unwrap();
+        // The builder holds the bridge's end of the session until it is gone.
+        let bridge = fixture
+            .process(program)
+            .args(options)
+            .args(["daemon", "bridge", "--multiplex"])
+            .stdin(OwnedFd::from(theirs.try_clone().unwrap()))
+            .stdout(OwnedFd::from(theirs))
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut window = Self(ours);
+        window.say(Self::HELLO, 0, b"cagents-multiplex\0\x01");
+        window.hears(Self::HELLO);
+        (window, bridge)
+    }
+    fn say(&mut self, kind: u8, stream: u32, payload: &[u8]) {
+        let mut frame = vec![kind];
+        frame.extend(stream.to_be_bytes());
+        frame.extend((payload.len() as u32).to_be_bytes());
+        frame.extend(payload);
+        self.0.write_all(&frame).unwrap();
+    }
+    fn hears(&mut self, expected: u8) -> Vec<u8> {
+        loop {
+            let mut header = [0; 9];
+            self.0.read_exact(&mut header).unwrap();
+            let length = u32::from_be_bytes(header[5..].try_into().unwrap());
+            let mut payload = vec![0; length as usize];
+            self.0.read_exact(&mut payload).unwrap();
+            if header[0] == expected {
+                return payload;
+            }
+        }
+    }
+    fn ping(&mut self) {
+        self.say(Self::PING, 0, &[0; 8]);
+        self.hears(Self::PONG);
+    }
+    fn echoes(&mut self, stream: u32, words: &str) {
+        self.say(Self::DATA, stream, words.as_bytes());
+        assert_eq!(self.hears(Self::DATA), words.as_bytes());
+    }
+}
+
+/// The command a fixture's bridges are started as, which an update repoints.
+struct Installed<'a>(&'a Path);
+impl Installed<'_> {
+    fn path(&self) -> PathBuf {
+        self.0.join("installed")
+    }
+    fn becomes(&self, program: &Path) {
+        symlink(program, self.0.join("next")).unwrap();
+        fs::rename(self.0.join("next"), self.path()).unwrap();
+    }
+    fn becomes_script(&self, name: &str, script: &str) {
+        let program = self.0.join(name);
+        fs::write(&program, format!("#!/bin/sh\n{script}\n")).unwrap();
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
+        self.becomes(&program);
+    }
+}
+
+/// An update of a device repoints the command its bridges were started as. A
+/// bridge goes on as the new version, in the same process and with its streams
+/// open, and doesn't become one that couldn't.
+#[test]
+fn a_bridge_becomes_the_installed_version_with_its_streams_open() {
+    if !user_fixture::enter() {
+        return;
+    }
+    let fixture = Fixture::new();
+    let root = fixture.root.path();
+    let directory = root
+        .join("run")
+        .join(cagents::instance::RUNTIME_SUBDIRECTORY);
+    cagents::secure_file::prepare_private_directory(&directory).unwrap();
+    let daemon =
+        UnixListener::bind(directory.join(cagents::terminal_ipc::SOCKET_FILE_NAME)).unwrap();
+    thread::spawn(move || {
+        for connection in daemon.incoming() {
+            let connection = connection.unwrap();
+            thread::spawn(move || io::copy(&mut &connection, &mut &connection));
+        }
+    });
+
+    let told = |name: &str| fs::read_to_string(root.join(name)).unwrap_or_default();
+    let installed = Installed(root);
+    installed.becomes(&fixture.cli);
+    let (mut window, mut bridge) = Window::on(&fixture, &installed.path(), &["--no-start"]);
+    window.say(Window::OPEN, 1, &[]);
+    window.hears(Window::OPENED);
+    window.echoes(1, "before any update");
+
+    // As a version that doesn't know the argument answers.
+    installed.becomes_script("older", r#"echo "$*" >> "${0%/*}/refused"; exit 2"#);
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while told("refused").is_empty() {
+        assert!(
+            Instant::now() < deadline,
+            "the installed version was not tried"
+        );
+        window.ping();
+        thread::sleep(Duration::from_millis(20));
+    }
+    for _ in 0..5 {
+        window.ping();
+        thread::sleep(Duration::from_millis(20));
+    }
+    window.echoes(1, "still the version it was");
+    assert_eq!(
+        told("refused"),
+        "--no-start daemon bridge --multiplex --carry 2\n"
+    );
+
+    let next = format!(
+        r#"echo "$$" >> "${{0%/*}}/became"; exec '{}' "$@""#,
+        fixture.cli.display()
+    );
+    installed.becomes_script("newer", &next);
+    let process = bridge.id().to_string();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !told("became").lines().any(|line| line == process) {
+        assert!(Instant::now() < deadline, "{:?}", told("became"));
+        window.ping();
+        thread::sleep(Duration::from_millis(20));
+    }
+    window.echoes(1, "the same stream");
+    window.say(Window::OPEN, 2, &[]);
+    window.hears(Window::OPENED);
+    window.echoes(2, "another stream");
+    // Once in a process of its own, then in the bridge's.
+    assert_eq!(told("became").lines().count(), 2);
+
+    drop(window);
+    assert!(bridge.wait().unwrap().success());
+}
+
+/// A bridge that is no longer the installed version, and can't become it,
+/// would start the service of the version before the update. It has the window
+/// connect again, which starts the installed one.
+#[test]
+fn a_replaced_bridge_leaves_starting_the_service_to_the_installed_version() {
+    if !user_fixture::enter() {
+        return;
+    }
+    let fixture = Fixture::new();
+    let installed = Installed(fixture.root.path());
+    installed.becomes(&fixture.cli);
+    let (mut window, mut bridge) = Window::on(&fixture, &installed.path(), &[]);
+
+    installed.becomes_script("other", "exit 2");
+    window.say(Window::OPEN, 1, &[]);
+    assert_eq!(window.hears(Window::REFUSED), [4]);
+    window.hears(Window::GO_AWAY);
+    assert!(!fixture.root.path().join("spawned").exists());
+
+    drop(window);
+    assert!(bridge.wait().unwrap().success());
+}
+
+/// Another computer asks whatever is installed here, and learns why nothing
+/// will come of it, without a service that runs or is started.
+#[test]
+fn another_computer_is_answered_without_a_service() {
+    if !user_fixture::enter() {
+        return;
+    }
+    let fixture = Fixture::new();
+    let ask = |questions: &str| {
+        let mut command = fixture.process(&fixture.cli);
+        let mut asked = command
+            .arg("network")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut input = asked.stdin.take().unwrap();
+        input.write_all(questions.as_bytes()).unwrap();
+        drop(input);
+        let output = asked.wait_with_output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .collect::<Vec<_>>()
+    };
+    let answers = ask(concat!(
+        r#"{"ask":"hello"}"#,
+        "\n",
+        r#"{"ask":"status"}"#,
+        "\n",
+        r#"{"ask":"go","version":"9.9.9","press":"one","by":"laptop"}"#,
+        "\n",
+        r#"{"ask":"something later"}"#,
+        "\n",
+    ));
+    assert_eq!(answers.len(), 4, "{answers:?}");
+    assert!(answers[0]["hello"]["version"].is_string(), "{answers:?}");
+    let status = &answers[1]["status"];
+    assert_eq!(status["serving"], false, "{answers:?}");
+    assert!(status.get("running").is_none(), "{answers:?}");
+    // This one lies in no installation.
+    assert!(status["cant"].is_string(), "{answers:?}");
+    assert_eq!(answers[2]["refused"]["reason"], "cant", "{answers:?}");
+    assert_eq!(answers[3]["unsupported"], "something later", "{answers:?}");
+    assert!(!fixture.root.path().join("spawned").exists());
+}
+
 #[test]
 fn a_genuine_ssh_failure_is_not_an_already_stopped_remote_daemon() {
     if !user_fixture::enter() {
@@ -1107,14 +1372,9 @@ fn no_start_daemon_start_still_requires_a_protocol_handshake() {
     if !user_fixture::enter() {
         return;
     }
-    use std::{
-        os::unix::net::UnixListener,
-        sync::{
-            Arc,
-            atomic::{AtomicBool, Ordering},
-        },
-        thread,
-        time::Instant,
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
     };
     let fixture = Fixture::new();
     let runtime = fixture
@@ -1157,4 +1417,42 @@ fn no_start_daemon_start_still_requires_a_protocol_handshake() {
     let error: Value = serde_json::from_slice(&output.stderr).unwrap();
     assert_eq!(error["error"]["kind"], "connection", "{error}");
     assert!(!fixture.root.path().join("spawned").exists());
+}
+
+#[test]
+fn json_flag_after_double_dash_stays_human_and_diagnostics_accepts_local_device() {
+    if !user_fixture::enter() {
+        return;
+    }
+    let fixture = Fixture::new();
+
+    // `--json` after `--` is positional text, not a JSON output flag.
+    let mut human_usage_error = fixture.command(&["send", "--bogus-flag", "id", "--", "--json"]);
+    human_usage_error.arguments.remove(0); // Fixture defaults to --json.
+    let output = fixture.run(human_usage_error);
+    assert_eq!(output.exit_code, Some(2), "{output:?}");
+    assert!(output.stdout.is_empty(), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.starts_with("cagents: "), "{stderr}");
+    assert!(serde_json::from_str::<Value>(&stderr).is_err(), "{stderr}");
+
+    // `--json` before `--` still formats usage errors as JSON.
+    let output = fixture.run(fixture.command(&["send", "--bogus-flag", "id", "--", "hello"]));
+    assert_eq!(output.exit_code, Some(2), "{output:?}");
+    assert!(output.stdout.is_empty(), "{output:?}");
+    let error: Value = serde_json::from_slice(&output.stderr).unwrap();
+    assert_eq!(error["error"]["kind"], "usage", "{error}");
+
+    // `diagnostics` accepts `--device local` and refuses remote devices.
+    let output = fixture.run(fixture.command(&["--device", "local", "diagnostics"]));
+    assert!(output.success, "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(value["command"], "diagnostics", "{value}");
+
+    let output = fixture.run(fixture.command(&["--device", "other", "diagnostics"]));
+    assert_eq!(output.exit_code, Some(1), "{output:?}");
+    assert!(output.stdout.is_empty(), "{output:?}");
+    let error: Value = serde_json::from_slice(&output.stderr).unwrap();
+    assert_eq!(error["error"]["kind"], "diagnostics_local_only", "{error}");
 }

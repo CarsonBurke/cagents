@@ -19,6 +19,8 @@ pub(in crate::app) struct Unfinished {
     settled: HashSet<TerminalId>,
     /// Those that were cut off and wait to go on by themselves.
     waiting: Vec<Chat>,
+    /// Those of `waiting` that need a newer version of cagents first.
+    waiting_for_newer: Vec<TerminalId>,
 }
 
 impl Unfinished {
@@ -27,11 +29,13 @@ impl Unfinished {
             chats,
             settled,
             waiting,
+            waiting_for_newer,
             ..
         } = reply;
         let mut unfinished = Self {
             settled: settled.into_iter().collect(),
             waiting,
+            waiting_for_newer,
             ..Self::default()
         };
         for (index, chat) in chats.iter().enumerate() {
@@ -158,14 +162,16 @@ impl Cagents {
     }
 
     /// How `session`, or an earlier one of its conversation, was cut off,
-    /// while it waits to go on by itself.
-    pub(in crate::app) fn waits_after_cut(&self, session: &Session) -> Option<&Fact> {
-        self.notification_ui
-            .unfinished
+    /// while it waits to go on by itself, and whether it needs a newer version
+    /// of cagents for that.
+    pub(in crate::app) fn waits_after_cut(&self, session: &Session) -> Option<(&Fact, bool)> {
+        let unfinished = &self.notification_ui.unfinished;
+        let chat = unfinished
             .waiting
             .iter()
-            .find(|chat| is_of(chat, session))
-            .map(|chat| &chat.fact)
+            .find(|chat| is_of(chat, session))?;
+        let newer = unfinished.waiting_for_newer.contains(&chat.session);
+        Some((&chat.fact, newer))
     }
 
     /// The daemon no longer has `session` go on. It tells every window of what
@@ -279,6 +285,7 @@ impl Cagents {
                 .chain(unfinished.settled.iter().copied())
                 .collect(),
             waiting: unfinished.waiting.clone(),
+            waiting_for_newer: unfinished.waiting_for_newer.clone(),
             ..Reply::default()
         };
         self.notification_ui.changed(|pending| {

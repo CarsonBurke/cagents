@@ -60,6 +60,28 @@ pub enum AutomationCommand {
         #[arg(help = "Maximum seconds to wait (1 through 3600).")]
         wait_seconds: u64,
     },
+    /// List what agents ask to schedule, or show all that one request would run.
+    #[command(after_help = "Lists the unanswered requests of every open project.")]
+    Proposals {
+        /// Show this request.
+        id: Option<Uuid>,
+    },
+    /// Approve a request to schedule work, and turn its schedule on.
+    Approve {
+        /// Request UUID from automation proposals.
+        id: Uuid,
+        /// Exact revision from automation proposals.
+        #[arg(long)]
+        revision: u64,
+    },
+    /// Decline a request to schedule work.
+    Decline {
+        /// Request UUID from automation proposals.
+        id: Uuid,
+        /// Exact revision from automation proposals.
+        #[arg(long)]
+        revision: u64,
+    },
     /// Create a disabled automation from a JSON definition.
     #[command(after_help = definition_help!())]
     Create {
@@ -76,7 +98,7 @@ pub enum AutomationCommand {
         #[arg(help = super::PAGE_HELP)]
         limit: Option<usize>,
     },
-    /// Read the current saved definition and its revision.
+    /// Read the current saved definition and its revisions.
     Show {
         #[arg(help = "The stable resource ID.")]
         id: Uuid,
@@ -128,7 +150,7 @@ pub enum AutomationCommand {
     },
     /// Run an automation once, now.
     #[command(
-        after_help = "Runs the exact execution revision. Reuse --request-id to retry safely."
+        after_help = "Runs the exact execution revision. Reuse --request-id to retry safely. Returns once the run is accepted, without waiting for it to end; exits 4 only if it could not start, or a retry finds it already failed, cancelled or interrupted. `automation run FIRING_ID` shows how it ended."
     )]
     RunNow {
         #[arg(help = "The stable resource ID.")]

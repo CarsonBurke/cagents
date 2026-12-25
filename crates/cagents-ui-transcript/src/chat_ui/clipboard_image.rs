@@ -20,9 +20,12 @@ pub struct Image {
 }
 
 impl Image {
-    /// How much memory it takes.
-    pub fn byte_len(&self) -> usize {
-        self.bytes.len()
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    pub fn mime(&self) -> &str {
+        &self.mime
     }
 
     /// Past what the image store keeps: such an image is kept as a file

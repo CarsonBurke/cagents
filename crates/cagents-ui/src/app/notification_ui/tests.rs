@@ -3042,7 +3042,7 @@ fn watching_the_daemon_again_delivers_what_is_pending() {
         boot_id: crate::model::BootId::new("returned"),
         host_incarnation: crate::model::HostIncarnation::new("returned"),
     };
-    drop(app.update_notifications(Action::HostBound(proof)));
+    drop(app.update_notifications(Action::HostBound(proof.into())));
     assert_eq!(woken.try_recv(), Ok(()));
 }
 fn lifecycle_notice_fixture() -> (Cagents, uuid::Uuid, u64, uuid::Uuid) {

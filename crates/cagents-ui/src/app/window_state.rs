@@ -16,8 +16,8 @@ use crate::settings::{self, AppSettings};
 use crate::sidebar::{self, ActiveWorktreeKey};
 
 use super::{
-    DIALOG_TRANSITION_DURATION, SaveHealthState, SettingsCategory, context_sections,
-    pane_inspector, pull_request_ui, slots,
+    DIALOG_TRANSITION_DURATION, SaveHealthState, SettingsCategory, WindowFrame, context_sections,
+    pane_inspector, pull_request_branch::BranchState, pull_request_ui, slots,
 };
 
 /// Per-project GitHub availability with a monotonic revision counter so
@@ -121,6 +121,49 @@ pub struct Startup {
     pub(super) bootstrap: Bootstrap,
     pub(super) window_view: Option<WindowView>,
     pub(super) pull_request_memory: pull_request_ui::PullRequestMemory,
+    /// Nothing for a window that keeps nothing, and so goes to no other
+    /// program.
+    pub succession: Option<crate::take_over::Succession>,
+    pub(super) carried: super::carried_state::State,
+}
+
+impl Startup {
+    /// `settings` for this window, which opens as it was last. A program that
+    /// is replaced saves that right before.
+    pub fn placed(&self, settings: iced::window::Settings) -> iced::window::Settings {
+        WindowFrame::of(self.window_view.as_ref()).placed(settings)
+    }
+}
+
+impl Startup {
+    /// Says why window `slot` of this computer opened here, when it may have
+    /// been on a device but that couldn't be read. A device removed since is
+    /// no failure, and one who asked for this computer by name got it.
+    pub fn note_lost_placement(&mut self, slot: &str) {
+        use crate::device::placement;
+        if crate::device::local_chosen() {
+            return;
+        }
+        let (headline, error) = match placement::device(slot) {
+            Err(error) => (
+                "Couldn't read whether this window was on another device, so it opened on this computer.",
+                error,
+            ),
+            Ok(Some(device)) => match crate::device::saved(&device) {
+                Err(error) => (
+                    "Couldn't use the device this window was on, so it opened on this computer.",
+                    error,
+                ),
+                Ok(_) => return,
+            },
+            Ok(None) => return,
+        };
+        self.bootstrap.status.push(StartupFailure {
+            headline,
+            cause: error.to_string(),
+            key: None,
+        });
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -164,6 +207,9 @@ pub struct PullRequestDialog {
     pub(super) candidate: Option<crate::candidates::CandidateId>,
     /// Whether the person changed it, now or before it was put back.
     pub(super) edited: bool,
+    /// The branch as Git has it; `None` without a worktree on one, and where
+    /// the device is too old to be asked.
+    pub(super) reading: Option<Box<BranchState>>,
 }
 
 impl PullRequestDialog {
@@ -172,6 +218,7 @@ impl PullRequestDialog {
             && !self.head.trim().is_empty()
             && !self.base.trim().is_empty()
             && self.retry_confirmation != Some(false)
+            && !self.held()
     }
 }
 
@@ -245,6 +292,103 @@ pub(super) struct WindowView {
     /// from a window saved when closing a tab always closed the chat.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) put_away: Vec<CardId>,
+    /// Absent from a window saved before it kept its size and place.
+    #[serde(default, deserialize_with = "sidebar::known_or_default")]
+    pub(super) frame: WindowFrame,
+    /// How far the strip of the workspace's slots is scrolled, while it is
+    /// the one that shows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) slots_offset: Option<f32>,
+    /// What only another version of cagents knows of this view; see
+    /// [`Whole`].
+    #[serde(skip)]
+    pub(super) unknown: Option<Arc<serde_json::Value>>,
+}
+
+impl WindowView {
+    /// Reads a saved view, with what this version doesn't know of it.
+    pub(super) fn read(saved: serde_json::Value) -> serde_json::Result<Self> {
+        let mut view = <Self as serde::Deserialize>::deserialize(&saved)?;
+        view.unknown = missing_from(saved, &serde_json::to_value(&view)?).map(Arc::new);
+        // Some of it may be known, under a name it had once. With both names
+        // the view couldn't be read.
+        if view.unknown.is_some()
+            && <Self as serde::Deserialize>::deserialize(&serde_json::to_value(Whole(&view))?)
+                .is_err()
+        {
+            view.unknown = None;
+        }
+        Ok(view)
+    }
+
+    /// Has the strip it shows, that of the `slots` or else the channel's or the
+    /// worktree's, scrolled to `offset`.
+    pub(super) fn scroll_strip(
+        &mut self,
+        slots: bool,
+        channel: Option<crate::model::ChannelId>,
+        worktree: Option<&Path>,
+        offset: f32,
+    ) {
+        if slots {
+            self.slots_offset = Some(offset);
+        } else if let Some(channel) = channel {
+            self.channel_offsets.insert(channel, offset);
+        } else if let Some(worktree) = worktree {
+            self.worktree_offsets.insert(worktree.to_owned(), offset);
+        }
+    }
+}
+
+/// A view as it is saved: with what an earlier or a later version wrote in it
+/// and this one doesn't know, so that a window which goes back to that version
+/// finds it as it was.
+pub(super) struct Whole<'a>(pub(super) &'a WindowView);
+
+impl serde::Serialize for Whole<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let Some(unknown) = &self.0.unknown else {
+            return self.0.serialize(serializer);
+        };
+        let mut whole = serde_json::to_value(self.0).map_err(serde::ser::Error::custom)?;
+        add_missing(&mut whole, unknown);
+        whole.serialize(serializer)
+    }
+}
+
+/// The fields of `saved`, at any depth, that `known` doesn't have.
+fn missing_from(saved: serde_json::Value, known: &serde_json::Value) -> Option<serde_json::Value> {
+    let (serde_json::Value::Object(saved), serde_json::Value::Object(known)) = (saved, known)
+    else {
+        return None;
+    };
+    let missing: serde_json::Map<_, _> = saved
+        .into_iter()
+        .filter_map(|(name, value)| {
+            let value = match known.get(&name) {
+                Some(known) => missing_from(value, known)?,
+                None => value,
+            };
+            Some((name, value))
+        })
+        .collect();
+    (!missing.is_empty()).then_some(serde_json::Value::Object(missing))
+}
+
+/// Gives `view` the fields of `missing` that it doesn't have.
+fn add_missing(view: &mut serde_json::Value, missing: &serde_json::Value) {
+    let (serde_json::Value::Object(view), serde_json::Value::Object(missing)) = (view, missing)
+    else {
+        return;
+    };
+    for (name, value) in missing {
+        match view.get_mut(name) {
+            Some(known) => add_missing(known, value),
+            None => {
+                view.insert(name.clone(), value.clone());
+            }
+        }
+    }
 }
 
 /// Has a window open on Home rather than with the panes it showed last. They
@@ -268,6 +412,7 @@ pub(super) struct WindowSidebarBinding {
 pub(super) struct WindowViewSave {
     pub(super) store: Arc<crate::persistence::StateStore>,
     pub(super) view: WindowView,
+    pub(super) carried: Option<u64>,
     pub(super) revision: u64,
     pub(super) committed: Arc<std::sync::Mutex<u64>>,
 }
@@ -281,9 +426,9 @@ impl WindowViewSave {
         if *committed >= self.revision {
             return Ok(());
         }
-        let value = serde_json::to_string(&self.view).map_err(|error| error.to_string())?;
+        let value = serde_json::to_string(&Whole(&self.view)).map_err(|error| error.to_string())?;
         self.store
-            .save_window_view(&value)
+            .save_window_view_carried(&value, self.carried)
             .map_err(|error| error.to_string())?;
         *committed = self.revision;
         Ok(())
@@ -385,6 +530,9 @@ impl SettingsSave {
 }
 
 pub(super) struct WorkspaceSave {
+    /// The unsaved text of open files, where nothing else has it once this
+    /// process is gone.
+    pub(super) edits: Vec<crate::editor::unsaved::Unwritten>,
     /// What settings.toml is to hold, or why this window can't write it. The
     /// workspace is saved either way.
     pub(super) settings: Result<SettingsSave, String>,
@@ -392,26 +540,42 @@ pub(super) struct WorkspaceSave {
     pub(super) flush: std::sync::mpsc::Receiver<Result<(), String>>,
 }
 
-/// Saves the settings and the workspace, and says of each on its own whether
-/// it was: a settings file that can't be written holds back nothing else.
-pub(super) async fn flush_workspace(
-    save: Result<WorkspaceSave, String>,
-) -> (Result<SettingsSaved, String>, Result<(), String>) {
-    let outcome = tokio::task::spawn_blocking(move || {
-        let save = match save {
-            Ok(save) => save,
-            Err(error) => return (Err(error.clone()), Err(error)),
-        };
-        let saved = save.settings.and_then(SettingsSave::run);
-        let result = save
+impl WorkspaceSave {
+    /// Saves the settings and the workspace, and says of each on its own
+    /// whether it was: a settings file that can't be written holds back
+    /// nothing else. The workspace has to be saved `within`, counted from
+    /// here.
+    pub(super) fn run(
+        self,
+        within: Duration,
+    ) -> (Result<SettingsSaved, String>, Result<(), String>) {
+        let until = Instant::now() + within;
+        let saved = self.settings.and_then(SettingsSave::run);
+        let result = self
             .view
             .map_or(Ok(()), |view| view.write())
             .and_then(|()| {
-                save.flush
-                    .recv_timeout(Duration::from_secs(20))
+                self.flush
+                    .recv_timeout(until.saturating_duration_since(Instant::now()))
                     .map_err(|error| format!("this window did not finish saving: {error}"))?
+            })
+            .and_then(|()| {
+                let kept = self.edits.iter().all(|edits| edits.write());
+                kept.then_some(()).ok_or_else(|| {
+                    "the unsaved text of an open file couldn't be kept, so save it first".into()
+                })
             });
         (saved, result)
+    }
+}
+
+/// [`WorkspaceSave::run`] off the event loop.
+pub(super) async fn flush_workspace(
+    save: Result<WorkspaceSave, String>,
+) -> (Result<SettingsSaved, String>, Result<(), String>) {
+    let outcome = tokio::task::spawn_blocking(move || match save {
+        Ok(save) => save.run(Duration::from_secs(20)),
+        Err(error) => (Err(error.clone()), Err(error)),
     })
     .await;
     outcome.unwrap_or_else(|error| {

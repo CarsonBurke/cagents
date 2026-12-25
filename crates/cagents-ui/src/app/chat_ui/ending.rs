@@ -257,7 +257,7 @@ impl Runtime {
             let heading = self.cut_off_heading(&cut_off);
             return Some((
                 Cause::CutOff,
-                Some(format!("{heading}. It continues by itself.")),
+                Some(format!("{heading}. {}", cut_off.goes_on())),
             ));
         }
         if !self.rested() {
@@ -633,11 +633,14 @@ mod tests {
             distinct: true,
             sending: crate::model::MessageSending {
                 key,
-                service: Some(crate::model::HostSessionProof {
-                    host_session_id: "first-host".into(),
-                    boot_id: "first".into(),
-                    host_incarnation: "first-incarnation".into(),
-                }),
+                service: Some(
+                    crate::model::HostSessionProof {
+                        host_session_id: "first-host".into(),
+                        boot_id: "first".into(),
+                        host_incarnation: "first-incarnation".into(),
+                    }
+                    .into(),
+                ),
                 lost: false,
             },
             earlier: Vec::new(),
@@ -646,8 +649,12 @@ mod tests {
         assert!(!says(&app, card, "Failed") && !says(&app, card, stopped));
 
         let commands = &mut app.chat_runtime_mut(target).unwrap().commands;
-        let restarted = "second".into();
-        let returned = commands.became(key, chat::sent::Became::Unknown, Some(&restarted));
+        let restarted = crate::model::DaemonRun::from(crate::model::HostSessionProof {
+            host_session_id: "second-host".into(),
+            boot_id: "second".into(),
+            host_incarnation: "second-incarnation".into(),
+        });
+        let returned = commands.became(key, chat::sent::Became::Unknown, Some(&restarted), true);
         assert!(returned.is_none() && commands.unconfirmed()[0].outgoing.lost);
         assert!(says(&app, card, stopped));
         assert!(!says(&app, card, "Failed"));

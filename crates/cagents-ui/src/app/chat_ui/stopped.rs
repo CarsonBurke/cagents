@@ -107,14 +107,8 @@ pub(super) enum Press {
     StartFresh,
     /// Send a first message a refusal kept, once that refusal is lifted.
     SendAgain,
-    /// Retry sending a draft's kept message after a missing-CLI failure.
-    TryDraftAgain,
     /// Start again a conversation the update stopped.
     Reopen,
-    /// Install a missing provider's CLI from Accounts.
-    Install(Provider),
-    /// Open the Accounts pane to install or inspect agents.
-    OpenAccounts,
     Close,
 }
 
@@ -125,12 +119,7 @@ impl Press {
             Self::ResumeSaved => action(Action::ResumeSaved(target)),
             Self::StartFresh => action(Action::StartFresh(target.card)),
             Self::SendAgain => action(Action::SendAgain(target)),
-            Self::TryDraftAgain => action(Action::Submit(target, PromptMode::Send)),
             Self::Reopen => action(Action::ReopenStopped(target.card)),
-            Self::Install(provider) => {
-                Message::AccountUi(crate::app::account_ui::Action::Install(provider))
-            }
-            Self::OpenAccounts => Message::AccountUi(crate::app::account_ui::Action::OpenPane),
             Self::Close => Message::CloseCard(target.card),
         }
     }
@@ -212,17 +201,14 @@ impl Runtime {
     }
 
     /// Whether a stopped card's buttons can be pressed now.
-    /// `saved_history`: it reads a saved conversation, which must finish
-    /// loading first.
-    fn offer_enabled(&self, transitioning: bool, saved_history: bool) -> bool {
+    fn offer_enabled(&self, transitioning: bool) -> bool {
         !transitioning
             && self.commands.is_idle()
             && !self.choosing_attachments()
             && self.attachment_inserts.count() == 0
-            && (!saved_history || !self.snapshot.history_loading)
     }
 
-    /// Whether Reconnect can be pressed now on a chat that isn't connected:
+    /// Whether Reconnect or resuming a saved chat can be pressed now:
     /// also while more of its saved conversation loads.
     fn reconnect_enabled(&self, transitioning: bool) -> bool {
         !transitioning
@@ -241,7 +227,7 @@ impl Runtime {
         let provider = self.session.launch.provider.label();
         let unresumable = fresh_available;
         let saved_history = self.has_connected_saved_history(snapshot);
-        let enabled = self.offer_enabled(transitioning, saved_history);
+        let enabled = self.offer_enabled(transitioning);
         if let Some(reopen) = self.start_blocked {
             let guidance = reopen.guidance(
                 unresumable,
@@ -286,36 +272,21 @@ impl Runtime {
                 primary_labels: &[],
             };
         }
-        if let Some(provider) = self.missing_cli_provider() {
-            let guidance = self.error.clone().unwrap_or_else(|| {
-                format!(
-                    "{} isn't installed. Install it, then try again.",
-                    provider.label()
-                )
-            });
-            let primary = if !crate::device::is_remote() {
-                (
-                    install_provider_label(provider),
-                    Press::Install(provider),
-                    !transitioning,
-                )
-            } else {
-                ("Open Accounts", Press::OpenAccounts, !transitioning)
-            };
-            let retry_enabled = if self.is_draft() {
-                enabled && (!self.composer.text().trim().is_empty() || !self.attachments.is_empty())
-            } else {
-                self.reconnect_enabled(transitioning)
-            };
-            let retry = if self.is_draft() {
-                Press::TryDraftAgain
-            } else {
-                Press::Reconnect
-            };
+        if saved_history && self.reads_unrecorded_chat() {
+            let reason = snapshot.read_only_reason.as_deref().unwrap_or_default();
+            let close = ("Close", Press::Close, !transitioning);
             return Stopped {
-                guidance,
-                primary: Some(primary),
-                secondary: Some(("Try again", retry, retry_enabled)),
+                guidance: if fresh_available {
+                    format!("{reason} {}", blocked_recovery::UNRECORDED_FRESH_TRADEOFF)
+                } else {
+                    reason.to_owned()
+                },
+                primary: Some(if fresh_available {
+                    ("Start a new chat", Press::StartFresh, enabled)
+                } else {
+                    close
+                }),
+                secondary: fresh_available.then_some(close),
                 primary_labels: &[],
             };
         }
@@ -336,7 +307,11 @@ impl Runtime {
                     }
                     Some(reason) => chat::ReadOnlyReason::from(reason).into(),
                 },
-                primary: Some(("Resume chat", Press::ResumeSaved, enabled)),
+                primary: Some((
+                    "Resume chat",
+                    Press::ResumeSaved,
+                    self.reconnect_enabled(transitioning),
+                )),
                 secondary: None,
                 primary_labels: &[],
             };
@@ -362,7 +337,7 @@ impl Runtime {
                 } else if unresumable {
                     format!(
                         "{provider} stopped before the saved chat loaded. {}",
-                        blocked_recovery::FRESH_EXPLANATION
+                        blocked_recovery::RETRY_OR_FRESH
                     )
                 } else if snapshot.provider_parked {
                     format!("{provider} paused while idle. Send a message to resume.")
@@ -392,10 +367,17 @@ impl Runtime {
         }
         if unresumable {
             return Stopped {
-                guidance: format!(
-                    "The saved chat did not load. {}",
-                    blocked_recovery::FRESH_EXPLANATION
-                ),
+                guidance: if snapshot.items.is_empty() {
+                    format!(
+                        "The saved chat did not load. {}",
+                        blocked_recovery::RETRY_OR_FRESH
+                    )
+                } else {
+                    format!(
+                        "{provider} couldn't continue this chat. {}",
+                        blocked_recovery::RETRY_OR_FRESH
+                    )
+                },
                 primary: Some(("Try again", Press::Reconnect, enabled)),
                 secondary: Some(("Start a new chat", Press::StartFresh, enabled)),
                 primary_labels: &[],
@@ -433,9 +415,15 @@ impl Runtime {
         // Attaching again would only bring back this same stopped actor, and
         // nothing here can start its provider on the conversation yet.
         Stopped {
-            guidance: format!(
-                "{provider} stopped, and this tab can't start it again. To continue, copy your unsent message, close this tab, then reopen the chat with Resume chat in the new tab (+) menu."
-            ),
+            guidance: if self.return_session().launch.session_id.is_some() {
+                format!(
+                    "{provider} stopped, and this tab can't start it again. To continue, close this tab, then reopen the chat with Resume chat in the new tab (+) menu. Anything unsent comes back with it."
+                )
+            } else {
+                format!(
+                    "{provider} stopped before this chat was saved, so it can't be started again. To continue, copy anything you need from here and open a new chat."
+                )
+            },
             primary: None,
             secondary: None,
             primary_labels: &[],
@@ -443,10 +431,12 @@ impl Runtime {
     }
 
     /// Whether the notice over the composer says that the window is bringing
-    /// this chat back, so its connecting isn't said again above it.
+    /// this chat back, so its connecting isn't said again above it. There is
+    /// no notice while it comes back quietly.
     pub(super) fn says_reconnecting(&self) -> bool {
         self.disconnected
             && self.rejoin.follows()
+            && !self.reconnects_quietly()
             && self.start_blocked.is_none()
             && !self.resumes_in_place()
             && !self.shows_failed_connection()
@@ -484,8 +474,9 @@ impl Runtime {
                 };
             }
             // What it waited for answers again, and its attempt is
-            // already on its way: a press would only make the same one.
-            reattach::Rejoin::Rejoining => {
+            // already on its way: a press would only make the same one. So it
+            // is in the moment before anything is said of the loss.
+            reattach::Rejoin::Quiet | reattach::Rejoin::Rejoining => {
                 return Stopped {
                     guidance: format!(
                         "Reconnecting to this chat. {provider} may still be working, and your draft is kept."
@@ -596,15 +587,30 @@ impl Runtime {
         }
         // The window is bringing it back, and nothing here can hurry it.
         if self.disconnected
-            && matches!(
-                self.rejoin,
-                reattach::Rejoin::Rejoining | reattach::Rejoin::OutOfReach
-            )
+            && match self.rejoin {
+                reattach::Rejoin::Quiet => !self.sends_by_reconnecting(),
+                reattach::Rejoin::Rejoining | reattach::Rejoin::OutOfReach => true,
+                _ => false,
+            }
         {
             return Some((
                 SendRefusal::Reconnecting,
                 "This chat is reconnecting by itself. Send once it's back; your message is kept."
                     .into(),
+            ));
+        }
+        if fresh_available && self.disconnected {
+            return Some((
+                SendRefusal::ConversationUnavailable,
+                if self.snapshot.items.is_empty() {
+                    "The saved chat did not load, so it can't take messages. Start a new chat above to take your message along."
+                        .into()
+                } else {
+                    format!(
+                        "{} couldn't continue this chat, so it can't take messages. Start a new chat above to take your message along.",
+                        self.session.launch.provider.label()
+                    )
+                },
             ));
         }
         if self.can_send_after_idle_resume()
@@ -655,12 +661,20 @@ impl Runtime {
     /// that needs an answer of the reader's, or still holds a message whose
     /// connection was lost with it, asks for that first.
     pub(super) fn sends_by_reconnecting(&self) -> bool {
-        self.connection_offer_stands()
+        self.only_misses_its_connection()
+            && matches!(
+                self.rejoin,
+                reattach::Rejoin::Left | reattach::Rejoin::Lingering | reattach::Rejoin::Quiet
+            )
             && !self.provider_stopped()
             && self.snapshot.read_only_reason.is_none()
             && self.session.launch.session_id.is_some()
             && self.queued.is_none()
-            && self.followups.is_empty()
+            // Those written while it connects go with the next one.
+            && self
+                .followups
+                .iter()
+                .all(|followup| followup.until_connected)
             // Reading further back in the saved conversation holds up nothing.
             && self.commands.only_reads_history()
     }
@@ -669,7 +683,6 @@ impl Runtime {
     /// and delivers the message once its provider is up.
     pub(super) fn sends_by_resuming_saved(&self) -> bool {
         self.has_connected_saved_history(&self.snapshot)
-            && !self.snapshot.history_loading
             && self.session.launch.session_id.is_some()
             && missing_folder(&self.snapshot).is_none()
             && !self.terminal_handoff_stopped
@@ -681,18 +694,25 @@ impl Runtime {
             && self.auth_error().is_none()
             && self.queued.is_none()
             && self.followups.is_empty()
-            && self.commands.is_idle()
+            // Reading further back in the saved conversation holds up nothing.
+            && self.commands.only_reads_history()
     }
 
     /// Whether the pane's own line above the composer says this chat isn't
     /// connected and leaves the way back to the reader. It then discloses why
     /// under Details, which the transcript would only repeat.
     pub(super) fn connection_offer_stands(&self) -> bool {
-        self.disconnected
+        self.only_misses_its_connection()
             && matches!(
                 self.rejoin,
                 reattach::Rejoin::Left | reattach::Rejoin::Lingering
             )
+    }
+
+    /// Whether this chat has lost its connection, and nothing else stands
+    /// between it and going on.
+    fn only_misses_its_connection(&self) -> bool {
+        self.disconnected
             && !self.closed_elsewhere
             && !self.is_draft()
             && self.start_blocked.is_none()
@@ -745,13 +765,14 @@ impl Runtime {
         }
         let (label, press, enabled) = self
             .stopped_with_offer(false, false, fresh_available)
-            .primary?;
+            .primary
+            .filter(|(_, press, _)| *press != Press::Close)?;
         if press == Press::ResumeSaved && missing_folder(&self.snapshot).is_some() {
             return Some(format!(
                 "Restore the folder this chat ran in, press {label} above, then {then}."
             ));
         }
-        Some(match self.offer_waits_for() {
+        Some(match self.offer_waits_for(true) {
             _ if enabled => format!("Press {label} above, then {then}."),
             Some(first) => format!("{first}, press {label} above, then {then}."),
             None => format!("When {label} above becomes available, press it, then {then}."),
@@ -760,14 +781,14 @@ impl Runtime {
 
     /// What the stopped pane's buttons wait for, as the first step of the way
     /// back to its provider.
-    fn offer_waits_for(&self) -> Option<&'static str> {
+    fn offer_waits_for(&self, waits_for_history: bool) -> Option<&'static str> {
         if self.choosing_attachments() {
             Some("Finish or cancel the file chooser")
         } else if self.attachment_inserts.count() > 0 {
             Some("Once the attachments have loaded")
         } else if !self.commands.only_reads_history() {
             Some("Once the last thing you asked for has finished")
-        } else if !self.commands.is_idle() || self.snapshot.history_loading {
+        } else if waits_for_history && !self.commands.is_idle() {
             Some("Once the saved chat has loaded")
         } else {
             None
@@ -776,7 +797,7 @@ impl Runtime {
 
     /// Why Resume, pressed on a saved chat, can't start it yet.
     pub(super) fn resume_saved_refusal(&self) -> Option<String> {
-        let first = self.offer_waits_for()?;
+        let first = self.offer_waits_for(false)?;
         Some(if self.choosing_attachments() {
             format!("{first}, then try again.")
         } else {
@@ -918,22 +939,35 @@ impl Runtime {
         }
     }
 
-    fn press_message(&self, press: Press) -> Message {
-        match press {
-            Press::TryDraftAgain => action(self.submit_action(PromptMode::Send, false)),
-            other => other.message(self.target),
-        }
-    }
-
     /// Controls shown above the composer when starting this chat failed
     /// because its agent CLI wasn't found: never claims the chat "isn't
     /// connected" or offers a looping Reconnect.
+    ///
+    /// While `waiting_for_account_home` is true, account recovery above the
+    /// pane stays the primary action and `Try again` is withheld so the error
+    /// and install/accounts action remain visible without offering a blocked
+    /// retry. While `waiting_for_workspace` is true, `Try again` yields to
+    /// [`WAITING_FOR_WORKSPACE`] while keeping the error and install/accounts
+    /// action visible.
     pub(super) fn missing_cli_controls(
         &self,
         provider: Provider,
         transitioning: bool,
         install_action: MissingCliAction,
+        waiting_for_account_home: bool,
+        waiting_for_workspace: bool,
     ) -> Element<'_, Message> {
+        fn action_button(
+            label: &'static str,
+            primary: bool,
+        ) -> crate::ui_controls::button::Button<'static, Message> {
+            if primary {
+                crate::ui_controls::button::primary(label)
+            } else {
+                crate::ui_controls::button::secondary(label)
+            }
+        }
+
         let guidance = self.error.clone().unwrap_or_else(|| {
             format!(
                 "{} isn't installed. Install it, then try again.",
@@ -941,27 +975,41 @@ impl Runtime {
             )
         });
         let target = self.target;
-        let retry_enabled = if self.is_draft() {
-            !transitioning
-                && self.commands.is_idle()
-                && !self.choosing_attachments()
-                && self.attachment_inserts.count() == 0
-                && (!self.composer.text().trim().is_empty() || !self.attachments.is_empty())
-        } else {
-            self.reconnect_enabled(transitioning)
-        };
-        let retry_message = retry_enabled.then(|| {
-            action(if self.is_draft() {
-                self.submit_action(PromptMode::Send, false)
+        let retry_control = |primary: bool| -> Option<Element<'static, Message>> {
+            if waiting_for_workspace {
+                return Some(design::caption(WAITING_FOR_WORKSPACE).into());
+            }
+            if waiting_for_account_home {
+                return None;
+            }
+            let retry_enabled = if self.is_draft() {
+                !transitioning
+                    && self.commands.is_idle()
+                    && !self.choosing_attachments()
+                    && self.attachment_inserts.count() == 0
+                    && (!self.composer.text().trim().is_empty() || !self.attachments.is_empty())
             } else {
-                Action::Reconnect(target)
-            })
-        });
+                self.reconnect_enabled(transitioning)
+            };
+            let retry_message = retry_enabled.then(|| {
+                action(if self.is_draft() {
+                    self.submit_action(PromptMode::Send, false)
+                } else {
+                    Action::Reconnect(target)
+                })
+            });
+            Some(
+                action_button("Try again", primary)
+                    .on_press_maybe(retry_message)
+                    .into(),
+            )
+        };
         let action_enabled = !transitioning;
-        let mut controls: Vec<Element<'_, Message>> = Vec::new();
+        let primary_action = !waiting_for_account_home;
+        let mut controls: Vec<Element<'static, Message>> = Vec::new();
         match install_action {
             MissingCliAction::Install { installing } => {
-                let button = crate::ui_controls::button::primary(install_provider_label(provider))
+                let button = action_button(install_provider_label(provider), primary_action)
                     .instead("Installing…", installing)
                     .id(card_control_id(target.card, "chat-missing-cli-action"))
                     .on_press_maybe(action_enabled.then(|| {
@@ -975,15 +1023,11 @@ impl Runtime {
                         format!("Runs {}", crate::account::install::command(provider)),
                     )
                 });
-                controls.push(
-                    crate::ui_controls::button::secondary("Try again")
-                        .on_press_maybe(retry_message)
-                        .into(),
-                );
+                controls.extend(retry_control(false));
             }
             MissingCliAction::OpenAccounts => {
                 controls.push(
-                    crate::ui_controls::button::primary("Open Accounts")
+                    action_button("Open Accounts", primary_action)
                         .id(card_control_id(target.card, "chat-missing-cli-action"))
                         .on_press_maybe(
                             action_enabled.then(|| {
@@ -992,18 +1036,10 @@ impl Runtime {
                         )
                         .into(),
                 );
-                controls.push(
-                    crate::ui_controls::button::secondary("Try again")
-                        .on_press_maybe(retry_message)
-                        .into(),
-                );
+                controls.extend(retry_control(false));
             }
             MissingCliAction::Installed => {
-                controls.push(
-                    crate::ui_controls::button::primary("Try again")
-                        .on_press_maybe(retry_message)
-                        .into(),
-                );
+                controls.extend(retry_control(true));
                 controls.push(
                     crate::ui_controls::button::secondary("Open Accounts")
                         .id(card_control_id(target.card, "chat-missing-cli-action"))
@@ -1026,30 +1062,41 @@ impl Runtime {
         .into()
     }
 
-    /// How `stopped` reads where nothing has to be pressed: one row, with its
-    /// buttons as text after what it says.
+    /// How `stopped` reads where nothing has to be pressed: one row while the
+    /// guidance text keeps a legible measure beside the buttons, or the
+    /// buttons stacked cleanly beneath it when the pane is narrow.
     pub(super) fn quiet_notice(
         &self,
         stopped: Stopped,
         details: Option<Element<'static, Message>>,
     ) -> Element<'_, Message> {
-        let mut row = vec![design::caption(stopped.guidance).width(Length::Fill).into()];
-        row.extend(
-            stopped
-                .primary
-                .into_iter()
-                .map(|(label, pressed, enabled)| {
-                    crate::ui_controls::button::quiet(label)
-                        .keep_room_for(stopped.primary_labels.iter().copied())
-                        .on_press_maybe(enabled.then(|| self.press_message(pressed)))
-                        .into()
-                }),
-        );
-        row.extend(details);
-        widget::row::with_children(row)
-            .spacing(space::S)
-            .align_y(Alignment::Center)
-            .into()
+        /// Minimum width reserved for guidance text beside quiet action buttons
+        /// before the buttons stack beneath the text.
+        const MIN_TEXT_WIDTH: f32 = 160.0;
+
+        let mut controls: Vec<Element<'_, Message>> = stopped
+            .primary
+            .into_iter()
+            .map(|(label, pressed, enabled)| {
+                crate::ui_controls::button::quiet(label)
+                    .keep_room_for(stopped.primary_labels.iter().copied())
+                    .on_press_maybe(enabled.then(|| pressed.message(self.target)))
+                    .into()
+            })
+            .collect();
+        controls.extend(details);
+        crate::ui_controls::labeled_controls(
+            design::caption(stopped.guidance).width(Length::Fill),
+            controls,
+        )
+        .min_label(MIN_TEXT_WIDTH)
+        .spacing(space::S)
+        .label_gap(space::S)
+        .stacked_gap(space::XS)
+        .stacked_align(cosmic::iced::alignment::Horizontal::Left)
+        .stacked_outdent(space::M)
+        .stack_if_shorter()
+        .into()
     }
 
     /// How `stopped` reads above the composer: its guidance, then its
@@ -1075,14 +1122,14 @@ impl Runtime {
                     crate::ui_controls::button::secondary(label)
                 }
                 .keep_room_for(primary_labels.iter().copied())
-                .on_press_maybe(enabled.then(|| self.press_message(pressed)))
+                .on_press_maybe(enabled.then(|| pressed.message(self.target)))
                 .into(),
             );
         }
         if let Some((label, pressed, enabled)) = secondary {
             controls.push(
                 crate::ui_controls::button::secondary(label)
-                    .on_press_maybe(enabled.then(|| self.press_message(pressed)))
+                    .on_press_maybe(enabled.then(|| pressed.message(self.target)))
                     .into(),
             );
         }
@@ -1207,5 +1254,114 @@ mod tests {
             );
             assert_eq!(stopped.primary, Some(("Reconnect", Press::Reconnect, true)));
         }
+    }
+
+    #[test]
+    fn saved_history_offers_resume_and_send_while_earlier_history_loads() {
+        let _admission = attachment_draft::test_admission();
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let card = live_chat_for_provider(&mut app, Provider::Claude, Some("saved-claude-find"));
+        let target = chat_runtime(&app, card).target;
+        let handle = {
+            let runtime = chat_runtime_mut(&mut app, card);
+            runtime.session.native_continuity = chat::NativeContinuity::ReconnectOnly;
+            runtime.session.terminal = None;
+            let snapshot = Snapshot {
+                session_id: runtime.session.launch.session_id.clone(),
+                exited: true,
+                has_earlier: true,
+                read_only_reason: Some(chat::ReadOnlyReason::NOT_STARTED.into()),
+                ..Default::default()
+            };
+            let session = runtime.session.clone();
+            let handle = Arc::new(ClientHandle::fixture(session, snapshot.clone()));
+            runtime.connection = Connection::Live(handle.clone());
+            runtime.snapshot = Arc::new(snapshot);
+            handle
+        };
+
+        // Reading earlier pages (as Find or Load earlier does) must not hold up Resume or Send.
+        crate::app::chat_ui::tests::publish(&mut app, target, &handle, |snapshot| {
+            snapshot.history_loading = true;
+        });
+        let runtime = chat_runtime(&app, card);
+        assert!(runtime.has_connected_saved_history(&runtime.snapshot));
+        let stopped = runtime.stopped(false, false);
+        assert_eq!(
+            stopped.guidance,
+            "Claude Code stopped. Send a message to continue."
+        );
+        assert_eq!(
+            stopped.primary,
+            Some(("Resume chat", Press::ResumeSaved, true))
+        );
+        assert!(runtime.sends_by_resuming_saved());
+        assert_eq!(runtime.send_refusal(false), None);
+        assert_eq!(runtime.resume_saved_refusal(), None);
+        assert_eq!(
+            runtime.readiness(false, false),
+            Readiness::Recovers(Press::ResumeSaved)
+        );
+
+        // An in-flight LoadEarlier command alongside history_loading also holds up nothing.
+        crate::app::chat_ui::tests::publish(&mut app, target, &handle, |snapshot| {
+            snapshot.history_loading = false;
+        });
+        drop(app.chat_send(target, Command::LoadEarlier, false));
+        crate::app::chat_ui::tests::publish(&mut app, target, &handle, |snapshot| {
+            snapshot.history_loading = true;
+        });
+        let runtime = chat_runtime(&app, card);
+        assert!(!runtime.commands.is_idle());
+        assert!(runtime.commands.only_reads_history());
+        assert_eq!(
+            runtime.stopped(false, false).primary,
+            Some(("Resume chat", Press::ResumeSaved, true))
+        );
+        assert!(runtime.sends_by_resuming_saved());
+        assert_eq!(runtime.send_refusal(false), None);
+        assert_eq!(runtime.resume_saved_refusal(), None);
+        assert_eq!(
+            runtime.readiness(false, false),
+            Readiness::Recovers(Press::ResumeSaved)
+        );
+
+        // An open file chooser still blocks Resume.
+        let ticket = chat_runtime_mut(&mut app, card)
+            .begin_attachment_choice()
+            .unwrap();
+        let runtime = chat_runtime(&app, card);
+        assert_eq!(
+            runtime.stopped(false, false).primary,
+            Some(("Resume chat", Press::ResumeSaved, false))
+        );
+        assert_eq!(
+            runtime.resume_saved_refusal().as_deref(),
+            Some("Finish or cancel the file chooser, then try again.")
+        );
+        assert_eq!(runtime.readiness(false, false), Readiness::Cannot);
+        drop(app.update(Message::ChatUi(Action::Attached(ticket, Ok(None)))));
+
+        // A non-history command in flight still blocks Resume and Send.
+        drop(app.chat_send(
+            target,
+            Command::SetModel {
+                model: "other".into(),
+                reasoning: None,
+            },
+            false,
+        ));
+        let runtime = chat_runtime(&app, card);
+        assert!(!runtime.commands.only_reads_history());
+        assert_eq!(
+            runtime.stopped(false, false).primary,
+            Some(("Resume chat", Press::ResumeSaved, false))
+        );
+        assert!(!runtime.sends_by_resuming_saved());
+        assert_eq!(
+            runtime.resume_saved_refusal().as_deref(),
+            Some("Once the last thing you asked for has finished, try again.")
+        );
+        assert_eq!(runtime.readiness(false, false), Readiness::Cannot);
     }
 }

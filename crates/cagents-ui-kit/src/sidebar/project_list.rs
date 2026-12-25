@@ -3914,6 +3914,16 @@ pub fn attention_indicator<Message: Clone + 'static>(
     attention_status(summary, StatusTooltip::Mark, FailureWord::Hidden).map(|status| status.element)
 }
 
+/// Like [`attention_indicator`], for a single pane (such as a workspace tab or
+/// add-to-workspace row): uses concise pane wording (`"Unread"`, `"Working"`)
+/// instead of counted aggregate wording (`"1 unread chat"`).
+pub fn pane_attention_indicator<Message: Clone + 'static>(
+    summary: AttentionSummary,
+) -> Option<Element<'static, Message>> {
+    attention_status(summary, StatusTooltip::PaneMark, FailureWord::Hidden)
+        .map(|status| status.element)
+}
+
 /// A folded project header's state at its end: as [`attention_indicator`],
 /// but with unread news standing for work in progress beside it; see
 /// [`AttentionSummary::folded_header_state`].
@@ -3927,6 +3937,7 @@ fn folded_project_indicator(summary: AttentionSummary) -> Option<Element<'static
 pub(super) enum StatusTooltip {
     Row,
     Mark,
+    PaneMark,
 }
 
 /// Whether a failure's mark has its word, such as "crashed", before it. A
@@ -4028,6 +4039,10 @@ fn status_of<Message: Clone + 'static>(
                     Some(failure) => Cow::Borrowed(failure.label()),
                     None => Cow::Borrowed(summary.label(state)),
                 };
+                crate::interaction::tooltip(indicator, tip)
+            }
+            StatusTooltip::PaneMark => {
+                let tip = Cow::Owned(summary.pane_description());
                 crate::interaction::tooltip(indicator, tip)
             }
         },
@@ -5141,6 +5156,8 @@ pub struct WorktreeIndicators<'a> {
     pub dirty: Option<&'a str>,
     /// The count that label states.
     pub dirty_count: Option<u64>,
+    /// How many paths are unresolved conflicts.
+    pub conflicted: u64,
     pub pull_request: Option<&'a SidebarPullRequest>,
     pub pending_checks: bool,
 }
@@ -5154,6 +5171,10 @@ pub fn worktree_indicators(worktree: &SidebarWorktree) -> WorktreeIndicators<'_>
             .as_ref()
             .filter(|dirty| dirty.is_dirty())
             .map(dirty_count),
+        conflicted: worktree
+            .dirty
+            .as_ref()
+            .map_or(0, |dirty| u64::from(dirty.conflicted)),
         pull_request,
         pending_checks: pull_request.is_some_and(SidebarPullRequest::has_pending_checks),
     }

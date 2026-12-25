@@ -306,7 +306,7 @@ impl Default for Comparisons {
 /// The files that differ between two versions.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Compared {
-    /// Files at both heads that differ.
+    /// What the head changed, under either name of a rename.
     head: BTreeSet<RepoPath>,
     /// What the base changed, under either name a file has there.
     base: BTreeSet<RepoPath>,
@@ -392,17 +392,19 @@ fn compare(
     } else {
         entries(&seen.merge_base, &now.merge_base)?
     };
-    Ok(Compared {
-        head: head
+    let changed = |entries: Vec<DiffEntry>| -> BTreeSet<RepoPath> {
+        entries
             .into_iter()
-            .filter(|entry| entry.old_path.is_none())
-            .map(|entry| entry.path)
-            .collect(),
-        base: base
-            .into_iter()
-            .flat_map(|entry| [Some(entry.path), entry.old_path])
+            .flat_map(|entry| {
+                let moved = entry.kind != ChangeKind::Copied;
+                [Some(entry.path), entry.old_path.filter(|_| moved)]
+            })
             .flatten()
-            .collect(),
+            .collect()
+    };
+    Ok(Compared {
+        head: changed(head),
+        base: changed(base),
     })
 }
 
@@ -919,6 +921,15 @@ impl State {
             return;
         };
         if let Some(compared) = compared {
+            let base_changed: BTreeSet<&RepoPath> = if compared.base.is_empty() {
+                BTreeSet::new()
+            } else {
+                self.files
+                    .iter()
+                    .filter(|file| compared.base_changed(&file.entry))
+                    .map(|file| &file.entry.path)
+                    .collect()
+            };
             // A file that is as it was then has been seen as it is now.
             let same: Vec<RepoPath> = self
                 .seen
@@ -927,6 +938,8 @@ impl State {
                 .filter(|(path, version)| {
                     ***version == seen
                         && !compared.head.contains(*path)
+                        && !compared.base.contains(*path)
+                        && !base_changed.contains(*path)
                         && !self.updated.contains(*path)
                 })
                 .map(|(path, _)| path.clone())
@@ -1994,5 +2007,295 @@ mod tests {
         assert!(shows("a.rs"));
         assert!(!shows("b.rs"), "the base changed it too");
         assert!(!shows("c.rs"), "it is as it was");
+    }
+
+    #[test]
+    fn a_later_page_file_changed_by_the_base_keeps_the_version_viewed() {
+        for (old_name, base_changed) in
+            [(None, "file-0105.rs"), (Some("old-0105.rs"), "old-0105.rs")]
+        {
+            let paged_at = |head: &str, merge_base: &str| {
+                let mut loaded = at(head, &[("a.rs", Unviewed)]);
+                loaded.range.merge_base = oid(merge_base);
+                let mut file_entry = entry(
+                    "file-0105.rs",
+                    if old_name.is_some() {
+                        ChangeKind::Renamed
+                    } else {
+                        ChangeKind::Modified
+                    },
+                );
+                file_entry.old_path = old_name.map(path);
+                loaded.entries.push(file_entry);
+                loaded.next_file_cursor = Some("page-2".into());
+                loaded
+            };
+            let page_of = |state: &mut State, mark: FileViewedState| {
+                assert!(state.pages.loading);
+                let context = state.context.as_ref().unwrap();
+                let page = Arc::new(crate::github::PullRequestFilePage {
+                    files: vec![marked("file-0105.rs", mark)],
+                    next_cursor: None,
+                    viewer: context.viewer.clone(),
+                    pull_request_id: context.pull_request_id.clone(),
+                    head_oid: context.head_oid.clone(),
+                    base_oid: context.base_oid.clone(),
+                });
+                drop(
+                    state.update(Action::FilePage(file_pages::PageAction::Loaded {
+                        generation: state.generation,
+                        load: state.load_generation,
+                        cursor: "page-2".into(),
+                        result: Ok(page),
+                    })),
+                );
+            };
+
+            let (mut state, _) = super::super::test_support::state();
+            open_with(&mut state, paged_at("a", "c"));
+            assert_eq!(select(&mut state, "file-0105.rs"), None);
+            page_of(&mut state, Viewed);
+            let expected_seen = Version {
+                head: oid("a"),
+                merge_base: oid("c"),
+            };
+            assert_eq!(
+                state.seen.of(&path("file-0105.rs")).map(|seen| &**seen),
+                Some(&expected_seen)
+            );
+
+            finish_load(&mut state, paged_at("d", "e"));
+            assert!(state.waits_to_open());
+            answer(&mut state, Some((&[][..], &[base_changed][..])));
+            assert_eq!(
+                state.seen.of(&path("file-0105.rs")).map(|seen| &**seen),
+                Some(&expected_seen),
+                "base-changed file is not advanced before its mark arrives ({old_name:?})"
+            );
+
+            page_of(&mut state, Dismissed);
+            assert_eq!(
+                state.seen.of(&path("file-0105.rs")).map(|seen| &**seen),
+                Some(&expected_seen),
+                "Dismissed keeps the version viewed ({old_name:?})"
+            );
+            assert!(!state.waits_to_open());
+            assert_eq!(opened_since(&mut state), None);
+            let whole = state.range.as_ref().unwrap().basis();
+            assert!(matches!(
+                state.shown_part(Path::new("file-0105.rs"), &whole),
+                Some(ShownPart::OnlyWhole(why)) if why.contains("base branch")
+            ));
+        }
+    }
+
+    #[test]
+    fn renamed_files_between_heads_are_not_treated_as_unchanged() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        git(root, &["init", "--quiet", "--initial-branch=main"]);
+        git(root, &["config", "user.name", "Fixture"]);
+        git(root, &["config", "user.email", "fixture@example.invalid"]);
+        let commit = |files: &[(&str, &str)], remove: &[&str]| {
+            for name in remove {
+                std::fs::remove_file(root.join(name)).unwrap();
+            }
+            for (name, text) in files {
+                std::fs::write(root.join(name), text).unwrap();
+            }
+            git(root, &["add", "--all"]);
+            git(root, &["commit", "--quiet", "--message", "Change"]);
+            Oid::parse(git(root, &["rev-parse", "HEAD"])).unwrap()
+        };
+        let base = commit(
+            &[
+                (
+                    "a.rs",
+                    "base-a-1\nbase-a-2\nbase-a-3\nbase-a-4\nbase-a-5\nbase-a-6\n",
+                ),
+                (
+                    "b.rs",
+                    "base-b-1\nbase-b-2\nbase-b-3\nbase-b-4\nbase-b-5\nbase-b-6\n",
+                ),
+                ("unchanged.rs", "same\n"),
+            ],
+            &[],
+        );
+        let viewed = commit(
+            &[
+                (
+                    "a.rs",
+                    "viewed-a-1\nviewed-a-2\nviewed-a-3\nviewed-a-4\nviewed-a-5\nviewed-a-6\n",
+                ),
+                (
+                    "d.rs",
+                    "moved-1\nmoved-2\nmoved-3\nmoved-4\nmoved-5\nmoved-6\n",
+                ),
+                ("unchanged.rs", "pr-same\n"),
+            ],
+            &["b.rs"],
+        );
+        let head = commit(
+            &[
+                (
+                    "c.rs",
+                    "viewed-a-1\nviewed-a-2\nviewed-a-3\nviewed-a-4\nviewed-a-5\nviewed-a-7\n",
+                ),
+                (
+                    "b.rs",
+                    "moved-1\nmoved-2\nmoved-3\nmoved-4\nmoved-5\nmoved-6\n",
+                ),
+            ],
+            &["a.rs", "d.rs"],
+        );
+
+        let seen = Version {
+            head: viewed.clone(),
+            merge_base: base.clone(),
+        };
+        let now = Version {
+            head: head.clone(),
+            merge_base: base.clone(),
+        };
+        let git_service = RepositoryService::system("git");
+        let raw = git_service
+            .range_diff_entries(root, &viewed, &head, &CancellationToken::new())
+            .unwrap();
+        assert!(
+            raw.iter()
+                .any(|entry| entry.path == path("c.rs") && entry.old_path == Some(path("a.rs"))),
+            "expected rename a.rs -> c.rs: {raw:?}"
+        );
+        assert!(
+            raw.iter()
+                .any(|entry| entry.path == path("b.rs") && entry.old_path == Some(path("d.rs"))),
+            "expected rename d.rs -> b.rs: {raw:?}"
+        );
+
+        let compared = compare(&git_service, root, &seen, &now, &CancellationToken::new()).unwrap();
+        for name in ["a.rs", "b.rs", "c.rs", "d.rs"] {
+            assert!(
+                compared.head.contains(&path(name)),
+                "rename endpoint {name} must be marked changed on head: {compared:?}"
+            );
+        }
+        assert!(!compared.head.contains(&path("unchanged.rs")));
+
+        let load_with = |commit_oid: &Oid, entries: Vec<DiffEntry>| {
+            let mut loaded = loaded(entries, vec![marked("unchanged.rs", Viewed)]);
+            loaded.context.head_oid = commit_oid.as_str().to_owned();
+            loaded.pull_request.head_ref_oid = commit_oid.as_str().to_owned();
+            loaded.range.head = commit_oid.clone();
+            loaded.range.merge_base = base.clone();
+            loaded.next_file_cursor = Some("page-2".into());
+            loaded
+        };
+        let page_of = |state: &mut State, files: Vec<crate::github::PullRequestFile>| {
+            assert!(state.pages.loading);
+            let context = state.context.as_ref().unwrap();
+            let page = Arc::new(crate::github::PullRequestFilePage {
+                files,
+                next_cursor: None,
+                viewer: context.viewer.clone(),
+                pull_request_id: context.pull_request_id.clone(),
+                head_oid: context.head_oid.clone(),
+                base_oid: context.base_oid.clone(),
+            });
+            drop(
+                state.update(Action::FilePage(file_pages::PageAction::Loaded {
+                    generation: state.generation,
+                    load: state.load_generation,
+                    cursor: "page-2".into(),
+                    result: Ok(page),
+                })),
+            );
+        };
+
+        let (mut state, _) = super::super::test_support::state();
+        open_with(
+            &mut state,
+            load_with(
+                &viewed,
+                vec![
+                    entry("unchanged.rs", ChangeKind::Modified),
+                    entry("a.rs", ChangeKind::Modified),
+                    entry("b.rs", ChangeKind::Deleted),
+                ],
+            ),
+        );
+        drop(state.update(Action::SelectFile(path("a.rs"))));
+        drop(state.take_effects());
+        page_of(
+            &mut state,
+            vec![marked("a.rs", Viewed), marked("b.rs", Viewed)],
+        );
+
+        finish_load(
+            &mut state,
+            load_with(
+                &head,
+                vec![
+                    entry("unchanged.rs", ChangeKind::Modified),
+                    entry("a.rs", ChangeKind::Deleted),
+                    entry("b.rs", ChangeKind::Modified),
+                    entry("c.rs", ChangeKind::Added),
+                ],
+            ),
+        );
+        assert!(state.waits_to_open());
+        drop(state.update(Action::Compared {
+            comparisons: state.comparisons.id,
+            seen: seen.clone(),
+            compared: Some(Arc::new(compared)),
+        }));
+        assert_eq!(
+            state.seen.of(&path("a.rs")).map(|v| &**v),
+            Some(&seen),
+            "renamed-away file stays at the version viewed"
+        );
+        assert_eq!(
+            state.seen.of(&path("b.rs")).map(|v| &**v),
+            Some(&seen),
+            "renamed-into file stays at the version viewed"
+        );
+        assert_eq!(
+            state.seen.of(&path("unchanged.rs")).map(|v| &**v),
+            Some(&now),
+            "unchanged file advances to the current version"
+        );
+
+        page_of(
+            &mut state,
+            vec![
+                marked("a.rs", Dismissed),
+                marked("b.rs", Dismissed),
+                marked("c.rs", Unviewed),
+            ],
+        );
+        assert_eq!(state.seen.of(&path("a.rs")).map(|v| &**v), Some(&seen));
+        assert_eq!(state.seen.of(&path("b.rs")).map(|v| &**v), Some(&seen));
+
+        let opened_since_head = |state: &mut State| {
+            let effects = state.take_effects();
+            match effects.last() {
+                Some(Effect::OpenFile {
+                    basis:
+                        DiffBasis::PullRequestSince {
+                            number: 1,
+                            head: opened_head,
+                            viewed: opened_viewed,
+                        },
+                    old_path: None,
+                    ..
+                }) => {
+                    assert_eq!(*opened_head, head);
+                    opened_viewed.clone()
+                }
+                other => panic!("expected PullRequestSince effect, got {other:?}"),
+            }
+        };
+        assert_eq!(opened_since_head(&mut state), viewed);
+        drop(state.update(Action::SelectFile(path("b.rs"))));
+        assert_eq!(opened_since_head(&mut state), viewed);
     }
 }

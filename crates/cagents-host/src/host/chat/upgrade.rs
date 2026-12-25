@@ -252,11 +252,19 @@ pub(super) fn prepare_native_process_launch(
     // credential which a constructor already observed in the private launch.
     process_launch.recipe.unset_environment =
         crate::account::launch_credential_overrides(&process_launch.recipe);
-    let removed = &process_launch.recipe.unset_environment;
     process_launch
         .recipe
         .environment
-        .retain(|name, _| !removed.contains(name));
+        .retain(|name, _| !process_launch.recipe.unset_environment.contains(name));
+    // Every chat is prepared here, whichever window, agent, automation or
+    // device asked for it, so one rule decides for all of them.
+    if launch.provider == Provider::Claude {
+        process_launch.recipe.unset_environment.extend(
+            crate::account::probe::shell_key::withhold(&mut process_launch.recipe.environment)
+                .into_iter()
+                .map(str::to_owned),
+        );
+    }
     Ok(process_launch)
 }
 
@@ -398,12 +406,21 @@ pub(in crate::host) fn validate_upgrade_environment(
         // a successor reconnects and never recreates it from daemon defaults.
         return Ok(());
     }
-    let restored = upgrade_environment(
+    let mut restored = upgrade_environment(
         launch,
         hosted_source,
         crate::model::agent_recovery::fresh_native_environment(launch.provider, false),
     )?;
-    if !crate::account::same_execution_settings(&handle.recovery_environment(), &restored) {
+    // One started before cagents held back the credentials it inherited goes
+    // on without them, on its account's own sign-in.
+    let mut running = handle.recovery_environment();
+    if launch.provider == Provider::Claude {
+        crate::account::probe::shell_key::withhold(&mut running);
+        // One on an added account goes on without the gateway or cloud
+        // provider cagents was started with.
+        crate::account::shell_route::set_aside(&launch.recipe, [&mut running, &mut restored]);
+    }
+    if !crate::account::same_execution_settings(&running, &restored) {
         return Err(
             "Native execution environment cannot survive daemon upgrade without losing selected credentials or account settings. The updater can restore this conversation stopped after confirmation; no source was stopped."
                 .into(),

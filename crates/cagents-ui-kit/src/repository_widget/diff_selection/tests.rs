@@ -201,12 +201,12 @@ impl Pane {
         self.key(keyboard::Key::Named(key), modifiers);
     }
 
-    /// What Ctrl+C copies now, if anything.
+    /// What the copy chord copies now, if anything.
     pub(in crate::repository_widget) fn copied(&mut self) -> Option<String> {
         self.clipboard.0.clear();
         self.key(
             keyboard::Key::Character("c".into()),
-            keyboard::Modifiers::CTRL,
+            keyboard::Modifiers::COMMAND,
         );
         self.clipboard.0.pop().map(|(_, text)| text)
     }
@@ -268,7 +268,7 @@ fn a_line_endings_mark_is_not_copied() {
     pane.press(point);
     pane.key(
         keyboard::Key::Character("a".into()),
-        keyboard::Modifiers::CTRL,
+        keyboard::Modifiers::COMMAND,
     );
     assert_eq!(pane.copied().as_deref(), Some("one\ntwo\none\ntwo"));
 }
@@ -287,7 +287,7 @@ fn a_fold_is_copied_whole_and_stepped_over() {
     pane.press(point);
     pane.key(
         keyboard::Key::Character("a".into()),
-        keyboard::Modifiers::CTRL,
+        keyboard::Modifiers::COMMAND,
     );
     let copied = pane.copied().unwrap();
     assert!(copied.contains("line 40\nline 41\n"));
@@ -363,7 +363,7 @@ fn the_keyboard_selects_and_scrolls() {
     pane.named(Named::Escape, keyboard::Modifiers::empty());
     assert_eq!(pane.copied(), None);
 
-    pane.named(Named::End, keyboard::Modifiers::CTRL);
+    pane.named(Named::End, keyboard::Modifiers::COMMAND);
     for _ in 0..4 {
         pane.frame();
     }
@@ -1128,6 +1128,51 @@ fn the_menu_comments_on_the_selected_lines() {
         pane.runtime.diff_model().unwrap(),
     );
     assert!(context.comment_action(Right, 1, 1).is_none());
+}
+
+/// A mixed unified selection comments on whichever side carries more of the
+/// selected lines (preferring the new side on a tie), instead of dropping
+/// removed lines for a single new line.
+#[test]
+fn mixed_unified_selection_comments_on_the_predominant_side() {
+    use crate::github::ReviewDiffSide::{Left, Right};
+    // 3 deleted rows (old lines 2..=4) + 1 added row (new line 2),
+    // surrounded by context rows (old 1 / new 1 and old 5 / new 3).
+    const THREE_DELETED: &str = "line 1\nold 2\nold 3\nold 4\nline 5\n";
+    const ONE_ADDED: &str = "line 1\nnew 2\nline 5\n";
+    let pane = Pane::new(THREE_DELETED, ONE_ADDED);
+    for ((from, to), expected) in [
+        ((1, 4), (Left, 2, 4)),  // 3 deleted + 1 added -> Left
+        ((0, 3), (Left, 1, 4)),  // 1 context + 3 deleted -> Left covers all 4
+        ((3, 5), (Right, 2, 3)), // 1 deleted + 1 added + 1 context (tie) -> Right
+        ((4, 5), (Right, 2, 3)), // 1 added + 1 context -> Right
+    ] {
+        pane.runtime.select(Some(Selection {
+            side: UNIFIED,
+            anchor: At { row: from, byte: 0 },
+            head: At { row: to, byte: 4 },
+        }));
+        assert_eq!(
+            pane.runtime.commented_lines(),
+            Some(expected),
+            "rows {from}..={to}"
+        );
+    }
+
+    let split = Pane::new(THREE_DELETED, ONE_ADDED).split();
+    for (side, (from, to), expected) in [(OLD, (0, 3), (Left, 1, 4)), (NEW, (0, 3), (Right, 1, 2))]
+    {
+        split.runtime.select(Some(Selection {
+            side,
+            anchor: At { row: from, byte: 0 },
+            head: At { row: to, byte: 4 },
+        }));
+        assert_eq!(
+            split.runtime.commented_lines(),
+            Some(expected),
+            "split {side:?} rows {from}..={to}"
+        );
+    }
 }
 
 /// Tab passes the numbers a pointer comments with, which still say what they

@@ -382,6 +382,7 @@ pub(in crate::host) fn spawn_console_replacement(
         execution_environment: None,
         execution_recipe: None,
         archived_history: None,
+        launched_ceiling: None,
     };
     let (_, handle) = start_terminal_view_owned_reserved(
         shared,
@@ -408,7 +409,7 @@ pub(super) fn start_terminal_view_owned_reserved(
     shared: &SharedHost,
     client_id: ClientId,
     mut session: TerminalSession,
-    options: TerminalSpawnOptions,
+    mut options: TerminalSpawnOptions,
     mut execution_environment: Option<crate::terminal_ipc::ChatExecutionEnvironment>,
     paired: bool,
     adoption: Option<std::path::PathBuf>,
@@ -450,6 +451,12 @@ pub(super) fn start_terminal_view_owned_reserved(
     }
     validate_launch(&session)?;
     validate_spawn_options(&options)?;
+    if adoption.is_some() && client_id == 0 {
+        // Daemon-internal adoption has no presenting UI client yet; start the
+        // worker and its client-0 publication hidden so it neither allocates
+        // render state nor bounces Visible -> Hidden before detach(0).
+        options.initially_visible = false;
+    }
     // Chat and recovery control connections only carry acknowledgement of
     // ownership. Their windows attach separately to get presentation.
     let subscriber = (subscribe && execution_environment.is_none()).then_some(client_id);
@@ -477,11 +484,24 @@ pub(super) fn start_terminal_view_owned_reserved(
             super::super::recovery_admission::admit_original(&state, session.id)?;
         }
         // A terminal admitted as independent of recovery's originals starts
-        // beside them, as a fresh conversation does.
-        state
-            .startup_recovery()
-            .filter(|_| !state.recovery_independence.contains(session.id))
-            .map(str::to_owned)
+        // beside them, as a fresh conversation does. An original is adopted
+        // beside the others too, but not once recovery failed as a whole.
+        let independent = state.recovery_independence.contains(session.id);
+        let failed = state.failed_recovery();
+        if failed.is_none()
+            && adoption.is_none()
+            && !independent
+            && state.startup_recovery().is_some()
+        {
+            // Not in the words that promise that nothing was done, as whoever
+            // asked may have stopped something for this terminal.
+            return Err(ProtocolError::new(
+                ProtocolErrorCode::TerminalUnavailable,
+                "Another session is still connecting. Try again in a moment.",
+                true,
+            ));
+        }
+        failed.filter(|_| !independent).map(str::to_owned)
     };
     if let Some(message) = recovery {
         return Err(ProtocolError::new(
@@ -560,6 +580,14 @@ pub(super) fn start_terminal_view_owned_reserved(
         )?;
     }
     if adoption.is_none() {
+        // A paired view shows a provider that already runs.
+        if !paired {
+            super::super::agent_execution::holds::admit_terminal(
+                shared,
+                &session,
+                execution_recipe.as_ref().unwrap_or(&session.launch),
+            )?;
+        }
         // Its descriptor stays as it is: what it runs alone names the switch.
         execution_recipe = super::super::agent_execution::sandbox::terminal_recipe(
             shared,
@@ -580,9 +608,15 @@ pub(super) fn start_terminal_view_owned_reserved(
     // Adoption already inspected this holder's issued source. Keep that exact
     // receipt alias in the independently installed owner, including when the
     // startup commit fails; the relaunch projection has no ownership proof.
-    let install_session = previous
+    let mut install_session = previous
         .as_ref()
         .map_or_else(|| session.clone(), |previous| previous.source.clone());
+    if adoption.is_some() && session.resume_hint.is_some() {
+        install_session.resume_hint = session.resume_hint.clone();
+    }
+    let held_ceiling = previous
+        .as_ref()
+        .and_then(|previous| previous.launched_ceiling.clone());
     #[cfg(target_os = "linux")]
     let may_defer_publication = client_id == 0
         && adoption.is_some()
@@ -630,7 +664,7 @@ pub(super) fn start_terminal_view_owned_reserved(
         None
     };
     let mut original_reservation = None;
-    let (holder_recovery, publication_source, pending_reservation) = {
+    let (mut holder_recovery, publication_source, pending_reservation) = {
         let mut registry = pending_writer
             .as_ref()
             .map(|writer| writer.lock().unwrap_or_else(|p| p.into_inner()));
@@ -789,6 +823,7 @@ pub(super) fn start_terminal_view_owned_reserved(
                 execution_environment: retained_environment.clone(),
                 execution_recipe: execution_recipe.clone(),
                 archived_history: None,
+                launched_ceiling: None,
             }
         });
         (holder, publication_source, reservation)
@@ -941,6 +976,20 @@ pub(super) fn start_terminal_view_owned_reserved(
         terminal_id,
         redraw_notifier().cloned(),
     ));
+    // Read before the program runs, whose agent could edit what this reads,
+    // and kept by its holder for the daemons that take it over.
+    let launched_ceiling = {
+        use crate::agent_execution::permission::Ceiling;
+        let recipe = execution_recipe.as_ref().unwrap_or(&session.launch);
+        if adoption.is_some() {
+            Ceiling::terminal_taken_up(recipe, held_ceiling)
+        } else {
+            Ceiling::terminal_launch_snapshot(recipe)
+        }
+    };
+    if let Some(recovery) = &mut holder_recovery {
+        recovery.launched_ceiling = launched_ceiling.as_ref().map(Into::into);
+    }
     let config = TerminalConfig {
         agent_authority,
         console_startup_owner: (paired
@@ -968,9 +1017,6 @@ pub(super) fn start_terminal_view_owned_reserved(
     };
     let wake_redraw = Arc::clone(&redraw);
     let adopting = config.adoption.is_some();
-    let launched_ceiling = crate::agent_execution::permission::Ceiling::terminal_launch_snapshot(
-        execution_recipe.as_ref().unwrap_or(&session.launch),
-    );
     let install_ceiling = launched_ceiling.clone();
     let install_options = options.clone();
     let install_environment = retained_environment.clone();
@@ -1186,6 +1232,10 @@ pub(super) fn start_terminal_view_owned_reserved(
         return Ok((descriptor.resolve_transcript(), redraw_handle));
     }
 
+    super::super::torture_fault::hit_if(
+        !adopting,
+        super::super::torture_fault::TERMINAL_SPAWN_AFTER_HOLDER_BEFORE_PUBLISH,
+    );
     let descriptor = match publish_installed_terminal(
         shared,
         subscriber,
@@ -1273,7 +1323,28 @@ pub(super) fn publish_installed_terminal(
     {
         return Err(not_found(id));
     }
-    let canonical = state.descriptor_as(false, id)?.session;
+    let mut canonical = state.descriptor_as(false, id)?.session;
+    // A holder that was never told its conversation leaves what its pane last
+    // recorded, and before that what its launch names.
+    let mut adopted_hint = None;
+    if expected.was_adopted() && canonical.resume_hint.is_none() {
+        if let Some(sql) = &sql {
+            adopted_hint = sql
+                .saved_terminal_resume_hint(&canonical)
+                .map_err(model_unavailable)?;
+        }
+        adopted_hint = adopted_hint
+            .or_else(|| crate::model::agent_recovery::observed_hint_from_launch(&canonical.launch));
+    }
+    if let Some(hint) = adopted_hint {
+        canonical.resume_hint = Some(hint.clone());
+        if let Some(record) = state.terminals.get_mut(&id)
+            && record.handle.same_worker(expected)
+        {
+            record.set_resume_hint(Some(&hint));
+        }
+        state.presentation.set_resume_hint(id, expected, Some(hint));
+    }
     let basis = crate::workspace_model::views::TerminalRemovalBasis::Worker {
         owner: state.proof().clone(),
         instance: expected.execution_instance(),

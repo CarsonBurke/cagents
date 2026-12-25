@@ -7,21 +7,21 @@ use super::super::{
     format, human_output, older_service, protocol_error, sessions,
 };
 use super::{
-    Daemon,
+    Daemon, format_project,
     holders::{doing, holder_json, met_cache},
-    item_argument, pull_request_standing,
+    item_argument, pull_request_conflicts, pull_request_standing,
 };
 use cagents::{
     agent::Provider,
     work::{
-        Scope,
+        Board, PullRequestState, Request, Response, Scope,
         holders::{Contributor, Standing},
         show::{Asked, Occupant, Shown, Subject},
     },
 };
-use cagents_work_client::FRESH_BOARD_TIMEOUT;
+use cagents_work_client::{BOARD_TIMEOUT, FRESH_BOARD_TIMEOUT};
 use serde_json::{Value, json};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Said where nobody's work is known.
 const NOBODY: &str = "No chat or terminal on this computer is known to have worked on it.";
@@ -35,22 +35,87 @@ const NO_RECORDED_WORK: &str =
 pub(super) fn show(
     subject: &str,
     project: Option<PathBuf>,
+    limit: Option<usize>,
     context: &ServiceRequestContext,
 ) -> Result<CommandOutput, AppError> {
-    let shown = read(
-        &mut Daemon::connect(context, false)?,
-        Subject::parse(subject),
-        project,
-        context,
-    )?;
+    let program = format::program();
+    let show_all = show_all_command(&program, subject, project.as_deref());
+    let mut daemon = Daemon::connect(context, false)?;
+    let shown = read(&mut daemon, Subject::parse(subject), project, context)?;
+    let mergeable = read_mergeable(&mut daemon, &shown);
     let now_ms = cagents::chat::now_ms().unwrap_or_default();
     Ok(format::listing_output(
         "work.show",
         shown,
         human_output(),
-        |shown| show_human(&shown, &format::program(), budget::line_width(), now_ms),
-        |shown| show_json(&shown, now_ms),
+        |shown| {
+            show_human(
+                &shown,
+                mergeable,
+                &program,
+                &show_all,
+                budget::line_width(),
+                limit,
+                now_ms,
+            )
+        },
+        |shown| show_json(&shown, mergeable, now_ms),
     ))
+}
+
+/// The command that lists every session that worked on `subject`.
+fn show_all_command(program: &str, subject: &str, project: Option<&Path>) -> String {
+    let mut command = format!("{program} work show");
+    if let Some(project) = project {
+        command.push_str(&format_project(&project.display().to_string()));
+    }
+    if subject.starts_with('-') {
+        command.push_str(" --limit 0 -- ");
+        command.push_str(&format::shell_word(subject));
+    } else {
+        command.push(' ');
+        command.push_str(&format::shell_word(subject));
+        command.push_str(" --limit 0");
+    }
+    command
+}
+
+/// Whether the shown open pull request merges cleanly, read from the project's
+/// cached Work board without rescanning. Returns `None` for closed or merged
+/// pull requests, pull requests off the board, or if the board could not be
+/// read.
+fn read_mergeable(daemon: &mut Daemon, shown: &Shown) -> Option<bool> {
+    let place = shown.project.as_ref()?;
+    let pull = shown.pull_request.as_ref()?;
+    if pull.state != Some(PullRequestState::Open) {
+        return None;
+    }
+    let Response::Board(board) = daemon
+        .send(
+            Request::Board {
+                scope: Scope::Project(place.repository.clone()),
+                fresh: false,
+            },
+            BOARD_TIMEOUT,
+        )
+        .ok()?
+    else {
+        return None;
+    };
+    board_mergeable(&board, &place.repository, pull.number)
+}
+
+fn board_mergeable(board: &Board, project: &Path, number: u64) -> Option<bool> {
+    board.items.iter().find_map(|item| {
+        let pull = item.pull_request.as_ref()?;
+        if item.project.as_path() != project
+            || pull.number != number
+            || pull.state != PullRequestState::Open
+        {
+            return None;
+        }
+        pull.mergeable
+    })
 }
 
 /// What the daemon says of `subject`, in the project a command covers.
@@ -101,7 +166,7 @@ fn names_its_project(subject: &Subject) -> bool {
 /// holder is reported. `in_worktree` are agents there that aren't known to
 /// have worked on it. The asking session's own row says so in `relation`, as
 /// `cagents ls` does.
-fn show_json(shown: &Shown, now_ms: u64) -> Value {
+fn show_json(shown: &Shown, mergeable: Option<bool>, now_ms: u64) -> Value {
     let session = |contributor: &Contributor| {
         let mut row = holder_json(contributor, now_ms, Detail::Sparse);
         if shown.asker == Some(contributor.lineage) {
@@ -116,6 +181,11 @@ fn show_json(shown: &Shown, now_ms: u64) -> Value {
             .put("url", &pull.url)
             .put("state", pull.state)
             .put("draft", pull.draft)
+            .put(
+                "conflicts",
+                pull.state
+                    .and_then(|state| pull_request_conflicts(state, mergeable)),
+            )
             .put("checks", pull.checks)
             .put("review", pull.review)
             .into_value()
@@ -172,7 +242,15 @@ fn incomplete(shown: &Shown) -> bool {
 /// What was asked for and how it stands, a row for each session that worked
 /// on it, its holder first, and each that is in its worktree, and then what
 /// may be missing from that.
-fn show_human(shown: &Shown, program: &str, width: usize, now_ms: u64) -> String {
+fn show_human(
+    shown: &Shown,
+    mergeable: Option<bool>,
+    program: &str,
+    show_all: &str,
+    width: usize,
+    limit: Option<usize>,
+    now_ms: u64,
+) -> String {
     let contributors: Vec<&Contributor> = shown.holder.iter().chain(&shown.others).collect();
     let ids: Vec<String> = contributors
         .iter()
@@ -221,7 +299,7 @@ fn show_human(shown: &Shown, program: &str, width: usize, now_ms: u64) -> String
             ]
         })
         .collect::<Vec<_>>();
-    let (rows, omitted) = budget::page(rows, None);
+    let (rows, omitted) = budget::page(rows, limit);
     let mut sessions = budget::fitted_table(
         ["SESSION", "PROVIDER", "STATE", "LAST DID", "CONTEXT"],
         rows,
@@ -277,21 +355,28 @@ fn show_human(shown: &Shown, program: &str, width: usize, now_ms: u64) -> String
         .into_iter()
         .flatten()
         .collect();
-    let mut human = format!("{}\n\n{sessions}", heading(shown).join("\n"));
+    let mut human = format!("{}\n\n{sessions}", heading(shown, mergeable).join("\n"));
     if !notes.is_empty() {
         human.push_str("\n\n");
         human.push_str(&notes.join("\n"));
     }
-    if let Some((command, does)) = next_step(shown, program, length) {
+    let mut steps = Vec::new();
+    if omitted > 0 {
+        steps.push((show_all.to_owned(), "lists them all"));
+    }
+    if let Some(step) = next_step(shown, program, length) {
+        steps.push(step);
+    }
+    if !steps.is_empty() {
         human.push('\n');
-        human.push_str(&format::hint(&[(command, does)]));
+        human.push_str(&format::hint(&steps));
     }
     human
 }
 
 /// What it is, how it stands and where it is: the pull request, or else the
 /// branch or the worktree of a card that has none.
-fn heading(shown: &Shown) -> Vec<String> {
+fn heading(shown: &Shown, mergeable: Option<bool>) -> Vec<String> {
     let branch = shown.branch.as_deref().map(format::plain);
     let worktree = shown
         .worktree
@@ -323,7 +408,7 @@ fn heading(shown: &Shown) -> Vec<String> {
     };
     let standing = pull
         .state
-        .map(|state| pull_request_standing(state, pull.draft, pull.checks, pull.review));
+        .map(|state| pull_request_standing(state, pull.draft, mergeable, pull.checks, pull.review));
     let place = match (branch, worktree) {
         (Some(branch), Some(worktree)) => Some(format!("{branch} in {worktree}")),
         (branch, worktree) => branch.or(worktree),
@@ -398,9 +483,10 @@ fn titled(title: Option<&str>) -> Option<String> {
         .map(|title| format!("\"{}\"", format::plain(title)))
 }
 
-/// How to reach who holds it: by a message, or, once its agent has exited,
-/// through what its conversation says. A closed session's can't be read, and
-/// one that moved on has another conversation.
+/// How to reach who holds it: what it asks while it waits, its conversation
+/// once it failed, crashed, was cut off or exited (where that provider's
+/// chat can be read), and otherwise a message. A closed session's can't be
+/// read, and one that moved on has another conversation.
 fn next_step(shown: &Shown, program: &str, length: usize) -> Option<(String, &'static str)> {
     let holder = shown
         .holder
@@ -410,10 +496,19 @@ fn next_step(shown: &Shown, program: &str, length: usize) -> Option<(String, &'s
     let id = format::prefix(&id, length);
     match holder.state {
         Standing::Closed => None,
-        Standing::Exited => Some((
-            format!("{program} transcript {id}"),
-            "reads its holder's chat",
+        Standing::Waiting => Some((
+            format!("{program} agent requests {id}"),
+            "lists what its holder asks",
         )),
+        Standing::Exited | Standing::Failed | Standing::Crashed | Standing::CutOff => {
+            // Omp conversations cannot be read back yet.
+            (holder.provider != Some(Provider::Omp)).then(|| {
+                (
+                    format!("{program} transcript {id}"),
+                    "reads its holder's chat",
+                )
+            })
+        }
         _ => Some((
             format!("{program} send {id} MESSAGE"),
             "messages its holder",

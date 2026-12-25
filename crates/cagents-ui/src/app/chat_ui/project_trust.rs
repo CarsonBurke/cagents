@@ -4,7 +4,7 @@
 //! saved: the daemon that starts the chat reads it from the settings.
 
 use super::*;
-use cagents::project_trust::{self, Brings, Decision, Place};
+use cagents::project_trust::{self, Brings, Decision, Place, payer};
 
 /// A project's trust a draft waits on.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -68,6 +68,8 @@ struct Listed {
     projects: Vec<crate::workspace_model::ModelProject>,
     answers: std::collections::BTreeMap<String, bool>,
     automatic: bool,
+    /// Whether the settings file could be read for them.
+    known: bool,
 }
 
 /// The settings' list of projects, worked out off the UI thread: whether one
@@ -286,11 +288,13 @@ impl Cagents {
         {
             return Task::none();
         }
+        let known = !self.trust_unreadable();
         let current = self.settings_ui.project_trust.read.as_ref();
         if current.is_some_and(|read| {
             read.projects == self.workspace_model.projects
                 && read.answers == self.settings.project_trust
                 && read.automatic == self.settings.trust_projects_in_chats
+                && read.known == known
         }) {
             return Task::none();
         }
@@ -300,13 +304,15 @@ impl Cagents {
             projects: projects.clone(),
             answers: self.settings.project_trust.clone(),
             automatic: self.settings.trust_projects_in_chats,
+            known,
         });
         state.generation += 1;
         let generation = state.generation;
         let settings = self.settings.clone();
         cosmic::task::future(async move {
             let answers =
-                tokio::task::spawn_blocking(move || listed_projects(&projects, &settings)).await;
+                tokio::task::spawn_blocking(move || listed_projects(&projects, &settings, known))
+                    .await;
             action(Action::ProjectTrustListed(generation, answers.ok()))
         })
     }
@@ -322,6 +328,20 @@ impl Cagents {
         {
             state.listed = answers;
         }
+    }
+
+    pub(super) fn project_payer_kept(&mut self, kept: Result<(), String>) {
+        self.status = Some(match kept {
+            Ok(()) => TransientNotice::success(
+                Raised::Asked,
+                "Later chats and automations in this project will use it. This chat does from its next start.",
+            ),
+            Err(error) => TransientNotice::failure(
+                Raised::Asked,
+                "Couldn’t keep your answer, so the project’s key still isn’t used. Try again.",
+                error,
+            ),
+        });
     }
 
     /// The card that asks draft `runtime`'s question, where its agent's other
@@ -382,6 +402,21 @@ impl Runtime {
     }
 }
 
+/// Has chats and automations in `project` use `entry` of its settings from
+/// now on, as the chat's row offered.
+pub(super) fn use_payer(project: String, entry: String) -> Task<Message> {
+    cosmic::task::future(async move {
+        let kept = tokio::task::spawn_blocking(move || -> Result<(), String> {
+            let store = payer::Store::installation().ok_or("There is no folder for settings")?;
+            store
+                .agree(&project, &entry)
+                .map_err(|error| error.to_string())
+        });
+        let kept = kept.await.unwrap_or_else(|error| Err(error.to_string()));
+        action(Action::ProjectPayerKept(kept))
+    })
+}
+
 fn listed_name(projects: &[crate::workspace_model::ModelProject], project: &Path) -> String {
     projects
         .iter()
@@ -412,10 +447,13 @@ fn row_name(projects: &[crate::workspace_model::ModelProject], project: &Path) -
 }
 
 /// `projects`, those the person added, with whether their chats trust each,
-/// and the folders they answered for that belong to none of these.
+/// and the folders they answered for that belong to none of these. Unless the
+/// answers are `known`, as where the settings file can't be read, none is said
+/// to be missing.
 fn listed_projects(
     projects: &[crate::workspace_model::ModelProject],
     settings: &AppSettings,
+    known: bool,
 ) -> Vec<cagents_ui_settings::ProjectAnswer> {
     let home = std::env::var_os("HOME").map(PathBuf::from);
     let answer = |folder: &Path| {
@@ -424,7 +462,7 @@ fn listed_projects(
         cagents_ui_settings::ProjectAnswer {
             project: folder.to_string_lossy().into_owned(),
             name: row_name(projects, folder),
-            trusted,
+            trusted: trusted.or((!known).then_some(false)),
             off_with: off_with.map(|folder| project_trust::shown(&folder)),
         }
     };

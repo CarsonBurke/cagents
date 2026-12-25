@@ -773,6 +773,218 @@ fn the_missing_provider_composer_note_offers_install_or_open_accounts() {
     );
 }
 
+#[test]
+fn missing_cli_controls_stay_visible_while_waiting_for_account_home_or_workspace() {
+    use iced::advanced::{Layout, mouse};
+
+    let (mut runtime, _handle) = frame_cost::live_runtime(&[]);
+    runtime.replace_draft(text_editor::Content::with_text("Keep this draft"));
+    let message = "Claude Code isn't installed on this computer. Install it, then try again.";
+    runtime.error = Some(message.into());
+    runtime.missing_cli_failure = Some((Provider::Claude, message.into()));
+    runtime.refresh_failure_ui();
+
+    assert_eq!(runtime.missing_cli_provider(), Some(Provider::Claude));
+    assert_eq!(runtime.failure_ui.incidents.len(), 1);
+    assert!(
+        runtime.failure_ui.incidents[0].active_recovery,
+        "missing-CLI controls disclose the local error so the transcript leaves it out"
+    );
+
+    let renderer = crate::app::tests::headless_renderer();
+    let shortcuts = crate::settings::KeyboardShortcuts::default();
+    let viewport = iced::Rectangle::with_size(iced::Size::new(640.0, 800.0));
+    let view = |waiting_for_account_home: bool,
+                waiting_for_workspace: bool,
+                missing_cli_action: MissingCliAction| {
+        runtime.view_with_resets(
+            None,
+            false,
+            true,
+            crate::settings::default_context_usage_display(),
+            crate::settings::ComposerStatusBar::default(),
+            &shortcuts,
+            viewport.width,
+            viewport.height,
+            0.0,
+            Place::default(),
+            true,
+            None,
+            vec![],
+            None,
+            None,
+            true,
+            None,
+            missing_cli_action,
+            waiting_for_account_home,
+            waiting_for_workspace,
+            None,
+            true,
+            None,
+            Vec::new(),
+            None,
+            1.0,
+        )
+    };
+
+    // Waiting for an Antigravity account home still keeps the missing-CLI
+    // error and its install action visible, without offering a blocked retry.
+    let mut element = view(true, false, MissingCliAction::Install { installing: false });
+    let (mut tree, node) = laid_out(&mut element, &renderer, viewport.size());
+    let accessible =
+        element
+            .as_widget()
+            .a11y_nodes(Layout::new(&node), &tree, mouse::Cursor::Unavailable);
+    let drawn = operated(&mut element, &mut tree, &node, &renderer, Texts::default()).0;
+    assert_eq!(
+        drawn.iter().filter(|line| line.as_str() == message).count(),
+        1,
+        "missing-CLI error must appear once while waiting for account home: {drawn:?}"
+    );
+    assert!(
+        button_bounds(&accessible, "Try again").is_none(),
+        "blocked retry stays hidden while waiting for account home"
+    );
+    let install = button_bounds(&accessible, "Install Claude Code")
+        .expect("install action remains available while waiting for account home");
+    let mut messages = vec![];
+    click(
+        &mut element,
+        &mut tree,
+        Layout::new(&node),
+        &renderer,
+        mouse::Cursor::Available(centre(install)),
+        &viewport,
+        &mut messages,
+    );
+    // A press anywhere else lets go of what is selected in the composer.
+    messages.retain(|message| {
+        !matches!(
+            message,
+            Message::ChatUi(Action::Composer(_, text_editor::Action::ClearSelection))
+        )
+    });
+    assert!(
+        matches!(
+            messages.as_slice(),
+            [Message::AccountUi(crate::app::account_ui::Action::Install(
+                Provider::Claude
+            ))]
+        ),
+        "install button still triggers account install: {messages:?}"
+    );
+
+    // Even after Accounts detects the CLI as installed, waiting for the
+    // account home still keeps the error visible without a blocked retry.
+    let mut element = view(true, false, MissingCliAction::Installed);
+    let (mut tree, node) = laid_out(&mut element, &renderer, viewport.size());
+    let accessible =
+        element
+            .as_widget()
+            .a11y_nodes(Layout::new(&node), &tree, mouse::Cursor::Unavailable);
+    let drawn = operated(&mut element, &mut tree, &node, &renderer, Texts::default()).0;
+    assert_eq!(
+        drawn.iter().filter(|line| line.as_str() == message).count(),
+        1,
+        "missing-CLI error stays visible once installed while waiting for account home: {drawn:?}"
+    );
+    assert!(button_bounds(&accessible, "Open Accounts").is_some());
+    assert!(button_bounds(&accessible, "Try again").is_none());
+
+    // Waiting for a workspace keeps the missing-CLI error and install action
+    // visible while replacing Try again with the workspace wait notice.
+    let mut element = view(false, true, MissingCliAction::Install { installing: false });
+    let (mut tree, node) = laid_out(&mut element, &renderer, viewport.size());
+    let accessible =
+        element
+            .as_widget()
+            .a11y_nodes(Layout::new(&node), &tree, mouse::Cursor::Unavailable);
+    let drawn = operated(&mut element, &mut tree, &node, &renderer, Texts::default()).0;
+    assert_eq!(
+        drawn.iter().filter(|line| line.as_str() == message).count(),
+        1,
+        "missing-CLI error stays visible while waiting for workspace: {drawn:?}"
+    );
+    assert!(
+        drawn.iter().any(|line| line == WAITING_FOR_WORKSPACE),
+        "workspace wait caption replaces Try again: {drawn:?}"
+    );
+    assert!(button_bounds(&accessible, "Install Claude Code").is_some());
+    assert!(button_bounds(&accessible, "Try again").is_none());
+
+    // Outside those holds, normal missing-CLI controls offer Install and Try
+    // again without duplicating the error text in the transcript (#10711).
+    let mut element = view(
+        false,
+        false,
+        MissingCliAction::Install { installing: false },
+    );
+    let (mut tree, node) = laid_out(&mut element, &renderer, viewport.size());
+    let accessible =
+        element
+            .as_widget()
+            .a11y_nodes(Layout::new(&node), &tree, mouse::Cursor::Unavailable);
+    let drawn = operated(&mut element, &mut tree, &node, &renderer, Texts::default()).0;
+    assert_eq!(
+        drawn.iter().filter(|line| line.as_str() == message).count(),
+        1,
+        "normal missing-CLI view renders the error once without transcript duplication: {drawn:?}"
+    );
+    assert!(button_bounds(&accessible, "Install Claude Code").is_some());
+    assert!(button_bounds(&accessible, "Try again").is_some());
+}
+
+#[test]
+fn missing_cli_error_returns_to_transcript_when_closed_elsewhere() {
+    let (mut runtime, _handle) = frame_cost::live_runtime(&[]);
+    let message = "Claude Code isn't installed on this computer. Install it, then try again.";
+    runtime.error = Some(message.into());
+    runtime.missing_cli_failure = Some((Provider::Claude, message.into()));
+    runtime.refresh_failure_ui();
+    assert!(runtime.failure_ui.incidents[0].active_recovery);
+
+    runtime.closed_elsewhere = true;
+    assert!(runtime.reconcile_failure_ui());
+    assert_eq!(runtime.missing_cli_provider(), None);
+    assert_eq!(runtime.failure_ui.incidents.len(), 1);
+    assert!(!runtime.failure_ui.incidents[0].active_recovery);
+
+    let shortcuts = crate::settings::KeyboardShortcuts::default();
+    let mut element = runtime.view_with_resets(
+        None,
+        false,
+        true,
+        crate::settings::default_context_usage_display(),
+        crate::settings::ComposerStatusBar::default(),
+        &shortcuts,
+        640.0,
+        800.0,
+        0.0,
+        Place::default(),
+        true,
+        None,
+        vec![],
+        None,
+        None,
+        true,
+        None,
+        MissingCliAction::Install { installing: false },
+        false,
+        false,
+        None,
+        true,
+        None,
+        Vec::new(),
+        None,
+        1.0,
+    );
+    let drawn = texts(&mut element, iced::Size::new(640.0, 800.0));
+    assert!(
+        drawn.iter().any(|line| line.contains(message)),
+        "closed-elsewhere transcript keeps the missing-CLI error visible: {drawn:?}"
+    );
+}
+
 type TextState = iced::advanced::widget::text::State<
     <cosmic::Renderer as iced::advanced::text::Renderer>::Paragraph,
 >;
@@ -1236,54 +1448,60 @@ fn a_question_offers_a_box_to_type_in_only_where_the_agent_takes_typed_text() {
         choices_only,
     };
     let question = "Which color should I use?";
-    let request = chat::Request {
-        kind: chat::RequestKind::Question,
-        id: "ask".into(),
-        title: "Questions".into(),
-        description: chat::CLAUDE_QUESTION_WAITING.into(),
-        fields: vec![
-            field("closed", vec![choice("warm"), choice("dry")], true),
-            chat::Field {
-                label: "Color".into(),
-                description: question.into(),
-                ..field(question, vec![choice("green"), choice("red")], false)
-            },
-            // A field with nothing to choose takes text whatever it says.
-            field("plain", vec![], true),
-        ],
-        actions: vec![choice("accept")],
-        subject: None,
-    };
     let answers = Answers::new();
     let target = Target {
         card: CardId::new(),
         generation: 1,
     };
     let answer_context = AnswerContext::fixture(TerminalId::new());
-    let mut element = RequestCard::new(target, answer_context.clone(), &request, &answers).view();
     let renderer = crate::app::tests::headless_renderer();
-    let (mut tree, node) = laid_out(&mut element, &renderer, iced::Size::new(520.0, 1000.0));
-    let inputs = operated(&mut element, &mut tree, &node, &renderer, Inputs::default());
-    let typed_into: Vec<&str> = ["closed", question, "plain"]
-        .into_iter()
-        .enumerate()
-        .filter(|(index, _)| {
-            inputs
-                .0
-                .contains(&Some(question_text_id(target, &request, *index)))
-        })
-        .map(|(_, field)| field)
-        .collect();
-    assert_eq!(typed_into, [question, "plain"], "{:?}", inputs.0);
-    let nodes =
-        element
-            .as_widget()
-            .a11y_nodes(Layout::new(&node), &tree, mouse::Cursor::Unavailable);
-    let names: Vec<_> = a11y_nodes(&nodes)
-        .filter(|node| node.node().role() == iced_accessibility::accesskit::Role::TextInput)
-        .filter_map(|node| node.node().label())
-        .collect();
-    assert_eq!(names, [question, "plain"]);
+    for waiting in [
+        chat::CLAUDE_QUESTION_WAITING,
+        chat::CLAUDE_SINGLE_QUESTION_WAITING,
+    ] {
+        let request = chat::Request {
+            kind: chat::RequestKind::Question,
+            id: "ask".into(),
+            title: "Questions".into(),
+            description: waiting.into(),
+            fields: vec![
+                field("closed", vec![choice("warm"), choice("dry")], true),
+                chat::Field {
+                    label: "Color".into(),
+                    description: question.into(),
+                    ..field(question, vec![choice("green"), choice("red")], false)
+                },
+                // A field with nothing to choose takes text whatever it says.
+                field("plain", vec![], true),
+            ],
+            actions: vec![choice("accept")],
+            subject: None,
+        };
+        let mut element =
+            RequestCard::new(target, answer_context.clone(), &request, &answers).view();
+        let (mut tree, node) = laid_out(&mut element, &renderer, iced::Size::new(520.0, 1000.0));
+        let inputs = operated(&mut element, &mut tree, &node, &renderer, Inputs::default());
+        let typed_into: Vec<&str> = ["closed", question, "plain"]
+            .into_iter()
+            .enumerate()
+            .filter(|(index, _)| {
+                inputs
+                    .0
+                    .contains(&Some(question_text_id(target, &request, *index)))
+            })
+            .map(|(_, field)| field)
+            .collect();
+        assert_eq!(typed_into, [question, "plain"], "{waiting}: {:?}", inputs.0);
+        let nodes =
+            element
+                .as_widget()
+                .a11y_nodes(Layout::new(&node), &tree, mouse::Cursor::Unavailable);
+        let names: Vec<_> = a11y_nodes(&nodes)
+            .filter(|node| node.node().role() == iced_accessibility::accesskit::Role::TextInput)
+            .filter_map(|node| node.node().label())
+            .collect();
+        assert_eq!(names, [question, "plain"], "{waiting}");
+    }
 
     // A refusal can carry a note, whose box waits to be asked for.
     let approval = chat::Request {
@@ -2407,8 +2625,19 @@ fn fast_mode_explains_preference_and_cooldown_without_protocol_terms() {
         disabled_reason: Some("sdk_opt_in_required".into()),
     };
     assert!(preference.changeable());
-    assert!(fast_mode_tooltip(&preference).starts_with("Enable faster responses"));
+    assert_eq!(
+        fast_mode_tooltip(&preference),
+        "Enable faster responses for subsequent turns. This can use more of your usage limit or cost more."
+    );
     assert!(!fast_mode_tooltip(&preference).contains("sdk"));
+    let default_off = crate::chat::FastMode {
+        state: crate::chat::FastModeState::Off,
+        disabled_reason: None,
+    };
+    assert_eq!(
+        fast_mode_tooltip(&default_off),
+        "Use the agent's faster mode for subsequent turns. It can use more of your usage limit or cost more."
+    );
     let cooldown = crate::chat::FastMode {
         state: crate::chat::FastModeState::Cooldown,
         disabled_reason: None,
@@ -5862,6 +6091,36 @@ fn a_conversation_opened_for_the_first_time_shows_its_messages_together() {
     assert!(!shown.contains("Reading paragraph 0079"), "{shown}");
 }
 
+/// A chat that opens waits for no answer that is still being written, but one
+/// that opens at its end does: the answer can be longer than the pane.
+#[test]
+fn a_chat_left_at_its_end_waits_for_the_answer_that_is_being_written() {
+    let mut reader = NativeReader::new(&[]);
+    reader.publish(|snapshot| {
+        snapshot.items = vec![
+            Arc::new(said("asked", chat::Role::User, "Read it to me")),
+            Arc::new(cold_rich()),
+        ];
+    });
+    // Only now, as such an answer is prepared in the same update if it can be.
+    Arc::make_mut(&mut reader.runtime_mut().snapshot).busy = true;
+    assert!(reader.runtime().cache["cold-rich"].placeholder);
+    let memory = &reader.runtime().scroll_memory;
+    memory.request_edge(None, scroll::Edge::End);
+    assert!(memory.unread(None));
+
+    let mut frame = reader.fresh_frame();
+    redraw_at(&mut frame, std::time::Instant::now());
+    let waiting = reader_says(&frame);
+    assert!(!waiting.contains("Read it to me"), "{waiting}");
+    drop(frame);
+
+    reader.drain();
+    reader.lay_out();
+    let reading = reader.runtime().scroll_memory.reading(None).unwrap();
+    assert!(reading.at_end);
+}
+
 #[test]
 fn an_answer_that_arrives_while_read_hides_nothing() {
     let mut reader = NativeReader::new(&[said("asked", chat::Role::User, "Read it to me")]);
@@ -6529,6 +6788,297 @@ fn native_app_dispatches_home_end_and_latest_while_cold_placeholder_fits() {
             .abs()
                 <= 1.0,
             "original selected context retains its own explicit edge"
+        );
+    }
+}
+
+/// Pressing Escape with nothing to close or stop leaves the keyboard in the
+/// message box; Page Up, Page Down, Home and End still reach the
+/// conversation from there, including while a draft is read-only.
+#[test]
+fn composer_scroll_keys_move_the_conversation_while_keeping_keyboard_focus() {
+    use crate::app::dialog_ui::tests::focus_after_key;
+    use iced::keyboard::{Event, Modifiers, key::Named};
+
+    let mut reader = NativeReader::new(&[cold_rich()]);
+    let target = reader.target;
+    let card = target.card;
+    let composer = card_control_id(card, "chat-composer");
+    reader.drain();
+
+    let press = |key: Named, with: Modifiers| {
+        let mut event = key_press(key);
+        if let Event::KeyPressed { modifiers, .. } = &mut event {
+            *modifiers = with;
+        }
+        event
+    };
+
+    // Start in the middle of the transcript so Page Up, Page Down, Home and
+    // End each have room to move it.
+    let start = {
+        let mut frame = reader.fresh_frame();
+        frame.scroll_to(700.0);
+        let reading = frame.read();
+        assert!(reading.top > 500.0 && reading.top < reading.travel);
+        reading
+    };
+
+    // Escape with nothing to close or stop leaves focus in the empty message
+    // box, and Page Up / Page Down / Home / End all leave it uncaptured and
+    // scroll the conversation.
+    let (focused, captured) = focus_after_key(
+        card_view(&reader.app, target, 620.0),
+        composer.clone(),
+        press(Named::Escape, Modifiers::empty()),
+    );
+    assert!(!captured);
+    assert_eq!(focused, Some(composer.clone()));
+
+    let page_up = press(Named::PageUp, Modifiers::empty());
+    let (focused, captured) = focus_after_key(
+        card_view(&reader.app, target, 620.0),
+        composer.clone(),
+        page_up.clone(),
+    );
+    assert!(!captured);
+    assert_eq!(focused, Some(composer.clone()));
+    let task = reader
+        .app
+        .chat_scroll_key(&page_up)
+        .expect("plain Page Up scrolls the conversation");
+    let after_up = {
+        let mut frame = reader.frame();
+        frame.apply(task);
+        frame.read()
+    };
+    assert!(after_up.top < start.top, "{after_up:?} vs {start:?}");
+
+    let page_down = press(Named::PageDown, Modifiers::empty());
+    assert!(
+        !key_control(
+            card_view(&reader.app, target, 620.0),
+            composer.clone(),
+            page_down.clone(),
+        )
+        .1
+    );
+    let task = reader
+        .app
+        .chat_scroll_key(&page_down)
+        .expect("plain Page Down scrolls the conversation");
+    let after_down = {
+        let mut frame = reader.frame();
+        frame.apply(task);
+        frame.read()
+    };
+    assert!(
+        after_down.top > after_up.top,
+        "{after_down:?} vs {after_up:?}"
+    );
+
+    let home = press(Named::Home, Modifiers::empty());
+    assert!(
+        !key_control(
+            card_view(&reader.app, target, 620.0),
+            composer.clone(),
+            home.clone(),
+        )
+        .1
+    );
+    let task = reader
+        .app
+        .chat_scroll_key(&home)
+        .expect("plain Home on an empty draft scrolls to the start");
+    {
+        let mut frame = reader.frame();
+        frame.apply(task);
+        assert_eq!(frame.read().top, 0.0);
+    }
+
+    let end = press(Named::End, Modifiers::empty());
+    assert!(
+        !key_control(
+            card_view(&reader.app, target, 620.0),
+            composer.clone(),
+            end.clone(),
+        )
+        .1
+    );
+    let task = reader
+        .app
+        .chat_scroll_key(&end)
+        .expect("plain End on an empty draft scrolls to the end");
+    {
+        let mut frame = reader.frame();
+        frame.apply(task);
+        let reading = frame.read();
+        assert!((reading.top - reading.travel).abs() <= 1.0, "{reading:?}");
+    }
+
+    // Once there is a draft, plain Home and End move the caret in it instead
+    // of scrolling, while plain Page Up / Page Down still scroll.
+    reader
+        .runtime_mut()
+        .replace_draft(text_editor::Content::with_text("Line one\nLine two"));
+    for key in [Named::Home, Named::End] {
+        let (messages, captured) = key_control(
+            card_view(&reader.app, target, 620.0),
+            composer.clone(),
+            press(key, Modifiers::empty()),
+        );
+        assert!(captured, "{key:?} moves the caret in a non-empty draft");
+        assert!(
+            matches!(
+                messages.as_slice(),
+                [Message::ChatUi(Action::Composer(
+                    found,
+                    text_editor::Action::Move(_)
+                ))] if *found == target
+            ),
+            "{key:?}: {messages:?}"
+        );
+    }
+
+    // While the draft is read-only (for example, while the conversation
+    // closes or changes hands), Escape still keeps focus in the message box,
+    // plain Page Up / Page Down and primary+Home / End still scroll the
+    // conversation, and plain Home / End and Shift-selection stay in the
+    // draft.
+    reader.app.chat_ui.phases.insert(
+        card,
+        super::super::Phase::Closing {
+            target,
+            restart: None,
+        },
+    );
+    assert!(reader.app.chat_composer_read_only(card));
+    let read_only_start = {
+        let mut frame = reader.frame();
+        frame.scroll_to(700.0);
+        frame.read()
+    };
+
+    let (focused, captured) = focus_after_key(
+        card_view(&reader.app, target, 620.0),
+        composer.clone(),
+        press(Named::Escape, Modifiers::empty()),
+    );
+    assert!(!captured);
+    assert_eq!(focused, Some(composer.clone()));
+
+    let (focused, captured) = focus_after_key(
+        card_view(&reader.app, target, 620.0),
+        composer.clone(),
+        page_up.clone(),
+    );
+    assert!(
+        !captured,
+        "read-only composer leaves plain Page Up uncaptured"
+    );
+    assert_eq!(focused, Some(composer.clone()));
+    let task = reader
+        .app
+        .chat_scroll_key(&page_up)
+        .expect("plain Page Up scrolls from a read-only composer");
+    let after_ro_up = {
+        let mut frame = reader.frame();
+        frame.apply(task);
+        frame.read()
+    };
+    assert!(
+        after_ro_up.top < read_only_start.top,
+        "{after_ro_up:?} vs {read_only_start:?}"
+    );
+
+    assert!(
+        !key_control(
+            card_view(&reader.app, target, 620.0),
+            composer.clone(),
+            page_down.clone(),
+        )
+        .1,
+        "read-only composer leaves plain Page Down uncaptured"
+    );
+    let task = reader
+        .app
+        .chat_scroll_key(&page_down)
+        .expect("plain Page Down scrolls from a read-only composer");
+    let after_ro_down = {
+        let mut frame = reader.frame();
+        frame.apply(task);
+        frame.read()
+    };
+    assert!(
+        after_ro_down.top > after_ro_up.top,
+        "{after_ro_down:?} vs {after_ro_up:?}"
+    );
+
+    let primary_home = press(Named::Home, Modifiers::COMMAND);
+    assert!(
+        !key_control(
+            card_view(&reader.app, target, 620.0),
+            composer.clone(),
+            primary_home.clone(),
+        )
+        .1,
+        "read-only composer leaves Ctrl/Cmd+Home uncaptured"
+    );
+    let task = reader
+        .app
+        .chat_scroll_key(&primary_home)
+        .expect("Ctrl/Cmd+Home scrolls to start from a read-only composer");
+    {
+        let mut frame = reader.frame();
+        frame.apply(task);
+        assert_eq!(frame.read().top, 0.0);
+    }
+
+    let primary_end = press(Named::End, Modifiers::COMMAND);
+    assert!(
+        !key_control(
+            card_view(&reader.app, target, 620.0),
+            composer.clone(),
+            primary_end.clone(),
+        )
+        .1,
+        "read-only composer leaves Ctrl/Cmd+End uncaptured"
+    );
+    let task = reader
+        .app
+        .chat_scroll_key(&primary_end)
+        .expect("Ctrl/Cmd+End scrolls to end from a read-only composer");
+    {
+        let mut frame = reader.frame();
+        frame.apply(task);
+        let reading = frame.read();
+        assert!((reading.top - reading.travel).abs() <= 1.0, "{reading:?}");
+    }
+
+    // Plain Home / End and Shift-selection stay in the read-only draft.
+    for (key, modifiers) in [
+        (Named::Home, Modifiers::empty()),
+        (Named::End, Modifiers::empty()),
+        (Named::PageUp, Modifiers::SHIFT),
+        (Named::PageDown, Modifiers::SHIFT),
+        (Named::Home, Modifiers::COMMAND | Modifiers::SHIFT),
+        (Named::End, Modifiers::COMMAND | Modifiers::SHIFT),
+    ] {
+        let (messages, captured) = key_control(
+            card_view(&reader.app, target, 620.0),
+            composer.clone(),
+            press(key, modifiers),
+        );
+        assert!(
+            captured,
+            "{modifiers:?}+{key:?} stays in the read-only draft"
+        );
+        assert!(
+            matches!(
+                messages.as_slice(),
+                [Message::ChatUi(Action::ReadComposer(found, _))] if *found == target
+            ),
+            "{modifiers:?}+{key:?}: {messages:?}"
         );
     }
 }
@@ -7353,7 +7903,8 @@ fn a_stop_marker_is_one_quiet_row_with_nothing_to_open() {
     }
 }
 
-/// A turn cagents ended is never put on the person.
+/// A turn cagents ended, or that made way for a Send now, never reads as the
+/// person's own stop.
 #[test]
 fn a_stop_marker_says_when_cagents_ended_the_turn() {
     let mut item = chat::stopped_notice("turn:stopped".into());
@@ -7364,6 +7915,8 @@ fn a_stop_marker_says_when_cagents_ended_the_turn() {
             "cagents stopped an earlier turn to update",
         ),
         (chat::CUT_OFF_NOTICE, "An earlier turn was cut off"),
+        // It says which reply, so it holds whatever has started since.
+        (chat::CUT_SHORT_NOTICE, chat::CUT_SHORT_NOTICE),
     ] {
         assert!(chat::explain_stop(&mut item, notice));
         for (compacting, caption) in [(false, notice), (true, earlier)] {
@@ -8333,6 +8886,34 @@ fn a_draft_shows_one_send_in_place_of_stop() {
             .controls
             .contains_key("chat-submit-0")
     );
+}
+
+/// A mode that waits for the turn under way never reads as the one that turn
+/// runs in.
+#[test]
+fn a_permission_mode_for_the_next_turn_says_so_in_the_footer() {
+    let (mut runtime, _handle) = furnished_runtime();
+    let snapshot = Arc::make_mut(&mut runtime.snapshot);
+    snapshot.busy = true;
+    snapshot.next_permission_mode = Some("default".into());
+    // A narrow footer cuts off the end, so what it leaves says it too.
+    for width in [900.0, 320.0] {
+        let laid = lay_out(&runtime, width, None, &["chat-permission-picker"]);
+        let text = laid.footer_text.join(" | ");
+        assert!(text.contains("Next turn: Ask before edits"), "{text}");
+        let names = laid.footer_names.join(" | ");
+        assert!(
+            names.contains("Choose permissions, now Auto-accept edits, next turn Ask before edits"),
+            "{names}"
+        );
+    }
+
+    // With no turn left to wait for, it is the one that counts.
+    Arc::make_mut(&mut runtime.snapshot).busy = false;
+    let laid = lay_out(&runtime, 900.0, None, &["chat-permission-picker"]);
+    let text = laid.footer_text.join(" | ");
+    assert!(text.contains("Ask before edits"), "{text}");
+    assert!(!text.contains("Next turn"), "{text}");
 }
 
 #[test]
@@ -11025,6 +11606,56 @@ fn delivery_details_are_closed_at_narrow_width_and_preserve_literal_output() {
         catalog.build(None).retained_plain_bytes() > 0,
         "open literal output is selectable"
     );
+}
+
+/// The row about what a project would pay with has one button, without being
+/// opened, where there is something to use.
+#[test]
+fn a_projects_key_can_be_used_from_its_row() {
+    use iced::advanced::{Layout, layout, widget::Tree};
+    let mut item = frame_cost::transcript(1).remove(0);
+    item.id = "cagents-project-payer".into();
+    let renderer = crate::app::tests::headless_renderer();
+    let settings = design::markdown_settings(&cosmic::Theme::dark(), design::TEXT_TRANSCRIPT);
+    let limits = layout::Limits::new(iced::Size::ZERO, iced::Size::new(600.0, 1000.0));
+    let entry = "ANTHROPIC_API_KEY from .claude/settings.json";
+    let mut heights = Vec::new();
+    for sender in [String::new(), format!("/fixture/project\n{entry}")] {
+        let offers = !sender.is_empty();
+        item.content = ItemContent::Delivery {
+            kind: chat::DeliveryKind::Notice,
+            from: String::new(),
+            sender,
+            summary: format!("{entry} isn’t used"),
+            body: "This chat runs on the account you chose.".into(),
+        };
+        let (runtime, _handle) = frame_cost::live_runtime(std::slice::from_ref(&item));
+        let item = &runtime.snapshot.items[0];
+        let mut view = runtime.delivery_view(item, &runtime.cache[&item.id], settings);
+        let mut tree = Tree::new(&view);
+        let node = view.as_widget_mut().layout(&mut tree, &renderer, &limits);
+        heights.push(node.size().height);
+        if !offers {
+            continue;
+        }
+        let layout = Layout::new(&node);
+        let button = layout.children().next().unwrap().children().last().unwrap();
+        let mut messages = Vec::new();
+        click(
+            &mut view,
+            &mut tree,
+            layout,
+            &renderer,
+            iced::mouse::Cursor::Available(button.bounds().center()),
+            &layout.bounds(),
+            &mut messages,
+        );
+        let [Message::ChatUi(Action::UseProjectPayer(project, used))] = &messages[..] else {
+            panic!("the button wasn't pressed: {messages:?}");
+        };
+        assert_eq!((&**project, &**used), ("/fixture/project", entry));
+    }
+    assert!(heights[0] < heights[1], "{heights:?}");
 }
 
 #[test]
@@ -13834,7 +14465,7 @@ fn a_bare_enter_submits_only_when_the_preference_asks() {
 #[test]
 fn submit_tooltips_name_the_chord_the_preference_bound() {
     let primary = crate::settings::ModifierNames::CURRENT.primary;
-    let shifted = format!("{primary}+Shift+Enter");
+    let shifted = crate::interaction::printed_here("Ctrl+Shift+Enter", "⇧⌘↩");
     for (mode, alternate, enter_sends, chord, instead) in [
         (PromptMode::Send, None, true, "Enter".to_owned(), None),
         (
@@ -13870,10 +14501,10 @@ fn submit_tooltips_name_the_chord_the_preference_bound() {
         let plain = tip.plain();
         match instead {
             Some(label) => assert!(
-                plain.contains(label) && plain.contains(&shifted),
+                plain.contains(label) && plain.contains(shifted),
                 "{mode:?} names {label} on {shifted}: {plain:?}"
             ),
-            None => assert!(!plain.contains(&shifted), "{plain:?}"),
+            None => assert!(!plain.contains(shifted), "{plain:?}"),
         }
     }
 }
@@ -16276,12 +16907,14 @@ fn composer_is_one_row_and_offers_stop_while_busy_with_an_empty_draft() {
     }
 }
 
-/// The label and description of everything `runtime` shows.
-fn described(runtime: &Runtime) -> Vec<(String, String)> {
+/// The label and description of every accessible node inside `element`.
+fn described_element(
+    element: &mut Element<'_, Message>,
+    size: iced::Size,
+) -> Vec<(String, String)> {
     use iced::advanced::Layout;
     let renderer = crate::app::tests::headless_renderer();
-    let mut element = view_at(runtime, 960.0);
-    let (tree, node) = laid_out(&mut element, &renderer, iced::Size::new(960.0, 900.0));
+    let (tree, node) = laid_out(element, &renderer, size);
     let accessible =
         element
             .as_widget()
@@ -16294,6 +16927,11 @@ fn described(runtime: &Runtime) -> Vec<(String, String)> {
             )
         })
         .collect()
+}
+
+/// The label and description of everything `runtime` shows.
+fn described(runtime: &Runtime) -> Vec<(String, String)> {
+    described_element(&mut view_at(runtime, 960.0), iced::Size::new(960.0, 900.0))
 }
 
 /// Where the provider spares background subagents, Stop asks nothing and
@@ -16369,6 +17007,110 @@ fn stop_and_send_now_each_say_what_the_other_does() {
             .1
             .ends_with("With nothing typed, Enter does the same."),
         "{send_now:?}"
+    );
+}
+
+/// When the queue heading counts more rows than Send now can deliver (such as
+/// app-held follow-ups, other senders' work, or messages already with the
+/// provider), the Send now tooltip explains why the counts differ.
+#[test]
+fn send_now_tooltip_explains_when_fewer_messages_can_go_now() {
+    let send_now_tip = |runtime: &Runtime| {
+        described(runtime)
+            .into_iter()
+            .find(|(label, _)| {
+                label == "Send the queued message now"
+                    || (label.starts_with("Send the ") && label.ends_with(" queued messages now"))
+            })
+            .expect("Send now button")
+            .1
+    };
+
+    // App-held follow-up beside two provider-queued messages -> "3 queued" / "Send 2 now".
+    let (mut runtime, _handle) = frame_cost::live_runtime(&[]);
+    let snapshot = Arc::make_mut(&mut runtime.snapshot);
+    snapshot.busy = true;
+    snapshot.capabilities.queue_remove = true;
+    snapshot.capabilities.send_queued_now = true;
+    snapshot.queued_messages = vec![
+        chat::QueuedMessage::new("a".into(), "First".into()),
+        chat::QueuedMessage::new("b".into(), "Second".into()),
+    ];
+    let equal_tip = send_now_tip(&runtime);
+    assert!(
+        !equal_tip.contains("held here") && !equal_tip.contains("Only "),
+        "{equal_tip}"
+    );
+
+    runtime.followups.push(super::super::Followup::new(
+        1,
+        "Local follow-up".into(),
+        Vec::new(),
+        None,
+    ));
+    let held_one = send_now_tip(&runtime);
+    assert!(
+        held_one
+            .contains("The other message is held here until this turn ends, so it can't go early."),
+        "{held_one}"
+    );
+    assert!(
+        held_one.ends_with("With nothing typed, Enter does the same."),
+        "{held_one}"
+    );
+
+    runtime.followups.push(super::super::Followup::new(
+        2,
+        "Second follow-up".into(),
+        Vec::new(),
+        None,
+    ));
+    let held_two = send_now_tip(&runtime);
+    assert!(
+        held_two
+            .contains("The other 2 are held here until this turn ends, so they can't go early."),
+        "{held_two}"
+    );
+
+    // Mixed excluded causes (app-held follow-ups + another sender's work).
+    runtime.waiting_work = waiting_on([(lead(), "From lead")]);
+    let mixed = send_now_tip(&runtime);
+    assert!(
+        mixed.contains("Only 2 of the 5 queued messages can be sent now."),
+        "{mixed}"
+    );
+
+    // Only another sender's work excluded -> matches Stop's wording.
+    runtime.followups.clear();
+    let others_only = send_now_tip(&runtime);
+    assert!(
+        others_only.contains("What others sent stays queued."),
+        "{others_only}"
+    );
+
+    // Already with the provider.
+    runtime.waiting_work = Default::default();
+    let mut with_agent = chat::QueuedMessage::new("c".into(), "Already handed over".into());
+    with_agent.delivery = chat::QueueDelivery::WithAgent;
+    Arc::make_mut(&mut runtime.snapshot)
+        .queued_messages
+        .push(with_agent);
+    let handed_over = send_now_tip(&runtime);
+    assert!(
+        handed_over.contains("The other message is already with Claude Code."),
+        "{handed_over}"
+    );
+
+    // Transitioning keeps only the transitioning reason.
+    let mut control = runtime
+        .send_now_control(true, true, 3, 900.0)
+        .expect("transitioning control");
+    let transitioning_nodes = described_element(&mut control, iced::Size::new(900.0, 100.0));
+    assert!(
+        transitioning_nodes
+            .iter()
+            .any(|(_, tip)| tip.contains("finish changing") && !tip.contains("already with")),
+        "{transitioning_nodes:?}"
     );
 }
 
@@ -17212,6 +17954,10 @@ fn a_held_queue_row_has_its_own_glyph() {
     }
     assert_eq!(glyph(QueueTiming::Held), Some(Icon::AgentWaiting));
     assert_eq!(glyph(QueueTiming::Leaving), None);
+    assert!(
+        glyph(QueueTiming::Overdue).is_some(),
+        "it no longer spins as on its way"
+    );
 }
 
 /// While a Send now is under way, each queued row says when its message
@@ -17616,6 +18362,7 @@ fn what_others_sent_names_its_sender_and_can_only_be_removed() {
         (For::Usage, "Waiting for usage"),
         (For::Access, "Waiting. The agent can't take work now"),
         (For::Slot, "Waiting for an agent slot"),
+        (For::Newer, "Waiting for a cagents update"),
     ] {
         runtime.waiting_work = waiting_work::Waiting::of(vec![crate::chat::waiting_work::Entry {
             waits,
@@ -18727,6 +19474,125 @@ fn the_effort_control_selects_a_level() {
     assert_eq!(effort_segment_label("medium"), "Med");
 }
 
+/// An ACP catalog with a dozen reasoning levels, or a long provider-defined
+/// label, switches from narrow segments to full-width scrollable rows inside
+/// the picker width so every level stays readable and selectable.
+#[test]
+fn large_or_long_reasoning_catalog_uses_full_width_rows() {
+    let target = Target {
+        card: CardId::new(),
+        generation: 1,
+    };
+
+    // 12 levels + Default (13 choices), including a long provider-defined label.
+    let levels: Vec<String> = (1..=11)
+        .map(|index| format!("Budget {index}"))
+        .chain([String::from("Extended deep analysis (32k budget)")])
+        .collect();
+    let dozen = chat::Model {
+        id: "acp-model".into(),
+        label: "ACP Model".into(),
+        reasoning: levels,
+    };
+    let mut control: Element<'_, Message> = widget::container(reasoning_control(
+        target,
+        &dozen,
+        Some("Budget 3"),
+        Some("Budget 2"),
+    ))
+    .width(design::MODEL_POPUP_WIDTH)
+    .into();
+    let target_id = card_control_id(target.card, "chat-reasoning-choice-1");
+    let (laid, messages) = PickerLayout::with_messages(&mut control, Some(&target_id));
+    assert_eq!(laid.description("Budget 2"), Some("Selected"));
+    assert_eq!(laid.description("Default (Budget 3)"), None);
+    assert!(
+        laid.names
+            .iter()
+            .any(|(name, _)| name == "Extended deep analysis (32k budget)"),
+        "{:?}",
+        laid.names
+    );
+    assert!(
+        messages.iter().any(|message| matches!(message,
+            Message::ChatUi(Action::Reasoning(actual, id, Some(effort)))
+                if *actual == target && id == "acp-model" && effort == "Budget 2")),
+        "{messages:?}"
+    );
+    // Every choice gets a full-width row on its own vertical slot (never < 22 px).
+    let choice_bounds: Vec<_> = std::iter::once(card_control_id(
+        target.card,
+        "chat-reasoning-choice-default",
+    ))
+    .chain(
+        (0..12)
+            .map(|index| card_control_id(target.card, &format!("chat-reasoning-choice-{index}"))),
+    )
+    .map(|id| {
+        laid.controls
+            .iter()
+            .find(|(found, _)| *found == id)
+            .unwrap_or_else(|| panic!("missing reasoning choice {id:?}"))
+            .1
+    })
+    .collect();
+    assert!(
+        choice_bounds.iter().all(|bounds| bounds.width >= 200.0),
+        "expected full-width rows, got {choice_bounds:?}"
+    );
+    assert!(
+        choice_bounds.windows(2).all(|pair| pair[1].y > pair[0].y),
+        "expected stacked rows, got {choice_bounds:?}"
+    );
+
+    // Even a small catalog switches to full-width rows when a label is too long
+    // for a horizontal segment.
+    let long_label = chat::Model {
+        id: "acp-long".into(),
+        label: "ACP Long".into(),
+        reasoning: ["Fast", "Extended reasoning budget"]
+            .map(str::to_owned)
+            .into(),
+    };
+    let mut control: Element<'_, Message> = widget::container(reasoning_control(
+        target,
+        &long_label,
+        None,
+        Some("Extended reasoning budget"),
+    ))
+    .width(design::MODEL_POPUP_WIDTH)
+    .into();
+    let long_id = card_control_id(target.card, "chat-reasoning-choice-1");
+    let (laid, messages) = PickerLayout::with_messages(&mut control, Some(&long_id));
+    assert_eq!(
+        laid.description("Extended reasoning budget"),
+        Some("Selected")
+    );
+    assert!(
+        messages.iter().any(|message| matches!(message,
+            Message::ChatUi(Action::Reasoning(actual, id, Some(effort)))
+                if *actual == target && id == "acp-long" && effort == "Extended reasoning budget")),
+        "{messages:?}"
+    );
+    let default_bounds = laid
+        .controls
+        .iter()
+        .find(|(found, _)| *found == card_control_id(target.card, "chat-reasoning-choice-default"))
+        .unwrap()
+        .1;
+    let long_bounds = laid
+        .controls
+        .iter()
+        .find(|(found, _)| *found == long_id)
+        .unwrap()
+        .1;
+    assert!(long_bounds.width >= 200.0, "{long_bounds:?}");
+    assert!(
+        long_bounds.y > default_bounds.y,
+        "{default_bounds:?} vs {long_bounds:?}"
+    );
+}
+
 /// The rail keeps the providers' own order whichever one the conversation
 /// is on, so an icon stays where the reader last found it.
 #[test]
@@ -19501,7 +20367,8 @@ fn the_step_in_hand_spins_only_while_the_agent_works_on_it() {
     assert_eq!(PlanMarker::of(Done, false), PlanMarker::Check);
     assert_eq!(PlanMarker::of(Active, true), PlanMarker::Spinner);
     assert_eq!(PlanMarker::of(Active, false), PlanMarker::Pointer);
-    assert_eq!(PlanMarker::of(Pending, true), PlanMarker::None);
+    assert_eq!(PlanMarker::of(Pending, true), PlanMarker::Ring);
+    assert_eq!(PlanMarker::of(Pending, false), PlanMarker::Ring);
 
     let mut snapshot = chat::Snapshot::default();
     assert!(!snapshot.works_on_plan(), "an idle agent works on nothing");
@@ -19561,6 +20428,58 @@ fn the_plan_card_heads_its_steps_with_how_many_are_done() {
     assert!(
         a11y_labels.iter().any(|label| label == "1 of 3 steps done"),
         "expected accessible progress label in {a11y_labels:?}"
+    );
+}
+
+#[test]
+fn a_pending_plan_step_centers_its_ring_in_the_marker_column() {
+    use chat::PlanState::{Active, Done, Pending};
+    use cosmic::iced::advanced::Layout;
+
+    let plan = [
+        plan_step("Reproduce with 50 concurrent requests", Done),
+        plan_step("Hold the token behind the refresh lock", Active),
+        plan_step("Run the focused auth tests", Pending),
+    ];
+    let mut card = plan_card(&plan, false);
+    let renderer = crate::app::tests::headless_renderer();
+    let (_tree, node) = laid_out(&mut card, &renderer, iced::Size::new(520.0, 1000.0));
+    let card_layout = Layout::new(&node);
+    let body_col = card_layout.children().next().expect("card column");
+    let scrollable = body_col.children().nth(1).expect("steps scrollable");
+    let steps_col = scrollable.children().next().expect("steps column");
+    let rows: Vec<_> = steps_col.children().collect();
+    assert_eq!(rows.len(), 3);
+
+    let text_x: Vec<f32> = rows
+        .iter()
+        .map(|row| row.children().nth(1).expect("step text").bounds().x)
+        .collect();
+    assert!((text_x[0] - text_x[1]).abs() < 0.5);
+    assert!((text_x[1] - text_x[2]).abs() < 0.5);
+
+    let pending_slot = rows[2].children().next().expect("pending marker slot");
+    let slot_bounds = pending_slot.bounds();
+    let ring_bounds = pending_slot
+        .children()
+        .next()
+        .expect("pending ring")
+        .bounds();
+    assert!((slot_bounds.width - PLAN_MARKER).abs() < 0.5);
+    assert!((slot_bounds.height - design::LINE_BODY).abs() < 0.5);
+    assert!((ring_bounds.width - PENDING_RING).abs() < 0.5);
+    assert!((ring_bounds.height - PENDING_RING).abs() < 0.5);
+    assert!(
+        (ring_bounds.center_x() - slot_bounds.center_x()).abs() < 0.5,
+        "ring center_x {} vs slot center_x {}",
+        ring_bounds.center_x(),
+        slot_bounds.center_x(),
+    );
+    assert!(
+        (ring_bounds.center_y() - slot_bounds.center_y()).abs() < 0.5,
+        "ring center_y {} vs slot center_y {}",
+        ring_bounds.center_y(),
+        slot_bounds.center_y(),
     );
 }
 
@@ -20594,4 +21513,307 @@ fn an_attachments_close_shows_in_every_theme() {
             theme.cosmic().is_dark
         );
     }
+}
+
+/// The permissions popover centers above its trigger chip (or the blocked-
+/// permissions notice when no mode chip is shown) instead of the full-width
+/// footer, and falls back to the footer when neither or both toggles exist.
+#[test]
+fn permissions_popover_anchors_to_its_trigger_and_falls_back_to_footer() {
+    use super::super::{PERMISSION_PICKER_CONTROL, PERMISSION_RESOLVE_CONTROL};
+    use iced::advanced::widget::{
+        Operation,
+        operation::{Focusable, Scrollable},
+    };
+    use iced::advanced::{Layout, layout, widget::Tree};
+
+    struct FindControl {
+        id: widget::Id,
+        rect: Option<iced::Rectangle>,
+    }
+    impl Operation for FindControl {
+        fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
+            visit(self);
+        }
+        fn focusable(
+            &mut self,
+            id: Option<&widget::Id>,
+            bounds: iced::Rectangle,
+            _: &mut dyn Focusable,
+        ) {
+            if id == Some(&self.id) {
+                self.rect = Some(bounds);
+            }
+        }
+    }
+
+    struct FindScrollable {
+        id: widget::Id,
+        rect: Option<iced::Rectangle>,
+    }
+    impl Operation for FindScrollable {
+        fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
+            visit(self);
+        }
+        fn scrollable(
+            &mut self,
+            id: Option<&widget::Id>,
+            bounds: iced::Rectangle,
+            _: iced::Rectangle,
+            _: iced::Vector,
+            _: &mut dyn Scrollable,
+        ) {
+            if id == Some(&self.id) {
+                self.rect = Some(bounds);
+            }
+        }
+    }
+
+    let measure_overlay = |runtime: &Runtime, width: f32, control: Option<&str>| {
+        let renderer = crate::app::tests::headless_renderer();
+        let shortcuts = crate::settings::KeyboardShortcuts::default();
+        let mut element = view_with(runtime, &shortcuts, width);
+        let mut tree = Tree::new(element.as_widget());
+        let viewport = iced::Rectangle::with_size(iced::Size::new(width, 900.0));
+        let node = element.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(iced::Size::ZERO, viewport.size()),
+        );
+        let trigger = control.map(|role| {
+            operated(
+                &mut element,
+                &mut tree,
+                &node,
+                &renderer,
+                FindControl {
+                    id: card_control_id(runtime.target.card, role),
+                    rect: None,
+                },
+            )
+            .rect
+            .unwrap_or_else(|| panic!("{role} should be mounted"))
+        });
+        let mut overlay = element
+            .as_widget_mut()
+            .overlay(
+                &mut tree,
+                Layout::new(&node),
+                &renderer,
+                &viewport,
+                iced::Vector::ZERO,
+            )
+            .expect("open permissions popover draws an overlay");
+        let popup_node = overlay.as_overlay_mut().layout(&renderer, viewport.size());
+        let mut found = FindScrollable {
+            id: card_control_id(runtime.target.card, "chat-permissions-scroll"),
+            rect: None,
+        };
+        overlay
+            .as_overlay_mut()
+            .operate(Layout::new(&popup_node), &renderer, &mut found);
+        let scroll = found
+            .rect
+            .expect("permissions popover scroll area should be laid out");
+        (trigger, scroll)
+    };
+
+    // Normal mode chip (no blocked notice): centers on the permissions chip,
+    // not the middle of the wide footer.
+    let (mut runtime, _handle) = furnished_runtime();
+    runtime.permission_picker = true;
+    let (trigger, scroll) = measure_overlay(&runtime, 1200.0, Some(PERMISSION_PICKER_CONTROL));
+    let trigger = trigger.unwrap();
+    assert!(
+        (scroll.center_x() - trigger.center_x()).abs() <= 1.5,
+        "popover should center on its trigger chip: scroll={scroll:?}, trigger={trigger:?}"
+    );
+    assert!(
+        scroll.center_x() > 600.0 + 100.0,
+        "popover should sit over the trailing chip rather than the footer's center: {scroll:?}"
+    );
+
+    // Narrower viewport: clamps cleanly inside the pane while still covering
+    // the trigger.
+    let (narrow_trigger, narrow_scroll) =
+        measure_overlay(&runtime, 720.0, Some(PERMISSION_PICKER_CONTROL));
+    let narrow_trigger = narrow_trigger.unwrap();
+    assert!(
+        narrow_scroll.x >= crate::ui_controls::SCROLLING_FRAME - 0.5
+            && narrow_scroll.x + narrow_scroll.width + crate::ui_controls::SCROLLING_FRAME <= 720.5,
+        "clamped popover should stay inside the pane: {narrow_scroll:?}"
+    );
+    assert!(
+        narrow_scroll.x <= narrow_trigger.center_x()
+            && narrow_trigger.center_x() <= narrow_scroll.x + narrow_scroll.width,
+        "clamped popover should still span its trigger: {narrow_scroll:?} vs {narrow_trigger:?}"
+    );
+
+    // No mode chip, only blocked notice: centers on the resolve notice.
+    let (mut resolve_only, _handle) = furnished_runtime();
+    resolve_only.permission_picker = true;
+    let snapshot = Arc::make_mut(&mut resolve_only.snapshot);
+    snapshot.capabilities.permission_modes.clear();
+    snapshot.permission_denials.push(chat::PermissionDenial {
+        tool_use_id: "toolu_1".into(),
+        tool_name: "Bash".into(),
+        tool_input: None,
+        reason: "Not allowed".into(),
+        reason_type: None,
+        agent_id: None,
+    });
+    let (resolve, resolve_scroll) =
+        measure_overlay(&resolve_only, 1200.0, Some(PERMISSION_RESOLVE_CONTROL));
+    let resolve = resolve.unwrap();
+    assert!(
+        (resolve_scroll.center_x() - resolve.center_x()).abs() <= 1.5,
+        "popover should center on the resolve notice when no mode chip exists: {resolve_scroll:?} vs {resolve:?}"
+    );
+
+    // No mode chip and no blocked notice: still opens via the footer fallback.
+    let (mut fallback, _handle) = furnished_runtime();
+    fallback.permission_picker = true;
+    Arc::make_mut(&mut fallback.snapshot)
+        .capabilities
+        .permission_modes
+        .clear();
+    let (_, fallback_scroll) = measure_overlay(&fallback, 1200.0, None);
+    assert!(fallback_scroll.width > 0.0 && fallback_scroll.height > 0.0);
+}
+
+/// The default-choice footer gives its caption the full popover width and
+/// stacks the action beneath it so neither the model nor permission menu wraps
+/// a trailing orphan word.
+#[test]
+fn default_footer_stacks_caption_above_action_without_orphan_wrap() {
+    use super::super::make_default::{DefaultPart, Press};
+    use iced::advanced::widget::{Operation, operation::Focusable};
+
+    struct FindButton {
+        id: widget::Id,
+        rect: Option<iced::Rectangle>,
+    }
+    impl Operation for FindButton {
+        fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
+            visit(self);
+        }
+        fn focusable(
+            &mut self,
+            id: Option<&widget::Id>,
+            bounds: iced::Rectangle,
+            _: &mut dyn Focusable,
+        ) {
+            if id == Some(&self.id) {
+                self.rect = Some(bounds);
+            }
+        }
+    }
+
+    let renderer = crate::app::tests::headless_renderer();
+    let target = Target {
+        card: CardId::new(),
+        generation: 0,
+    };
+    let button_id = card_control_id(target.card, "chat-make-default");
+
+    for (width, part, caption_text) in [
+        (
+            design::MODEL_POPUP_WIDTH,
+            DefaultPart::Model,
+            "New chats start with what you used last.",
+        ),
+        (
+            crate::ui_controls::scrolling_width(design::PERMISSIONS_POPOVER_WIDTH)
+                - design::SCROLLBAR_GUTTER,
+            DefaultPart::PermissionMode,
+            "New Claude Code chats start with what you used last.",
+        ),
+    ] {
+        let mut footer = DefaultFooter {
+            part,
+            text: caption_text.into(),
+            warns: false,
+            press: Some(Press::Make),
+        }
+        .view(target);
+        let (mut tree, node) = laid_out(&mut footer, &renderer, iced::Size::new(width, 200.0));
+        let texts = operated(
+            &mut footer,
+            &mut tree,
+            &node,
+            &renderer,
+            PlacedTexts(vec![]),
+        )
+        .0;
+        let caption = texts
+            .iter()
+            .find(|(text, _)| text == caption_text)
+            .map(|(_, rect)| *rect)
+            .expect("footer caption should be laid out");
+        let button = operated(
+            &mut footer,
+            &mut tree,
+            &node,
+            &renderer,
+            FindButton {
+                id: button_id.clone(),
+                rect: None,
+            },
+        )
+        .rect
+        .expect("Make default button should be laid out");
+        assert!(
+            caption.height <= design::LINE_CAPTION + 1.0,
+            "caption should stay on one line at {width}px: {caption:?}"
+        );
+        assert!(
+            button.y >= caption.y + caption.height,
+            "action should sit beneath the caption: button={button:?}, caption={caption:?}"
+        );
+        assert_eq!(button.x, design::POPOVER_ROW_INSET_X);
+    }
+
+    // Quiet Remove default aligns its label with the caption while keeping its
+    // outdented hit target inside the popover inset.
+    let mut remove = DefaultFooter {
+        part: DefaultPart::PermissionMode,
+        text: "Default for new Claude Code chats\nAsk before edits".into(),
+        warns: false,
+        press: Some(Press::Remove),
+    }
+    .view(target);
+    let (mut tree, node) = laid_out(&mut remove, &renderer, iced::Size::new(364.0, 200.0));
+    let texts = operated(
+        &mut remove,
+        &mut tree,
+        &node,
+        &renderer,
+        PlacedTexts(vec![]),
+    )
+    .0;
+    let label = texts
+        .iter()
+        .find(|(text, _)| text == "Remove default")
+        .map(|(_, rect)| *rect)
+        .expect("Remove default label should be laid out");
+    let button = operated(
+        &mut remove,
+        &mut tree,
+        &node,
+        &renderer,
+        FindButton {
+            id: button_id,
+            rect: None,
+        },
+    )
+    .rect
+    .expect("Remove default button should be laid out");
+    assert!(
+        button.x >= 0.0,
+        "outdented button should stay in bounds: {button:?}"
+    );
+    assert!(
+        (label.x - design::POPOVER_ROW_INSET_X).abs() <= 0.5,
+        "Remove default label should align with the caption: {label:?}"
+    );
 }

@@ -44,6 +44,14 @@ pub(super) fn open_or_repair<T, E: From<String> + std::fmt::Display>(
     })
 }
 
+/// [`open_or_repair`] for a store of which each row stands by itself.
+pub(super) fn open_or_copy(
+    path: &Path,
+    open: fn(&Path) -> Result<Connection, String>,
+) -> Result<Connection, String> {
+    open_or_repair(path, |_, _| Ok(()), open)
+}
+
 /// Has the next [`open_or_repair`] of the database at `path` repair it, if it
 /// is damaged where nothing may have read yet.
 pub(super) fn look(path: &Path) -> Result<(), String> {

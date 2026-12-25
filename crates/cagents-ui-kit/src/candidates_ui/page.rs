@@ -253,6 +253,14 @@ pub(super) struct Editing {
 }
 
 impl Editing {
+    /// Whether this open editor holds the inline comment a review just sent.
+    fn sent_as(&self, comment: &InlineComment) -> bool {
+        self.file == comment.file
+            && self.line == comment.line
+            && self.commit == comment.commit
+            && self.content.text().trim() == comment.text.as_str()
+    }
+
     /// Puts what the comment says among `drafts`. One cleared of its text
     /// takes its draft with it, whose place is returned.
     fn keep_in(&self, drafts: &mut Vec<Draft>) -> Option<usize> {
@@ -405,6 +413,12 @@ pub enum Action {
     },
     Discarded(bool, Result<Box<Candidate>, String>),
     OpenPullRequest,
+    /// Open an existing pull request for this candidate in the review pane
+    /// when possible, or on GitHub otherwise.
+    ViewPullRequest {
+        number: Option<u64>,
+        url: String,
+    },
     OpenChannel,
     ChannelReady(Result<Box<Candidate>, String>),
     OpenSession(TerminalId),
@@ -529,6 +543,13 @@ pub enum Effect {
     /// Open the pull request dialog for the candidate's worktree, filled in
     /// from it.
     CreatePullRequest(Box<Candidate>),
+    /// Open an existing pull request for this candidate in the review pane
+    /// when possible, or on GitHub otherwise.
+    OpenPullRequest {
+        project: Option<PathBuf>,
+        number: Option<u64>,
+        url: String,
+    },
     OpenUrl(String),
 }
 
@@ -1142,6 +1163,7 @@ impl Page {
                 };
                 match result {
                     Ok(receipt) => {
+                        let had_editor = self.editing.is_some();
                         self.clear_sent(&outgoing.feedback);
                         self.failed = None;
                         self.notice = match &receipt.delivery {
@@ -1157,14 +1179,22 @@ impl Page {
                         // The session it started joins the timeline on the
                         // next read; read now.
                         effects.extend(self.refresh());
+                        if had_editor && self.editing.is_none() {
+                            effects.extend(self.load_tab(local, false));
+                        }
                         effects
                     }
                     Err(error) => {
                         self.failed = Some((outgoing, error));
                         // The page may have read its delivery while the
                         // answer was still to come.
+                        let had_editor = self.editing.is_some();
                         self.settle_arrived();
-                        Vec::new()
+                        if had_editor && self.editing.is_none() {
+                            self.load_tab(local, false)
+                        } else {
+                            Vec::new()
+                        }
                     }
                 }
             }
@@ -1314,6 +1344,21 @@ impl Page {
                 Some(candidate) => vec![Effect::CreatePullRequest(Box::new(candidate.clone()))],
                 None => Vec::new(),
             },
+            Action::ViewPullRequest { number, url } => {
+                let number = number.or_else(|| {
+                    crate::github_identity::PullRequestKey::from_url(&url)
+                        .ok()
+                        .map(|key| key.number)
+                });
+                vec![Effect::OpenPullRequest {
+                    project: self
+                        .candidate
+                        .as_ref()
+                        .map(|candidate| candidate.project.clone()),
+                    number,
+                    url,
+                }]
+            }
             Action::OpenChannel => match self.candidate.as_ref().and_then(|c| c.channel) {
                 Some(channel) => vec![Effect::OpenChannel(channel)],
                 None if !self.ensuring_channel => {
@@ -1686,6 +1731,22 @@ impl Page {
             .is_some_and(|editing| !editing.content.text().trim().is_empty())
     }
 
+    /// How many inline comments [`Action::SendReview`] would send now: saved
+    /// drafts, counting the open line editor as the draft it would become.
+    fn review_comment_count(&self) -> usize {
+        let count = self.drafts.len();
+        let Some(editing) = &self.editing else {
+            return count;
+        };
+        let has_text = !editing.content.text().trim().is_empty();
+        let replaces = editing.replaces.is_some_and(|index| index < count);
+        match (replaces, has_text) {
+            (false, true) => count + 1,
+            (true, false) => count - 1,
+            (false, false) | (true, true) => count,
+        }
+    }
+
     /// What the person wrote and has not sent, with the page left as it is.
     /// A line comment being written counts as the draft it would become.
     pub(super) fn unsent(&self) -> Option<Unsent> {
@@ -1745,6 +1806,8 @@ impl Page {
                         self.remove_draft(index);
                     }
                 }
+                self.editing
+                    .take_if(|editing| comments.iter().any(|comment| editing.sent_as(comment)));
             }
         }
     }

@@ -33,6 +33,10 @@ pub(crate) use identity::read_saved as read_saved_id;
 pub use identity::{DeviceId, IdentityError, offer_local_identity, resolve_local_device_id};
 pub use key::{DeviceKey, DeviceUnavailable};
 mod multiplex;
+mod network;
+pub use network::serve_network;
+#[cfg(feature = "host")]
+pub use network::{Call, Ended, Heard};
 #[cfg(test)]
 mod no_start_tests;
 pub mod placement;
@@ -556,6 +560,15 @@ impl<'de> Deserialize<'de> for DeviceBindings {
     }
 }
 
+/// An authenticated daemon connection opened during [`prepare_with`], held
+/// in memory only until the command takes it for its own request or the
+/// context closes.
+struct PreparedClient {
+    socket: PathBuf,
+    authority: crate::agent_execution::Authority,
+    client: crate::control::ControlClient,
+}
+
 /// A selection captures a validated profile rather than consulting mutable
 /// configuration while sessions are live. Each registry entry owns one context
 /// for the life of the process.
@@ -572,6 +585,9 @@ struct ConnectionContext {
     >,
     home: OnceLock<PathBuf>,
     shell: OnceLock<String>,
+    /// Process-local, take-once stash of the authenticated connection opened by
+    /// [`prepare_with`]. Never written to disk.
+    prepared_client: Mutex<Option<PreparedClient>>,
     // Existing-only readers and explicit starts keep separate transports.
     bridges: Mutex<[Option<Bridge>; 2]>,
     /// Every bridge directory this context has created, including retired
@@ -598,9 +614,49 @@ impl ConnectionContext {
             environment: OnceLock::new(),
             home: OnceLock::new(),
             shell: OnceLock::new(),
+            prepared_client: Mutex::new(None),
             bridges: Mutex::new([None, None]),
             directories: Mutex::new(Vec::new()),
             closed: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    fn stash_prepared_client(
+        &self,
+        socket: PathBuf,
+        authority: crate::agent_execution::Authority,
+        client: crate::control::ControlClient,
+    ) {
+        let mut slot = self
+            .prepared_client
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if self.closed.load(std::sync::atomic::Ordering::Acquire) {
+            return;
+        }
+        *slot = Some(PreparedClient {
+            socket,
+            authority,
+            client,
+        });
+    }
+
+    fn take_prepared_client(
+        &self,
+        socket: &Path,
+        authority: &crate::agent_execution::Authority,
+    ) -> Option<crate::control::ControlClient> {
+        let mut slot = self
+            .prepared_client
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let matches = slot
+            .as_ref()
+            .is_some_and(|prepared| prepared.socket == socket && prepared.authority == *authority);
+        if matches {
+            slot.take().map(|prepared| prepared.client)
+        } else {
+            None
         }
     }
 
@@ -640,11 +696,18 @@ impl ConnectionContext {
     }
 
     fn close(&self) {
-        // Serialize closure with bridge initialization. Existing consumers may
-        // retain their streams, but no caller can reopen a closed context.
+        // Serialize closure with bridge initialization and prepared-client
+        // stashing. Existing consumers may retain their streams, but no caller
+        // can reopen a closed context or leave a stashed client behind.
         let mut bridges = self.bridges.lock().unwrap_or_else(|p| p.into_inner());
         self.closed
             .store(true, std::sync::atomic::Ordering::Release);
+        let prepared = self
+            .prepared_client
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take();
+        drop(prepared);
         for bridge in bridges.iter_mut() {
             drop(bridge.take());
         }
@@ -1018,6 +1081,15 @@ impl std::fmt::Display for DaemonNotRunning {
     }
 }
 impl std::error::Error for DaemonNotRunning {}
+/// The command this bridge was started as leads to another version by now.
+#[derive(Debug)]
+struct BridgeReplaced;
+impl std::fmt::Display for BridgeReplaced {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("cagents was replaced on this device; connect again")
+    }
+}
+impl std::error::Error for BridgeReplaced {}
 pub fn daemon_absent(error: &io::Error) -> bool {
     error
         .get_ref()
@@ -1226,6 +1298,9 @@ impl CarrierDiagnostics {
 #[derive(Clone, Default)]
 struct StreamFailure {
     unreachable: Option<UnreachableReason>,
+    /// When a shared `.down` record that held this stream back without
+    /// dialling expires, if that is why it failed.
+    down_until: Option<std::time::SystemTime>,
     /// The remote bridge explicitly reported that its daemon was absent.
     daemon_missing: bool,
     /// Daemon presence reported by a bridge that found a held lease.
@@ -1356,6 +1431,15 @@ impl DeviceEndpoint {
             .and_then(|context| context_transport(context, true))
             .and_then(|transport| transport.newest_stream())
             .is_some_and(|stream| stream.failure().daemon_missing)
+    }
+
+    /// If the newest stream to this device's existing daemon was held back by
+    /// a shared `.down` record without dialling, when that record expires.
+    pub fn existing_down_until(self) -> Option<std::time::SystemTime> {
+        self.0
+            .and_then(|context| context_transport(context, true))
+            .and_then(|transport| transport.newest_stream())
+            .and_then(|stream| stream.failure().down_until)
     }
 }
 
@@ -1525,6 +1609,61 @@ fn known_from_path(path: &Path) -> io::Result<Vec<(DeviceId, Device)>> {
         }
     }
     Ok(known)
+}
+
+/// A saved device as this computer's updates see it.
+#[cfg(feature = "host")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Linked {
+    pub device: Device,
+    /// Whether it is updated together with this computer. It is unless
+    /// `devices.json` says `"update_together": false` for it.
+    pub together: bool,
+}
+
+/// Every saved device that this version can connect to, each once however many
+/// names it is saved under.
+#[cfg(feature = "host")]
+pub fn linked() -> io::Result<Vec<Linked>> {
+    linked_from_path(&configuration_path()?)
+}
+
+#[cfg(feature = "host")]
+fn linked_from_path(path: &Path) -> io::Result<Vec<Linked>> {
+    use std::collections::BTreeSet;
+
+    let saved = read_devices(path)?;
+    let is_apart = |saved: &SavedDevice| {
+        let together = saved.extra.get("update_together");
+        together.is_some_and(|together| together.get() == "false")
+    };
+    // A device can be kept apart under any of its names, also under one that
+    // can't be connected to.
+    let apart: BTreeSet<DeviceId> = saved
+        .iter()
+        .filter(|saved| is_apart(saved))
+        .filter_map(|saved| saved.device_id)
+        .collect();
+    let mut known = BTreeSet::new();
+    let mut linked = Vec::new();
+    for saved in saved {
+        let id = saved.device_id;
+        let together = !is_apart(&saved) && id.is_none_or(|id| !apart.contains(&id));
+        let Ok(device) = saved.into_connectable() else {
+            continue;
+        };
+        if id.is_none_or(|id| known.insert(id)) {
+            linked.push(Linked { device, together });
+        }
+    }
+    Ok(linked)
+}
+
+/// When a window or command of this user last reached `device`, as far as is
+/// known since this computer started. It asks nobody.
+#[cfg(feature = "host")]
+pub fn last_reached(device: &Device) -> Option<std::time::SystemTime> {
+    shared_ssh::reached(&device.host)
 }
 
 /// The names saved devices had when this process last read or wrote
@@ -2082,13 +2221,13 @@ fn never_master(command: &mut Command) {
 /// and is never told to exit by cagents. A session that joins only rides a
 /// master that listens. One on its own rides a master of the user's that
 /// listens, by their configuration, and never becomes one ([`never_master`]).
-fn session_ssh(route: &shared_ssh::Route) -> Command {
+fn session_ssh(route: &shared_ssh::Route, connect_timeout: Option<Duration>) -> Command {
     use shared_ssh::Route;
     let mut command = match route {
         Route::Lead(_) => shared_ssh::scope::ssh(),
         Route::Join(_) | Route::Alone => Command::new("ssh"),
     };
-    ssh_options(&mut command);
+    ssh_options(&mut command, connect_timeout);
     compress_stream(&mut command);
     match route {
         Route::Lead(master) => command.args([
@@ -2143,7 +2282,7 @@ pub async fn answers(name: &str) -> bool {
 }
 fn plain_ssh() -> Command {
     let mut command = Command::new("ssh");
-    ssh_options(&mut command);
+    ssh_options(&mut command, None);
     command
 }
 /// [`plain_ssh`] for one command.
@@ -2185,12 +2324,15 @@ pub fn run_cli(
         .map_err(io::Error::other)
 }
 
-fn ssh_options(command: &mut Command) {
+fn ssh_options(command: &mut Command, connect_timeout: Option<Duration>) {
+    let timeout = connect_timeout.map_or(CONNECT_TIMEOUT.as_secs(), |timeout| {
+        timeout.as_secs().max(1)
+    });
     // A session's capability is this computer's alone; on the device it
     // proves itself through a link instead. A `SendEnv` must not carry it.
     command.env_remove(crate::agent_execution::AUTHORITY_ENV);
     command.args(["-T", "-o", "BatchMode=yes", "-o"]);
-    command.arg(format!("ConnectTimeout={}", CONNECT_TIMEOUT.as_secs()));
+    command.arg(format!("ConnectTimeout={timeout}"));
     command.arg("-o");
     command.arg(format!(
         "ServerAliveInterval={}",
@@ -2684,6 +2826,7 @@ impl Forwarding {
                 .lock()
                 .unwrap_or_else(|p| p.into_inner()) = StreamFailure {
                 unreachable,
+                down_until: None,
                 daemon_missing: status.code() == Some(i32::from(BRIDGE_ABSENT_EXIT))
                     && detail.daemon_absent,
                 held_lease_daemon_present: (status.code()
@@ -3088,6 +3231,12 @@ fn bridge_preflight() -> io::Result<()> {
             "a daemon bridge cannot target another device",
         ));
     }
+    find_runtime_directory()
+}
+
+/// Makes sure that this computer's runtime directory is known, which SSH may
+/// not say, by running the same command again with it.
+fn find_runtime_directory() -> io::Result<()> {
     // Darwin always resolves its own runtime directory; see
     // `instance::runtime_base`.
     #[cfg(target_os = "linux")]
@@ -3117,17 +3266,36 @@ fn bridge_preflight() -> io::Result<()> {
 /// daemon unless `--no-start` says not to.
 fn bridge_daemon_socket() -> io::Result<PathBuf> {
     if crate::control::daemon_autostart_disabled() {
-        crate::terminal::ipc::daemon_socket_path()
-    } else {
-        crate::terminal::ensure_daemon_ready().map_err(io::Error::other)
+        return crate::terminal::ipc::daemon_socket_path();
     }
+    let refused = match crate::terminal::ensure_daemon_ready() {
+        Ok(socket) => return Ok(socket),
+        Err(refused) => refused,
+    };
+    // While an update waits for the windows of the version before it, no other
+    // daemon may start, and looking for theirs brings it back. It can't start
+    // while a second look is under way, and streams that a daemon's end closed
+    // all open again at once.
+    static LOOKING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one = LOOKING.lock().unwrap_or_else(|p| p.into_inner());
+    let owner = crate::install_guard::staged_owner_bin(
+        &crate::process::current_executable()?,
+        true,
+        #[cfg(target_os = "macos")]
+        None,
+    )?;
+    if owner.is_none() {
+        return Err(io::Error::other(refused));
+    }
+    crate::terminal::ipc::daemon_socket_path()
 }
 
 /// Runs on the selected host through SSH. stdout contains only framed protocol
 /// bytes; diagnostics stay on stderr. EOF detaches the UI, leaving jobs alive.
 pub fn serve_stdio() -> io::Result<()> {
     bridge_preflight()?;
-    let stream = connect_bridged_daemon()?;
+    // It lasts as long as its one connection, so it was started just now.
+    let stream = connect_bridged_daemon(|| false)?;
     // A single reader owns stdin. Use an unbuffered handle so a readiness
     // check cannot block while stdio still has bytes buffered in userspace.
     let stdin = fs::File::from(io::stdin().as_fd().try_clone_to_owned()?);
@@ -3135,43 +3303,61 @@ pub fn serve_stdio() -> io::Result<()> {
 }
 
 /// Every daemon connection the computer that started this makes, over this
-/// one SSH session: `cagents daemon bridge --multiplex`.
-pub fn serve_multiplexed() -> io::Result<()> {
-    multiplex::serve_stdio()
+/// one SSH session: `cagents daemon bridge --multiplex`. `carried` is the
+/// descriptor of a session that another version hands on to this one.
+pub fn serve_multiplexed(carried: Option<std::os::fd::RawFd>) -> io::Result<()> {
+    multiplex::serve_stdio(carried)
 }
 
 /// Connects one bridged connection to the device's daemon. A daemon that is
 /// absent or between owners is a typed error the bridge reports as such.
-fn connect_bridged_daemon() -> io::Result<UnixStream> {
-    let path = bridge_daemon_socket()?;
-    let stream = match crate::control::connect_control_socket(&path, Duration::from_secs(5)) {
-        Ok(stream) => stream,
-        Err(error)
-            if crate::control::daemon_autostart_disabled()
-                && matches!(
+///
+/// Whoever listens is the daemon, of whatever version, and what it can do for
+/// the computer at the other end is between those two. One that only holds the
+/// lease is about to serve, or to end. Where there is neither, one is started,
+/// and not by a bridge that was `replaced`: where the selected version can't be
+/// used by it, it would bring back the one before an update.
+fn connect_bridged_daemon(replaced: impl Fn() -> bool) -> io::Result<UnixStream> {
+    let connect =
+        |path: &Path| crate::control::connect_control_socket(path, Duration::from_secs(5));
+    let path = crate::terminal::ipc::daemon_socket_path()?;
+    let until = Instant::now() + crate::control::takeover_time();
+    let mut pauses = crate::control::Pauses::begin();
+    loop {
+        match connect(&path) {
+            Err(error)
+                if matches!(
                     error.kind(),
                     io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
-                ) =>
-        {
-            if crate::daemon::HostLease::is_held_at(&path).map_err(io::Error::other)? {
-                // Only a definitive answer can refine the legacy receipt.
-                // A daemon starting up may not have published its PID yet.
-                let reservation_only = crate::daemon::RuntimePaths::discover()
-                    .and_then(|paths| crate::daemon::daemon_process_alive_at(&paths))
-                    .is_ok_and(|present| !present);
-                return Err(io::Error::new(
-                    io::ErrorKind::WouldBlock,
-                    DaemonTransitioning { reservation_only },
-                ));
-            }
-            return Err(io::Error::new(
-                io::ErrorKind::NotConnected,
-                DaemonNotRunning,
-            ));
+                ) => {}
+            connected => return connected,
         }
-        Err(error) => return Err(error),
-    };
-    Ok(stream)
+        let starts_none = crate::control::daemon_autostart_disabled();
+        if !starts_none && !replaced() {
+            return connect(&bridge_daemon_socket()?);
+        }
+        let held = crate::daemon::HostLease::is_held_at(&path).map_err(io::Error::other)?;
+        // Only a definitive answer can refine the legacy receipt.
+        // A daemon starting up may not have published its PID yet.
+        let reservation_only = held
+            && crate::daemon::RuntimePaths::discover()
+                .and_then(|paths| crate::daemon::daemon_process_alive_at(&paths))
+                .is_ok_and(|present| !present);
+        if held && !reservation_only && Instant::now() < until {
+            pauses.pause(until);
+            continue;
+        }
+        return Err(if !starts_none {
+            io::Error::other(BridgeReplaced)
+        } else if held {
+            io::Error::new(
+                io::ErrorKind::WouldBlock,
+                DaemonTransitioning { reservation_only },
+            )
+        } else {
+            io::Error::new(io::ErrorKind::NotConnected, DaemonNotRunning)
+        });
+    }
 }
 
 fn relay_stdio(
@@ -3274,26 +3460,53 @@ pub fn shell() -> Option<&'static str> {
         .and_then(|context| context.shell.get())
         .map(String::as_str)
 }
+/// Returns the authenticated daemon connection opened by [`prepare_with`]
+/// for `socket` and `authority`, if one is still waiting in memory for this
+/// process. Handed out at most once and never written to disk.
+pub fn take_prepared_client(
+    socket: &Path,
+    authority: &crate::agent_execution::Authority,
+) -> Option<crate::control::ControlClient> {
+    primary_context()?.take_prepared_client(socket, authority)
+}
+
 pub fn prepare() -> io::Result<()> {
-    prepare_with(crate::agent_execution::Authority::from_environment())
+    prepare_inner(crate::agent_execution::Authority::from_environment(), false)
 }
 /// [`prepare`] for a caller that has settled whose authority it acts with.
+/// Retains the authenticated connection in memory for one subsequent request
+/// via [`take_prepared_client`].
 pub fn prepare_with(authority: crate::agent_execution::Authority) -> io::Result<()> {
+    prepare_inner(authority, true)
+}
+
+fn prepare_inner(
+    authority: crate::agent_execution::Authority,
+    stash_client: bool,
+) -> io::Result<()> {
     if !is_remote() {
         return Ok(());
     }
-    match crate::device_service::request_refusable(
+    match crate::device_service::request_refusable_client(
         crate::device_service::Operation::Home,
-        authority,
+        authority.clone(),
     ) {
-        Ok(crate::device_service::Reply::Home {
-            path,
-            shell,
-            environment,
-        }) => {
-            let _ = primary_context().unwrap().home.set(path);
-            let _ = primary_context().unwrap().environment.set(environment);
-            let _ = primary_context().unwrap().shell.set(shell);
+        Ok((
+            crate::device_service::Reply::Home {
+                path,
+                shell,
+                environment,
+            },
+            socket,
+            client,
+        )) => {
+            let context = primary_context().unwrap();
+            let _ = context.home.set(path);
+            let _ = context.environment.set(environment);
+            let _ = context.shell.set(shell);
+            if stash_client {
+                context.stash_prepared_client(socket, authority, client);
+            }
             Ok(())
         }
         Ok(_) => Err(io::Error::other(

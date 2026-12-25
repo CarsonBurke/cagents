@@ -3,7 +3,11 @@
 //! lineage, so a relaunched conversation keeps what its predecessors began.
 use rusqlite::params;
 
-use super::{Registry, execution::decode};
+use super::{
+    Registry,
+    execution::decode,
+    records::{read_list, readable},
+};
 use crate::{
     agent_execution::{Agent, Lineage, Origin, Run, Submit},
     automations::{MAX_RELATED, RelatedAutomation, RelatedAutomations, Relation},
@@ -43,14 +47,19 @@ impl Registry {
         let mut statement = self
             .db
             .prepare_cached(
-                "SELECT a.record,
-                    (SELECT r.request FROM agent_runs r WHERE r.agent = a.id ORDER BY r.rowid LIMIT 1)
-                 FROM agents a WHERE a.origin = ?1 ORDER BY a.rowid DESC LIMIT ?2",
+                "SELECT a.id, a.record, r.id, r.request FROM agents a LEFT JOIN agent_runs r
+                    ON r.rowid = (SELECT min(first.rowid) FROM agent_runs first WHERE first.agent = a.id)
+                 WHERE a.origin = ?1 ORDER BY a.rowid DESC LIMIT ?2",
             )
             .map_err(|error| error.to_string())?;
         let mut rows = statement
             .query_map(params![origin, limit.saturating_add(1)], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                ))
             })
             .and_then(Iterator::collect::<rusqlite::Result<Vec<_>>>)
             .map_err(|error| error.to_string())?;
@@ -58,17 +67,18 @@ impl Registry {
         rows.truncate(limit);
         let children = rows
             .into_iter()
-            .map(|(agent, request)| {
-                let agent: Agent = decode(&agent)?;
-                let task = request
-                    .as_deref()
-                    .map(decode::<Submit>)
-                    .transpose()?
+            .filter_map(|(id, agent, first, request)| {
+                let agent: Agent = readable("agents", &id, decode(&agent))?;
+                let task = first
+                    .zip(request)
+                    .and_then(|(run, request)| {
+                        readable("agent_runs", &run, decode::<Submit>(&request))
+                    })
                     .map(|request| request.prompt);
-                let run = self.standing_agent_run(agent.id)?;
-                Ok(ChildRecord { agent, task, run })
+                let run = readable("agents", &id, self.standing_agent_run(agent.id))?;
+                Some(ChildRecord { agent, task, run })
             })
-            .collect::<Result<_, String>>()?;
+            .collect();
         Ok((children, truncated))
     }
 
@@ -93,15 +103,11 @@ impl Registry {
         {
             let mut statement = self
                 .db
-                .prepare_cached("SELECT record FROM agents WHERE session_id = ?1")
+                .prepare_cached("SELECT id, record FROM agents WHERE session_id = ?1")
                 .map_err(|error| error.to_string())?;
             for member in &members {
-                let records = statement
-                    .query_map([member.to_string()], |row| row.get::<_, String>(0))
-                    .and_then(Iterator::collect::<rusqlite::Result<Vec<_>>>)
-                    .map_err(|error| error.to_string())?;
-                for record in records {
-                    let agent: Agent = decode(&record)?;
+                for agent in read_list("agents", &mut statement, [member.to_string()])? {
+                    let agent: Agent = agent?;
                     agents.push(json_text(&agent.id)?);
                     if let Origin::Automation { id } = agent.origin {
                         started_by.push(id.to_string());
@@ -118,7 +124,7 @@ impl Registry {
         let mut statement = self
             .db
             .prepare_cached(
-                "SELECT summary, requested, runs_here, in_channel FROM (
+                "SELECT id, summary, requested, runs_here FROM (
                     SELECT summary, next_due_ms, id,
                         coalesce(json_extract(record, '$.requested_by') = ?1, 0) AS requested,
                         coalesce(json_extract(record, '$.reuse_agent') IN (SELECT value FROM json_each(?2)), 0)
@@ -143,8 +149,9 @@ impl Registry {
                 |row| {
                     Ok((
                         row.get::<_, String>(0)?,
-                        row.get::<_, bool>(1)?,
+                        row.get::<_, String>(1)?,
                         row.get::<_, bool>(2)?,
+                        row.get::<_, bool>(3)?,
                     ))
                 },
             )
@@ -154,8 +161,8 @@ impl Registry {
         rows.truncate(MAX_RELATED);
         let automations = rows
             .into_iter()
-            .map(|(summary, requested, runs_here)| {
-                let summary = self.summary_now(&summary)?;
+            .filter_map(|(id, summary, requested, runs_here)| {
+                let summary = readable("automations", &id, self.summary_now(&summary))?;
                 let relation = if requested {
                     Relation::Requested
                 } else if runs_here {
@@ -163,9 +170,9 @@ impl Registry {
                 } else {
                     Relation::Channel
                 };
-                Ok(RelatedAutomation::new(summary, relation))
+                Some(RelatedAutomation::new(summary, relation))
             })
-            .collect::<Result<_, String>>()?;
+            .collect();
         Ok(RelatedAutomations {
             automations,
             truncated,

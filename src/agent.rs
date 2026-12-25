@@ -13,10 +13,12 @@ pub mod standing;
 #[cfg(any(feature = "ui", feature = "host"))]
 pub use claude::transcript as claude_transcript;
 #[cfg(feature = "host")]
-pub use claude::transcript_exists as claude_transcript_exists;
-#[cfg(feature = "host")]
 pub use claude::{
     TranscriptError as ClaudeTranscriptError, transcript_for_start as claude_transcript_for_start,
+};
+#[cfg(feature = "host")]
+pub use claude::{
+    transcript_exists as claude_transcript_exists, transcript_is_gone as claude_transcript_is_gone,
 };
 pub mod codex;
 #[cfg(any(feature = "ui", feature = "host"))]
@@ -586,6 +588,17 @@ impl Provider {
             Self::Codex => "Codex chat",
             Self::Antigravity => "Antigravity chat",
             Self::Muse => "Muse chat",
+        }
+    }
+
+    /// A variable that every command a session of this provider runs has, and
+    /// that the provider itself never has, whichever version of cagents
+    /// started it. That needs one that every version drops where it starts a
+    /// provider (see [`is_session_variable`]).
+    pub fn marks_its_commands_with(self) -> Option<&'static str> {
+        match self {
+            Self::Antigravity => Some("ANTIGRAVITY_CONVERSATION_ID"),
+            Self::Omp | Self::Claude | Self::Codex | Self::Muse => None,
         }
     }
 

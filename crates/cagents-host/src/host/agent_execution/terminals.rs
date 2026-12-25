@@ -102,8 +102,6 @@ pub(in crate::host) enum Guardrail {
     /// Where the person is watching and what they have seen, which decides
     /// whether a request for their decision reaches them.
     Attention,
-    /// The person's review of a candidate and their go-ahead to land it.
-    CandidateReview,
     /// Operating a cagents agent from its conversation, which takes it over
     /// from the session that started it and records the person as having
     /// done so.
@@ -153,10 +151,6 @@ impl Guardrail {
             Self::Attention => (
                 "Only the person's window and phone say where the person is watching and what they have seen, which decides whether a request for their decision reaches them",
                 "Ask the person, or message them with `cagents send`.",
-            ),
-            Self::CandidateReview => (
-                "Only the person reviews a candidate and gives the go-ahead to land it",
-                "Comment on the candidate with `cagents candidates comment` instead.",
             ),
             Self::AgentTakeover => (
                 "Operating a cagents agent from its conversation takes it over from the session that started it, as the person",
@@ -233,8 +227,10 @@ fn access(request: &ClientRequest) -> Access<'_> {
             use crate::candidates::Request::*;
             match request {
                 List { .. } | Show { .. } | Timeline { .. } | ByChannel { .. } => Access::Open,
-                Feedback { .. } | MarkViewed { .. } | Queue { .. } | FinishStewarding { .. } | EnsureChannel { .. } => Access::Person(G::CandidateReview),
-                Create { .. } | Update { .. } | Comment { .. } | Promote { .. } | Discard { .. } => Access::Scoped(authority),
+                // What the person has seen, which an agent's look is not.
+                MarkViewed { .. } => Access::Person(G::Attention),
+                Create { .. } | Update { .. } | Comment { .. } | Promote { .. } | Discard { .. }
+                | Feedback { .. } | Queue { .. } | FinishStewarding { .. } | EnsureChannel { .. } => Access::Scoped(authority),
             }
         }
         R::Input { terminal_id, .. }
@@ -1006,10 +1002,21 @@ impl Act {
         request: &'static str,
         subject: String,
     ) -> Self {
+        let lineage = connection_authority(host, client_id)
+            .ok()
+            .and_then(|(lineage, _)| lineage);
+        Self::by(lineage, request, subject)
+    }
+
+    /// The act of the agent `lineage`, or of the person, for a handler that
+    /// admitted its caller by the authority it presented.
+    pub(in crate::host) fn by(
+        lineage: Option<Lineage>,
+        request: &'static str,
+        subject: String,
+    ) -> Self {
         Self {
-            lineage: connection_authority(host, client_id)
-                .ok()
-                .and_then(|(lineage, _)| lineage),
+            lineage,
             request,
             subject,
         }

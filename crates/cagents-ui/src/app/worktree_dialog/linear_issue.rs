@@ -110,7 +110,7 @@ impl WorktreeDraft {
         }
     }
 
-    fn settle(&mut self, answer: IssueAnswer) {
+    pub(super) fn settle(&mut self, answer: IssueAnswer) {
         self.issue = Some(IssueLookup {
             typed: self.branch.trim().to_owned(),
             answer,
@@ -133,7 +133,7 @@ impl WorktreeDialog {
             .as_ref()
             .filter(|_| !self.draft.branch.contains("://"))
             .and_then(|refs| refs.outcome(&self.draft.branch, ""))
-            .is_some_and(|outcome| !matches!(outcome.start, WorktreeStart::NewBranch { .. }))
+            .is_some_and(|outcome| outcome.checks_out_existing())
     }
 
     pub(in crate::app) fn edit_branch(&mut self, value: String) -> Task<Message> {
@@ -197,18 +197,34 @@ impl WorktreeDialog {
     }
 
     /// Whether Create has to wait to know what the text names: Linear may
-    /// still answer, or a branch may turn out to have that name.
+    /// still answer, or a branch may turn out to have that name, which a base
+    /// has no part in.
     pub(super) fn waits(&self) -> bool {
-        match self.draft.answer() {
-            Some(IssueAnswer::Asking) => true,
-            Some(IssueAnswer::Found(_) | IssueAnswer::Unknown(_)) => !self.refs_settled,
-            Some(IssueAnswer::Declined) | None => false,
-        }
+        let needs_refs_for_prefix = !self.refs_settled
+            && self
+                .active_branch_prefix()
+                .is_some_and(|prefix| !self.draft.branch.trim().starts_with(prefix))
+            && self.draft.found_issue().is_none()
+            && !self.draft.branch.trim().is_empty();
+        needs_refs_for_prefix
+            || match self.draft.answer() {
+                Some(IssueAnswer::Asking) => true,
+                Some(IssueAnswer::Found(_) | IssueAnswer::Unknown(_)) => !self.refs_settled,
+                Some(IssueAnswer::Declined) | None => {
+                    !self.refs_settled
+                        && self.checkout_notice.is_none()
+                        && !self.told_existing()
+                        && !self.draft.base.trim().is_empty()
+                }
+            }
     }
 
-    /// Whether a Create that waited goes ahead now.
+    /// Whether a Create that waited goes ahead now. One whose base turns out
+    /// not to be used stops, unless the person was told before.
     fn goes_ahead(&mut self) -> bool {
-        !self.waits() && std::mem::take(&mut self.create_when_answered)
+        !self.waits()
+            && std::mem::take(&mut self.create_when_answered)
+            && (self.told_existing() || !self.base_unused())
     }
 
     /// Takes `answer` about `typed`. A waiting Create goes on only if the
@@ -246,7 +262,8 @@ impl WorktreeDialog {
 
     /// Why there is no issue, and the branch the text makes without one.
     fn without_issue(&self, named: &Named, reason: &str) -> String {
-        let branch = crate::repository::worktree_branch_input(&self.draft.branch)
+        let branch = self
+            .resolved_branch_input()
             .unwrap_or_else(|_| named.key.clone());
         format!("{reason} Branch: {branch}")
     }
@@ -293,12 +310,20 @@ impl WorktreeDialog {
                     )
                     // A link is no branch name, so there is nothing to keep.
                     .push_maybe((!self.draft.branch.contains("://")).then(|| {
-                        crate::ui_controls::button::quiet(format!(
-                            "Name it {}",
-                            self.draft.branch.trim()
-                        ))
-                        .id(widget::Id::new("dialog.worktree.decline-issue"))
-                        .on_press_maybe(editable.then_some(Message::DeclineWorktreeIssue))
+                        let typed = self.draft.branch.trim();
+                        let declined = self
+                            .active_branch_prefix()
+                            .filter(|prefix| {
+                                !typed.starts_with(prefix)
+                                    && !self
+                                        .refs
+                                        .as_ref()
+                                        .is_some_and(|refs| refs.matches_existing(typed))
+                            })
+                            .map_or_else(|| typed.to_owned(), |prefix| format!("{prefix}{typed}"));
+                        crate::ui_controls::button::quiet(format!("Name it {declined}"))
+                            .id(widget::Id::new("dialog.worktree.decline-issue"))
+                            .on_press_maybe(editable.then_some(Message::DeclineWorktreeIssue))
                     }))
                     .spacing(space::S)
                     .align_y(Alignment::Center)

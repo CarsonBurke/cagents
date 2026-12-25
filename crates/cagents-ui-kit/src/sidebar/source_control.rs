@@ -67,24 +67,37 @@ impl SourceControlModel {
         Self::empty(key, SidebarDataState::Loading, true)
     }
 
-    /// The panel after its Git load failed. The reason is shown with a retry;
-    /// the panel is never silently blank.
-    pub fn failed(key: ActiveWorktreeKey, reason: impl Into<String>) -> Self {
-        Self::empty(key, SidebarDataState::Error(reason.into()), false)
+    /// Records that reading the worktree or folder failed. The reason is shown
+    /// with a retry, above whatever rows were read before.
+    pub fn read_failed(&mut self, reason: impl Into<String>) {
+        self.set_reloading(false);
+        let reason = reason.into();
+        // What an earlier filter found doesn't answer the one that failed.
+        let searched = self
+            .listing
+            .take_if(|listing| !listing.query.is_empty())
+            .is_some();
+        if matches!(self.data_state, SidebarDataState::Ready) && !searched {
+            self.read_error = Some(reason);
+        } else {
+            self.data_state = SidebarDataState::Error(reason);
+        }
+    }
+
+    /// Records that a read, whose answers hashed to `digest`, found what these
+    /// rows show.
+    pub fn read_unchanged(&mut self, digest: Option<SnapshotDigest>) {
+        self.set_reloading(false);
+        self.read_error = None;
+        self.set_source_digest(digest);
     }
 
     /// Why the last load failed, while nothing has loaded since.
     pub fn failure(&self) -> Option<&str> {
         match &self.data_state {
             SidebarDataState::Error(reason) => Some(reason),
-            SidebarDataState::Loading | SidebarDataState::Ready => None,
+            SidebarDataState::Loading | SidebarDataState::Ready => self.read_error.as_deref(),
         }
-    }
-
-    /// A folder project's panel after its listing failed, which names the
-    /// folder rather than a worktree.
-    pub fn failed_folder(key: ActiveWorktreeKey, reason: impl Into<String>) -> Self {
-        Self::empty(key, SidebarDataState::Error(reason.into()), true)
     }
 
     /// Whether this panel shows a folder that is not a Git checkout: it has
@@ -162,6 +175,7 @@ impl SourceControlModel {
             listing: None,
             source_snapshot: None,
             source_digest: None,
+            read_error: None,
         }
     }
 
@@ -287,6 +301,7 @@ impl SourceControlModel {
             listing: None,
             source_snapshot: None,
             source_digest: None,
+            read_error: None,
         }
     }
 
@@ -322,7 +337,7 @@ impl SourceControlModel {
 
     /// Records that a read whose snapshot equalled this model's hashed to
     /// `digest`, as a touched but unedited file does.
-    pub fn set_source_digest(&mut self, digest: Option<SnapshotDigest>) {
+    fn set_source_digest(&mut self, digest: Option<SnapshotDigest>) {
         if self.source_snapshot.is_some() {
             self.source_digest = digest;
         }
@@ -331,6 +346,12 @@ impl SourceControlModel {
     /// False while the Files tree was deliberately left unbuilt.
     pub fn files_built(&self) -> bool {
         self.files_built
+    }
+
+    /// True when the snapshot that built this model skipped listing untracked
+    /// files (because `Untracked` was collapsed or overflowed).
+    pub fn untracked_omitted(&self) -> bool {
+        self.totals.untracked_omitted
     }
 
     /// The expanded ignored folders whose listing failed, with the reason.
@@ -430,15 +451,6 @@ impl SourceControlModel {
         self.history_error = None;
         self.history_loading = true;
         self.history_requested = true;
-    }
-
-    /// Forgets a page of history whose answer will no longer be taken, so
-    /// that the view can ask for it again.
-    pub fn abandon_history_page(&mut self) {
-        if self.history_loading {
-            self.history_loading = false;
-            self.history_requested = self.history_loaded;
-        }
     }
 
     /// Marks the panel as re-reading Git. The rows already on screen stay:
@@ -780,6 +792,12 @@ impl SourceControlModel {
             && self.commit_all_rows().next().is_some()
     }
 
+    /// Whether untracked files were left out of the last read, because their
+    /// section is folded or there are too many to list.
+    pub fn omits_untracked(&self) -> bool {
+        self.totals.untracked_omitted
+    }
+
     fn uncommitted_rows(&self) -> impl Iterator<Item = &ChangeRow> {
         [ChangeArea::Unstaged, ChangeArea::Untracked]
             .into_iter()
@@ -957,14 +975,21 @@ impl SourceControlModel {
                 .and_then(|group| group.rows().iter().find(|row| row.entry.path == *path))
         };
         find(area)?;
+        let conflict = find(ChangeArea::Conflict);
         let staged = find(ChangeArea::Staged);
         let unstaged = find(ChangeArea::Unstaged)
             .or_else(|| find(ChangeArea::Untracked))
-            .or_else(|| find(ChangeArea::Conflict));
+            .or(conflict);
+        let status = conflict.map(|row| {
+            let [x, y] = row.entry.conflict.map_or([b'U', b'U'], ConflictKind::code);
+            [x, y].map(char::from).into_iter().collect()
+        });
         let file = crate::repository_widget::RepositoryFile {
             path: path.as_path().to_owned(),
-            staged: staged.is_some(),
+            staged: staged.is_some() || conflict.is_some(),
             unstaged: unstaged.is_some(),
+            status,
+            conflicted: conflict.is_some(),
             staged_old_path: staged
                 .and_then(|row| crate::repository_widget::OldPath::from_changed_path(&row.entry)),
             unstaged_old_path: unstaged
@@ -2260,5 +2285,70 @@ mod report_tests {
         );
         assert!(model.has_change_path(path.as_path(), ChangeArea::Staged));
         assert!(!model.has_change_path(path.as_path(), ChangeArea::Conflict));
+    }
+
+    #[test]
+    fn working_diff_target_preserves_conflict_status_and_flag() {
+        let worktree_id = WorktreeId::new();
+        let key = ActiveWorktreeKey {
+            project_id: ProjectId::new(),
+            worktree_id,
+            canonical_path: PathBuf::from("/tmp/repo"),
+        };
+        let both_modified = RepoPath::parse("src/cfg.toml").unwrap();
+        let deleted_by_them = RepoPath::parse("src/gone.toml").unwrap();
+        let mut model = SourceControlModel::loading(key);
+        model.groups = vec![ChangeGroup::new(
+            worktree_id,
+            ChangeArea::Conflict,
+            vec![
+                ChangeRow::new(
+                    worktree_id,
+                    &ChangedPath {
+                        path: both_modified.clone(),
+                        old_path: None,
+                        area: ChangeArea::Conflict,
+                        kind: ChangeKind::Unmerged,
+                        conflict: Some(ConflictKind::BothModified),
+                        submodule: false,
+                        added_lines: None,
+                        removed_lines: None,
+                        index_oid: None,
+                        link: Some(false),
+                    },
+                ),
+                ChangeRow::new(
+                    worktree_id,
+                    &ChangedPath {
+                        path: deleted_by_them.clone(),
+                        old_path: None,
+                        area: ChangeArea::Conflict,
+                        kind: ChangeKind::Unmerged,
+                        conflict: Some(ConflictKind::DeletedByThem),
+                        submodule: false,
+                        added_lines: None,
+                        removed_lines: None,
+                        index_oid: None,
+                        link: Some(false),
+                    },
+                ),
+            ],
+        )];
+
+        let (file, basis) = model
+            .working_diff_target(&both_modified, ChangeArea::Conflict)
+            .expect("conflicted entry present");
+        assert_eq!(basis, DiffBasis::IndexToWorktree);
+        assert!(file.conflicted);
+        assert!(file.staged);
+        assert!(file.unstaged);
+        assert_eq!(file.status.as_deref(), Some("UU"));
+
+        let (ud_file, ud_basis) = model
+            .working_diff_target(&deleted_by_them, ChangeArea::Conflict)
+            .expect("UD entry present");
+        assert_eq!(ud_basis, DiffBasis::IndexToWorktree);
+        assert!(ud_file.conflicted);
+        assert_eq!(ud_file.status.as_deref(), Some("UD"));
     }
 }

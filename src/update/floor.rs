@@ -2151,7 +2151,7 @@ pub(super) struct Survivors {
     service_asked_to_end: bool,
 }
 
-fn update_resume_point(
+pub(super) fn update_resume_point(
     launch: &crate::chat::Launch,
     snapshot: &crate::chat::Snapshot,
 ) -> Option<ResumePoint> {

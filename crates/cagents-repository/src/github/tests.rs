@@ -615,13 +615,40 @@ fn a_remote_through_an_ssh_alias_or_port_is_of_the_host_it_reaches() {
 }
 
 #[test]
-fn only_a_failure_to_connect_blames_the_connection() {
-    for (detail, connection) in [
-        ("gh: error connecting to api.github.com", true),
+fn a_failed_read_blames_the_connection_or_access_only_when_it_is_that() {
+    for (detail, connection, access) in [
+        ("gh: error connecting to api.github.com", true, false),
         (
             "gh: GraphQL: Could not resolve to a Repository with the name 'o/r'. (repository)",
             false,
+            true,
         ),
+        ("gh: Bad credentials (HTTP 401)", false, true),
+        (
+            "gh: Resource not accessible by integration (HTTP 403)",
+            false,
+            true,
+        ),
+        ("gh: Not Found (HTTP 404)", false, true),
+        (
+            "gh: Resource protected by organization SAML enforcement.",
+            false,
+            true,
+        ),
+        (
+            "gh: Your token has not been granted the required scopes to execute this query.",
+            false,
+            true,
+        ),
+        (
+            "gh: GraphQL: Could not resolve to a PullRequest with the number of 7.",
+            false,
+            false,
+        ),
+        ("gh: HTTP 502: 502 Bad Gateway", false, false),
+        ("gh: process timed out after 30s", false, false),
+        ("read: connection reset by peer", false, false),
+        ("the connection to the device was lost", false, false),
     ] {
         let failed = GitHubAvailability::Failed {
             detail: detail.into(),
@@ -630,7 +657,12 @@ fn only_a_failure_to_connect_blames_the_connection() {
         assert!(guidance.contains(detail), "{guidance}");
         for said in [failed.label(), &guidance] {
             assert_eq!(said.contains("Check your connection"), connection, "{said}");
-            assert_eq!(said.contains("gh auth status"), !connection, "{said}");
+            assert_eq!(said.contains("gh auth status"), access, "{said}");
+            assert_eq!(
+                said.contains("cagents will try again"),
+                !connection && !access,
+                "{said}"
+            );
         }
     }
 }
@@ -641,6 +673,9 @@ fn only_what_the_person_can_change_or_wait_out_is_a_refusal() {
         GitHubAvailability::MissingCli,
         GitHubAvailability::UnsupportedCli,
         GitHubAvailability::Unauthenticated,
+        GitHubAvailability::DeviceDisconnected {
+            detail: "connection reset".into(),
+        },
         GitHubAvailability::Failed {
             detail: "offline".into(),
         },
@@ -669,6 +704,44 @@ fn auth_parser_uses_active_state_without_exposing_token_source() {
     assert_eq!(status.scopes.as_deref(), Some("repo"));
 }
 
+/// gh exits 0 and says "error" whether GitHub rejected the token or returned
+/// a server error or couldn't be reached; only a rejected token signs the
+/// person out.
+#[test]
+fn a_sign_in_that_could_not_be_checked_is_not_signed_out() {
+    let read = |state: &str, error: &str| {
+        let output = serde_json::json!({"hosts": {"github.com": [{
+            "state": state,
+            "error": error,
+            "active": true,
+            "host": "github.com",
+            "login": "octo",
+        }]}});
+        parse_auth_status(output.to_string().as_bytes(), "github.com")
+    };
+    for (said, error) in [
+        (
+            "error",
+            "Get \"https://api.github.com/\": proxyconnect tcp: dial tcp 127.0.0.1:9: connect: connection refused",
+        ),
+        (
+            "timeout",
+            "Get \"https://api.github.com/\": context deadline exceeded (Client.Timeout exceeded while awaiting headers)",
+        ),
+    ] {
+        let unread = GitHubAvailability::from_error(read(said, error).unwrap_err());
+        assert!(unread.is_out_of_reach(), "{unread:?}");
+    }
+    let gateway = "HTTP 502: Bad Gateway (https://api.github.com/)";
+    assert_eq!(
+        read("error", gateway).unwrap().state,
+        GhAuthState::Unchecked(gateway.into())
+    );
+    for error in ["HTTP 401: Bad credentials (https://api.github.com/)", ""] {
+        assert_eq!(read("error", error).unwrap().state, GhAuthState::Invalid);
+    }
+}
+
 #[test]
 fn an_account_gh_could_not_check_offline_is_not_signed_out() {
     let read = |account: &str| {
@@ -688,7 +761,6 @@ fn an_account_gh_could_not_check_offline_is_not_signed_out() {
         read(r#""state":"error","error":"HTTP 401: Bad credentials (https://api.github.com/)""#);
     assert_eq!(refused.unwrap().state, GhAuthState::Invalid);
 }
-
 fn unsupported_auth_json() -> Result<ProcessOutput, ProcessFailure> {
     let mut output = failed(1, b"")?;
     output.stderr = b"unknown flag: --json\n\nUsage: gh auth status [flags]\n".to_vec();
@@ -787,6 +859,61 @@ fn a_failure_to_connect_is_told_from_what_github_answered() {
     ] {
         assert!(!is_connection_failure(reason), "{reason}");
     }
+}
+
+#[test]
+fn device_disconnected_availability_reports_connection_loss_without_string_matching() {
+    for detail in [
+        "I/O error while transferring IPC frame: Connection reset by peer (os error 104)",
+        "completely reworded daemon transport error",
+    ] {
+        let availability = GitHubAvailability::DeviceDisconnected {
+            detail: detail.into(),
+        };
+        assert!(availability.is_out_of_reach(), "{detail}");
+        assert!(!availability.refresh_succeeded(), "{detail}");
+        assert_eq!(availability.refusal(), Some(availability.label()));
+        let label = availability.label();
+        let guidance = availability.guidance();
+        for text in [label, guidance.as_str()] {
+            assert!(!text.contains("gh auth status"), "{detail} -> {text}");
+            assert!(!text.contains("IPC frame"), "{detail} -> {text}");
+            assert!(text.contains("Check your connection"), "{detail} -> {text}");
+        }
+    }
+
+    // Prose that happens to mention daemon/device phrasing does not trigger
+    // `is_connection_failure`; only `gh`/`git` network errors do.
+    for reason in [
+        "lost the connection to upstream",
+        "I/O error while transferring IPC frame: Connection reset by peer",
+        "gh: Bad credentials (HTTP 401)",
+    ] {
+        assert!(!is_connection_failure(reason), "{reason}");
+        let availability = GitHubAvailability::Failed {
+            detail: reason.into(),
+        };
+        assert!(!availability.is_out_of_reach(), "{reason}");
+        assert!(
+            availability.guidance().contains("gh auth status"),
+            "{reason}"
+        );
+    }
+
+    let gh_network = "gh: dial tcp 192.0.2.1:443: connect: connection refused";
+    assert!(is_connection_failure(gh_network));
+    let network_guidance = GitHubAvailability::Failed {
+        detail: gh_network.into(),
+    }
+    .guidance();
+    assert!(
+        network_guidance.contains("connection refused"),
+        "{network_guidance}"
+    );
+    assert!(
+        !network_guidance.contains("gh auth status"),
+        "{network_guidance}"
+    );
 }
 
 #[test]
@@ -1702,8 +1829,16 @@ fn review_requests_refuse_inputs_the_forge_would_misread() {
     };
     refused(line_thread(0, None, None));
     refused(line_thread(12, Some(13), None));
+    refused(line_thread(12, Some(13), Some(ReviewDiffSide::Right)));
+    refused(line_thread(12, Some(0), Some(ReviewDiffSide::Left)));
     // A one-line range is legal: the selection was one line.
     assert!(line_thread(12, Some(12), None).validate().is_ok());
+    // A cross-side range can have a larger old line number than its new line.
+    assert!(
+        line_thread(10, Some(20), Some(ReviewDiffSide::Left))
+            .validate()
+            .is_ok()
+    );
     refused(line_thread(12, None, Some(ReviewDiffSide::Left)));
     refused(AddReviewThreadRequest {
         subject: ReviewThreadSubject::File,
@@ -2069,5 +2204,21 @@ fn a_checkout_says_whether_the_pull_requests_branch_still_exists() {
                 .iter()
                 .any(|argument| argument.to_string_lossy().contains("headRef{name}"))
         );
+    }
+}
+
+#[test]
+fn an_ssh_alias_is_another_host_with_the_same_repository() {
+    let key = GitHubRepoKey::new("github.com", None, "o", "r").unwrap();
+    for (address, alias) in [
+        ("git@work:O/r.git", true),
+        ("ssh://git@ssh.github.com:443/o/r", true),
+        ("git@github.com:o/r.git", false),
+        ("git@work:me/r.git", false),
+        ("git@gitlab.com:o/r.git", false),
+        ("https://mirror.example/o/r", false),
+        ("/srv/o/r", false),
+    ] {
+        assert_eq!(is_ssh_alias(address, &key), alias, "{address}");
     }
 }

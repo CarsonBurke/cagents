@@ -11,10 +11,13 @@ use crate::{
 };
 
 pub mod builtin;
+mod cadence;
 pub mod merges;
 pub mod prompts;
 #[cfg(any(feature = "host", feature = "ui"))]
 pub mod schedule;
+
+pub use cadence::cadence;
 
 pub const MAX_NAME_BYTES: usize = 160;
 pub const MAX_PRECHECK_BYTES: usize = 16 * 1024;
@@ -47,6 +50,11 @@ pub enum Request {
         id: Uuid,
     },
     Create {
+        /// The ID to create it under, so that sending the request again
+        /// returns the automation already made. Its sender chooses it. Only
+        /// [`crate::terminal_ipc::named::AutomationJson`] carries it.
+        #[serde(skip)]
+        id: Option<Uuid>,
         definition: Definition,
     },
     Edit {
@@ -131,9 +139,26 @@ pub enum Request {
 }
 
 impl Request {
+    /// Whether asking twice does no more than asking once.
+    pub fn only_reads(&self) -> bool {
+        matches!(
+            self,
+            Self::List { .. }
+                | Self::Show { .. }
+                | Self::History { .. }
+                | Self::ShowFiring { .. }
+                | Self::ShowRun { .. }
+                | Self::Proposal { .. }
+                | Self::PendingProposals { .. }
+                | Self::Audit { .. }
+                | Self::PromptAnswering
+                | Self::PromptDecisions { .. }
+        )
+    }
+
     pub fn definition_mut(&mut self) -> Option<&mut Definition> {
         match self {
-            Self::Create { definition }
+            Self::Create { definition, .. }
             | Self::Edit { definition, .. }
             | Self::Propose { definition, .. } => Some(definition),
             _ => None,
@@ -241,6 +266,19 @@ const TARGET_REPLACED: &str =
 /// comes after its folder was looked at, so it also says that the folder is
 /// the one the automation was saved with.
 pub const CONFIRM_ENABLING: &str = "Confirm unattended execution before enabling this automation";
+
+/// The refusal to read or change an automation that isn't there.
+pub const NOT_FOUND: &str = "Automation was removed or does not exist";
+
+/// The refusal to create an automation again under an ID whose automation has
+/// another definition.
+pub const SAVED_OTHERWISE: &str =
+    "This automation is already saved, with other settings. Edit it to change them.";
+
+/// The refusal to create an automation again under an ID whose automation has
+/// been removed. The app then saves what was written under another.
+pub const REMOVED_SINCE: &str =
+    "This automation was saved, and has been removed since. Save again to add it as a new one.";
 
 impl StartProblem {
     /// The doubts about a folder that the person settles by confirming it.
@@ -578,7 +616,55 @@ pub enum SchedulePattern {
     },
 }
 
+/// A reuse time as the editor and an automation's page say it.
+pub fn reuse_time_label(minutes: Option<u32>) -> String {
+    const DAY: u32 = 24 * 60;
+    let plural =
+        |count: u32, unit: &str| format!("{count} {unit}{}", if count == 1 { "" } else { "s" });
+    match minutes {
+        None => "Never".into(),
+        Some(minutes) if minutes % (7 * DAY) == 0 => plural(minutes / (7 * DAY), "week"),
+        Some(minutes) if minutes % DAY == 0 => plural(minutes / DAY, "day"),
+        Some(minutes) if minutes % 60 == 0 => plural(minutes / 60, "hour"),
+        Some(minutes) => plural(minutes, "minute"),
+    }
+}
+
+/// The days [`SchedulePattern::Weekly`] counts from 1.
+pub const WEEKDAYS: [&str; 7] = [
+    "Monday",
+    "Tuesday",
+    "Wednesday",
+    "Thursday",
+    "Friday",
+    "Saturday",
+    "Sunday",
+];
+
 impl SchedulePattern {
+    /// The schedule as a person reads it, in its own timezone: `Weekdays at
+    /// 08:30`, and a cron expression in words where it has them. The
+    /// expression itself is the editor's.
+    pub fn phrase(&self) -> String {
+        match self {
+            Self::Hourly { minute } => format!("Every hour at :{minute:02}"),
+            Self::Daily { hour, minute } => format!("Every day at {hour:02}:{minute:02}"),
+            Self::Weekdays { hour, minute } => format!("Weekdays at {hour:02}:{minute:02}"),
+            Self::Weekly {
+                weekday,
+                hour,
+                minute,
+            } => match WEEKDAYS.get(usize::from(*weekday).wrapping_sub(1)) {
+                Some(day) => format!("Every {day} at {hour:02}:{minute:02}"),
+                None => "Invalid schedule".into(),
+            },
+            Self::Cron { .. } => self.expression().map_or_else(
+                |_| "Invalid schedule".into(),
+                |cron| cadence(&cron).unwrap_or_else(|| format!("Cron {cron}")),
+            ),
+        }
+    }
+
     pub fn expression(&self) -> Result<String, String> {
         let (hour, minute) = match self {
             Self::Hourly { minute } => (0, *minute),
@@ -892,6 +978,18 @@ pub struct Definition {
 }
 
 impl Definition {
+    /// Which chat each run goes to, as whoever approves it reads.
+    pub fn each_run(&self) -> String {
+        match (self.session_mode, self.reuse_minutes) {
+            (SessionMode::Fresh, _) => "Starts a new chat".into(),
+            (SessionMode::Reuse, None) => "Continues the same chat".into(),
+            (SessionMode::Reuse, minutes) => format!(
+                "Continues the same chat, starting a new one after {} idle",
+                reuse_time_label(minutes)
+            ),
+        }
+    }
+
     /// Name, visibility and reuse time are presentation settings: none
     /// changes what a run may do, so changing one keeps the person's
     /// consent and the automation's schedule.
@@ -1442,6 +1540,11 @@ pub struct RunAccount {
     /// work.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instead_of: Option<LeftAccount>,
+    /// Whether each use of the account might be billed when the run went
+    /// there, so that held work goes on by itself only where that is so
+    /// still. `None` where nothing said so.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub billed: Option<bool>,
 }
 
 /// An account a run left, or did not start on.
@@ -1657,9 +1760,90 @@ impl Firing {
     }
 }
 
+/// How long a run took, or has waited, to the unit a reader would give it in:
+/// `41 s`, `14 min`, `2 h 5 min`.
+pub fn took(milliseconds: u64) -> String {
+    let seconds = milliseconds / 1000;
+    match (seconds / 3600, seconds / 60 % 60, seconds % 60) {
+        (0, 0, 0) => "less than a second".into(),
+        (0, 0, seconds) => format!("{seconds} s"),
+        (0, minutes, _) => format!("{minutes} min"),
+        (hours, 0, _) => format!("{hours} h"),
+        (hours, minutes, _) => format!("{hours} h {minutes} min"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_schedule_reads_as_words_and_a_cron_without_them_as_its_expression() {
+        for (pattern, said) in [
+            (SchedulePattern::Hourly { minute: 5 }, "Every hour at :05"),
+            (
+                SchedulePattern::Weekdays { hour: 8, minute: 0 },
+                "Weekdays at 08:00",
+            ),
+            (
+                SchedulePattern::Weekly {
+                    weekday: 1,
+                    hour: 10,
+                    minute: 15,
+                },
+                "Every Monday at 10:15",
+            ),
+            (
+                SchedulePattern::Weekly {
+                    weekday: 7,
+                    hour: 20,
+                    minute: 0,
+                },
+                "Every Sunday at 20:00",
+            ),
+            (
+                SchedulePattern::Weekly {
+                    weekday: 8,
+                    hour: 20,
+                    minute: 0,
+                },
+                "Invalid schedule",
+            ),
+            (
+                SchedulePattern::Cron {
+                    expression: "0  9 * * 1-5".into(),
+                },
+                "Weekdays at 09:00",
+            ),
+            (
+                SchedulePattern::Cron {
+                    expression: "0 9 1 * 1".into(),
+                },
+                "Cron 0 9 1 * 1",
+            ),
+            (
+                SchedulePattern::Cron {
+                    expression: "0 9 * *".into(),
+                },
+                "Invalid schedule",
+            ),
+        ] {
+            assert_eq!(pattern.phrase(), said);
+        }
+    }
+
+    #[test]
+    fn how_long_a_run_took_reads_in_one_or_two_units() {
+        for (milliseconds, said) in [
+            (400, "less than a second"),
+            (41_900, "41 s"),
+            (14 * 60_000 + 59_000, "14 min"),
+            (3_600_000, "1 h"),
+            (2 * 3_600_000 + 5 * 60_000, "2 h 5 min"),
+        ] {
+            assert_eq!(took(milliseconds), said);
+        }
+    }
 
     #[test]
     fn a_run_whose_turn_ended_reads_as_finished_and_keeps_its_saved_state() {

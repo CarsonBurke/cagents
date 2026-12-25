@@ -1,7 +1,7 @@
 //! Conservative, value-only presentation of provider failures. The original
 //! diagnostic remains borrowed and unchanged; this never changes stored history,
 //! provider state, retry policy, or account authority.
-use std::borrow::Cow;
+use std::{borrow::Cow, time::Duration};
 
 use crate::agent::Provider;
 
@@ -188,6 +188,202 @@ pub const CONNECTION_LOST: &str = "The connection to this chat's agent was lost,
 /// The exact Oh My Pi request was refused before it accepted the prompt.
 pub const OMP_PROMPT_REFUSED: &str = "Oh My Pi refused the prompt.";
 
+/// What an ACP conversation reports of a setting its agent didn't take. The
+/// sentences are the same for a model, a reasoning level and a mode, which
+/// `what` names.
+pub mod setting {
+    pub(super) const NOT_CHANGED: &str = "did not change its";
+    pub(super) const NOT_CONFIRMED: &str = "did not confirm";
+    pub(super) const NOT_OFFERED: &str = "does not offer the";
+    /// What [`not_changed`] and [`not_offered`] call a permission mode.
+    pub const MODE: &str = "mode";
+    /// What [`not_confirmed`] calls one.
+    pub const PERMISSION_MODE: &str = "permission mode";
+
+    /// The agent refused the change, saying `why`.
+    pub fn not_changed(agent: &str, what: &str, value: &str, why: &str) -> String {
+        format!("{agent} {NOT_CHANGED} {what} to {value:?}: {why}")
+    }
+
+    /// The agent answered without the new value.
+    pub fn not_confirmed(agent: &str, what: &str, value: &str) -> String {
+        format!("{agent} {NOT_CONFIRMED} {what} {value:?}.")
+    }
+
+    /// The agent lists no such value.
+    pub fn not_offered(agent: &str, what: &str, value: &str) -> String {
+        format!("{agent} {NOT_OFFERED} {what} {value:?} in this conversation.")
+    }
+}
+
+/// What a chat reports of its permissions. cagents words it all, around what
+/// the provider said, so the window can tell it from a failure of a turn. That
+/// holds in a window that didn't ask for the change, and for a daemon older
+/// than the window, so an opening once used stays recognized.
+///
+/// Codex's own refusal of a mode is not among them: it opens as its refusal
+/// of any request does, and only the window that asked knows it.
+pub mod permission {
+    use super::{provider_marker, setting};
+    use crate::agent::Provider;
+    use std::fmt::Display;
+
+    const CHANGE_FAILED: &str = "Claude couldn't change its permission settings";
+    const READ_FAILED: &str = "Claude couldn't report its permission settings";
+    const CHANGE_UNCONFIRMED: &str = "Claude didn't confirm the permission settings change";
+    const CHANGE_UNREAD: &str =
+        "Claude took the permission settings change but couldn't confirm it";
+    const NOT_APPLIED: &str = "Claude did not apply the";
+    const NOT_REMOVED: &str = "Claude did not remove the";
+    const MODE_REFUSED: &str = "Claude set_permission_mode";
+    const MODE_NOT_ENTERED: &str = "Claude can't switch to";
+    const MODE_NOT_SAVED: &str = "Antigravity could not save its current permission mode";
+    const MODE_UNSAFE: &str =
+        "Antigravity stopped because its saved permission mode could not be updated safely";
+    const MODE_UNPROTECTED: &str = "Could not protect Antigravity's saved permission mode";
+    const MODE_NOT_PRESERVED: &str = "Cannot preserve Antigravity's chosen permission mode";
+    const ACCOUNT_SETTINGS_UNREAD: &str = "Antigravity's account settings could not be read safely";
+    /// As [`mode_not_preserved`], with no account directory to start it from.
+    pub const NO_ACCOUNT_DIRECTORY: &str =
+        "Antigravity needs an absolute account directory to keep the chosen permission mode.";
+    /// An Antigravity conversation that came without the rules it had.
+    pub const RULES_MISSING: &str =
+        "Antigravity's chosen permission rules are missing. The conversation was not started.";
+    const MODE_NOT_CHANGED: &str = "The permission mode wasn't changed.";
+    const OPENINGS: [&str; 16] = [
+        CHANGE_FAILED,
+        READ_FAILED,
+        CHANGE_UNCONFIRMED,
+        CHANGE_UNREAD,
+        NOT_APPLIED,
+        NOT_REMOVED,
+        MODE_REFUSED,
+        MODE_NOT_ENTERED,
+        MODE_NOT_SAVED,
+        MODE_UNSAFE,
+        MODE_UNPROTECTED,
+        MODE_NOT_PRESERVED,
+        ACCOUNT_SETTINGS_UNREAD,
+        NO_ACCOUNT_DIRECTORY,
+        RULES_MISSING,
+        MODE_NOT_CHANGED,
+    ];
+
+    /// Claude refused a change to its settings, or one was no longer possible.
+    pub fn change_failed(why: impl Display) -> String {
+        format!("{CHANGE_FAILED}: {why}")
+    }
+
+    /// Claude didn't say what its settings are.
+    pub fn read_failed(why: impl Display) -> String {
+        format!("{READ_FAILED}: {why}")
+    }
+
+    /// Claude never answered a change to its settings.
+    pub fn change_unconfirmed() -> String {
+        format!("{CHANGE_UNCONFIRMED}; the panel shows the settings it reports now")
+    }
+
+    /// Claude took a change to its settings, and the read that was to confirm
+    /// it failed.
+    pub fn change_unread(why: impl Display) -> String {
+        format!("{CHANGE_UNREAD}: {why}")
+    }
+
+    /// Claude took a new `entry` and then didn't list it.
+    pub fn not_applied(entry: &str) -> String {
+        format!(
+            "{NOT_APPLIED} {entry}. Check the entry's syntax and Claude's policy, then try again. The panel shows Claude's actual settings."
+        )
+    }
+
+    /// Claude took the removal of `entry` and then still listed it.
+    pub fn not_removed(entry: &str) -> String {
+        format!(
+            "{NOT_REMOVED} {entry}; it may be set by a settings file the conversation cannot change. The panel shows Claude's actual settings."
+        )
+    }
+
+    /// Claude refused a mode.
+    pub fn mode_refused(why: impl Display) -> String {
+        format!("{MODE_REFUSED}: {why}")
+    }
+
+    /// Claude Code can't be started in `mode`, which it takes only at launch.
+    pub fn mode_not_entered(mode: &str, why: impl Display) -> String {
+        format!("{MODE_NOT_ENTERED} {mode}: {why}")
+    }
+
+    /// The mode an Antigravity conversation is in wasn't saved for reopening it.
+    pub fn mode_not_saved(why: impl Display) -> String {
+        format!("{MODE_NOT_SAVED}: {why}. The conversation will reopen in a safer mode.")
+    }
+
+    /// As [`mode_not_saved`], where a broader mode may still be saved.
+    pub fn mode_unsafe(why: impl Display) -> String {
+        format!(
+            "{MODE_UNSAFE}: {why}. Repair access to cagents' local data before reopening the conversation."
+        )
+    }
+
+    /// The saved mode could not be narrowed ahead of a change, so the change
+    /// was not made.
+    pub fn mode_unprotected(why: impl Display) -> String {
+        format!("{MODE_UNPROTECTED}: {why}. The mode change was not made.")
+    }
+
+    /// Antigravity's process could not be given its mode to start in.
+    pub fn mode_not_preserved(why: impl Display) -> String {
+        format!("{MODE_NOT_PRESERVED}: {why}. The conversation was not started.")
+    }
+
+    /// As [`mode_not_preserved`], for the account's own rules.
+    pub fn account_settings_unread(why: impl Display) -> String {
+        format!("{ACCOUNT_SETTINGS_UNREAD}: {why}. The conversation was not started.")
+    }
+
+    /// The conversation stays in the mode it was in, and `why`.
+    pub fn mode_not_changed(why: &str) -> String {
+        format!("{MODE_NOT_CHANGED} {why}")
+    }
+
+    /// `message` after `opening`, where that ends with a whole word of it:
+    /// "its mode" does not open "its model".
+    fn after<'a>(message: &'a str, opening: &str) -> Option<&'a str> {
+        message
+            .strip_prefix(opening)
+            .filter(|rest| !rest.starts_with(char::is_alphanumeric))
+    }
+
+    /// Whether `message` reports that permissions could not be changed, read
+    /// or saved, rather than a failure of a turn or of the conversation.
+    pub fn is_reported(message: &str) -> bool {
+        OPENINGS
+            .iter()
+            .any(|opening| after(message, opening).is_some())
+            || Provider::ALL
+                .into_iter()
+                .filter(|provider| provider.speaks_acp())
+                .filter_map(|provider| after(message, provider_marker(provider).1))
+                .any(|report| {
+                    [
+                        (setting::NOT_CHANGED, setting::MODE),
+                        (setting::NOT_OFFERED, setting::MODE),
+                        (setting::NOT_CONFIRMED, setting::PERMISSION_MODE),
+                    ]
+                    .into_iter()
+                    .any(|(fault, what)| {
+                        report
+                            .strip_prefix(' ')
+                            .and_then(|report| after(report, fault))
+                            .and_then(|report| report.strip_prefix(' '))
+                            .and_then(|report| after(report, what))
+                            .is_some()
+                    })
+                })
+    }
+}
+
 /// A Stop made Oh My Pi drop the exact message before reading it.
 pub const OMP_PROMPT_STOPPED: &str = "The turn was stopped before Oh My Pi got this message.";
 
@@ -243,7 +439,79 @@ pub mod actor_transport {
 /// conversation. It still gets its notice in the transcript, but the
 /// conversation's state does not become an error.
 pub fn is_notice(message: &str) -> bool {
-    reports_command_out_of_memory(message.trim_start()) || answers_one_send(message)
+    without_mode_notice(message).is_none_or(|message| {
+        reports_command_out_of_memory(message.trim_start())
+            || answers_one_send(message)
+            || says_mode_set(message)
+    })
+}
+
+/// How a report begins that the chat has the permission mode chosen, though
+/// not all that goes with it.
+pub const MODE_SET: &str = "The permission mode is set, but";
+
+/// Whether `message` is a [`MODE_SET`] report, which is why nothing failed.
+pub fn says_mode_set(message: &str) -> bool {
+    message.starts_with(MODE_SET)
+}
+
+/// How the daemon's word that a chat has yet to get its permission mode ends.
+/// It is the last line of the chat's error, under what the provider reported,
+/// and goes once the mode is there.
+pub const MODE_UNTAKEN: &str = "Nothing new starts until it is. Choose a permission mode to go on.";
+
+/// The two parts of [`mode_unconfirmed`] around the first mode it names.
+const MODE_UNCONFIRMED: &str = " didn't confirm ";
+const MODE_KEPT: &str = ", so this chat still has ";
+
+/// The daemon's word that a chat goes on in the mode `in_force`, since its
+/// provider refused `asked`, or didn't answer. It stands where the
+/// [`MODE_UNTAKEN`] line does, until the chat has another mode or process.
+pub fn mode_unconfirmed(provider: Provider, asked: &str, in_force: &str) -> String {
+    let asked = super::permission_mode::label(provider, asked);
+    let in_force = super::permission_mode::label(provider, in_force);
+    let provider = provider.label();
+    format!(
+        "{provider}{MODE_UNCONFIRMED}{asked}{MODE_KEPT}{in_force}. To clear this, choose any permission mode."
+    )
+}
+
+/// The two parts of [`mode_used_last`] that name no mode.
+const MODE_USED_LAST: &str = "This chat was last used with ";
+const MODE_GO_BACK: &str = ", so it has that now. To go back to ";
+
+/// The daemon's word that a chat has the mode `in_force`, which allows less than
+/// `before`, since it was given that outside cagents. `None` where no mode
+/// stands for what it may do. It stands where the [`MODE_UNTAKEN`] line does,
+/// until the person chooses a mode.
+pub fn mode_used_last(provider: Provider, in_force: Option<&str>, before: &str) -> String {
+    let in_force = in_force.map_or_else(
+        || super::permission_mode::own(provider),
+        |mode| super::permission_mode::label(provider, mode).to_owned(),
+    );
+    let before = super::permission_mode::label(provider, before);
+    format!("{MODE_USED_LAST}{in_force}{MODE_GO_BACK}{before}, choose it.")
+}
+
+/// The daemon's word that a fork couldn't get what the chat it was made from may
+/// do, for which no mode stands. It stands where the [`MODE_UNTAKEN`] line does,
+/// until the person chooses a mode.
+pub const FORK_WITH_LESS: &str = "This fork couldn't get the permissions of the chat it was made from, so it has Read only. To allow more, choose a permission mode.";
+
+/// The error in `message` that the provider reported, without the daemon's
+/// [`MODE_UNTAKEN`], [`mode_unconfirmed`], [`mode_used_last`] or
+/// [`FORK_WITH_LESS`] line, which says nothing of a turn or a message sent.
+pub fn without_mode_notice(message: &str) -> Option<&str> {
+    let last = message.rsplit('\n').next().unwrap_or(message);
+    let unconfirmed = last
+        .split_once(MODE_UNCONFIRMED)
+        .is_some_and(|(_, modes)| modes.contains(MODE_KEPT));
+    let used_last = last.starts_with(MODE_USED_LAST) && last.contains(MODE_GO_BACK);
+    let untaken = message.ends_with(MODE_UNTAKEN);
+    if !untaken && !unconfirmed && !used_last && last != FORK_WITH_LESS {
+        return Some(message);
+    }
+    message.rsplit_once('\n').map(|(reported, _)| reported)
 }
 
 /// Whether `message` answers one send and leaves the conversation as it
@@ -491,6 +759,15 @@ fn bounded_prefix(text: &str) -> String {
 }
 
 impl<'a> Failure<'a> {
+    /// The summary without when the limit resets.
+    pub fn without_reset(&self) -> &str {
+        self.reset
+            .as_deref()
+            .and_then(|reset| self.summary.strip_suffix(reset))
+            .and_then(|summary| summary.strip_suffix(" · resets "))
+            .unwrap_or(&self.summary)
+    }
+
     /// Call only for provider error/system/tool-failure surfaces, never arbitrary
     /// user or assistant prose. Unknown failures retain the caller's fallback.
     pub fn parse(provider: Provider, message: &'a str) -> Option<Self> {
@@ -541,6 +818,10 @@ impl<'a> Failure<'a> {
         // never starts with them.
         let runtime_report = signal.trim_start();
         let reached = reached_limit(&signal);
+        let quota = (provider == Provider::Antigravity)
+            .then(|| antigravity_quota(&signal))
+            .flatten();
+        let limit = quota.unwrap_or_else(|| limit_name(reached));
         let timed_out = actor_transport::timed_out(runtime_report);
         let kind = if claude_login.is_some() {
             // Before the text's own error type, which can't say whose
@@ -562,6 +843,7 @@ impl<'a> Failure<'a> {
             // Before limits: the provider's reason may mention its quota.
             FailureKind::NoAllowance
         } else if reached.is_some()
+            || quota.is_some()
             || contains(&[
                 "usage limit is reached",
                 "usage limit reached",
@@ -658,8 +940,8 @@ impl<'a> Failure<'a> {
                 (login.summary().to_owned(), login.action())
             }
             (FailureKind::AccountLimit, _) => (
-                format!("{name} {} limit reached", limit_name(reached)),
-                limit_action(limit_name(reached)),
+                format!("{name} {limit} limit reached"),
+                limit_action(provider, limit),
             ),
             // Antigravity's sign-in is in the desktop keyring only where it
             // is too old to keep it where its agents can read it.
@@ -676,7 +958,7 @@ impl<'a> Failure<'a> {
                 "Check the selected account and sign in again.",
             ),
             (FailureKind::NoAllowance, _) => (
-                format!("{name} has no usage allowance on this login"),
+                format!("{name} has no usage available on this login"),
                 "Add a subscription to this login, or sign in with one that has it, then send your message again.",
             ),
             (FailureKind::Capacity, _) => (
@@ -741,7 +1023,7 @@ impl<'a> Failure<'a> {
             // Distinct limits that happen to reset together stay distinct.
             Some(reset) => Cow::Owned(format!(
                 "{provider:?}:account-limit:{}:{}",
-                limit_name(reached).to_ascii_lowercase(),
+                limit.to_ascii_lowercase(),
                 reset.to_ascii_lowercase()
             )),
             // Claude words one refused sign-in differently from one request
@@ -975,6 +1257,78 @@ pub fn connection_cause(provider: Provider, message: &str) -> Cow<'_, str> {
     said
 }
 
+/// What happened and what to do next, where `message` is cagents' own report
+/// of its workings rather than anything a provider said. Such a report is
+/// written for whoever fixes cagents, and stays under Details.
+pub fn internal_failure(provider: Provider, message: &str) -> Option<(String, &'static str)> {
+    /// Words only cagents' own reports use. Each is a phrase, as a provider
+    /// can say "native", "daemon" or "protocol" of something of its own.
+    const OURS: &[&str] = &[
+        "chat client command capacity",
+        "closed its protocol stream",
+        "command acknowledgement",
+        "daemon identity",
+        "daemon proof",
+        "exact chat",
+        "exact closed chat",
+        "exact conversation",
+        "exact native",
+        "exact reattachment",
+        "exact replacement",
+        "exact reservation",
+        "exact session",
+        "exact source",
+        "file changes request capacity",
+        "native chat protocol",
+        "native chat teardown",
+        "native chat worker",
+        "native holder",
+        "native ownership",
+        "native restart",
+        "native startup",
+        "native writer",
+        "ownership acknowledgement",
+        "provider actor",
+        "provider stdin",
+        "provider stdout",
+        "search request capacity",
+        "starting another writer",
+        "terminal handoff",
+        "text copy request capacity",
+    ];
+    // An envelope marks the provider's own words.
+    if reported_text(message) != message
+        || message.trim_start().starts_with(['{', '['])
+        || message.trim_start().starts_with("API Error:")
+    {
+        return None;
+    }
+    let (_, name) = provider_marker(provider);
+    let said = headline(message);
+    if [COMMAND_UNACKNOWLEDGED, REQUEST_UNACKNOWLEDGED]
+        .iter()
+        .any(|lost| said.ends_with(lost))
+    {
+        return Some((
+            format!("{name} hasn't confirmed this."),
+            "It may still go through, so check the chat before trying again.",
+        ));
+    }
+    let said = said.to_ascii_lowercase();
+    if said == "chat command queue is full" {
+        return Some((
+            format!("{name} is still busy with earlier requests, so this wasn't done."),
+            "Try again in a moment.",
+        ));
+    }
+    if said.contains("already owns work") {
+        return Some(("This chat is already running.".into(), ""));
+    }
+    OURS.iter()
+        .any(|phrase| said.contains(phrase))
+        .then(|| ("Something went wrong with this chat.".into(), ""))
+}
+
 /// The first sentence of a provider's prose, without a parenthesis that
 /// only holds a link: the details keep the whole of it.
 fn first_sentence(prose: &str) -> String {
@@ -1020,6 +1374,46 @@ pub fn summary(provider: Provider, message: &str) -> Cow<'_, str> {
         Some(failure) => Cow::Owned(failure.summary),
         None => headline(message),
     }
+}
+
+/// [`summary`] for what is read long after `message` was written: without a
+/// reset that only counted down from then.
+pub fn standing_summary(provider: Provider, message: &str) -> Cow<'_, str> {
+    match Failure::parse(provider, message) {
+        Some(failure) if failure.reset.as_deref().is_some_and(counts_down) => {
+            Cow::Owned(failure.without_reset().to_owned())
+        }
+        Some(failure) => Cow::Owned(failure.summary),
+        None => headline(message),
+    }
+}
+
+/// Whether a reported `reset` says how long is left, such as "in 3h 59m",
+/// which is true only as it is written.
+pub fn counts_down(reset: &str) -> bool {
+    reset.starts_with("in ")
+}
+
+/// How long a reported `reset` that [counts down](counts_down) leaves, such as
+/// "in 3d 3h 59m" or "in 3h27m12s", the largest unit first.
+pub fn countdown(reset: &str) -> Option<Duration> {
+    let mut rest = reset.strip_prefix("in ")?.trim();
+    let mut seconds = 0_u64;
+    let mut last: Option<u64> = None;
+    while !rest.is_empty() {
+        let digits = rest.find(|character: char| !character.is_ascii_digit())?;
+        let (number, tail) = rest.split_at(digits);
+        let (unit, tail) = [("d", 86_400), ("h", 3_600), ("m", 60), ("s", 1)]
+            .into_iter()
+            .find_map(|(name, unit)| Some((unit, tail.strip_prefix(name)?)))?;
+        if last.is_some_and(|last| unit >= last) {
+            return None;
+        }
+        last = Some(unit);
+        seconds = seconds.checked_add(number.parse::<u64>().ok()?.checked_mul(unit)?)?;
+        rest = tail.trim_start();
+    }
+    last.map(|_| Duration::from_secs(seconds))
 }
 
 /// Inspect only the provider error fields, never a quoted request, prompt, or
@@ -1096,15 +1490,58 @@ fn structured_kind(kind: &str) -> Option<FailureKind> {
 /// "monthly spend" for a named one. Any other "you've hit your" is not one.
 fn reached_limit(signal: &str) -> Option<&str> {
     let lower = signal.to_ascii_lowercase();
-    let start = ["you've hit your ", "you’ve hit your ", "you have hit your "]
-        .into_iter()
-        .find_map(|marker| lower.find(marker).map(|at| at + marker.len()))?;
+    let start = after_you_have(&lower, "hit your ")?;
     let line = lower[start..].lines().next()?;
     if line.starts_with("limit") {
         return Some("");
     }
     let end = line.find(" limit")?;
     Some(&signal[start..start + end])
+}
+
+/// Where what follows "you've `did`" starts in lower-case `text`.
+fn after_you_have(text: &str, did: &str) -> Option<usize> {
+    ["you've ", "you’ve ", "you have "]
+        .into_iter()
+        .find_map(|you| {
+            let marker = format!("{you}{did}");
+            text.find(&marker).map(|at| at + marker.len())
+        })
+}
+
+/// The name of the limit reached where Antigravity says that a quota ran out.
+/// It counts Gemini and third-party models apart, and says "this model"
+/// without naming it: neither says that the account's other models are out.
+fn antigravity_quota(signal: &str) -> Option<&str> {
+    /// More words than these are a sentence, not a quota's name.
+    const MOST_WORDS: usize = 6;
+    let lower = signal.to_ascii_lowercase();
+    if lower.contains("third-party quota reached")
+        || lower.contains("third-party usage limit reached")
+    {
+        return Some("third-party model");
+    }
+    if lower.contains("exhausted your quota on this model") {
+        return Some("model");
+    }
+    if lower.contains("exhausted your quota") || lower.contains("individual quota reached") {
+        return Some("usage");
+    }
+    // "You've reached your quota limit.", which may name the quota.
+    let start = after_you_have(&lower, "reached your ")?;
+    let end = start + lower[start..].lines().next()?.find("quota limit")?;
+    let named = signal[start..end].trim_end();
+    if named.split_whitespace().count() > MOST_WORDS {
+        return None;
+    }
+    if lower[start..end].starts_with("third-party") {
+        return Some("third-party model");
+    }
+    Some(match limit_name(Some(named)) {
+        // A model's name that is no plain one, such as "Gemini 3 Pro (High)".
+        "usage" if model_limit(named) => "model",
+        name => name,
+    })
 }
 
 /// The name a summary gives a reached limit: a plain name of at most three
@@ -1133,17 +1570,24 @@ fn is_version(word: &str) -> bool {
 /// account's in lower case - "weekly limit", "5-hour limit". A model's limit
 /// leaves the account's other models usable. Account-aware reset controls
 /// are added by the interface when an available reset covers this limit.
-fn limit_action(limit: &str) -> &'static str {
-    if model_limit(limit) {
+fn limit_action(provider: Provider, limit: &str) -> &'static str {
+    if model_limit(limit) || counts_models_apart(provider) {
         "Choose another model or account, or wait for the reported reset."
     } else {
         "Wait for the reported reset or choose another account."
     }
 }
 
-/// Whether a reached limit's `name` is a model's rather than an account's.
+/// Whether `provider` counts some of its models' usage apart from the others',
+/// so that a limit named as the account's may still leave another model.
+pub fn counts_models_apart(provider: Provider) -> bool {
+    provider == Provider::Antigravity
+}
+
+/// Whether a reached limit's `name` is a model's rather than an account's: the
+/// model's own, or "model" where the provider didn't say which.
 pub fn model_limit(name: &str) -> bool {
-    name.starts_with(|character: char| character.is_ascii_uppercase())
+    name.starts_with(|character: char| character.is_ascii_uppercase()) || name.ends_with("model")
 }
 
 /// Whether the daemon's classified usage-limit summary describes ordinary
@@ -1154,15 +1598,15 @@ pub fn account_wide_limit(summary: &str) -> bool {
 
 /// The name of the limit a classified usage-limit `summary` says was reached,
 /// such as "weekly" or "Opus", where it says more than that usage ran out.
-/// The summary may go on with when it resets.
 pub fn named_limit(summary: &str) -> Option<&str> {
-    let reached = summary.split_once(" · ").map_or(summary, |(name, _)| name);
-    reached_limit_name(reached).filter(|name| *name != "usage")
+    reached_limit_name(summary).filter(|name| *name != "usage")
 }
 
 /// The name of the limit a classified usage-limit `summary` says was reached.
+/// The summary may go on with when it resets.
 pub(crate) fn reached_limit_name(summary: &str) -> Option<&str> {
-    summary
+    let reached = summary.split_once(" · ").map_or(summary, |(name, _)| name);
+    reached
         .split_once(' ')
         .and_then(|(_, text)| text.strip_suffix(" limit reached"))
         .filter(|name| !name.is_empty())
@@ -1273,6 +1717,26 @@ macro_rules! delivery_notice {
         false
     };
 }
+
+/// Said when a reader goes to messages that nothing kept as their chat ended.
+/// Those that were kept can still be read, so nothing failed.
+pub const HISTORY_NOT_KEPT: &str =
+    "This part of the chat can't be shown now that the chat has ended.";
+
+/// [`HISTORY_NOT_KEPT`] of a chat that is only paused, whose agent has those
+/// messages once a message resumes it.
+pub const HISTORY_NOT_KEPT_PAUSED: &str =
+    "This part of the chat can't be shown while the chat is paused. Send a message to resume it.";
+
+/// Whether a reader was refused with `reason` only because those messages
+/// were not kept.
+pub fn history_not_kept(reason: &str) -> bool {
+    matches!(reason, HISTORY_NOT_KEPT | HISTORY_NOT_KEPT_PAUSED)
+}
+
+/// Answers a reader whose window has no page before it. A pane knows this
+/// refusal by its text, as older ones do, and says nothing of it.
+pub const NO_EARLIER_TRANSCRIPT: &str = "No earlier transcript is available";
 
 /// A command other than a message that the conversation took and did not
 /// answer in time: the provider may still carry it out.
@@ -1403,21 +1867,21 @@ delivery_outcomes! {
     /// while it finished another operation. The conversation stayed on its
     /// account, and the message is still in the composer, so sending again
     /// is the retry.
-    refused send ACCOUNT_SWITCH_BUSY: "Your message wasn't sent. This conversation's account can't be used right now, and the cagents daemon was busy finishing something else, so it couldn't move the conversation to another account.",
-        "Send again in a moment.";
+    refused send ACCOUNT_SWITCH_BUSY: "cagents was busy and couldn't switch accounts, so your message wasn't sent.",
+        "Send it again in a moment.";
     /// A send that needed an automatic account switch, when the daemon took
     /// the connection but never answered it. Nothing was asked of it, so the
     /// conversation stayed on its account; the daemon may be hung, which the
     /// daemon health banner reports with its own restart.
-    refused send ACCOUNT_SWITCH_UNANSWERED: "Your message wasn't sent. This conversation's account can't be used right now, and the cagents daemon didn't respond in time to move the conversation to another account.",
-        "Send again, or restart the background service if this keeps happening.";
+    refused send ACCOUNT_SWITCH_UNANSWERED: "Couldn't switch accounts in time, so your message wasn't sent.",
+        "Send it again.";
     /// A send that needed an automatic account switch, when no daemon could
     /// be reached to ask: its socket was missing or refused the connection,
     /// the connection closed before its handshake, or it speaks another
     /// protocol. Nothing was asked, so the conversation stayed on its
     /// account; a daemon that is gone or mismatched has its own banner.
-    refused send ACCOUNT_SWITCH_UNREACHED: "Your message wasn't sent. This conversation's account can't be used right now, and the cagents daemon couldn't be reached to move the conversation to another account.",
-        "Send again, or restart the background service if this keeps happening.";
+    refused send ACCOUNT_SWITCH_UNREACHED: "Couldn't switch accounts, so your message wasn't sent.",
+        "Send it again.";
 }
 
 impl DeliveryOutcome {
@@ -1434,6 +1898,58 @@ impl DeliveryOutcome {
 #[cfg(all(test, not(any(feature = "host", feature = "ui"))))]
 mod tests {
     use super::*;
+
+    /// Every report of permissions is told as one, and what else the same
+    /// adapters report in nearly the same words is not.
+    #[test]
+    fn only_reports_of_permissions_are_told_as_such() {
+        let why = "not now";
+        let mut of_permissions = vec![
+            permission::change_failed(why),
+            permission::read_failed(why),
+            permission::change_unconfirmed(),
+            permission::change_unread(why),
+            permission::not_applied("permission rule"),
+            permission::not_removed("Auto context entry"),
+            permission::mode_refused(why),
+            permission::mode_not_entered("YOLO", why),
+            permission::mode_not_saved(why),
+            permission::mode_unsafe(why),
+            permission::mode_unprotected(why),
+            permission::mode_not_preserved(why),
+            permission::account_settings_unread(why),
+            permission::NO_ACCOUNT_DIRECTORY.to_owned(),
+            permission::RULES_MISSING.to_owned(),
+            permission::mode_not_changed(why),
+        ];
+        let mut of_others = vec![
+            "Claude set_model: not now".to_owned(),
+            "API Error: 529 overloaded_error".to_owned(),
+            // Of the message that wasn't sent.
+            "The permission mode wasn't changed, so this wasn't sent.".to_owned(),
+            format!("{}{why}", super::super::CODEX_REFUSED_PREFIX),
+        ];
+        for agent in ["Antigravity", "Muse"] {
+            of_permissions.extend([
+                setting::not_changed(agent, setting::MODE, "plan", why),
+                setting::not_offered(agent, setting::MODE, "plan"),
+                setting::not_confirmed(agent, setting::PERMISSION_MODE, "plan"),
+            ]);
+            for what in ["model", "reasoning level"] {
+                of_others.extend([
+                    setting::not_changed(agent, what, "high", why),
+                    setting::not_offered(agent, what, "high"),
+                    setting::not_confirmed(agent, what, "high"),
+                ]);
+            }
+        }
+        for message in of_permissions {
+            assert!(permission::is_reported(&message), "{message}");
+        }
+        for message in of_others {
+            assert!(!permission::is_reported(&message), "{message}");
+        }
+    }
 
     #[test]
     fn missing_transcript_diagnostic_round_trips_without_claiming_unrelated_messages() {
@@ -1504,7 +2020,7 @@ mod tests {
         let message = format!("{}{reason}", crate::chat::ACP_NO_ALLOWANCE_PREFIX);
         let failure = Failure::parse(Provider::Muse, &message).unwrap();
         assert_eq!(failure.kind, FailureKind::NoAllowance);
-        assert_eq!(failure.summary, "Muse has no usage allowance on this login");
+        assert_eq!(failure.summary, "Muse has no usage available on this login");
         assert_eq!(failure.reason, Some(reason));
         assert_eq!(failure.reset, None);
         // Only an ACP adapter's own words are one; a quotation is not.
@@ -1551,6 +2067,44 @@ mod tests {
             connection_cause(Provider::Claude, &claude),
             "Claude Code isn't installed."
         );
+    }
+
+    /// The provider's report above it still counts as it did alone.
+    #[test]
+    fn a_permission_mode_still_to_come_is_no_failure_of_the_conversation() {
+        let unconfirmed = mode_unconfirmed(Provider::Codex, "readOnly", "yolo");
+        assert_eq!(
+            unconfirmed,
+            "Codex didn't confirm Read only, so this chat still has YOLO. To clear this, choose any permission mode."
+        );
+        let untaken = format!("This chat's permission mode should be Plan. {MODE_UNTAKEN}");
+        let used_last = mode_used_last(Provider::Codex, Some("readOnly"), "workspaceWrite");
+        assert_eq!(
+            used_last,
+            "This chat was last used with Read only, so it has that now. To go back to Workspace write, choose it."
+        );
+        let own = mode_used_last(Provider::Codex, None, "yolo");
+        for says in [untaken, unconfirmed, used_last, own, FORK_WITH_LESS.into()] {
+            assert_eq!(without_mode_notice(&says), None);
+            assert!(is_notice(&says));
+            let both = format!("It broke\nbadly\n{says}");
+            assert_eq!(without_mode_notice(&both), Some("It broke\nbadly"));
+            assert!(!is_notice(&both));
+        }
+        assert_eq!(without_mode_notice("It broke"), Some("It broke"));
+    }
+
+    #[test]
+    fn a_permission_mode_that_is_set_is_no_failure_of_the_conversation() {
+        let set = format!("{MODE_SET} a part of it isn't applied (one\ntwo). Choose it again.");
+        assert!(says_mode_set(&set) && is_notice(&set));
+        assert!(!answers_one_send(&set));
+        // Another one is to come since.
+        let both = format!("{set}\nThis chat's permission mode should be Plan. {MODE_UNTAKEN}");
+        assert_eq!(without_mode_notice(&both), Some(set.as_str()));
+        assert!(is_notice(&both));
+        assert!(!is_notice("The permission mode wasn't changed."));
+        assert!(!is_notice(&format!("Codex said: {set}")));
     }
 
     /// The message stays in the composer, and the answer above it is as
@@ -1806,6 +2360,54 @@ mod tests {
     }
 
     #[test]
+    fn only_reports_of_our_own_workings_are_put_in_plain_words() {
+        let said = |message: &str| internal_failure(Provider::Claude, message);
+        for lost in [COMMAND_UNACKNOWLEDGED, REQUEST_UNACKNOWLEDGED] {
+            assert_eq!(
+                said(lost),
+                Some((
+                    "Claude hasn't confirmed this.".into(),
+                    "It may still go through, so check the chat before trying again."
+                ))
+            );
+        }
+        for (message, summary) in [
+            (
+                "Chat command queue is full",
+                "Claude is still busy with earlier requests, so this wasn't done.",
+            ),
+            (
+                "Chat already owns work; attach instead of starting another writer",
+                "This chat is already running.",
+            ),
+            (
+                "Native ownership update was not acknowledged",
+                "Something went wrong with this chat.",
+            ),
+            (
+                "Provider stdin stalled for 30 seconds",
+                "Something went wrong with this chat.",
+            ),
+        ] {
+            assert_eq!(said(message).unwrap().0, summary, "{message}");
+        }
+        // What a provider says, and a sentence that only quotes ours further
+        // down, stay as they are.
+        for message in [
+            "",
+            "Codex RPC error: the thread is closed",
+            "Claude Code native binary not installed",
+            "Provider returned error: model is overloaded",
+            "Unsupported protocol version 7",
+            "The model has reached its request capacity",
+            "API Error: 400 {\"error\":{\"message\":\"exact conversation id required\"}}",
+            "The first message arrived.\n\nChat command queue is full",
+        ] {
+            assert_eq!(said(message), None, "{message}");
+        }
+    }
+
+    #[test]
     fn equivalent_limits_share_reset_identity_without_losing_raw_diagnostics() {
         let a = "You've hit your limit · resets 1:30pm (America/Los_Angeles)\nrequest-id: first";
         let b = "API Error: rate_limit_error; resets at 1:30pm (America/Los_Angeles)\nrequest-id: second";
@@ -1927,6 +2529,104 @@ mod tests {
         assert_ne!(weekly.unwrap().key, opus.unwrap().key);
     }
 
+    /// The wordings are those in agy 1.6.1.
+    #[test]
+    fn antigravitys_spent_quotas_are_limits_and_one_models_is_not_the_accounts() {
+        for (raw, limit, reset, account_wide) in [
+            (
+                "You have exhausted your quota on this model.",
+                "model",
+                None,
+                false,
+            ),
+            (
+                "Internal error: third-party quota reached",
+                "third-party model",
+                None,
+                false,
+            ),
+            (
+                "5-hour third-party usage limit reached",
+                "third-party model",
+                None,
+                false,
+            ),
+            (
+                "You've reached your Gemini 3 Pro (High) quota limit. Resets in 3h 59m.",
+                "model",
+                Some("in 3h 59m"),
+                false,
+            ),
+            ("Individual quota reached", "usage", None, true),
+            ("5-hour usage limit reached", "usage", None, true),
+            ("You've reached your quota limit.", "usage", None, true),
+            (
+                "You've reached your weekly quota limit. Resets in 3d 3h 59m.",
+                "weekly",
+                Some("in 3d 3h 59m"),
+                true,
+            ),
+        ] {
+            let failure = Failure::parse(Provider::Antigravity, raw).unwrap();
+            assert_eq!(failure.kind, FailureKind::AccountLimit, "{raw}");
+            assert_eq!(failure.reset.as_deref(), reset, "{raw}");
+            let name = format!("Antigravity {limit} limit reached");
+            assert_eq!(
+                failure.summary,
+                reset.map_or_else(|| name.clone(), |reset| format!("{name} · resets {reset}")),
+                "{raw}"
+            );
+            assert_eq!(account_wide_limit(&name), account_wide, "{raw}");
+            // Another model may have quota even where the message names none.
+            assert!(failure.action.contains("another model"), "{raw}");
+            assert_eq!(failure.without_reset(), name, "{raw}");
+            assert_eq!(standing_summary(Provider::Antigravity, raw), name, "{raw}");
+        }
+        for raw in [
+            "You've reached your destination",
+            "You haven't reached your weekly quota limit.",
+            "You've reached your destination, so nothing more counts toward the quota limit.",
+            "Your organization's prepaid balance is insufficient. Contact your administrator to add funds.",
+        ] {
+            assert!(
+                Failure::parse(Provider::Antigravity, raw).is_none(),
+                "{raw}"
+            );
+        }
+        // The words are Antigravity's alone.
+        assert!(
+            Failure::parse(
+                Provider::Claude,
+                "You have exhausted your quota on this model."
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn a_countdown_is_read_only_where_all_of_it_is_plain() {
+        for (reset, left) in [
+            ("in 3d 3h 59m", Some(273_540)),
+            ("in 1h27m12s", Some(5_232)),
+            ("in 3 hours", None),
+            ("in 3min", None),
+            ("in 3m 2h", None),
+            ("in ", None),
+        ] {
+            assert!(counts_down(reset), "{reset}");
+            assert_eq!(countdown(reset), left.map(Duration::from_secs), "{reset}");
+        }
+        assert!(!counts_down("Nov 8, 8am (America/Vancouver)"));
+        // A moment stays true, so it stays in what a listing says.
+        assert_eq!(
+            standing_summary(
+                Provider::Claude,
+                "You've hit your weekly limit · resets 8am (UTC)"
+            ),
+            "Claude weekly limit reached · resets 8am (UTC)"
+        );
+    }
+
     /// Generic guidance names the remaining choices. Available reset actions
     /// depend on the account and are added by the interface.
     #[test]
@@ -1969,6 +2669,15 @@ mod tests {
         ] {
             assert_eq!(named_limit(summary), name, "{summary}");
             assert_eq!(name.is_some_and(model_limit), model, "{summary}");
+        }
+        // Also while the summary still says when the limit resets.
+        for (summary, account_wide) in [
+            ("Claude weekly limit reached · resets 3pm", true),
+            ("Codex usage limit reached · resets 3pm", true),
+            ("Claude Opus limit reached · resets 3pm", false),
+            ("Claude isn't signed in", false),
+        ] {
+            assert_eq!(account_wide_limit(summary), account_wide, "{summary}");
         }
     }
 

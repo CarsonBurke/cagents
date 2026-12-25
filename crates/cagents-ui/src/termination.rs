@@ -9,7 +9,7 @@ use tokio::signal::unix::{Signal, SignalKind, signal};
 
 // The window close, language server reap and chat handoffs are bounded. Leave
 // time for the session writer and renderer teardown before forcing termination.
-const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(15);
+pub(crate) const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Clone)]
 pub struct TerminationRequests(async_channel::Receiver<()>);

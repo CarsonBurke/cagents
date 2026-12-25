@@ -581,22 +581,27 @@ fn validate_date(value: &str) -> Result<(), AppError> {
     }
     Ok(())
 }
+const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
+
 fn body(path: &PathBuf) -> Result<String, AppError> {
-    let mut reader: Box<dyn Read> = if super::standard_input(path) {
-        Box::new(std::io::stdin())
+    if super::standard_input(path) {
+        read_body(std::io::stdin().lock())
     } else {
-        Box::new(std::fs::File::open(path).map_err(|e| AppError::new("linear_body", e))?)
-    };
-    let mut text = String::new();
+        let file = std::fs::File::open(path).map_err(|e| AppError::new("linear_body", e))?;
+        read_body(file)
+    }
+}
+
+fn read_body(reader: impl Read) -> Result<String, AppError> {
+    let mut bytes = Vec::new();
     reader
-        .by_ref()
-        .take(2 * 1024 * 1024 + 1)
-        .read_to_string(&mut text)
+        .take(MAX_BODY_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
         .map_err(|e| AppError::new("linear_body", e))?;
-    if text.len() > 2 * 1024 * 1024 {
+    if bytes.len() > MAX_BODY_BYTES {
         return Err(error("Body exceeds 2 MiB"));
     }
-    Ok(text)
+    String::from_utf8(bytes).map_err(|e| AppError::new("linear_body", e))
 }
 fn update(client: &Client, id: &str, input: Value) -> Result<Value, AppError> {
     let query = format!(
@@ -1483,6 +1488,38 @@ mod tests {
         assert_eq!(target.id.as_deref(), Some("ENG-1"));
         assert!(labels.is_empty());
     }
+    #[test]
+    fn body_limit_rejects_oversized_multibyte_utf8_as_size_error() {
+        for (prefix_len, suffix) in [
+            (MAX_BODY_BYTES - 1, "😀"),
+            (MAX_BODY_BYTES - 2, "😀"),
+            (MAX_BODY_BYTES - 1, "€"),
+            (MAX_BODY_BYTES, "😀"),
+        ] {
+            let mut input = vec![b'a'; prefix_len];
+            input.extend_from_slice(suffix.as_bytes());
+            assert!(input.len() > MAX_BODY_BYTES);
+            let err = read_body(input.as_slice()).unwrap_err();
+            assert_eq!(err.kind, "linear_input");
+            assert_eq!(err.message, "Body exceeds 2 MiB");
+        }
+    }
+
+    #[test]
+    fn body_accepts_exact_limit_and_rejects_invalid_utf8_within_limit() {
+        let mut exact = vec![b'a'; MAX_BODY_BYTES - 4];
+        exact.extend_from_slice("😀".as_bytes());
+        assert_eq!(exact.len(), MAX_BODY_BYTES);
+        let text = read_body(exact.as_slice()).unwrap();
+        assert_eq!(text.len(), MAX_BODY_BYTES);
+        assert!(text.ends_with('😀'));
+
+        let invalid = [b'o', b'k', 0xff, 0xfe];
+        let err = read_body(invalid.as_slice()).unwrap_err();
+        assert_eq!(err.kind, "linear_body");
+        assert!(err.message.contains("utf-8"), "{}", err.message);
+    }
+
     #[test]
     fn command_tree_is_consistent() {
         use clap::CommandFactory;

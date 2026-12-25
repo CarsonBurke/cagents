@@ -389,7 +389,7 @@ impl Cagents {
             state.visible.len(),
             |index| {
                 let row = &state.rows[state.visible[index]];
-                self.resume_row(index, row, index == selected, now, search.as_ref())
+                self.resume_row(index, row, selected == Some(index), now, search.as_ref())
             },
         );
         let rows = crate::ui_controls::listbox::listbox(rows, listbox_id(), "Conversations");
@@ -802,7 +802,11 @@ impl Cagents {
         .into()
     }
 
-    fn resume_preview_heading<'a>(&'a self, row: &'a Row, now: i64) -> Element<'a, Message> {
+    pub(super) fn resume_preview_heading<'a>(
+        &'a self,
+        row: &'a Row,
+        now: i64,
+    ) -> Element<'a, Message> {
         let muted = cosmic::theme::Text::Custom(design::muted_text);
         // A chat never started is listed by what the preview shows in full
         // just below.
@@ -826,7 +830,7 @@ impl Cagents {
                 .into(),
             // The path, where two checkouts of a project are told apart, by
             // its end.
-            FadeText::caption(row.directory.display().to_string())
+            FadeText::caption(display_path(&row.directory))
                 .edge(FadeEdge::Start)
                 .width(Length::Fill)
                 .class(muted)
@@ -1008,10 +1012,15 @@ impl Cagents {
             // nothing to choose or resume, and without places to look Tab
             // has nowhere to go.
             let listed = !state.visible.is_empty();
-            let copies = state.selected_row().is_some_and(Row::copies_unsent_words);
+            let chosen = state.selected_row();
+            let copies = chosen.is_some_and(Row::copies_unsent_words);
             let hints: [(&[&str], &str, bool); 5] = [
                 (&["Up", "Down"], "choose", listed),
-                (&["Enter"], if copies { "copy" } else { "resume" }, listed),
+                (
+                    &["Enter"],
+                    if copies { "copy" } else { "resume" },
+                    chosen.is_some(),
+                ),
                 (&["Delete"], "discard message", self.delete_discards()),
                 (&["Tab"], "where to look", state.scope.is_some()),
                 (&["Escape"], "close", true),

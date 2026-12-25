@@ -40,6 +40,10 @@ use std::time::Instant;
 /// text around it so the two read as one size, and this does the same.
 pub const SCALE: f32 = 1.2;
 
+/// The smallest scale a display formula shrinks to before scrolling
+/// horizontally instead of becoming too small to read.
+pub const DISPLAY_MIN_SCALE: f32 = 0.75;
+
 /// Sources longer than this are shown as written rather than typeset.
 const MAX_SOURCE: usize = 4096;
 /// Drawing commands one formula may produce.
@@ -128,6 +132,32 @@ impl Formula {
         self.width * SCALE
     }
 
+    /// How much the formula scales down to fit inside `room` pixels when the
+    /// surrounding text is `text_size` pixels tall.
+    ///
+    /// Inline formulas scale as far as needed to stay in their line; display
+    /// formulas clamp at [`DISPLAY_MIN_SCALE`] and scroll horizontally when
+    /// they are still wider than `room`.
+    pub fn fit_scale(&self, room: f32, text_size: f32) -> f32 {
+        let natural = self.advance() * text_size;
+        if natural > room && room > 0.0 && room.is_finite() {
+            let fit = room / natural;
+            if self.display {
+                fit.max(DISPLAY_MIN_SCALE)
+            } else {
+                fit
+            }
+        } else {
+            1.0
+        }
+    }
+
+    /// The width the formula occupies in pixels inside `room`, matching
+    /// [`Self::fit_scale`].
+    pub fn fitted_width(&self, room: f32, text_size: f32) -> f32 {
+        self.advance() * text_size * self.fit_scale(room, text_size)
+    }
+
     /// The line height, relative to the text's size, that a line holding
     /// this formula needs so that the formula stays inside it, given the
     /// paragraph's own relative line height.
@@ -138,10 +168,17 @@ impl Formula {
     /// a little taller than it needs to be. Display math is given half an em
     /// of room above and below as well.
     pub fn line_height(&self, line: f32) -> f32 {
+        self.line_height_scaled(line, 1.0)
+    }
+
+    /// [`Self::line_height`] when the formula is drawn at `scale` (from
+    /// [`Self::fit_scale`]).
+    pub fn line_height_scaled(&self, line: f32, scale: f32) -> f32 {
         const ASCENT: f32 = 0.85;
         const DESCENT: f32 = 0.2;
-        let over = (self.height * SCALE - ASCENT)
-            .max(self.depth * SCALE - DESCENT)
+        let scaled = SCALE * scale;
+        let over = (self.height * scaled - ASCENT)
+            .max(self.depth * scaled - DESCENT)
             .max(0.0);
         let margin = if self.display { 1.0 } else { 0.0 };
         line.max(ASCENT + DESCENT + 2.0 * over + margin)
@@ -436,11 +473,7 @@ pub fn draw(
     clip: Rectangle,
 ) {
     let natural = text_size * SCALE;
-    let fit = if formula.width * natural > room && room > 0.0 {
-        room / (formula.width * natural)
-    } else {
-        1.0
-    };
+    let fit = formula.fit_scale(room, text_size);
     let em = natural * fit;
     // Nothing is rasterized for a formula out of sight.
     let reach = em * 0.5;
@@ -1171,5 +1204,48 @@ mod tests {
                 ..
             }
         )));
+    }
+
+    #[test]
+    fn display_math_clamps_scale_floor_while_inline_math_scales_to_fit() {
+        let wide = r"\sum_{i=1}^{n} a_i x^i + \sum_{j=1}^{m} b_j y^j + \sum_{k=1}^{p} c_k z^k = \int_0^\infty f(t)\,dt";
+        let display = typeset(wide, true).expect("display typesets");
+        let inline = typeset(wide, false).expect("inline typesets");
+        let text_size = 14.0;
+        let natural = display.advance() * text_size;
+
+        // Regime 1: plenty of room -> unscaled.
+        assert_eq!(display.fit_scale(natural + 40.0, text_size), 1.0);
+        assert!((display.fitted_width(natural + 40.0, text_size) - natural).abs() < 0.01);
+
+        // Regime 2: mild overflow (between DISPLAY_MIN_SCALE and 1.0) -> scales to fit room.
+        let mild_room = natural * 0.85;
+        assert!((display.fit_scale(mild_room, text_size) - 0.85).abs() < 1e-4);
+        assert!((display.fitted_width(mild_room, text_size) - mild_room).abs() < 0.1);
+
+        // Regime 3: severe overflow -> display clamps at DISPLAY_MIN_SCALE so it scrolls;
+        // inline continues to scale down to fit its line.
+        let narrow_room = natural * 0.4;
+        assert_eq!(display.fit_scale(narrow_room, text_size), DISPLAY_MIN_SCALE);
+        assert!(
+            display.fitted_width(narrow_room, text_size) > narrow_room,
+            "clamped display formula should overflow narrow_room so it scrolls horizontally"
+        );
+        assert!(
+            (inline.fit_scale(narrow_room, text_size)
+                - (narrow_room / (inline.advance() * text_size)))
+                .abs()
+                < 1e-4
+        );
+
+        // Non-finite room (e.g. inside an unbounded horizontal scrollable) stays unscaled.
+        assert_eq!(display.fit_scale(f32::INFINITY, text_size), 1.0);
+
+        // Scaled line height matches unscaled at 1.0 and never exceeds unscaled below 1.0.
+        assert_eq!(
+            display.line_height_scaled(1.3, 1.0),
+            display.line_height(1.3)
+        );
+        assert!(display.line_height_scaled(1.3, DISPLAY_MIN_SCALE) <= display.line_height(1.3));
     }
 }

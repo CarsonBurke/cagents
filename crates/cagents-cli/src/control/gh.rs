@@ -105,7 +105,10 @@ fn repository_key(repository: &str, hostname: &str) -> Result<GitHubRepoKey, Str
 /// When running the command again reads GitHub again, `due` being in Unix
 /// seconds.
 fn next_read(due: u64) -> String {
-    let now = sessions::now_ms();
+    next_read_at(due, sessions::now_ms())
+}
+
+fn next_read_at(due: u64, now: u64) -> String {
     let due = due.saturating_mul(1000);
     if due < now.saturating_add(1000) {
         "\nRun this again to ask GitHub again".into()
@@ -114,7 +117,7 @@ fn next_read(due: u64) -> String {
         let shown = if due - now < 60_000 {
             due
         } else {
-            due + 59_999
+            due.saturating_add(59_999)
         };
         format!(
             "\nThis can ask GitHub again {}",
@@ -822,6 +825,77 @@ mod tests {
             human(&report),
             "github.com/Owner/Repo #7: status unavailable (snapshot 5s old)\n\
              GitHub is away\\u{1b}[2J"
+        );
+    }
+
+    #[test]
+    fn pr_status_retry_formats_human_readable_wait_without_raw_epoch() {
+        let now_secs = 1_800_000_000_u64;
+        let now_ms = now_secs * 1000;
+        assert_eq!(
+            next_read_at(500, now_ms),
+            "\nRun this again to ask GitHub again"
+        );
+        assert_eq!(
+            next_read_at(now_secs, now_ms),
+            "\nRun this again to ask GitHub again"
+        );
+        assert_eq!(
+            next_read_at(now_secs + 30, now_ms),
+            "\nThis can ask GitHub again in 30 sec"
+        );
+        assert_eq!(
+            next_read_at(now_secs + 60, now_ms),
+            "\nThis can ask GitHub again in 1 min"
+        );
+        assert_eq!(
+            next_read_at(now_secs + 61, now_ms),
+            "\nThis can ask GitHub again in 2 min"
+        );
+        assert_eq!(
+            next_read_at(now_secs + 120, now_ms),
+            "\nThis can ask GitHub again in 2 min"
+        );
+        assert_eq!(
+            next_read_at(now_secs + 7_200, now_ms),
+            "\nThis can ask GitHub again in 2 hr"
+        );
+        assert!(next_read_at(u64::MAX, now_ms).starts_with("\nThis can ask GitHub again in "));
+
+        let key =
+            PullRequestKey::new(repository_key("Owner/Repo", "github.com").unwrap(), 7).unwrap();
+        let due = (sessions::now_ms() / 1000).saturating_add(120);
+        let mut report = pr_status::Report {
+            target: key,
+            fetched_at: None,
+            age_seconds: None,
+            stale: true,
+            source: "network",
+            snapshot: None,
+            error: Some("GitHub is away".into()),
+            retry_at: Some(due),
+            outcome: "failed",
+            limitations: Vec::new(),
+        };
+        let text = human(&report);
+        assert!(
+            text.starts_with(
+                "github.com/Owner/Repo #7: status unavailable (no saved snapshot)\n\
+                 GitHub is away\nThis can ask GitHub again in "
+            ),
+            "{text}"
+        );
+        assert!(!text.contains("Unix timestamp"), "{text}");
+        assert!(!text.contains(&due.to_string()), "{text}");
+        // JSON keeps the numeric Unix timestamp unchanged.
+        assert_eq!(serde_json::to_value(&report).unwrap()["retry_at"], due);
+
+        report.retry_at = Some(500);
+        assert_eq!(
+            human(&report),
+            "github.com/Owner/Repo #7: status unavailable (no saved snapshot)\n\
+             GitHub is away\n\
+             Run this again to ask GitHub again"
         );
     }
 }

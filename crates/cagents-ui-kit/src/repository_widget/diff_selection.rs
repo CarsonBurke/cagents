@@ -800,25 +800,43 @@ impl RepositoryRuntime {
         })
     }
 
-    /// The selected lines as a review comment names them, all on one side: the
-    /// new one, unless only removed lines are selected.
+    /// The selected lines as a review comment names them, all on one side:
+    /// whichever side carries more of the selection, preferring the new side on
+    /// a tie.
     fn commented_lines(&self) -> Option<(crate::github::ReviewDiffSide, u32, u32)> {
         use crate::github::ReviewDiffSide;
         let (model, selection) = (self.diff_model()?, self.selection()?);
         let span = |line: fn((Option<u32>, Option<u32>)) -> Option<u32>| {
-            let mut lines = selection
-                .rows()
-                .filter_map(|row| line(diff_row_lines(model, self.diff_mode, row)));
-            let first = lines.next()?;
-            Some((first, lines.next_back().unwrap_or(first)))
+            let mut count = 0usize;
+            let mut first = None;
+            let mut last = None;
+            for row in selection.rows() {
+                if let Some(number) = line(diff_row_lines(model, self.diff_mode, row)) {
+                    count += 1;
+                    first.get_or_insert(number);
+                    last = Some(number);
+                }
+            }
+            Some((count, first?, last?))
         };
-        let new = (selection.side != OLD).then(|| span(|(_, new)| new));
-        if let Some((first, last)) = new.flatten() {
-            return Some((ReviewDiffSide::Right, first, last));
+        let old = (selection.side != NEW)
+            .then(|| span(|(old, _)| old))
+            .flatten();
+        let new = (selection.side != OLD)
+            .then(|| span(|(_, new)| new))
+            .flatten();
+        match (old, new) {
+            (Some((old_count, old_first, old_last)), Some((new_count, new_first, new_last))) => {
+                if old_count > new_count {
+                    Some((ReviewDiffSide::Left, old_first, old_last))
+                } else {
+                    Some((ReviewDiffSide::Right, new_first, new_last))
+                }
+            }
+            (Some((_, first, last)), None) => Some((ReviewDiffSide::Left, first, last)),
+            (None, Some((_, first, last))) => Some((ReviewDiffSide::Right, first, last)),
+            (None, None) => None,
         }
-        let old = (selection.side != NEW).then(|| span(|(old, _)| old));
-        old.flatten()
-            .map(|(first, last)| (ReviewDiffSide::Left, first, last))
     }
 
     /// The comparison's menu, for the lines selected as it opens. `review` is

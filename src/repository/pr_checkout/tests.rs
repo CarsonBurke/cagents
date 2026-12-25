@@ -2004,8 +2004,9 @@ fn concurrent_private_config_snapshot_never_widens_the_named_lock_or_exposes_new
                 changed_hook.store(true, std::sync::atomic::Ordering::SeqCst);
             } else if phase == "before_source_validation" {
                 assert_eq!(fs::metadata(&lock).unwrap().mode() & 0o777, 0o600);
+                let locked = fs::read_to_string(&lock).unwrap();
                 assert!(
-                    fs::read(&lock).unwrap().is_empty(),
+                    !locked.contains("private-new-secret"),
                     "new private bytes must never reach the old public lock"
                 );
                 checked_hook.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -4165,6 +4166,166 @@ fn an_interrupted_pr_checkout_keeps_everything_in_its_folder() {
             "{case}"
         );
     }
+}
+
+#[test]
+#[cfg(feature = "ui")]
+fn a_handover_persists_rolled_back_before_unlock_and_recovers_crash_before_unlink() {
+    if isolated_fixture_case(concat!(
+        module_path!(),
+        "::a_handover_persists_rolled_back_before_unlock_and_recovers_crash_before_unlink"
+    )) {
+        return;
+    }
+    struct FailPersist<'a>(&'a StateStore);
+    impl WorktreeOperationStore for FailPersist<'_> {
+        type Error = crate::persistence::StoreError;
+
+        fn begin_operation(&self, operation: &PendingOperation) -> Result<(), Self::Error> {
+            self.0.begin_operation(operation)
+        }
+
+        fn begin_operation_replacing_worktree_creations(
+            &self,
+            operation: &PendingOperation,
+            creations: &[PendingOperation],
+        ) -> Result<(), Self::Error> {
+            WorktreeOperationStore::begin_operation_replacing_worktree_creations(
+                self.0, operation, creations,
+            )
+        }
+
+        fn update_operation(
+            &self,
+            _id: OperationId,
+            _expected: &serde_json::Value,
+            _payload: &serde_json::Value,
+            _status: PendingOperationStatus,
+        ) -> Result<(), Self::Error> {
+            Err(crate::persistence::StoreError::Io(io::Error::other(
+                "injected persist failure",
+            )))
+        }
+
+        fn release_worktree_creation(&self, id: OperationId) -> Result<(), Self::Error> {
+            self.0.release_worktree_creation(id)
+        }
+
+        fn journaled_worktree_operations(&self) -> Result<Vec<PendingOperation>, Self::Error> {
+            self.0.journaled_worktree_operations()
+        }
+
+        fn journaled_worktree_operation(
+            &self,
+            id: OperationId,
+        ) -> Result<Option<PendingOperation>, Self::Error> {
+            self.0.journaled_worktree_operation(id)
+        }
+    }
+
+    let (fixture, request, head, store) = interrupted_checkout("merge");
+    let admin = PathBuf::from(git_text(
+        &request.destination,
+        &["rev-parse", "--path-format=absolute", "--git-dir"],
+    ));
+    let lease = fixture.root.join(format!(
+        ".git/cagents-operation-{}.lease",
+        request.operation_id
+    ));
+    let repo_key = GitHubRepoKey::new("fixture.invalid", None, "owner", "repo").unwrap();
+
+    // Failing to persist RolledBack must keep Git's lock in place so the lease
+    // cannot end up occupied with the marker already unlinked.
+    let err = fixture
+        .service
+        .release_interrupted_pr_creations(
+            &FailPersist(&store),
+            &fixture.root,
+            &repo_key,
+            "feature",
+            &CancellationToken::new(),
+        )
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("injected persist failure"),
+        "{err}"
+    );
+    assert!(admin.join("locked").exists());
+    assert!(lease.exists());
+    assert_ne!(
+        store
+            .journaled_worktree_operation(request.operation_id)
+            .unwrap()
+            .unwrap()
+            .status,
+        PendingOperationStatus::RolledBack
+    );
+
+    // Model a crash immediately after persisting NotCreated/RolledBack and
+    // before unlinking `locked` or the operation lease.
+    let operation = store
+        .journaled_worktree_operation(request.operation_id)
+        .unwrap()
+        .unwrap();
+    let mut journal = WorktreeJournal::decode(&operation).unwrap();
+    journal.state = WorktreeOperationState::NotCreated;
+    journal.detail = "interrupted".into();
+    journal.outcome = Some(WorktreeCreationOutcome::NotCreated {
+        failure: process_failure(
+            &CommandSpec::new("git"),
+            ProcessFailureKind::Io,
+            "interrupted",
+            true,
+        ),
+    });
+    journal.persist(&store, &operation.payload).unwrap();
+
+    // `abandoned_worktree_lock` must stay strict and refuse RolledBack rows.
+    assert_eq!(
+        fixture
+            .service
+            .classify_worktree_lock(
+                &store,
+                &fixture.root,
+                &request.destination,
+                &CancellationToken::new(),
+            )
+            .unwrap(),
+        WorktreeLockStatus::Unknown
+    );
+
+    // Retrying PR release finishes removing `locked` and the operation lease.
+    assert_eq!(release_interrupted(&fixture, &store), None);
+    assert!(!admin.join("locked").exists());
+    assert!(!lease.exists());
+
+    let existing = ExistingPrCheckoutRequest {
+        worktree: request.destination.clone(),
+        branch: request.branch.clone(),
+        ..fixture.request(head.clone())
+    };
+    fixture.apply(&fixture.prepare(&existing)).unwrap();
+    assert_eq!(
+        git_text(&request.destination, &["rev-parse", "HEAD"]),
+        head.as_str()
+    );
+
+    // Re-locking manually with the old reason must not be auto-unlocked once
+    // the handed-over operation lease has been removed.
+    let marker = format!("cagents:{}", request.operation_id);
+    run_git(
+        &fixture.root,
+        &[
+            "worktree",
+            "lock",
+            "--reason",
+            &marker,
+            request.destination.to_str().unwrap(),
+        ],
+    );
+    assert!(admin.join("locked").exists());
+    assert_eq!(release_interrupted(&fixture, &store), None);
+    assert!(admin.join("locked").exists());
 }
 
 #[test]

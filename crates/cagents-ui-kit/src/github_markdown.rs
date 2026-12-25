@@ -11,6 +11,8 @@ mod links;
 mod read;
 mod view;
 
+pub(crate) use read::without_comments;
+
 use crate::{
     code_fence::Fences, github::GitHubRepoKey, settings::SyntaxTheme, table_layout::Measure,
 };
@@ -482,6 +484,20 @@ ship it
         let mut article = Article::new(SyntaxTheme::default(), open);
         article.show_now(LONG, None);
         article
+    }
+
+    /// #7088, on a pull request's page, which fits its tables itself.
+    #[test]
+    fn a_description_is_copied_as_it_reads() {
+        let mut article = article(true);
+        article.show_now(
+            "Two parts:\n\n- [x] Read\n- [ ] Write\n\n| Part | State |\n|---|---|\n| Read | done |",
+            None,
+        );
+        assert_eq!(
+            crate::text_selection::copied_whole(article.view(900.0)),
+            "Two parts:\n\n- [x] Read\n- [ ] Write\n\nPart\tState\nRead\tdone"
+        );
     }
 
     fn open_sections(article: &Article) -> Vec<&str> {

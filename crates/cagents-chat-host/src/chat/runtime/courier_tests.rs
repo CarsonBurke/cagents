@@ -270,6 +270,10 @@ impl Adapter for GatedAdapter {
         self.steerable && !self.steer_pending
     }
 
+    fn takes_courier_steers(&self) -> bool {
+        self.steerable
+    }
+
     fn courier_steer(&mut self, command: Command) -> Result<Step, String> {
         let Some(_) = self.defers_steer else {
             return self.command(command);
@@ -784,6 +788,7 @@ fn a_courier_prompt_the_actor_has_yet_to_reach_is_answered_later_as_unwritten() 
             "courier delivery".into(),
             CourierEntry::Prompt,
             None,
+            Vec::new(),
             std::time::Duration::from_millis(50),
         )
         .unwrap();
@@ -1166,22 +1171,29 @@ fn a_steer_the_provider_refuses_is_the_couriers_to_retry_not_the_conversations_e
 }
 
 #[test]
-fn courier_steers_no_turn_that_answers_a_correlated_run() {
+fn courier_steers_a_turn_that_answers_a_correlated_run() {
     let mut fixture = RequestRaceFixture::new();
     fixture.set_state("busy");
-    fixture.set_state("steerable");
-    assert_eq!(fixture.handle.courier_entry(), Some(CourierEntry::Steer));
+    // The run starts with no way in, as before its provider confirms it.
     fixture.set_state("correlated");
-    // Only the actor knows of the run, so the courier is refused there.
-    refused(
-        fixture
-            .handle
-            .try_courier_prompt("into the run".into(), CourierEntry::Steer),
-    );
-    // Nor is the courier woken to try again: the turn is not steerable.
+    assert!(!fixture.handle.takes_courier_steers());
+    let announced = fixture.prompt_available_count();
+    fixture.set_state("steerable");
+    assert_eq!(fixture.prompt_available_count(), announced + 1);
+    assert!(fixture.handle.takes_courier_steers());
+    assert_eq!(fixture.handle.courier_entry(), Some(CourierEntry::Steer));
+    fixture
+        .handle
+        .try_courier_prompt("into the run".into(), CourierEntry::Steer)
+        .unwrap();
+    fixture.wait_for_provider_writes(1);
+    assert_eq!(fixture.steered_texts(), ["into the run"]);
+    assert!(fixture.prompt_texts().is_empty());
+    // A question the run waits on goes first. The conversation still says
+    // its turns take messages, so one waits for the answer and not the end.
+    fixture.set_state("waiting");
     assert_eq!(fixture.handle.courier_entry(), None);
-    assert!(fixture.steered_texts().is_empty());
-    assert_eq!(fixture.provider_write_count(), 0);
+    assert!(fixture.handle.takes_courier_steers());
     fixture.close();
 }
 
@@ -1266,6 +1278,7 @@ fn a_held_steer_is_refused_to_the_courier_when_cagents_closes_the_conversation_f
                 "into the turn".into(),
                 CourierEntry::Steer,
                 None,
+                Vec::new(),
                 Duration::from_millis(200),
             )
             .unwrap();
@@ -1309,6 +1322,7 @@ fn closing_a_conversation_that_holds_a_steer_for_its_next_turn_ends_promptly() {
                 "into the turn".into(),
                 CourierEntry::Steer,
                 None,
+                Vec::new(),
                 Duration::from_millis(200),
             )
             .unwrap();
@@ -1350,4 +1364,90 @@ fn a_steer_the_provider_starts_as_it_closes_is_taken_once() {
         .try_courier_prompt("into the turn".into(), CourierEntry::Steer)
         .unwrap();
     assert_eq!(fixture.steered_texts(), ["into the turn"]);
+}
+
+#[test]
+fn local_handle_deduplicates_named_courier_prompts_and_rolls_back_on_refusal() {
+    let mut fixture = RequestRaceFixture::new();
+    // A local handle has no surviving remote `Once` actor across restarts.
+    assert_eq!(fixture.handle.surviving_once_actor(), None);
+
+    let answer = fixture
+        .handle
+        .begin_courier_prompt(
+            "first named".into(),
+            CourierEntry::Prompt,
+            None,
+            vec!["message:1".into()],
+            TIMEOUT,
+        )
+        .unwrap();
+    assert_eq!(answer.within(TIMEOUT), Some(Ok(())));
+    assert_eq!(fixture.prompt_texts(), ["first named"]);
+    assert_eq!(
+        fixture
+            .handle
+            .already_taken(&["message:1".into(), "message:2".into()])
+            .unwrap(),
+        vec!["message:1".to_owned()]
+    );
+
+    // A duplicate named prompt is refused with `ALREADY_TAKEN` without reaching
+    // the provider a second time.
+    let duplicate = fixture.handle.begin_courier_prompt(
+        "duplicate named".into(),
+        CourierEntry::Prompt,
+        None,
+        vec!["message:1".into()],
+        TIMEOUT,
+    );
+    assert!(
+        matches!(&duplicate, Err(Rejection::Refused(reason)) if reason == ALREADY_TAKEN),
+        "{duplicate:?}"
+    );
+    assert_eq!(fixture.prompt_texts(), ["first named"]);
+
+    // An explicit refusal rolls back its reserved name so a later retry succeeds.
+    fixture.set_state("busy");
+    fixture.set_state("steer-refused");
+    let refused_answer = fixture
+        .handle
+        .begin_courier_prompt(
+            "refused steer".into(),
+            CourierEntry::Steer,
+            None,
+            vec!["message:3".into()],
+            TIMEOUT,
+        )
+        .unwrap();
+    assert!(matches!(
+        refused_answer.within(TIMEOUT),
+        Some(Err(Rejection::Refused(_)))
+    ));
+    assert!(
+        fixture
+            .handle
+            .already_taken(&["message:3".into()])
+            .unwrap()
+            .is_empty()
+    );
+
+    fixture.set_state("steerable");
+    let retried = fixture
+        .handle
+        .begin_courier_prompt(
+            "retried steer".into(),
+            CourierEntry::Steer,
+            None,
+            vec!["message:3".into()],
+            TIMEOUT,
+        )
+        .unwrap();
+    assert_eq!(retried.within(TIMEOUT), Some(Ok(())));
+    assert_eq!(fixture.steered_texts(), ["retried steer"]);
+    assert_eq!(
+        fixture.handle.already_taken(&["message:3".into()]).unwrap(),
+        vec!["message:3".to_owned()]
+    );
+    fixture.close();
 }

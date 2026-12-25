@@ -341,17 +341,29 @@ fn settled(text: &str, limit: usize) -> String {
 
 /// What a provider says beside questions it asks in its fields, which tells
 /// nothing more than that it waits.
-pub const QUESTION_WAITING: [&str; 3] = [
+pub const QUESTION_WAITING: [&str; 4] = [
     CLAUDE_QUESTION_WAITING,
+    CLAUDE_SINGLE_QUESTION_WAITING,
     CODEX_QUESTION_WAITING,
     CODEX_OPTIONAL_QUESTION,
 ];
-/// Claude's message beside the questions it asks.
+/// Claude's message beside several questions it asks.
 pub const CLAUDE_QUESTION_WAITING: &str = "Claude is waiting for your answers.";
+/// Claude's message beside one question it asks.
+pub const CLAUDE_SINGLE_QUESTION_WAITING: &str = "Claude is waiting for your answer.";
 /// Codex's message beside a question it waits on.
 pub const CODEX_QUESTION_WAITING: &str = "Codex is waiting for your answer.";
 /// Codex's message beside a question it goes on working through.
 pub const CODEX_OPTIONAL_QUESTION: &str = "Optional question; Codex can continue while you answer.";
+
+/// Whether `description` is Claude's waiting message beside one or several
+/// questions.
+pub fn is_claude_question_waiting(description: &str) -> bool {
+    matches!(
+        description,
+        CLAUDE_QUESTION_WAITING | CLAUDE_SINGLE_QUESTION_WAITING
+    )
+}
 
 /// The first question, and how many more the request asks. A question read
 /// from its field's label or description is whole when the other only
@@ -404,7 +416,7 @@ fn question(request: &Request) -> Read {
         let [label, description] = [field.label.trim(), field.description.trim()];
         // Claude uses the full question as its field ID. Older requests
         // put that text in the label and the header in the description.
-        let claude_prompt = request.description == CLAUDE_QUESTION_WAITING
+        let claude_prompt = is_claude_question_waiting(&request.description)
             && field.description == field.id
             && !description.is_empty();
         let question = if claude_prompt || (description.ends_with('?') && !label.ends_with('?')) {

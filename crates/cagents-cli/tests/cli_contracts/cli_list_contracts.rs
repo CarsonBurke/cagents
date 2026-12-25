@@ -11,7 +11,7 @@ use cagents::{
         ClientEnvelope, ClientRequest, PROTOCOL_VERSION, ServerEnvelope, ServerMessage,
         ServerResponse, read_frame, write_frame,
     },
-    workspace_model::{ModelChannel, ModelProject, WorkspaceModel},
+    workspace_model::{ModelChannel, ModelProject, WorkspaceModel, metadata},
 };
 use std::{
     fs, io,
@@ -33,6 +33,7 @@ enum Listing {
     Agents,
     Channels,
     Automations,
+    AutomationProposals,
     History,
     Terminals,
     TerminalShow,
@@ -124,6 +125,7 @@ impl Listing {
             Self::Agents => &["agent", "list"],
             Self::Channels => &["channel", "list"],
             Self::Automations => &["automation", "list"],
+            Self::AutomationProposals => &["automation", "proposals"],
             Self::History => &["automation", "history"],
             Self::Terminals => &["terminal", "list"],
             Self::TerminalShow => &["terminal", "show", "00000000-0000-4000-8000-000000000001"],
@@ -495,6 +497,42 @@ impl Listing {
                 ServerResponse::Automation(automations::Response::Listed(entries))
             }
             (
+                Self::AutomationProposals,
+                ClientRequest::ReadWorkspaceMetadata {
+                    query: metadata::Query::Projects,
+                },
+            ) => ServerResponse::WorkspaceMetadata(metadata::Reply::Projects {
+                identity: Uuid::nil(),
+                projects: populated
+                    .then(|| ModelProject {
+                        repository: "/fixture/.git".into(),
+                        name: "Fixture project".into(),
+                        kind: Default::default(),
+                        ordinal: 1,
+                    })
+                    .into_iter()
+                    .collect(),
+            }),
+            (
+                Self::AutomationProposals,
+                ClientRequest::Automation {
+                    operation:
+                        automations::Request::PendingProposals {
+                            repository,
+                            after: None,
+                            ..
+                        },
+                    ..
+                },
+            ) => ServerResponse::Automation(automations::Response::Proposals(vec![
+                automations::ProposalSummary {
+                    id: Uuid::from_u128(4),
+                    revision: 1,
+                    repository,
+                    name: "Fixture request".into(),
+                },
+            ])),
+            (
                 Self::History,
                 ClientRequest::Automation {
                     operation: automations::Request::History { .. },
@@ -687,14 +725,14 @@ fn output_with(listing: Listing, populated: bool, json: bool, extra: &[&str]) ->
             };
             loop {
                 assert_eq!(request.proof.as_ref(), Some(&proof));
-                // A read that only chooses what a Work listing covers
+                // A read that only chooses what a Work or request listing covers
                 // precedes it on the same connection, a populated agent
                 // listing follows with those that name its projects and say
                 // what its agents left going, and a
                 // populated session listing with the model, to mark a chat no
                 // pane shows. A field selection does not need that metadata.
                 let preliminary = match listing {
-                    Listing::Work => {
+                    Listing::Work | Listing::AutomationProposals => {
                         matches!(request.request, ClientRequest::ReadWorkspaceMetadata { .. })
                     }
                     Listing::Agents => {
@@ -916,6 +954,7 @@ impl PrivateHome {
             .env("XDG_CONFIG_HOME", root.join("config"))
             .env("XDG_DATA_HOME", root.join("data"))
             .env("XDG_CACHE_HOME", root.join("cache"))
+            .env_remove("COLUMNS")
             .timeout(Duration::from_secs(10))
             .output_limits(64 * 1024, 64 * 1024);
         if json {
@@ -954,6 +993,7 @@ fn accept(listener: &UnixListener, deadline: Instant) -> UnixStream {
 enum AcceptedWait {
     CodedError,
     Disconnect,
+    DisconnectThenFinish,
     WrongStatus,
     Running,
     QueuedInterrupt,
@@ -1198,6 +1238,16 @@ fn accepted_wait_output(
                         run_reads += 1;
                         match behavior {
                             AcceptedWait::Disconnect => break,
+                            AcceptedWait::DisconnectThenFinish if run_reads == 1 => break,
+                            AcceptedWait::DisconnectThenFinish => {
+                                let mut run = accepted.run.clone();
+                                run.state = State::Succeeded;
+                                run.finished_ms = Some(789);
+                                Reply::Status {
+                                    agent: accepted.agent.clone(),
+                                    run,
+                                }
+                            }
                             AcceptedWait::CodedError => {
                                 respond(
                                     &mut stream,
@@ -1305,15 +1355,29 @@ fn accepted_wait_errors_retain_original_receipts_without_resubmission() {
     }
 }
 
-/// The daemon may only be on its way back, and the work goes on without it.
+/// Losing the connection through the wait deadline reports a connection
+/// failure with the original acceptance receipt rather than a false exit-3
+/// timeout. Regaining the connection before the deadline reads the real
+/// finished state and succeeds.
 #[test]
-fn an_accepted_wait_that_loses_its_daemon_ends_at_its_own_timeout() {
+fn an_accepted_wait_that_loses_its_daemon_reports_connection_loss_or_recovers() {
     for spawn in [false, true] {
         let (output, acceptance) =
             accepted_wait_output(spawn, None, true, AcceptedWait::Disconnect);
-        assert_eq!(output.exit_code, Some(3));
+        assert_eq!(output.exit_code, Some(1));
+        assert!(output.stdout.is_empty());
+        let error: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
+        assert_eq!(error["ok"], false);
+        assert_eq!(error["error"]["kind"], "connection");
+        assert_eq!(error["error"]["details"]["acceptance"], acceptance);
+
+        let (output, acceptance) =
+            accepted_wait_output(spawn, None, true, AcceptedWait::DisconnectThenFinish);
+        assert_eq!(output.exit_code, Some(0));
+        assert!(output.stderr.is_empty());
         let response: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-        assert_eq!(response["data"]["timed_out"], true);
+        assert_eq!(response["data"]["timed_out"], false);
+        assert_eq!(response["data"]["run"]["state"], "Succeeded");
         assert_eq!(response["data"]["run"]["id"], acceptance["run"]["id"]);
         assert_eq!(
             response["data"]["idempotency_key"],
@@ -1409,13 +1473,19 @@ fn standalone_lists_show_headers_or_explicit_empty_states_without_debug_values()
             Listing::Channels,
             "CHANNEL",
             "No channels",
-            "Fixture channel",
+            "/fixture    Fixture channel",
         ),
         (
             Listing::Automations,
             "AUTOMATION",
             "No automations",
             "Fixture schedule",
+        ),
+        (
+            Listing::AutomationProposals,
+            "PROPOSAL",
+            "No requests to schedule work",
+            "Fixture request  /fixture\nhint: `cagents --device local automation proposals ",
         ),
         (
             Listing::History,

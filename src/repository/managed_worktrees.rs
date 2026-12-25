@@ -224,7 +224,7 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         let info = fs_safety::create_directories_beneath(&common, Path::new("info"), 0o777)
             .map_err(|error| ValidationError::Io(error.to_string()))?;
         let deadline = Instant::now() + EXCLUDE_LOCK_GRACE;
-        let mut lock = loop {
+        let lock = loop {
             match GitFileLock::acquire_beneath(&info, OsStr::new("exclude")) {
                 Ok(lock) => break lock,
                 Err(_) if Instant::now() < deadline && !cancellation.is_cancelled() => {
@@ -282,22 +282,14 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         }
         bytes.extend_from_slice(&pattern);
         bytes.push(b'\n');
-        lock.file
+        let mut new = lock.replacement().map_err(ValidationError::Io)?;
+        new.file
             .write_all(&bytes)
-            .and_then(|_| lock.file.sync_all())
             .map_err(|error| ValidationError::Io(error.to_string()))?;
-        lock.version = GitFileLock::version(
-            &lock
-                .file
-                .metadata()
-                .map_err(|error| ValidationError::Io(error.to_string()))?,
-        );
-        lock.check().map_err(ValidationError::Io)?;
-        fs_safety::rename_within(&lock.parent, &lock.name, OsStr::new("exclude"))
-            .map_err(|error| ValidationError::Io(error.to_string()))?;
-        lock.active = false;
+        new.publish().map_err(ValidationError::Io)?;
         fs_safety::sync_directory(&lock.parent)
             .map_err(|error| ValidationError::Io(error.to_string()))?;
+        drop(lock);
         let effective = self.run(&check, cancellation)?;
         if !effective.success {
             if effective.exit_code != Some(1) {

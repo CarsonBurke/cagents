@@ -942,8 +942,8 @@ fn waiting_child_quota_detail_without_items_is_projected_and_does_not_hide_other
 #[test]
 fn held_child_diagnostic_controls_do_not_retarget_a_replacement_incident() {
     use iced::advanced::clipboard;
-    use iced::futures::StreamExt;
     use iced::runtime::user_interface::{Cache, UserInterface};
+    let _context = text_copy::isolated_context();
 
     fn control_bounds(tree: &iced_accessibility::A11yTree, name: &str) -> iced::Rectangle {
         let matches: Vec<_> = a11y_nodes(tree)
@@ -1212,27 +1212,12 @@ fn held_child_diagnostic_controls_do_not_retarget_a_replacement_incident() {
             });
             if copy {
                 let task = app.handle_chat_ui(action);
-                let contents = tokio::runtime::Builder::new_current_thread()
-                    .enable_time()
-                    .build()
-                    .unwrap()
-                    .block_on(async {
-                        let mut effects = iced::runtime::task::into_stream(task)
-                            .expect("current-incident Copy emits the actual clipboard effect");
-                        tokio::time::timeout(Duration::from_secs(1), async {
-                            while let Some(effect) = effects.next().await {
-                                if let iced::runtime::Action::Clipboard(
-                                    iced::runtime::clipboard::Action::Write { contents, .. },
-                                ) = effect
-                                {
-                                    return contents;
-                                }
-                            }
-                            panic!("diagnostic Copy must publish complete current originals");
-                        })
-                        .await
-                        .expect("bounded clipboard effect")
-                    });
+                let contents =
+                    crate::app::chat_ui::tests::answer_text_write(&mut app, task, Ok(()));
+                assert!(matches!(
+                    chat_runtime(&app, target.card).details_copy_state(&current_key),
+                    text_copy::CopyState::Copied
+                ));
                 assert_eq!(
                     contents,
                     if change_details {
@@ -2353,6 +2338,7 @@ fn busy_report_ready_and_collapse_release_actual_worker_canonical_and_palette() 
 fn diagnostic_preview_widget_and_catalog_share_bounded_text_but_copy_keeps_full_original() {
     use iced::advanced::widget::Operation;
     use iced::futures::StreamExt;
+    let _context = text_copy::isolated_context();
     let raw = format!(
         "{}\n{}\nFULL_ORIGINAL_END",
         quota("1:30pm", "bounded-selection"),
@@ -2431,10 +2417,7 @@ fn diagnostic_preview_widget_and_catalog_share_bounded_text_but_copy_keeps_full_
                 iced::runtime::task::into_stream(task).expect("actual CopyFailure action");
             tokio::time::timeout(Duration::from_secs(1), async {
                 while let Some(effect) = effects.next().await {
-                    if let iced::runtime::Action::Clipboard(
-                        iced::runtime::clipboard::Action::Write { contents, .. },
-                    ) = effect
-                    {
+                    if let Some(contents) = crate::app::chat_ui::tests::clipboard_text(effect) {
                         return contents;
                     }
                 }

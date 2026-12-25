@@ -785,7 +785,11 @@ where
         operation.container(Some(&self.id), layout.bounds());
         let state = tree.state.downcast_mut::<State>();
 
-        operation.focusable(Some(&self.id), layout.bounds(), state);
+        if self.on_input.is_some() || self.manage_value {
+            operation.focusable(Some(&self.id), layout.bounds(), state);
+        } else {
+            operation.focusable(Some(&self.id), layout.bounds(), &mut PassedOver(state));
+        }
         operation.text_input(Some(&self.id), layout.bounds(), state);
     }
 
@@ -3183,6 +3187,32 @@ impl operation::Focusable for State {
         if let Some(focus) = self.is_focused.as_mut() {
             focus.needs_update = true;
         }
+    }
+}
+
+/// The focus of a disabled [`TextInput`]: keyboard traversal passes it over,
+/// while operations still find it and focus aimed at it by id reaches it.
+struct PassedOver<'a>(&'a mut State);
+
+impl operation::Focusable for PassedOver<'_> {
+    #[inline]
+    fn is_focused(&self) -> bool {
+        operation::Focusable::is_focused(self.0)
+    }
+
+    #[inline]
+    fn focus(&mut self) {
+        operation::Focusable::focus(self.0);
+    }
+
+    #[inline]
+    fn unfocus(&mut self) {
+        operation::Focusable::unfocus(self.0);
+    }
+
+    #[inline]
+    fn is_focus_stop(&self) -> bool {
+        false
     }
 }
 

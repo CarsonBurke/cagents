@@ -223,8 +223,9 @@ impl WorktreePanel {
         }
     }
 
-    pub(super) fn description(self) -> &'static str {
+    pub(super) fn description(self, folder: bool) -> &'static str {
         match self {
+            Self::Files if folder => "Files in this folder",
             Self::Files => "Files in this worktree",
             Self::Changes => "Uncommitted changes in this worktree",
             Self::PullRequests => "Pull requests for this repository",
@@ -280,7 +281,7 @@ impl PanelView {
             WorktreePanel::Files => Self::Files,
             WorktreePanel::PullRequests => Self::PullRequests,
             WorktreePanel::Changes => Self::Git(match navigation {
-                PanelNavigation::GitViews => state.changes_tab,
+                PanelNavigation::GitViews => state.worktree_view.changes_tab,
                 PanelNavigation::None | PanelNavigation::Panels => ChangesTab::Changes,
             }),
         }
@@ -388,13 +389,13 @@ fn unbound_placeholder<'a>(
             design::heading(match (loading, folder) {
                 (true, true) => "Loading folder",
                 (true, false) => "Loading worktree",
-                (false, _) => "No worktree selected",
+                (false, _) => "No project selected",
             })
             .into(),
             design::caption(match (loading, folder) {
                 (true, true) => "Reading its files.",
                 (true, false) => "Reading files, working-tree changes, and branch history.",
-                (false, _) => "Choose a worktree in Projects, or open a repository.",
+                (false, _) => "Choose a folder or worktree in Projects, or open a folder.",
             })
             .wrapping(cosmic::iced::widget::text::Wrapping::Word)
             .width(Length::Fill)
@@ -459,6 +460,20 @@ pub(super) fn source_control_header_parts<'a>(
         view,
         dense,
         PanelScope::Standalone,
+    )
+}
+
+/// Glyph and label for the files-list filter toggle. Uses [`Icon::Filter`]
+/// so it stays distinct from the full-text search tab's [`Icon::Search`] on
+/// the same toolbar row.
+pub(super) const fn files_filter_toggle_look(open: bool) -> (Icon, &'static str) {
+    (
+        Icon::Filter,
+        if open {
+            "Hide file filter"
+        } else {
+            "Filter files"
+        },
     )
 }
 
@@ -534,26 +549,20 @@ fn source_control_header_parts_scoped<'a>(
         });
     match view {
         PanelView::Files => {
+            let (icon, label) = files_filter_toggle_look(state.worktree_view.files_filter_open);
             controls.push(
-                scale(crate::ui_controls::icon_button(
-                    Icon::Search,
-                    if state.files_filter_open {
-                        "Hide file filter"
-                    } else {
-                        "Filter files"
-                    },
-                ))
-                .selected(state.files_filter_open)
-                .on_press_maybe(gated(
-                    SidebarAction::ToggleFilesFilter { key: key.clone() },
-                    modal_open,
-                ))
-                .id(scope.id(
-                    &chrome.files_filter_id,
-                    "panel.files.filter",
-                    key.worktree_id,
-                ))
-                .into(),
+                scale(crate::ui_controls::icon_button(icon, label))
+                    .selected(state.worktree_view.files_filter_open)
+                    .on_press_maybe(gated(
+                        SidebarAction::ToggleFilesFilter { key: key.clone() },
+                        modal_open,
+                    ))
+                    .id(scope.id(
+                        &chrome.files_filter_id,
+                        "panel.files.filter",
+                        key.worktree_id,
+                    ))
+                    .into(),
             );
         }
         // File browsing is always a tree, so only a list of changed files
@@ -1021,33 +1030,34 @@ fn panel_parts<'a>(
         || (state.asks_how_to_pull(key) && source.can_ask_how_to_pull())
         || state.discard_undo(key).is_some()
         || (source.busy() && source.mutation_wait != MutationWait::Brief)
-        || matches!(source.data_state, SidebarDataState::Error(_));
+        || source.failure().is_some();
+    if let Some(message) = source.failure() {
+        let what = if source.folder { "folder" } else { "worktree" };
+        let stale = matches!(source.data_state, SidebarDataState::Ready);
+        notices = notices
+            .push(
+                design::caption(if stale {
+                    format!("Couldn’t refresh this {what}, so it may have changed. {message}")
+                } else {
+                    format!("Couldn’t read this {what}. {message}")
+                })
+                .wrapping(cosmic::iced::widget::text::Wrapping::Word),
+            )
+            .push(
+                crate::ui_controls::button::secondary("Try again")
+                    .id(scope.id(&chrome.retry_id, "panel.retry", key.worktree_id))
+                    .on_press_maybe(gated(
+                        SidebarAction::RefreshWorktree { key: key.clone() },
+                        modal_open,
+                    )),
+            );
+    }
     let content = match (&source.data_state, view) {
         // A read usually finishes within a frame or two, and a caption that
         // says "loading" for that long is a flash of text where the files
         // are about to be. The panel stays blank under its header; the
         // header's own busy spinner is what says a read is running.
-        (SidebarDataState::Loading, _) => PanelContent::None,
-        (SidebarDataState::Error(message), _) => {
-            notices = notices
-                .push(
-                    design::caption(if source.folder {
-                        format!("Couldn’t read this folder. {message}")
-                    } else {
-                        format!("Couldn’t read this worktree. {message}")
-                    })
-                    .wrapping(cosmic::iced::widget::text::Wrapping::Word),
-                )
-                .push(
-                    crate::ui_controls::button::secondary("Try again")
-                        .id(scope.id(&chrome.retry_id, "panel.retry", key.worktree_id))
-                        .on_press_maybe(gated(
-                            SidebarAction::RefreshWorktree { key: key.clone() },
-                            modal_open,
-                        )),
-                );
-            PanelContent::None
-        }
+        (SidebarDataState::Loading | SidebarDataState::Error(_), _) => PanelContent::None,
         // Rows that won't be shown aren't built.
         (SidebarDataState::Ready, PanelView::PullRequests) => PanelContent::None,
         (SidebarDataState::Ready, _) if !rows => PanelContent::None,
@@ -1562,7 +1572,7 @@ fn panel_navigation<'a>(
                 .into_iter()
                 .map(|panel| crate::ui_controls::ViewTab {
                     label: Cow::Borrowed(panel.label(narrow)),
-                    description: Cow::Borrowed(panel.description()),
+                    description: Cow::Borrowed(panel.description(source.folder)),
                     count: match panel {
                         WorktreePanel::Changes => {
                             source.change_count_label.as_deref().map(|count| {
@@ -1800,15 +1810,15 @@ fn files_section_parts<'a>(
             key: filter_key.clone(),
             query,
         });
-        if !state.files_query().is_empty() {
-            filter = filter.trailing_icon(crate::ui_controls::field::clear(
-                SidebarAction::FilesQueryChanged {
-                    key: key.clone(),
-                    query: String::new(),
-                },
-            ));
-        }
     }
+    let filter = crate::ui_controls::field::clearable(
+        filter,
+        state.files_query(),
+        (!modal_open).then(|| SidebarAction::FilesQueryChanged {
+            key: key.clone(),
+            query: String::new(),
+        }),
+    );
     let folded = fold(state.files_query().trim());
     // File browsing is always a tree: the flat list exists only for
     // diff/change review. A text filter still flattens to matching files.
@@ -1820,11 +1830,11 @@ fn files_section_parts<'a>(
             {
                 let (visible, hidden) = file_row_page(
                     &source.files,
-                    &state.expanded_directories,
+                    &state.worktree_view.expanded_directories,
                     &folded,
                     true,
                     false,
-                    state.files_page,
+                    state.worktree_view.files_page,
                 );
                 let hidden = hidden.saturating_sub(visible.len());
                 (visible, hidden, None)
@@ -1847,11 +1857,11 @@ fn files_section_parts<'a>(
             _ => {
                 let (visible, hidden) = file_row_page(
                     &source.files,
-                    &state.expanded_directories,
+                    &state.worktree_view.expanded_directories,
                     &folded,
                     flat,
                     false,
-                    state.files_page,
+                    state.worktree_view.files_page,
                 );
                 let notice = if source.folder && source.reloading && flat {
                     // These rows belong to the previous read. The header already
@@ -1881,6 +1891,7 @@ fn files_section_parts<'a>(
         0
     } else {
         state
+            .worktree_view
             .files_page
             .min(hidden.saturating_sub(1) / MAX_VISIBLE_FILE_ROWS)
     };
@@ -1898,7 +1909,7 @@ fn files_section_parts<'a>(
                 path: row.path.clone(),
             }
         };
-        let expanded = state.expanded_directories.contains(&row.path);
+        let expanded = state.worktree_view.expanded_directories.contains(&row.path);
         let file_icon = if row.directory {
             crate::file_icon::folder(expanded)
         } else {
@@ -1906,7 +1917,7 @@ fn files_section_parts<'a>(
         }
         .opacity(if row.ignored { 0.5 } else { 1.0 });
         let selected = matches!(
-            state.panel_selection.as_ref(),
+            state.worktree_view.panel_selection.as_ref(),
             Some(PanelSelection { path, basis: None }) if !row.directory && *path == row.path
         );
         let row_button = panel_row(
@@ -1938,6 +1949,7 @@ fn files_section_parts<'a>(
             Some(action),
             selected,
             modal_open,
+            None,
         );
         let row_button = if row.directory {
             crate::interaction::expanded(row_button, expanded)
@@ -1983,7 +1995,7 @@ fn files_section_parts<'a>(
         })),
     ]);
     FilesParts {
-        filter: state.files_filter_open.then(|| filter.into()),
+        filter: state.worktree_view.files_filter_open.then_some(filter),
         notice: notice.map(|notice| {
             design::caption(notice)
                 .wrapping(cosmic::iced::widget::text::Wrapping::Word)
@@ -2222,7 +2234,7 @@ fn file_pager<'a>(
         return None;
     }
     let last = total.saturating_sub(1) / MAX_VISIBLE_FILE_ROWS;
-    let page = state.files_page.min(last);
+    let page = state.worktree_view.files_page.min(last);
     let action = |page| {
         gated(
             SidebarAction::FilesPage {
@@ -2438,6 +2450,7 @@ fn change_pager<'a>(
     }
     let last = total.saturating_sub(1) / MAX_VISIBLE_CHANGE_ROWS;
     let page = state
+        .worktree_view
         .change_pages
         .get(&scope)
         .copied()
@@ -2515,13 +2528,10 @@ fn operation_banner<'a>(
         .as_deref()
         .filter(|subject| *subject != "detached HEAD");
     let mut title = match (operation.kind, subject) {
-        (OperationKind::Merge, _) => "Merge in progress".to_owned(),
         (OperationKind::Rebase, Some(subject)) => format!("Rebasing {subject}"),
-        (OperationKind::Rebase, None) => "Rebase in progress".to_owned(),
         (OperationKind::CherryPick, Some(subject)) => format!("Cherry-picking “{subject}”"),
-        (OperationKind::CherryPick, None) => "Cherry-pick in progress".to_owned(),
         (OperationKind::Revert, Some(subject)) => format!("Reverting “{subject}”"),
-        (OperationKind::Revert, None) => "Revert in progress".to_owned(),
+        (kind, _) => kind.in_progress().to_owned(),
     };
     if let Some((step, steps)) = operation.progress {
         title.push_str(&format!(" · step {step} of {steps}"));
@@ -2907,12 +2917,17 @@ fn branch_changes_section<'a>(
     column = column.push(design::caption(&*branch.base_label));
     let flat = state.change_list_mode() == FileListMode::Flat;
     let scope = ChangeTreeScope::Branch;
-    let collapsed = state.collapsed_change_directories.get(&scope);
+    let collapsed = state.worktree_view.collapsed_change_directories.get(&scope);
     let (tree, total) = change_row_page(
         &branch.tree,
         collapsed,
         flat,
-        state.change_pages.get(&scope).copied().unwrap_or(0),
+        state
+            .worktree_view
+            .change_pages
+            .get(&scope)
+            .copied()
+            .unwrap_or(0),
     );
     let mut rows = Vec::with_capacity(tree.len());
     for file in tree {
@@ -2942,6 +2957,7 @@ fn branch_changes_section<'a>(
                         },
                         !folded,
                         modal_open,
+                        file.innermost.display(),
                     ),
                     review_row_mark(
                         &source.key,
@@ -2995,13 +3011,14 @@ fn branch_changes_section<'a>(
                 head: branch.head.clone(),
                 merge_base: branch.merge_base.clone(),
             }),
-            matches!(&state.panel_selection,
+            matches!(&state.worktree_view.panel_selection,
                 Some(PanelSelection {
                     path, basis: Some(DiffBasis::MergeBaseToHead { base_ref, head, merge_base })
                 }) if path == &row.entry.path && base_ref == &branch.base_ref
                     && head == &branch.head && merge_base == &branch.merge_base
             ),
             modal_open,
+            Some(Cow::Borrowed(&*row.label)),
         );
         rows.push(crate::sticky_tree::Row {
             depth: file.depth,
@@ -3035,12 +3052,17 @@ fn change_group_view<'a>(
 ) -> Element<'a, SidebarAction> {
     let flat = state.change_list_mode() == FileListMode::Flat;
     let scope = ChangeTreeScope::Area(group.area);
-    let collapsed = state.collapsed_change_directories.get(&scope);
+    let collapsed = state.worktree_view.collapsed_change_directories.get(&scope);
     let (tree, total) = change_row_page(
         &group.tree,
         collapsed,
         flat,
-        state.change_pages.get(&scope).copied().unwrap_or(0),
+        state
+            .worktree_view
+            .change_pages
+            .get(&scope)
+            .copied()
+            .unwrap_or(0),
     );
     // The disclosure header above this view already carries the group's name,
     // its count, and its commands; the body is only the rows.
@@ -3072,6 +3094,7 @@ fn change_group_view<'a>(
                         },
                         !folded,
                         modal_open,
+                        file.innermost.display(),
                     ),
                     change_row_mark(
                         &source.key,
@@ -3218,6 +3241,7 @@ fn change_row_view<'a>(
         }),
         selected,
         modal_open,
+        Some(Cow::Borrowed(&*chrome.label)),
     );
     let identity = if modal_open {
         identity
@@ -5038,7 +5062,7 @@ fn commit_changes_section<'a>(
                     0,
                     widget::row::with_children(vec![
                         crate::file_icon::icon(entry.path.as_path()).into(),
-                        crate::ui_controls::file_label(label)
+                        crate::ui_controls::file_label(label.clone())
                             .width(Length::Fill)
                             .into(),
                         semantic_caption(change_kind_label(entry.kind), tone),
@@ -5055,8 +5079,9 @@ fn commit_changes_section<'a>(
                         oid: commit.oid.clone(),
                         path: entry.path.clone(),
                     }),
-                    matches!(&state.panel_selection, Some(PanelSelection { path, basis: Some(DiffBasis::CommitToParent { oid, .. }) }) if oid == &commit.oid && path == &entry.path),
+                    matches!(&state.worktree_view.panel_selection, Some(PanelSelection { path, basis: Some(DiffBasis::CommitToParent { oid, .. }) }) if oid == &commit.oid && path == &entry.path),
                     modal_open,
+                    Some(Cow::Owned(label)),
                 );
                 column = column.push(RowInteraction::listed(
                     button,
@@ -5256,6 +5281,7 @@ fn panel_row<'a>(
     action: Option<SidebarAction>,
     selected: bool,
     modal_open: bool,
+    tooltip: Option<Cow<'a, str>>,
 ) -> Element<'a, SidebarAction> {
     styled_panel_row(
         name,
@@ -5265,6 +5291,7 @@ fn panel_row<'a>(
         sidebar_button_style(selected),
         selected,
         modal_open,
+        tooltip,
     )
 }
 
@@ -5277,6 +5304,7 @@ fn panel_folder_row<'a>(
     action: SidebarAction,
     open: bool,
     modal_open: bool,
+    tooltip: impl Into<Cow<'a, str>>,
 ) -> Element<'a, SidebarAction> {
     let row = styled_panel_row(
         name,
@@ -5286,6 +5314,7 @@ fn panel_folder_row<'a>(
         pinning_row_style(false),
         false,
         modal_open,
+        Some(tooltip.into()),
     );
     crate::interaction::expanded(row, open)
 }
@@ -5299,28 +5328,35 @@ fn styled_panel_row<'a>(
     style: theme::Button,
     selected: bool,
     modal_open: bool,
+    tooltip: Option<Cow<'a, str>>,
 ) -> Element<'a, SidebarAction> {
     let indent = u16::try_from(depth).unwrap_or(u16::MAX).saturating_mul(12);
-    crate::interaction::keyboard_list_row(
-        button::custom(
-            widget::row::with_children(vec![
-                cosmic::iced::widget::Space::new()
-                    .width(Length::Fixed(f32::from(indent)))
-                    .into(),
-                content.into(),
-            ])
-            .align_y(Alignment::Center)
-            .height(Length::Fill),
-        )
-        .class(style)
-        .name(name)
-        .selected(selected)
-        .current(selected)
-        .padding([0.0, space::XS])
-        .height(Length::Fixed(PANEL_ROW_HEIGHT))
-        .width(Length::Fill)
-        .on_press_maybe(action.and_then(|action| gated(action, modal_open))),
+    let row: Element<'a, SidebarAction> = button::custom(
+        widget::row::with_children(vec![
+            cosmic::iced::widget::Space::new()
+                .width(Length::Fixed(f32::from(indent)))
+                .into(),
+            content.into(),
+        ])
+        .align_y(Alignment::Center)
+        .height(Length::Fill),
     )
+    .class(style)
+    .name(name)
+    .selected(selected)
+    .current(selected)
+    .padding([0.0, space::XS])
+    .height(Length::Fixed(PANEL_ROW_HEIGHT))
+    .width(Length::Fill)
+    .on_press_maybe(action.and_then(|action| gated(action, modal_open)))
+    .into();
+    // Each row's accessible name already states the path, so the tooltip's
+    // spoken description stays empty instead of reading it twice.
+    let row = match tooltip {
+        Some(tip) => crate::interaction::tooltip_described(row, tip, ""),
+        None => row,
+    };
+    crate::interaction::keyboard_list_row(row)
 }
 
 /// Names the first few of `paths` and counts the rest.
@@ -5723,7 +5759,7 @@ fn all_visible_file_rows<'a>(
             skip_below = None;
         }
         visible.push(row);
-        if row.directory && !state.expanded_directories.contains(&row.path) {
+        if row.directory && !state.worktree_view.expanded_directories.contains(&row.path) {
             skip_below = Some(row.depth);
         }
     }

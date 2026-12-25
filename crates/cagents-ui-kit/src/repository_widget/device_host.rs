@@ -51,6 +51,12 @@ pub trait DeviceFiles: Send + Sync + fmt::Debug {
     fn watch(&self) -> Option<FileWatch> {
         None
     }
+
+    /// The device's name, which tells its files from another's at the same
+    /// path.
+    fn name(&self) -> Option<String> {
+        None
+    }
 }
 
 /// The device this window was opened for.
@@ -68,6 +74,10 @@ impl DeviceFiles for SelectedDevice {
 
     fn watch(&self) -> Option<FileWatch> {
         Some(FileWatch::on_device())
+    }
+
+    fn name(&self) -> Option<String> {
+        crate::device::selected().map(|device| device.name.clone())
     }
 }
 
@@ -102,7 +112,9 @@ impl DeviceFiles for UnreachableDevice {
 
 /// The device's name, for a message.
 fn device_name() -> String {
-    crate::device::selected().map_or_else(|| "The device".to_owned(), |device| device.name.clone())
+    SelectedDevice
+        .name()
+        .unwrap_or_else(|| "The device".to_owned())
 }
 
 /// `error`, unless it says the device's cagents predates the pane's
@@ -433,9 +445,8 @@ pub(super) fn resolve_basis(
                 }),
             }
         }
-        CommittedChoice::LastCommit => {
-            history(session, worktree, HistoryRevision::Head, None).map(|page| last_commit(&page))
-        }
+        CommittedChoice::LastCommit => history(session, worktree, HistoryRevision::Head, None)
+            .map(|page| last_commit(page.first())),
     }
 }
 
@@ -456,6 +467,23 @@ pub(super) fn history(
         }),
     )
     .and_then(RepositoryReply::into_history)
+}
+
+/// [`super::in_history`], asked of the device's Git. `None` as well when the
+/// device's cagents is from before the question.
+pub(super) fn in_history(
+    session: &mut dyn DeviceSession,
+    worktree: &Path,
+    oid: &Oid,
+) -> Result<Option<bool>, String> {
+    let request = RepositoryRequest::InHistory {
+        worktree: worktree.to_owned(),
+        commit: oid.clone(),
+    };
+    match session.repository(request) {
+        Err(error) if predates_request(&error) => Ok(None),
+        reply => reply?.into_in_history(),
+    }
 }
 
 /// [`super::has_commit`], asked of the device's Git.

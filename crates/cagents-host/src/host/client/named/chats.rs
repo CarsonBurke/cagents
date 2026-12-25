@@ -75,23 +75,45 @@ pub(super) fn limit_waits(
     client_id: ClientId,
     frame: &NamedEnvelope,
     proof: &HostSessionProof,
+    entered: Instant,
 ) -> Result<(NamedEnvelope, Vec<ServerMessage>), ProtocolError> {
     let request = payload::<LimitWaits>(frame)?;
-    let gate = control_gate(host);
-    let _shared = gate.shared();
-    // Read as the window's notifications are, and decided as the person
-    // acknowledging one.
-    admit_shared_request(
-        host,
-        client_id,
-        &match request.change {
-            None => ClientRequest::ReadNotifications,
-            Some(_) => ClientRequest::AcknowledgeNotification {
-                id: uuid::Uuid::nil(),
-            },
-        },
-    )?;
-    let waits = crate::host::agent_execution::continuation::plan(host, &request)?;
+    let mut waited = false;
+    let waits = loop {
+        {
+            let gate = control_gate(host);
+            let _shared = gate.shared();
+            // Read as the window's notifications are, and decided as the person
+            // acknowledging one.
+            admit_shared_request(
+                host,
+                client_id,
+                &match request.change {
+                    None => ClientRequest::ReadNotifications,
+                    Some(_) => ClientRequest::AcknowledgeNotification {
+                        id: uuid::Uuid::nil(),
+                    },
+                },
+            )?;
+            match crate::host::agent_execution::continuation::plan(host, &request) {
+                Ok(waits) => break waits,
+                // Stopping a single chat is admitted before services start so a
+                // cut-off run can stop at once; a usage-limit wait still needs
+                // the courier, so release control and wait for startup to open.
+                Err(error)
+                    if !waited
+                        && error.code == ProtocolErrorCode::TerminalUnavailable
+                        && error.message == crate::terminal_ipc::DAEMON_TAKING_OVER => {}
+                Err(error) => return Err(error),
+            }
+        }
+        waited = true;
+        host.lifecycle().taking_up().wait_for_until(
+            host,
+            Needs::Everything,
+            entered + crate::host::taking_up::FOR_ALL,
+        )?;
+    };
     reply::<LimitWaits>(frame, proof, waits, Vec::new())
 }
 
@@ -212,12 +234,14 @@ pub(super) fn sent(
         client_id,
         &ClientRequest::AcknowledgeNotification { id: question.key },
     )?;
-    let became = host
-        .services()
-        .chat_deliveries()
-        .map_or(crate::chat::sent::Became::Unknown, |deliveries| {
-            deliveries.became(question.key, question.service == *proof)
-        });
+    let became = host.services().chat_deliveries().map_or(
+        crate::chat::sent::Became::Unknown,
+        |deliveries| {
+            // One who names no turn may ask about an earlier run of this
+            // service, which could have taken the message.
+            deliveries.became(question.key, question.service == host.run())
+        },
+    );
     reply::<ChatSent>(frame, proof, ChatSentReply(became), Vec::new())
 }
 
@@ -244,6 +268,30 @@ pub(super) fn find(
     }
     let found = crate::host::chat::find(host, client_id, &request)?;
     reply::<ChatFind>(frame, proof, ChatFindReply(found), Vec::new())
+}
+
+/// Read as the window that readers of the chat share is.
+pub(super) fn own_window(
+    host: &SharedHost,
+    client_id: ClientId,
+    frame: &NamedEnvelope,
+    proof: &HostSessionProof,
+) -> Result<(NamedEnvelope, Vec<ServerMessage>), ProtocolError> {
+    let ChatOwnWindow(ask) = payload::<ChatOwnWindow>(frame)?;
+    {
+        let gate = control_gate(host);
+        let _shared = gate.shared();
+        admit_shared_request(
+            host,
+            client_id,
+            &ClientRequest::ChatRead {
+                chat_id: ask.chat,
+                after_generation: ask.after,
+            },
+        )?;
+    }
+    let window = crate::host::chat::own_window(host, client_id, &ask)?;
+    reply::<ChatOwnWindow>(frame, proof, window, Vec::new())
 }
 
 pub(super) fn stop(

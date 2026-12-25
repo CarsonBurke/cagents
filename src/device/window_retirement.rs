@@ -216,13 +216,23 @@ fn archive_entry(
 }
 
 const WINDOW_DB_FILE: &str = "sessions.sqlite3";
+/// What the window carries to its next process; see `Carried` in
+/// `cagents-window-store`.
+const CARRIED_DB_FILE: &str = "carried.sqlite3";
 const KNOWN_WINDOW_DB_FILES: &[&str] = &[
     WINDOW_DB_FILE,
     "sessions.sqlite3-wal",
     "sessions.sqlite3-shm",
     "sessions.sqlite3-journal",
     OPENING_MARK_FILE,
+    CARRIED_DB_FILE,
+    "carried.sqlite3-wal",
+    "carried.sqlite3-shm",
+    "carried.sqlite3-journal",
 ];
+/// Files that values in [`CARRIED_DB_FILE`] name; see `CarriedFiles` in
+/// `cagents-window-store`.
+const CARRIED_FILES_DIRECTORY: &str = "carried";
 /// What a window that ended as it opened leaves. It holds nothing.
 const OPENING_MARK_FILE: &str = "sessions.sqlite3.opening";
 
@@ -308,17 +318,19 @@ pub(crate) fn reap_stale_device_windows(
         // A window starts with the chat drafts and reviews of the one it was
         // opened from, so those can't keep it for good.
         let drafts = !is_older_than(directory.used, now, UNSENT_DRAFT_RETENTION);
-        if directory.saved && may_hold_unsent_text(&path.join(WINDOW_DB_FILE), drafts) {
+        if directory.saved && may_hold_unsent_text(&path, drafts) {
             continue;
         }
-        let mut removed_all = true;
+        let mut removed_all = remove_carried_files(&path).is_ok();
         // Reading it can have left files beside it that weren't listed.
         for name in KNOWN_WINDOW_DB_FILES {
+            if !removed_all {
+                break;
+            }
             if let Err(error) = fs::remove_file(path.join(name))
                 && error.kind() != io::ErrorKind::NotFound
             {
                 removed_all = false;
-                break;
             }
         }
         if removed_all && fs::remove_dir(&path).is_ok() {
@@ -328,46 +340,94 @@ pub(crate) fn reap_stale_device_windows(
     Ok(reaped)
 }
 
+fn remove_carried_files(window: &Path) -> io::Result<()> {
+    let directory = window.join(CARRIED_FILES_DIRECTORY);
+    let files = match fs::read_dir(&directory) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        files => files?,
+    };
+    for file in files {
+        fs::remove_file(file?.path())?;
+    }
+    fs::remove_dir(directory)
+}
+
+/// Whether `name` is that of a carried file, or of one half written.
+fn is_carried_file(name: &str) -> bool {
+    let name = (name.strip_prefix('.'))
+        .and_then(|name| name.strip_suffix(".cagents-new"))
+        .unwrap_or(name);
+    name.len() == 64 && name.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
 /// How long a closed window is kept for what was typed in its chats and
 /// reviews, the same as a closed chat's draft is.
 const UNSENT_DRAFT_RETENTION: Duration =
     Duration::from_millis(crate::model::KeptChatDraft::RETENTION_MS.unsigned_abs());
 
-/// A private window directory with nothing in it but a window's database.
+/// A private window directory with nothing in it but a window's databases and
+/// the files that go with them.
 struct WindowDirectory {
-    /// Whether it holds any of the database's files.
+    /// Whether it holds any of those.
     saved: bool,
     /// When its window last wrote to it. Reading a database leaves its `-shm`
-    /// file new, so that one's time says nothing.
+    /// file new, and an empty log where it had none, so theirs say nothing.
     used: Option<SystemTime>,
 }
 
 impl WindowDirectory {
     fn read(path: &Path, uid: libc::uid_t) -> Option<Self> {
-        let metadata = fs::symlink_metadata(path).ok()?;
-        if !metadata.is_dir() || metadata.uid() != uid || metadata.mode() & 0o077 != 0 {
-            return None;
-        }
         let mut directory = Self {
             saved: false,
-            used: metadata.modified().ok(),
+            used: Self::used(path, uid)?,
         };
         for child in fs::read_dir(path).ok()? {
             let child = child.ok()?;
             let metadata = fs::symlink_metadata(child.path()).ok()?;
             let name = child.file_name();
+            let name = name.to_str()?;
+            if name == CARRIED_FILES_DIRECTORY {
+                directory.read_carried_files(&child.path(), uid)?;
+                continue;
+            }
             if !metadata.is_file()
                 || metadata.uid() != uid
-                || !KNOWN_WINDOW_DB_FILES.contains(&name.to_str()?)
+                || !KNOWN_WINDOW_DB_FILES.contains(&name)
             {
                 return None;
             }
             directory.saved |= name != OPENING_MARK_FILE;
-            if name != "sessions.sqlite3-shm" {
+            let left_by_a_reader =
+                name.ends_with("-shm") || (name.ends_with("-wal") && metadata.len() == 0);
+            if !left_by_a_reader {
                 directory.used = directory.used.max(metadata.modified().ok());
             }
         }
         Some(directory)
+    }
+
+    /// When the private directory at `path` last changed.
+    fn used(path: &Path, uid: libc::uid_t) -> Option<Option<SystemTime>> {
+        let metadata = fs::symlink_metadata(path).ok()?;
+        let private = metadata.is_dir() && metadata.uid() == uid && metadata.mode() & 0o077 == 0;
+        private.then(|| metadata.modified().ok())
+    }
+
+    fn read_carried_files(&mut self, path: &Path, uid: libc::uid_t) -> Option<()> {
+        self.used = self.used.max(Self::used(path, uid)?);
+        for file in fs::read_dir(path).ok()? {
+            let file = file.ok()?;
+            let metadata = fs::symlink_metadata(file.path()).ok()?;
+            if !metadata.is_file()
+                || metadata.uid() != uid
+                || !is_carried_file(file.file_name().to_str()?)
+            {
+                return None;
+            }
+            self.saved = true;
+            self.used = self.used.max(metadata.modified().ok());
+        }
+        Some(())
     }
 
     /// Only single-use fresh device slots (`device-w*`) go with what they
@@ -405,11 +465,25 @@ fn hold_closed_window(runtime: &Path, slot: &str) -> io::Result<[crate::instance
     }
 }
 
-/// Whether the window database at `path` holds something typed and not sent,
-/// in its chats and reviews too with `drafts`, or can't be read to tell. One
-/// that is no database holds nothing.
+/// Whether what the window in `directory` saved or carries holds something
+/// typed and not sent, in its chats and reviews too with `drafts`, or can't be
+/// read to tell.
 #[cfg(any(feature = "ui", feature = "host"))]
-fn may_hold_unsent_text(path: &Path, drafts: bool) -> bool {
+fn may_hold_unsent_text(directory: &Path, drafts: bool) -> bool {
+    may_say(&directory.join(WINDOW_DB_FILE), |window| {
+        saved_unsent_text(window, drafts)
+    }) || may_say(&directory.join(CARRIED_DB_FILE), |carried| {
+        carries_unsent_text(carried, drafts)
+    })
+}
+
+/// Whether the database at `path` is `what`, or can't be read to tell. A file
+/// that is no database isn't.
+#[cfg(any(feature = "ui", feature = "host"))]
+fn may_say(
+    path: &Path,
+    what: impl FnOnce(&rusqlite::Connection) -> rusqlite::Result<bool>,
+) -> bool {
     use rusqlite::{Connection, OpenFlags};
     use std::io::Read;
 
@@ -424,60 +498,78 @@ fn may_hold_unsent_text(path: &Path, drafts: bool) -> bool {
             );
         }
     }
-    let read = || -> rusqlite::Result<bool> {
-        let connection = Connection::open_with_flags(
-            crate::secure_file::sqlite_path(path),
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-        )?;
-        let mut statement = connection.prepare(
-            "SELECT value FROM metadata WHERE key LIKE 'workspace:%:navigation:unsent_text'",
-        )?;
-        let outside_chats = statement
-            .query_map([], |row| row.get::<_, String>(0))?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        if outside_chats.iter().any(|value| {
-            !serde_json::from_str::<crate::model::UnsentText>(value)
-                .is_ok_and(|unsent| unsent.is_empty())
-        }) {
+    Connection::open_with_flags(
+        crate::secure_file::sqlite_path(path),
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )
+    .and_then(|connection| what(&connection))
+    .unwrap_or(true)
+}
+
+#[cfg(any(feature = "ui", feature = "host"))]
+fn saved_unsent_text(window: &rusqlite::Connection, drafts: bool) -> rusqlite::Result<bool> {
+    let mut statement = window.prepare(
+        "SELECT value FROM metadata WHERE key LIKE 'workspace:%:navigation:unsent_text'",
+    )?;
+    let outside_chats = statement
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    if outside_chats.iter().any(|value| {
+        !serde_json::from_str::<crate::model::UnsentText>(value)
+            .is_ok_and(|unsent| unsent.is_empty())
+    }) {
+        return Ok(true);
+    }
+    if !drafts {
+        return Ok(false);
+    }
+    let mut statement = window.prepare(
+        "SELECT EXISTS(SELECT 1 FROM metadata
+         WHERE key LIKE 'workspace:%:navigation:' || ?1 AND value NOT IN ('{}', '[]'))",
+    )?;
+    for field in crate::model::UNSENT_CHAT_FIELDS {
+        if statement.query_row([field], |row| row.get(0))? {
             return Ok(true);
         }
-        if drafts {
-            let mut statement = connection.prepare(
-                "SELECT EXISTS(SELECT 1 FROM metadata
-                 WHERE key LIKE 'workspace:%:navigation:' || ?1 AND value NOT IN ('{}', '[]'))",
-            )?;
-            for field in crate::model::UNSENT_CHAT_FIELDS {
-                if statement.query_row([field], |row| row.get(0))? {
-                    return Ok(true);
-                }
-            }
-            // Comments, replies and summaries wait with the pull request they
-            // are for. A window from before there were any has no table for
-            // them.
-            let reviews: bool = connection.query_row(
-                "SELECT EXISTS(SELECT 1 FROM sqlite_schema
-                 WHERE type = 'table' AND name = 'review_cache')",
-                [],
-                |row| row.get(0),
-            )?;
-            if reviews {
-                return connection.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM review_cache
-                     WHERE json_extract(record, '$.drafts') IS NOT NULL)",
-                    [],
-                    |row| row.get(0),
-                );
-            }
-        }
-        Ok(false)
-    };
-    read().unwrap_or(true)
+    }
+    // Comments, replies and summaries wait with the pull request they are for.
+    // A window from before there were any has no table for them.
+    let reviews: bool = window.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema
+         WHERE type = 'table' AND name = 'review_cache')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !reviews {
+        return Ok(false);
+    }
+    window.query_row(
+        "SELECT EXISTS(SELECT 1 FROM review_cache
+         WHERE json_extract(record, '$.drafts') IS NOT NULL)",
+        [],
+        |row| row.get(0),
+    )
+}
+
+/// Each value there says itself whether it holds any.
+#[cfg(any(feature = "ui", feature = "host"))]
+fn carries_unsent_text(carried: &rusqlite::Connection, drafts: bool) -> rusqlite::Result<bool> {
+    // Ended before its tables were made.
+    if carried.pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))? == 0 {
+        return Ok(false);
+    }
+    carried.query_row(
+        "SELECT EXISTS(SELECT 1 FROM carried
+         WHERE json_extract(value, '$.unsent') OR ?1 AND json_extract(value, '$.draft'))",
+        [drafts],
+        |row| row.get(0),
+    )
 }
 
 /// Only the UI opens windows; a build that can't read their stores removes
 /// none.
 #[cfg(not(any(feature = "ui", feature = "host")))]
-fn may_hold_unsent_text(_path: &Path, _chats: bool) -> bool {
+fn may_hold_unsent_text(_directory: &Path, _drafts: bool) -> bool {
     true
 }
 
@@ -946,6 +1038,114 @@ mod tests {
         assert!(written.join(WINDOW_DB_FILE).is_file());
         assert!(newer.join(WINDOW_DB_FILE).is_file());
         assert!(!empty.exists());
+    }
+
+    /// The window's database gets it only a second or so later, so one that
+    /// was killed can have it only here.
+    #[cfg(any(feature = "ui", feature = "host"))]
+    #[test]
+    fn a_window_that_only_carries_unsent_text_is_not_reaped() {
+        const HOUR: Duration = Duration::from_secs(3600);
+        const DAY: Duration = Duration::from_secs(24 * 60 * 60);
+        let data = private_tempdir();
+        let runtime = private_tempdir();
+        let carried = |value: Option<&str>, closed: Duration| {
+            let directory = data
+                .path()
+                .join("windows")
+                .join(super::super::fresh_window_slot());
+            fs::create_dir_all(&directory).unwrap();
+            fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
+            let store = rusqlite::Connection::open(directory.join(CARRIED_DB_FILE)).unwrap();
+            store.execute_batch("PRAGMA journal_mode = WAL;").unwrap();
+            if let Some(value) = value {
+                store
+                    .execute_batch(
+                        "CREATE TABLE carried(value TEXT NOT NULL);
+                         PRAGMA user_version = 1;",
+                    )
+                    .unwrap();
+                store
+                    .execute("INSERT INTO carried VALUES('\"looks\"'), (?1)", [value])
+                    .unwrap();
+            }
+            drop(store);
+            for file in fs::read_dir(&directory).unwrap() {
+                fs::File::open(file.unwrap().path())
+                    .unwrap()
+                    .set_modified(SystemTime::now() - closed)
+                    .unwrap();
+            }
+            fs::File::open(&directory)
+                .unwrap()
+                .set_modified(SystemTime::now() - closed)
+                .unwrap();
+            directory
+        };
+        let message = carried(Some(r#"{"unsent":true,"text":"a commit"}"#), 31 * DAY);
+        let draft = r#"{"draft":true,"text":"a message"}"#;
+        let written = carried(Some(draft), 29 * DAY);
+        let forgotten = carried(Some(draft), 31 * DAY);
+        let sent = carried(Some(r#"{"draft":false}"#), DAY);
+        let early = carried(None, DAY);
+        let reap =
+            || reap_stale_device_windows(data.path(), runtime.path(), HOUR, HOUR, &[]).unwrap();
+        assert_eq!(reap(), 3);
+        assert!(!forgotten.exists() && !sent.exists() && !early.exists());
+        assert!(message.join(CARRIED_DB_FILE).is_file());
+        assert!(written.join(CARRIED_DB_FILE).is_file());
+        // Having been read isn't use, except that the directory got a log.
+        let used = |directory: &Path| {
+            // SAFETY: geteuid has no preconditions.
+            let uid = unsafe { libc::geteuid() };
+            WindowDirectory::read(directory, uid).unwrap()
+        };
+        for directory in [&message, &written] {
+            fs::File::open(directory)
+                .unwrap()
+                .set_modified(SystemTime::now() - 29 * DAY)
+                .unwrap();
+            assert!(is_older_than(
+                used(directory).used,
+                SystemTime::now(),
+                28 * DAY
+            ));
+        }
+    }
+
+    /// They go with the window that carried them, and anything else beside
+    /// them stays.
+    #[cfg(any(feature = "ui", feature = "host"))]
+    #[test]
+    fn files_a_window_carried_go_with_it() {
+        let data = private_tempdir();
+        let runtime = private_tempdir();
+        let picture = "0f".repeat(32);
+        let window = |files: &[&str]| {
+            let directory = data
+                .path()
+                .join("windows")
+                .join(super::super::fresh_window_slot());
+            let carried = directory.join(CARRIED_FILES_DIRECTORY);
+            fs::create_dir_all(&carried).unwrap();
+            for directory in [&directory, &carried] {
+                fs::set_permissions(directory, fs::Permissions::from_mode(0o700)).unwrap();
+            }
+            for file in files {
+                fs::write(carried.join(file), b"a picture").unwrap();
+            }
+            directory
+        };
+        let half = format!(".{picture}.cagents-new");
+        let reaped = [window(&[]), window(&[&picture, &half])];
+        let kept = window(&[&picture, "notes.txt"]);
+        let reap =
+            |age| reap_stale_device_windows(data.path(), runtime.path(), age, age, &[]).unwrap();
+        assert_eq!(reap(Duration::from_secs(3600)), 0);
+        assert_eq!(reap(Duration::ZERO), 2);
+        assert!(reaped.iter().all(|window| !window.exists()));
+        let carried = kept.join(CARRIED_FILES_DIRECTORY);
+        assert_eq!(fs::read_dir(carried).unwrap().count(), 2);
     }
 
     /// A review is saved in a table of its own, and one with nothing written

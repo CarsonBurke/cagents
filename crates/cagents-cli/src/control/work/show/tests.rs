@@ -48,8 +48,20 @@ fn login() -> Shown {
     }
 }
 
+fn text_with(shown: &Shown, mergeable: Option<bool>) -> String {
+    show_human(
+        shown,
+        mergeable,
+        "cagents",
+        "cagents work show 7 --limit 0",
+        120,
+        None,
+        NOW,
+    )
+}
+
 fn text(shown: &Shown) -> String {
-    show_human(shown, "cagents", 120, NOW)
+    text_with(shown, None)
 }
 
 /// The holder's cell in the CONTEXT column.
@@ -135,7 +147,7 @@ fn a_session_that_asks_is_told_apart_from_the_others() {
     shown.asker = shown.holder.as_ref().map(|holder| holder.lineage);
     assert_eq!(holder_context(&shown), "me; holds it; \"Fix login\"");
     assert!(!text(&shown).contains("hint:"), "{}", text(&shown));
-    let json = show_json(&shown, NOW);
+    let json = show_json(&shown, None, NOW);
     assert_eq!(json["holder"]["relation"], "me");
     assert_eq!(json["others"][0].get("relation"), None);
 }
@@ -173,7 +185,7 @@ No chat or terminal on this computer is known to have worked on it.
 The background service is still reading what earlier chats did, so someone may be missing.
 GitHub could not be read, so this may be out of date: could not resolve host"
     );
-    let json = show_json(&unknown, NOW);
+    let json = show_json(&unknown, None, NOW);
     assert_eq!(json["reading_holders"], true);
     assert_eq!(json["forge_error"], "could not resolve\nhost");
     assert_eq!(json.get("holder"), None);
@@ -199,7 +211,10 @@ GitHub could not be read, so this may be out of date: could not resolve host"
         ),
         "{text}"
     );
-    assert_eq!(show_json(&undescribed, NOW)["holders_incomplete"], true);
+    assert_eq!(
+        show_json(&undescribed, None, NOW)["holders_incomplete"],
+        true
+    );
     // Who was found may not be who worked on it last.
     let found = Shown {
         holder: login().holder,
@@ -251,7 +266,7 @@ What an agent does shows here within a minute."
         "{listed}"
     );
     assert!(!listed.contains(NOBODY), "{listed}");
-    let json = show_json(&shown, NOW);
+    let json = show_json(&shown, None, NOW);
     assert_eq!(
         json["in_worktree"],
         json!([{"id": HOLDER, "provider": "claude", "title": "Fix login", "state": "working"}])
@@ -259,7 +274,7 @@ What an agent does shows here within a minute."
     let mut cut_off = shown.clone();
     cut_off.present[0].state = Standing::CutOff;
     assert_eq!(
-        show_json(&cut_off, NOW)["in_worktree"][0]["state"],
+        show_json(&cut_off, None, NOW)["in_worktree"][0]["state"],
         "cut_off"
     );
     let asked_by_it = Shown {
@@ -396,7 +411,7 @@ fn a_card_without_a_pull_request_is_named_by_its_branch_or_worktree() {
 #[test]
 fn json_states_the_pull_request_and_each_session_once() {
     assert_eq!(
-        show_json(&login(), NOW),
+        show_json(&login(), None, NOW),
         json!({
             "project": "app",
             "branch": "fix/login",
@@ -432,4 +447,203 @@ fn a_long_history_is_counted_past_the_first_rows() {
     shown.others = vec![reviewer; budget::DEFAULT_ROWS + 1];
     let text = text(&shown);
     assert!(text.contains("\n+2 more chats and terminals\n"), "{text}");
+    assert!(
+        text.contains("`cagents work show 7 --limit 0` lists them all"),
+        "{text}"
+    );
+}
+
+#[test]
+fn waiting_and_failed_holders_suggest_requests_and_transcript() {
+    for provider in [Provider::Claude, Provider::Omp] {
+        let mut waiting = login();
+        let holder = waiting.holder.as_mut().unwrap();
+        holder.state = Standing::Waiting;
+        holder.provider = Some(provider);
+        let output = text(&waiting);
+        assert!(
+            output.ends_with("hint: `cagents agent requests 1a2b3c4d` lists what its holder asks"),
+            "{provider:?}: {output}"
+        );
+        assert!(!output.contains("`cagents send "), "{provider:?}: {output}");
+    }
+
+    for state in [Standing::Failed, Standing::Crashed, Standing::CutOff] {
+        let mut shown = login();
+        shown.holder.as_mut().unwrap().state = state;
+        let output = text(&shown);
+        assert!(
+            output.ends_with("hint: `cagents transcript 1a2b3c4d` reads its holder's chat"),
+            "{state:?}: {output}"
+        );
+        assert!(!output.contains("`cagents send "), "{state:?}: {output}");
+
+        let mut omp = shown;
+        omp.holder.as_mut().unwrap().provider = Some(Provider::Omp);
+        let output = text(&omp);
+        assert!(!output.contains("hint:"), "{state:?} omp: {output}");
+    }
+
+    let mut exited_omp = login();
+    let holder = exited_omp.holder.as_mut().unwrap();
+    holder.state = Standing::Exited;
+    holder.provider = Some(Provider::Omp);
+    assert!(
+        !text(&exited_omp).contains("hint:"),
+        "{}",
+        text(&exited_omp)
+    );
+}
+
+#[test]
+fn limit_controls_shown_sessions_and_how_to_show_them_all() {
+    let mut shown = login();
+    let reviewer = shown.others[0].clone();
+    shown.others = vec![reviewer; budget::DEFAULT_ROWS + 1];
+
+    let all = show_human(
+        &shown,
+        None,
+        "cagents",
+        "cagents work show 7 --limit 0",
+        120,
+        Some(0),
+        NOW,
+    );
+    assert!(!all.contains("more chats and terminals"), "{all}");
+    assert!(!all.contains("--limit 0"), "{all}");
+    let table_rows = all
+        .lines()
+        .skip_while(|line| !line.starts_with("SESSION"))
+        .skip(1)
+        .take_while(|line| !line.starts_with("hint: "))
+        .count();
+    assert_eq!(table_rows, budget::DEFAULT_ROWS + 2, "{all}");
+
+    let one = show_human(
+        &shown,
+        None,
+        "cagents",
+        "cagents work show 7 --limit 0",
+        120,
+        Some(1),
+        NOW,
+    );
+    assert!(one.contains("\n+21 more chats and terminals\n"), "{one}");
+    assert!(one.contains("1a2b3c4d"), "{one}");
+    assert!(!one.contains("5e6f7a8b"), "{one}");
+
+    assert_eq!(
+        show_all_command("cagents", "7", None),
+        "cagents work show 7 --limit 0"
+    );
+    assert_eq!(
+        show_all_command("cagents", "#7", Some(std::path::Path::new("my repo"))),
+        "cagents work show --project 'my repo' '#7' --limit 0"
+    );
+    assert_eq!(
+        show_all_command("cagents", "-branch", Some(std::path::Path::new("-repo"))),
+        "cagents work show --project=-repo --limit 0 -- -branch"
+    );
+}
+
+#[test]
+fn a_conflicting_pull_request_says_so_in_text_and_json() {
+    let shown = login();
+    let human = text_with(&shown, Some(false));
+    assert!(
+        human.starts_with(
+            "#7 Fix the login page\n\
+             open, conflicts, checks pass, review required; fix/login in /work/app/.worktrees/login\n"
+        ),
+        "{human}"
+    );
+    assert_eq!(
+        show_json(&shown, Some(false), NOW)["pull_request"]["conflicts"],
+        true
+    );
+
+    let mut draft = login();
+    draft.pull_request.as_mut().unwrap().draft = true;
+    let draft_human = text_with(&draft, Some(false));
+    assert!(
+        draft_human.starts_with(
+            "#7 Fix the login page\n\
+             draft, conflicts, checks pass, review required; fix/login in /work/app/.worktrees/login\n"
+        ),
+        "{draft_human}"
+    );
+    assert_eq!(
+        show_json(&draft, Some(false), NOW)["pull_request"]["conflicts"],
+        true
+    );
+
+    for mergeable in [Some(true), None] {
+        let clean = text_with(&shown, mergeable);
+        assert!(!clean.contains("conflicts"), "{clean}");
+        assert_eq!(
+            show_json(&shown, mergeable, NOW)["pull_request"].get("conflicts"),
+            None
+        );
+    }
+
+    for state in [PullRequestState::Closed, PullRequestState::Merged] {
+        let mut finished = login();
+        finished.pull_request.as_mut().unwrap().state = Some(state);
+        let finished_human = text_with(&finished, Some(false));
+        assert!(!finished_human.contains("conflicts"), "{finished_human}");
+        assert_eq!(
+            show_json(&finished, Some(false), NOW)["pull_request"].get("conflicts"),
+            None
+        );
+    }
+}
+
+#[test]
+fn board_mergeable_reads_conflict_status_from_matching_open_card() {
+    let repo = Path::new("/work/app/.git");
+    let make_item =
+        |project: &str, number: u64, state: PullRequestState, mergeable: Option<bool>| {
+            let mut card = super::super::tests::item();
+            card.project = project.into();
+            let pull = card.pull_request.as_mut().unwrap();
+            pull.number = number;
+            pull.state = state;
+            pull.mergeable = mergeable;
+            card
+        };
+    let make_board = |items| Board {
+        generated_at_unix_ms: NOW,
+        stale_after_days: 7,
+        projects: Vec::new(),
+        items,
+        linear_unavailable: None,
+    };
+
+    // Ignores another project's pull request with the same number and closed
+    // cards, and returns the conflict status from the matching open card.
+    let board = make_board(vec![
+        make_item("/work/other/.git", 7, PullRequestState::Open, Some(true)),
+        make_item("/work/app/.git", 7, PullRequestState::Closed, Some(true)),
+        make_item("/work/app/.git", 7, PullRequestState::Open, None),
+        make_item("/work/app/.git", 7, PullRequestState::Open, Some(false)),
+    ]);
+    assert_eq!(board_mergeable(&board, repo, 7), Some(false));
+    assert_eq!(board_mergeable(&board, repo, 8), None);
+
+    let clean = make_board(vec![make_item(
+        "/work/app/.git",
+        7,
+        PullRequestState::Open,
+        Some(true),
+    )]);
+    assert_eq!(board_mergeable(&clean, repo, 7), Some(true));
+
+    let closed_only = make_board(vec![make_item(
+        "/work/app/.git",
+        7,
+        PullRequestState::Closed,
+        Some(false),
+    )]);
+    assert_eq!(board_mergeable(&closed_only, repo, 7), None);
 }

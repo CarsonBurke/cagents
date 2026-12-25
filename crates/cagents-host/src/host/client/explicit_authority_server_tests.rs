@@ -950,6 +950,73 @@ fn only_the_person_and_an_agent_with_full_approvals_can_merge_a_pull_request() {
     server.finish();
 }
 
+/// An agent whose approvals are limited can't update cagents, whether it says
+/// who it is or not. One with Full approvals can.
+#[test]
+fn only_the_person_and_an_agent_with_full_approvals_can_update() {
+    use crate::{terminal_ipc::named::StartUpdateRequest, update::direct::Answer};
+
+    const SOCKET: &str = "CAGENTS_TEST_UPDATING_AGENT_SOCKET";
+    // Named, so that nobody asks the release server.
+    let start = |client: &mut ControlClient| {
+        client.start_update(StartUpdateRequest {
+            version: Some("9.8.7".into()),
+            back: false,
+        })
+    };
+    let name = thread::current().name().unwrap().to_owned();
+    if let Some(socket) = std::env::var_os(SOCKET) {
+        let mut unsaid = ControlClient::connect(Path::new(&socket)).unwrap();
+        let mut itself = ControlClient::connect(Path::new(&socket)).unwrap();
+        itself.authenticate(Authority::from_environment()).unwrap();
+        for client in [&mut unsaid, &mut itself] {
+            assert!(matches!(
+                start(client),
+                Err(ControlError::Remote {
+                    code: ProtocolErrorCode::PermissionDenied,
+                    ..
+                })
+            ));
+        }
+        fs::write("updating-checked", b"ok").unwrap();
+        return;
+    }
+
+    let Some(root) = crate::host::exit_drain_tests::private_runtime_case(&name, None) else {
+        return;
+    };
+    let (mut server, mut bootstrap) = PrivateServer::start(&root, false);
+    let mut agent = terminal(&root, "updating-agent");
+    agent.launch.program = std::env::current_exe().unwrap().to_str().unwrap().into();
+    agent.launch.arguments = vec!["--exact".into(), name, "--nocapture".into()];
+    agent
+        .launch
+        .environment
+        .insert(SOCKET.into(), server.socket.to_str().unwrap().into());
+    agent.continuity = TerminalContinuity::RelaunchAvailable {
+        recipe: agent.launch.clone(),
+        last_exit: None,
+    };
+    bootstrap.spawn(agent.clone(), Default::default()).unwrap();
+    let marker = agent.launch.working_directory.join("updating-checked");
+    wait_until("the agent is refused on each connection", || {
+        marker.exists()
+    });
+    let caller = full_caller(&root);
+    bootstrap.spawn(caller.clone(), Default::default()).unwrap();
+    let mut full = ControlClient::connect(&server.socket).unwrap();
+    full.authenticate(server.issued_authority(caller.id))
+        .unwrap();
+    // Both are let in, as far as a test program can update itself.
+    for client in [&mut bootstrap, &mut full] {
+        let answer = start(client).unwrap();
+        assert!(matches!(answer, Some(Answer::Failed(_))), "{answer:?}");
+    }
+    drop(full);
+    drop(bootstrap);
+    server.finish();
+}
+
 #[test]
 fn actual_server_refuses_foreign_input_and_reused_or_changed_original_sources_before_effects() {
     let name = thread::current().name().unwrap().to_owned();

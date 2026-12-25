@@ -5,7 +5,9 @@ mod hosted;
 mod relayed;
 
 use hosted::hosted_sessions;
-pub(in crate::host) use hosted::{Live, live_session, live_sessions, tally};
+#[cfg(test)]
+pub(in crate::host) use hosted::tests::add_chat as fixture_chat;
+pub(in crate::host) use hosted::{Live, everything_live, live_session, live_sessions};
 pub(super) use relayed::relayed;
 
 use super::{SharedHost, caller, registry};
@@ -519,7 +521,7 @@ pub(super) fn list(
     let accounts = std::cell::OnceCell::new();
     let account_of = |chat: Option<&crate::chat::runtime::Handle>, provider| {
         accounts
-            .get_or_init(|| super::account_info::Accounts::load(now))
+            .get_or_init(|| super::account_info::Accounts::load(host, now))
             .as_ref()?
             .of(provider?, chat?)
     };
@@ -642,6 +644,7 @@ pub(super) fn list(
         // plan: the refusal is newer evidence.
         if limit.is_some()
             && let Some(account) = account.as_mut()
+            && account.status != Some(UsageStatus::Limited)
             && account
                 .observed_at
                 .zip(stopped_at)
@@ -690,7 +693,7 @@ pub(super) fn list(
             failure: live.failure.map(|failure| {
                 let mut failure = match live.provider {
                     Some(provider) => {
-                        crate::chat::failure::summary(provider, &failure).into_owned()
+                        crate::chat::failure::standing_summary(provider, &failure).into_owned()
                     }
                     None => failure,
                 };
@@ -945,7 +948,7 @@ pub(in crate::host) fn standings_of(
                             handle,
                             || {
                                 accounts
-                                    .get_or_init(|| super::account_info::Accounts::load(now))
+                                    .get_or_init(|| super::account_info::Accounts::load(host, now))
                                     .as_ref()
                                     .and_then(|accounts| accounts.of(provider, handle))
                             },
@@ -974,6 +977,20 @@ pub(in crate::host) fn standings_of(
             Some((entry.id, evidence.standing()))
         })
         .collect()
+}
+
+/// The hosted agents the tray counts, each as its row in the window counts it.
+pub(in crate::host) fn tally(host: &SharedHost) -> crate::tray::AgentTally {
+    let mut tally = crate::tray::AgentTally::default();
+    for (_, standing) in standings(host) {
+        match standing {
+            Standing::Working | Standing::Stopping => tally.working += 1,
+            Standing::Limited => tally.limited += 1,
+            standing if standing.waits_on_user() => tally.waiting += 1,
+            _ => {}
+        }
+    }
+    tally
 }
 
 fn chat_evidence(
@@ -1019,6 +1036,14 @@ pub(in crate::host) fn chat_limit(
     account: impl FnOnce() -> Option<SessionAccount>,
     now_ms: u64,
 ) -> Option<UsageLimit> {
+    let account = || {
+        let account = account()?;
+        Some(if provider == Provider::Antigravity {
+            on_antigravity_pool(account, running_model(handle).as_deref())
+        } else {
+            account
+        })
+    };
     stopping_limit(
         provider,
         handle.turn_accepted(),
@@ -1027,6 +1052,39 @@ pub(in crate::host) fn chat_limit(
         account,
         now_ms,
     )
+}
+
+/// The model `handle`'s conversation runs on, where one was chosen or reported.
+pub(in crate::host) fn running_model(handle: &crate::chat::runtime::Handle) -> Option<String> {
+    handle
+        .local_model_settings()
+        .map(|(model, _)| model)
+        .unwrap_or_else(|| handle.snapshot(None)?.selected_model)
+}
+
+/// An Antigravity account as a conversation on `model` finds it. Each pool of
+/// models has allowances of its own, while the account counts as usable for as
+/// long as any of them has some left. Where the pool can't be told, no window
+/// dates a limit, and only an account with nothing spent lifts one.
+fn on_antigravity_pool(mut account: SessionAccount, model: Option<&str>) -> SessionAccount {
+    let spent = |account: &SessionAccount| {
+        account
+            .remaining
+            .iter()
+            .any(|window| window.remaining_fraction <= 0.0)
+    };
+    let any_spent = spent(&account);
+    crate::account::routing::keep_antigravity_pool(model, &mut account.remaining);
+    let out = if account.remaining.is_empty() {
+        any_spent
+    } else {
+        spent(&account)
+    };
+    account.ordinary_usage_allowed = None;
+    if out {
+        account.status = Some(UsageStatus::Limited);
+    }
+    account
 }
 
 /// The usage limit that stops a conversation whose provider last reported
@@ -1072,8 +1130,9 @@ pub(in crate::host) fn until_it_goes_on(limit: &mut UsageLimit, until_ms: u64) {
 /// shows the account with allowance again, even though the failure itself
 /// stays until the next turn starts. That reading is newer evidence than the
 /// failure however old it grows, and outranks the windows' dates, since a
-/// provider can permit usage with a window used up. `failed_at` is when the turn that
-/// reported it finished, in Unix milliseconds, where known.
+/// provider can permit usage with a window used up. A provider that counts
+/// down to the reset dates it itself, from the failure. `failed_at` is when
+/// the turn that reported it finished, in Unix milliseconds, where known.
 pub(in crate::host) fn usage_limit(
     provider: Provider,
     failure: &str,
@@ -1085,13 +1144,20 @@ pub(in crate::host) fn usage_limit(
     if failure.kind != crate::chat::failure::FailureKind::AccountLimit {
         return None;
     }
-    let mut summary = failure.summary;
-    if let Some(reset) = &failure.reset {
-        let suffix = format!(" · resets {reset}");
-        if let Some(stripped) = summary.strip_suffix(&suffix) {
-            summary.truncate(stripped.len());
-        }
-    }
+    let summary = failure.without_reset().to_owned();
+    // Listings read these words for as long as the limit holds. What only
+    // counted down from the failure is kept as the moment it named.
+    let (reset, counted_down_to) = match failure.reset {
+        Some(reset) if crate::chat::failure::counts_down(&reset) => (
+            None,
+            failed_at
+                .zip(crate::chat::failure::countdown(&reset))
+                .and_then(|(failed, left)| {
+                    i64::try_from((failed / 1000).checked_add(left.as_secs())?).ok()
+                }),
+        ),
+        reset => (reset, None),
+    };
     let after_failure = |at_ms: u64| failed_at.is_none_or(|failed| at_ms > failed);
     // A window used up until after the failure that bears on it. One whose
     // reset has since passed still counts: that reset is what ends the limit.
@@ -1101,7 +1167,7 @@ pub(in crate::host) fn usage_limit(
     let spent_past_failure = |remaining: &&RemainingWindow| {
         let window = &remaining.window;
         remaining.remaining_fraction <= 0.0
-            && bears_on(&summary, scope(provider, window))
+            && bears_on(&summary, window.kind, scope(provider, window))
             && window
                 .resets_at
                 .is_some_and(|at| at >= 0 && after_failure((at as u64).saturating_mul(1000)))
@@ -1112,12 +1178,14 @@ pub(in crate::host) fn usage_limit(
             .flat_map(|account| account.remaining.iter())
             .filter(spent_past_failure)
     };
-    let resets_at = spent().filter_map(|window| window.window.resets_at).max();
+    let spent_until = spent().filter_map(|window| window.window.resets_at).max();
     let model_spent = spent().any(|window| scope(provider, &window.window).is_some());
     let limit = UsageLimit {
         summary,
-        reset: failure.reset,
-        resets_at,
+        reset,
+        // A countdown is of the very limit that refused the turn. A spent
+        // window may be of other models.
+        resets_at: counted_down_to.or(spent_until),
     };
     if limit.has_reset(now_ms) {
         return None;
@@ -1133,7 +1201,7 @@ pub(in crate::host) fn usage_limit(
         && account.is_some_and(|account| {
             account.observed_at.is_some_and(after_failure)
                 && account.ordinary_usage_allowed.unwrap_or(
-                    limit.resets_at.is_none()
+                    spent_until.is_none()
                         && matches!(account.status, Some(UsageStatus::Ok | UsageStatus::Warning)),
                 )
         });
@@ -1150,11 +1218,28 @@ fn scope(provider: Provider, window: &UsageWindow) -> Option<&str> {
     }
 }
 
-/// Whether a window bears on a limit: an account-wide one always does, and
-/// one scoped to a model only when the limit's summary names it, as "Claude
-/// Opus limit reached" names the Opus weekly window.
-fn bears_on(summary: &str, scope: Option<&str>) -> bool {
-    scope.is_none_or(|scope| summary.to_lowercase().contains(&scope.to_lowercase()))
+/// Whether a window bears on a limit: one scoped to a model bears on it only
+/// when the limit's summary names that model, as "Claude Opus limit reached"
+/// names the Opus weekly window. An account-wide window bears on an unnamed
+/// limit or one naming its own window kind, so a spent session window does not
+/// date a weekly limit refusal. A pool window without a separate model scope
+/// (Antigravity's `WindowKind::Scoped` pools, already narrowed to the model's
+/// pool) bears on either kind.
+fn bears_on(summary: &str, kind: crate::account::WindowKind, scope: Option<&str>) -> bool {
+    if let Some(scope) = scope {
+        return summary.to_lowercase().contains(&scope.to_lowercase());
+    }
+    match crate::chat::failure::named_limit(summary) {
+        Some("session") => matches!(
+            kind,
+            crate::account::WindowKind::Session | crate::account::WindowKind::Scoped
+        ),
+        Some("weekly") => matches!(
+            kind,
+            crate::account::WindowKind::Weekly | crate::account::WindowKind::Scoped
+        ),
+        _ => true,
+    }
 }
 
 /// The channel the latest session of a lineage belonged to, `succession`
@@ -1192,6 +1277,29 @@ fn lineage_channel(
             id: channel.id,
             repository: channel.repository.clone(),
         })
+    })
+}
+
+/// The channel `lineage` last belonged to, which `agent spawn` starts agents
+/// in where the caller's own view is missing or ambiguous.
+pub(in crate::host) fn lineage_home(
+    host: &SharedHost,
+    lineage: Lineage,
+) -> Result<Option<crate::agent_execution::directory::ChannelHome>, String> {
+    let registry = registry(host)?;
+    let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+    registry.with_session_directory(|model| {
+        let succession = registry.lineage_succession(lineage)?;
+        let history = registry.session_channels(&succession)?;
+        let agents = registry.agents_hosting(succession.iter().copied())?;
+        let scopes = session_scopes(&model);
+        Ok(lineage_channel(
+            &model,
+            &agents,
+            &scopes,
+            &succession,
+            &history,
+        ))
     })
 }
 
@@ -1262,6 +1370,9 @@ mod tests {
             rate_limit_tier: None,
             detail: None,
             resets_unread: None,
+            key_setting: None,
+            off_plan: false,
+            shell_key: None,
         };
         let remaining = RemainingWindow::of(&usage, now);
         SessionAccount {
@@ -1530,6 +1641,53 @@ mod tests {
             "allowance read after the failure lifts it despite Opus"
         );
 
+        // A spent session window does not date a weekly limit refusal, and a
+        // spent weekly window does not date a session limit refusal.
+        let session_spent_only = account_reading(
+            UsageStatus::Limited,
+            failed_at - 10_000,
+            &[
+                ("Session", WindowKind::Session, 1.0, session_reset),
+                ("Weekly", WindowKind::Weekly, 0.41, weekly_reset),
+            ],
+            failed_at + 60_000,
+        );
+        assert_eq!(
+            usage_limit(
+                Provider::Claude,
+                "You've hit your weekly limit · resets Nov 8, 8am (America/Vancouver)",
+                Some(failed_at),
+                Some(&session_spent_only),
+                failed_at + 60_000,
+            )
+            .expect("the weekly refusal still holds")
+            .resets_at,
+            None,
+            "a spent session window must not date a weekly refusal"
+        );
+        let weekly_spent_only = account_reading(
+            UsageStatus::Limited,
+            failed_at - 10_000,
+            &[
+                ("Session", WindowKind::Session, 0.18, session_reset),
+                ("Weekly", WindowKind::Weekly, 1.0, weekly_reset),
+            ],
+            failed_at + 60_000,
+        );
+        assert_eq!(
+            usage_limit(
+                Provider::Claude,
+                "You've hit your session limit · resets 2pm",
+                Some(failed_at),
+                Some(&weekly_spent_only),
+                failed_at + 60_000,
+            )
+            .expect("the session refusal still holds")
+            .resets_at,
+            None,
+            "a spent weekly window must not date a session refusal"
+        );
+
         // Allowance read before the failure says nothing about after it, and
         // a window that reset before the failure is not the one that ends it.
         let earlier = account_reading(
@@ -1564,6 +1722,109 @@ mod tests {
             ),
             None
         );
+    }
+
+    /// Antigravity says how long is left rather than when it resets, which no
+    /// listing may repeat hours later.
+    #[test]
+    fn a_countdown_dates_a_limit_from_its_failure_and_is_never_repeated() {
+        use crate::account::{UsageStatus, WindowKind};
+        let failure = "You've reached your weekly quota limit. Resets in 3h 59m.";
+        let failed_at = 1_000_000_000;
+        let resets_at = 1_000_000 + 3 * 3_600 + 59 * 60;
+        let limit = |failed_at, account: Option<&SessionAccount>, now| {
+            usage_limit(Provider::Antigravity, failure, failed_at, account, now)
+        };
+        let later = failed_at + 2 * 3_600_000;
+        let held = limit(Some(failed_at), None, later).unwrap();
+        assert_eq!(held.summary, "Antigravity weekly limit reached");
+        assert_eq!((held.reset, held.resets_at), (None, Some(resets_at)));
+        assert_eq!(
+            limit(Some(failed_at), None, resets_at as u64 * 1000),
+            None,
+            "it lifts once that time has passed"
+        );
+        // Without the failure's time the words name none.
+        let undated = limit(None, None, later).unwrap();
+        assert_eq!((undated.reset, undated.resets_at), (None, None));
+
+        // The spent quota of other models doesn't date it instead, and a
+        // newer reading that shows allowance still lifts it.
+        let read = |used| {
+            account_reading(
+                UsageStatus::Ok,
+                failed_at + 60_000,
+                &[(
+                    "Claude · Weekly",
+                    WindowKind::Scoped,
+                    used,
+                    resets_at + 86_400,
+                )],
+                later,
+            )
+        };
+        assert_eq!(
+            limit(Some(failed_at), Some(&read(1.0)), later)
+                .unwrap()
+                .resets_at,
+            Some(resets_at)
+        );
+        assert_eq!(limit(Some(failed_at), Some(&read(0.5)), later), None);
+    }
+
+    #[test]
+    fn an_antigravity_limit_goes_by_the_pool_its_model_draws_on() {
+        use crate::account::WindowKind;
+        let failed_at = 1_000_000_000;
+        let now = failed_at + 120_000;
+        let (gemini_reset, third_party_reset) = (1_007_200, 1_009_000);
+        let limit = |model, gemini_used, third_party_used| {
+            let mut account = account_reading(
+                UsageStatus::Warning,
+                failed_at + 60_000,
+                &[
+                    (
+                        "gemini-weekly",
+                        WindowKind::Scoped,
+                        gemini_used,
+                        gemini_reset,
+                    ),
+                    (
+                        "3p-weekly",
+                        WindowKind::Scoped,
+                        third_party_used,
+                        third_party_reset,
+                    ),
+                ],
+                now,
+            );
+            // As it is reported while any pool has some left.
+            account.ordinary_usage_allowed = Some(true);
+            for (window, pool) in account.remaining.iter_mut().zip(["gemini", "other"]) {
+                window.window.key = format!("agy:{pool}:{}", window.window.key);
+            }
+            usage_limit(
+                Provider::Antigravity,
+                "5-hour usage limit reached",
+                Some(failed_at),
+                Some(&on_antigravity_pool(account, model)),
+                now,
+            )
+            .map(|limit| limit.resets_at)
+        };
+        let gemini = Some("gemini-3-pro");
+        let claude = Some("claude-opus-4-6");
+        assert_eq!(limit(gemini, 1.0, 0.2), Some(Some(gemini_reset)));
+        assert_eq!(limit(claude, 0.2, 1.0), Some(Some(third_party_reset)));
+        // Each is dated by its own, also where both ran out.
+        assert_eq!(limit(gemini, 1.0, 1.0), Some(Some(gemini_reset)));
+        // The other pool's spent window doesn't keep it stopped.
+        assert_eq!(limit(claude, 1.0, 0.2), None);
+        // Rather no time than one of the wrong pool.
+        for unknown in [None, Some("a-new-model")] {
+            assert_eq!(limit(unknown, 1.0, 0.2), Some(None));
+            assert_eq!(limit(unknown, 0.2, 0.2), None);
+        }
     }
 
     #[test]

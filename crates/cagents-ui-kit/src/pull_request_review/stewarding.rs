@@ -61,11 +61,22 @@ impl State {
     }
 
     fn queue_item(&self) -> Option<ItemRef> {
-        let pull_request = &self.target.as_ref()?.pull_request;
-        Some(ItemRef::of_pull_request(
-            pull_request.url.to_string(),
-            &pull_request.head_ref_name,
-        ))
+        let target = self.target.as_ref()?;
+        let pull_request = &target.pull_request;
+        let mut item =
+            ItemRef::of_pull_request(pull_request.url.to_string(), &pull_request.head_ref_name);
+        // A branch queued before its pull request opened has no pull request
+        // URL yet and matches only by `(project, key)`. Carry this project's
+        // key when the open pull request comes from the same repository, never
+        // for a fork or a finished pull request whose branch name may now hold
+        // other work.
+        if pull_request.state.0 == "OPEN"
+            && pull_request.belongs_to_head(&target.repository)
+            && target.worktree.is_absolute()
+        {
+            item.project = target.worktree.clone();
+        }
+        Some(item)
     }
 
     /// The queue with its entry of this pull request.
@@ -126,7 +137,9 @@ mod tests {
     use super::{super::test_support, *};
     use crate::{
         candidates::steward::{Mode, State as Stage},
+        github::{GitHubActor, GitHubHeadRepository},
         steward_ui::Command,
+        work::ItemKey,
     };
 
     fn reviewing() -> State {
@@ -135,6 +148,40 @@ mod tests {
         test_support::finish_load(&mut state, test_support::loaded(Vec::new(), Vec::new()));
         drop(state.take_effects());
         state
+    }
+
+    fn reviewing_branch(
+        project: &str,
+        head_owner: Option<&str>,
+        head_repo: Option<&str>,
+        branch: &str,
+    ) -> State {
+        let mut state = reviewing();
+        let target = state.target.as_mut().unwrap();
+        target.worktree = PathBuf::from(project);
+        let pull_request = Arc::make_mut(&mut target.pull_request);
+        pull_request.head_ref_name = branch.into();
+        pull_request.head_repository =
+            head_repo.map(|name| GitHubHeadRepository { name: name.into() });
+        pull_request.head_repository_owner = head_owner.map(|login| GitHubActor {
+            login: login.into(),
+            name: None,
+            is_bot: false,
+        });
+        state
+    }
+
+    fn pre_pr_queued(project: &str, branch: &str) -> steward_ui::Shared {
+        Some(Arc::new(Queue {
+            entries: vec![steward_ui::test_support::entry(
+                ItemRef {
+                    project: PathBuf::from(project),
+                    key: ItemKey::Branch(branch.into()),
+                    pull_request: None,
+                },
+                Stage::Queued,
+            )],
+        }))
     }
 
     #[test]
@@ -233,5 +280,52 @@ mod tests {
         })));
         assert!(state.offers_stewarding());
         assert!(state.steward_note().is_some());
+    }
+
+    #[test]
+    fn a_same_repo_pull_request_matches_a_branch_queued_before_it_opened() {
+        let mut state = reviewing_branch("/repo/.git", Some("o"), Some("r"), "feat");
+        state.set_steward(pre_pr_queued("/repo/.git", "feat"));
+        assert!(state.stewarded().is_some());
+        assert!(state.steward_note().is_some());
+        let labels: Vec<_> = steward_ui::choices(
+            state.steward.as_deref().unwrap(),
+            &state.queue_item().unwrap(),
+        )
+        .into_iter()
+        .map(|choice| choice.label)
+        .collect();
+        assert_eq!(labels, ["Steward and merge", "Take off the queue"]);
+    }
+
+    #[test]
+    fn an_external_fork_pull_request_does_not_match_a_local_queued_branch() {
+        for (owner, repo) in [(Some("fork"), Some("r")), (None, None)] {
+            let mut state = reviewing_branch("/repo/.git", owner, repo, "feat");
+            state.set_steward(pre_pr_queued("/repo/.git", "feat"));
+            assert!(state.queue_item().unwrap().project.as_os_str().is_empty());
+            assert!(state.stewarded().is_none());
+            assert!(state.steward_note().is_none());
+        }
+    }
+
+    #[test]
+    fn another_projects_queued_branch_does_not_match() {
+        let mut state = reviewing_branch("/repo/.git", Some("o"), Some("r"), "feat");
+        state.set_steward(pre_pr_queued("/other/.git", "feat"));
+        assert!(state.stewarded().is_none());
+        assert!(state.steward_note().is_none());
+    }
+
+    #[test]
+    fn a_finished_pull_request_does_not_match_a_local_queued_branch() {
+        let mut state = reviewing_branch("/repo/.git", Some("o"), Some("r"), "feat");
+        let target = state.target.as_mut().unwrap();
+        Arc::make_mut(&mut target.pull_request).state.0 = "MERGED".into();
+        state.set_steward(pre_pr_queued("/repo/.git", "feat"));
+        assert!(state.queue_item().unwrap().project.as_os_str().is_empty());
+        assert!(state.stewarded().is_none());
+        assert!(state.steward_note().is_none());
+        assert!(!state.offers_stewarding());
     }
 }

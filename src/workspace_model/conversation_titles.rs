@@ -415,13 +415,14 @@ fn words(line: &str) -> Option<String> {
     channel_title(line)
 }
 
-/// How cagents introduces what it attaches to a prompt, and the comments a
-/// person sends an agent.
+/// How cagents introduces what it attaches to a prompt, and the comments the
+/// person or an agent sends an agent.
 const ATTACHMENT_CAPTIONS: &[&str] = &[
     "image inputs (in order)",
     "unlabeled image",
     "attached file",
     "context: the person's feedback on candidate ",
+    "context: an agent's feedback on candidate ",
     "comment 1",
 ];
 

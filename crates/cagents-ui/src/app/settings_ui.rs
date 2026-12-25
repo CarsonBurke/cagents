@@ -16,6 +16,7 @@ pub(super) struct State {
     pub(super) pending: HashMap<SettingsField, (u64, String)>,
     pub(super) generation: u64,
     pub(super) invalid: HashMap<SettingsField, String>,
+    pub(super) font_picker: cagents_ui_settings::FontPicker,
     pub(super) save_error: Option<String>,
     /// Resetting settings discards every customization at once, so it
     /// confirms first like every other destructive action in the shell.
@@ -39,6 +40,7 @@ impl State {
             pending: HashMap::new(),
             generation: 0,
             invalid: HashMap::new(),
+            font_picker: cagents_ui_settings::FontPicker::default(),
             save_error: None,
             reset_confirm: false,
             reset_keyboard_nav: None,
@@ -758,6 +760,7 @@ impl Cagents {
             cagents_ui_settings::SettingsContext {
                 feedback: self.settings_ui.feedback.as_ref(),
                 invalid: &self.settings_ui.invalid,
+                font_picker: &self.settings_ui.font_picker,
                 pressed_key: self.palette.pressed_key_filter(),
                 active_layout: self.keyboard_layout.as_deref(),
                 conflict_layout: self.settings_ui.shortcut_conflict_layout,
@@ -794,6 +797,7 @@ fn message(action: cagents_ui_settings::Action) -> Message {
         Action::SettingsDraftChanged { field, value } => {
             Message::SettingsDraftChanged { field, value }
         }
+        Action::FontPicker(action) => Message::SettingsFontPicker(action),
         Action::ResetSettings => Message::ResetSettings,
         Action::SetDefaultAccount(id) => Message::AccountUi(account_ui::Action::SetDefault(id)),
         Action::SetAutomaticAccount(provider) => {
@@ -807,6 +811,8 @@ fn message(action: cagents_ui_settings::Action) -> Message {
         Action::CopyInstallerCommand => Message::UpdateUi(update_ui::Action::CopyInstallerCommand),
         Action::ReviewUpdate => Message::UpdateUi(update_ui::Action::Apply),
         Action::CheckForUpdates => Message::UpdateUi(update_ui::Action::CheckNow),
+        Action::UpdateTo(version) => Message::UpdateUi(update_ui::Action::UpdateTo(version)),
+        Action::GoBack(version) => Message::UpdateUi(update_ui::Action::GoBack(version)),
         Action::OpenUpdateLog => Message::UpdateUi(update_ui::Action::OpenUpdateLog),
         #[cfg(target_os = "linux")]
         Action::ImportBrowserLogins => Message::BrowserImport(browser_import_ui::Action::Open),

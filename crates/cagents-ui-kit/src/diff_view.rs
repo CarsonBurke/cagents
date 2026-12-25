@@ -148,6 +148,9 @@ pub struct DiffModel {
     pub before: Arc<str>,
     /// Exact compared text, as exact as [`Self::before`].
     pub after: Arc<str>,
+    /// Digest of both texts and how they were compared: comparisons with the
+    /// same one have the same rows.
+    pub rows_digest: u64,
     /// Every change region, in file order: hunk `i` is the one whose rows
     /// start at `change_starts(mode)[i]`.
     pub hunks: Vec<DiffHunk>,
@@ -2450,28 +2453,48 @@ impl DiffModel {
     /// change to the line stays in view. Past the end it is the last row,
     /// and the top when the new side has no lines. `None` without rows.
     pub fn row_at_new_line(&self, mode: DiffMode, line: u32) -> Option<usize> {
-        fn row(lines: &[Option<u32>], line: u32) -> Option<usize> {
-            if lines.is_empty() {
-                return None;
-            }
-            let Some(at) = lines
-                .iter()
-                .position(|new| new.is_some_and(|new| new >= line))
-            else {
-                return Some(if lines.iter().any(Option::is_some) {
-                    lines.len() - 1
-                } else {
-                    0
-                });
-            };
-            let deleted = lines[..at].iter().rev().take_while(|new| new.is_none());
-            Some(at - deleted.count())
-        }
-        let lines: Vec<Option<u32>> = match mode {
-            DiffMode::Inline => self.inline_rows.iter().map(|row| row.new_line).collect(),
-            DiffMode::Split => self.split_rows.iter().map(|row| row.new_line).collect(),
+        let at = self.exact_row_at_new_line(mode, line)?;
+        let new_line = |row: usize| match mode {
+            DiffMode::Inline => self.inline_rows[row].new_line,
+            DiffMode::Split => self.split_rows[row].new_line,
         };
-        row(&lines, line)
+        if new_line(at).is_none_or(|new| new < line) {
+            return Some(at);
+        }
+        let deleted = (0..at)
+            .rev()
+            .take_while(|&row| new_line(row).is_none())
+            .count();
+        Some(at - deleted)
+    }
+
+    /// The logical row that shows new-side source `line` itself, or the first
+    /// one after it, without stepping back over deleted rows above it. Past
+    /// the end it is the last row, and the top when the new side has no lines.
+    /// `None` without rows.
+    pub fn exact_row_at_new_line(&self, mode: DiffMode, line: u32) -> Option<usize> {
+        let shows = |new: Option<u32>| new.is_some_and(|new| new >= line);
+        let (found, has_new) = match mode {
+            DiffMode::Inline => (
+                self.inline_rows.iter().position(|row| shows(row.new_line)),
+                self.inline_rows.iter().any(|row| row.new_line.is_some()),
+            ),
+            DiffMode::Split => (
+                self.split_rows.iter().position(|row| shows(row.new_line)),
+                self.split_rows.iter().any(|row| row.new_line.is_some()),
+            ),
+        };
+        if let Some(at) = found {
+            return Some(at);
+        }
+        let count = self.row_count(mode);
+        if count == 0 {
+            None
+        } else if has_new {
+            Some(count - 1)
+        } else {
+            Some(0)
+        }
     }
 
     /// The logical row that shows old-side source `line`, or the first one
@@ -2752,6 +2775,15 @@ pub fn build_diff(before: &str, after: &str) -> DiffModel {
     model
 }
 
+fn rows_digest(before: &str, after: &str, ignore_whitespace: bool) -> u64 {
+    use std::hash::BuildHasher;
+    std::hash::BuildHasherDefault::<std::hash::DefaultHasher>::default().hash_one((
+        before,
+        after,
+        ignore_whitespace,
+    ))
+}
+
 fn build_diff_rows(
     before: &Arc<str>,
     after: &Arc<str>,
@@ -2774,6 +2806,7 @@ fn build_diff_rows(
             line_counts: [ranges.len(); 2],
             before: Arc::clone(before),
             after: Arc::clone(before),
+            rows_digest: rows_digest(before, after, ignore_whitespace),
             hunks: Vec::new(),
             absent: [false; 2],
             executable: [false; 2],
@@ -3042,6 +3075,7 @@ fn build_diff_rows(
         line_counts: [before_lines.len(), after_lines.len()],
         before: Arc::clone(before),
         after: Arc::clone(after),
+        rows_digest: rows_digest(before, after, ignore_whitespace),
         hunks,
         absent: [false; 2],
         executable: [false; 2],

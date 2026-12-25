@@ -88,6 +88,11 @@ fn hosted_peer(socket: &UnixStream, peer: PeerCredentials) -> io::Result<bool> {
     if process.exited()? {
         return Err(io::ErrorKind::NotFound.into());
     }
+    // The daemon asks itself too, and nobody hosts it: its supervisor, which is
+    // the parent of one that was started again, only looks like a host.
+    if peer.pid == std::process::id() {
+        return Ok(false);
+    }
     #[cfg(target_os = "linux")]
     if super::process_scope::in_session_scope(peer.pid)? {
         return Ok(true);

@@ -62,17 +62,17 @@ impl Cagents {
 
     /// Saves what was typed outside the chats, when it changed.
     pub(super) fn save_unsent_text_soon(&mut self) -> Task<Message> {
-        if self.unsent_text() == self.durable.unsent_text {
-            Task::none()
-        } else {
+        if self.note_unsent_text() {
             self.save_snapshot_soon()
+        } else {
+            Task::none()
         }
     }
 
     /// As [`Self::save_unsent_text_soon`], but at once: as what was typed is
     /// sent, and once it is answered, so that it doesn't come back.
     pub(super) fn save_unsent_text(&mut self) {
-        if self.unsent_text() != self.durable.unsent_text {
+        if self.note_unsent_text() {
             self.persist();
         }
     }

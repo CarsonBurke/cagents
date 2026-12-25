@@ -119,6 +119,21 @@ fn waits_on(tx: &Transaction<'_>, firing: Uuid, account: &str, now_ms: u64) -> R
     end_notices(tx)
 }
 
+/// Files the notice of `told` under its automation. Nothing ends the notice of
+/// a missed run but the reader, or a change to its automation.
+fn file_notice(db: &rusqlite::Connection, told: &Untold) -> Result<(), String> {
+    if told.missed.is_some() {
+        return Ok(());
+    }
+    db.execute(
+        "INSERT OR REPLACE INTO automation_sign_in_notices(automation, account, sequence, over)
+         VALUES (?1, ?2, ?3, 0)",
+        params![told.automation.to_string(), told.account, told.sequence],
+    )
+    .map(drop)
+    .map_err(|error| error.to_string())
+}
+
 /// Ends each notice of something nothing waits for any more.
 fn end_notices(tx: &Transaction<'_>) -> Result<(), String> {
     tx.execute(
@@ -322,6 +337,13 @@ impl Registry {
             .transpose()
     }
 
+    /// The notice of `untold` is about to be sent. Filed before the journal has
+    /// it, so that it is known to be over when the wait ends, even where the
+    /// daemon ends before [`Self::told_of_wait`].
+    pub(in crate::host) fn telling_of_wait(&mut self, untold: &Untold) -> Result<(), String> {
+        file_notice(&self.db, untold)
+    }
+
     /// The notice of `told` is in the notification journal. It is over
     /// already where the wait ended meanwhile, and nobody was told where the
     /// automation changed meanwhile, which settles the notice.
@@ -346,16 +368,7 @@ impl Registry {
             [&told.account],
         )
         .map_err(|error| error.to_string())?;
-        // Nothing ends the notice of a missed run but the reader, or a change
-        // to its automation.
-        if told.missed.is_none() {
-            tx.execute(
-                "INSERT OR REPLACE INTO automation_sign_in_notices(automation, account, sequence, over)
-                 VALUES (?1, ?2, ?3, 0)",
-                params![told.automation.to_string(), told.account, told.sequence],
-            )
-            .map_err(|error| error.to_string())?;
-        }
+        file_notice(&tx, told)?;
         end_notices(&tx)?;
         tx.commit().map_err(|error| error.to_string())
     }

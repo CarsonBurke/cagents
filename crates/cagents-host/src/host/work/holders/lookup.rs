@@ -75,7 +75,8 @@ impl Handle {
         known: &Known,
         pull_requests: &[&PullRequest],
     ) -> Result<Vec<Option<Lineage>>, String> {
-        let Some(project) = project.to_str() else {
+        let common = crate::project_location::common_directory(project);
+        let Some(project) = common.to_str() else {
             return Ok(vec![None; pull_requests.len()]);
         };
         let names = pull_requests
@@ -288,7 +289,7 @@ impl Card {
             .find(|listed| Some(listed.number) == number)
             .and_then(|listed| listed.head_repository_key());
         let names = Names::of(
-            item.project.to_str()?,
+            crate::project_location::common_directory(&item.project).to_str()?,
             known,
             number,
             item.branch.as_deref(),
@@ -342,6 +343,12 @@ impl Names {
         let Some(branch) = branch else {
             return names;
         };
+        // A pull request whose head repository is unknown (such as one from a
+        // deleted fork) cannot safely match a local branch or remote push by
+        // branch name alone.
+        if number.is_some() && head.is_none() {
+            return names;
+        }
         let remotes = snapshot
             .into_iter()
             .flat_map(|snapshot| snapshot.remotes.iter().chain([&snapshot.repository]))
@@ -387,7 +394,8 @@ impl Names {
                     .filter(move |earlier| earlier.number < number)
             })
             .filter(|earlier| {
-                earlier.head_ref_name == branch && earlier.head_repository_key().as_ref() == head
+                earlier.head_ref_name == branch
+                    && head.is_some_and(|repository| earlier.belongs_to_head(repository))
             })
             .filter(|earlier| {
                 earlier.merged_at.is_some() || Some(earlier.head_ref_oid.as_str()) != head_oid

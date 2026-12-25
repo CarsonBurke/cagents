@@ -1,5 +1,5 @@
-//! `cagents work comments`: what the person said about branches and pull
-//! requests and keeps for later; see [`cagents::candidates::items`].
+//! `cagents work comments`: what the person, or an agent with Full approvals,
+//! said about branches and pull requests for later; see [`cagents::candidates::items`].
 
 use super::*;
 use cagents::{
@@ -288,6 +288,9 @@ fn human(records: &[ItemRecord], now_ms: u64) -> String {
             if let Some(place) = comment.place.as_ref().map(place_name) {
                 let _ = write!(out, "  {}", plain(&place));
             }
+            if let Some(session) = comment.by {
+                let _ = write!(out, "  from session {session}");
+            }
             out.push('\n');
             for line in comment.text.lines() {
                 let _ = writeln!(out, "    {}", printable(line));
@@ -345,6 +348,7 @@ mod tests {
             revision: 0,
             place,
             head: None,
+            by: None,
             pull_request: None,
             given: None,
         }
@@ -397,6 +401,17 @@ mod tests {
         assert!(!shown.contains('\u{1b}'), "{shown}");
         assert_eq!(lines[7], "other  /app/.git");
         assert_eq!(human(&[], 0), "No comments");
+        assert!(!shown.contains("from session"), "{shown}");
+
+        let session = Uuid::from_u128(9);
+        let mut records = records();
+        records[0].comments[0].by = Some(session.into());
+        let shown = human(&records, 60_000);
+        let line = shown.lines().nth(1).unwrap();
+        assert!(
+            line.ends_with(&format!("  src/a.rs:3-4  from session {session}")),
+            "{shown}"
+        );
     }
 
     #[test]
