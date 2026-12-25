@@ -274,7 +274,8 @@ pub(crate) fn main_with_before_start(
     };
     #[cfg(target_os = "linux")]
     if inherited.wayland.is_none() && inherited.words.is_none() {
-        cagents_ui::window_keeper::become_keeper(&arguments);
+        // SAFETY: no thread has been started yet.
+        unsafe { cagents_ui::window_keeper::become_keeper(&arguments) };
     }
     #[cfg(target_os = "macos")]
     if let Err(error) = cagents::instance::connect_ui_launcher() {
@@ -323,7 +324,7 @@ pub(crate) fn main_with_before_start(
     }));
 
     #[cfg(target_os = "linux")]
-    let _browser_cleanup = cagents_ui::browser::ProcessShutdown;
+    let browser_cleanup = cagents_ui::browser::ProcessShutdown;
     let send_diagnostics = cagents::diagnostics::start_chat_send_writer()
         .inspect_err(|_| eprintln!("{PRODUCT}: chat send diagnostics are unavailable"))
         .ok();
@@ -335,6 +336,13 @@ pub(crate) fn main_with_before_start(
     drop(send_diagnostics);
     // Whatever ended startup explains itself from here; the wait is over.
     cagents::instance::dismiss_startup_wait_notice();
+    #[cfg(target_os = "linux")]
+    if result.is_err() && cagents_ui::window_keeper::is_gone() {
+        tracing::error!("the window's keeper ended; opening the window without one");
+        drop(browser_cleanup);
+        let error = cagents_ui::window_keeper::go_on_alone(&arguments);
+        tracing::error!(%error, "could not open the window again");
+    }
     match &result {
         Err(error) if cagents::instance::is_update_in_progress(error.as_ref()) => {
             // Expected coordinator ownership is not a crash. Preserve the

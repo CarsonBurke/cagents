@@ -4,29 +4,41 @@
 //! starts `cagents-ui` again behind it. See `cagents-window-keeper`.
 
 use std::{
-    env,
+    env, io,
     os::{
         fd::OwnedFd,
-        unix::{net::UnixStream, process::CommandExt as _},
+        unix::{net::UnixStream, process::CommandExt as _, process::parent_id},
     },
     process::Command,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::OnceLock,
+    thread,
+    time::{Duration, Instant},
 };
+
+use cagents::instance::{self, UI_LAUNCH_ENVIRONMENT};
 
 /// `1` gives every window opened from here on a keeper. Without it none has
 /// one, until keepers have proven themselves.
 const WANTED: &str = "CAGENTS_KEEPER";
-/// From a keeper that couldn't do its work: this program is to go on alone.
+/// This program is to go on alone: a keeper couldn't do its work, or ended.
 const REFUSED: &str = "CAGENTS_NO_KEEPER";
 
-static BEHIND: AtomicBool = AtomicBool::new(false);
+/// The process of the keeper this program draws behind.
+static KEEPER: OnceLock<u32> = OnceLock::new();
 
 /// Becomes the keeper of the window that `arguments` open. Returns when it is
 /// to have none.
-pub fn become_keeper(arguments: &[String]) {
+///
+/// # Safety
+///
+/// Only before any other thread exists, as it changes the environment.
+pub unsafe fn become_keeper(arguments: &[String]) {
     let is_set = |name| env::var_os(name).is_some_and(|value| !value.is_empty());
-    let wanted = env::var_os(WANTED).is_some_and(|value| value == "1");
-    if !wanted || is_set(REFUSED) {
+    let refused = is_set(REFUSED);
+    // It is about this window, not about those opened from it.
+    // SAFETY: the caller's promise.
+    unsafe { env::remove_var(REFUSED) };
+    if refused || env::var_os(WANTED).is_none_or(|value| value != "1") {
         return;
     }
     // Somebody else's connection can't be made again after a failure.
@@ -46,11 +58,49 @@ pub fn become_keeper(arguments: &[String]) {
 
 /// Draws over `display`, the connection a keeper gave this program.
 pub fn draw_behind(display: OwnedFd) {
-    BEHIND.store(true, Ordering::Relaxed);
+    let _ = KEEPER.set(parent_id());
     winit_wayland::connect_over(UnixStream::from(display));
 }
 
 /// Whether this program draws a keeper's window.
 pub fn is_behind() -> bool {
-    BEHIND.load(Ordering::Relaxed)
+    KEEPER.get().is_some()
+}
+
+/// Whether the keeper ended without ending this program, once the connection
+/// to the display is lost. The window went with it.
+pub fn is_gone() -> bool {
+    let Some(keeper) = KEEPER.get() else {
+        return false;
+    };
+    // A process closes what it has open before its children get another parent.
+    let until = Instant::now() + Duration::from_millis(500);
+    while parent_id() == *keeper {
+        if Instant::now() >= until {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    true
+}
+
+/// Opens the window again, as `arguments` did or, once it was open, with what
+/// it saved, and without a keeper. Returns only if that fails.
+pub fn go_on_alone(arguments: &[String]) -> io::Error {
+    let mut command = match cagents::process::current_executable() {
+        Ok(program) => Command::new(program),
+        Err(error) => return error,
+    };
+    if instance::ui_window_opened() {
+        if let Some(device) = cagents::device::selected() {
+            command.args(["--device", &device.name, "--device-window-scoped"]);
+        }
+        command.args(["--window", instance::window_slot()]);
+    } else {
+        command.args(arguments);
+    }
+    for name in UI_LAUNCH_ENVIRONMENT {
+        command.env_remove(name);
+    }
+    command.env(REFUSED, "1").exec()
 }
