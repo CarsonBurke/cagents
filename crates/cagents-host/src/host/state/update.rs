@@ -751,6 +751,12 @@ impl HostState {
     /// restarts the saved conversation the same way it does after any daemon
     /// restart. A durable owner is different while its server is still live or
     /// holds an active turn, and only an explicit close can release it.
+    ///
+    /// Claude's helper outlives its provider, holding the transcript, the
+    /// queue and what the provider left running. The exit preserves it like
+    /// any other helper, and the next daemon finds it stopped as this one did,
+    /// so it stands in the way of nothing. One that can't be reached can't be
+    /// preserved.
     pub(in crate::host) fn provider_ended(
         &self,
         id: TerminalId,
@@ -761,16 +767,31 @@ impl HostState {
         };
         let hold = record.handle().work_hold();
         let idle = !record.handle().update_activity().0 && !hold.turn && hold.subagents.is_empty();
+        let helper_remains = record.handle().is_remote()
+            && record
+                .handle()
+                .native_continuity()
+                .is_supported_retained_actor()
+            && !record.handle().is_close_only()
+            && !record.handle().lost_helper()
+            && !record.handle().is_out_of_reach();
+        let nothing_remains = || {
+            (reconnects(&record.session().native_continuity)
+                || record.session().owns_codex_listener()
+                || idle)
+                && (reconnects(&record.handle().native_continuity())
+                    || record.handle().provider_parked()
+                    || idle)
+                && matches!(
+                    super::super::chat::has_native_owner(&record.session()),
+                    Ok(false)
+                )
+        };
         record.handle().is_completed()
             && !record.handle().is_read_only_history()
             && !record.returning_terminal()
             && !self.native_closing.contains_key(&id)
-            && (reconnects(&record.session().native_continuity)
-                || record.session().owns_codex_listener()
-                || idle)
-            && (reconnects(&record.handle().native_continuity())
-                || record.handle().provider_parked()
-                || idle)
+            && (helper_remains || nothing_remains())
             // A terminal still running under this conversation is checkpointed
             // from the chat's confirmed identity, which a stopped actor no
             // longer vouches for.
@@ -782,10 +803,6 @@ impl HostState {
                 .paired_terminal
                 .as_ref()
                 .is_none_or(|terminal| terminal.is_completed())
-            && matches!(
-                super::super::chat::has_native_owner(&record.session()),
-                Ok(false)
-            )
     }
 
     #[cfg(test)]
