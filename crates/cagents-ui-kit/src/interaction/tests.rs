@@ -315,6 +315,196 @@ fn tab_continues_from_a_pointer_closed_popovers_opener() {
     assert_eq!(in_view(true, true, false, None, &[tab]), None);
 }
 
+/// What a key opened gives the keyboard back to the control the key pressed,
+/// so that control is known until the next press. A Space typed in a field, a
+/// key that presses nothing and the pointer leave none.
+#[test]
+fn the_control_a_key_pressed_is_known_until_the_next_press() {
+    use cosmic::iced::advanced::{
+        clipboard,
+        widget::{Id, operation::focusable},
+    };
+    use cosmic::iced::keyboard::{self, Key, key::Named};
+    use cosmic::iced::runtime::{UserInterface, user_interface::Cache};
+    use cosmic::iced::{Event, Point, Size, mouse};
+    use iced_accessibility::accesskit::{Action, ActionRequest, NodeId, TreeId};
+
+    let press = |key: Key, text: Option<&str>| {
+        Event::Keyboard(keyboard::Event::KeyPressed {
+            key: key.clone(),
+            modified_key: key,
+            physical_key: keyboard::key::Physical::Unidentified(
+                keyboard::key::NativeCode::Unidentified,
+            ),
+            location: keyboard::Location::Standard,
+            modifiers: keyboard::Modifiers::empty(),
+            text: text.map(Into::into),
+            repeat: false,
+        })
+    };
+    let button = Id::new("button");
+    let field = Id::new("field");
+    let mut renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+    let mut ui = UserInterface::build(
+        super::window_input(
+            cosmic::widget::row::with_children(vec![
+                cosmic::widget::button::custom(crate::design::caption("Open"))
+                    .id(button.clone())
+                    .on_press(())
+                    .into(),
+                cosmic::widget::text_input("", "")
+                    .id(field.clone())
+                    .on_input(|_| ())
+                    .width(100)
+                    .into(),
+                // A surface the keyboard is not in says nothing of the press.
+                super::notes_input(cosmic::iced::widget::Space::new()),
+            ]),
+            true,
+        ),
+        Size::new(600.0, 100.0),
+        Cache::new(),
+        &mut renderer,
+    );
+    // The control known after `event` with `focused` holding the keyboard.
+    let mut after = |focused: &Id, event: Event| {
+        ui.operate(&renderer, &mut focusable::focus::<()>(focused.clone()));
+        let _ = ui.update(
+            &[event],
+            mouse::Cursor::Available(Point::new(590.0, 90.0)),
+            &mut renderer,
+            &mut clipboard::Null,
+            &mut Vec::new(),
+        );
+        super::key_pressed_control()
+    };
+    let space = || press(Key::Character(" ".into()), Some(" "));
+    let enter = || press(Key::Named(Named::Enter), None);
+
+    assert_eq!(after(&button, enter()), Some(button.clone()));
+    assert_eq!(
+        after(&button, press(Key::Named(Named::Shift), None)),
+        Some(button.clone()),
+        "a modifier alone changes nothing"
+    );
+    assert_eq!(
+        after(&button, press(Key::Named(Named::ArrowDown), None)),
+        None
+    );
+    assert_eq!(after(&button, space()), Some(button.clone()));
+    assert_eq!(after(&field, space()), None, "typed, not pressed");
+    let _ = after(&button, enter());
+    assert_eq!(
+        after(
+            &button,
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left))
+        ),
+        None,
+        "the pointer's press"
+    );
+    let named = Id::from(7u64);
+    let click = |action| {
+        Event::A11y(
+            named.clone(),
+            ActionRequest {
+                action,
+                target_tree: TreeId::ROOT,
+                target_node: NodeId(7),
+                data: None,
+            },
+        )
+    };
+    assert_eq!(
+        after(&button, click(Action::Click)),
+        Some(named.clone()),
+        "an assistive technology's"
+    );
+    assert_eq!(after(&button, click(Action::Focus)), None);
+}
+
+/// What a key chooses from the menu a key opened is the control's whose menu
+/// it is, so that control is where the keyboard goes back to. Chosen with the
+/// pointer, it is no key's.
+#[test]
+fn a_menu_a_key_opened_belongs_to_the_control_it_is_of() {
+    use cosmic::iced::advanced::{
+        clipboard,
+        widget::{Id, operation::focusable},
+    };
+    use cosmic::iced::keyboard::{self, Key, key::Named};
+    use cosmic::iced::runtime::{UserInterface, user_interface::Cache};
+    use cosmic::iced::{Event, Point, Size, mouse, window};
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    struct Open;
+    impl cosmic::widget::menu::Action for Open {
+        type Message = u8;
+        fn message(&self) -> u8 {
+            2
+        }
+    }
+
+    let press = |key: Named| {
+        Event::Keyboard(keyboard::Event::KeyPressed {
+            key: Key::Named(key),
+            modified_key: Key::Named(key),
+            physical_key: keyboard::key::Physical::Unidentified(
+                keyboard::key::NativeCode::Unidentified,
+            ),
+            location: keyboard::Location::Standard,
+            modifiers: keyboard::Modifiers::empty(),
+            text: None,
+            repeat: false,
+        })
+    };
+    let thumbnail = Id::new("thumbnail");
+    let click = Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left));
+    for (last, chosen, known) in [
+        (press(Named::Enter), vec![2], Some(thumbnail.clone())),
+        (click, vec![], None),
+    ] {
+        let mut renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+        let mut ui = UserInterface::build(
+            super::window_input(
+                super::context_menu(
+                    cosmic::widget::button::custom(
+                        cosmic::iced::widget::Space::new().width(100).height(40),
+                    )
+                    .id(thumbnail.clone())
+                    .on_press(1_u8),
+                    cosmic::widget::menu::items(
+                        &std::collections::HashMap::new(),
+                        vec![cosmic::widget::menu::Item::Button("Open", None, Open)],
+                    ),
+                ),
+                true,
+            ),
+            Size::new(400.0, 400.0),
+            Cache::new(),
+            &mut renderer,
+        );
+        ui.operate(&renderer, &mut focusable::focus::<()>(thumbnail.clone()));
+        let mut published = Vec::new();
+        let frame = Event::Window(window::Event::RedrawRequested(std::time::Instant::now()));
+        for event in [
+            press(Named::ContextMenu),
+            frame,
+            press(Named::ArrowDown),
+            last,
+        ] {
+            let _ = ui.update(
+                &[event],
+                mouse::Cursor::Available(Point::new(390.0, 390.0)),
+                &mut renderer,
+                &mut clipboard::Null,
+                &mut published,
+            );
+        }
+        assert_eq!(published, chosen);
+        assert_eq!(super::key_pressed_control(), known);
+    }
+}
+
 /// Space presses the focused button wherever it is in the window, once however
 /// long it is held, and stays a space in a field. Its repeats type nothing
 /// where the press took the keyboard.
@@ -3478,6 +3668,45 @@ mod context_menus {
         frames.frame(row(), &[redraw()], ANCHOR);
         assert!(builds.get() > closed);
         assert!(frames.menu_is_open(row()));
+    }
+
+    /// A menu beneath opens where nothing in front of it has one, and only
+    /// with something in it.
+    #[test]
+    fn a_menu_beneath_leaves_the_click_to_the_menu_of_what_is_there() {
+        let inner = std::rc::Rc::new(std::cell::Cell::new(0));
+        let outer = std::rc::Rc::new(std::cell::Cell::new(0));
+        let view = |own_menu: bool, items: usize| -> Element<'static, Act> {
+            let (inner, outer) = (inner.clone(), outer.clone());
+            let content = if own_menu {
+                context_menu_lazy(bare_row(), move || {
+                    inner.set(inner.get() + 1);
+                    menu(3)
+                })
+            } else {
+                bare_row()
+            };
+            context_menu_beneath(content, move || {
+                outer.set(outer.get() + 1);
+                menu(items)
+            })
+        };
+        let mut frames = Frames::new();
+        frames.frame(view(true, 3), &[], ANCHOR);
+        frames.frame(view(true, 3), &right_click(), ANCHOR);
+        frames.frame(view(true, 3), &[redraw()], ANCHOR);
+        assert!(frames.menu_is_open(view(true, 3)));
+        assert!(inner.get() > 0);
+        assert_eq!(outer.get(), 0, "the row's own menu took the click");
+
+        let mut frames = Frames::new();
+        frames.frame(view(false, 0), &[], ANCHOR);
+        frames.frame(view(false, 0), &right_click(), ANCHOR);
+        frames.frame(view(false, 0), &[redraw()], ANCHOR);
+        assert!(!frames.menu_is_open(view(false, 0)), "it has nothing in it");
+        frames.frame(view(false, 3), &right_click(), ANCHOR);
+        frames.frame(view(false, 3), &[redraw()], ANCHOR);
+        assert!(frames.menu_is_open(view(false, 3)));
     }
 
     /// A menu open beneath a front such as the command palette closes as

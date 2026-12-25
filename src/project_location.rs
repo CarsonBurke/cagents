@@ -115,6 +115,8 @@ pub enum DiscoverError {
     },
     GitDiscoveryFailed {
         directory: PathBuf,
+        /// Exactly what Git said, for a window to read the command it names
+        /// from. Show the error's `Display` instead.
         diagnostic: String,
     },
 }
@@ -146,7 +148,7 @@ impl std::fmt::Display for DiscoverError {
                 f,
                 "could not discover project {}: {}",
                 directory.display(),
-                diagnostic
+                cagents_os::credentials::lines_without_credentials(diagnostic)
             ),
         }
     }
@@ -1143,6 +1145,38 @@ mod tests {
             |command| command
                 .env(FIXTURE, root.as_os_str())
                 .env("PATH", root.join("bin")),
+        ));
+    }
+
+    #[cfg(any(feature = "ui", feature = "host", target_os = "linux"))]
+    #[test]
+    fn a_folder_another_user_owns_keeps_its_name_in_gits_command() {
+        const FIXTURE: &str = "CAGENTS_PROJECT_LOCATION_OWNED_FIXTURE";
+        if let Some(folder) = std::env::var_os(FIXTURE).map(PathBuf::from) {
+            let error = discover_checkout(&folder).unwrap_err();
+            let DiscoverError::GitDiscoveryFailed { diagnostic, .. } = &error else {
+                panic!("{error}");
+            };
+            let command = format!(
+                "\tgit config --global --add safe.directory {}",
+                folder.display()
+            );
+            assert_eq!(diagnostic.lines().last(), Some(command.as_str()));
+            return;
+        }
+        let fixture = tempfile::tempdir().unwrap();
+        let folder = fixture.path().canonicalize().unwrap();
+        let folder = folder.join("sk-upload-retries-2024");
+        fs::create_dir(&folder).unwrap();
+        git(&folder, &["init".as_ref(), "--quiet".as_ref()]);
+        assert!(isolated_git_case_with(
+            concat!(
+                module_path!(),
+                "::a_folder_another_user_owns_keeps_its_name_in_gits_command"
+            ),
+            |command| command
+                .env(FIXTURE, folder.as_os_str())
+                .env("GIT_TEST_ASSUME_DIFFERENT_OWNER", "1"),
         ));
     }
 

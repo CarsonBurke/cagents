@@ -186,6 +186,48 @@ fn avatar_lifetime_follows_the_last_project_and_rejects_abandoned_loads() {
     });
 }
 
+/// A device's project shows its owner's picture once the device has said whose
+/// repository it is, and keeps it when a later read fails.
+#[test]
+fn a_device_projects_owner_picture_follows_the_devices_github_read() {
+    removal_callback_test(|| {
+        let mut app = super::super::tests::context_inspector_test_app(false);
+        let project = add_avatar_project(&mut app, "first");
+        let read = |app: &mut Cagents, result| {
+            drop(app.read_device_github(project, false));
+            drop(app.device_github_read(project, result));
+        };
+        let ready = || {
+            Ok(crate::repository::GitHubRead {
+                availability: avatar_availability("octocat", "first"),
+                head_repositories: vec![],
+            })
+        };
+        read(&mut app, Err("The device stopped answering".into()));
+        assert!(app.project_ui.avatar_projects.is_empty());
+
+        read(&mut app, ready());
+        let owner = app.project_ui.avatar_projects[&project].clone();
+        let loaded = Action::AvatarLoaded {
+            request: avatar_request(&app, &owner).id,
+            owner,
+            image: Some(iced::advanced::image::Handle::from_rgba(
+                1,
+                1,
+                vec![0, 0, 0, 255],
+            )),
+        };
+        assert!(runs_in_device_window(&loaded));
+        drop(app.handle_project_action(loaded));
+        let shown = |app: &Cagents| app.sidebar_model.project(project).unwrap().avatar.is_some();
+        assert!(shown(&app));
+        read(&mut app, ready());
+        assert!(shown(&app));
+        read(&mut app, Err("The device stopped answering".into()));
+        assert!(shown(&app));
+    });
+}
+
 #[test]
 fn avatar_failure_retries_once_per_owner_after_backoff_on_ready_refresh() {
     removal_callback_test(|| {
@@ -1212,6 +1254,121 @@ fn deleting_a_worktree_leaves_a_window_on_no_worktree_where_it_is() {
     );
     assert!(list.is_some() && app.workspace.focused() == list);
     assert!(app.work_ui.shows_candidates());
+}
+
+/// A chat with a draft in each of `directories`, all in one channel of
+/// `project`, which the window shows with the first of them in front.
+fn channel_of_chats(
+    app: &mut Cagents,
+    project: ProjectId,
+    directories: &[&Path],
+) -> (crate::model::ChannelId, CardId) {
+    let cards = directories
+        .iter()
+        .map(|directory| {
+            drop(app.new_native_chat(
+                crate::agent::Provider::Claude,
+                Some(directory.to_path_buf()),
+            ));
+            let chat = app.workspace.focused().unwrap();
+            super::super::chat_ui::tests::write(app, chat, "Draft");
+            chat
+        })
+        .collect::<Vec<_>>();
+    let id = crate::model::ChannelId::new();
+    let front = cards[0];
+    Arc::make_mut(&mut app.durable)
+        .channels
+        .push(crate::model::ProjectChannel {
+            title_source: Default::default(),
+            id,
+            project_id: project,
+            title: "Channel".into(),
+            ordinal: 0,
+            shared: false,
+            cards,
+            focused: Some(front),
+            checkout: None,
+        });
+    drop(app.select_channel(id));
+    drop(app.workspace.resize_viewport(1600.0));
+    assert_eq!(app.durable.active_channel, Some(id));
+    assert_eq!(app.workspace.focused(), Some(front));
+    (id, front)
+}
+
+/// `finished` arrives while someone types in the sidebar's search, and what
+/// they type goes on there. Going to `channel` themselves still gives the
+/// keyboard to its chat.
+fn finishes_beside_the_search(
+    app: &mut Cagents,
+    (channel, chat): (crate::model::ChannelId, CardId),
+    finished: Message,
+) {
+    let mut window = super::super::tests::Keyboard::new(app);
+    window.update(Message::FocusProjectSearch);
+    assert_eq!(window.focused(), Some(sidebar::search_focus_id()));
+    window.update(finished);
+    assert_eq!(window.app.workspace.focused(), Some(chat));
+    assert_eq!(window.focused(), Some(sidebar::search_focus_id()));
+
+    let chosen = window.app.select_channel(channel);
+    window.run(chosen);
+    assert_eq!(
+        window.focused(),
+        Some(window.app.card_keyboard_focus(chat)),
+        "the channel was chosen"
+    );
+}
+
+/// The channel in front is settled again once a worktree is gone, with the
+/// worktree's own panes taken out of it. Neither is a choice of its chat.
+#[test]
+fn a_finished_deletion_leaves_the_keyboard_where_it_is() {
+    for loses_a_pane in [false, true] {
+        let (mut app, _root, target) = removal_lsp_app();
+        let directories: &[&Path] = if loses_a_pane {
+            &[&target.repository, &target.path]
+        } else {
+            &[&target.repository]
+        };
+        let shown = channel_of_chats(&mut app, target.project, directories);
+        let capture = Box::new(app.capture_worktree_removal(&target));
+        std::fs::remove_dir(&target.path).unwrap();
+        let finished = Message::ProjectUi(Action::Deleted {
+            target,
+            capture,
+            result: Ok(Box::default()),
+        });
+        finishes_beside_the_search(&mut app, shown, finished);
+        assert_eq!(app.workspace.order().count(), 1);
+    }
+}
+
+#[test]
+fn a_project_read_in_the_background_leaves_the_keyboard_where_it_is() {
+    let directory = tempfile::tempdir().unwrap();
+    let checkout = directory.path().canonicalize().unwrap();
+    git(&checkout, &["init", "-b", "main"]);
+    git(&checkout, &["commit", "--allow-empty", "-m", "initial"]);
+    let loaded =
+        super::super::load_repository(&checkout, None, CancellationToken::default()).unwrap();
+    let project = loaded.project.id;
+    let mut app = super::super::tests::context_inspector_test_app(false);
+    let read = |app: &mut Cagents, generation| {
+        app.repository_load.generations.insert(project, generation);
+        Message::RepositoryLoaded {
+            open_cards: false,
+            project_id: project,
+            generation,
+            result: Ok(Box::new(loaded.clone())),
+        }
+    };
+    let first = read(&mut app, 0);
+    drop(app.update(first));
+    let shown = channel_of_chats(&mut app, project, &[&checkout]);
+    let again = read(&mut app, 1);
+    finishes_beside_the_search(&mut app, shown, again);
 }
 
 #[test]
@@ -3781,8 +3938,8 @@ fn deletion_keeps_commits_only_a_detached_head_holds() {
         .unwrap_err();
     assert!(
         failure.starts_with(
-            "Could not check whether detached HEAD 0123456789ab has commits on no branch, \
-                 tag or remote, so the worktree was kept:"
+            "Could not check whether detached HEAD 0123456789ab has commits on no branch \
+                 or tag, so the worktree was kept:"
         ),
         "{failure}"
     );
@@ -3790,15 +3947,33 @@ fn deletion_keeps_commits_only_a_detached_head_holds() {
     let refusal = service
         .refuse_losing_detached_commits(&repository, record(&detached), &cancellation)
         .unwrap_err();
-    assert_eq!(
-        refusal,
-        format!(
-            "Detached HEAD {short} has 2 commits on no branch, tag or remote, which deleting \
-                 the worktree would lose. Keep them on a branch first, for example with \
-                 `git branch NAME {short}`."
-        )
+    let expected = format!(
+        "Detached HEAD {short} has 2 commits on no branch or tag here, which deleting the \
+         worktree could lose, pushed or not. Keep them on a branch first, for example with \
+         `git branch NAME {short}`."
     );
+    assert_eq!(refusal, expected);
     assert!(detached.is_dir());
+
+    // A pruning fetch drops a remote-tracking branch, unless it is the
+    // default one.
+    let refused = || {
+        service
+            .refuse_losing_detached_commits(&repository, record(&detached), &cancellation)
+            .err()
+    };
+    let topic = "refs/remotes/origin/topic";
+    git(&repository, &["update-ref", topic, &head]);
+    assert_eq!(refused(), Some(expected));
+    git(
+        &repository,
+        &["symbolic-ref", "refs/remotes/origin/HEAD", topic],
+    );
+    assert_eq!(refused(), None);
+    git(
+        &repository,
+        &["symbolic-ref", "--delete", "refs/remotes/origin/HEAD"],
+    );
 
     // A tag holds them as well as a branch would.
     git(&repository, &["tag", "kept", &head]);

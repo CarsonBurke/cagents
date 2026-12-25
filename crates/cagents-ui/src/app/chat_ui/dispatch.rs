@@ -283,6 +283,8 @@ impl Cagents {
             && runtime.model_picker.is_none()
         {
             runtime.picker_keyboard = false;
+            // The key that chose, pressed twice, sends no draft.
+            runtime.rest_composer_keys();
             return Task::batch([
                 task,
                 iced::widget::operation::focus(card_control_id(target.card, "chat-composer"))
@@ -2149,8 +2151,22 @@ impl Cagents {
                 return self.find_room_changed(target, room, list);
             }
             Action::FindRoomSettled(target) => return self.find_room_settled(target),
-            Action::FindRetry(target) => return self.retry_find(target),
-            Action::FindTryAgain(target) => return self.try_whole_find_again(target),
+            // The button goes while it searches again, and the keyboard goes
+            // to the field, as from the other buttons beside it.
+            Action::FindRetry(target) => {
+                return Task::batch([
+                    self.retry_find(target),
+                    iced::widget::operation::focus(card_control_id(target.card, "chat-find"))
+                        .map(cosmic::Action::App),
+                ]);
+            }
+            Action::FindTryAgain(target) => {
+                return Task::batch([
+                    self.try_whole_find_again(target),
+                    iced::widget::operation::focus(card_control_id(target.card, "chat-find"))
+                        .map(cosmic::Action::App),
+                ]);
+            }
             Action::FindWhole(target, epoch, ask, found) => {
                 return self.find_whole(target, epoch, ask, found);
             }
@@ -3936,6 +3952,7 @@ impl Cagents {
             }
             Action::OpenImage(..)
             | Action::FocusImage(_)
+            | Action::ImageKeyboard(..)
             | Action::CloseImage(_)
             | Action::EscapeImageDialog
             | Action::ImageNext(..)
@@ -4206,10 +4223,21 @@ impl Cagents {
                         })
                         .map(cosmic::Action::App);
                     }
-                    _ => return iced::widget::operation::focus(composer).map(cosmic::Action::App),
+                    _ => {
+                        runtime.rest_composer_keys();
+                        return iced::widget::operation::focus(composer).map(cosmic::Action::App);
+                    }
                 }
             }
             Action::Quote(target, quote) => self.quote_in_draft(target, &quote),
+            Action::TakeSelection(target, purpose) => {
+                return self
+                    .chat_runtime(target)
+                    .map_or_else(Task::none, |runtime| runtime.take_selection(purpose));
+            }
+            Action::QuoteWords(target, words) => {
+                return self.quote_words_in_draft(target, &words);
+            }
             Action::RemoveQuote(target, index, removal) => {
                 let Some(runtime) = self.chat_runtime_mut(target) else {
                     return Task::none();
@@ -4222,7 +4250,10 @@ impl Cagents {
                 let next = runtime.composer.quotes().len().checked_sub(1);
                 let focused = match (removal, next) {
                     (Removal::Key, Some(last)) => view::quote_tile_id(target.card, index.min(last)),
-                    _ => card_control_id(target.card, "chat-composer"),
+                    _ => {
+                        runtime.rest_composer_keys();
+                        card_control_id(target.card, "chat-composer")
+                    }
                 };
                 return iced::widget::operation::focus(focused).map(cosmic::Action::App);
             }
@@ -4267,7 +4298,11 @@ impl Cagents {
                     return Task::none();
                 };
                 let request = uuid::Uuid::new_v4();
-                runtime.opening_attachment = Some((request, attachment.clone()));
+                runtime.opening_attachment = Some(OpeningAttachment {
+                    request,
+                    attachment: attachment.clone(),
+                    opener: crate::interaction::key_pressed_control(),
+                });
                 return cosmic::task::future(async move {
                     let loaded =
                         images::worker(move || images::attachment_preview(&attachment)).await;
@@ -4283,9 +4318,11 @@ impl Cagents {
                 let Some(runtime) = self.chat_runtime_mut(target) else {
                     return Task::none();
                 };
-                let Some((_, attachment)) = runtime
+                let Some(OpeningAttachment {
+                    attachment, opener, ..
+                }) = runtime
                     .opening_attachment
-                    .take_if(|(active, _)| *active == request)
+                    .take_if(|opening| opening.request == request)
                 else {
                     return Task::none();
                 };
@@ -4296,11 +4333,12 @@ impl Cagents {
                     images::Loaded::Ready(handle) => {
                         // Over the pane's transcript, as its own images open,
                         // so the composer stays usable while it shows.
-                        runtime.show_image(images::Gallery::attachment(
+                        let gallery = images::Gallery::attachment(
                             runtime.selected_subagent.clone(),
                             attachment,
                             handle,
-                        ));
+                        );
+                        runtime.show_image(gallery, opener);
                         return self.focus_image_viewer(target);
                     }
                     images::Loaded::Failed(error) => runtime.error = Some(error),
@@ -4676,6 +4714,8 @@ impl Cagents {
                 }
             }
             Action::RequestKeyIgnored => {}
+            // Being heard is enough: it starts the wait for the composer.
+            Action::ComposerRests => {}
             Action::PromptAnswering(target, enabled) => {
                 let Some(runtime) = self.chat_runtime(target) else {
                     return Task::none();
@@ -4714,7 +4754,8 @@ impl Cagents {
                 // Sent as the reader's own message would be, so it is routed,
                 // queued or refused the same way, and a refusal leaves it in
                 // the composer to send.
-                return self.handle_chat_ui_inner(Action::Submit(target, PromptMode::Send));
+                let sent = self.handle_chat_ui_inner(Action::Submit(target, PromptMode::Send));
+                return Task::batch([sent, self.key_goes_to_composer(target.card)]);
             }
             Action::SendUnanswered(target) => return self.send_unanswered_again(target),
             Action::TryAgain(target) => return self.try_reply_again(target),

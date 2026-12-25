@@ -1564,9 +1564,9 @@ impl Cagents {
         {
             // Choosing the channel already open still means going to it: the
             // keyboard returns to its focused pane unless something inside
-            // that pane already holds it.
+            // that pane already holds it. Work that finished chose nothing.
             return match self.workspace.focused() {
-                Some(card) if self.card_holds_keyboard(card) => {
+                Some(card) if !self.shows_unasked() && self.card_holds_keyboard(card) => {
                     self.focus_pane_keyboard_after_press(card)
                 }
                 _ => Task::none(),
@@ -2086,13 +2086,18 @@ impl Cagents {
                         .is_some_and(|physical| {
                             self.worktree_protections.protects_path(&active, physical)
                         });
-                if self.history_workspace() == Some(selected) && worktree_is_missing(&active) {
-                    return self.show_worktree_strip(active, false, DurableChange::Content, true);
-                }
-                self.show_resolved_worktree(active, false, DurableChange::Content, protected)
-                    .1
+                let missing_history =
+                    self.history_workspace() == Some(selected) && worktree_is_missing(&active);
+                self.unasked(|app| {
+                    if missing_history {
+                        app.show_worktree_strip(active, false, DurableChange::Content, true)
+                    } else {
+                        app.show_resolved_worktree(active, false, DurableChange::Content, protected)
+                            .1
+                    }
+                })
             });
-        let followed = self.adopt_strip_cards_and_follow();
+        let followed = self.unasked(Self::adopt_strip_cards_and_follow);
         let followup = if std::mem::take(&mut self.channel_ui.queued_background_worktree_owners)
             && self.has_unresolved_ownership_paths(None)
         {

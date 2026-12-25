@@ -48,6 +48,21 @@ impl Handle {
             .map_err(|error| error.to_string())?;
         let stays = loses(&plan, default.as_deref())
             .map(Stays::Lasting)
+            .or_else(|| {
+                let inspection = &plan.inspection;
+                match repository.has_stashed_work(
+                    path,
+                    inspection.branch.as_deref(),
+                    inspection.head.as_deref(),
+                    cancellation,
+                ) {
+                    Ok(false) => None,
+                    Ok(true) => Some(Stays::Lasting(
+                        "it has changes stashed on its branch".to_owned(),
+                    )),
+                    Err(error) => Some(Stays::Lasting(format!("the stash can't be read: {error}"))),
+                }
+            })
             .or_else(|| in_recent_use(&subject.item, now_ms).map(Stays::Passing))
             .or_else(
                 || match repository.disposable_ignored_directories(path, cancellation) {

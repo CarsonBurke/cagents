@@ -340,6 +340,34 @@ fn finishing_a_removal_leaves_a_later_worktree_of_that_name_alone() {
     assert!(fixture.common.join("worktrees/linked/index").exists());
 }
 
+/// Its record can have the inode of the one that went.
+#[test]
+fn finishing_a_removal_keeps_the_record_of_a_worktree_elsewhere() {
+    isolated!("finishing_a_removal_keeps_the_record_of_a_worktree_elsewhere");
+    for elsewhere in [false, true] {
+        let fixture = Fixture::new();
+        fixture.interrupted(|removal| {
+            removal.set_aside().unwrap();
+            removal.decide().unwrap();
+        });
+        fs::create_dir(&fixture.worktree).unwrap();
+        fs::write(fixture.worktree.join("later.txt"), "later").unwrap();
+        let admin = fixture.common.join("worktrees/linked");
+        if elsewhere {
+            let marker = fixture.repository.join("elsewhere/.git");
+            fs::write(admin.join("gitdir"), format!("{}\n", marker.display())).unwrap();
+        }
+        recover(&fixture.repository);
+        assert_eq!(admin.exists(), elsewhere);
+        assert!(fixture.worktree.join("later.txt").exists());
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !fixture.settled() {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
 #[test]
 fn a_link_made_elsewhere_is_no_write_in_the_worktree() {
     isolated!("a_link_made_elsewhere_is_no_write_in_the_worktree");

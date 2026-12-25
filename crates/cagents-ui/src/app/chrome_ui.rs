@@ -2151,7 +2151,6 @@ impl Cagents {
                     Message::DismissNotice(entry.id),
                 )),
                 footer,
-                false,
             ));
         }
         if let Some(health) = &self.save_health {

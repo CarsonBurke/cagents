@@ -2967,6 +2967,11 @@ impl Cagents {
         if let Some(task) = self.reopen_while_closing(&entry, read_history) {
             return task;
         }
+        if !read_history && let Some(running) = self.agent_left_without_pane(&entry.session) {
+            return self
+                .place_resumed_conversation(entry, running, None, false)
+                .1;
+        }
         let session = &entry.session;
         if read_history {
             let reader = history_reader(entry.session.clone());
@@ -2996,6 +3001,34 @@ impl Cagents {
         let session = unprepared_resume(entry.session.clone());
         self.place_resumed_conversation(entry, session, None, false)
             .1
+    }
+
+    /// The conversation of `session` as an open agent still runs it, where the
+    /// agent's own pane was closed without stopping it, as a pane that couldn't
+    /// confirm its agent's session is. No view gives such an agent a pane
+    /// again, and a second process on its conversation is refused, so
+    /// resuming goes to the one that runs.
+    pub(super) fn agent_left_without_pane(&self, session: &chat::Session) -> Option<chat::Session> {
+        use crate::agent_execution::{HostedSession, Origin};
+        session.launch.session_id.as_ref()?;
+        self.workspace_model.agents.iter().find_map(|agent| {
+            let Some(HostedSession::Chat(running)) = &agent.session else {
+                return None;
+            };
+            (!agent.closed
+                && agent.console.is_none()
+                && !matches!(agent.origin, Origin::Automation { .. })
+                && self
+                    .shared_views
+                    .closed
+                    .contains(&CardId::from_uuid(agent.id.as_uuid()))
+                && running
+                    .proof
+                    .as_ref()
+                    .is_some_and(crate::model::HostSessionProof::is_complete)
+                && same_conversation(running, session))
+            .then(|| running.clone())
+        })
     }
 
     fn resume_while_workspace_held(&mut self, entry: &SavedConversation) -> Option<Task<Message>> {

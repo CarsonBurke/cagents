@@ -92,6 +92,7 @@ pub mod github;
 pub use cagents_repository::git_requirement;
 pub use cagents_repository::github_identity;
 pub use cagents_repository::github_status;
+pub mod hidden_text;
 #[doc(hidden)]
 pub mod install_guard;
 use cagents_os::instance_identity;
@@ -173,6 +174,8 @@ pub use cagents_repository::worktree_content;
 pub mod worktree_creation;
 pub mod worktree_deletion;
 pub mod worktree_setup;
+#[cfg(any(feature = "ui", feature = "host", not(test)))]
+pub mod worktree_snapshot;
 pub use terminal::ipc as terminal_ipc;
 /// The shared half of the sidebar model. Ungated: the CLI mutates it, the
 /// daemon owns it and the UI mirrors it, so all three lanes name these types.

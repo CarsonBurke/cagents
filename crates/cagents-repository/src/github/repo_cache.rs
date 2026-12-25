@@ -89,6 +89,18 @@ pub(super) struct CachedNumbered {
     pub(super) recorded_at: u64,
     pub(super) expires_at: u64,
     pub(super) value: CachedNumberedValue,
+    /// The last read that got no answer, since the one kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) missed: Option<MissedRead>,
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+pub(super) struct MissedRead {
+    pub(super) at: u64,
+    /// How long it waited.
+    pub(super) wait_ms: u64,
+    /// How many have missed in a row, it included.
+    pub(super) count: u32,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -527,6 +539,23 @@ pub(super) fn numbered_fingerprint(
     finish_hex(hasher)
 }
 
+/// As [`numbered_fingerprint`], for a pull request whose checks were listed
+/// at `head_oid`. Listings that don't list them write under its number alone.
+pub(super) fn listed_checks_fingerprint(
+    credential: &str,
+    repository: &GitHubRepoKey,
+    number: u64,
+    head_oid: &str,
+) -> String {
+    let mut hasher = Sha256::new();
+    update_bytes(&mut hasher, b"cagents-listed-checks-v1");
+    update_bytes(&mut hasher, credential.as_bytes());
+    hash_repo(&mut hasher, repository);
+    update_bytes(&mut hasher, &number.to_le_bytes());
+    update_bytes(&mut hasher, head_oid.as_bytes());
+    finish_hex(hasher)
+}
+
 /// Looks up a batch of numbered PR/issue entries under a single shared lock.
 pub(super) fn lookup_numbered_batch(
     root: &Path,
@@ -789,6 +818,7 @@ mod tests {
                     recorded_at: 100,
                     expires_at: 400,
                     value: CachedNumberedValue::PullRequest(Box::new(detailed.clone())),
+                    missed: None,
                 },
             )],
             100,
@@ -817,6 +847,7 @@ mod tests {
                     recorded_at: 110,
                     expires_at: 410,
                     value: CachedNumberedValue::PullRequest(Box::new(sparse_same_rev)),
+                    missed: None,
                 },
             )],
             110,
