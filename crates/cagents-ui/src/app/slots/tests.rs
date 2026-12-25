@@ -1732,3 +1732,49 @@ fn narrow_workspace_compacts_add_slot_control_while_preserving_its_accessible_na
     assert!(app.slots_add_compact());
     assert!(buttons(&app).iter().any(|label| label == "Add slot"));
 }
+
+/// A file opened with no pane to open it from, as in a channel with none,
+/// is filed in the channel the window is on, in its workspace too, so it is
+/// there after going to another channel and back.
+#[test]
+fn a_file_opened_in_an_empty_channel_stays_in_it() {
+    for workspace in [false, true] {
+        let Fixture {
+            mut app,
+            first,
+            second,
+            b1,
+            _directory,
+            ..
+        } = fixture(true);
+        let durable = Arc::make_mut(&mut app.durable);
+        durable.cards.retain(|card| card.id == b1);
+        durable.focused = None;
+        durable.channels[0].cards.clear();
+        durable.channels[0].focused = None;
+        app.workspace = Cagents::rebuild_workspace(&WorkspaceState::default());
+        app.workspace.resize_viewport(1200.0);
+        if workspace {
+            drop(app.update(Message::Slots(Action::Toggle)));
+        }
+        assert_eq!(app.slots_shown(), workspace);
+        assert_eq!(app.placement_anchor(), None);
+
+        // As the settings file opens, and a file chosen in Device files.
+        drop(app.update(Message::SettingsFileReady(Ok("/files/notes.txt".into()))));
+        let card = app.workspace.focused().expect("the file's pane");
+        assert_eq!(channel_cards(&app, first), [card], "{workspace}");
+        assert!(!app.durable.card_scopes.contains_key(&card));
+
+        if workspace {
+            drop(app.update(Message::Slots(Action::Toggle)));
+            assert!(!app.slots_shown());
+        }
+        assert_eq!(app.durable.active_channel, Some(first));
+        assert_eq!(strip(&app), [card], "{workspace}");
+        drop(app.navigate_to_channel(second));
+        assert_eq!(strip(&app), [b1]);
+        drop(app.navigate_to_channel(first));
+        assert_eq!(strip(&app), [card], "{workspace}");
+    }
+}
