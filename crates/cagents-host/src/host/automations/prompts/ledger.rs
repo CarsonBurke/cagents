@@ -227,6 +227,33 @@ impl Ledger {
         }
     }
 
+    /// Adopts prompts settled in the store outside the ledger (for example,
+    /// when an automation is enabled/disabled or a session is opted back in),
+    /// without resetting the age of prompts already known or disturbing a
+    /// differently-worded prompt reusing the same ID.
+    pub(super) fn adopt_settled(
+        &mut self,
+        settled: impl IntoIterator<Item = (Key, SettledRequest, u64)>,
+    ) {
+        for (key, request, at_ms) in settled {
+            if let Some(tracked) = self.prompts.get(&key) {
+                if !is_settled(&request, &tracked.request) {
+                    continue;
+                }
+                self.prompts.remove(&key);
+            }
+            let keep_existing = self
+                .settled
+                .get(&key)
+                .is_some_and(|(existing, existing_at)| {
+                    *existing_at > at_ms || (*existing == request && *existing_at >= at_ms)
+                });
+            if !keep_existing {
+                self.settled.insert(key, (request, at_ms));
+            }
+        }
+    }
+
     /// Takes in every prompt the sessions wait on now: those an automation
     /// may answer in `pending`, with the automation each goes to, and those
     /// none may in `withheld`, such as a session answering is turned off

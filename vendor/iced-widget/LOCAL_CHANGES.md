@@ -100,6 +100,15 @@ draws its tasks' marks too, after their numbers; upstream leaves them out, so
 nothing says which are done. The regression is in
 crates/cagents-ui-kit/src/code_fence.rs.
 
+## A Markdown viewer sees its list items and table cells (cagents #7088)
+
+`markdown::Viewer` gains `list_item(number, bullet, contents)` and
+`table_cell(column, contents)`, which the default viewer returns as they are.
+The app's viewers mark there which item or cell the text belongs to, so that
+copying a selection keeps list markers and table rows
+(`text_selection::markdown_blocks` in crates/cagents-ui-kit, whose
+`text_selection/structure/tests.rs` holds the regressions).
+
 Local change: image viewer zoom (src/image/viewer.rs)
 
 `viewer::State` adds `scale()` and `zoomed(factor, min, max, fitted, bounds)`.

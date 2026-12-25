@@ -3102,7 +3102,7 @@ fn queue_started(adapter: &mut Codex, queue: &[&Value]) -> Option<String> {
     while let Some(id) = adapter
         .pending
         .iter()
-        .find(|(_, pending)| matches!(pending, Pending::QueueList))
+        .find(|(_, pending)| matches!(pending, Pending::QueueList(_)))
         .map(|(id, _)| serde_json::from_str::<Value>(id).unwrap())
     {
         let listed = adapter
@@ -3403,7 +3403,7 @@ fn queue_start_taken(adapter: &mut Codex, queue: &[&Value]) {
     let start = adapter
         .pending
         .iter()
-        .find(|(_, pending)| matches!(pending, Pending::QueueStart))
+        .find(|(_, pending)| matches!(pending, Pending::QueueStart(_)))
         .map(|(id, _)| serde_json::from_str::<Value>(id).unwrap())
         .unwrap();
     adapter.receive(json!({"id":start,"result":{}})).unwrap();
@@ -11926,6 +11926,88 @@ fn a_goal_or_a_queue_may_begin_by_itself() {
             .unwrap();
         assert_eq!(codex.may_begin_by_itself(), begins, "{status}");
     }
+}
+
+/// Readiness waits for an in-flight queue request, clears once it answers
+/// (even when a non-`-32601` error leaves `queue_stale` set), and stops
+/// waiting if the server never answers while keeping reopening conservative.
+#[test]
+fn queue_pending_tracks_in_flight_queue_requests_with_bounded_wait() {
+    let mut codex = adapter();
+    codex.goals.fresh();
+    assert!(!codex.queue_pending());
+
+    let step = codex
+        .receive(json!({
+            "method": "thread/queue/changed",
+            "params": {"threadId": "thread-exact"},
+        }))
+        .unwrap();
+    assert_eq!(step.writes[0]["method"], "thread/queue/list");
+    assert!(codex.queue_pending());
+    assert!(codex.may_begin_by_itself());
+
+    // A second notification while listing marks the listing stale without
+    // sending another request. If the first fails with a non-`-32601` error,
+    // `queue_stale` remains set, yet no request is in flight anymore.
+    let queued = codex
+        .receive(json!({
+            "method": "thread/queue/changed",
+            "params": {"threadId": "thread-exact"},
+        }))
+        .unwrap();
+    assert!(queued.writes.is_empty());
+    assert!(codex.queue_stale);
+    codex
+        .receive(json!({
+            "id": step.writes[0]["id"],
+            "error": {"code": -32603, "message": "temporary queue read failure"},
+        }))
+        .unwrap();
+    assert!(codex.queue_stale);
+    assert!(!codex.queue_pending());
+    assert!(codex.may_begin_by_itself());
+
+    // A server that never answers `thread/queue/list` must not hold readiness
+    // forever, yet reopening stays conservative and a late reply still lands.
+    let step = codex
+        .receive(json!({
+            "method": "thread/queue/changed",
+            "params": {"threadId": "thread-exact"},
+        }))
+        .unwrap();
+    let id = step.writes[0]["id"].clone();
+    let sent = codex
+        .pending
+        .values()
+        .find_map(Pending::queue_since)
+        .unwrap();
+    let almost = sent + QUEUE_PENDING_WAIT - std::time::Duration::from_millis(1);
+    assert!(codex.queue_pending_at(almost));
+    assert!(!codex.queue_pending_at(sent + QUEUE_PENDING_WAIT));
+    assert!(codex.may_begin_by_itself());
+
+    codex
+        .receive(json!({"id": id, "result": {"data": [], "nextCursor": null}}))
+        .unwrap();
+    assert!(!codex.queue_pending());
+    assert!(!codex.may_begin_by_itself());
+
+    // Queue mutations (`QueueAdd`) also hold readiness within
+    // `QUEUE_PENDING_WAIT` and keep reopening conservative if silent.
+    queue_turn(&mut codex, "turn-1", "inProgress");
+    let (add_id, _) = queue_message(&mut codex, "queued-item");
+    let added_at = codex
+        .pending
+        .values()
+        .find_map(Pending::queue_since)
+        .unwrap();
+    let almost = added_at + QUEUE_PENDING_WAIT - std::time::Duration::from_millis(1);
+    assert!(codex.queue_pending_at(almost));
+    assert!(!codex.queue_pending_at(added_at + QUEUE_PENDING_WAIT));
+    assert!(codex.may_begin_by_itself());
+    codex.receive(json!({"id": add_id, "result": {}})).unwrap();
+    assert!(codex.queue_pending(), "QueueAdd triggers QueueList");
 }
 
 #[test]

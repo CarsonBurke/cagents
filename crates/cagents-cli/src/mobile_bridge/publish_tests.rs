@@ -172,6 +172,7 @@ impl Repository for Desk {
             RepositoryRequest::GitHub { .. } => Ok(RepositoryReply::GitHub(GitHubRead {
                 availability: self.github.clone(),
                 head_repositories: Vec::new(),
+                remotes: None,
             })),
             RepositoryRequest::CommitFiles {
                 worktree,

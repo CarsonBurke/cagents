@@ -27,6 +27,7 @@ impl Carrier for SshCarrier {
             destination.admission(
                 unattended,
                 waiting_since,
+                shared_ssh::may_lead_shared_masters(),
                 shared_ssh::leads_shared_masters,
                 SystemTime::now(),
             )
@@ -34,7 +35,7 @@ impl Carrier for SshCarrier {
     }
 
     fn connect(&self, device: &Device, no_start: bool, plan: Plan) -> Result<Link, StartFailure> {
-        let mut command = session_ssh(&plan.route);
+        let mut command = session_ssh(&plan.route, plan.connect_timeout);
         command
             .args(["--", &device.host])
             .arg(remote_command(device, no_start));

@@ -19,7 +19,7 @@ zig = "0.17.1"
 # and a test lane, the one whose graph links it; see
 # docs/development.md#feature-boundaries.
 [vars]
-cli = "--locked --no-default-features --package cagents --package cagents-os --package cagents-ids --package cagents-install --package cagents-repository --package cagents-cli --package cagents-terminal-client --package cagents-work-client --package cagents-mobile-api"
+cli = "--locked --no-default-features --package cagents --package cagents-os --package cagents-ids --package cagents-install --package cagents-repository --package cagents-cli --package cagents-terminal-client --package cagents-work-client --package cagents-mobile-api --package cagents-window-keeper"
 host = "--locked --no-default-features --package cagents --package cagents-os --package cagents-ids --package cagents-install --package cagents-repository --package cagents-chat-host --package cagents-terminal-host --package cagents-stage --package cagents-git-watch --package cagents-source-control --package cagents-conversation-history --package cagents-fixture-workspace --package cagents-window-store --package cagents-host --package ghostty-vt --package ghostty-vt-sys --features cagents/host"
 ui = "--locked --no-default-features --package cagents --package cagents-os --package cagents-ids --package cagents-install --package cagents-repository --package cagents-ui --package cagents-ui-accounts --package cagents-ui-composer --package cagents-ui-kit --package cagents-terminal-client --package cagents-work-client --package cagents-ui-terminal --package cagents-ui-settings --package cagents-ui-transcript --package cagents-git-watch --package cagents-source-control --package cagents-conversation-history --package cagents-fixture-workspace --package cagents-window-store --package cagents-browser-import --package cagents-iced-contracts --package cagents-cosmic-text-contracts --package iced_wgpu --features cagents/ui"
 # The browser's profile import with the desktop keyring it ships with, which
@@ -257,6 +257,9 @@ run = [
 
 [tasks."test:ui"]
 description = "Test the UI lane"
+# The tests change and draw the whole window, so each gets the stack of the
+# application's main thread; see WINDOW_STACK in scripts/lane_manifest.py.
+env = { RUST_MIN_STACK = "8388608" }
 usage = 'arg "[cargo_args]..." var=#true double_dash="required" default="--all-targets" help="Cargo arguments, after --; they replace the default --all-targets"'
 run = [
   'eval "set -- $usage_cargo_args"; case " $* " in *" --all-targets "*) set -- "$@" --features cagents-ui/measurements,cagents-ui/browser-protocol-fixture ;; esac; case " $* " in *" --no-fail-fast "*) ;; *) set -- --no-fail-fast "$@" ;; esac; exec scripts/cargo-lane test {{vars.ui}} "$@"',

@@ -2,6 +2,16 @@
 use super::*;
 use crate::terminal::{LastAgentHint, ViewportAnchor};
 
+/// A terminal's directory, its conversation's name, its own title, and who
+/// runs it.
+type HostedTerminal = (
+    TerminalId,
+    PathBuf,
+    Option<String>,
+    Option<String>,
+    TerminalHandle,
+);
+
 #[derive(Default)]
 pub(super) struct Viewport {
     pub epoch: u64,
@@ -392,18 +402,24 @@ impl SharedPresentation {
     pub(in crate::host) fn hosted_terminals(
         &self,
         exclude_chats: &std::collections::HashSet<TerminalId>,
-    ) -> Vec<(
-        TerminalId,
-        PathBuf,
-        Option<String>,
-        Option<String>,
-        TerminalHandle,
-    )> {
-        let inner = self.lock();
-        inner
+    ) -> Vec<HostedTerminal> {
+        self.terminals_where(|id, worker| !exclude_chats.contains(id) && !worker.is_console_agent)
+    }
+
+    /// Captures the metadata of every terminal, also of one that shows a chat
+    /// or is an agent's console, which the directory leaves out.
+    pub(in crate::host) fn every_terminal(&self) -> Vec<HostedTerminal> {
+        self.terminals_where(|_, _| true)
+    }
+
+    fn terminals_where(
+        &self,
+        wanted: impl Fn(&TerminalId, &PresentationWorker) -> bool,
+    ) -> Vec<HostedTerminal> {
+        self.lock()
             .workers
             .iter()
-            .filter(|(id, worker)| !exclude_chats.contains(id) && !worker.is_console_agent)
+            .filter(|(id, worker)| wanted(id, worker))
             .map(|(&id, worker)| {
                 (
                     id,

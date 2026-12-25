@@ -24,7 +24,7 @@ use super::{
 };
 use crate::{
     control::{ControlClient, ControlError},
-    terminal_ipc::PROTOCOL_VERSION,
+    terminal_ipc::{OLDEST_PROTOCOL, PROTOCOL_VERSION},
     update::{UpdateError, UpdateJob, UpdatePhase},
 };
 
@@ -751,10 +751,12 @@ fn verify_selected_installation(
         && selected.installation.as_ref().is_some_and(|installation| {
             installation.marked
                 && installation.current.as_deref() == Some(version)
-                && selected.resolved.as_deref()
-                    == Some(
-                        format!("{}/versions/{version}/bin/cagents", installation.prefix).as_str(),
-                    )
+                && installation.current_tree.as_ref().is_some_and(|tree| {
+                    selected.resolved.as_deref()
+                        == Some(
+                            format!("{}/versions/{tree}/bin/cagents", installation.prefix).as_str(),
+                        )
+                })
         })
     {
         return Ok(());
@@ -820,7 +822,7 @@ impl Local {
         })?;
         let version = crate::version().to_owned();
         // A build copied into another version's tree must not pass for it.
-        if layout.version_root.file_name() != Some(version.as_ref()) {
+        if layout.version != version {
             return Err(io::Error::other(format!(
                 "this executable reports version {version} but is installed as {}",
                 layout.version_root.display()
@@ -942,9 +944,12 @@ struct Installation {
     marked: bool,
     /// The version `current` serves.
     current: Option<String>,
-    /// Whether the version this computer runs is already installed there.
+    /// Its folder below `versions`, which an update the device prepared for
+    /// itself doesn't name after the version alone.
+    current_tree: Option<String>,
+    /// Whether the version this computer runs was already sent there.
     has_wanted: bool,
-    /// The version that tree was staged beside, if it was staged.
+    /// The folder that version was staged beside, if it was staged.
     wanted_staged_beside: Option<String>,
 }
 
@@ -967,6 +972,26 @@ resolve_macos_cli() {
         remaining=$((remaining - 1))
     done
     return 1
+}
+tree_version() {
+    name=${1##*/} version=
+    if [ -f "$1/.cagents-files.json" ] && [ ! -L "$1/.cagents-files.json" ]; then
+        version=$(head -c 4096 "$1/.cagents-files.json" | LC_ALL=C tr ',{}' '\n\n\n' |
+            LC_ALL=C sed -n 's/^[[:space:]]*"version"[[:space:]]*:[[:space:]]*"\([0-9][0-9A-Za-z.+~-]*\)"[[:space:]]*$/\1/p' |
+            sed 1q)
+    fi
+    case $version in
+        '' | *..*)
+            version=${name%-base}
+            case $version in
+                *-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f])
+                    version=${version%-*}
+                    ;;
+                *) version=$name ;;
+            esac
+            ;;
+    esac
+    printf '%s\n' "$version"
 }
 os=$(uname -s)
 field os "$os"
@@ -1000,7 +1025,11 @@ case $resolved in
         field prefix "$prefix"
         [ ! -f "$prefix/.cagents-install-root" ] || field marked 1
         current=$(readlink "$prefix/current" 2>/dev/null) || current=
-        field current "${current#versions/}"
+        current=${current#versions/}
+        if [ -n "$current" ]; then
+            field current "$(tree_version "$prefix/versions/$current")"
+            field current_tree "$current"
+        fi
         if [ -d "$prefix/versions/$wanted" ]; then
             field has_wanted 1
             field wanted_staged_beside "$(cat "$prefix/versions/$wanted/$marker" 2>/dev/null)"
@@ -1078,6 +1107,7 @@ impl Remote {
                     match key {
                         "marked" => installation.marked = value == "1",
                         "current" => installation.current = some(value),
+                        "current_tree" => installation.current_tree = some(value),
                         "has_wanted" => installation.has_wanted = value == "1",
                         "wanted_staged_beside" => installation.wanted_staged_beside = some(value),
                         _ => {}
@@ -1121,7 +1151,8 @@ struct Plan {
 /// from the files it reads to learn them.
 trait Build {
     fn version(&self) -> &str;
-    fn can_send_linux(&self) -> bool;
+    /// Why a Linux device can't be sent this build, if it can't.
+    fn cannot_send_linux(&self) -> Option<&'static str>;
     fn required_glibc(&self) -> io::Result<Option<(Vec<u32>, String)>>;
 }
 
@@ -1129,8 +1160,16 @@ impl Build for Local {
     fn version(&self) -> &str {
         &self.version
     }
-    fn can_send_linux(&self) -> bool {
-        LINUX_BUILD
+    fn cannot_send_linux(&self) -> Option<&'static str> {
+        if !LINUX_BUILD {
+            Some("Updating a Linux device needs an installed x86-64 Linux build on this computer")
+        } else if !self.root.join("bin/cagents-ui").is_file() {
+            Some(
+                "This computer has only the parts of cagents that work without a screen, and a device needs all of them. Update it from a computer that has the cagents window",
+            )
+        } else {
+            None
+        }
     }
 
     fn required_glibc(&self) -> io::Result<Option<(Vec<u32>, String)>> {
@@ -1161,13 +1200,11 @@ fn plan(
                 note: None,
             });
         }
-        Daemon::Stopped | Daemon::Unknown(_)
-            if remote.off_path && remote.protocol == Some(PROTOCOL_VERSION) =>
-        {
+        Daemon::Stopped | Daemon::Unknown(_) if remote.off_path && speaks_with(remote) => {
             return refuse(remote.missing_profile_message(device));
         }
-        Daemon::Stopped if remote.protocol == Some(PROTOCOL_VERSION) => {
-            // Its daemon starts with the next connection, at this protocol.
+        Daemon::Stopped if speaks_with(remote) => {
+            // Its daemon starts with the next connection, and can be used.
             return Ok(Plan {
                 action: Action::Nothing,
                 note: None,
@@ -1234,10 +1271,8 @@ fn plan(
             remote.os, remote.arch
         ));
     }
-    if !local.can_send_linux() {
-        return refuse(
-            "Updating a Linux device needs an installed x86-64 Linux build on this computer".into(),
-        );
+    if let Some(reason) = local.cannot_send_linux() {
+        return refuse(reason.into());
     }
     let Some(theirs) = &remote.glibc else {
         return refuse(format!(
@@ -1293,7 +1328,7 @@ fn plan(
         }
     } else if installation.has_wanted
         && installation.wanted_staged_beside.is_some()
-        && installation.wanted_staged_beside == installation.current
+        && installation.wanted_staged_beside == installation.current_tree
     {
         // Staged by an earlier run that stopped before the handover.
         Action::Upgrade {
@@ -1353,6 +1388,14 @@ fn newer<Build>(remote: &Remote, daemon: &Daemon<Build>) -> Option<u16> {
     .filter(|actual| *actual > PROTOCOL_VERSION)
 }
 
+/// Whether this computer can use the daemon that the device's own `cagents`
+/// would start.
+fn speaks_with(remote: &Remote) -> bool {
+    remote
+        .protocol
+        .is_some_and(|protocol| (OLDEST_PROTOCOL..=PROTOCOL_VERSION).contains(&protocol))
+}
+
 /// The release a device already usable from this computer runs, when it is
 /// older than `ours`. A stopped daemon's is the one its CLI would start.
 /// Builds of one release can't be told apart by age, and one that has a newer
@@ -1371,7 +1414,7 @@ fn usable_older<'a>(
     }
     match daemon {
         Daemon::Compatible(version) => version.as_deref(),
-        Daemon::Stopped if remote.protocol == Some(PROTOCOL_VERSION) => installed,
+        Daemon::Stopped if speaks_with(remote) => installed,
         _ => None,
     }
     .filter(|version| is_older_release(version, ours))
