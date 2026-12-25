@@ -2153,6 +2153,15 @@ impl State {
         }
     }
 
+    /// The file at `path` when words written on it wait to be sent. An empty
+    /// comment has nothing to lose.
+    pub(super) fn written_on(&self, path: Option<&Path>) -> Option<&str> {
+        let composer = self.discussion.composer.as_ref()?;
+        self.draft_path()
+            .filter(|draft| path == Some(Path::new(draft)))
+            .filter(|_| !composer.content.text().trim().is_empty())
+    }
+
     /// Whether a comment is being written on a line `path` had before.
     pub(super) fn writes_on_old_line_of(&self, path: &RepoPath) -> bool {
         self.discussion.composer.as_ref().is_some_and(|composer| {

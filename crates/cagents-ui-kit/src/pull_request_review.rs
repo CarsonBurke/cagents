@@ -449,9 +449,9 @@ pub enum Effect {
     Steward(crate::steward_ui::Command),
     /// Put what the person wrote about it in an agent's chat.
     AskAgent(AgentAsk),
-    /// Say that viewed marks on a pull request the person has left were
-    /// refused.
-    MarksRefused(String),
+    /// Say that something the person asked for was refused, where nothing in
+    /// the review may show it.
+    Refused(String),
 }
 
 /// What a person has to say to an agent about a pull request.
@@ -1552,9 +1552,8 @@ pub struct AppliedRepositoryEffects {
     pub steward: Option<crate::steward_ui::Command>,
     /// What the person wants to ask an agent, if anything (last wins).
     pub ask_agent: Option<AgentAsk>,
-    /// Which viewed marks were refused after the person left, if any (last
-    /// wins).
-    pub marks_refused: Option<String>,
+    /// What was refused that the review may not show, if anything (last wins).
+    pub refused: Option<String>,
 }
 
 impl State {
@@ -1582,7 +1581,7 @@ impl State {
             merge: None,
             steward: None,
             ask_agent: None,
-            marks_refused: None,
+            refused: None,
         };
         // Before the file an effect opens is shown, or not, for them.
         runtime.set_discussed_files(self.discussed_files());
@@ -1620,7 +1619,7 @@ impl State {
                 Effect::Merge(asked) => applied.merge = Some(asked),
                 Effect::Steward(command) => applied.steward = Some(command),
                 Effect::AskAgent(ask) => applied.ask_agent = Some(ask),
-                Effect::MarksRefused(said) => applied.marks_refused = Some(said),
+                Effect::Refused(said) => applied.refused = Some(said),
             }
         }
         applied
@@ -1661,10 +1660,80 @@ impl State {
             );
             ActionTask::none()
         } else {
-            self.update(action)
+            match self.step_past_changes(action, runtime) {
+                Some(action) => self.update(action),
+                None => ActionTask::none(),
+            }
         };
         let applied = self.apply_repository_effects(card, runtime);
         (task, applied)
+    }
+
+    /// Turns a step past the changes of the file `runtime` shows into opening
+    /// the file beside it, at the change nearest to the one left. Any other
+    /// action stays as it is. `None` while a comment on the file is half
+    /// written, which going on would leave out of sight.
+    fn step_past_changes(
+        &mut self,
+        action: Action,
+        runtime: &mut crate::repository_widget::RepositoryRuntime,
+    ) -> Option<Action> {
+        use crate::repository_widget::DiffStart;
+
+        let (forward, start) = match action {
+            Action::NextChange => (true, DiffStart::FirstChange),
+            Action::PreviousChange => (false, DiffStart::LastChange),
+            action => return Some(action),
+        };
+        let Some(next) = self.file_past_changes(runtime, forward) else {
+            return Some(action);
+        };
+        if let Some(path) = self.written_on(runtime.selected_path()) {
+            let said = format!(
+                "You’re writing a comment on {path}. Send or cancel it before going on to another file."
+            );
+            self.effects.push(Effect::Refused(said));
+            return None;
+        }
+        let path = self.files[next].entry.path.clone();
+        runtime.open_at(path.as_path().to_owned(), start);
+        Some(Action::SelectFile(path))
+    }
+
+    /// Whether the next change, or with `forward` false the one before, is in
+    /// another file than the one `runtime` shows.
+    pub fn goes_past_changes(
+        &self,
+        runtime: &crate::repository_widget::RepositoryRuntime,
+        forward: bool,
+    ) -> bool {
+        self.file_past_changes(runtime, forward).is_some()
+    }
+
+    /// The file the next change is in, or with `forward` false the one
+    /// before, once the file `runtime` shows has none left that way. `None` at
+    /// the list's ends, and while the selected file is still to be opened.
+    fn file_past_changes(
+        &self,
+        runtime: &crate::repository_widget::RepositoryRuntime,
+        forward: bool,
+    ) -> Option<usize> {
+        // A shell can show a file of its own beside an open review.
+        if self.selected.is_none()
+            || self.opening_waits
+            || !runtime.reviews_pull_request()
+            || !runtime.ends_changes(forward)
+            || runtime.blocks_navigation()
+        {
+            return None;
+        }
+        // Back may have gone to another file than the selected one.
+        let path = runtime.selected_path()?;
+        let shown = self
+            .files
+            .iter()
+            .position(|file| file.entry.path.as_path() == path)?;
+        self.file_beside(Some(shown), forward)
     }
 
     /// Whether `runtime` shows another file or version than the selected one,
@@ -3245,17 +3314,33 @@ impl State {
         if direction < 0 && self.shows_description() {
             return;
         }
-        let files: Vec<usize> = self.rows.iter().filter_map(|row| row.file).collect();
-        if files.is_empty() {
+        if self.files.is_empty() {
             return;
         }
         let current = self
             .selected
             .as_ref()
-            .and_then(|path| self.file_index(path))
-            .and_then(|index| files.iter().position(|file| *file == index));
+            .and_then(|path| self.file_index(path));
+        let Some(index) = self.file_beside(current, direction > 0) else {
+            if direction < 0 && self.description.is_some() {
+                self.leave_file();
+            }
+            return;
+        };
+        if self.selected.as_ref() == Some(&self.files[index].entry.path) {
+            return;
+        }
+        self.select_file(self.files[index].entry.path.clone());
+    }
+
+    /// The file after `current` in the tree, or with `forward` false the one
+    /// before, past the viewed ones while those are hidden. With no `current`,
+    /// the first or the last.
+    fn file_beside(&self, current: Option<usize>, forward: bool) -> Option<usize> {
+        let files: Vec<usize> = self.rows.iter().filter_map(|row| row.file).collect();
+        let current = current.and_then(|current| files.iter().position(|index| *index == current));
         let visible = |index: &&usize| !self.hide_viewed || !self.files[**index].viewed;
-        let next = if direction > 0 {
+        let next = if forward {
             files
                 .iter()
                 .skip(current.map_or(0, |position| position + 1))
@@ -3266,16 +3351,7 @@ impl State {
                 .rev()
                 .find(visible)
         };
-        let Some(&index) = next else {
-            if direction < 0 && self.description.is_some() {
-                self.leave_file();
-            }
-            return;
-        };
-        if self.selected.as_ref() == Some(&self.files[index].entry.path) {
-            return;
-        }
-        self.select_file(self.files[index].entry.path.clone());
+        next.copied()
     }
 
     /// The header row: which pull request is under review and the controls

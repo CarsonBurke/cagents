@@ -129,6 +129,7 @@ impl Cagents {
             Some(crate::ui_controls::toolbar_actions(review_controls)),
             &crate::shortcut_hints::EditorChords::workspace(&self.settings.keyboard_shortcuts),
             self.tab_focus(),
+            [false, true].map(|forward| review.goes_past_changes(&pane.runtime, forward)),
             Message::Repository,
         ) {
             main.push(toolbar);

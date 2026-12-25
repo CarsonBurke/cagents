@@ -1265,7 +1265,7 @@ impl Cagents {
             ) if matches!(event, keyboard::Event::KeyPressed { repeat: true, .. })
                 && self.workspace.focused().is_some_and(|card| {
                     let forward = command == workspace_widget::GlobalShortcut::ReviewNextChange;
-                    self.file_past_changes(card, forward).is_some()
+                    self.goes_past_changes(card, forward)
                 }) =>
             {
                 (Task::none(), Projection::Unchanged)
