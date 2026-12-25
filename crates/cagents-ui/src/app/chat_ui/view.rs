@@ -3369,7 +3369,7 @@ fn noted_refusal(request: &chat::Request) -> Option<&chat::Choice> {
 pub(super) fn denial_noted(request: &chat::Request, answers: &Answers) -> bool {
     answers
         .get(&(request.id.clone(), chat::DENIAL_NOTE.to_owned()))
-        .is_some_and(|values| values.iter().any(|value| !value.trim().is_empty()))
+        .is_some_and(|value| !value.typed.trim().is_empty())
 }
 
 /// The box a refusal's note is written in.
@@ -4383,7 +4383,7 @@ fn earlier_history_view(target: Target, loading: bool, blocked: bool) -> Element
 }
 
 /// What a reader has typed or picked so far, keyed by request and field.
-pub(super) type Answers = HashMap<(String, String), Vec<String>>;
+pub(super) type Answers = HashMap<(String, String), FieldValue>;
 
 /// One thing a question asks for: its own prompt, the answers the
 /// provider offered for it, and a box for an answer of the reader's own
@@ -4407,7 +4407,7 @@ fn field_view<'a>(
     with_keys: bool,
 ) -> Element<'a, Message> {
     let field = &request.fields[index];
-    let values = answers.get(&(request.id.clone(), field.id.clone()));
+    let answer = answers.get(&(request.id.clone(), field.id.clone()));
     let mut rows: Vec<Element<'a, Message>> = Vec::new();
     if !field.label.is_empty() {
         rows.push(
@@ -4434,7 +4434,7 @@ fn field_view<'a>(
         );
     }
     for (offered, choice) in field.choices.iter().enumerate() {
-        let selected = values.is_some_and(|values| values.contains(&choice.id));
+        let selected = answer.is_some_and(|answer| answer.chosen.contains(&choice.id));
         let mut label: Vec<Element<'a, Message>> = vec![
             design::body(choice.label.as_str())
                 .width(Length::Fill)
@@ -4497,17 +4497,8 @@ fn field_view<'a>(
             crate::interaction::radio(control, selected)
         });
     }
-    // A field that takes one of its answers and nothing else gets no box to
-    // type in: it would only collect an answer the agent refuses.
-    if !field.choices_only || field.choices.is_empty() {
-        let typed = values
-            .and_then(|values| {
-                values
-                    .iter()
-                    .find(|value| !field.choices.iter().any(|choice| &choice.id == *value))
-            })
-            .map(String::as_str)
-            .unwrap_or("");
+    if field_value::takes_typed(field) {
+        let typed = answer.map_or("", |answer| answer.typed.as_str());
         let request_id = request.id.clone();
         let field_id = field.id.clone();
         // Claude uses the whole question as the field ID and the label as a
@@ -4803,7 +4794,11 @@ fn question_choice_id(
 }
 
 /// The box for an answer of the reader's own to a question's `field`.
-fn question_text_id(target: Target, request: &chat::Request, field: usize) -> widget::Id {
+pub(super) fn question_text_id(
+    target: Target,
+    request: &chat::Request,
+    field: usize,
+) -> widget::Id {
     widget::Id::new(format!("chat.{}.{}.{field}", target.card, request.id))
 }
 
@@ -4819,11 +4814,11 @@ pub(super) fn question_start_id(
         .iter()
         .enumerate()
         .find(|(_, field)| field.id != chat::DENIAL_NOTE)?;
-    let chosen = answers.get(&(request.id.clone(), field.id.clone()));
+    let answer = answers.get(&(request.id.clone(), field.id.clone()));
     let choice = field
         .choices
         .iter()
-        .position(|choice| chosen.is_some_and(|chosen| chosen.contains(&choice.id)))
+        .position(|choice| answer.is_some_and(|answer| answer.chosen.contains(&choice.id)))
         .or_else(|| (!field.choices.is_empty()).then_some(0));
     Some(match choice {
         Some(choice) => question_choice_id(target, request, index, choice),

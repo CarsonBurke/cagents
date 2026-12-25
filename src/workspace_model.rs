@@ -1430,7 +1430,7 @@ pub fn linked_worktrees(repository: &Path) -> Vec<PathBuf> {
 /// (`gitdir: PATH`) or a worktree's administrative `gitdir` file (`PATH`).
 /// A relative path is relative to the checkout or administrative directory
 /// holding it, which joining it to that directory resolves.
-fn gitdir_line(file: &Path) -> Option<PathBuf> {
+pub(crate) fn gitdir_line(file: &Path) -> Option<PathBuf> {
     use std::io::Read;
     let mut text = String::new();
     // Both files hold one line; a larger one is not a pointer file.

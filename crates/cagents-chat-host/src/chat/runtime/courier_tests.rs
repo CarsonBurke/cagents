@@ -857,9 +857,23 @@ fn an_unconfirmed_stop_holds_the_courier_and_a_run_until_it_is_answered() {
     );
     assert!(run.unwrap_err().run_busy());
     assert_eq!(fixture.prompt_count(), 0);
+    // Nor does an account switch or an update close it yet.
+    assert_eq!(
+        fixture.handle.check_update_readiness().unwrap(),
+        UpdateReadiness::Unready
+    );
+    let generation = fixture.handle.snapshot(None).unwrap().generation;
+    assert_eq!(
+        fixture.handle.try_close_if_idle(generation).unwrap(),
+        IdleCloseOutcome::Unready
+    );
 
     let announced = fixture.prompt_available_count();
     fixture.set_state("stopped");
+    assert_eq!(
+        fixture.handle.check_update_readiness().unwrap(),
+        UpdateReadiness::Idle
+    );
     assert!(fixture.handle.takes_courier());
     assert_eq!(fixture.prompt_available_count(), announced + 1);
 
@@ -868,6 +882,11 @@ fn an_unconfirmed_stop_holds_the_courier_and_a_run_until_it_is_answered() {
     assert_eq!(fixture.handle.courier_entry(), Some(CourierEntry::Steer));
     fixture.set_state("stopping");
     assert_eq!(fixture.handle.courier_entry(), None);
+    // A turn that never ends can still be updated past, like any other.
+    assert_eq!(
+        fixture.handle.check_update_readiness().unwrap(),
+        UpdateReadiness::Busy
+    );
     fixture.close();
 }
 
