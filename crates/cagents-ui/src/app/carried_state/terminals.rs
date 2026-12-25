@@ -102,11 +102,10 @@ impl Owed {
     }
 
     fn same_host(&self, current: Option<&str>) -> bool {
-        match (self.host.as_deref(), current) {
-            (Some(left), Some(now)) => left == now,
-            (None, None) => true,
-            _ => false,
-        }
+        self.host
+            .as_deref()
+            .zip(current)
+            .is_some_and(|(left, now)| left == now)
     }
 }
 
@@ -124,11 +123,10 @@ struct Settling {
 
 impl Settling {
     fn same_host(&self, current: Option<&str>) -> bool {
-        match (self.host.as_deref(), current) {
-            (Some(left), Some(now)) => left == now,
-            (None, None) => true,
-            _ => false,
-        }
+        self.host
+            .as_deref()
+            .zip(current)
+            .is_some_and(|(left, now)| left == now)
     }
 }
 
@@ -137,7 +135,7 @@ struct Observed {
     terminal: TerminalId,
     generation: u64,
     reader_moves: u64,
-    find_stamp: u64,
+    find_revision: u64,
 }
 
 #[derive(Default)]
@@ -150,9 +148,16 @@ pub(super) struct Terminals {
     carried: HashMap<CardId, Look>,
     /// Fast-path guard so unchanged terminals cost nothing in `carry_changes`.
     observed: HashMap<CardId, Observed>,
+    /// Cards whose carried scrollback place was yielded before a live primary
+    /// grid arrived, preventing `sync_carried_terminal` from resurrecting it
+    /// from `carried` while `Loading`/detached/`rows == 0`.
+    place_cleared: HashSet<CardId>,
     /// Cards whose owed/settling state was yielded and need re-syncing even if
     /// no live `CardRuntime::Terminal` is currently attached.
     dirty: Vec<CardId>,
+    /// `durable.cards.structural_revision()` when stale tracked cards were last
+    /// swept, so unrelated updates skip scanning the maps.
+    cards_revision: Option<u64>,
 }
 
 impl Cagents {
@@ -172,6 +177,7 @@ impl Cagents {
         self.carried.terminals.owed.remove(&card);
         self.carried.terminals.settling.remove(&card);
         self.carried.terminals.observed.remove(&card);
+        self.carried.terminals.place_cleared.remove(&card);
         if self.carried.terminals.carried.remove(&card).is_some() {
             self.carried.set::<()>(CarriedKey::Card(card), LOOK, None);
         }
@@ -208,6 +214,7 @@ impl Cagents {
             }
         }
         if changed {
+            self.carried.terminals.place_cleared.insert(card);
             self.carried.terminals.observed.remove(&card);
             self.carried.terminals.dirty.push(card);
         }
@@ -270,8 +277,11 @@ impl Cagents {
             if reader_moves != 0 {
                 // The reader already scrolled, typed, or cleared this terminal
                 // before its carried place could be applied.
-                if let Some(owed) = self.carried.terminals.owed.get_mut(&card) {
-                    owed.place = None;
+                if let Some(owed) = self.carried.terminals.owed.get_mut(&card)
+                    && owed.place.take().is_some()
+                {
+                    self.carried.terminals.place_cleared.insert(card);
+                    self.carried.terminals.dirty.push(card);
                 }
                 self.carried.terminals.observed.remove(&card);
             }
@@ -407,6 +417,10 @@ impl Cagents {
                 }
             };
             if done {
+                if handle.reader_moves() != self.carried.terminals.settling[&card].reader_moves {
+                    self.carried.terminals.place_cleared.insert(card);
+                    self.carried.terminals.dirty.push(card);
+                }
                 self.carried.terminals.settling.remove(&card);
                 self.carried.terminals.observed.remove(&card);
             } else if let Some((place, same_host, moves)) = resend {
@@ -429,73 +443,81 @@ impl Cagents {
     }
 
     pub(super) fn carry_terminals(&mut self) {
-        let has_stale = self
-            .carried
-            .terminals
-            .carried
-            .iter()
-            .any(|(&card, look)| self.open_terminal_id(card) != look.terminal)
-            || self
+        let cards_revision = self.durable.cards.structural_revision();
+        if self.carried.terminals.cards_revision != Some(cards_revision) {
+            self.carried.terminals.cards_revision = Some(cards_revision);
+            let has_stale = self
                 .carried
                 .terminals
-                .owed
+                .carried
                 .iter()
-                .any(|(&card, owed)| self.open_terminal_id(card) != Some(owed.terminal))
-            || self
-                .carried
-                .terminals
-                .settling
-                .iter()
-                .any(|(&card, settling)| self.open_terminal_id(card) != Some(settling.terminal))
-            || self
-                .carried
-                .terminals
-                .observed
-                .iter()
-                .any(|(&card, observed)| self.open_terminal_id(card) != Some(observed.terminal));
-        if has_stale {
-            let stale: Vec<_> = self
-                .carried
-                .terminals
-                .carried
-                .keys()
-                .chain(self.carried.terminals.owed.keys())
-                .chain(self.carried.terminals.settling.keys())
-                .chain(self.carried.terminals.observed.keys())
-                .copied()
-                .collect::<HashSet<_>>()
-                .into_iter()
-                .filter(|&card| {
-                    let current = self.open_terminal_id(card);
-                    current.is_none()
-                        || self
-                            .carried
-                            .terminals
-                            .carried
-                            .get(&card)
-                            .is_some_and(|look| look.terminal != current)
-                        || self
-                            .carried
-                            .terminals
-                            .owed
-                            .get(&card)
-                            .is_some_and(|owed| Some(owed.terminal) != current)
-                        || self
-                            .carried
-                            .terminals
-                            .settling
-                            .get(&card)
-                            .is_some_and(|settling| Some(settling.terminal) != current)
-                        || self
-                            .carried
-                            .terminals
-                            .observed
-                            .get(&card)
-                            .is_some_and(|observed| Some(observed.terminal) != current)
-                })
-                .collect();
-            for card in stale {
-                self.forget_carried_terminal(card);
+                .any(|(&card, look)| self.open_terminal_id(card) != look.terminal)
+                || self
+                    .carried
+                    .terminals
+                    .owed
+                    .iter()
+                    .any(|(&card, owed)| self.open_terminal_id(card) != Some(owed.terminal))
+                || self
+                    .carried
+                    .terminals
+                    .settling
+                    .iter()
+                    .any(|(&card, settling)| {
+                        self.open_terminal_id(card) != Some(settling.terminal)
+                    })
+                || self
+                    .carried
+                    .terminals
+                    .observed
+                    .iter()
+                    .any(|(&card, observed)| {
+                        self.open_terminal_id(card) != Some(observed.terminal)
+                    });
+            if has_stale {
+                let stale: Vec<_> = self
+                    .carried
+                    .terminals
+                    .carried
+                    .keys()
+                    .chain(self.carried.terminals.owed.keys())
+                    .chain(self.carried.terminals.settling.keys())
+                    .chain(self.carried.terminals.observed.keys())
+                    .copied()
+                    .collect::<HashSet<_>>()
+                    .into_iter()
+                    .filter(|&card| {
+                        let current = self.open_terminal_id(card);
+                        current.is_none()
+                            || self
+                                .carried
+                                .terminals
+                                .carried
+                                .get(&card)
+                                .is_some_and(|look| look.terminal != current)
+                            || self
+                                .carried
+                                .terminals
+                                .owed
+                                .get(&card)
+                                .is_some_and(|owed| Some(owed.terminal) != current)
+                            || self
+                                .carried
+                                .terminals
+                                .settling
+                                .get(&card)
+                                .is_some_and(|settling| Some(settling.terminal) != current)
+                            || self
+                                .carried
+                                .terminals
+                                .observed
+                                .get(&card)
+                                .is_some_and(|observed| Some(observed.terminal) != current)
+                    })
+                    .collect();
+                for card in stale {
+                    self.forget_carried_terminal(card);
+                }
             }
         }
 
@@ -517,16 +539,16 @@ impl Cagents {
             if handle.terminal_id() != terminal {
                 continue;
             }
-            let find_stamp = self
+            let find_revision = self
                 .terminal_ui
                 .find
                 .get(&card)
-                .map_or(0, terminal_ui::Find::carry_stamp);
+                .map_or(0, terminal_ui::Find::carry_revision);
             let observed = Observed {
                 terminal,
                 generation: handle.generation(),
                 reader_moves: handle.reader_moves(),
-                find_stamp,
+                find_revision,
             };
             if self.carried.terminals.observed.get(&card) == Some(&observed) {
                 continue;
@@ -547,28 +569,38 @@ impl Cagents {
             Some(CardRuntime::Terminal(handle)) if handle.terminal_id() == terminal => Some(handle),
             _ => None,
         };
+        let live_primary_scroll = handle.and_then(|handle| {
+            let snapshot = handle.snapshot();
+            (!snapshot.detached && snapshot.rows > 0 && !snapshot.scroll.alternate_screen)
+                .then_some(snapshot.scroll)
+        });
+        if live_primary_scroll.is_some() {
+            self.carried.terminals.place_cleared.remove(&card);
+        }
+
         let previous = self.carried.terminals.carried.get(&card);
         let owed = self.carried.terminals.owed.get(&card);
         let settling = self.carried.terminals.settling.get(&card);
+        let owed_place = owed.and_then(|owed| owed.place);
+        let settling_place = settling.map(|settling| settling.place);
+        let owed_find = owed.and_then(|owed| owed.find.clone());
 
-        let place = if let Some(place) = owed.and_then(|owed| owed.place) {
+        let place = if let Some(place) = owed_place {
             Some(place)
-        } else if let Some(settling) = settling {
-            Some(settling.place)
-        } else if let Some(handle) = handle {
-            let snapshot = handle.snapshot();
-            if !snapshot.detached && snapshot.rows > 0 && !snapshot.scroll.alternate_screen {
-                Place::of(snapshot.scroll)
-            } else {
-                // Hibernated, still connecting, or on alternate screen:
-                // preserve the last known primary-screen scrollback place.
-                previous.and_then(|look| look.place)
-            }
+        } else if let Some(place) = settling_place {
+            Some(place)
+        } else if let Some(scroll) = live_primary_scroll {
+            Place::of(scroll)
+        } else if self.carried.terminals.place_cleared.contains(&card) {
+            None
         } else {
+            // Hibernated, still connecting, or on alternate screen:
+            // preserve the last known primary-screen scrollback place.
             previous.and_then(|look| look.place)
         };
 
-        let find = if let Some(find) = owed.and_then(|owed| owed.find.clone()) {
+        let has_owed_find = owed_find.is_some();
+        let find = if let Some(find) = owed_find {
             Some(find)
         } else {
             self.terminal_ui
@@ -577,10 +609,18 @@ impl Cagents {
                 .and_then(terminal_ui::Find::carried)
         };
 
-        let host = handle
-            .and_then(|handle| host_of(handle.host_proof()))
-            .or_else(|| owed.and_then(|owed| owed.host.clone()))
-            .or_else(|| previous.and_then(|look| look.host.clone()));
+        // While unapplied or settling state still carries coordinates from the
+        // previous daemon, preserve that daemon's host identity so a kill
+        // before it settles does not re-tag old coordinates with the successor.
+        let host = if owed_place.is_some() || has_owed_find {
+            owed.and_then(|owed| owed.host.clone())
+        } else if settling_place.is_some() {
+            settling.and_then(|settling| settling.host.clone())
+        } else {
+            handle
+                .and_then(|handle| host_of(handle.host_proof()))
+                .or_else(|| previous.and_then(|look| look.host.clone()))
+        };
 
         let next = Look {
             terminal: Some(terminal),
@@ -680,7 +720,9 @@ mod tests {
         fn attach_surface(&mut self, incarnation: &str) -> TerminalSurface {
             let (handle, drain) = HostedTerminalHandle::queued_commands_for_test(self.terminal);
             let surface = TerminalSurface::from(handle);
-            surface.set_proof_for_test(proof(incarnation));
+            let expected = proof(incarnation);
+            surface.set_proof_for_test(expected.clone());
+            assert_eq!(surface.host_proof(), Some(expected));
             self.app
                 .cards
                 .insert(self.card, CardRuntime::Terminal(surface.clone()));
@@ -1035,6 +1077,172 @@ mod tests {
         let find = carried.find.expect("find carried");
         assert!(find.query.is_empty(), "oversized query must be withheld");
         assert_eq!(find.selected, None);
+    }
+
+    #[test]
+    fn kill_during_daemon_handover_before_settling_preserves_provenance_and_find_selection() {
+        let mut window = Window::new("inc-1");
+        // top = 750 + 100 = 850, end = 1000 + 100 = 1100 (250 rows above end).
+        window.publish(750, 1000, 100);
+        drop(
+            window
+                .app
+                .update(Message::TerminalFind(terminal_ui::Action::Open(
+                    window.card,
+                ))),
+        );
+        drop(
+            window
+                .app
+                .update(Message::TerminalFind(terminal_ui::Action::Query(
+                    window.card,
+                    "needle".into(),
+                ))),
+        );
+        let request = window
+            .take_commands()
+            .into_iter()
+            .rev()
+            .find_map(|cmd| match cmd {
+                QueuedCommandForTest::Search { request, .. } => Some(request),
+                _ => None,
+            })
+            .expect("search issued");
+        window.app.terminal_search_results(
+            window.card,
+            request,
+            "needle".into(),
+            vec![search_match(500), search_match(900), search_match(1050)],
+            false,
+        );
+        // Step so index 1 (row 900, selected_from_end = 1) is selected.
+        drop(
+            window
+                .app
+                .update(Message::TerminalFind(terminal_ui::Action::Next(
+                    window.card,
+                    false,
+                ))),
+        );
+        assert_eq!(window.app.terminal_ui.find[&window.card].selected, 1);
+        let original_host = host_of(Some(proof("inc-1")));
+
+        window.killed();
+
+        // Attach to successor daemon `inc-2`; before any grid arrives, carried
+        // state must keep `inc-1` provenance rather than re-tagging with `inc-2`.
+        window.attach_surface("inc-2");
+        settle(&mut window.app);
+        let before_grid = window.stored_look().expect("carried before grid");
+        assert_eq!(before_grid.host, original_host);
+        assert_eq!(
+            before_grid.place,
+            Some(Place {
+                top: 850,
+                end: 1100
+            })
+        );
+
+        // Successor daemon delivers initial bottom grid (400 rows, pruned = 0).
+        window.publish(376, 400, 0);
+        let commands = window.take_commands();
+        assert!(commands.contains(&QueuedCommandForTest::Scroll(TerminalScroll::Row(150))));
+        assert!(commands.iter().any(|cmd| matches!(
+            cmd,
+            QueuedCommandForTest::Search { query, .. } if query == "needle"
+        )));
+
+        // Still settling (no scrolled frame and no SearchResults yet): host
+        // remains `inc-1` for the settling place, and stale `inc-1` match
+        // coordinates were stripped from Find while `selected_from_end` stayed.
+        let while_settling = window.stored_look().expect("carried while settling");
+        assert_eq!(while_settling.host, original_host);
+        assert_eq!(
+            while_settling.place,
+            Some(Place {
+                top: 850,
+                end: 1100
+            })
+        );
+        let kept_find = while_settling.find.expect("find still carried");
+        assert_eq!(kept_find.selected, None);
+        assert_eq!(kept_find.selected_from_end, Some(1));
+
+        // Kill again before `inc-2` replies with the scrolled frame or results.
+        window.killed();
+        window.attach_surface("inc-2");
+        window.publish(376, 400, 0);
+        let commands = window.take_commands();
+        assert!(commands.contains(&QueuedCommandForTest::Scroll(TerminalScroll::Row(150))));
+        let reopened_request = commands
+            .iter()
+            .find_map(|cmd| match cmd {
+                QueuedCommandForTest::Search { request, query, .. } if query == "needle" => {
+                    Some(*request)
+                }
+                _ => None,
+            })
+            .expect("find re-searched after second kill");
+
+        // Search results arrive on `inc-2`: re-selects index 1 via `selected_from_end`.
+        window.app.terminal_search_results(
+            window.card,
+            reopened_request,
+            "needle".into(),
+            vec![search_match(10), search_match(200), search_match(350)],
+            false,
+        );
+        assert_eq!(window.app.terminal_ui.find[&window.card].selected, 1);
+
+        // Once the scrolled frame arrives, settling finishes and host updates to `inc-2`.
+        window.publish(150, 400, 0);
+        assert!(window.app.carried.terminals.settling.is_empty());
+        let settled = window.stored_look().expect("carried after settling");
+        assert_eq!(settled.host, host_of(Some(proof("inc-2"))));
+        assert_eq!(settled.place, Some(Place { top: 150, end: 400 }));
+    }
+
+    #[test]
+    fn yielding_carried_place_while_loading_or_detached_clears_it_on_disk() {
+        // Case 1: yielding place while still `Loading` removes place on disk
+        // without resurrecting it from `previous`, while keeping Find intact.
+        let mut window = Window::new("inc-1");
+        window.publish(120, 500, 0);
+        drop(
+            window
+                .app
+                .update(Message::TerminalFind(terminal_ui::Action::Open(
+                    window.card,
+                ))),
+        );
+        drop(
+            window
+                .app
+                .update(Message::TerminalFind(terminal_ui::Action::Query(
+                    window.card,
+                    "needle".into(),
+                ))),
+        );
+        window.killed();
+        window.app.yield_carried_terminal_place(window.card);
+        settle(&mut window.app);
+        let after_yield = window.stored_look().expect("find still carried");
+        assert_eq!(after_yield.place, None);
+        assert_eq!(
+            after_yield.find.as_ref().map(|f| f.query.as_str()),
+            Some("needle")
+        );
+
+        // Case 2: user scrolls while surface is attached with `rows == 0`
+        // (no grid yet): carried place is cleared on disk immediately.
+        let mut window = Window::new("inc-1");
+        window.publish(120, 500, 0);
+        window.killed();
+        let surface = window.attach_surface("inc-1");
+        surface.scroll_lines(-3).unwrap();
+        let _ = window.take_commands();
+        settle(&mut window.app);
+        assert_eq!(window.stored_look(), None);
     }
 
     #[test]

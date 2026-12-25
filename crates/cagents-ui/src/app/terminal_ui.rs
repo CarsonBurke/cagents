@@ -1066,17 +1066,6 @@ struct RestoredSelection {
     selected_from_end: Option<usize>,
 }
 
-fn hash_match(found: crate::terminal::SearchMatch, state: &mut impl std::hash::Hasher) {
-    use std::hash::Hash;
-    (
-        found.start_row,
-        found.start_column,
-        found.end_row,
-        found.end_column,
-    )
-        .hash(state);
-}
-
 #[derive(Default)]
 pub(super) struct Find {
     pub open: bool,
@@ -1107,6 +1096,9 @@ pub(super) struct Find {
     /// The carried match to re-select when the first search results arrive
     /// after reopening, before `matches` has been populated.
     restored_selected: Option<RestoredSelection>,
+    /// Bumped whenever carried-state-relevant fields change so `carry_changes`
+    /// avoids re-hashing the query on unrelated updates.
+    carry_revision: u64,
 }
 
 /// The row of a match the view was sent to. The view gets there a round trip
@@ -1221,50 +1213,20 @@ impl Find {
             },
         };
         self.matches = matches.into();
+        self.note_changed();
         std::mem::take(&mut self.unanswered)
             .then(|| self.matches.get(self.selected).copied())
             .flatten()
             .inspect(|found| self.shown = Some(Shown::sent_to(*found)))
     }
 
-    /// Changes whenever [`Self::carried`] may have. Returns `0` when Find is
-    /// closed so the hot path in `carry_changes` does no hashing.
-    pub(super) fn carry_stamp(&self) -> u64 {
-        use std::hash::{Hash, Hasher};
-        if !self.open {
-            return 0;
-        }
-        let mut stamp = crate::fingerprint::hasher();
-        true.hash(&mut stamp);
-        self.query.hash(&mut stamp);
-        self.case_sensitive.hash(&mut stamp);
-        self.origin.hash(&mut stamp);
-        match self.matches.get(self.selected).copied() {
-            Some(found) => {
-                1_u8.hash(&mut stamp);
-                hash_match(found, &mut stamp);
-                self.matches
-                    .len()
-                    .saturating_sub(1)
-                    .saturating_sub(self.selected)
-                    .hash(&mut stamp);
-            }
-            None => match self.restored_selected {
-                Some(restored) => {
-                    2_u8.hash(&mut stamp);
-                    restored.same_host.hash(&mut stamp);
-                    restored.selected.is_some().hash(&mut stamp);
-                    if let Some(found) = restored.selected {
-                        hash_match(found, &mut stamp);
-                    }
-                    restored.selected_from_end.hash(&mut stamp);
-                }
-                None => 0_u8.hash(&mut stamp),
-            },
-        }
-        // Keep `0` reserved for closed Find so opening an empty bar always
-        // differs from closed.
-        stamp.finish().max(1)
+    fn note_changed(&mut self) {
+        self.carry_revision = self.carry_revision.wrapping_add(1);
+    }
+
+    /// Monotonic counter bumped whenever [`Self::carried`] may have changed.
+    pub(super) fn carry_revision(&self) -> u64 {
+        self.carry_revision
     }
 
     /// What to carry for this terminal's Find bar, or `None` when closed.
@@ -1340,6 +1302,7 @@ impl Find {
         {
             self.rewrapped = true;
             self.forget_place();
+            self.note_changed();
         }
         self.request = self.request.wrapping_add(1);
         true
@@ -1849,6 +1812,7 @@ impl Cagents {
                 find.focused = false;
                 find.forget_place();
                 find.restored_selected = None;
+                find.note_changed();
                 // A newer search stops one still reading a long history, which
                 // holds up the terminal's output and input until it ends.
                 find.request = find.request.wrapping_add(1);
@@ -1863,7 +1827,7 @@ impl Cagents {
             }
             Action::Next(_, backwards) => {
                 find.focused = true;
-                find.restored_selected = None;
+                let cleared_restored = find.restored_selected.take().is_some();
                 if !find.matches.is_empty() {
                     find.selected = if backwards {
                         (find.selected + find.matches.len() - 1) % find.matches.len()
@@ -1873,7 +1837,10 @@ impl Cagents {
                     let found = find.matches[find.selected];
                     find.origin = Some(found.start_row + 1);
                     find.shown = Some(Shown::sent_to(found));
+                    find.note_changed();
                     scroll_to_match(handle, found);
+                } else if cleared_restored {
+                    find.note_changed();
                 }
                 return iced::widget::operation::focus(input_id(card)).map(cosmic::Action::App);
             }
@@ -1889,6 +1856,7 @@ impl Cagents {
         find.matches = Arc::default();
         find.selected = 0;
         find.truncated = false;
+        find.note_changed();
         let focus = if restore_query_focus {
             find.focused = true;
             let focus = iced::widget::operation::focus(input_id(card));
@@ -1957,16 +1925,18 @@ impl Cagents {
         } else {
             None
         };
+        let selected = same_host.then_some(kept.selected).flatten();
         find.restored_selected = (!find.query.is_empty()
-            && (kept.selected.is_some() || kept.selected_from_end.is_some()))
+            && (selected.is_some() || kept.selected_from_end.is_some()))
         .then_some(RestoredSelection {
             same_host,
-            selected: kept.selected,
+            selected,
             selected_from_end: kept.selected_from_end,
         });
         let snapshot = handle.snapshot();
         find.searched_content = Some(SearchContent::of(&snapshot));
         find.request = find.request.wrapping_add(1);
+        find.note_changed();
         if !find.query.is_empty()
             && handle
                 .search(find.request, find.query.clone(), find.case_sensitive)
@@ -1995,6 +1965,7 @@ impl Cagents {
         find.matches = Arc::default();
         find.selected = 0;
         find.truncated = false;
+        find.note_changed();
         if find.open
             && !find.query.is_empty()
             && let Some(CardRuntime::Terminal(handle)) = self.cards.get(&card)
@@ -2011,6 +1982,7 @@ impl Cagents {
         find.matches = Arc::default();
         find.selected = 0;
         find.pending_copy = None;
+        find.note_changed();
         if find.open
             && let Some(CardRuntime::Terminal(handle)) = self.cards.get(&card)
         {

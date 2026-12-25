@@ -1862,7 +1862,8 @@ impl HostedTerminalHandle {
             .published
             .proof
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(proof);
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(proof.clone());
+        self.inner.published.confirm_attachment(&proof);
     }
 
     #[cfg(any(test, feature = "test-support"))]
