@@ -79,8 +79,17 @@ fn reported_directory(printed: &[u8]) -> Option<PathBuf> {
 }
 
 /// The end of the transcript at `path`, and whether that lacks its start.
-fn recorded(path: &std::path::Path) -> std::io::Result<(bool, Vec<u8>)> {
-    let file = crate::secure_file::open_existing_private_file_readonly(path)?;
+pub(super) fn recorded(path: &std::path::Path) -> std::io::Result<(bool, Vec<u8>)> {
+    let file = match super::transcript::staged_compaction_path(path) {
+        Some(staged) => match crate::secure_file::open_existing_private_file_readonly(&staged) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                crate::secure_file::open_existing_private_file_readonly(path)?
+            }
+            Err(error) => return Err(error),
+        },
+        None => crate::secure_file::open_existing_private_file_readonly(path)?,
+    };
     let length = file.metadata()?.len();
     let start = length.saturating_sub(READ);
     let mut end = vec![0; (length - start) as usize];

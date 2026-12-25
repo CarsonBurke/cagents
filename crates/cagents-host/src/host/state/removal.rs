@@ -533,10 +533,23 @@ impl HostState {
         if !owner.is_complete() || instance.is_nil() {
             return None;
         }
-        Some((
-            record.session.clone(),
-            TerminalRemovalBasis::Worker { owner, instance },
-        ))
+        let mut session = record.session.clone();
+        if let Some(exit) = record
+            .last_exit
+            .as_ref()
+            .or_else(|| record.handle.completed_exit())
+            .cloned()
+        {
+            session.continuity = if record.handle.is_completed() {
+                crate::model::TerminalContinuity::RelaunchAvailable {
+                    recipe: session.launch.clone(),
+                    last_exit: Some(exit),
+                }
+            } else {
+                crate::model::TerminalContinuity::Exited { last_exit: exit }
+            };
+        }
+        Some((session, TerminalRemovalBasis::Worker { owner, instance }))
     }
 
     pub(in crate::host) fn validate_view_removal(&self, edit: &ModelEdit) -> Result<(), EditError> {
