@@ -41,12 +41,19 @@ pub(super) fn refuse() -> Result<(), String> {
     refusal(&left).map_or(Ok(()), Err)
 }
 
+/// How many programs a refusal names, so that a window's buttons stay in view.
+const NAMED: usize = 6;
+
 fn refusal(left: &[Agent]) -> Option<String> {
-    let names = left
+    let mut names = left
         .iter()
+        .take(NAMED)
         .map(|agent| named_process(agent.name.as_deref(), agent.pid))
         .collect::<Vec<_>>()
         .join(", ");
+    if left.len() > NAMED {
+        names.push_str(&format!(" and {} more", left.len() - NAMED));
+    }
     let (what, it) = match left {
         [] => return None,
         [_] => ("An agent from before is", "it"),
@@ -273,6 +280,11 @@ mod tests {
             "{refusal}"
         );
         assert_eq!(super::refusal(&[]), None);
+        let many = (1..=NAMED as u32 + 3)
+            .map(|pid| agent(pid, Some(true)))
+            .collect::<Vec<_>>();
+        let refusal = super::refusal(&many).unwrap();
+        assert!(refusal.contains("claude (PID 6) and 3 more."), "{refusal}");
     }
 
     /// Muse's and Antigravity's servers never name their conversation in their
