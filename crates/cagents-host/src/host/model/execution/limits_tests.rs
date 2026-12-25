@@ -1385,6 +1385,47 @@ fn a_power_cut_before_a_run_goes_on_puts_its_prompt_at_risk() {
     }
 }
 
+/// What is known to have been there for minutes was on disk, so a conversation
+/// that has nothing saved went some other way. How long the computer was down
+/// says nothing of that.
+#[test]
+fn only_a_young_conversation_can_be_lost_with_the_power() {
+    let long = 10 * WRITTEN_OUT_WITHIN_MS;
+    let now = crate::chat::now_ms().unwrap();
+    for (case, lost) in [
+        ("killed soon", true),
+        ("killed later", false),
+        ("power", true),
+        ("power, found later", true),
+        ("power in a later run", false),
+        ("shutdown", false),
+    ] {
+        let (mut registry, _directory, spawn) = fixture();
+        let (run, queued) = at_work(&mut registry, &spawn);
+        let agent = registry.agent_run(run).unwrap().agent;
+        let at_risk = |registry: &Registry| registry.agent_conversation_at_risk(agent, now);
+        assert!(!at_risk(&registry).unwrap(), "{case}: it still runs");
+        match case {
+            "killed soon" => registry.interrupt_unproven_agent_runs(5).unwrap(),
+            "killed later" => registry.interrupt_unproven_agent_runs(long).unwrap(),
+            "power" => registry.lose_power(5).unwrap(),
+            "power, found later" => registry.lose_power(long).unwrap(),
+            "power in a later run" => {
+                report(&mut registry, run, State::Succeeded, said("Done.", 1, 1), 5);
+                assert!(claim(&mut registry, queued, long));
+                let revision = registry.agent_run(queued).unwrap().revision;
+                let provider_key = "a later turn".to_owned();
+                registry
+                    .report_agent_run(queued, revision, Update::Started { provider_key }, long)
+                    .unwrap();
+                registry.lose_power(long + 1).unwrap();
+            }
+            _ => assert_eq!(registry.cut_off_agent_runs(5, |_| false).unwrap(), 1),
+        }
+        assert_eq!(at_risk(&registry).unwrap(), lost, "{case}");
+    }
+}
+
 /// Lost again before it went on, which its work can't have done.
 #[test]
 fn a_run_that_has_yet_to_go_on_did_not_take_the_computer_down() {

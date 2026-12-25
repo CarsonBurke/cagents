@@ -626,6 +626,7 @@ impl Claude {
                 unconfirmed_permissions,
                 titles,
                 resumed,
+                begins_anew,
                 cwd,
                 async_input,
                 side_questions,

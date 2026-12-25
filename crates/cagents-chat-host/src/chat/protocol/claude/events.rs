@@ -381,6 +381,7 @@ impl Claude {
                 history,
                 history_rest,
                 history_missing,
+                begins_anew,
                 restart_notice,
                 pending,
                 retired,

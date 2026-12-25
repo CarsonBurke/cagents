@@ -821,6 +821,8 @@ impl Limited {
         between();
         let (next, _, path) = match self.chat.launch.provider {
             Provider::Codex => fixture(),
+            // So does Claude's, where a test runs it with one.
+            _ if std::env::var_os("CAGENTS_RETAINED_ACTOR_FIXTURE").is_some() => fixture(),
             _ => fixture_served("execution-fixture", boot.into()),
         };
         crate::host::model::Registry::at(&path)
@@ -5805,15 +5807,11 @@ fn a_prompt_half_written_when_the_power_went_goes_to_its_agent_again() {
 /// A young conversation can be gone altogether, as Claude Code doesn't flush
 /// its file either. It begins anew under the ID it had, says what was lost, and
 /// the agent gets its prompt there.
-#[test]
-fn a_conversation_lost_with_the_power_begins_anew_with_its_prompt() {
-    if isolated("host::agent_execution::continuation::tests::a_conversation_lost_with_the_power_begins_anew_with_its_prompt").is_some() {
-        return;
-    }
+fn begins_anew(to: Goes) {
     let mut agent = LimitedAgent::new(|_, _| {});
     let (run, prompt) = agent.asked_after(Loses {
         key: "follow-up".into(),
-        to: Goes::Power,
+        to,
         saved: |_| String::new(),
         keeps_conversation: false,
         keeps_file: true,
@@ -5829,6 +5827,7 @@ fn a_conversation_lost_with_the_power_begins_anew_with_its_prompt() {
     );
     assert!(!arguments.contains("--resume"), "{arguments}");
     let handle = agent.chat.handle(session(&agent.chat.host, agent.agent));
+    assert_eq!(handle.confirmed_session_id().as_deref(), Some(conversation));
     let shown = handle.snapshot(None).unwrap().items;
     assert!(
         shown.iter().any(|item| matches!(
@@ -5838,6 +5837,31 @@ fn a_conversation_lost_with_the_power_begins_anew_with_its_prompt() {
         "{shown:?}"
     );
     agent.stops(run);
+}
+
+#[test]
+fn a_conversation_lost_with_the_power_begins_anew_with_its_prompt() {
+    if isolated("host::agent_execution::continuation::tests::a_conversation_lost_with_the_power_begins_anew_with_its_prompt").is_some() {
+        return;
+    }
+    begins_anew(Goes::Power);
+}
+
+#[test]
+fn a_conversation_lost_with_the_power_during_an_update_begins_anew_with_its_prompt() {
+    if isolated("host::agent_execution::continuation::tests::a_conversation_lost_with_the_power_during_an_update_begins_anew_with_its_prompt").is_some() {
+        return;
+    }
+    begins_anew(Goes::ProcessThenPower);
+}
+
+/// As installed, where whoever opens it waits for its name before the prompt.
+#[test]
+fn a_conversation_lost_with_the_power_begins_anew_in_a_helper_of_its_own() {
+    if isolated_retained() {
+        return;
+    }
+    begins_anew(Goes::Power);
 }
 
 /// It stays the message of whoever sent it.

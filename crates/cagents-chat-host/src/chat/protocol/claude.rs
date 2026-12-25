@@ -148,21 +148,13 @@ pub fn create_unread(
     create_inner(launch, prepared, false, Reading::None)
 }
 
-/// Whether nothing is saved any more of the conversation that `launch`
-/// resumes: the folder Claude Code keeps them all in can be read, and has none
-/// of its name.
+/// Whether [nothing is saved](crate::agent::claude_transcript_is_gone) any more
+/// of the conversation that `launch` resumes.
 pub fn history_is_gone(launch: &Launch) -> bool {
-    let Some(id) = launch.session_id.as_deref() else {
-        return false;
-    };
-    let Ok((config, cwd)) = History::locate(launch, id) else {
-        return false;
-    };
-    std::fs::read_dir(config.join("projects")).is_ok()
-        && matches!(
-            History::confirm(&config, &cwd, id),
-            Err(HistoryUnavailable::Missing(_))
-        )
+    launch.session_id.as_deref().is_some_and(|id| {
+        History::locate(launch, id)
+            .is_ok_and(|(config, _)| crate::agent::claude_transcript_is_gone(&config, id))
+    })
 }
 
 /// The launch of a conversation whose [history is gone](history_is_gone),
@@ -503,6 +495,7 @@ fn create_inner(
     let resumed = prepared
         .as_ref()
         .map_or(launch.session_id.is_some(), |identity| identity.resumed);
+    let begins_anew = !resumed && launch.session_id.is_some();
     // A conversation whose saved history cannot be shown still resumes: the
     // provider keeps its own copy. Only a reader with no provider needs it.
     // An unresolvable launch fails here; only reading the transcript it
@@ -553,10 +546,10 @@ fn create_inner(
     {
         Ok(history) => (
             history.flatten(),
-            (!resumed && launch.session_id.is_some()).then(|| {
+            begins_anew.then(|| {
                 history_notice(
                     "Earlier messages in this conversation were lost",
-                    "The computer went down before Claude Code had saved this conversation, so it begins anew here.".into(),
+                    "Claude Code had nothing saved of this conversation when the computer started again, so it begins anew here.".into(),
                 )
             }),
         ),
@@ -611,6 +604,7 @@ fn create_inner(
             prepared_identity: Some(identity),
             session_id: Some(session_id),
             resumed,
+            begins_anew,
             restore_durable_schedule: resumed
                 && !owned_schedule
                 && identity_resumes_schedule(launch, history_only),
@@ -1575,6 +1569,9 @@ struct Claude {
     /// Whether this process was launched to resume `session_id`, as opposed
     /// to being handed a new one that names nothing until its first prompt.
     resumed: bool,
+    /// Whether this process was handed the ID of a conversation that is
+    /// [gone](history_is_gone), which goes on under that name.
+    begins_anew: bool,
     cwd: PathBuf,
     /// What this process's calls did to the folder its Bash runs in.
     shell_place: shell_place::ShellPlace,

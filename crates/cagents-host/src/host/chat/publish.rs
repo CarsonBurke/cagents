@@ -958,7 +958,7 @@ fn start_publishing_inner(
         && !process_launch.needs_read_only_history()
         && restart_launch.is_none()
         && chat::protocol::claude::history_is_gone(&process_launch)
-        && prompt_at_risk(host, requested_source.id)
+        && lost_with_power(host, requested_source.id)
     {
         tracing::warn!(chat = %requested_source.id, "a conversation was lost with the power; it begins anew");
         chat::protocol::create_claude_anew(&process_launch, claude_settings)
@@ -2327,17 +2327,17 @@ fn recorded_agent_model_settings_for_resume(
     Some((agent.spec.model, agent.spec.reasoning_effort))
 }
 
-/// Whether the agent of `session_id` is still to go on with a prompt that may
-/// not have been written out before the computer went down. A conversation it
-/// had with nothing saved was lost then, rather than moved or deleted.
-fn prompt_at_risk(host: &SharedHost, session_id: TerminalId) -> bool {
+/// Whether the conversation of the agent of `session_id`, of which nothing is
+/// saved, may have been lost as the computer went down, rather than moved or
+/// deleted since.
+fn lost_with_power(host: &SharedHost, session_id: TerminalId) -> bool {
     let Ok(registry) = super::super::agent_execution::registry(host) else {
         return false;
     };
     let store = registry.lock().unwrap_or_else(|p| p.into_inner());
     recorded_agent_for_resume(&store, session_id, Provider::Claude).is_some_and(|agent| {
         store
-            .agent_prompt_at_risk(agent.id, super::super::agent_execution::now())
+            .agent_conversation_at_risk(agent.id, super::super::agent_execution::now())
             .unwrap_or_else(|error| {
                 tracing::warn!(%error, chat = %session_id, "cannot tell whether a conversation was lost with the power");
                 false
