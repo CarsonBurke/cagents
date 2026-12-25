@@ -117,11 +117,11 @@ impl Cagents {
                 }
             })
             .collect();
-        let dialog = Dialog::Dismissal(Dismissal {
+        let dialog = Dismissal {
             members,
             delete_worktrees: false,
             checked: false,
-        });
+        };
         self.candidates_selection_ui.dialog = Some(Dialog::Dismissal(dialog));
         self.focus_candidates_dismissal()
     }
