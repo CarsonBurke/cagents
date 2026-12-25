@@ -39,6 +39,13 @@ fn command() -> clap::Command {
                 .value_parser(clap::value_parser!(std::path::PathBuf)),
         )
         .arg(
+            clap::Arg::new("back")
+                .long("back")
+                .requires("try-out")
+                .action(clap::ArgAction::SetTrue)
+                .help("Try the copies in DIR as another version left them there"),
+        )
+        .arg(
             clap::Arg::new("ceditor-notifications")
                 .long(cagents::instance::CEDITOR_NOTIFICATION_ARGUMENT.trim_start_matches("--"))
                 .hide(true)
@@ -122,7 +129,11 @@ fn main() -> std::process::ExitCode {
         };
     }
     if let Some(directory) = matches.get_one::<std::path::PathBuf>("try-out") {
-        let outcome = cagents_host::host::try_out(directory);
+        let outcome = if matches.get_flag("back") {
+            cagents_host::host::try_back(directory)
+        } else {
+            cagents_host::host::try_out(directory)
+        };
         println!("{outcome}");
         return if outcome.ok {
             std::process::ExitCode::SUCCESS

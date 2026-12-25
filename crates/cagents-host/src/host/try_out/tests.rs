@@ -181,3 +181,84 @@ fn a_version_that_hangs_or_stops_is_a_reason() {
     let stops = within(LIMIT, || panic!("as a broken migration would"));
     assert!(stops.reason.unwrap().contains("stops when it opens"));
 }
+
+/// The copies of an installation with one project, as this version leaves them.
+fn tried() -> (tempfile::TempDir, PathBuf, PathBuf) {
+    let (root, data, copies) = directories();
+    let registry = data.join(model::FILE_NAME);
+    model::Registry::at(&registry)
+        .unwrap()
+        .apply(&crate::workspace_model::ModelEdit::OpenProject {
+            repository: "/kept".into(),
+            name: "Kept".into(),
+            kind: crate::model::ProjectKind::Folder,
+        })
+        .unwrap();
+    candidates::try_out(&data.join(candidates::FILE_NAME)).unwrap();
+    window_layout(&data.join("windows/second/sessions.sqlite3")).unwrap();
+    assert_eq!(try_out_in(&data, &copies).reason, None);
+    let registry = copies.join(model::FILE_NAME);
+    (root, copies, registry)
+}
+
+fn projects(registry: &Path) -> i64 {
+    Connection::open(registry)
+        .unwrap()
+        .query_row("SELECT count(*) FROM projects", [], |row| row.get(0))
+        .unwrap()
+}
+
+#[test]
+fn the_installed_version_goes_on_with_what_a_newer_one_added() {
+    let (_root, copies, registry) = tried();
+    Connection::open(&registry)
+        .unwrap()
+        .execute_batch(
+            "CREATE TABLE theirs(
+                 repository TEXT PRIMARY KEY REFERENCES projects(repository) ON DELETE CASCADE
+             ) STRICT;
+             INSERT INTO theirs SELECT repository FROM projects;",
+        )
+        .unwrap();
+
+    let outcome = try_back_in(&copies);
+
+    assert_eq!(outcome.reason, None);
+    let store = outcome.store.unwrap();
+    assert_eq!(store.before, store.after);
+    assert_eq!(projects(&registry), 1, "what it tried was kept");
+    let left = fs::read_dir(&copies).unwrap();
+    assert!(left.into_iter().all(|entry| {
+        let name = entry.unwrap().file_name();
+        !name.to_string_lossy().starts_with("own-")
+    }));
+}
+
+#[test]
+fn what_the_installed_version_can_not_open_or_change_is_a_reason() {
+    let (_root, copies, registry) = tried();
+    Connection::open(&registry)
+        .unwrap()
+        .execute_batch(
+            "CREATE TABLE theirs(repository TEXT REFERENCES projects(repository)) STRICT;
+             INSERT INTO theirs SELECT repository FROM projects;",
+        )
+        .unwrap();
+    assert_eq!(
+        try_back_in(&copies).reason.unwrap(),
+        "The installed version couldn't go on with your projects and agents: \
+         theirs refers to what it deletes"
+    );
+
+    let (_root, copies, registry) = tried();
+    Connection::open(&registry)
+        .unwrap()
+        .pragma_update(None, "user_version", 9999)
+        .unwrap();
+    assert!(
+        try_back_in(&copies)
+            .reason
+            .unwrap()
+            .starts_with("The installed version couldn't go on with your projects and agents: ")
+    );
+}

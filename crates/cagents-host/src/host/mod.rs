@@ -310,7 +310,7 @@ impl From<PlatformError> for HostError {
     }
 }
 
-pub use try_out::{Outcome as TriedOut, try_out};
+pub use try_out::{Outcome as TriedOut, try_back, try_out};
 
 /// Private retained-provider owner mode. Invoke before ordinary daemon setup;
 /// its captured account context and cleanup status belong to the launch owner.

@@ -684,6 +684,31 @@ closed lifecycle and failure categories without terminal commands or working
 directories. Detailed checkpoint and card-recovery tracing requires explicit
 local debug capture; see [private diagnostics](diagnostics.md).
 
+### Trying a version on what is saved
+
+Whether another version can use what is saved here, and whether the one that
+runs could go on after it, is found out on copies before an update is offered:
+
+1. The new version's `cagentsd --try-out DIR` copies every database into `DIR`,
+   which must be empty, opens the copies as a start would, and reads what a
+   start and the windows read. The daemon that runs goes on; its databases are
+   only read.
+2. The installed version's `cagentsd --try-out DIR --back` then opens what the
+   new one left there, reads it, and tries its own changes on it.
+
+Each prints one line of JSON within a minute, touches nothing outside `DIR`, and
+exits with 0 if it can and with 1 if it can't:
+
+```json
+{"ok":true,"store":{"before":73,"after":73}}
+{"ok":false,"reason":"The new version can't open candidates: ..."}
+```
+
+`store` is the shared workspace store's number before and after. An installed
+version can take a store back only if the number stayed. A damaged database
+counts against no version, except for the workspace store, which every start
+needs.
+
 ### Failure and rollback
 
 If publication fails after checkpointing, the installer restores the previous
