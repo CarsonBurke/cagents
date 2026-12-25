@@ -536,6 +536,12 @@ impl Cagents {
                     Message::NoticeRow(Action::OpenSettings(SettingsCategory::Projects)),
                 )]
             }
+            Some(NoticeKey::WindowStillOpen(slot)) => vec![NoticeAction::new(
+                "Show it",
+                "Show the window that is still open",
+                chrome_ui::notice_show_window_id(entry.id),
+                Message::Device(device_ui::Action::ShowWindow(slot.clone())),
+            )],
             Some(NoticeKey::UpdateVerification(_)) => {
                 self.update_way_on(entry).into_iter().collect()
             }

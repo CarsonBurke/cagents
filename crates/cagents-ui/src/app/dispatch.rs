@@ -3811,6 +3811,7 @@ impl Cagents {
         self.sync_popup_keyboard_nav();
         self.note_recent_pane();
         self.report_status_notice();
+        self.settle_device_switch();
         self.resolve_card_notices();
         if projection == Projection::Full && !camera_only {
             self.reconcile_startup_pane_notice();

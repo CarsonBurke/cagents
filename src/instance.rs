@@ -27,6 +27,7 @@ use std::{
 #[cfg(feature = "ui")]
 use std::{
     os::unix::{fs::FileTypeExt, net::UnixListener},
+    sync::Arc,
     thread::{self, JoinHandle},
 };
 
@@ -2207,6 +2208,99 @@ pub struct UiActivation {
     /// What to show in it, when the caller named something.
     pub place: Option<UiPlace>,
     pub update: Option<UiUpdateRequest>,
+    /// The window that a switch to this one left open.
+    pub held: Option<HeldWindowNotice>,
+}
+
+/// A window that a switch to another one couldn't close yet.
+#[cfg(feature = "ui")]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct HeldWindow {
+    pub slot: String,
+    /// The saved name of the device it works on, or `None` for this computer.
+    pub device: Option<String>,
+    /// What it waits for, in the person's terms.
+    pub reason: String,
+}
+
+/// What a [`HeldWindow`] told the window that was switched to. It holds for as
+/// long as the held window keeps the connection open, so it ends with that
+/// window however that goes.
+#[cfg(feature = "ui")]
+#[derive(Debug, Clone)]
+pub struct HeldWindowNotice {
+    pub window: HeldWindow,
+    connection: Arc<UnixStream>,
+}
+
+#[cfg(feature = "ui")]
+impl HeldWindowNotice {
+    pub fn new(window: HeldWindow, connection: UnixStream) -> Self {
+        Self {
+            window,
+            connection: Arc::new(connection),
+        }
+    }
+
+    pub fn is(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.connection, &other.connection)
+    }
+
+    /// Returns once the window is closed or no longer waits to be, or when
+    /// that can't be followed.
+    pub async fn settled(&self) {
+        use tokio::io::AsyncReadExt as _;
+        let connection = self.connection.try_clone().and_then(|connection| {
+            connection.set_nonblocking(true)?;
+            tokio::net::UnixStream::from_std(connection)
+        });
+        match connection {
+            // Nothing more is said on it: it only ends.
+            Ok(mut connection) => while matches!(connection.read(&mut [0; 16]).await, Ok(1..)) {},
+            Err(error) => {
+                tracing::warn!(%error, "could not follow the window a switch left open");
+            }
+        }
+    }
+}
+
+/// Keeps a [`HeldWindow`]'s notice standing in the window switched to until
+/// it is dropped.
+#[cfg(feature = "ui")]
+#[derive(Debug)]
+pub struct HeldWindowReport {
+    _connection: UnixStream,
+}
+
+#[cfg(feature = "ui")]
+impl HeldWindowReport {
+    pub fn new(connection: UnixStream) -> Self {
+        Self {
+            _connection: connection,
+        }
+    }
+}
+
+/// Tells window `slot` that a switch to it left `held` open. `None` when no
+/// window took it: it has closed, or is from a version that doesn't know this.
+#[cfg(feature = "ui")]
+pub fn report_held_window(slot: &str, held: &HeldWindow) -> io::Result<Option<HeldWindowReport>> {
+    report_held_window_in(&runtime_directory()?, slot, held)
+}
+
+#[cfg(feature = "ui")]
+fn report_held_window_in(
+    runtime: &Path,
+    slot: &str,
+    held: &HeldWindow,
+) -> io::Result<Option<HeldWindowReport>> {
+    validate_window_slot(slot)?;
+    let request = format!("held {}", serde_json::to_string(held)?);
+    open_activation(runtime, slot_socket_name(slot), &request, None).map(|answered| {
+        answered.and_then(|(answer, connection)| {
+            (answer == WindowAnswer::Taken).then(|| HeldWindowReport::new(connection))
+        })
+    })
 }
 
 /// Something in a window that another window can send the person to.
@@ -2667,6 +2761,17 @@ fn request_activation(
     request: &str,
     token: Option<&str>,
 ) -> io::Result<Option<WindowAnswer>> {
+    open_activation(runtime_directory, socket, request, token)
+        .map(|answered| answered.map(|(answer, _)| answer))
+}
+
+/// [`request_activation`], keeping the connection on which the window answered.
+fn open_activation(
+    runtime_directory: &Path,
+    socket: String,
+    request: &str,
+    token: Option<&str>,
+) -> io::Result<Option<(WindowAnswer, UnixStream)>> {
     require_owned_runtime_directory(runtime_directory)?;
     let socket_path = runtime_directory.join(socket);
     let mut stream = match connect_activation_socket(&socket_path) {
@@ -2687,11 +2792,12 @@ fn request_activation(
         Some(token) => writeln!(stream, "{request} {token}")?,
         None => writeln!(stream, "{request}")?,
     }
-    Ok(Some(match read_capped_line(&stream)?.as_str() {
+    let answer = match read_capped_line(&stream)?.as_str() {
         "ok" => WindowAnswer::Taken,
         OTHER_COMPUTER_ANSWER => WindowAnswer::OtherComputer,
         _ => WindowAnswer::Refused,
-    }))
+    };
+    Ok(Some((answer, stream)))
 }
 
 /// Connects to a window's activation socket. Its full path can exceed a Unix
@@ -2826,6 +2932,7 @@ fn serve_activation_socket(listener: UnixListener, events: async_channel::Sender
                         token,
                         place: None,
                         update: None,
+                        held: None,
                     })
                     .is_err()
                 {
@@ -2840,6 +2947,7 @@ fn serve_activation_socket(listener: UnixListener, events: async_channel::Sender
                         token,
                         place: Some(place),
                         update: None,
+                        held: None,
                     })
                     .is_err()
                 {
@@ -2848,6 +2956,25 @@ fn serve_activation_socket(listener: UnixListener, events: async_channel::Sender
                 }
                 let _ = writeln!(&stream, "ok");
             }
+            Ok(ActivationRequest::Held(window)) => {
+                let held = HeldWindowNotice::new(window, stream);
+                if events
+                    .send_blocking(UiActivation {
+                        token: None,
+                        place: None,
+                        update: None,
+                        held: Some(held.clone()),
+                    })
+                    .is_err()
+                {
+                    let _ = writeln!(
+                        &*held.connection,
+                        "error: window is no longer accepting activations"
+                    );
+                    break;
+                }
+                let _ = writeln!(&*held.connection, "ok");
+            }
             Ok(ActivationRequest::Update(action)) => {
                 let (response, receiver) = std::sync::mpsc::sync_channel(1);
                 if events
@@ -2855,6 +2982,7 @@ fn serve_activation_socket(listener: UnixListener, events: async_channel::Sender
                         token: None,
                         place: None,
                         update: Some(UiUpdateRequest { action, response }),
+                        held: None,
                     })
                     .is_err()
                 {
@@ -2896,6 +3024,7 @@ fn recheck_cutover_ready(
                         action: UiUpdateAction::Recheck(job),
                         response,
                     }),
+                    held: None,
                 })
                 .is_ok()
             {
@@ -3026,6 +3155,7 @@ enum ActivationRequest {
     Misaddressed(&'static str),
     Activate(Option<String>),
     Show(UiPlace, Option<String>),
+    Held(HeldWindow),
     Shutdown,
     UpdateReady,
     Update(UiUpdateAction),
@@ -3124,6 +3254,11 @@ fn parse_activation_request(line: &str) -> io::Result<ActivationRequest> {
             .map(|(id, token)| ActivationRequest::Show(UiPlace::Channel(id), token)),
         Some(("notice", identity)) => activation_identity(identity)
             .map(|(id, token)| ActivationRequest::Show(UiPlace::Notice(id), token)),
+        Some(("held", window)) => {
+            let window: HeldWindow = serde_json::from_str(window)?;
+            validate_window_slot(&window.slot)?;
+            Ok(ActivationRequest::Held(window))
+        }
         Some(("activate", token)) if !token.is_empty() => {
             Ok(ActivationRequest::Activate(Some(token.to_owned())))
         }
@@ -3664,6 +3799,38 @@ mod startup_update_tests {
             )
             .unwrap()
         );
+    }
+
+    /// The window switched to hears which window is still open and why, and
+    /// that it no longer is however it goes: the connection ends with it.
+    #[test]
+    fn a_held_window_is_reported_until_it_lets_go() {
+        let runtime = tempfile::tempdir().unwrap();
+        fs::set_permissions(runtime.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let held = HeldWindow {
+            slot: "primary-other".into(),
+            device: Some("dev box".into()),
+            reason: "Finish saving.".into(),
+        };
+        let report =
+            |held: &HeldWindow| report_held_window_in(runtime.path(), PRIMARY_WINDOW, held);
+        assert!(report(&held).unwrap().is_none(), "no window is open");
+
+        let (sender, receiver) = async_channel::unbounded();
+        let _listener = UiActivationListener::bind_in(runtime.path(), sender).unwrap();
+        let connection = report(&held).unwrap().expect("the window takes it");
+        let notice = receiver.recv_blocking().unwrap().held.unwrap();
+        assert_eq!(notice.window, held);
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let settles = |within| tokio::time::timeout(within, notice.settled());
+                assert!(settles(Duration::from_millis(50)).await.is_err());
+                drop(connection);
+                assert!(settles(Duration::from_secs(10)).await.is_ok());
+            });
     }
 
     #[test]

@@ -331,11 +331,40 @@ pub enum Action {
     },
     FinishSwitch,
     KeepBothWindows,
+    /// The window of `slot` was told that this one is still open, for as long
+    /// as `report` is kept.
+    HeldWindowReported {
+        slot: String,
+        report: Option<std::sync::Arc<crate::instance::HeldWindowReport>>,
+    },
+    /// A switch to this window left the one it says open.
+    WindowHeld(crate::instance::HeldWindowNotice),
+    /// That window closed, or no longer waits to.
+    WindowReleased(crate::instance::HeldWindowNotice),
+    /// Brings the window of this slot forward.
+    ShowWindow(String),
+    WindowShown {
+        slot: String,
+        result: Result<bool, String>,
+    },
     SwitchDestinationChecked {
         slot: String,
         result: Result<bool, String>,
         source_token: Option<String>,
     },
+}
+
+/// What the standing [`NoticeKey::DeviceSwitch`] notice says, by what ends it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SwitchRefusal {
+    /// This window waits for what this says.
+    Blocked(&'static str),
+    /// Another device operation is under way.
+    Busy,
+    /// An earlier switch is neither finished nor given up.
+    Undecided,
+    /// It was tried and failed.
+    Failed,
 }
 
 /// The exact window the opener found ready. `origin` is the slot whose device

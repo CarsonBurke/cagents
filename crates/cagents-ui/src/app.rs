@@ -2110,9 +2110,10 @@ impl Application for Cagents {
                 UiActivationSource(self.activation_rx.clone()),
                 ui_activation_stream,
             )
-            .map(|activation| match activation.update {
-                Some(request) => Message::UiUpdate(request),
-                None => match activation.place {
+            .map(|activation| match (activation.update, activation.held) {
+                (Some(request), _) => Message::UiUpdate(request),
+                (None, Some(held)) => Message::Device(device_ui::Action::WindowHeld(held)),
+                (None, None) => match activation.place {
                     Some(instance::UiPlace::Session(session)) => Message::ActivateSession {
                         session,
                         token: activation.token,

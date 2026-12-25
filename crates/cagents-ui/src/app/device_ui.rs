@@ -159,6 +159,12 @@ pub(super) struct State {
     /// The device this window is switching to, until the switch settles.
     switching: Option<String>,
     ready_switch: Option<OpenedSwitch>,
+    /// Keeps the notice in `ready_switch`'s window that this one is still open.
+    held_report: Option<std::sync::Arc<crate::instance::HeldWindowReport>>,
+    /// Why the last switch or opening asked for didn't go ahead.
+    switch_refusal: Option<SwitchRefusal>,
+    /// The windows that switches to this one left open, by slot.
+    held_windows: BTreeMap<String, crate::instance::HeldWindowNotice>,
     /// How loaded this window's device is, for the status bar.
     pub load: super::device_load_ui::SharedDeviceLoad,
     pub(super) load_watch: Option<super::device_load_ui::LoadWatch>,
@@ -654,6 +660,9 @@ impl Default for State {
             busy: false,
             switching: None,
             ready_switch: None,
+            held_report: None,
+            switch_refusal: None,
+            held_windows: BTreeMap::new(),
             load: Default::default(),
             load_watch: None,
             disk_notice: Default::default(),
@@ -1977,15 +1986,130 @@ impl Cagents {
         ])
     }
 
+    /// Keeps the switch to `opened` for the person to finish or give up, and
+    /// has its window say that this one is still open, and why.
+    fn hold_device_switch(
+        &mut self,
+        opened: OpenedSwitch,
+        reason: &'static str,
+        source_token: Option<String>,
+    ) -> Task<Message> {
+        self.device_ui.ready_switch = Some(opened);
+        let back = self.return_to_switch_source(source_token);
+        let Some((slot, held)) = self.held_window(reason) else {
+            return back;
+        };
+        let report = cosmic::task::future(async move {
+            let destination = slot.clone();
+            let report = tokio::task::spawn_blocking(move || {
+                crate::instance::report_held_window(&destination, &held)
+            })
+            .await
+            .unwrap_or_else(|error| Err(std::io::Error::other(error)))
+            .unwrap_or_else(|error| {
+                tracing::warn!(%error, "could not tell the opened window that this one is still open");
+                None
+            })
+            .map(std::sync::Arc::new);
+            Message::Device(Action::HeldWindowReported { slot, report })
+        });
+        Task::batch([back, report])
+    }
+
+    /// What the window that a switch opened is told while this one waits for
+    /// `reason`, with that window's slot. It is told once: what this one waits
+    /// for next is on the banner here.
+    fn held_window(&self, reason: &str) -> Option<(String, crate::instance::HeldWindow)> {
+        let opened = self.device_ui.ready_switch.as_ref()?;
+        self.device_ui.held_report.is_none().then(|| {
+            (
+                opened.slot.clone(),
+                crate::instance::HeldWindow {
+                    slot: crate::instance::window_slot().to_owned(),
+                    device: selected_device(),
+                    reason: reason.to_owned(),
+                },
+            )
+        })
+    }
+
+    /// Says that a switch to this window left another open.
+    fn window_held(&mut self, held: crate::instance::HeldWindowNotice) -> Task<Message> {
+        let window = &held.window;
+        self.status = Some(
+            TransientNotice::warning(
+                Raised::Asked,
+                format!(
+                    "Your window on {} is still open: {}",
+                    window.device.as_deref().unwrap_or("this computer"),
+                    window.reason,
+                ),
+            )
+            .with_key(NoticeKey::WindowStillOpen(window.slot.clone())),
+        );
+        (self.device_ui.held_windows).insert(window.slot.clone(), held.clone());
+        cosmic::task::future(async move {
+            held.settled().await;
+            Message::Device(Action::WindowReleased(held))
+        })
+    }
+
+    fn show_window(&self, slot: String) -> Task<Message> {
+        Self::switch_activation_token(self.core.main_window_id()).then(move |token| {
+            let slot = slot.clone();
+            cosmic::task::future(async move {
+                let shown = slot.clone();
+                let result = tokio::task::spawn_blocking(move || {
+                    crate::instance::activate_window_with_token(&shown, token.as_deref())
+                        .map_err(|error| error.to_string())
+                })
+                .await
+                .unwrap_or_else(|error| Err(error.to_string()));
+                Message::Device(Action::WindowShown { slot, result })
+            })
+        })
+    }
+
     /// Says why this window can't leave for another device yet, where the
     /// person who just asked it to sees it.
     fn refuse_device_switch(&mut self, reason: &'static str) -> Task<Message> {
-        self.status = Some(
+        self.report_switch_refusal(
             TransientNotice::warning(Raised::Asked, "This window can't switch devices yet")
                 .with_details(reason),
+            SwitchRefusal::Blocked(reason),
         );
-        self.report_status_notice();
         self.open_chrome_popup(chrome_ui::Popup::Notices)
+    }
+
+    /// Reports `notice` until what `refusal` names is over.
+    fn report_switch_refusal(&mut self, notice: TransientNotice, refusal: SwitchRefusal) {
+        self.status = Some(notice.with_key(NoticeKey::DeviceSwitch));
+        self.report_status_notice();
+        self.device_ui.switch_refusal = Some(refusal);
+    }
+
+    /// The person tries again, or what the last refusal said is over.
+    fn withdraw_switch_refusal(&mut self) {
+        if self.device_ui.switch_refusal.take().is_some() {
+            self.resolve_notice(NoticeKey::DeviceSwitch);
+        }
+    }
+
+    /// Run after every update: withdraws what no longer holds of a switch,
+    /// here and in the window it opened.
+    pub(super) fn settle_device_switch(&mut self) {
+        if self.device_ui.ready_switch.is_none() || self.window_exit.exit.is_some() {
+            self.device_ui.held_report = None;
+        }
+        let stands = match self.device_ui.switch_refusal {
+            Some(SwitchRefusal::Blocked(reason)) => self.device_switch_blocker() == Some(reason),
+            Some(SwitchRefusal::Busy) => self.device_ui.busy,
+            Some(SwitchRefusal::Undecided) => self.device_ui.ready_switch.is_some(),
+            Some(SwitchRefusal::Failed) | None => true,
+        };
+        if !stands {
+            self.withdraw_switch_refusal();
+        }
     }
 
     fn finish_device_switch(&mut self) -> Task<Message> {
@@ -1996,6 +2120,7 @@ impl Cagents {
             return self.refuse_device_switch(reason);
         }
         let slot = opened.slot.clone();
+        self.withdraw_switch_refusal();
         let window = self.core.main_window_id();
         self.device_ui.busy = true;
         Self::switch_activation_token(window).then(move |source_token| {
@@ -2042,6 +2167,44 @@ impl Cagents {
             }
             return Task::none();
         }
+        let action = match action {
+            Action::HeldWindowReported { slot, report } => {
+                // Dropped, it is withdrawn there: the switch was settled first.
+                if (self.device_ui.ready_switch.as_ref()).is_some_and(|opened| opened.slot == slot)
+                {
+                    self.device_ui.held_report = report;
+                }
+                return Task::none();
+            }
+            Action::WindowHeld(held) => return self.window_held(held),
+            Action::WindowReleased(held) => {
+                let slot = &held.window.slot;
+                if (self.device_ui.held_windows.get(slot)).is_some_and(|last| last.is(&held)) {
+                    self.device_ui.held_windows.remove(slot);
+                    self.resolve_notice(NoticeKey::WindowStillOpen(slot.clone()));
+                }
+                return Task::none();
+            }
+            Action::ShowWindow(slot) => return self.show_window(slot),
+            Action::WindowShown { slot, result } => {
+                match result {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        self.device_ui.held_windows.remove(&slot);
+                        self.resolve_notice(NoticeKey::WindowStillOpen(slot));
+                    }
+                    Err(error) => {
+                        self.status = Some(TransientNotice::failure(
+                            Raised::Asked,
+                            "Couldn't show the other window.",
+                            error,
+                        ));
+                    }
+                }
+                return Task::none();
+            }
+            action => action,
+        };
         if let Action::Menu(open) = action {
             if !(open && self.settings.show_status_bar && !self.modal_is_open()) {
                 self.chrome_ui.close_popup(chrome_ui::Popup::Device);
@@ -2081,8 +2244,16 @@ impl Cagents {
             if self.device_ui.open {
                 self.device_ui.notice = Some(reason.into());
             }
-            self.status = Some(TransientNotice::warning(Raised::Asked, reason));
-            return Task::none();
+            self.report_switch_refusal(
+                TransientNotice::warning(Raised::Asked, reason),
+                SwitchRefusal::Busy,
+            );
+            // An open dialog says it itself.
+            return if self.modal_is_open() {
+                Task::none()
+            } else {
+                self.open_chrome_popup(chrome_ui::Popup::Notices)
+            };
         }
         if self.device_ui.busy
             && !matches!(
@@ -2158,9 +2329,15 @@ impl Cagents {
                 unreachable!("device menu handled above")
             }
             Action::FilesScrolled { .. } => unreachable!("file viewport handled above"),
+            Action::HeldWindowReported { .. }
+            | Action::WindowHeld(_)
+            | Action::WindowReleased(_)
+            | Action::ShowWindow(_)
+            | Action::WindowShown { .. } => unreachable!("held windows handled above"),
             Action::FinishSwitch => return self.finish_device_switch(),
             Action::KeepBothWindows => {
                 self.device_ui.ready_switch = None;
+                self.withdraw_switch_refusal();
                 return Task::none();
             }
             Action::SwitchDestinationChecked {
@@ -2178,34 +2355,36 @@ impl Cagents {
                 self.device_ui.busy = false;
                 match result {
                     Ok(true) => {
-                        if self.device_switch_blocker().is_some() {
+                        if let Some(reason) = self.device_switch_blocker() {
                             // The banner says what it waits for.
-                            self.device_ui.ready_switch = Some(opened);
-                            return self.return_to_switch_source(source_token);
+                            return self.hold_device_switch(opened, reason, source_token);
                         }
                         return self.commit_application_exit(opened.placement());
                     }
                     Ok(false) => {
-                        self.status = Some(TransientNotice::warning(
-                            Raised::Asked,
-                            format!(
-                                "The window on {} closed. Choose the device to start a new switch.",
-                                device_label(&opened.device),
+                        self.report_switch_refusal(
+                            TransientNotice::warning(
+                                Raised::Asked,
+                                format!(
+                                    "The window on {} closed. Choose the device to start a new switch.",
+                                    device_label(&opened.device),
+                                ),
                             ),
-                        ));
+                            SwitchRefusal::Failed,
+                        );
                     }
                     Err(error) => {
                         self.device_ui.ready_switch = Some(opened);
-                        self.status = Some(
+                        self.report_switch_refusal(
                             TransientNotice::warning(
                                 Raised::Asked,
                                 "Could not reach the open device window",
                             )
                             .with_details(error),
+                            SwitchRefusal::Failed,
                         );
                     }
                 }
-                self.report_status_notice();
                 return self.open_chrome_popup(chrome_ui::Popup::Notices);
             }
             Action::Configure => {
@@ -2404,10 +2583,9 @@ impl Cagents {
                 }
                 match result {
                     Ok(Some(opened)) => {
-                        if self.device_switch_blocker().is_some() {
+                        if let Some(reason) = self.device_switch_blocker() {
                             // The banner says what it waits for.
-                            self.device_ui.ready_switch = Some(opened);
-                            return self.return_to_switch_source(source_token);
+                            return self.hold_device_switch(opened, reason, source_token);
                         }
                         return self.commit_application_exit(opened.placement());
                     }
@@ -2422,7 +2600,13 @@ impl Cagents {
                         });
                     }
                     Err(OpenFailure::Other(error)) => {
-                        self.status = Some(TransientNotice::warning(Raised::Asked, error))
+                        self.report_switch_refusal(
+                            TransientNotice::warning(Raised::Asked, error),
+                            SwitchRefusal::Failed,
+                        );
+                        // It comes seconds after the press, so it leaves the
+                        // keyboard where it is.
+                        self.open_chrome_popup_by_itself(chrome_ui::Popup::Notices);
                     }
                 }
                 return Task::none();
@@ -2444,11 +2628,14 @@ impl Cagents {
                     if opened.device == name {
                         return self.finish_device_switch();
                     }
-                    self.status = Some(TransientNotice::warning(
-                        Raised::Asked,
-                        "Finish switching or keep both windows before choosing another device.",
-                    ));
-                    return Task::none();
+                    self.report_switch_refusal(
+                        TransientNotice::warning(
+                            Raised::Asked,
+                            "Finish switching or keep both windows before choosing another device.",
+                        ),
+                        SwitchRefusal::Undecided,
+                    );
+                    return self.open_chrome_popup(chrome_ui::Popup::Notices);
                 }
                 if replace && let Some(reason) = self.device_switch_blocker() {
                     return self.refuse_device_switch(reason);
@@ -2458,6 +2645,7 @@ impl Cagents {
                         .map(|device| device.name.as_str())
                         .unwrap_or("local"))
                 .then(|| crate::instance::window_slot().to_owned());
+                self.withdraw_switch_refusal();
                 self.persist();
                 self.device_ui.busy = true;
                 if replace {
