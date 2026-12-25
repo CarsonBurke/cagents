@@ -7674,7 +7674,7 @@ fn a_stop_waiting_for_confirmation_keeps_its_place_and_says_what_it_stops() {
         );
         let says = |laid: &Laid| {
             laid.text.iter().any(|text| {
-                text == "Press Stop or Esc again to cancel the turn and stop 2 background subagents"
+                text == "Press Stop or Esc again to stop the turn and its 2 background subagents"
             })
         };
         assert!(!says(&first));
@@ -7687,7 +7687,7 @@ fn a_stop_waiting_for_confirmation_keeps_its_place_and_says_what_it_stops() {
     assert!(!laid.controls.contains_key("chat-stop"));
     assert!(
         laid.text.iter().any(|text| {
-            text == "Press Esc again to cancel the turn and stop 2 background subagents"
+            text == "Press Esc again to stop the turn and its 2 background subagents"
         }),
         "{:?}",
         laid.text
@@ -13011,6 +13011,113 @@ fn a_question_is_split_only_where_the_provider_drew_a_boundary() {
     );
 }
 
+/// What a request in the conversation shows of `description`, above its
+/// answers.
+fn request_texts(description: &str) -> Vec<String> {
+    let (mut runtime, handle) = frame_cost::live_runtime(&[]);
+    publish_working(&mut runtime, &handle, |snapshot| {
+        snapshot.requests = vec![chat::Request {
+            kind: chat::RequestKind::Consent,
+            id: "asked".into(),
+            title: "Asked".into(),
+            description: description.into(),
+            fields: vec![],
+            actions: vec![choice("accept"), choice("decline")],
+            subject: None,
+        }];
+    });
+    let renderer = crate::app::tests::headless_renderer();
+    let mut element = runtime.requests_view(true, 960.0, 900.0, None);
+    let (mut tree, node) = laid_out(&mut element, &renderer, iced::Size::new(960.0, 900.0));
+    operated(
+        &mut element,
+        &mut tree,
+        &node,
+        &renderer,
+        TextsAndProse::default(),
+    )
+    .0
+}
+
+/// Only a language cagents writes is markup. Whatever else a fence's line
+/// says, and a fence around nothing, is shown as it was sent.
+#[test]
+fn a_request_shows_its_text_whole() {
+    for description in [
+        "Continue?\n```production\nok\n```",
+        "Continue?\n```sh then restart\nok\n```",
+        "Continue?\n```text production\n```",
+        "Continue?\n```sh\n```",
+        "Continue?\n```\n  \n```",
+        "Continue?\n```production\nok",
+        "Continue?\n```production\nok\n```\nThen:\n```sh\nls\n```",
+        "Continue?\n\n```production\nfirst\n\nsecond\n```",
+        "```production\nok\n```",
+    ] {
+        let shown = request_texts(description);
+        assert!(
+            shown.iter().any(|text| text == description),
+            "{description:?}: {shown:?}"
+        );
+    }
+}
+
+/// A block whose fence names a language cagents writes, or none, is set
+/// apart without its fence, and holds everything down to the last one.
+#[test]
+fn a_request_sets_its_fenced_block_apart() {
+    for (description, block) in [
+        ("Continue?\n\n```sh\nls -a\n```", "ls -a"),
+        ("Continue?\n```diff\n-old\n+new\n```", "-old\n+new"),
+        ("Continue?\n```text\nname: a\n```", "name: a"),
+        ("Continue?\n``` SH \r\nls -a\n```", "ls -a"),
+        ("Continue?\n```\nls -a\n```", "ls -a"),
+        ("Continue?\n```sh\nls -a", "ls -a"),
+        ("Continue?\n```sh\necho ```", "echo ```"),
+        ("Continue?\n```text\n  a:\n    b\n```", "  a:\n    b"),
+        ("Continue?\r\n```text\r\n\r\n  a\r\n```\r\n", "  a"),
+        (
+            "Continue?\n```sh\nls\n```\nThen:\n```production\nrm a\n```",
+            "ls\n```\nThen:\n```production\nrm a",
+        ),
+    ] {
+        let shown = request_texts(description);
+        for part in ["Continue?", block] {
+            assert!(
+                shown.iter().any(|text| text == part),
+                "{description:?}: {shown:?}"
+            );
+        }
+    }
+}
+
+/// What comes with an authorization page is written out as a request is.
+#[test]
+fn an_authorization_page_spells_out_its_instructions() {
+    let (mut runtime, handle) = frame_cost::live_runtime(&[]);
+    publish_working(&mut runtime, &handle, |snapshot| {
+        snapshot.open_url = Some((
+            "https://example.com/authorize".into(),
+            "Sign in\u{200b} to go on".into(),
+        ));
+    });
+    let renderer = crate::app::tests::headless_renderer();
+    let mut element = view_at(&runtime, 960.0);
+    let (mut tree, node) = laid_out(&mut element, &renderer, iced::Size::new(960.0, 900.0));
+    let shown = operated(
+        &mut element,
+        &mut tree,
+        &node,
+        &renderer,
+        TextsAndProse::default(),
+    )
+    .0;
+    assert!(
+        shown.iter().any(|text| text == "Sign in\\u{200b} to go on"),
+        "{shown:?}"
+    );
+}
+
 fn choice(id: &str) -> chat::Choice {
     chat::Choice {
         id: id.into(),
@@ -14991,7 +15098,7 @@ fn composer_is_one_row_and_offers_stop_while_busy_with_an_empty_draft() {
                             "Attach files and more actions",
                             "Message",
                             "Send message",
-                            "Cancel active turn",
+                            "Stop the turn",
                             "Send while it works",
                             "Send when it's done",
                         ]
@@ -15017,7 +15124,7 @@ fn composer_is_one_row_and_offers_stop_while_busy_with_an_empty_draft() {
                 let send = find("Send message")
                     .or_else(|| find("Send while it works"))
                     .or_else(|| find("Send when it's done"));
-                let stop = find("Cancel active turn");
+                let stop = find("Stop the turn");
                 let trailing = match (busy, draft.is_empty()) {
                     (false, true) => {
                         assert!(stop.is_none(), "{state}: idle has nothing to stop");
@@ -15127,17 +15234,17 @@ fn stop_says_which_subagents_keep_running() {
             });
         let nodes = described(&runtime);
         assert!(
-            nodes.iter().any(
-                |(label, description)| label.starts_with("Cancel active turn")
-                    && description.ends_with(says)
-            ),
+            nodes
+                .iter()
+                .any(|(label, description)| label.starts_with("Stop the turn")
+                    && description.ends_with(says)),
             "{nodes:?}"
         );
     }
 }
 
 /// Stop and Send now are the two ways to reach a working turn, and each
-/// says how it differs from the other: Stop cancels the turn and what it
+/// says how it differs from the other: Stop ends the turn and what it
 /// started, Send now cancels nothing.
 #[test]
 fn stop_and_send_now_each_say_what_the_other_does() {
@@ -15151,7 +15258,7 @@ fn stop_and_send_now_each_say_what_the_other_does() {
     let nodes = described(&runtime);
     let stop = nodes
         .iter()
-        .find(|(label, _)| label.starts_with("Cancel active turn"))
+        .find(|(label, _)| label.starts_with("Stop the turn"))
         .unwrap_or_else(|| panic!("Stop: {nodes:?}"));
     assert!(
         stop.1.ends_with(
@@ -15165,7 +15272,7 @@ fn stop_and_send_now_each_say_what_the_other_does() {
         .find(|(label, _)| label == "Send the queued message now")
         .unwrap_or_else(|| panic!("Send now: {nodes:?}"));
     assert!(
-        send_now.1.contains("keep running") && send_now.1.contains("Stop cancels the turn"),
+        send_now.1.contains("keep running") && send_now.1.contains("Stop ends the turn"),
         "{send_now:?}"
     );
 }
@@ -17972,9 +18079,9 @@ fn a_stop_on_its_way_says_so_and_is_not_offered_again() {
                     node.is_disabled(),
                 )
             })
-            .find(|(label, _)| label.starts_with("Cancel active turn") || label == "Stopping…")
+            .find(|(label, _)| label.starts_with("Stop the turn") || label == "Stopping…")
     };
-    assert_eq!(stop(&app), Some(("Cancel active turn".into(), false)));
+    assert_eq!(stop(&app), Some(("Stop the turn".into(), false)));
     drop(app.handle_chat_ui(Action::Interrupt(target)));
     assert!(chat_runtime(&app, target.card).commands.stopping());
     assert_eq!(stop(&app), Some(("Stopping…".into(), true)));

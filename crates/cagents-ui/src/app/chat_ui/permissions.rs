@@ -191,6 +191,8 @@ impl Runtime {
             // count pill when approvals or blocks need attention) so opening
             // permissions never shows a `Blocked` tab over `Permission mode`.
             let mode_count = (blocked_count > 0).then(|| Cow::Owned(blocked_count.to_string()));
+            // Told to assistive technology rather than in tooltips, which
+            // would be drawn over the choices beneath the tabs.
             content.push(crate::ui_controls::segmented_full_width(
                 [
                     (
@@ -212,7 +214,7 @@ impl Runtime {
                     let selected = self.permissions_form.page == page;
                     crate::ui_controls::Segment::new(label, selected)
                         .count_maybe(count)
-                        .tooltip(description)
+                        .description(description)
                         .id(page_control_id(target.card, page))
                         .on_press(action(Action::PermissionPage(target, page)))
                 })

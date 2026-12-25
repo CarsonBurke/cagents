@@ -258,6 +258,8 @@ cagents daemon stop --confirm
   stop.
 - `terminal spawn` without a command starts the default shell described in
   [Configuration](configuration.md#default-shell); `--cwd` sets its directory.
+  Its latest output is kept, as in a window, and shown again when the terminal
+  is started again after a restart of the computer.
 - Inside a hosted session, `terminal write` and `close` reach only the
   terminals that session controls; see
   [Hosted agent execution](agent-execution.md#finding-other-sessions).
@@ -875,7 +877,7 @@ Manual sidebar order is stored by the selected device daemon and shared across w
 
 ### Merged worktree notices
 
-Settings → Notifications → **Tell me when a merged worktree still has my files** is disabled by default. When enabled, sidebar PR refreshes look for GitHub worktrees whose exact branch and current commit were merged, one at a time, and show a notice naming what deleting each would discard, such as uncommitted changes or an ignored `.env`. The notice keeps the worktree, its catalog entry and its branch: an inventory cannot exclude files another program writes later, so a worktree goes only by a confirmed **Delete worktree**, by `cagents work rm`, or once a person has turned on [Delete finished worktrees](user-guide.md#delete-finished-worktrees-by-themselves). The daemon refuses automatic-removal requests from older clients. See [Merged worktree notices and ignored files](configuration.md#merged-worktree-notices-and-ignored-files).
+Settings → Notifications → **Tell me when a merged worktree still has my files** is disabled by default. When enabled, sidebar PR refreshes look for GitHub worktrees whose exact branch and current commit were merged, one at a time, and show a notice naming what deleting each would discard, such as uncommitted changes or an ignored `.env`. The notice keeps the worktree, its catalog entry and its branch: an inventory cannot exclude files another program writes later, so a worktree goes only by a confirmed **Delete worktree**, by `cagents work rm`, or once a person has turned on [Delete finished worktrees](user-guide.md#delete-finished-worktrees-by-themselves). Each one that goes by that setting is first written, with its path, branch and last commit, in `${XDG_STATE_HOME:-$HOME/.local/state}/cagents/deleted-worktrees.log`, and stays if that fails. The daemon refuses automatic-removal requests from older clients. See [Merged worktree notices and ignored files](configuration.md#merged-worktree-notices-and-ignored-files).
 
 Directory protection covers both the pathname and a held directory identity. Moving an open checkout with `git worktree move` preserves its protection, and replacing its old pathname does not bypass the original path lease.
 
