@@ -185,7 +185,7 @@ impl Runtime {
         });
         // A Stop on its way is not asked for twice: the control says it is
         // under way until the provider has taken it.
-        let stopping = self.commands.stopping();
+        let stopping = self.stopping();
         let tooltip = if stopping {
             crate::interaction::RichTip::new("Stopping…")
         } else if armed {
@@ -219,15 +219,34 @@ impl Runtime {
                 .selected(true)
                 .tone(crate::design::Tone::Themed(design::destructive_color));
         }
-        // Disabled while the stop is on its way, it still says so on hover.
+        // Disabled while the stop is on its way, or when the chat cannot be
+        // stopped right now, it still says why on hover and to assistive tools.
         if stopping {
             let provider = self.session.launch.provider.label();
-            return crate::interaction::disabled_tooltip(
-                control,
-                format!("{provider} is stopping this turn."),
-            );
+            control = control.disabled_reason(format!("{provider} is stopping this turn."));
+        } else if !available {
+            control = control.disabled_reason(self.stop_disabled_reason());
         }
         control.into()
+    }
+
+    /// Why Stop cannot be pressed right now when no stop is already on its way.
+    fn stop_disabled_reason(&self) -> Cow<'static, str> {
+        if self.closed_elsewhere {
+            "This chat was closed in another window.".into()
+        } else if self.queued.is_some() {
+            "Your first message is still being sent.".into()
+        } else if self.provider_stopped() {
+            format!("{} isn't running.", self.session.launch.provider.label()).into()
+        } else if self.disconnected {
+            if self.rejoin.follows() {
+                "Reconnecting to this chat. Stop is available once it's back.".into()
+            } else {
+                "This chat isn't connected. Reconnect to stop this turn.".into()
+            }
+        } else {
+            "This chat isn't ready to stop right now.".into()
+        }
     }
 
     /// Whether the composer is empty, nothing is on its way into it and no

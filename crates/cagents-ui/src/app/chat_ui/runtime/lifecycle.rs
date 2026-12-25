@@ -342,6 +342,21 @@ impl Runtime {
         )
     }
 
+    /// Whether a Stop pressed while this chat reconnects quietly is waiting
+    /// for its connection to come back.
+    pub(in crate::app::chat_ui) fn stop_waits_for_return(&self) -> bool {
+        matches!(
+            self.idle_resume,
+            Some((_, IdleResumeAction::Command(Command::Interrupt)))
+        )
+    }
+
+    /// Whether a Stop is on its way to the provider, either over the live
+    /// connection or waiting for a quiet reconnect to finish.
+    pub(in crate::app::chat_ui) fn stopping(&self) -> bool {
+        self.commands.stopping() || self.stop_waits_for_return()
+    }
+
     /// Takes what waits for the start `attempted` to have its provider up.
     pub(in crate::app::chat_ui) fn take_idle_resume(
         &mut self,

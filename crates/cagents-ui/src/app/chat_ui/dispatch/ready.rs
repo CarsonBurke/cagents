@@ -810,6 +810,23 @@ impl Cagents {
                     // is taken back.
                     self.note_cancelled_account_send(target);
                 }
+                // A Stop queued while reconnecting quietly needs nothing once
+                // the reconnected chat is already idle, exited, or read-only.
+                if !disconnected
+                    && let Some(runtime) = self.chat_card_runtime_mut(target)
+                    && runtime.stop_waits_for_return()
+                    && (!runtime.snapshot.busy
+                        || runtime.provider_stopped()
+                        || runtime.snapshot.read_only_reason.is_some())
+                {
+                    let attempted = runtime
+                        .idle_resume
+                        .as_mut()
+                        .map(|(waits_for, _)| *waits_for.get_or_insert(target));
+                    if let Some(attempted) = attempted {
+                        let _ = runtime.take_idle_resume(attempted);
+                    }
+                }
                 let confirmed = (confirmed_idle_resume || confirmed_reconnect) && !disconnected;
                 if !confirmed {
                     self.end_idle_resume(target);
@@ -823,7 +840,10 @@ impl Cagents {
                     let attempted = *waits_for.get_or_insert(target);
                     if !confirmed || attempted != target {
                         self.end_idle_resume(attempted);
-                    } else if runtime.snapshot.ready || runtime.silently_parked() {
+                    } else if runtime.snapshot.ready
+                        || runtime.silently_parked()
+                        || runtime.stop_waits_for_return()
+                    {
                         idle_resume_action = runtime.take_idle_resume(target);
                     }
                     // Otherwise it waits for the resumed provider's first

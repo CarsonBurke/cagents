@@ -3183,6 +3183,17 @@ impl Cagents {
                 }
                 self.chat_send(target, Command::SetPermissionMode { mode }, false)
             }
+            IdleResumeAction::Command(Command::Interrupt) => {
+                if self.chat_runtime(target).is_some_and(|runtime| {
+                    !runtime.provider_stopped()
+                        && !runtime.commands.stopping()
+                        && runtime.turn_under_way()
+                }) {
+                    self.interrupt_live_turn(target)
+                } else {
+                    Task::none()
+                }
+            }
             IdleResumeAction::Command(command) => {
                 self.handle_chat_ui(Action::Command(target, command))
             }

@@ -2611,6 +2611,7 @@ impl Runtime {
         let target = self.target;
         // Nothing is sent past a first message still waiting to go.
         let available = self.composer_available(transitioning);
+        let stop_available = self.stop_available(transitioning);
         // A new chat can't be made while the shared workspace is held.
         let can_copy_draft = available && provider_available && !waiting_for_workspace;
         let snapshot = &self.snapshot;
@@ -3833,6 +3834,7 @@ impl Runtime {
                         ..
                     }
             );
+            let stopping_quiet = self.stop_waits_for_return() && snapshot.busy;
             editor
                 .read_only()
                 .on_action(move |event| action(Action::ReadComposer(target, event)))
@@ -3853,6 +3855,14 @@ impl Runtime {
                     // `Cagents::chat_menu_key`.
                     if menu_open && MenuKey::of(&press.key, press.modifiers).is_some() {
                         return None;
+                    }
+                    if stopping_quiet
+                        && !viewing
+                        && matches!(completion_key(&press), Some(CompletionKey::Dismiss))
+                    {
+                        return Some(text_editor::Binding::Custom(action(Action::Interrupt(
+                            target,
+                        ))));
                     }
                     // Enter says at the composer why the draft can't go yet,
                     // as it does in a box that takes typing.
@@ -4094,7 +4104,7 @@ impl Runtime {
                         )));
                     }
                     if snapshot.busy
-                        && available
+                        && stop_available
                         && !picking
                         && matches!(completion_key(&press), Some(CompletionKey::Dismiss))
                     {
@@ -4222,7 +4232,7 @@ impl Runtime {
                         control.into()
                     }
                 }
-                Trailing::Stop => self.stop_control(available),
+                Trailing::Stop => self.stop_control(stop_available),
                 Trailing::Dictate => self.dictation_control(shortcuts, !read_only)?,
             })
         })

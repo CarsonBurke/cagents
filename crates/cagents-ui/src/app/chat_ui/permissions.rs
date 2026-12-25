@@ -116,7 +116,7 @@ impl Runtime {
                 }
                 controls.push(denial_control_id(card, &denial.tool_use_id, false));
             }
-            if self.permission_mode_from_next_turn().is_some() && !self.commands.stopping() {
+            if self.permission_mode_from_next_turn().is_some() && !self.stopping() {
                 controls.push(card_control_id(card, STOP_TURN_CONTROL));
             }
             controls.extend(
@@ -426,7 +426,7 @@ impl Runtime {
                 let stop = crate::ui_controls::button::quiet("Stop this turn")
                     .id(card_control_id(target.card, STOP_TURN_CONTROL))
                     .on_press_maybe(
-                        (enabled && !self.commands.stopping())
+                        (enabled && !self.stopping())
                             .then(|| action(Action::Interrupt(target))),
                     );
                 content.push(
