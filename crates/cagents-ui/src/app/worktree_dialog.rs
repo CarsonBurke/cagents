@@ -1006,7 +1006,7 @@ impl Cagents {
                         Raised::Asked,
                         format!(
                             "Created the worktree, but couldn't finish setting it up. If it's still there, you can run `cagents work setup prepare {}` in {place}: it copies the files and prints the setup command.",
-                            cagents::pull_request_signals::shell_quote(
+                            cagents::process::shell_quote(
                                 &worktree.display().to_string()
                             ),
                         ),
