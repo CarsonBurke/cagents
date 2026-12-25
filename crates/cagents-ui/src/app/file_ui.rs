@@ -315,7 +315,7 @@ impl Cagents {
         } else if document.is_none()
             && !Path::new(target).is_absolute()
             && !Url::parse(target)
-                .is_ok_and(|url| matches!(url.scheme(), "http" | "https" | "file"))
+                .is_ok_and(|url| matches!(url.scheme(), "http" | "https" | "file" | "mailto"))
         {
             Err(format!(
                 "Can't open {target:?}: this chat doesn't say which folder it's in. Ask the agent for the file's full path."
@@ -1130,7 +1130,10 @@ mod tests {
         for (link, said) in [
             ("src/main.rs:12", "Can't open \"src/main.rs\" from here."),
             ("main.rs:12", "Can't open \"main.rs\" from here."),
-            ("mailto:someone@example.com", "Only web links and files"),
+            (
+                "javascript:alert(1)",
+                "Only web links, mail addresses and files",
+            ),
         ] {
             drop(app.update_automation_ui(Action::OpenLink(link.into())));
             let status = &app.status.as_ref().unwrap().message;

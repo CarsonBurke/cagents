@@ -3249,6 +3249,27 @@ fn checking_github_clears_only_the_draft_that_was_sent() {
     assert_eq!(composer.content.text(), "Why here?");
 }
 
+/// A comment's web links and mail addresses open, and no other link does.
+#[test]
+fn a_comments_mail_address_opens_as_its_web_links_do() {
+    let mut state = ready();
+    drop(state.take_effects());
+    for (link, opens) in [
+        ("https://example.com/a", true),
+        ("mailto:someone@example.com", true),
+        ("tel:5550100", false),
+        ("file:///etc/hosts", false),
+    ] {
+        drop(state.update_discussion(Action::OpenLink(link.into())));
+        let effects = state.take_effects();
+        let opened = matches!(
+            effects.as_slice(),
+            [super::super::Effect::OpenUrl(url)] if url.as_str() == link
+        );
+        assert_eq!(opened, opens, "{link}: {effects:?}");
+    }
+}
+
 /// A checkout known to be the pull request's repository, and read no further.
 struct RemoteOnly;
 

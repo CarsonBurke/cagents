@@ -1469,7 +1469,7 @@ impl State {
             Action::Forget => drop(self.discussion.cancelled.pop()),
             Action::OpenLink(raw) => {
                 if let Ok(url) = Url::parse(&raw)
-                    && matches!(url.scheme(), "https" | "http")
+                    && matches!(url.scheme(), "https" | "http" | "mailto")
                 {
                     self.effects.push(Effect::OpenUrl(url));
                 }
