@@ -2,6 +2,11 @@
 //! it could ask or be tried again by hand.
 
 use crate::process::{ProcessFailure, ProcessFailureKind};
+#[cfg(any(feature = "ui", feature = "host"))]
+use crate::{
+    pull_request_signals::shell_quote,
+    repository::{Oid, PushTarget, ValidatedBranchName, ValidationError},
+};
 
 const NOT_ALLOWED: &str = "The account Git signs in with can’t write to this project. If the project is yours, sign Git in again with an account or token that can write to it. If not, ask its owner for access, or push to a fork.";
 
@@ -196,9 +201,81 @@ fn unsigned(lines: &[String]) -> Option<String> {
     ))
 }
 
+/// The command, to paste into a terminal, that replaces `seen`, the commit
+/// `target` was shown to have, with `branch`. Git refuses it where the remote
+/// has another by then, whatever was fetched meanwhile.
+///
+/// It names the remote and both branches: without them `push.default` or
+/// `remote.<name>.push` chooses, which can force every branch there is, and a
+/// branch named alone can still be sent to another name.
+#[cfg(any(feature = "ui", feature = "host"))]
+pub fn force_push_command(
+    branch: &ValidatedBranchName,
+    target: &PushTarget,
+    seen: &Oid,
+) -> Result<String, ValidationError> {
+    let there = target.remote_side_ref()?;
+    let there = there.as_str();
+    let to = there.strip_prefix("refs/heads/").unwrap_or(there);
+    let seen = &seen.as_str()[..12];
+    // Git reads a leading + as an unconditional force, not as part of a name.
+    let from = if branch.as_str().starts_with('+') {
+        branch.full_ref()
+    } else {
+        branch.as_str().to_owned()
+    };
+    Ok(format!(
+        "git push {} {} {}",
+        shell_quote(&format!("--force-with-lease={to}:{seen}")),
+        shell_quote(target.remote()),
+        shell_quote(&format!("{from}:{to}"))
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(any(feature = "ui", feature = "host"))]
+    #[test]
+    fn a_force_push_names_the_one_branch_it_replaces() {
+        use crate::repository::ValidatedRefName;
+
+        let command = |remote: &str, branch: &str, there: &str| {
+            let target = PushTarget::Upstream {
+                remote: remote.into(),
+                remote_ref: ValidatedRefName::parse(format!("refs/remotes/{remote}/{there}"))
+                    .unwrap(),
+            };
+            force_push_command(
+                &ValidatedBranchName::parse(branch).unwrap(),
+                &target,
+                &Oid::parse("0123456789abcdef".repeat(4)).unwrap(),
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            command("origin", "topic", "topic"),
+            "git push --force-with-lease=topic:0123456789ab origin topic:topic"
+        );
+        assert_eq!(
+            command("te/am", "mine", "work/topic"),
+            "git push --force-with-lease=work/topic:0123456789ab te/am mine:work/topic"
+        );
+        // Git accepts these names, and this is pasted into a shell.
+        assert_eq!(
+            command("origin", "a;id", "a;id"),
+            "git push '--force-with-lease=a;id:0123456789ab' origin 'a;id:a;id'"
+        );
+        assert_eq!(
+            command("o$r", "it's", "$(id)"),
+            r"git push '--force-with-lease=$(id):0123456789ab' 'o$r' 'it'\''s:$(id)'"
+        );
+        assert_eq!(
+            command("origin", "+p", "+p"),
+            "git push --force-with-lease=+p:0123456789ab origin refs/heads/+p:+p"
+        );
+    }
 
     fn failure(kind: ProcessFailureKind, said: &str) -> ProcessFailure {
         ProcessFailure {

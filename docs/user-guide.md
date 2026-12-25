@@ -653,8 +653,8 @@ reconciled on refresh. The cache retains up to 32 recent reviews within a
 - **Alt+V** marks the open file viewed and goes to the next one that isn't; **Alt+Down** and
   **Alt+Up** step through files. **Alt+J** and **Alt+K** go to the next and
   previous change, and past a file's last or first change to the file after or
-  before it. If you are writing a comment on the file, they stay there until you
-  send or cancel it.
+  before it. A comment you are still writing stays with its file, and **Go to it**
+  beneath the files leads back.
 - The file toolbar switches between tree and flat lists, hides viewed files,
   and jumps to the next unviewed file. Navigation reveals collapsed ancestors
   and skips hidden viewed files. Each file shows its comment and unresolved
@@ -718,18 +718,23 @@ running. When GitHub hasn't said whether it can be merged, the page says that.
 
 Merging asks first. The question names the branch, the commit and everything
 that stands against it, and shows the commit message, which you can edit. Lines
-crediting an AI are left out; **Put back** adds them again. When something
-stands against it, choose **Merge anyway** as well. Commits that came after the
-page or row was read count as that too. So does a change in the last ten minutes
-while GitHub lists no checks, because some may still start. After that, the
-question says "No checks". The merge uses the way your repository offers first: a
-squash, a merge commit or a rebase.
+crediting an AI are left out; **Put back** adds them again. Closing the question
+keeps your edit until the pull request has merged, also through a restart, and
+shows it when you ask again. **Use GitHub's text** leaves it for what GitHub
+suggests. If GitHub has changed what you edited, its text shows instead and
+**Use your edit** brings yours back.
+
+When something stands against it, choose **Merge anyway** as well. Commits that
+came after the page or row was read count as that too. So does a change in the
+last ten minutes while GitHub lists no checks, because some may still start.
+After that, the question says "No checks". The merge uses the way your
+repository offers first: a squash, a merge commit or a rebase.
 
 The question reads the checks and reviews from GitHub as it opens, and again
 right before it merges. If they can't be read, it says so and merges nothing.
 When nothing stands against the merge, `Enter` merges and `Escape` cancels.
-Otherwise, or when you pressed a key before GitHub answered, the keyboard starts
-on the way out.
+Otherwise, when an earlier edit of the message is back or offered, or when you
+pressed a key before GitHub answered, the keyboard starts on **Cancel**.
 
 What you confirmed is what merges. If commits, a different base branch, a new
 failure or a new request for changes came in the meantime, nothing is merged and
@@ -3201,6 +3206,8 @@ preserving the original line wrapping and column coordinates.
   - A **bold name** and a small dot: something finished, and you haven't looked
     at it. The row's tooltip says how much is new. Unread work isn't listed
     under **Show projects needing attention**, which is for the first two.
+- With panes side by side, a pane you aren't in has a yellow frame while its
+  agent waits for you or its last turn went wrong.
 - A failed mark outlasts looking at the chat, closing the window and restarting,
   and every window shows it. It goes once you retry or continue the chat, or
   choose **Mark as done** in the row's menu.
