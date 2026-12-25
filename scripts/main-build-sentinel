@@ -136,6 +136,9 @@ DEFERRED = 124
 # A busy build host gets two chances to run the pass opportunistically.
 # Subsequent attempts join the ordinary queue and keep idle scheduling.
 MAX_BUILD_DEFERRALS = 2
+# How long a bisection waits for a build host that refuses even a commit it had
+# an answer for, as when its disk is full, before it passes over commits instead.
+BISECT_WAIT_LIMIT = 4 * 60 * 60
 MAIN_FETCH_INTERVAL = 120
 # Main is checked at the commits GitHub's Rust runs test, so that both can vouch
 # for the same one. A commit older than this doesn't wait for a run any longer.
@@ -583,8 +586,9 @@ def bisect(repository, directory, state):
     commits = search["commits"]
     # For each lane, commits[good] passes it and commits[bad] fails it; -1 is
     # the last passing commit. A commit's other lanes are not checked.
-    # One that gave no answer is not tried again: its own scripts may be what
-    # stops it, and each stop leaves fewer to try, so the search always ends.
+    # One that gave no answer while commits[bad] still does is not tried again:
+    # its own scripts may be what stops it. Without either, the search waits, up
+    # to a limit. Each commit passed over leaves fewer to try, so it always ends.
     for lane, bounds in search["lanes"].items():
         skipped = bounds.setdefault("skipped", [])
         while left := [index for index in range(bounds["good"] + 1, bounds["bad"]) if index not in skipped]:
@@ -596,9 +600,15 @@ def bisect(repository, directory, state):
                 save(path, state)
                 return
             if stopped := unjudged(statuses):
-                skipped.append(middle)
+                since = bounds.setdefault("stopped_since", time.time())
+                if time.time() - since >= BISECT_WAIT_LIMIT:
+                    skipped.append(middle)
+                elif not unjudged(check_commit(repository, directory, commits[bounds["bad"]], [lane], **options)[0]):
+                    skipped.append(middle)
+                    del bounds["stopped_since"]
                 save(path, state)
                 raise stopped_checks(stopped)
+            bounds.pop("stopped_since", None)
             fails = failed_lanes({"lanes": statuses, "warnings": warnings})
             bounds["bad" if fails else "good"] = middle
             save(path, state)

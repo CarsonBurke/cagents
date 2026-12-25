@@ -903,6 +903,48 @@ if Path('warning-' + lane).exists():
         self.assertEqual(self.saved()["last_good"], fixed)
         self.assertTrue(sentinel.read_verdict(self.state, fixed)["passed"])
 
+    def bisection_on_a_full_disk(self):
+        """A search among three commits that the first tick leaves with its bounds as they were."""
+        self.tick()
+        commits = [self.commit("bad daemon merge", broken="daemon"), self.commit("merge two"), self.commit("merge three")]
+        real = sentinel.check_commit
+
+        def refused(repository, directory, sha, lanes, *args, **options):
+            # The tip had its answers before the disk was full.
+            with patch.dict(os.environ, SENTINEL_STOP_CHECK="daemon:2" if lanes == ["daemon"] else ""):
+                return real(repository, directory, sha, lanes, *args, **options)
+
+        def tick(wait=120):
+            self.now += wait
+            with (patch.object(sentinel, "check_commit", refused),
+                  self.assertRaisesRegex(RuntimeError, "daemon with status 2")):
+                self.tick()
+            bounds = self.saved()["bisect"]["lanes"]["daemon"]
+            self.assertEqual((bounds["good"], bounds["bad"]), (-1, 2))
+            return bounds["skipped"]
+
+        self.assertEqual(tick(), [])
+        return commits, tick
+
+    def test_a_bisection_waits_for_a_build_host_that_answers_for_no_commit(self):
+        commits, tick = self.bisection_on_a_full_disk()
+        for _ in range(4):
+            self.assertEqual(tick(), [])
+        self.now += 120
+        self.tick()
+        self.assertIn(f"- `{commits[0]}` (bad daemon merge): daemon\n", self.bisected())
+
+    def test_a_bisection_waits_no_longer_than_its_limit(self):
+        commits, tick = self.bisection_on_a_full_disk()
+        self.assertEqual(tick(sentinel.BISECT_WAIT_LIMIT - 120), [])
+        self.assertEqual(tick(), [0])
+        self.assertEqual(tick(), [0, 1])
+        self.now += 120
+        self.tick()
+        self.assertNotIn("bisect", self.saved())
+        self.assertIn(f"- `{commits[2]}` (merge three): daemon; or a commit before it whose check gave no answer: "
+                      f"`{commits[0]}`, `{commits[1]}`\n", self.bisected())
+
     def test_a_bisection_that_gets_no_answer_ends_and_names_what_it_could_not_tell(self):
         self.tick()
         self.break_gate()()

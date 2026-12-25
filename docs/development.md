@@ -1179,8 +1179,10 @@ are reported. The tick then ends, before the tests, and opens the watcher error
 issue described below, which names each such lane and its status. Later ticks
 keep the answers they have and check only those lanes again, or a newer commit
 once there is one: what stopped them may be the commit's own scripts. A
-bisection tries another commit instead, and its comment names those that gave no
-answer where one of them may be the first to fail.
+bisection then checks the lane at a commit it had an answer for. If that one
+answers, it passes over the stopped commit and tries another; its comment names those
+passed over where one of them may be the first to fail. If neither answers,
+as when the disk is full, it waits up to four hours before it passes over any.
 
 Once the newest checked commit compiles, the sentinel starts its release
 prebuild. The watcher starts another automatic test run at least an hour
