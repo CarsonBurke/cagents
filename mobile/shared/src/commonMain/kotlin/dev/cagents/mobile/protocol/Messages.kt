@@ -1413,6 +1413,8 @@ data class Notice(
     val preview: String? = null,
     val request: RequestKind? = null,
     val provider: String? = null,
+    /** A usage limit ended the turn that a failed notice is of; an older computer doesn't say. */
+    @SerialName("out_of_usage") val outOfUsage: Boolean = false,
 )
 
 @Serializable(with = NoticeKind.Serializer::class)

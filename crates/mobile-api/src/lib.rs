@@ -2645,6 +2645,9 @@ pub struct Notice {
     pub request: Option<RequestKind>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider: Option<String>,
+    /// Whether a usage limit is what a `failed` notice's turn ended on.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub out_of_usage: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

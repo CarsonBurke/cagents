@@ -57,6 +57,8 @@ data class AttentionEntry(
      * as [AttentionInbox.quietKey] names it.
      */
     val problem: String? = null,
+    /** Whether a usage limit ended the run that failed. */
+    val outOfUsage: Boolean = false,
 ) {
     /**
      * Whether clearing it makes sense. A request still waiting for an answer
@@ -221,6 +223,8 @@ data class AttentionInbox(
                         // the notice is gone, though it arrives later or is
                         // reworded; clearing the card clears both.
                         problem = notice.session?.let(::quietKey),
+                        // An older computer says so only of the session.
+                        outOfUsage = notice.kind == NoticeKind.Failed && (notice.outOfUsage || session?.limit != null),
                     )
                 }
             val reported = outcomes.mapNotNullTo(HashSet()) { it.session?.id }

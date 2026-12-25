@@ -983,6 +983,23 @@ fn only_unacknowledged_notices_reach_the_phone_newest_first() {
     assert!(outcomes[0].asks);
     assert!(outcomes[1..].iter().all(|notice| !notice.asks));
     assert!(outcomes[1..].iter().all(|notice| notice.preview.is_none()));
+    assert!(outcomes.iter().all(|notice| !notice.out_of_usage));
+
+    // With previews off nothing else would tell the phone.
+    let mut limited = notice(false, "turn");
+    limited.event.evidence.kind = notifications::Kind::Failed;
+    limited.event = limited.event.with_content(Some(notifications::Content {
+        conversation: "Fix the build".into(),
+        preview: "You've hit your weekly limit · resets Nov 8, 8am".into(),
+        request: None,
+    }));
+    limited.event.content = None;
+    let limited = notices(&notifications::Snapshot {
+        notices: vec![limited],
+        diagnostic: None,
+    });
+    assert_eq!(limited[0].kind, api::NoticeKind::Failed);
+    assert!(limited[0].out_of_usage);
 }
 
 #[test]
