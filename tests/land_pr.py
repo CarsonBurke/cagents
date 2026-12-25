@@ -1012,6 +1012,27 @@ unittest.main()
                          "someone else's push")
         self.assertIsNone(self.merged())
 
+    def test_what_main_adds_while_it_is_merged_in_is_not_taken_back(self):
+        self.advance_main("unrelated.txt", "x\n")
+        merged_in = self.git(self.origin, "rev-parse", "refs/heads/main")
+        original = land.merged_tree
+
+        def moved_meanwhile(*args):
+            # Another worktree fetches a newer main once the merge's tree is made.
+            tree = original(*args)
+            if not (self.root / "other/added.txt").exists():
+                self.advance_main("added.txt", "added\n")
+                self.git(self.repo, "fetch", "-q", "origin")
+            return tree
+
+        with patch.object(land, "merged_tree", moved_meanwhile):
+            self.assertEqual(self.run_land("--update"), 0, self.output)
+        head = self.merged()["sha"]
+        landed = self.git(self.origin, "merge-tree", "--write-tree", "refs/heads/main", head)
+        self.assertEqual(self.git(self.origin, "ls-tree", "--name-only", landed, "added.txt", "unrelated.txt"),
+                         "added.txt\nunrelated.txt")
+        self.assertEqual(self.git(self.origin, "rev-parse", f"{head}^2"), merged_in)
+
     def states(self, *answers):
         (self.root / "states.json").write_text(json.dumps(answers))
 
@@ -1947,7 +1968,7 @@ unittest.main()
         orphan = self.git(self.repo, "commit-tree", tree, "-m", "unrelated history")
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
-            land.check_test_sentinel(self.repo, "o/r", 7, "", orphan)
+            land.check_test_sentinel(self.repo, "o/r", 7, "", orphan, self.git(self.repo, "rev-parse", "origin/main"))
         self.assertIn("no merge base", out.getvalue())
         self.assertEqual(self.sentinel_reads(), [])
 
