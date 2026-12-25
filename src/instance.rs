@@ -597,17 +597,23 @@ pub struct WindowLease {
     _state: Option<state_claim::StateClaim>,
     _legacy_fence: OwnedLock,
     _slot: OwnedLock,
+    trial_takeover: bool,
 }
 
 impl WindowLease {
+    /// Whether this lease was admitted for a verified trial window takeover.
+    pub fn is_trial_takeover(&self) -> bool {
+        self.trial_takeover
+    }
+
     /// Take this window's lease, waiting quietly while a starting daemon
     /// holds the launch fence. See [`WindowLease::acquire_waiting`].
     pub fn acquire(new_window: bool, requested: Option<&str>) -> io::Result<Self> {
         Self::acquire_waiting(new_window, requested, &mut |_| {})
     }
 
-    /// Take this window's lease during an authenticated window takeover or
-    /// rollback while a trial version is running ahead of `current`.
+    /// Take this window's lease during a daemon-verified window takeover while
+    /// a trial version is running ahead of `current`.
     pub fn acquire_for_takeover(slot: &str) -> io::Result<Self> {
         Self::acquire_waiting_with(false, Some(slot), &mut |_| {}, true)
     }
@@ -633,12 +639,10 @@ impl WindowLease {
     ) -> io::Result<Self> {
         #[cfg(target_os = "macos")]
         let publication = if takeover {
-            Some(crate::install_guard::admit_darwin_inherited_state_access()?)
+            crate::install_guard::admit_darwin_trial_state_access()?
         } else {
             crate::install_guard::admit_darwin_state_access()?
         };
-        #[cfg(not(target_os = "macos"))]
-        let _ = takeover;
         #[cfg(target_os = "macos")]
         let require_state = publication.is_some();
         #[cfg(not(target_os = "macos"))]
@@ -664,7 +668,7 @@ impl WindowLease {
             }
         };
         let runtime = runtime_directory()?;
-        let (lease, slot) = Self::acquire_waiting_in(
+        let (mut lease, slot) = Self::acquire_waiting_in(
             &runtime,
             claims.as_deref(),
             require_state,
@@ -673,6 +677,7 @@ impl WindowLease {
             daemon_admission::admission_wait_timeout(),
             waiting,
         )?;
+        lease.trial_takeover = takeover;
         if let Some(device) = crate::device::selected() {
             let mut identity = owned_lock(
                 &runtime.join(device_identity_file_name(&slot)),
@@ -802,6 +807,7 @@ impl WindowLease {
                             _state: state,
                             _legacy_fence: legacy,
                             _slot: lock,
+                            trial_takeover: false,
                         },
                         slot,
                     ));

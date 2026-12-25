@@ -594,7 +594,20 @@ impl DaemonAdmissionGuard {
 
     /// Goes on with the fence that the daemon before this one passed on, if it
     /// did.
-    pub fn acquire_after(passed: Option<PassedFence>) -> io::Result<Self> {
+    pub fn acquire_after(mut passed: Option<PassedFence>) -> io::Result<Self> {
+        Self::acquire_with_publication(
+            &mut passed,
+            #[cfg(target_os = "macos")]
+            false,
+            #[cfg(target_os = "macos")]
+            false,
+        )
+    }
+
+    /// Goes on with the fence that the daemon before this one passed on,
+    /// keeping `passed` intact if admission has to retry before taking it.
+    #[cfg(feature = "host")]
+    pub fn acquire_after_retryable(passed: &mut Option<PassedFence>) -> io::Result<Self> {
         Self::acquire_with_publication(
             passed,
             #[cfg(target_os = "macos")]
@@ -605,22 +618,24 @@ impl DaemonAdmissionGuard {
     }
 
     /// Goes on with the fence and runtime lease handed over by the supervisor
-    /// for a trial update or rollback, exempting the replacement from Darwin's
-    /// selected-`current` check while still serializing with offline
-    /// publication.
+    /// for a trial update or rollback, admitting `current`, `next`, or
+    /// `previous` while enforcing saved-state admission, mapped binary
+    /// identity, and offline publication serialization. Keeps `passed` intact
+    /// if Darwin admission returns an early retryable error.
     #[cfg(all(target_os = "macos", feature = "host"))]
-    pub fn acquire_supervised(passed: Option<PassedFence>) -> io::Result<Self> {
+    pub fn acquire_supervised(passed: &mut Option<PassedFence>) -> io::Result<Self> {
         Self::acquire_with_publication(passed, false, true)
     }
 
     #[doc(hidden)]
     #[cfg(all(target_os = "macos", feature = "host"))]
     pub fn acquire_for_standby(standby: &crate::daemon::standby::Activated) -> io::Result<Self> {
-        Self::acquire_with_publication(None, standby.holds_darwin_publication(), false)
+        let mut none = None;
+        Self::acquire_with_publication(&mut none, standby.holds_darwin_publication(), false)
     }
 
     fn acquire_with_publication(
-        passed: Option<PassedFence>,
+        passed: &mut Option<PassedFence>,
         #[cfg(target_os = "macos")] authenticated_publication: bool,
         #[cfg(target_os = "macos")] supervised: bool,
     ) -> io::Result<Self> {
@@ -635,10 +650,12 @@ impl DaemonAdmissionGuard {
             }
             // Activated retains the same exclusive account description.
             None
-        } else if inherited.is_none() && !supervised {
-            crate::install_guard::admit_darwin_state_access()?
-        } else {
+        } else if inherited.is_some() {
             Some(crate::install_guard::admit_darwin_inherited_state_access()?)
+        } else if supervised {
+            crate::install_guard::admit_darwin_trial_state_access()?
+        } else {
+            crate::install_guard::admit_darwin_state_access()?
         };
         let launch = if let Some((file, descriptor)) = inherited {
             upgrade_fence(&file)?;
@@ -651,7 +668,7 @@ impl DaemonAdmissionGuard {
                 _fence: LaunchFence::Inherited { file, descriptor },
             }
         } else {
-            let passed = passed.and_then(|passed| {
+            let passed = passed.take().and_then(|passed| {
                 AdmissionFence::go_on_with(passed, &runtime)
                     .inspect_err(|error| {
                         tracing::warn!(%error, "the launch fence passed on to this daemon is of no use");
