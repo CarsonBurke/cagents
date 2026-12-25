@@ -182,10 +182,7 @@ fn execute(
                 Operation::AccountsRead | Operation::AccountsRefresh => {
                     device_service::accounts(|| drop(shared))
                 }
-                Operation::Repository(request) => cagents_source_control::device::execute_for_peer(
-                    request,
-                    stream.map(AsFd::as_fd),
-                ),
+                Operation::Repository(request) => repository(shared, &request, stream),
                 Operation::RepositorySave(part) => {
                     device_service::editor_save::receive(client_id, part, |write| {
                         cagents_source_control::device::execute_request_for_peer(
@@ -212,13 +209,20 @@ fn execute(
                     drop(shared);
                     device_service::execute(operation)
                 }
-                // Reads, which may wait for a creation.
+                // Both reads may wait for a creation.
                 operation @ Operation::Git {
-                    operation: GitOperation::Worktrees | GitOperation::CheckWorktreeRemoval { .. },
+                    operation: GitOperation::Worktrees,
                     ..
                 } => {
                     drop(shared);
                     device_service::execute(operation)
+                }
+                Operation::Git {
+                    root,
+                    operation: GitOperation::CheckWorktreeRemoval { name },
+                } => {
+                    drop(shared);
+                    check_worktree_removal(root, name)
                 }
                 operation => device_service::execute(operation),
             };
@@ -228,6 +232,45 @@ fn execute(
         }
     };
     Ok((ServerResponse::DeviceOperation { reply }, Vec::new(), false))
+}
+
+/// Answers a window from before it could review a deletion: nothing, or why the
+/// worktree stays.
+fn check_worktree_removal(
+    root: std::path::PathBuf,
+    name: String,
+) -> Result<crate::device_service::Reply, String> {
+    use crate::device_service::{GitOperation, Operation, PreparedWorktreeRemoval, Reply};
+    let reply = crate::device_service::execute(Operation::Git {
+        root: root.clone(),
+        operation: GitOperation::CheckWorktreeRemoval { name: name.clone() },
+    })?;
+    if !matches!(&reply, Reply::Text(refusal) if refusal.is_empty()) {
+        return Ok(reply);
+    }
+    let kept = PreparedWorktreeRemoval::prepare(root, &name).and_then(|removal| {
+        crate::host::work::removal::discards::ensure_none_for_older_window(
+            removal.checkout().path(),
+        )
+    });
+    Ok(Reply::Text(kept.err().unwrap_or_default()))
+}
+
+/// Git and GitHub can take over a minute to answer, and a terminal can't close
+/// while the gate is held. A read lets it go. A change keeps it, so that a
+/// shutdown or an upgrade doesn't cut it off; so does creating a pull request,
+/// which changes only GitHub.
+fn repository(
+    shared: Option<Shared<'_>>,
+    request: &str,
+    stream: Option<&UnixStream>,
+) -> Result<crate::device_service::Reply, String> {
+    use crate::repository::RepositoryRequest;
+    let request = cagents_source_control::device::read_request(request)?;
+    let changes =
+        request.mutates() || matches!(request, RepositoryRequest::CreatePullRequest { .. });
+    let _shared = shared.filter(|_| changes);
+    cagents_source_control::device::execute_request_for_peer(request, stream.map(AsFd::as_fd))
 }
 
 /// A page reads up to hundreds of transcripts, which must not hold back

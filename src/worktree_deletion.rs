@@ -14,7 +14,7 @@ use crate::{
     model::TerminalId,
     terminal_ipc::capabilities::{Capabilities, Capability},
     worktree_cleanup::RemovedWorktree,
-    worktree_content::{Blocker, Inspection, Snapshot, Verdict},
+    worktree_content::{Blocker, IgnoredEntry, Inspection, Snapshot, Verdict},
 };
 
 /// How long the client waits for either request. Reading a large tree of
@@ -90,17 +90,40 @@ pub enum Content {
         branch: Option<String>,
         token: String,
     },
+    /// Inspected, and files somebody discarded there, of which copies are kept,
+    /// can't be put back afterwards. No snapshot holds them. Only for a client that
+    /// offered [`Capability::WorktreeDiscards`]; see [`Review::readable_by`].
+    WithDiscards {
+        inspection: Inspection,
+        /// Says so in a sentence.
+        discarded: String,
+    },
 }
 
 impl Review {
     /// As a client that offered `capabilities` can read it. What an older one
-    /// says of [`Content::Missing`] also asks about the disk.
+    /// says of [`Content::Missing`] also asks about the disk, and it names
+    /// ignored files among what is lost.
     pub fn readable_by(mut self, capabilities: Capabilities) -> Self {
-        if !capabilities.contains(Capability::WorktreeDisconnected)
-            && let Content::Disconnected { branch, token } = self.content
-        {
-            self.content = Content::Missing { branch, token };
-        }
+        self.content = match self.content {
+            Content::Disconnected { branch, token }
+                if !capabilities.contains(Capability::WorktreeDisconnected) =>
+            {
+                Content::Missing { branch, token }
+            }
+            Content::WithDiscards { mut inspection, .. }
+                if !capabilities.contains(Capability::WorktreeDiscards) =>
+            {
+                let discarded = IgnoredEntry {
+                    path: "discarded files that Undo could still put back".into(),
+                    directory: false,
+                };
+                inspection.ignored.insert(0, discarded);
+                inspection.ignored_total += 1;
+                Content::Inspected(inspection)
+            }
+            content => content,
+        };
         self
     }
 
@@ -108,14 +131,18 @@ impl Review {
     /// deleted.
     pub fn token(&self) -> Option<&str> {
         match &self.content {
-            Content::Inspected(inspection) => inspection.token.as_deref(),
+            Content::Inspected(inspection) | Content::WithDiscards { inspection, .. } => {
+                inspection.token.as_deref()
+            }
             Content::Missing { token, .. } | Content::Disconnected { token, .. } => Some(token),
         }
     }
 
     pub fn inspection(&self) -> Option<&Inspection> {
         match &self.content {
-            Content::Inspected(inspection) => Some(inspection),
+            Content::Inspected(inspection) | Content::WithDiscards { inspection, .. } => {
+                Some(inspection)
+            }
             Content::Missing { .. } | Content::Disconnected { .. } => None,
         }
     }
@@ -157,8 +184,10 @@ fn refusal(blocker: &Blocker) -> String {
             format!("{version} is too old to check what would be lost. Update Git, then try again.")
         }
         Blocker::RefStorage => {
-            "This repository stores its branches in a format cagents can't protect while \
-             deleting. Use git worktree remove in a terminal."
+            "This repository doesn't keep its branches in the usual files in its Git folder, for \
+             example because it uses Git's reftable format. cagents can't lock those while \
+             deleting, so nothing was deleted. To delete the worktree, run git worktree remove \
+             in a terminal."
                 .into()
         }
         Blocker::NotRegistered => "Git no longer lists this worktree.".into(),
@@ -240,4 +269,29 @@ pub struct Deleted {
     pub deleted_branch: Option<String>,
     /// Why the branch was kept although its deletion was confirmed.
     pub branch_error: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The person can't tell from the worktree why it is refused. Other storage
+    /// than reftable is refused too, and a detached worktree has no branch, so
+    /// the words claim neither.
+    #[test]
+    fn a_ref_storage_refusal_says_why_and_that_nothing_was_deleted() {
+        for refusal in [
+            refusal(&Blocker::RefStorage),
+            Blocker::RefStorage.to_string(),
+        ] {
+            for part in [
+                "for example because it uses Git's reftable format",
+                "nothing was deleted",
+                "git worktree remove",
+            ] {
+                assert!(refusal.contains(part), "{refusal}");
+            }
+            assert!(!refusal.contains("and its branch"), "{refusal}");
+        }
+    }
 }

@@ -399,11 +399,16 @@ impl Card {
     }
 
     fn fault(&mut self, reason: String) {
-        let _ = self.loading.closed();
-        self.events.semantic(BrowserEvent::Crashed {
+        self.ended(BrowserEvent::Crashed {
             reason,
             backtrace: None,
         });
+    }
+
+    /// Its browser is gone, for the reason `event` gives.
+    fn ended(&mut self, event: BrowserEvent) {
+        let _ = self.loading.closed();
+        self.events.semantic(event);
         self.mailbox.mark_engine_gone();
         self.closed = true;
     }
@@ -950,6 +955,7 @@ impl Client {
                     .semantic(BrowserEvent::CursorChanged(Interaction::Idle));
                 // Nor does anything wait on an answer.
                 card.events.semantic(BrowserEvent::Dialog(None));
+                card.events.semantic(BrowserEvent::CutOff(false));
             }
             card.surface = None;
             if emit_loading {
@@ -1341,6 +1347,12 @@ impl Client {
             }),
             Command::StopFinding => self.send(index, |pane| Request::StopFinding { pane }),
             Command::Zoom(step) => self.send(index, |pane| Request::Zoom { pane, step }),
+            Command::SignIn { id, name, password } => self.send(index, |pane| Request::SignIn {
+                pane,
+                id,
+                name,
+                password,
+            }),
             Command::AnswerDialog {
                 id,
                 accept,
@@ -1980,6 +1992,14 @@ impl Client {
 
     /// Every open pane fails; the next one to open starts a new host.
     fn host_gone(&mut self, reason: String) {
+        self.host_ended(&BrowserEvent::Crashed {
+            reason,
+            backtrace: None,
+        });
+    }
+
+    /// As [`Self::host_gone`], each pane saying `event`.
+    fn host_ended(&mut self, event: &BrowserEvent) {
         if let Some(mut host) = self.host.take() {
             host.kill();
         }
@@ -1992,10 +2012,12 @@ impl Client {
         self.reported = Arc::default();
         self.set_connected(HashSet::new());
         if let Some(import) = self.import.take() {
-            let _ = import.result.send(Err(
+            let _ = import.result.send(Err(if matches!(event, BrowserEvent::InUse) {
+                "Another cagents window is showing web pages, so sign-ins can't be imported from this one. Import them there, or close that window and retry."
+            } else {
                 "The in-app browser stopped during the import. Some cookies may not have been saved; retry it."
-                    .into(),
-            ));
+            }
+            .into()));
         }
         self.windows.clear();
         self.all_downloads_lost(DOWNLOAD_HOST_GONE);
@@ -2004,7 +2026,7 @@ impl Client {
             if card.pane.take().is_some() {
                 card.surface = None;
                 card.pdf_fetch_lost(DOWNLOAD_HOST_GONE);
-                card.fault(reason.clone());
+                card.ended(event.clone());
             }
         }
     }
@@ -2158,6 +2180,10 @@ impl Client {
                 self.fail_pending_retries_for_pane(*pane);
                 return;
             }
+            Event::ProfileInUse => {
+                self.host_ended(&BrowserEvent::InUse);
+                return;
+            }
             Event::Failed {
                 pane: None,
                 message,
@@ -2283,7 +2309,11 @@ impl Client {
             Event::Zoomed { percent, .. } => {
                 card.events.semantic(BrowserEvent::Zoomed(percent));
             }
-            Event::Document { arrival, .. } => {
+            Event::Document {
+                arrival,
+                unverified,
+                ..
+            } => {
                 let arrival = match arrival {
                     wire::Arrival::Reload => DocumentArrival::Reload,
                     wire::Arrival::Typed => DocumentArrival::Typed,
@@ -2292,7 +2322,13 @@ impl Client {
                 };
                 card.typed = None;
                 card.with_history(|history, restore| history.document_started(restore));
-                card.events.semantic(BrowserEvent::DocumentStarted(arrival));
+                card.events.semantic(BrowserEvent::DocumentStarted {
+                    arrival,
+                    unverified,
+                });
+            }
+            Event::CutOff { cut_off, .. } => {
+                card.events.semantic(BrowserEvent::CutOff(cut_off));
             }
             Event::Scrolled { scroll, .. } => {
                 card.with_history(|history, restore| history.scrolled(restore, scroll));
@@ -2521,6 +2557,7 @@ impl Client {
             | Event::Snapshot { .. }
             | Event::CookiesImported { .. }
             | Event::OfferImport { .. }
+            | Event::ProfileInUse
             | Event::CookiesWithoutKeyring => {}
         }
         for (pool, buffer) in released {
@@ -3351,6 +3388,7 @@ mod tests {
             Event::Document {
                 pane: Self::PANE,
                 arrival: wire::Arrival::Other,
+                unverified: false,
             }
         }
 
@@ -3899,6 +3937,28 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_pane_says_that_another_window_has_the_browser() {
+        let (mut client, _teardown) = test_client_with_card(PaneId(1), true);
+        let (mut host, _peer) = host::Host::fixture();
+        host.ready = false;
+        client.host = Some(host);
+        client.host_event(Event::ProfileInUse, Vec::new());
+        assert!(client.host.is_none());
+        let said: Vec<_> = std::iter::from_fn(|| client.cards[0].events.try_recv().ok()).collect();
+        assert!(
+            said.iter()
+                .any(|event| matches!(event, BrowserEvent::InUse)),
+            "{said:?}"
+        );
+        assert!(
+            !said
+                .iter()
+                .any(|event| matches!(event, BrowserEvent::Crashed { .. })),
+            "{said:?}"
+        );
+    }
+
     /// A page and the window it opened, both off screen, and what the host is
     /// asked.
     fn page_with_window() -> (
@@ -4005,6 +4065,7 @@ mod tests {
             Event::Document {
                 pane,
                 arrival: wire::Arrival::Other,
+                unverified: false,
             },
             Vec::new(),
         );

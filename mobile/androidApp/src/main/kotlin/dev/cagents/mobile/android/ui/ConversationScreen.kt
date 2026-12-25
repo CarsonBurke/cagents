@@ -54,6 +54,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
@@ -82,6 +83,7 @@ import dev.cagents.mobile.client.TimelineMemo
 import dev.cagents.mobile.client.TimelineRow
 import dev.cagents.mobile.client.allowPicturesHint
 import dev.cagents.mobile.client.conversationTimeline
+import dev.cagents.mobile.client.leavesBehind
 import dev.cagents.mobile.client.pictureHint
 import dev.cagents.mobile.client.sendNowCaption
 import dev.cagents.mobile.client.sendQueueNowLabel
@@ -145,6 +147,14 @@ fun ConversationScreen(
             view.connection == ConnectionState.Connected
         ) {
             vm.readConversation(session, checkpoint)
+        }
+    }
+    // What ends while it is watched is read too, though the checkpoint is
+    // from before it: a fresh one is asked for, which covers it.
+    val covered = remember(session, visible, checkpoint) { view.outcomes }
+    LaunchedEffect(session, visible, checkpoint, view.outcomes, view.connection) {
+        if (visible && checkpoint != null && view.connection == ConnectionState.Connected && !covered.containsAll(view.outcomes)) {
+            vm.refreshConversationForRead(session)
         }
     }
 
@@ -282,6 +292,8 @@ internal data class ConversationView(
     val startWorkWithheld: Boolean = false,
     /** The name of the project it is in, if any. */
     val project: String? = null,
+    /** The notices, by ID, that say how its turns ended and that nobody has read. */
+    val outcomes: Set<String> = emptySet(),
 ) {
     val computer: String get() = capabilities.computer
 
@@ -305,6 +317,7 @@ internal data class ConversationView(
                 limit = listed?.limit,
                 startWorkWithheld = remote.withholds(Feature.StartWork),
                 project = listed?.project,
+                outcomes = remote.notices.filter { it.session == session && !it.asks }.mapTo(HashSet()) { it.id },
             )
         }
     }
@@ -409,9 +422,25 @@ private fun Transcript(
     }
     // In the same frame as the computer's own copy of each, which takes its place.
     val sending = vm.outgoing.unshown(session, conversation).filterNot { it.draft.isEmpty }
-    val rowContext = remember(details, updateOn, conversation.streamingTextId, pictures, noPictures) {
+    // The end of what is shown isn't the newest message where the computer
+    // left newer ones out, so it is asked for those too.
+    val hasLater by rememberUpdatedState(conversation.state.hasLater)
+    var leftOut by rememberSaveable(session) { mutableStateOf(hasLater) }
+    LaunchedEffect(session, hasLater) {
+        if (conversation.state.leavesBehind(leftOut, follow)) vm.followLatest(session)
+        leftOut = hasLater
+    }
+    val currentOnFollow by rememberUpdatedState(onFollow)
+    val toNewest: () -> Unit = remember(vm, session, listState, scope) {
+        {
+            currentOnFollow(true)
+            if (hasLater) vm.showLatest(session)
+            scope.launch { listState.animateScrollToItem(0) }
+        }
+    }
+    val rowContext = remember(details, updateOn, conversation.streamingTextId, toNewest, pictures, noPictures) {
         TimelineContext(
-            if (details) ({ detail = it }) else null, updateOn, conversation.streamingTextId,
+            if (details) ({ detail = it }) else null, updateOn, conversation.streamingTextId, toNewest,
             pictures.takeIf { noPictures == null }, noPictures,
         )
     }
@@ -490,12 +519,7 @@ private fun Transcript(
             exit = fadeOut(),
             modifier = Modifier.align(Alignment.BottomEnd).padding(16.dp),
         ) {
-            SmallFloatingActionButton(
-                onClick = {
-                    onFollow(true)
-                    scope.launch { listState.animateScrollToItem(0) }
-                },
-            ) {
+            SmallFloatingActionButton(onClick = toNewest) {
                 Icon(Icons.Outlined.KeyboardArrowDown, "Jump to latest")
             }
         }

@@ -94,10 +94,12 @@ fn issue_ttl_secs(issue: &Issue) -> u64 {
 /// hits the disk cache without an extra `gh` query.
 ///
 /// Entries are ordered richest-first: repeated sightings of the same PR number
-/// keep the first copy.
+/// keep the first copy. `asked_at` is when they were asked for, in Unix
+/// seconds.
 pub(super) fn record_discovered_pull_requests<'a>(
     repository: &GitHubRepoKey,
     pull_requests: impl IntoIterator<Item = &'a PullRequest>,
+    asked_at: u64,
     cancellation: &CancellationToken,
 ) {
     if cancellation.is_cancelled() {
@@ -110,7 +112,6 @@ pub(super) fn record_discovered_pull_requests<'a>(
         return;
     };
     let mut seen = HashSet::new();
-    let recorded_at = polling::now();
     let mut updates = Vec::new();
     for pr in pull_requests {
         if !askable(pr.number) || !seen.insert(pr.number) {
@@ -121,15 +122,15 @@ pub(super) fn record_discovered_pull_requests<'a>(
         updates.push((
             key,
             repo_cache::CachedNumbered {
-                recorded_at,
-                expires_at: recorded_at.saturating_add(ttl),
+                recorded_at: asked_at,
+                expires_at: asked_at.saturating_add(ttl),
                 value: repo_cache::CachedNumberedValue::PullRequest(Box::new(pr.clone())),
                 missed: None,
             },
         ));
     }
     if !updates.is_empty() {
-        let _ = repo_cache::record_numbered_batch(&root, updates, recorded_at);
+        let _ = repo_cache::record_numbered_batch(&root, updates, polling::now());
     }
 }
 
@@ -152,8 +153,8 @@ impl<E: ProcessExecutor> GitHubService<E> {
         self.read_numbered(repository, numbers, false, timeout, cancellation)
     }
 
-    /// As [`Self::view_numbered`], with every check of each pull request, what
-    /// its description opens with and one request per
+    /// As [`Self::view_numbered`], with every check of each pull request, the
+    /// first sentence of its description and one request per
     /// [`PULL_REQUEST_CHECKS_BATCH`] numbers. It always asks GitHub: a shared
     /// answer may be from a read that listed no checks.
     pub fn view_numbered_with_checks(
@@ -226,6 +227,7 @@ impl<E: ProcessExecutor> GitHubService<E> {
         } else {
             asked.extend(askable_indices.iter().copied());
         }
+        let started_at = polling::now();
         let mut failure = None;
         let mut updates = Vec::new();
         let mut discovered_prs = Vec::new();
@@ -242,9 +244,10 @@ impl<E: ProcessExecutor> GitHubService<E> {
                 .iter()
                 .map(|&index| numbers[index])
                 .collect::<Vec<_>>();
+            // Before asking: a change made meanwhile may not be in the answer.
+            let recorded_at = polling::now();
             match self.numbered_batch(repository, &batch_numbers, checks, timeout, cancellation) {
                 Ok(found) => {
-                    let recorded_at = polling::now();
                     for (&index, answer) in batch.iter().zip(found) {
                         if let Some((_, credential)) = &shared_ctx {
                             let cached_entry = match &answer {
@@ -299,6 +302,7 @@ impl<E: ProcessExecutor> GitHubService<E> {
             super::branch_heads::record_discovered_pull_requests(
                 repository,
                 discovered_prs.iter(),
+                started_at,
                 cancellation,
             );
         }
@@ -697,10 +701,7 @@ mod tests {
             assert_eq!(checks[0].state.0, "FAILURE");
             // Answers are held and shared, so of a description only what a
             // card says of it.
-            assert_eq!(
-                found.summary.as_deref(),
-                Some("What it does. The rest of it.")
-            );
+            assert_eq!(found.summary.as_deref(), Some("What it does."));
             assert_eq!(found.body, None);
             assert_eq!(found.created_at.as_deref(), Some("2025-12-31T00:00:00Z"));
         }
@@ -968,7 +969,12 @@ mod tests {
         // Cross-populate #14 from another listing (e.g. authored_pull_requests or sidebar_listing).
         let discovered =
             super::decode_branch_pull_request(pull_request(14, "MERGED"), &repo).unwrap();
-        record_discovered_pull_requests(&repo, [&discovered], &CancellationToken::new());
+        record_discovered_pull_requests(
+            &repo,
+            [&discovered],
+            polling::now(),
+            &CancellationToken::new(),
+        );
 
         // A second process asking for #11, #12, #13, #14 (all cached) plus #15 (miss)
         // must query GitHub ONLY for #15 ($p0, no $p1).

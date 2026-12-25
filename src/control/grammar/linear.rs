@@ -74,8 +74,8 @@ pub enum Operation {
         #[arg(long)]
         #[arg(help = "Assignee ID, email, or unique name; use none to clear.")]
         assignee: Option<String>,
-        #[arg(long, value_parser=clap::value_parser!(u8).range(0..=4))]
-        #[arg(help = "Priority: 0 none, 1 urgent, 2 high, 3 normal, 4 low.")]
+        #[arg(long, value_parser = priority)]
+        #[arg(help = "Priority: none, urgent, high, normal or low, or its number, 0 through 4.")]
         priority: Option<u8>,
     },
     /// Discover teams, workflow states, labels, and members.
@@ -101,7 +101,9 @@ pub enum Operation {
         #[arg(value_enum)]
         #[arg(help = "Issue field to change.")]
         field: Field,
-        #[arg(help = "New field value; use none to clear an optional field.")]
+        #[arg(
+            help = "New field value; none clears an assignee, project, parent, estimate or due date."
+        )]
         value: String,
     },
     /// Change an issue's workflow state.
@@ -195,6 +197,19 @@ pub struct Page {
     #[arg(long, visible_alias = "cursor")]
     pub after: Option<String>,
 }
+
+/// A priority by Linear's number or its name, as listings print it.
+pub fn priority(value: &str) -> Result<u8, String> {
+    match value.to_ascii_lowercase().as_str() {
+        "0" | "none" => Ok(0),
+        "1" | "urgent" => Ok(1),
+        "2" | "high" => Ok(2),
+        "3" | "normal" | "medium" => Ok(3),
+        "4" | "low" => Ok(4),
+        _ => Err("Use none, urgent, high, normal or low, or 0 through 4".into()),
+    }
+}
+
 #[derive(Debug, Subcommand)]
 #[command(defer = true)]
 pub enum TeamCommand {
@@ -269,8 +284,8 @@ pub struct Save {
     #[arg(long, value_delimiter = ',')]
     #[arg(help = "Label names or IDs; comma-separate option values.")]
     pub labels: Option<Vec<String>>,
-    #[arg(long, value_parser=clap::value_parser!(u8).range(0..=4))]
-    #[arg(help = "Priority: 0 none, 1 urgent, 2 high, 3 normal, 4 low.")]
+    #[arg(long, value_parser = priority)]
+    #[arg(help = "Priority: none, urgent, high, normal or low, or its number, 0 through 4.")]
     pub priority: Option<u8>,
     #[arg(long, value_parser=clap::value_parser!(u32).range(0..=2147483647))]
     #[arg(help = "Nonnegative issue estimate.")]

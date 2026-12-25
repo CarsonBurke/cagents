@@ -72,6 +72,7 @@ impl Cagents {
         let chats = self.chat_computer_woke(now);
         Task::batch([
             chats,
+            self.device_load_computer_woke(),
             self.rejoin_lost_terminals_after_wake(),
             self.release_owed_terminals(),
             // Their timers stopped with the computer, so a read due a

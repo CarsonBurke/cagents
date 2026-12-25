@@ -9,7 +9,8 @@ pub(super) fn remove(
     frame: &NamedEnvelope,
     proof: &HostSessionProof,
 ) -> Result<(NamedEnvelope, Vec<ServerMessage>), ProtocolError> {
-    use device_service::worktree_removal::{Reply, Request};
+    use crate::host::work::removal::discards;
+    use device_service::worktree_removal::{CheckOutcome, Reply, Request};
     let request = payload::<Request>(frame)?;
     let baseline = match &request {
         Request::Check { root, name } => ClientRequest::DeviceOperation {
@@ -50,6 +51,15 @@ pub(super) fn remove(
             let outcome = device_service::check_worktree_removal(root, &name).map_err(|error| {
                 ProtocolError::new(ProtocolErrorCode::InvalidRequest, error, false)
             })?;
+            let outcome = match outcome {
+                CheckOutcome::Removable(checkout) => {
+                    match discards::ensure_none_for_older_window(&checkout.checkout_path) {
+                        Ok(()) => CheckOutcome::Removable(checkout),
+                        Err(refusal) => CheckOutcome::Refused(refusal),
+                    }
+                }
+                refused => refused,
+            };
             reply::<Request>(frame, proof, Reply::Checked(outcome), Vec::new())
         }
         Request::Remove {
@@ -84,11 +94,12 @@ pub(super) fn delete(
     proof: &HostSessionProof,
     negotiated: Capabilities,
 ) -> Result<(NamedEnvelope, Vec<ServerMessage>), ProtocolError> {
+    use crate::host::agent_execution::terminals::{Act, Outcome, folder_name};
     use crate::host::work::removal::deletion;
     use crate::worktree_deletion::{Reply, Request};
     let request = payload::<Request>(frame)?;
-    // Admitted as the Work board's plan and removal: only a person
-    // deletes a worktree.
+    // Admitted as the Work board's plan and removal: the person deletes a
+    // worktree, or an agent with Full approvals.
     let baseline = ClientRequest::Work(match &request {
         Request::Review { .. } => crate::work::Request::RemovalPlan {
             scope: crate::work::Scope::All,
@@ -119,7 +130,17 @@ pub(super) fn delete(
                 .map(|review| Reply::Reviewed(Box::new(review.readable_by(negotiated))))
         }
         Request::Delete(confirmed) => {
+            let act = Act::begin(
+                host,
+                client_id,
+                "remove_worktree",
+                folder_name(&confirmed.path),
+            );
             let outcome = deletion::delete(host, client_id, &confirmed);
+            act.end(match &outcome {
+                Ok(Reply::Deleted(_)) => Outcome::Done,
+                _ => Outcome::Refused,
+            });
             // Wake retention even on partial failure after sessions closed.
             crate::daemon::wake();
             outcome
@@ -163,14 +184,49 @@ pub(super) fn plan_clearing(
     reply::<crate::work::PlanClearing>(frame, proof, plan, Vec::new())
 }
 
+pub(super) fn fetch(
+    host: &SharedHost,
+    client_id: ClientId,
+    frame: &NamedEnvelope,
+    proof: &HostSessionProof,
+) -> Result<(NamedEnvelope, Vec<ServerMessage>), ProtocolError> {
+    let WorkFetch { scope } = payload::<WorkFetch>(frame)?;
+    {
+        let gate = control_gate(host);
+        let _shared = gate.shared();
+        admit_shared_request(
+            host,
+            client_id,
+            &ClientRequest::Work(crate::work::Request::RemovalPlan {
+                scope: scope.clone(),
+                item: String::new(),
+                fetch: true,
+            }),
+        )?;
+    }
+    // Fetching can take up to a minute, which must not hold the fence that
+    // shutdown and upgrades take.
+    let invalid =
+        |message: String| ProtocolError::new(ProtocolErrorCode::InvalidRequest, message, false);
+    host.services()
+        .work()
+        .ok_or_else(|| invalid("The Work board is unavailable".into()))?
+        .fetch_scope(host, &scope)
+        .map_err(invalid)?;
+    reply::<WorkFetch>(frame, proof, (), Vec::new())
+}
+
 /// Admitted as a removal is: it writes outside every checkout there is, which
-/// an agent has its own shell for.
+/// takes the person or an agent with Full approvals.
 pub(super) fn restore(
     host: &SharedHost,
     client_id: ClientId,
     frame: &NamedEnvelope,
     proof: &HostSessionProof,
 ) -> Result<(NamedEnvelope, Vec<ServerMessage>), ProtocolError> {
+    use crate::host::agent_execution::terminals::{
+        Act, Outcome, admit_person_or_full, folder_name,
+    };
     let request = payload::<crate::work::Restore>(frame)?;
     let baseline = ClientRequest::Work(crate::work::Request::Remove(Box::new(
         crate::work::Removal {
@@ -188,13 +244,27 @@ pub(super) fn restore(
     let _restoring = {
         let gate = control_gate(host);
         let _shared = gate.shared();
-        admit_shared_request(host, client_id, &baseline)?;
+        ensure_request_open(host, &baseline)?;
+        ensure_startup_recovery_request(host, &baseline)?;
+        admit_person_or_full(host, client_id)?;
         host.worktree_restores().begin()
     };
+    // Until it is back, the snapshot's name is all that says which it is.
+    let act = Act::begin(
+        host,
+        client_id,
+        "restore_worktree",
+        folder_name(std::path::Path::new(&request.snapshot)),
+    );
     let restored = crate::host::work::removal::restore::restore(
         &request,
         &crate::repository::CancellationToken::new(),
-    )
-    .map_err(|error| ProtocolError::new(ProtocolErrorCode::InvalidRequest, error, false))?;
+    );
+    match &restored {
+        Ok(restored) => act.about(folder_name(&restored.path)).end(Outcome::Done),
+        Err(_) => act.end(Outcome::Refused),
+    }
+    let restored = restored
+        .map_err(|error| ProtocolError::new(ProtocolErrorCode::InvalidRequest, error, false))?;
     reply::<crate::work::Restore>(frame, proof, restored, Vec::new())
 }

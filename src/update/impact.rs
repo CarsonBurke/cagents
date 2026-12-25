@@ -25,6 +25,10 @@ pub enum SessionKind {
 /// the update carries. Waiting never clears them; only a service stop installs.
 pub const UNRESOLVED_CHECKPOINT: &str = "An earlier update's checkpoint is unresolved.";
 pub const PRESERVATION_UNAVAILABLE: &str = "Terminal preservation is unavailable.";
+/// A source's blockers while a chat or terminal closes or opens. They clear by
+/// themselves, and the source names no session with them.
+pub const SESSION_CLOSING: &str = "Wait for native provider cleanup to finish.";
+pub const SESSION_OPENING: &str = "Wait for starting sessions to finish opening.";
 const CLEARED_ONLY_BY_SERVICE_STOP: &[&str] = &[UNRESOLVED_CHECKPOINT, PRESERVATION_UNAVAILABLE];
 
 /// A conversation has a delivery in flight: a run its dispatcher claimed but
@@ -696,16 +700,28 @@ impl DaemonImpact {
         }
     }
 
+    /// Whether `observed` is blocked anew, and only while a chat or terminal
+    /// closes or opens.
+    pub fn only_passing_blockers_added(&self, observed: &Self) -> bool {
+        let mut added = observed
+            .blockers
+            .iter()
+            .filter(|blocker| !self.blockers.contains(blocker))
+            .peekable();
+        added.peek().is_some()
+            && added.all(|blocker| matches!(blocker.as_str(), SESSION_CLOSING | SESSION_OPENING))
+    }
+
     /// Compatibility protocols carry free-form diagnostics. Only known fixed
     /// messages have specific recovery instructions; never echo unknown text.
     pub fn review_notices(&self) -> Vec<String> {
         let mut notices = Vec::new();
         for blocker in &self.blockers {
             let notice = match blocker.as_str() {
-                "Wait for native provider cleanup to finish." => {
+                SESSION_CLOSING => {
                     "A chat is still closing. Wait for it to finish before updating."
                 }
-                "Wait for starting sessions to finish opening." => {
+                SESSION_OPENING => {
                     "Chats and terminals are still starting. Wait for them to finish opening before updating."
                 }
                 "Finish saving the pending return to terminal." => {
@@ -921,8 +937,21 @@ impl DaemonImpact {
     /// finish, and waiting stops nothing. Only the wait itself may widen so:
     /// a step past it takes a working conversation as a change, and choosing
     /// to interrupt instead needs a review that lists the new tasks.
+    ///
+    /// Under either policy a chat or terminal that has closed since is left
+    /// out: nothing is done to it any more. One that replaced it has its own
+    /// ID or identity, and still needs an answer. So does one this update
+    /// would have ended: its review only asked to see the list of what stops,
+    /// and nobody has said yet that the rest may go ahead.
     pub fn waiting_again(&self, observed: &Self) -> Self {
         let mut waits = self.clone();
+        waits.sessions.retain(|session| {
+            session.disposition == Disposition::Blocked
+                || observed
+                    .sessions
+                    .iter()
+                    .any(|current| current.id == session.id && current.kind == session.kind)
+        });
         if self.policy != Policy::WhenIdle {
             return waits;
         }
@@ -2682,7 +2711,7 @@ impl Preview {
         observed
     }
 
-    /// See [`DaemonImpact::covers`].
+    /// See [`DaemonImpact::covers`]. A reviewed owner's new title is covered.
     pub fn covers(&self, observed: &Self) -> bool {
         self.consents(observed, Stage::Confirmed)
     }
@@ -2759,8 +2788,14 @@ impl Preview {
                 };
                 // The daemon comparison above proved these are the same owners
                 // and only permitted activity settlement or shrinking task sets.
-                // Keep titles, other source reasons, saved outcomes and notices
-                // so settling work cannot conceal any other change to the review.
+                // Keep other source reasons, saved outcomes and notices so
+                // settling work cannot conceal any other change to the review.
+                // A title is part of a review until it is answered. From then
+                // on it only names the same owner, and a chat can get one
+                // whenever its turn ends.
+                if stage == Stage::Confirmed {
+                    session.title.clone_from(&now.title);
+                }
                 session.disposition = now.disposition;
                 session.paired_input_pending = now.paired_input_pending;
                 // A wait doesn't approve interruption. For work that will

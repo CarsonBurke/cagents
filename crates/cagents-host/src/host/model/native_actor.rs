@@ -23,6 +23,9 @@ pub(in crate::host) enum NativeActorEvent {
         evidence: crate::notifications::Evidence,
         content: Option<crate::notifications::Content>,
     },
+    /// One that a helper of another version recorded in words this one does
+    /// not know. It settles nothing, but the next one follows it.
+    Unread,
 }
 
 impl NativeActorEvent {
@@ -37,7 +40,7 @@ impl NativeActorEvent {
             Self::AttentionContext { evidence, content } => {
                 Some((evidence.clone(), content.clone()))
             }
-            Self::Execution { .. } => None,
+            Self::Execution { .. } | Self::Unread => None,
         }
     }
 }
@@ -45,6 +48,12 @@ impl NativeActorEvent {
 pub(super) fn migrate(tx: &rusqlite::Transaction<'_>) -> Result<(), String> {
     tx.execute_batch("CREATE TABLE IF NOT EXISTS native_actor_cursors (actor TEXT PRIMARY KEY, owner TEXT NOT NULL, sequence INTEGER NOT NULL CHECK(sequence > 0), digest BLOB NOT NULL) STRICT;")
         .map_err(|error| error.to_string())
+}
+
+/// Whether the `stored` record names the helper `owner` does. Another version
+/// may have written it, with other fields.
+fn names_holder(stored: &str, owner: &Record) -> bool {
+    serde_json::from_str::<Record>(stored).is_ok_and(|stored| stored.same_holder(owner))
 }
 
 impl Registry {
@@ -66,8 +75,7 @@ impl Registry {
         let Some((stored, sequence)) = cursor else {
             return Ok(0);
         };
-        let expected = serde_json::to_string(owner).map_err(|error| error.to_string())?;
-        if stored != expected {
+        if !names_holder(&stored, owner) {
             return Err(
                 "The durable semantic cursor belongs to another exact retained actor".into(),
             );
@@ -218,13 +226,18 @@ impl Registry {
             .optional()
             .map_err(|error| error.to_string())?;
         let cursor = if let Some((previous_owner, cursor, previous_digest)) = previous {
-            if previous_owner != identity {
+            if !names_holder(&previous_owner, owner) {
                 return Err("Native actor receipt belongs to another exact helper".into());
             }
             if sequence <= cursor {
+                // A helper never changes what it recorded, but another
+                // version may have worded the same evidence otherwise when it
+                // committed it and stopped before saying so.
                 if sequence == cursor && previous_digest != digest {
-                    return Err(
-                        "Native actor reused a semantic sequence for different evidence".into(),
+                    tracing::warn!(
+                        %actor,
+                        sequence,
+                        "an outcome already committed reads differently now"
                     );
                 }
                 return Ok(false);
@@ -802,10 +815,14 @@ mod tests {
                 .unwrap()
         );
         assert!(
-            registry
+            !registry
                 .commit_native_actor_event(actor, &owner, &source, 2, &started, 5)
-                .is_err(),
-            "same sequence cannot name another event"
+                .unwrap()
+        );
+        assert_eq!(
+            registry.agent_run(accepted.run.id).unwrap(),
+            done,
+            "what was committed stands, whatever its sequence is said to be now"
         );
         let mut different_owner = owner.clone();
         different_owner.holder.start += 1;
@@ -860,7 +877,7 @@ mod tests {
         let mut other = content.clone();
         other.preview = "A later unrelated snapshot".into();
         assert!(
-            registry
+            !registry
                 .commit_native_actor_event(
                     actor,
                     &owner,
@@ -872,8 +889,35 @@ mod tests {
                     },
                     8
                 )
-                .is_err(),
-            "replay cannot replace the same semantic sequence's immutable context"
+                .unwrap(),
+            "a replay that reads differently changes nothing, and blocks nothing after it"
+        );
+        let mut rewritten = owner.clone();
+        rewritten.version += 1;
+        assert!(
+            !registry
+                .commit_native_actor_event(actor, &rewritten, &source, 3, &attention, 9)
+                .unwrap(),
+            "another version may write the same helper's record otherwise"
+        );
+        assert!(
+            !registry
+                .commit_native_actor_event(
+                    actor,
+                    &rewritten,
+                    &source,
+                    4,
+                    &NativeActorEvent::Unread,
+                    10
+                )
+                .unwrap()
+        );
+        assert_eq!(
+            registry
+                .native_actor_committed_through(actor, &owner)
+                .unwrap(),
+            4,
+            "an outcome that cannot be read still takes its turn"
         );
         assert_eq!(attention.attention().unwrap().1, Some(content));
         assert_eq!(registry.agent_run(accepted.run.id).unwrap(), done);

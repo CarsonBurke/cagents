@@ -21,7 +21,7 @@ use crate::digest::sha256_hex;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::OpenOptions,
-    io::{self, Read, Write},
+    io::{self, Read},
     os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
 };
@@ -54,6 +54,11 @@ impl Entry {
         {
             return false;
         }
+        // Another window can publish newer figures with resets it read before
+        // one of them was used.
+        let retained_resets =
+            self.snapshot
+                .retain_later_resets(self.inventory_observed_at, &other.snapshot, now);
         let inventory_at = self
             .inventory_observed_at
             .unwrap_or(self.snapshot.observed_at);
@@ -75,7 +80,7 @@ impl Entry {
             // the older probe already named the same plan.
             self.inventory_observed_at = None;
         }
-        retained_scoped_usage || retained
+        retained_resets || retained_scoped_usage || retained
     }
 }
 
@@ -1186,6 +1191,32 @@ impl Cache {
         Ok(())
     }
 
+    /// Applies the answer to a request to use a reset to what is known of its
+    /// `login`, in every home signed in to it. See
+    /// [`super::UsageSnapshot::settle_reset`].
+    pub(super) fn settle_reset(
+        &self,
+        login: &super::Identity,
+        reset_id: &str,
+        status: super::resets::ConsumeStatus,
+        sent_at: u64,
+    ) -> io::Result<()> {
+        self.publish(|document, _| {
+            let mut changed = false;
+            for entry in document.entries.values_mut() {
+                if super::resets::may_act_for(entry.identity.as_ref(), Some(login)) {
+                    changed |= entry.snapshot.settle_reset(
+                        reset_id,
+                        status,
+                        entry.inventory_observed_at,
+                        sent_at,
+                    );
+                }
+            }
+            changed
+        })
+    }
+
     fn publish(&self, record: impl FnOnce(&mut Document, u64) -> bool) -> io::Result<()> {
         self.publish_for(None, record)
     }
@@ -1542,9 +1573,7 @@ impl Cache {
         Ok(())
     }
 
-    /// Replaces the file with `document`, whole: written to a private
-    /// temporary sibling and renamed over the original. The caller holds the
-    /// lock.
+    /// Replaces the file with `document`, whole. The caller holds the lock.
     fn write(&self, document: &Document) -> io::Result<()> {
         let bytes = serde_json::to_vec(document).map_err(io::Error::other)?;
         if bytes.len() as u64 > MAX_BYTES {
@@ -1553,15 +1582,7 @@ impl Cache {
                 "the account usage update is too large; the existing cache was preserved",
             ));
         }
-        let mut temporary = tempfile::Builder::new()
-            .prefix(".account-usage.")
-            .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o600))
-            .tempfile_in(&self.directory)?;
-        temporary.write_all(&bytes)?;
-        temporary.as_file().sync_all()?;
-        temporary
-            .persist(self.path())
-            .map_err(|error| error.error)?;
+        crate::secure_file::replace_private_file(&self.path(), &bytes)?;
         Ok(())
     }
 
@@ -1748,6 +1769,68 @@ mod tests {
                 if same_login { 0.0 } else { 0.4 }
             );
         }
+    }
+
+    #[test]
+    fn a_used_reset_is_gone_from_every_home_of_its_login_until_a_check_reports_it() {
+        use crate::account::{UsageReset, resets::ConsumeStatus};
+        let directory = tempfile::tempdir().unwrap();
+        let cache = Cache::at(directory.path().canonicalize().unwrap());
+        let now = crate::chat::now_ms().unwrap();
+        let reset: UsageReset = serde_json::from_value(serde_json::json!({
+            "id": "weekly", "kind": "Granted", "scopes": [], "available_count": 1,
+            "expires_at": null, "usable": true,
+        }))
+        .unwrap();
+        let read_at = |at: u64, email: &str| {
+            let mut read = Entry {
+                inventory_observed_at: Some(at),
+                ..entry(at, "")
+            };
+            read.snapshot.resets = vec![reset.clone()];
+            read.identity.as_mut().unwrap().email = Some(email.into());
+            read
+        };
+        let login = read_at(0, "me@example.test").identity.unwrap();
+        let sent_at = now - 60_000;
+        for (key, at, email) in [
+            ("claude:/one", sent_at - 1, "me@example.test"),
+            ("claude:/two", sent_at - 1, "me@example.test"),
+            ("claude:/read-since", sent_at + 1, "me@example.test"),
+            ("claude:/other", sent_at - 1, "other@example.test"),
+        ] {
+            cache.store(key, read_at(at, email)).unwrap();
+        }
+        cache
+            .settle_reset(&login, "weekly", ConsumeStatus::Reset, sent_at)
+            .unwrap();
+        let left = |cache: &Cache| {
+            cache
+                .load(now)
+                .into_iter()
+                .map(|(key, entry)| (key, entry.snapshot.resets[0].available_count))
+                .collect::<BTreeMap<_, _>>()
+        };
+        let counts = |one: u64| -> BTreeMap<String, u64> {
+            [
+                ("claude:/one", one),
+                ("claude:/two", 0),
+                ("claude:/read-since", 1),
+                ("claude:/other", 1),
+            ]
+            .map(|(key, count)| (key.to_owned(), count))
+            .into()
+        };
+        assert_eq!(left(&cache), counts(0));
+        // A window that has newer figures, but read the resets before then.
+        let mut live = read_at(sent_at - 1, "me@example.test");
+        live.snapshot.observed_at = sent_at + 1;
+        cache.store("claude:/one", live).unwrap();
+        assert_eq!(left(&cache), counts(0));
+        cache
+            .store("claude:/one", read_at(sent_at + 2, "me@example.test"))
+            .unwrap();
+        assert_eq!(left(&cache), counts(1));
     }
 
     #[test]

@@ -27,6 +27,8 @@ impl DefaultFooter {
                 .on_press(action(Action::MakeDefault(target, self.part)))
                 .into(),
             Press::Remove => crate::ui_controls::button::quiet("Remove default")
+                .compact()
+                .outdent()
                 .id(id)
                 .on_press(action(Action::RemoveDefault(target, self.part)))
                 .into(),
@@ -44,10 +46,14 @@ impl DefaultFooter {
             }))
             .wrapping(iced::widget::text::Wrapping::Word)
             .width(Length::Fill);
+        // Stack the action beneath the caption so the caption uses the
+        // popover's full width instead of wrapping a trailing orphan word
+        // beside the button.
         widget::container(
-            widget::row::with_children(std::iter::once(text.into()).chain(button))
-                .spacing(step::GAP_M)
-                .align_y(Alignment::Center),
+            widget::column::with_children(std::iter::once(text.into()).chain(button))
+                .spacing(space::XS)
+                .align_x(Alignment::Start)
+                .width(Length::Fill),
         )
         // As far from the menu's edge as from the rule above it.
         .padding(iced::Padding {

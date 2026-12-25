@@ -888,14 +888,13 @@ mod tests {
                 let directory = tempfile::tempdir().unwrap();
                 let surface = super::super::tests::unconnected_surface(directory.path(), terminal);
                 if full {
-                    // Existing hosted::COMMAND_CAPACITY is 256. A missing
-                    // socket can carry exactly one extra command while it
-                    // retries, so observe all 257 admissions before asserting
-                    // Full. Stopping at the first Full would race that take.
+                    // While its daemon is away a terminal keeps 4096 commands,
+                    // and 256 more fit in the channel to it. Stopping at the
+                    // first Full would race the taking of one into the other.
                     let deadline = Instant::now() + Duration::from_secs(3);
                     let mut accepted = 0;
-                    while accepted < 257 {
-                        assert!(Instant::now() < deadline, "one carried command must settle");
+                    while accepted < 4096 + 256 {
+                        assert!(Instant::now() < deadline, "the terminal must take them");
                         match surface.input(b"queued".to_vec()) {
                             Ok(()) => accepted += 1,
                             Err(crate::terminal::TerminalSendError::Full) => {
@@ -1057,6 +1056,16 @@ fn scroll_to_match(handle: &TerminalSurface, found: crate::terminal::SearchMatch
     let _ = handle.scroll_to_row(found.start_row.saturating_sub(pruned));
 }
 
+/// The daemon refuses terminal search queries longer than this many bytes.
+pub(super) const MAX_CARRIED_QUERY_BYTES: usize = 4096;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RestoredSelection {
+    same_host: bool,
+    selected: Option<crate::terminal::SearchMatch>,
+    selected_from_end: Option<usize>,
+}
+
 #[derive(Default)]
 pub(super) struct Find {
     pub open: bool,
@@ -1084,6 +1093,12 @@ pub(super) struct Find {
     /// The terminal's width changed since the last search, which names every
     /// row anew.
     rewrapped: bool,
+    /// The carried match to re-select when the first search results arrive
+    /// after reopening, before `matches` has been populated.
+    restored_selected: Option<RestoredSelection>,
+    /// Bumped whenever carried-state-relevant fields change so `carry_changes`
+    /// avoids re-hashing the query on unrelated updates.
+    carry_revision: u64,
 }
 
 /// The row of a match the view was sent to. The view gets there a round trip
@@ -1177,13 +1192,80 @@ impl Find {
                         .partition_point(|found| found.start_row < previous.start_row)
                         .min(last)
                 }),
-            None => nearest_match(&matches, *self.origin.get_or_insert(view_end)),
+            None => match self.restored_selected.take() {
+                Some(RestoredSelection {
+                    same_host: true,
+                    selected: Some(previous),
+                    ..
+                }) => matches
+                    .iter()
+                    .position(|found| *found == previous)
+                    .unwrap_or_else(|| {
+                        matches
+                            .partition_point(|found| found.start_row < previous.start_row)
+                            .min(last)
+                    }),
+                Some(RestoredSelection {
+                    selected_from_end: Some(from_end),
+                    ..
+                }) => last.saturating_sub(from_end),
+                _ => nearest_match(&matches, *self.origin.get_or_insert(view_end)),
+            },
         };
         self.matches = matches.into();
+        self.note_changed();
         std::mem::take(&mut self.unanswered)
             .then(|| self.matches.get(self.selected).copied())
             .flatten()
             .inspect(|found| self.shown = Some(Shown::sent_to(*found)))
+    }
+
+    fn note_changed(&mut self) {
+        self.carry_revision = self.carry_revision.wrapping_add(1);
+    }
+
+    /// Monotonic counter bumped whenever [`Self::carried`] may have changed.
+    pub(super) fn carry_revision(&self) -> u64 {
+        self.carry_revision
+    }
+
+    /// What to carry for this terminal's Find bar, or `None` when closed.
+    pub(super) fn carried(&self) -> Option<carried_state::KeptTerminalFind> {
+        if !self.open {
+            return None;
+        }
+        let query = if self.query.len() <= MAX_CARRIED_QUERY_BYTES {
+            self.query.clone()
+        } else {
+            String::new()
+        };
+        let (selected, selected_from_end, origin) = if query.is_empty() {
+            (None, None, None)
+        } else {
+            let (selected, selected_from_end) = match self.matches.get(self.selected).copied() {
+                Some(found) => (
+                    Some(found),
+                    Some(
+                        self.matches
+                            .len()
+                            .saturating_sub(1)
+                            .saturating_sub(self.selected),
+                    ),
+                ),
+                None => match self.restored_selected {
+                    Some(restored) => (restored.selected, restored.selected_from_end),
+                    None => (None, None),
+                },
+            };
+            (selected, selected_from_end, self.origin)
+        };
+        Some(carried_state::KeptTerminalFind {
+            query,
+            case_sensitive: self.case_sensitive,
+            selected,
+            selected_from_end,
+            origin,
+        })
     }
 
     /// Forgets where the person was reading, with the rows it named.
@@ -1220,6 +1302,7 @@ impl Find {
         {
             self.rewrapped = true;
             self.forget_place();
+            self.note_changed();
         }
         self.request = self.request.wrapping_add(1);
         true
@@ -1611,6 +1694,16 @@ impl Cagents {
             | Action::Refresh(card, _) => *card,
             Action::CloseContext(_) | Action::DismissContext(..) => unreachable!("handled above"),
         };
+        match &action {
+            Action::Open(_) | Action::Close(_) => {
+                self.yield_carried_terminal_find(card);
+            }
+            Action::Query(..) | Action::Case(_) | Action::Next(..) => {
+                self.yield_carried_terminal_find(card);
+                self.yield_carried_terminal_place(card);
+            }
+            _ => {}
+        }
         let Some(CardRuntime::Terminal(handle)) = self.cards.get(&card) else {
             // Recovery may have parked the card while this timer was asleep.
             // Consume it even then so the replacement handle can refresh find.
@@ -1701,8 +1794,9 @@ impl Cagents {
             }
             Action::Clear(_) => {
                 self.terminal_ui.context = None;
-                if let Err(error) = handle.clear_scrollback() {
-                    self.report_scrollback_clear_refusal(card, error);
+                match handle.clear_scrollback() {
+                    Ok(()) => self.yield_carried_terminal_place(card),
+                    Err(error) => self.report_scrollback_clear_refusal(card, error),
                 }
                 return Task::none();
             }
@@ -1717,6 +1811,8 @@ impl Cagents {
                 find.open = false;
                 find.focused = false;
                 find.forget_place();
+                find.restored_selected = None;
+                find.note_changed();
                 // A newer search stops one still reading a long history, which
                 // holds up the terminal's output and input until it ends.
                 find.request = find.request.wrapping_add(1);
@@ -1731,6 +1827,7 @@ impl Cagents {
             }
             Action::Next(_, backwards) => {
                 find.focused = true;
+                let cleared_restored = find.restored_selected.take().is_some();
                 if !find.matches.is_empty() {
                     find.selected = if backwards {
                         (find.selected + find.matches.len() - 1) % find.matches.len()
@@ -1740,7 +1837,10 @@ impl Cagents {
                     let found = find.matches[find.selected];
                     find.origin = Some(found.start_row + 1);
                     find.shown = Some(Shown::sent_to(found));
+                    find.note_changed();
                     scroll_to_match(handle, found);
+                } else if cleared_restored {
+                    find.note_changed();
                 }
                 return iced::widget::operation::focus(input_id(card)).map(cosmic::Action::App);
             }
@@ -1748,6 +1848,7 @@ impl Cagents {
             Action::Case(_) => find.case_sensitive = !find.case_sensitive,
         }
         find.invalidate_refresh();
+        find.restored_selected = None;
         let snapshot = handle.snapshot();
         find.start_from(snapshot.scroll);
         find.searched_content = Some(SearchContent::of(&snapshot));
@@ -1755,6 +1856,7 @@ impl Cagents {
         find.matches = Arc::default();
         find.selected = 0;
         find.truncated = false;
+        find.note_changed();
         let focus = if restore_query_focus {
             find.focused = true;
             let focus = iced::widget::operation::focus(input_id(card));
@@ -1790,7 +1892,62 @@ impl Cagents {
         self.report_notice(notice);
     }
 
+    /// Reopens a terminal's carried Find bar once its grid is present,
+    /// without stealing keyboard focus or scrolling away from the reader's
+    /// carried scrollback place.
+    pub(super) fn reopen_terminal_find(
+        &mut self,
+        card: CardId,
+        kept: carried_state::KeptTerminalFind,
+        same_host: bool,
+    ) {
+        let Some(CardRuntime::Terminal(handle)) = self.cards.get(&card) else {
+            return;
+        };
+        let query = if kept.query.len() <= MAX_CARRIED_QUERY_BYTES {
+            kept.query
+        } else {
+            String::new()
+        };
+        let find = self.terminal_ui.find.entry(card).or_default();
+        find.invalidate_refresh();
+        find.open = true;
+        find.focused = false;
+        find.query = query;
+        find.case_sensitive = kept.case_sensitive;
+        find.matches = Arc::default();
+        find.selected = 0;
+        find.truncated = false;
+        find.unanswered = false;
+        find.shown = None;
+        find.origin = if same_host && !find.query.is_empty() {
+            kept.origin
+        } else {
+            None
+        };
+        let selected = same_host.then_some(kept.selected).flatten();
+        find.restored_selected = (!find.query.is_empty()
+            && (selected.is_some() || kept.selected_from_end.is_some()))
+        .then_some(RestoredSelection {
+            same_host,
+            selected,
+            selected_from_end: kept.selected_from_end,
+        });
+        let snapshot = handle.snapshot();
+        find.searched_content = Some(SearchContent::of(&snapshot));
+        find.request = find.request.wrapping_add(1);
+        find.note_changed();
+        if !find.query.is_empty()
+            && handle
+                .search(find.request, find.query.clone(), find.case_sensitive)
+                .is_err()
+        {
+            find.searched_content = None;
+        }
+    }
+
     pub(super) fn terminal_scrollback_clear_accepted(&mut self, card: CardId) {
+        self.yield_carried_terminal_place(card);
         let Some(find) = self.terminal_ui.find.get_mut(&card) else {
             return;
         };
@@ -1801,12 +1958,14 @@ impl Cagents {
         find.selection_reset = find.selection_reset.wrapping_add(1);
         find.invalidate_refresh();
         find.forget_place();
+        find.restored_selected = None;
         find.unanswered = true;
         find.searched_content = None;
         find.request = find.request.wrapping_add(1);
         find.matches = Arc::default();
         find.selected = 0;
         find.truncated = false;
+        find.note_changed();
         if find.open
             && !find.query.is_empty()
             && let Some(CardRuntime::Terminal(handle)) = self.cards.get(&card)
@@ -1823,6 +1982,7 @@ impl Cagents {
         find.matches = Arc::default();
         find.selected = 0;
         find.pending_copy = None;
+        find.note_changed();
         if find.open
             && let Some(CardRuntime::Terminal(handle)) = self.cards.get(&card)
         {

@@ -40,7 +40,7 @@ mod ties;
 mod transcript;
 
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
     sync::{
         Arc, Condvar, Mutex, MutexGuard, Weak,
@@ -305,6 +305,10 @@ struct Tracked {
     /// When a scan that re-read every worktree last finished. Most scans
     /// read only what an event moved, so a recent one is not a fresh board.
     last_full_scan: Option<Instant>,
+    /// The latest scan sequence invalidated by a fetch: a full scan whose
+    /// sequence is at most this started before the fetch and must not mark
+    /// `last_full_scan` fresh.
+    fetched_at_scan: u64,
     /// Whether the watcher has reported on this project yet.
     registered: bool,
     /// Whether the watcher covers everything this project asked it to.
@@ -372,6 +376,7 @@ impl Tracked {
             urgent: false,
             last_scan: None,
             last_full_scan: None,
+            fetched_at_scan: 0,
             registered: false,
             covered: false,
             unwatched: None,
@@ -1046,6 +1051,69 @@ struct Inner {
     cancellation: CancellationToken,
 }
 
+pub(super) const FILE_NAME: &str = "work.sqlite3";
+
+/// Opens the copy at `path` and reads what a start does.
+pub(super) fn try_out(path: &Path) -> Result<(), String> {
+    let mut store = store::Store::open(path)?;
+    store.pins()?;
+    store.session_activity()?;
+    store.tickets()?;
+    Ok(())
+}
+
+/// Writes to the copy at `path` as the board does.
+pub(super) fn try_writing(path: &Path) -> Result<(), String> {
+    let mut store = store::Store::open(path)?;
+    let repositories = ["/try-out/1", "/try-out/2"].map(PathBuf::from);
+    let [first, second] = &repositories;
+    let pins = [
+        (first, "branch:1"),
+        (first, "branch:2"),
+        (second, "branch:1"),
+    ];
+    let tickets = ["try-out:1", "try-out:2"];
+    for (at, column) in [(1, Column::InReview), (2, Column::Stale)] {
+        for (repository, item) in pins {
+            store.set_pin(repository, item, Some(column))?;
+        }
+        let ticket = store::Ticket {
+            identifier: "TRY-1".into(),
+            title: format!("Try-out {at}"),
+            url: "https://linear.app".into(),
+        };
+        for reference in tickets {
+            store.save_ticket(reference, &ticket)?;
+        }
+        for repository in &repositories {
+            // Only its age ever deletes this one.
+            store.save_forge_snapshot(repository, at, "{}")?;
+        }
+        store.record_session_activity(&repositories.clone().map(|path| (path, at)), 0)?;
+        let (pinned, named, active) = (store.pins()?, store.tickets()?, store.session_activity()?);
+        if pins
+            .iter()
+            .any(|&(path, item)| pinned.get(&(path.clone(), item.to_owned())) != Some(&column))
+            || tickets
+                .iter()
+                .any(|&reference| named.get(reference) != Some(&ticket))
+            || repositories
+                .iter()
+                .any(|path| active.get(path) != Some(&at))
+        {
+            return Err("a change isn't kept".into());
+        }
+    }
+    for (repository, item) in pins {
+        store.set_pin(repository, item, None)?;
+    }
+    for reference in tickets {
+        store.forget_ticket(reference)?;
+    }
+    // Everything older than what was recorded above.
+    store.record_session_activity(&[], 3)
+}
+
 #[derive(Clone)]
 pub(in crate::host) struct Handle(Arc<Inner>);
 
@@ -1059,8 +1127,8 @@ impl Service {
         let path = crate::instance::project_dirs()
             .ok_or("the data directory is unavailable")?
             .data_dir()
-            .join("work.sqlite3");
-        Self::start_with(host, store::Store::open(&path))
+            .join(FILE_NAME);
+        Self::start_with(host, store::Store::open_or_repair(&path))
     }
 
     fn start_with(host: &SharedHost, store: Result<store::Store, String>) -> Result<Self, String> {
@@ -1155,6 +1223,11 @@ impl Handle {
     /// drives each pass itself.
     pub(super) fn idle(host: Weak<crate::host::state::HostLock>) -> Self {
         Self::load(host, None, 7)
+    }
+
+    /// The same, for no host, that keeps what it is told at `path`.
+    pub(super) fn kept_at(path: &Path) -> Self {
+        Self::load(Weak::new(), Some(store::Store::open(path).unwrap()), 7)
     }
 }
 
@@ -1273,29 +1346,40 @@ fn open_projects(host: &SharedHost) -> Result<Vec<ModelProject>, String> {
 /// Live sessions with their directories canonicalized, so a session started
 /// through a symlink still lands on its worktree. The sessions of
 /// automations that answer permission prompts are left out: they decide for
-/// the person, and are not their work.
-fn live_sessions(host: &SharedHost) -> Vec<board::LiveSession> {
+/// the person, and are not their work. Only a `shown` one is named and says
+/// what it is doing by everything known of it, which costs far more to read.
+fn live_sessions(host: &SharedHost, shown: bool) -> Vec<board::LiveSession> {
     let live = agent_execution::live_sessions(host);
-    let standings = agent_execution::standings(host)
-        .into_iter()
-        .collect::<HashMap<_, _>>();
+    let standings: HashMap<_, _> = if shown {
+        agent_execution::standings_of(host, &live)
+            .into_iter()
+            .collect()
+    } else {
+        HashMap::new()
+    };
     let (reviewers, mut names) = agent_execution::registry(host)
         .and_then(|registry| {
             let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
-            let names: HashMap<_, _> = live
+            let names: HashMap<_, _> = if shown {
+                live.iter()
+                    .filter_map(|live| Some((live.id, live.shown_name(&registry)?)))
+                    .collect()
+            } else {
+                HashMap::new()
+            };
+            let answering = registry.prompt_answering_automations()?;
+            let reviewers: HashSet<_> = registry
+                .agents_hosting(live.iter().map(|live| live.id))?
                 .iter()
-                .filter_map(|live| Some((live.id, live.shown_name(&registry)?)))
+                .filter(|agent| {
+                    matches!(
+                        agent.origin,
+                        crate::agent_execution::Origin::Automation { id } if answering.contains(&id)
+                    )
+                })
+                .filter_map(|agent| agent.session.as_ref().map(|session| session.id()))
                 .collect();
-            let mut sessions: Vec<crate::model::TerminalId> = Vec::new();
-            for id in registry.prompt_answering_automations()? {
-                sessions.extend(
-                    registry
-                        .agents(Some(&crate::agent_execution::Origin::Automation { id }))?
-                        .iter()
-                        .filter_map(|agent| agent.session.as_ref().map(|session| session.id())),
-                );
-            }
-            Ok((sessions, names))
+            Ok((reviewers, names))
         })
         .unwrap_or_default();
     live.into_iter()
@@ -1320,7 +1404,7 @@ impl Handle {
     }
 
     /// Asks GitHub about merging a pull request, or merges it. Only a request
-    /// admitted as the person's reaches this.
+    /// of the person, or of an agent with Full approvals, reaches this.
     pub(super) fn merging(
         &self,
         request: crate::github::merging::Request,
@@ -1342,8 +1426,8 @@ impl Handle {
         reply
     }
 
-    /// The person merged `key` here, so what shows it says so without waiting
-    /// for its next turn to be asked about.
+    /// `key` was merged here, so what shows it says so without waiting for its
+    /// next turn to be asked about.
     fn pull_request_merged(
         &self,
         key: &crate::github::PullRequestKey,
@@ -1558,7 +1642,21 @@ impl Handle {
         self.shared().refresh_tickets = true;
     }
 
+    #[cfg(test)]
     pub(super) fn process(&self, host: &SharedHost, request: Request) -> Result<Response, String> {
+        self.process_for(
+            host,
+            super::worktree_removal::RemovalCaller::Unknown,
+            request,
+        )
+    }
+
+    pub(super) fn process_for(
+        &self,
+        host: &SharedHost,
+        caller: super::worktree_removal::RemovalCaller,
+        request: Request,
+    ) -> Result<Response, String> {
         match request {
             Request::Board { scope, fresh } => self.board(host, &scope, fresh).map(Response::Board),
             Request::Pin {
@@ -1582,7 +1680,7 @@ impl Handle {
                 .removal_plan(host, &scope, &item, fetch)
                 .map(|plan| Response::RemovalPlan(Box::new(plan))),
             Request::Remove(removal) => self
-                .remove(host, &removal)
+                .remove_for(host, &removal, caller)
                 .map(|removed| Response::Removed(Box::new(removed))),
             Request::Snapshots { scope } => self.snapshots(host, &scope).map(Response::Snapshots),
         }
@@ -1907,7 +2005,7 @@ impl Handle {
         let linear_unavailable = shared.linear_unavailable.clone();
         let stale_after_days = shared.stale_after_days;
         drop(shared);
-        let sessions = live_sessions(host);
+        let sessions = live_sessions(host, true);
         let views = projects
             .iter()
             .map(
@@ -2256,7 +2354,7 @@ impl Handle {
                 if job.change.directories {
                     tracked.directories_scan = job.sequence;
                 }
-                if job.full {
+                if job.full && job.sequence > tracked.fetched_at_scan {
                     tracked.last_full_scan = tracked.last_scan;
                 }
                 changed
@@ -2818,7 +2916,8 @@ impl Scanner {
     /// the agent finishes. Wakes the publisher when what the board shows of
     /// the sessions changed.
     fn sample(&mut self, handle: &Handle, host: &SharedHost) {
-        let sessions = live_sessions(host);
+        let watched = handle.shared().watching;
+        let sessions = live_sessions(host, watched);
         let now = now_unix_ms();
         let mut shared = handle.shared();
         let worktrees = shared
@@ -3024,6 +3123,8 @@ impl Scanner {
     }
 }
 
+#[cfg(test)]
+mod sample_tests;
 #[cfg(test)]
 mod steward_tests;
 #[cfg(test)]

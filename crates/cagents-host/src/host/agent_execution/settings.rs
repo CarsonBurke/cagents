@@ -377,7 +377,9 @@ pub(in crate::host) fn change(
 /// The chat session of an agent whose settings can change, or why they can't.
 fn changeable(agent: &crate::agent_execution::Agent) -> Result<&chat::Session, ProtocolError> {
     if agent.closed {
-        return Err(invalid("The agent is closed"));
+        return Err(invalid(
+            "The agent is closed, so its settings no longer matter. `cagents agent spawn` starts another with the ones you want",
+        ));
     }
     match &agent.session {
         Some(HostedSession::Chat(session)) => Ok(session),

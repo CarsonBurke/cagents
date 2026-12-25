@@ -21,12 +21,15 @@ use super::{
     service, sign_in_notices,
 };
 use crate::{
-    automations::{Automation, Firing, FiringState, SessionMode, StartProblem, Trigger},
+    automations::{
+        AWAITING_RETRY, Automation, Firing, FiringState, SessionMode, StartProblem, Trigger,
+    },
     host::{
         agent_execution::{self, continuation::Routed},
         chat::Availability,
         model::{AccountRoute, AutomationsChanged, Claimed, Registry, SlotRetry},
         state::{HostLock, SharedHost},
+        torture_fault,
     },
 };
 
@@ -387,7 +390,7 @@ impl Handle {
         service::validate_target(&host, &automation.definition, &identity)?;
         agent_execution::selected_account(&automation.definition.agent)?;
         self.retire_expired_reuse(&host, Some(id));
-        let routed = self.route(&host, id, None);
+        let routed = self.route(&host, id, None, None);
         let (claim, launching) = self.claim_manual(
             id,
             revision,
@@ -485,7 +488,7 @@ impl Handle {
         // The scheduler closes an agent that outlived its reuse time when it
         // wakes; an event can arrive first, as after the computer sleeps.
         self.retire_expired_reuse(&host, Some(id));
-        let routed = self.route(&host, id, project);
+        let routed = self.route(&host, id, project, None);
         let (claim, launching) =
             self.claim_on_event(id, execution_revision, trigger, input, &routed.route)?;
         routed.accepted(claim.accepted.as_ref());
@@ -569,7 +572,14 @@ impl Handle {
     /// so no registry lock is held. What else can't be read is left to the
     /// launch, which says what is wrong with it. A run that works in another
     /// `project` than the automation's own takes the account chosen for that.
-    fn route(&self, host: &SharedHost, id: Uuid, project: Option<&Path>) -> Routed {
+    /// `firing` is the run's, once claimed.
+    fn route(
+        &self,
+        host: &SharedHost,
+        id: Uuid,
+        project: Option<&Path>,
+        firing: Option<&Firing>,
+    ) -> Routed {
         let automation = self
             .0
             .registry
@@ -587,10 +597,34 @@ impl Handle {
                 {
                     return Ok(Routed::to(AccountRoute::Refused(why, problem)));
                 }
+                // One that was accepted, and is to be sent again, may go to
+                // another account.
+                let kept = automation
+                    .reuse_agent
+                    .filter(|_| definition.session_mode == SessionMode::Reuse)
+                    .filter(|_| firing.is_none_or(|firing| firing.run.is_none()));
+                if let Some(kept) = kept {
+                    let registry = self.0.registry.lock().unwrap_or_else(|p| p.into_inner());
+                    let agent = registry.agent(kept)?;
+                    drop(registry);
+                    if !agent.closed
+                        && let Some(account) = agent.spec.account
+                    {
+                        let provider = agent.spec.provider;
+                        let billed =
+                            agent_execution::continuation::may_bill(host, provider, &account)
+                                .unwrap_or_else(|error| {
+                                    tracing::warn!(%id, %error, "cannot read whether an automation's account is billed");
+                                    None
+                                });
+                        return Ok(Routed::to(AccountRoute::Kept(account, billed)));
+                    }
+                }
                 if let Some(project) = project {
                     definition.agent.target.repository = project.to_owned();
                 }
-                agent_execution::continuation::route(host, definition)
+                let firing = firing.map(|firing| firing.id);
+                agent_execution::continuation::route(host, definition, firing)
             })
             .unwrap_or_else(|error| {
                 tracing::debug!(%id, %error, "cannot tell whether an automation's account can take its work");
@@ -607,7 +641,7 @@ impl Handle {
             .unwrap_or_else(|p| p.into_inner())
             .steward_project(firing);
         match project {
-            Ok(project) => self.route(host, firing.automation, project.as_deref()),
+            Ok(project) => self.route(host, firing.automation, project.as_deref(), Some(firing)),
             Err(error) => {
                 tracing::debug!(firing = %firing.id, %error, "cannot tell which project's account a run takes");
                 Routed::to(AccountRoute::Saved)
@@ -653,8 +687,9 @@ impl Handle {
         // this newly committed firing must also see its launch custody. No
         // registry or launching lock is held over validation or process I/O.
         let launching = (claim.created
-            && claim.firing.state == FiringState::Prechecking
-            && claim.definition.precheck.is_some())
+            && ((claim.firing.state == FiringState::Prechecking
+                && claim.definition.precheck.is_some())
+                || claim.accepted.is_some()))
         .then(|| {
             self.0
                 .launching
@@ -722,6 +757,10 @@ impl Handle {
                 return Ok(());
             }
         };
+        torture_fault::hit_if(
+            claim.accepted.is_some() || claim.definition.precheck.is_some(),
+            torture_fault::AUTOMATION_AFTER_CLAIM_BEFORE_LAUNCH,
+        );
         if let Some(accepted) = claim.accepted {
             let result = dispatch_run(host, &claim.definition, accepted, directory);
             if result.is_err() {
@@ -905,7 +944,7 @@ impl Handle {
             } else {
                 previous
             };
-            let routed = self.route(host, automation.id, None);
+            let routed = self.route(host, automation.id, None, None);
             let claim = {
                 let mut registry = self.0.registry.lock().unwrap_or_else(|p| p.into_inner());
                 // One started just before it may have taken the last slot.
@@ -1336,6 +1375,15 @@ impl Handle {
             .collect();
         let mut waiting = BTreeMap::new();
         for firing in accepted {
+            if self
+                .0
+                .launching
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .contains(&firing.id)
+            {
+                continue;
+            }
             let Some(run) = firing.run else {
                 continue;
             };
@@ -1391,6 +1439,11 @@ impl Handle {
         let instant = Instant::now();
         let next = match seen {
             Some(seen) if !seen.starting => Some(seen),
+            None if firing.waits_for() != Some(AWAITING_RETRY) => Some(Unsent {
+                failures: 0,
+                retry: instant,
+                starting: false,
+            }),
             seen => Unsent::failed(seen, instant),
         };
         let Some(next) = next else {
@@ -1417,7 +1470,7 @@ impl Handle {
         if let Err((error, problem)) =
             service::target_to_start(host, &automation.definition, &identity)
         {
-            // As in `launch`, one answering prompts stays on.
+            // As in `launch`, one answering prompts tries again later.
             let pause = (!automation.definition.when.answers_prompts()).then_some(problem);
             self.0
                 .registry
@@ -1716,11 +1769,14 @@ impl Handle {
                 Ok(true)
             }
             Err(error) => {
-                registry.block_automation_release(
+                let news = registry.block_automation_release(
                     firing.id,
-                    format!("The run ended, but its chat could not be closed. End the chat, then enable the automation again. {error}"),
+                    "The run ended, but its chat can't be used again as it is. End the chat, then enable the automation again.".into(),
                     now,
                 )?;
+                if news {
+                    tracing::warn!(run = %run.id, %error, "cannot let go of an automation's chat");
+                }
                 Ok(false)
             }
         }
@@ -1764,7 +1820,7 @@ impl Handle {
                 }
             }
             Ok(Status::CleanupUnconfirmed) | Err(_) if firing.state == FiringState::Interrupted => {}
-            Ok(Status::CleanupUnconfirmed) => self.0.registry.lock().unwrap_or_else(|p| p.into_inner()).interrupt_automation_precheck(firing.id, "cagents can't tell whether its first command has ended. Restarting the computer clears this".into(), now)?,
+            Ok(Status::CleanupUnconfirmed) => self.0.registry.lock().unwrap_or_else(|p| p.into_inner()).interrupt_automation_precheck(firing.id, "cagents can't tell whether its first command has ended. Restarting the computer it runs on clears this".into(), now)?,
             Err(error) => self.0.registry.lock().unwrap_or_else(|p| p.into_inner()).interrupt_automation_precheck(firing.id, format!("Cannot verify precheck cleanup: {error}"), now)?,
         }
         Ok(false)

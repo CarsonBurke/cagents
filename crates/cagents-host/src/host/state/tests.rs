@@ -201,9 +201,12 @@ fn startup_state_is_answered_while_startup_recovery_refuses_other_requests() {
             ServerResponse::StartupState(state) => state,
             response => panic!("unexpected startup state response: {response:?}"),
         };
-    let assert_recovery_hold = || {
+    let set_capacity = || {
         let request = ClientRequest::ChatCapacitySet { limit: 1 };
-        let refusal = crate::host::client::process_request(&host, 0, request).unwrap_err();
+        crate::host::client::process_request(&host, 0, request).map(drop)
+    };
+    let assert_recovery_hold = || {
+        let refusal = set_capacity().unwrap_err();
         assert_eq!(refusal.code, ProtocolErrorCode::StartupRecoveryHeld);
         assert!(!refusal.retryable);
     };
@@ -212,7 +215,10 @@ fn startup_state_is_answered_while_startup_recovery_refuses_other_requests() {
     let custody = TerminalId::new();
     host.lock().unwrap().startup_custody.insert(custody);
     assert_eq!(inspect(), StartupState::Restoring { awaiting: 1 });
-    assert_recovery_hold();
+    // That ends by itself, so whoever asks may ask again.
+    let refusal = set_capacity().unwrap_err();
+    assert_eq!(refusal.code, ProtocolErrorCode::TerminalUnavailable);
+    assert!(refusal.retryable);
 
     let detail = "Upgrade restore retained original ownership: fixture restore failed";
     host.lock().unwrap().retain_startup_recovery(detail.into());
@@ -2157,6 +2163,166 @@ for line in sys.stdin:
     restored_handle.close().unwrap();
 }
 
+/// The pane's launch is a shell, so nothing saved says which conversation the
+/// agent typed into it was started on. Its arguments do, and would stop the
+/// restore after the update had already ended the old daemon.
+#[test]
+#[cfg(target_os = "linux")]
+fn an_agent_typed_into_a_shell_refuses_an_update_that_restarts_its_first_conversation() {
+    if !upgrade_fixture_in_fresh_process() {
+        return;
+    }
+    use crate::{
+        agent::Provider,
+        chat::{Launch, Session},
+        model::LaunchRecipe,
+        terminal_ipc::ClientRequest,
+        upgrade::handoff::Store,
+    };
+    const LEFT: &str = "12345678-1234-4234-8234-123456789abc";
+    const OTHER: &str = "98765432-1234-4234-8234-123456789abc";
+    let directory = tempfile::tempdir().unwrap();
+    let cwd = directory.path().canonicalize().unwrap();
+    let executable = cwd.join("claude");
+    fs::write(
+        &executable,
+        r#"#!/usr/bin/python3
+import json, sys
+identity = next(arg.split("=", 1)[1] for arg in sys.argv if arg.startswith("--resume="))
+print(json.dumps({"type": "system", "subtype": "init", "session_id": identity}), flush=True)
+for line in sys.stdin:
+    request = json.loads(line)
+    print(json.dumps({"type": "control_response", "response": {"subtype": "success", "request_id": request["request_id"], "response": {}}}), flush=True)
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(
+        &executable,
+        std::os::unix::fs::PermissionsExt::from_mode(0o700),
+    )
+    .unwrap();
+    let config = cwd.join("config");
+    let project: String = cwd
+        .to_str()
+        .unwrap()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
+    let history = config.join("projects").join(project);
+    fs::create_dir_all(&history).unwrap();
+    fs::write(history.join(format!("{LEFT}.jsonl")), "").unwrap();
+    let mut environment: BTreeMap<String, String> = BTreeMap::from([(
+        "CLAUDE_CONFIG_DIR".into(),
+        config.to_string_lossy().into_owned(),
+    )]);
+    let host = Arc::new(crate::host::state::HostLock::new(test_host()));
+
+    // A chat this update has to restart.
+    let chat = Session {
+        native_continuity: Default::default(),
+        owned_codex_listener: None,
+        id: TerminalId::new(),
+        launch: Launch {
+            provider: Provider::Claude,
+            recipe: LaunchRecipe {
+                unset_environment: Default::default(),
+                program: executable.to_string_lossy().into_owned(),
+                arguments: vec!["--resume".into(), LEFT.into()],
+                working_directory: cwd.clone(),
+                environment: environment.clone(),
+            },
+            session_id: Some(LEFT.into()),
+            draft_model: None,
+        },
+        proof: Some(host.lock().unwrap().proof().clone()),
+        terminal: None,
+    };
+    super::super::chat::process(
+        &host,
+        1,
+        ClientRequest::ChatStart {
+            session: chat.clone(),
+            source: None,
+            terminate_source: false,
+            execution_environment: Default::default(),
+        },
+    )
+    .unwrap();
+    let conversation = host.lock().unwrap().chats[&chat.id].handle().clone();
+    wait_for_local_fixture_identity(&conversation, LEFT, &executable);
+
+    // An agent whose arguments name the same conversation, with nothing to
+    // confirm it is still in it, as after `/clear`.
+    environment.insert("HOME".into(), cwd.to_string_lossy().into_owned());
+    let recipe = LaunchRecipe {
+        unset_environment: Default::default(),
+        program: "/bin/bash".into(),
+        arguments: vec![
+            "-c".into(),
+            format!("exec -a claude /bin/bash -c 'read -r _' --resume {LEFT}"),
+        ],
+        working_directory: cwd.clone(),
+        environment,
+    };
+    let typed = TerminalSession {
+        owned_codex_listener: None,
+        recovery_origin: None,
+        predecessor: None,
+        id: TerminalId::new(),
+        launch: recipe.clone(),
+        transcript_path: None,
+        resume_hint: None,
+        continuity: TerminalContinuity::RelaunchAvailable {
+            recipe,
+            last_exit: None,
+        },
+    };
+    spawn_terminal(&host, 0, typed.clone(), TerminalSpawnOptions::default()).unwrap();
+    let pane = host.lock().unwrap().terminals[&typed.id].handle.clone();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let agent = loop {
+        if let Some(agent) = pane.observe_agent_process() {
+            break agent;
+        }
+        assert!(Instant::now() < deadline, "agent never became foreground");
+        thread::sleep(Duration::from_millis(10));
+    };
+    assert!(agent.launched_into(uuid::Uuid::parse_str(LEFT).unwrap()));
+    assert!(!agent.launched_into(uuid::Uuid::parse_str(OTHER).unwrap()));
+
+    // Settle the pane's hint and its inventory event before the capability.
+    let _ = pane.observe_agent().unwrap();
+    crate::terminal::flush_archived_notices();
+    let capability = host
+        .lock()
+        .unwrap()
+        .shutdown_preflight(Instant::now())
+        .unwrap()
+        .capability;
+    let refusal =
+        prepare_upgrade_with_policy(&host, capability, false, Some(&cwd.join("holders")), || {
+            Store::open(&cwd)
+        })
+        .unwrap_err();
+    assert!(
+        refusal.message.contains(&typed.id.to_string())
+            && refusal.message.contains("open elsewhere")
+            && refusal.message.contains("The update was not carried out.")
+            && refusal
+                .message
+                .contains("Quit that agent or close the other conversation"),
+        "{refusal:?}"
+    );
+    assert!(Store::open(&cwd).unwrap().load().unwrap().is_none());
+    assert!(!pane.is_completed() && !conversation.is_completed());
+
+    conversation.close().unwrap();
+    assert_eq!(
+        pane.close_checked(true),
+        crate::terminal_ipc::TerminalCloseResult::Closed
+    );
+}
+
 pub(in crate::host) fn upgrade_fixture_in_fresh_process() -> bool {
     // Capability validation consults process-global retained child custody,
     // and any terminal test may legitimately hold some. These fixtures need
@@ -2183,8 +2349,10 @@ pub(in crate::host) fn upgrade_fixture_in_fresh_process() -> bool {
             crate::secure_file::prepare_private_directory(&runtime).unwrap();
             let stdout_path = output.path().join("stdout");
             let stderr_path = output.path().join("stderr");
+            let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+            crate::test_fixture::isolate_update(&mut command, output.path()).unwrap();
             let mut child = OriginalChild(
-                std::process::Command::new(std::env::current_exe().unwrap())
+                command
                     .args([
                         "--exact",
                         selector,
@@ -2855,6 +3023,109 @@ fn a_carried_terminal_whose_holder_is_gone_restarts_from_its_recipe() {
     );
 }
 
+/// Only a restarted computer, or a holder and program recorded as gone, show
+/// that a terminal carried across a confirmed update ended. Startup then goes
+/// on without it. Anything less keeps the checkpoint and says how to leave it.
+/// Nothing is ever run again.
+#[test]
+fn a_carried_terminal_that_certainly_ended_does_not_stop_startup() {
+    use crate::daemon::holder_registry::{Kind, Process, Record};
+    use crate::upgrade::handoff::{AbandonedArchive, Carried, Checkpoint, Phase, Store};
+
+    let live = Process::read(std::process::id() as i32).unwrap();
+    let mut dead = live.clone();
+    dead.start += 1;
+    for (case, saved_boot, processes, ended) in [
+        ("restarted", "earlier-boot", None, true),
+        ("both gone", "test-boot", Some((&dead, &dead)), true),
+        ("no record", "test-boot", None, false),
+        ("program runs", "test-boot", Some((&dead, &live)), false),
+        ("holder runs", "test-boot", Some((&live, &dead)), false),
+    ] {
+        let directory = tempfile::tempdir().unwrap();
+        let empty_proc = directory.path().join("proc");
+        fs::create_dir(&empty_proc).unwrap();
+        let holders = directory.path().join("holders");
+        crate::secure_file::prepare_private_directory(&holders).unwrap();
+        let mut old = test_host().proof().clone();
+        old.boot_id = BootId::new(saved_boot);
+        let source = TerminalSession {
+            owned_codex_listener: None,
+            recovery_origin: None,
+            predecessor: None,
+            id: TerminalId::new(),
+            launch: crate::model::LaunchRecipe::shell(directory.path().to_owned()).unwrap(),
+            transcript_path: None,
+            resume_hint: None,
+            continuity: TerminalContinuity::DetachedSameBoot {
+                host_session_id: old.host_session_id.clone(),
+                boot_id: old.boot_id.clone(),
+                host_incarnation: old.host_incarnation.clone(),
+            },
+        };
+        let id = source.id;
+        if let Some((holder, root)) = processes {
+            Record {
+                version: 4,
+                build: None,
+                kind: Kind::Terminal,
+                application: crate::instance::APPLICATION_ID.into(),
+                boot: crate::daemon::read_boot_id().unwrap(),
+                terminal: id,
+                holder: holder.clone(),
+                root: root.clone(),
+            }
+            .create(&holders)
+            .unwrap();
+        }
+        let mut checkpoint = Checkpoint::new(
+            old,
+            Vec::new(),
+            vec![Carried {
+                source,
+                previous_sources: Vec::new(),
+                relaunches: Vec::new(),
+                options: TerminalSpawnOptions::default(),
+            }],
+            Vec::new(),
+        );
+        checkpoint.phase = Phase::Ready;
+        checkpoint.preserve_carried = true;
+        let store = Store::open(directory.path()).unwrap();
+        store.save(&checkpoint).unwrap();
+        let host = Arc::new(crate::host::state::HostLock::new(
+            test_host_with_incarnation("second"),
+        ));
+        let restored = restore_upgrade_from(&host, store, &empty_proc, Some(&holders));
+        assert!(host.lock().unwrap().terminals.is_empty(), "{case}");
+        let store = Store::open(directory.path()).unwrap();
+        let kept = store.load().unwrap();
+        // What the next start saves conversation IDs from.
+        let archived: Vec<_> = store
+            .abandoned_checkpoints()
+            .unwrap()
+            .flat_map(|saved| match saved.unwrap() {
+                AbandonedArchive::Read(checkpoint) => checkpoint.carried,
+                undecodable => panic!("{case}: {undecodable:?}"),
+            })
+            .map(|carried| carried.source.id)
+            .collect();
+        if ended {
+            assert_eq!(restored, Ok(Vec::new()), "{case}");
+            assert!(kept.is_none(), "{case}");
+            assert_eq!(archived, [id], "{case}: the evidence is kept");
+        } else {
+            let refusal = restored.unwrap_err();
+            assert!(
+                refusal.contains("cagents daemon abandon-upgrade --yes"),
+                "{case}: {refusal}"
+            );
+            assert_eq!(kept.unwrap().phase, Phase::Ready, "{case}");
+            assert!(archived.is_empty(), "{case}");
+        }
+    }
+}
+
 #[test]
 pub(super) fn restored_shell_links_exact_old_source_and_does_not_replay_consumed_checkpoint() {
     if !upgrade_fixture_in_fresh_process() {
@@ -3397,6 +3668,60 @@ fn a_stop_refused_for_native_work_names_confirmation_unless_emptiness_was_demand
         );
         assert!(!state.shutting_down());
     }
+}
+
+/// A page being opened to read takes no chat slot, but stopping or updating
+/// the daemon would still cut it off.
+#[test]
+fn an_opening_reader_holds_back_a_stop_and_an_update() {
+    use crate::update::impact::Policy;
+
+    let mut state = test_host();
+    let reader = crate::chat::fresh_session(
+        crate::agent::Provider::Claude,
+        TerminalId::new(),
+        "/var/tmp".into(),
+        &crate::account::Account::system(crate::agent::Provider::Claude),
+    )
+    .unwrap();
+    state.chat_spawning.hold(
+        reader.id,
+        reader.clone(),
+        crate::host::chat::capacity::Holder::Reader,
+    );
+    assert_eq!(
+        state.shutdown(
+            ShutdownOperation::Stop {
+                require_empty: false,
+                expected_generation: None,
+            },
+            Instant::now()
+        ),
+        ShutdownOutcome::ConfirmationRequired { current_count: 1 }
+    );
+    assert_eq!(
+        state.shutdown(empty_stop(), Instant::now()),
+        ShutdownOutcome::EmptyRequired { current_count: 1 }
+    );
+    assert!(!state.shutting_down());
+
+    let waits = |impact: &crate::update::impact::DaemonImpact| {
+        impact
+            .blockers
+            .iter()
+            .any(|blocker| blocker.contains("starting sessions"))
+    };
+    let impact = state.upgrade_impact(Policy::WhenIdle).unwrap();
+    assert!(waits(&impact), "{impact:?}");
+    // Still open when the update commits, the page holds that back too.
+    let refused = state
+        .validate_upgrade_capability(&impact.capability, Instant::now())
+        .unwrap_err();
+    assert!(refused.contains("still starting"), "{refused}");
+
+    state.chat_spawning.remove(&reader.id);
+    let impact = state.upgrade_impact(Policy::WhenIdle).unwrap();
+    assert!(!waits(&impact), "{impact:?}");
 }
 
 #[test]
@@ -5130,7 +5455,7 @@ fn request_gates_and_handshake_metadata_do_not_block_on_host_mutex() {
         assert!(worker_host.watchers().contains_client(1));
         worker_host
             .client_standing()
-            .record_peer(1, Some(42), false, false, None);
+            .record_peer(1, Some(42), None, false, false, None);
         assert_eq!(worker_host.client_standing().peer_pid(1), Some(42));
         assert!(crate::host::client::ensure_control_open(&worker_host).is_ok());
         assert!(

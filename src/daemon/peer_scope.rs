@@ -16,6 +16,25 @@ pub fn peer_requires_session_authority(socket: &UnixStream, peer: PeerCredential
     !matches!(hosted_peer(socket, peer), Ok(false))
 }
 
+/// The local socket peer by its identity, read while it is pinned, so that a
+/// process given its PID later cannot stand in for it.
+///
+/// # Errors
+///
+/// Returns `NotFound` when the peer has exited, and the underlying error when
+/// it cannot be pinned or read.
+pub fn peer_process(
+    socket: &UnixStream,
+    peer: PeerCredentials,
+) -> io::Result<super::holder_registry::Process> {
+    let process = PinnedProcess::socket_peer(socket, peer.pid)?;
+    let identity = super::holder_registry::Process::read(process.pid() as i32)?;
+    if process.exited()? {
+        return Err(io::ErrorKind::NotFound.into());
+    }
+    Ok(identity)
+}
+
 enum Ancestor {
     Pinned(PinnedProcess),
     #[cfg(target_os = "macos")]
@@ -68,6 +87,11 @@ fn hosted_peer(socket: &UnixStream, peer: PeerCredentials) -> io::Result<bool> {
     let process = PinnedProcess::socket_peer(socket, peer.pid)?;
     if process.exited()? {
         return Err(io::ErrorKind::NotFound.into());
+    }
+    // The daemon asks itself too, and nobody hosts it: its supervisor, which is
+    // the parent of one that was started again, only looks like a host.
+    if peer.pid == std::process::id() {
+        return Ok(false);
     }
     #[cfg(target_os = "linux")]
     if super::process_scope::in_session_scope(peer.pid)? {

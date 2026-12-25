@@ -20,12 +20,24 @@ use std::{
     collections::{HashMap, HashSet},
     ffi::{OsStr, OsString},
     fs, io,
-    path::Path,
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
 };
 
 mod conflict;
 #[cfg(test)]
 mod tests;
+
+/// How long a removal waits for another discard or undo.
+const STORE_PATIENCE: Duration = Duration::from_secs(5);
+
+/// A file somebody discarded, of which a copy is kept.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiscardedFile {
+    pub path: RepoPath,
+    /// Where its copy is.
+    pub copy: PathBuf,
+}
 
 /// The index operations for one repository service. The service supplies the
 /// same Git configuration, executor and diagnostics as source-control reads.
@@ -1180,11 +1192,26 @@ impl<'repository, E: ProcessExecutor> Index<'repository, E> {
     pub fn saved_discards(&self, worktree: &Path) -> io::Result<Vec<SavedDiscard>> {
         let checkout = DiscardCheckout::open(worktree, None).map_err(io::Error::other)?;
         let mut recoveries = Vec::new();
-        for store in Store::existing(checkout.root(), checkout.admin())? {
+        for store in Store::existing(checkout.root(), checkout.admin(), None)? {
             recoveries.extend(store.list(checkout.root())?);
         }
         recoveries.sort_by(|(a, _), (b, _)| b.cmp(a));
         Ok(recoveries.into_iter().map(|(_, saved)| saved).collect())
+    }
+
+    /// The files discarded in this checkout whose copies aren't due to go, by
+    /// path. Undo puts them back only while the checkout is there. Those in its
+    /// own Git directory go with a linked worktree; others are in a folder above
+    /// it, which checkouts there share.
+    pub fn discarded_files(&self, worktree: &Path) -> io::Result<Vec<DiscardedFile>> {
+        let checkout = DiscardCheckout::open(worktree, None).map_err(io::Error::other)?;
+        let until = Instant::now() + STORE_PATIENCE;
+        let mut files = Vec::new();
+        for store in Store::existing(checkout.root(), checkout.admin(), Some(until))? {
+            files.extend(store.files(checkout.root())?);
+        }
+        files.sort_by(|a, b| a.path.cmp(&b.path));
+        Ok(files)
     }
 
     /// Puts back the paths of one discard. A path that changed since is left
@@ -1203,7 +1230,7 @@ impl<'repository, E: ProcessExecutor> Index<'repository, E> {
         let mut index_lock = checkout.lock_index().map_err(ValidationError::Io)?;
         let io_error = |error: io::Error| ValidationError::Io(error.to_string());
         let mut selected = None;
-        for store in Store::existing(checkout.root(), checkout.admin()).map_err(io_error)? {
+        for store in Store::existing(checkout.root(), checkout.admin(), None).map_err(io_error)? {
             if let Some((batch, paths)) =
                 store.for_restore(checkout.root(), id).map_err(io_error)?
             {
@@ -1239,7 +1266,7 @@ impl<'repository, E: ProcessExecutor> Index<'repository, E> {
                                 record,
                                 left.get(&slot).map(String::as_str),
                                 &path,
-                                &mut index_lock,
+                                &index_lock,
                                 cancellation,
                             )
                             .map_err(|reason| match record.file {

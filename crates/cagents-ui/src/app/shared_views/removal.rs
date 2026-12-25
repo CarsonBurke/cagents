@@ -815,6 +815,23 @@ impl Cagents {
         self.require_captured_shared_removal(card)
     }
 
+    /// Captures a shared removal for `card` without emitting a user-facing
+    /// close refusal if unavailable, and clears any partial removal state on
+    /// failure.
+    pub(in crate::app) fn try_prepare_shared_removal_quietly(&mut self, card: CardId) -> bool {
+        if self.pane_close_owned(card) {
+            return false;
+        }
+        self.reset_shared_removal_for_new_close(card);
+        let earlier = self.status.take();
+        let captured = self.prepare_shared_removal(card);
+        self.status = earlier;
+        if !captured {
+            self.reset_shared_removal_for_new_close(card);
+        }
+        captured
+    }
+
     pub(in crate::app) fn require_captured_shared_removal(&mut self, card: CardId) -> bool {
         if self.shared_views.quarantined.contains(&card)
             || self.shared_views.detached_closes.contains_key(&card)

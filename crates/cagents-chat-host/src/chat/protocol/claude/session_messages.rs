@@ -547,7 +547,10 @@ impl Claude {
         // compaction boundary.
         let compaction = context
             && (frame["isCompactSummary"].as_bool() == Some(true)
-                || (!history && child.is_none() && self.compaction_summary_due));
+                || (!history
+                    && child.is_none()
+                    && self.compaction_summary_due
+                    && !from_another(frame)));
         if !history && child.is_none() {
             self.compaction_summary_due = false;
         }
@@ -607,6 +610,12 @@ impl Claude {
                     at: None,
                 }));
             }
+        } else if let VisibleContent::Text(content) = content
+            && !context
+            && role == Role::User
+            && let Some(items) = terminal_command(format!("{id}:0"), &frame["origin"], content)
+        {
+            step.events.extend(items.into_iter().map(Event::Item));
         } else if let VisibleContent::Text(content) = content {
             let local = (!context && role == Role::User)
                 .then(|| local_command_output(content))
@@ -802,6 +811,15 @@ impl Claude {
                                 description.clone_from(reason);
                             }
                             step.events.push(Event::Item(item));
+                            continue;
+                        }
+                        if !context
+                            && !thinking
+                            && role == Role::User
+                            && let Some(items) =
+                                terminal_command(format!("{id}:{index}"), &frame["origin"], text)
+                        {
+                            step.events.extend(items.into_iter().map(Event::Item));
                             continue;
                         }
                         let local = (!context && !thinking && role == Role::User)

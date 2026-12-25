@@ -20,7 +20,7 @@ pub(super) const MOST_COMMITS: u32 = 250;
 pub(super) struct Commit {
     pub parents: Vec<String>,
     pub subject: String,
-    /// What its message opens with below the subject.
+    /// The first sentence of its message below the subject.
     pub summary: Option<String>,
 }
 
@@ -56,7 +56,7 @@ pub(super) struct Span {
 pub(super) struct Own {
     /// The subject of the first of them.
     pub subject: Option<String>,
-    /// What that commit's message opens with below its subject.
+    /// The first sentence of that commit's message below its subject.
     pub summary: Option<String>,
     pub span: Arc<Span>,
 }

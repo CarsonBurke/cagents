@@ -269,6 +269,146 @@ fn a_confirmed_idle_wait_goes_on_when_a_reviewed_idle_chat_works_again() {
     }
 }
 
+/// A chat gets its title from its provider, often as its turn ends. That names
+/// the chat the person confirmed, so the wait for it goes on. An unanswered
+/// review shows the new name as a new review, and another owner still asks.
+#[test]
+fn a_confirmed_wait_goes_on_when_a_reviewed_chat_gets_a_title() {
+    let reviewed = working_preview();
+    let mut titled = reviewed.clone();
+    titled.daemon.as_mut().unwrap().sessions[0].title = "Fix the login page".into();
+    for approval in [Approval::Granted, Approval::Required] {
+        let mut review = Review::new(impact::Policy::WhenIdle, reviewed.clone(), approval);
+        let nonce = review.nonce.clone();
+        review.observe(titled.clone());
+        assert_eq!(review.approval, approval);
+        assert_eq!(review.nonce == nonce, approval == Approval::Granted);
+        assert_eq!(review.preview, titled);
+    }
+    titled.daemon.as_mut().unwrap().sessions[0]
+        .identity
+        .push_str(" replacement owner");
+    let mut review = Review::new(impact::Policy::WhenIdle, reviewed, Approval::Granted);
+    review.observe(titled);
+    assert_eq!(review.approval, Approval::Required);
+}
+
+/// Closing a chat or terminal while a confirmed update waits leaves the answer
+/// standing, under either way of updating. An unanswered review of the same
+/// change is asked again, and so is anything that took the closed one's place.
+#[test]
+fn a_confirmed_wait_goes_on_when_a_reviewed_chat_or_terminal_closes() {
+    for policy in [impact::Policy::WhenIdle, impact::Policy::Interrupt] {
+        for kind in [
+            impact::SessionKind::Terminal,
+            impact::SessionKind::NativeChat,
+        ] {
+            let mut reviewed = working_preview();
+            let daemon = reviewed.daemon.as_mut().unwrap();
+            daemon.policy = policy;
+            let closed = impact::SessionImpact {
+                id: crate::model::TerminalId::new(),
+                kind,
+                title: "Build".into(),
+                identity: "exact build".into(),
+                disposition: impact::Disposition::Continues,
+                reason: "Carried".into(),
+                ..daemon.sessions[0].clone()
+            };
+            daemon.sessions.push(closed.clone());
+            // The saved pane was inspected before the review opened.
+            reviewed.labels.names.insert(closed.id, "Build".into());
+            let after = |change: &dyn Fn(&mut Vec<impact::SessionImpact>)| {
+                let mut current = reviewed.clone();
+                change(&mut current.daemon.as_mut().unwrap().sessions);
+                current
+            };
+            let gone = after(&|sessions| sessions.truncate(1));
+            for approval in [Approval::Granted, Approval::Required] {
+                let mut review = Review::new(policy, reviewed.clone(), approval);
+                let nonce = review.nonce.clone();
+                review.observe(gone.clone());
+                assert_eq!(review.approval, approval);
+                assert_eq!(review.nonce == nonce, approval == Approval::Granted);
+                assert_eq!(review.preview, gone);
+            }
+            for other in [
+                // Another one opened in its place.
+                after(&|sessions| sessions[1].id = crate::model::TerminalId::new()),
+                // The same pane runs something else.
+                after(&|sessions| sessions[1].identity = "another build".into()),
+                // What is left needs attention.
+                after(&|sessions| {
+                    sessions.truncate(1);
+                    sessions[0].disposition = impact::Disposition::Blocked;
+                }),
+            ] {
+                let mut review = Review::new(policy, reviewed.clone(), Approval::Granted);
+                review.observe(other);
+                assert_eq!(review.approval, Approval::Required);
+            }
+        }
+    }
+}
+
+/// While a reviewed chat closes, the source names only what blocks the update.
+/// Those looks are left out, for as long as closing can take.
+#[test]
+fn a_confirmed_wait_rides_out_a_reviewed_chat_that_is_closing() {
+    for closes in [true, false] {
+        let mut reviewed = working_preview();
+        let sessions = &mut reviewed.daemon.as_mut().unwrap().sessions;
+        let mut closed = sessions[0].clone();
+        closed.id = crate::model::TerminalId::new();
+        closed.identity = "exact closed chat".into();
+        closed.disposition = impact::Disposition::Continues;
+        sessions.push(closed);
+        let mut gone = reviewed.clone();
+        let sessions = &mut gone.daemon.as_mut().unwrap().sessions;
+        sessions.truncate(1);
+        sessions[0].disposition = impact::Disposition::Resumes;
+        let mut closing = gone.clone();
+        closing.daemon.as_mut().unwrap().blockers = vec![
+            impact::SESSION_CLOSING.into(),
+            impact::SESSION_OPENING.into(),
+        ];
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().to_owned();
+        let expected = gone.clone();
+        let worker = thread::spawn(move || {
+            let mut confirmed_looks = 0;
+            wait_within(&path, &mut job(&path), Duration::from_secs(10), |_| {
+                let confirmed = read_job(&path)
+                    .unwrap()
+                    .is_some_and(|job| job.phase == UpdatePhase::WaitingForIdle);
+                if !confirmed && confirmed_looks == 0 {
+                    return Ok(reviewed.clone());
+                }
+                confirmed_looks += 1;
+                Ok(if closes && confirmed_looks > 3 {
+                    gone.clone()
+                } else {
+                    closing.clone()
+                })
+            })
+        });
+        let review = published(directory.path(), None);
+        let nonce = review.confirmation.unwrap().nonce;
+        decide_at(directory.path(), &review.id, &nonce, Choice::Confirm).unwrap();
+        if closes {
+            assert_eq!(worker.join().unwrap().unwrap(), expected);
+            continue;
+        }
+        // One that never finishes closing is the person's to see.
+        let asked = published(directory.path(), Some(&nonce));
+        assert_eq!(asked.phase, UpdatePhase::AwaitingConfirmation);
+        let nonce = asked.confirmation.unwrap().nonce;
+        decide_at(directory.path(), &asked.id, &nonce, Choice::Cancel).unwrap();
+        assert!(worker.join().unwrap().is_err());
+    }
+}
+
 /// A turn a confirmed wait lets finish may start background tasks, which the
 /// review lists as what interrupting would stop. Waiting stops none of them,
 /// so the answer stands, whether or not the chat was working when reviewed.
@@ -1444,6 +1584,33 @@ fn a_blocked_review_that_expires_records_its_reasons() {
         Ok(preview(false))
     });
     assert!(matches!(unblocked, Err(UpdateError::Invalid(message)) if message.contains("expired")));
+}
+
+/// A computer that slept with a review open wakes with the wall-clock expiry
+/// past and time still left before the deadline.
+#[test]
+fn a_review_left_open_through_sleep_can_be_answered_for_the_time_it_has_left() {
+    let left = Duration::from_secs(600);
+    let slept = |deadline| Lifetime {
+        began: Instant::now(),
+        deadline,
+        expires_at_unix_ms: now_ms() - 1,
+    };
+    let mut woken = slept(Instant::now() + left);
+    woken.keep_answerable();
+    assert!(woken.expires_at_unix_ms > now_ms());
+    assert!(woken.expires_at_unix_ms <= now_ms() + left.as_millis() as u64);
+
+    // One still answerable keeps its expiry, so nothing is published again.
+    let mut awake = Lifetime::from_now(left);
+    let expires = awake.expires_at_unix_ms;
+    awake.keep_answerable();
+    assert_eq!(awake.expires_at_unix_ms, expires);
+
+    let mut over = slept(Instant::now());
+    let expires = over.expires_at_unix_ms;
+    over.keep_answerable();
+    assert_eq!(over.expires_at_unix_ms, expires);
 }
 
 #[test]

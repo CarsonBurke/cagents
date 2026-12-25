@@ -39,7 +39,7 @@ use uuid::Uuid;
 
 use super::state::{ClientId, HostLock, SharedHost};
 use crate::{
-    model::{BootId, TerminalId, agent_recovery::AgentProcessIdentity},
+    model::{BootId, RunId, TerminalId, agent_recovery::AgentProcessIdentity},
     notifications::{Event, Kind, Notice, Preferences, Presence, Snapshot, Target, TestOutcome},
 };
 
@@ -162,8 +162,21 @@ fn saved_request_key(id: Uuid) -> String {
     format!("{SAVED_REQUEST_PREFIX}{id}")
 }
 
+fn saved_request_evidence(id: Uuid) -> crate::notifications::Evidence {
+    crate::notifications::Evidence {
+        key: saved_request_key(id),
+        kind: Kind::Waiting,
+    }
+}
+
 fn is_saved_request(event: &Event) -> bool {
     event.evidence.key.starts_with(SAVED_REQUEST_PREFIX)
+}
+
+/// The request `event` tells of, where it tells of a saved one.
+fn saved_request(event: &Event) -> Option<Uuid> {
+    let id = event.evidence.key.strip_prefix(SAVED_REQUEST_PREFIX)?;
+    id.parse().ok()
 }
 
 /// Whether the unread notice of `unread` stays when `later` arrives for the same
@@ -1090,10 +1103,7 @@ pub(super) fn saved_request_waits(host: &SharedHost, session: TerminalId) {
             session,
             provider,
             asker.directory,
-            crate::notifications::Evidence {
-                key: saved_request_key(id),
-                kind: Kind::Waiting,
-            },
+            saved_request_evidence(id),
         );
         // The broker names the conversation.
         event.content = Some(crate::notifications::Content {
@@ -1139,6 +1149,38 @@ fn undecided_request(host: &SharedHost, session: TerminalId) -> Option<(Uuid, St
             tracing::warn!(%session, %error, "cannot read what a notified session asked for");
             None
         })
+}
+
+/// Tells of each recent request that still waits to be decided. The last daemon
+/// may have ended between saving one and its notice. Those the `journal` had a
+/// notice of, whichever session of the conversation it was for, are left out.
+fn tell_of_saved_requests(host: &SharedHost, journal: &Journal) {
+    let since = super::agent_execution::now().saturating_sub(journal::NEWS.as_millis() as u64);
+    let sessions = super::agent_execution::registry(host).and_then(|registry| {
+        let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+        let mut sessions = Vec::new();
+        for asker in registry.undecided_askers(since)? {
+            let succession = registry.lineage_succession(asker)?;
+            let Some(session) = succession.first().copied() else {
+                continue;
+            };
+            let Some((request, _)) = registry.undecided_request(session)? else {
+                continue;
+            };
+            if !journal.has_told(&succession, &saved_request_evidence(request))? {
+                sessions.push(session);
+            }
+        }
+        Ok(sessions)
+    });
+    match sessions {
+        Ok(sessions) => {
+            for session in sessions {
+                saved_request_waits(host, session);
+            }
+        }
+        Err(error) => tracing::warn!(%error, "cannot read which saved requests wait"),
+    }
 }
 
 /// Capture the exact predecessor set and committed notice boundary at
@@ -1368,7 +1410,7 @@ pub(super) fn committed_snapshot(mut published: Snapshot) -> Snapshot {
     let Some(dirs) = crate::instance::project_dirs() else {
         return published;
     };
-    match Journal::committed_notices(&dirs.data_dir().join("agent-attention.sqlite3")) {
+    match Journal::committed_notices(&dirs.data_dir().join(FILE_NAME)) {
         Ok(notices) => combine_committed_notices(&mut published, notices),
         Err(error) => {
             tracing::debug!(%error, "could not read the committed attention journal");
@@ -1573,6 +1615,125 @@ fn restore(
         revoke_previews(snapshot, withdrawals);
     }
     reserve_withdrawals(journal, snapshot, withdrawals).map(|_| ())
+}
+
+/// Takes off the desktop what `policy` no longer lets it show. It stays in the
+/// journal: preferences never manufacture an acknowledgement.
+fn retract_refused(
+    policy: &Preferences,
+    snapshot: &Snapshot,
+    withdrawals: &mut Withdrawals,
+    focused: impl Fn(&Event) -> bool,
+) {
+    for notice in &snapshot.notices {
+        if !policy.allows(notice.event.evidence.kind, focused(&notice.event)) {
+            withdraw_notice(withdrawals, notice);
+        }
+    }
+}
+
+/// What the last daemon recorded and put on no desktop, which this one tells of
+/// once the windows had the time to come back: until then it can't know who is
+/// looking at what, nor what no longer waits.
+#[derive(Default)]
+enum CatchUp {
+    /// The journal has yet to open.
+    #[default]
+    Unread,
+    Due(Instant, BTreeSet<Uuid>),
+    Done,
+}
+
+impl CatchUp {
+    /// Reads what the last daemon left, the first time the journal opens.
+    fn read(
+        &mut self,
+        journal: &Journal,
+        shared: &Weak<Shared>,
+        snapshot: &mut Snapshot,
+        due: Instant,
+    ) {
+        if !matches!(self, Self::Unread) {
+            return;
+        }
+        let untold = snapshot
+            .notices
+            .iter()
+            .filter(|notice| {
+                !notice.acknowledged && !notice.delivered && journal::is_news(notice.id)
+            })
+            .map(|notice| notice.id)
+            .collect();
+        *self = Self::Due(due, untold);
+        match journal.device_toasts() {
+            Ok(left) => {
+                device_notices(shared, |devices| devices.left_behind(left, due));
+            }
+            Err(error) => snapshot.diagnostic = Some(error),
+        }
+    }
+
+    fn deadline(&self) -> Option<Instant> {
+        match self {
+            Self::Due(due, _) => Some(*due),
+            Self::Unread | Self::Done => None,
+        }
+    }
+
+    /// The notices to tell of, once, when they are due at `now`.
+    fn take_due(&mut self, now: Instant) -> Option<BTreeSet<Uuid>> {
+        let Self::Due(due, untold) = self else {
+            return None;
+        };
+        if now < *due {
+            return None;
+        }
+        let untold = std::mem::take(untold);
+        *self = Self::Done;
+        Some(untold)
+    }
+}
+
+/// Queues the notices `untold` that nobody has seen since.
+fn queue_untold(
+    untold: &BTreeSet<Uuid>,
+    snapshot: &Snapshot,
+    delivery: &mut BTreeMap<Target, Notice>,
+    schedule: &mut batching::Schedule,
+    now: Instant,
+) {
+    for notice in &snapshot.notices {
+        if untold.contains(&notice.id) && !notice.acknowledged && !notice.delivered {
+            schedule.update(notice.event.target(), notice.event.evidence.kind, now);
+            delivery.insert(notice.event.target(), notice.clone());
+        }
+    }
+}
+
+/// Drops the deliveries that aren't `wanted` any more. The next daemon isn't to
+/// tell of them either, unless it was unreadable settings that refused them.
+fn drop_unwanted(
+    journal: &mut Journal,
+    delivery: &mut BTreeMap<Target, Notice>,
+    settings_known: bool,
+    wanted: impl Fn(&Notice) -> bool,
+) -> Result<(), String> {
+    let mut dropped = Vec::new();
+    delivery.retain(|_, notice| {
+        let wanted = wanted(notice);
+        if !wanted {
+            dropped.push(notice.id);
+        }
+        wanted
+    });
+    if !settings_known {
+        return Ok(());
+    }
+    let mut failure = None;
+    for id in dropped {
+        failure = journal.delivered(id).err().or(failure);
+    }
+    failure.map_or(Ok(()), Err)
 }
 
 fn review_clock() -> i64 {
@@ -2237,6 +2398,8 @@ fn check_automation_attention(
     if !snapshot.notices.iter().any(|notice| {
         matches!(notice.event.target, Target::Automation { .. })
             && (reopening || !notice.acknowledged)
+            || tells_of_pause(notice).is_some()
+            || !notice.acknowledged && is_saved_request(&notice.event)
     }) {
         return Ok(());
     }
@@ -2245,9 +2408,103 @@ fn check_automation_attention(
     };
     let registry = super::agent_execution::registry(&host)?;
     let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
-    reconcile_automation_attention(journal, snapshot, withdrawals, reopening, |id, sequence| {
-        registry.automation_attention_resolved(id, sequence)
-    })
+    let resolved = reconcile_automation_attention(
+        journal,
+        snapshot,
+        withdrawals,
+        reopening,
+        |id, sequence| registry.automation_attention_resolved(id, sequence),
+    );
+    let restated = drop_past_pauses(journal, snapshot, withdrawals, |run| {
+        registry.automation_pause_is_over(run)
+    });
+    let settled = settle_decided_requests(journal, snapshot, withdrawals, |request| {
+        registry.awaits_decision(request)
+    });
+    resolved.and(restated).and(settled)
+}
+
+/// Settles the notice of each saved request that no longer `waits` to be
+/// decided. [`settle_saved_request`] does so at once; a daemon that ended in
+/// between left the notice unread.
+fn settle_decided_requests(
+    journal: &mut Journal,
+    snapshot: &mut Snapshot,
+    withdrawals: &mut Withdrawals,
+    waits: impl Fn(Uuid) -> Result<bool, String>,
+) -> Result<(), String> {
+    let mut failure = None;
+    for notice in &mut snapshot.notices {
+        let Some(request) = saved_request(&notice.event).filter(|_| !notice.acknowledged) else {
+            continue;
+        };
+        let decided = waits(request).and_then(|waits| {
+            if !waits {
+                journal.acknowledge(notice.id)?;
+            }
+            Ok(!waits)
+        });
+        match decided {
+            Ok(true) => {
+                notice.acknowledged = true;
+                withdraw_notice(withdrawals, notice);
+            }
+            Ok(false) => {}
+            Err(error) => failure = Some(error),
+        }
+    }
+    failure.map_or(Ok(()), Err)
+}
+
+/// The run `notice` is about, where it also says that the run paused its
+/// automation.
+fn tells_of_pause(notice: &Notice) -> Option<RunId> {
+    let Target::AgentRun(run) = notice.event.target else {
+        return None;
+    };
+    let content = notice.event.content.as_ref()?;
+    content
+        .preview
+        .starts_with(super::model::ITS_AUTOMATION_IS_PAUSED)
+        .then_some(run)
+}
+
+/// Has the notice of a run that paused its automation tell only of the run once
+/// the pause is `over`. Its toast can't be changed without alerting again, so
+/// that goes, and the notice stays in the app until it is read.
+fn drop_past_pauses(
+    journal: &mut Journal,
+    snapshot: &mut Snapshot,
+    withdrawals: &mut Withdrawals,
+    over: impl Fn(RunId) -> Result<bool, String>,
+) -> Result<(), String> {
+    let mut failure = None;
+    for notice in &mut snapshot.notices {
+        let Some(run) = tells_of_pause(notice) else {
+            continue;
+        };
+        let restated = over(run).and_then(|over| {
+            if !over {
+                return Ok(None);
+            }
+            let mut restated = notice.clone();
+            if let Some(content) = &mut restated.event.content {
+                content.preview.clear();
+            }
+            journal.restate(&restated).map(|()| Some(restated))
+        });
+        match restated {
+            Ok(Some(restated)) => {
+                *notice = restated;
+                if notice.delivered {
+                    withdraw_notice(withdrawals, notice);
+                }
+            }
+            Ok(None) => {}
+            Err(error) => failure = Some(error),
+        }
+    }
+    failure.map_or(Ok(()), Err)
 }
 
 fn reconcile_automation_attention(
@@ -2478,8 +2735,45 @@ impl JournalTestBridge {
     }
 }
 
+pub(super) const FILE_NAME: &str = "agent-attention.sqlite3";
+
+/// Opens the copy at `path` and reads the notices a start does.
+pub(super) fn try_out(path: &std::path::Path) -> Result<(), String> {
+    Journal::open(path)
+        .map_err(|error| error.to_string())?
+        .list()
+        .map(drop)
+}
+
+/// Writes to the copy at `path` as the broker does.
+pub(super) fn try_writing(path: &std::path::Path) -> Result<(), String> {
+    let mut journal = Journal::open(path).map_err(|error| error.to_string())?;
+    let sessions = [TerminalId::new(), TerminalId::new()];
+    // The second takes the place of the first.
+    for key in ["try-out:1", "try-out:2"] {
+        for session in sessions {
+            let event = Event::session(
+                session,
+                crate::agent::Provider::Claude,
+                "/try-out".into(),
+                crate::notifications::Evidence {
+                    key: key.into(),
+                    kind: Kind::Succeeded,
+                },
+            );
+            let notice = journal
+                .record(event, false)?
+                .ok_or("a notification isn't recorded")?;
+            journal.delivered(notice.id)?;
+        }
+    }
+    sessions
+        .into_iter()
+        .try_for_each(|session| journal.retire(Target::Session(session)))
+}
+
 fn journal_path() -> Option<PathBuf> {
-    crate::instance::project_dirs().map(|dirs| dirs.data_dir().join("agent-attention.sqlite3"))
+    crate::instance::project_dirs().map(|dirs| dirs.data_dir().join(FILE_NAME))
 }
 
 async fn run(
@@ -2506,11 +2800,14 @@ async fn run(
         enabled: false,
         ..Default::default()
     });
+    let mut settings_known = settings_error.is_none();
     let mut presence = BTreeMap::<ClientId, Presence>::new();
     let mut proxy = None;
     let mut activation = Activation::default();
-    // Only events observed during this daemon lifetime are eligible for retry.
-    // Restored attention stays visible in the UI without announcing old backlog.
+    // Events observed during this daemon lifetime, and later the recent ones the
+    // last daemon put on no desktop. The rest of the restored attention stays
+    // visible in the UI without announcing old backlog.
+    let mut catch_up = CatchUp::default();
     let mut delivery = BTreeMap::<Target, Notice>::new();
     let mut delivery_schedule = batching::Schedule::default();
     let mut withdrawals = Withdrawals::default();
@@ -2547,6 +2844,16 @@ async fn run(
                 withdrawal_retry = Some((next_attempt, error.clone()));
                 snapshot.diagnostic = Some(error);
             }
+            if settings_error.is_none() {
+                // The last daemon may have ended before it applied them.
+                retract_refused(&policy, &snapshot, &mut withdrawals, |_| false);
+            }
+            catch_up.read(
+                journal,
+                &shared,
+                &mut snapshot,
+                started + presenters::RETURN,
+            );
             restore_automation_attention(
                 journal,
                 &host,
@@ -2622,6 +2929,8 @@ async fn run(
             .chain(predecessor_retry.as_ref().map(|(due, _)| *due))
             .chain(withdrawal_retry.as_ref().map(|(due, _)| *due))
             .chain(automation_retry.deadline())
+            .chain(catch_up.deadline())
+            .chain(device_notices(&shared, |devices| devices.left_due()).flatten())
             .chain(inbox_retry.as_ref().map(|(due, _)| *due))
             .chain(review_retry.as_ref().map(|(due, _)| *due))
             .chain(review_monitor.deadline().filter(|_| review_retry.is_none()))
@@ -2695,6 +3004,12 @@ async fn run(
             if let Err(error) = restore(journal, &policy, &mut snapshot, &mut withdrawals) {
                 snapshot.diagnostic = Some(error);
             }
+            catch_up.read(
+                journal,
+                &shared,
+                &mut snapshot,
+                started + presenters::RETURN,
+            );
             restore_automation_attention(
                 journal,
                 &host,
@@ -2826,7 +3141,9 @@ async fn run(
             }
         }
         if pending.reload {
-            match pending.preferences.take().map_or_else(preferences, Ok) {
+            let settings = pending.preferences.take().map_or_else(preferences, Ok);
+            settings_known = settings.is_ok();
+            match settings {
                 Ok(settings) => policy = settings,
                 Err(error) => {
                     policy.enabled = false;
@@ -2843,14 +3160,10 @@ async fn run(
                 }
             }
             // Disabling delivery or a category also retracts its already
-            // published desktop group. Attention remains in the journal;
-            // preferences never manufacture an acknowledgement.
-            for notice in &snapshot.notices {
-                let focused = handover.read(&presence, &notice.event);
-                if !policy.allows(notice.event.evidence.kind, focused) {
-                    withdraw_notice(&mut withdrawals, notice);
-                }
-            }
+            // published desktop group.
+            retract_refused(&policy, &snapshot, &mut withdrawals, |event| {
+                handover.read(&presence, event)
+            });
             next_attempt = Instant::now();
             retry_delay = RETRY_DELAY;
         }
@@ -3079,6 +3392,18 @@ async fn run(
             false,
             &mut automation_retry,
         );
+        if let Some(untold) = catch_up.take_due(Instant::now()) {
+            queue_untold(
+                &untold,
+                &snapshot,
+                &mut delivery,
+                &mut delivery_schedule,
+                Instant::now(),
+            );
+            if let Some(host) = host.upgrade() {
+                tell_of_saved_requests(&host, journal);
+            }
+        }
         let persisted_withdrawals = match reserve_withdrawals(journal, &snapshot, &mut withdrawals)
         {
             Ok(groups) => {
@@ -3168,12 +3493,24 @@ async fn run(
             .map(|notice| notice.id)
             .collect::<BTreeSet<_>>();
         delivery.retain(|_, notice| !notice.acknowledged && retained.contains(&notice.id));
+        // One yet to be shown says what its notice says by now.
+        for notice in &snapshot.notices {
+            if matches!(notice.event.target, Target::AgentRun(_))
+                && let Some(waiting) = delivery.get_mut(&notice.event.target)
+                && waiting.id == notice.id
+            {
+                waiting.event.content.clone_from(&notice.event.content);
+            }
+        }
         // A delayed completion stops being a desktop alert once the user has
         // returned to that pane or disabled its category.
-        delivery.retain(|_, notice| {
+        let dropped = drop_unwanted(journal, &mut delivery, settings_known, |notice| {
             let focused = handover.read(&presence, &notice.event);
             handover.allows(&policy, notice, focused)
         });
+        if let Err(error) = dropped {
+            snapshot.diagnostic = Some(error);
+        }
         let handed = |notice: &Notice| handover.presenter(notice).is_some();
         if handover.to.is_some()
             && delivery.values().all(handed)
@@ -3382,11 +3719,21 @@ async fn run(
                 }
             }
             if !failed && let Some(backend) = &proxy {
+                // Noted before any is shown: a window that is gone after the
+                // next start asks for none of them, and they'd stay for good.
+                if let Err(error) = journal.remember_device_toasts(device_steps.toasts()) {
+                    tracing::warn!(%error, "could not note the notices of devices about to be shown");
+                }
                 let outcome = device_notices::carry_out(
                     &device_steps,
                     backend,
                     activation.receives_actions(),
                     |id, posted| {
+                        if posted.is_none()
+                            && let Err(error) = journal.forget_device_toast(id)
+                        {
+                            tracing::warn!(%error, "could not forget a device's notice");
+                        }
                         device_notices(&shared, |devices| devices.note(id, posted));
                     },
                 )

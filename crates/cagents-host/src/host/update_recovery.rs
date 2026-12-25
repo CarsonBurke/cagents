@@ -2,6 +2,7 @@
 use super::{
     HostError, agent_execution, chat, model,
     state::{self, SharedHost},
+    steps,
 };
 use crate::instance::state_claim::{BootComputer, StateClaim};
 use crate::upgrade::{
@@ -258,6 +259,7 @@ fn restore_ordinary_with(
     chat::retained_actor::reconcile_previous_boot_history(host)?;
     #[cfg(all(test, target_os = "linux"))]
     super::observe_fixture_startup("ordinary: capture Ready", None);
+    steps::done("earlier boots");
     let ready_capture = ready::capture()?;
     let captured_digest = ready_capture
         .as_ref()
@@ -281,6 +283,7 @@ fn restore_ordinary_with(
     }
     #[cfg(all(test, target_os = "linux"))]
     super::observe_fixture_startup("ordinary: restore terminal holders", None);
+    steps::done("checkpoint");
     state::restore_orphaned_holders(host)?;
     if let Some(detail) = host
         .lock()
@@ -291,6 +294,7 @@ fn restore_ordinary_with(
     }
     #[cfg(all(test, target_os = "linux"))]
     super::observe_fixture_startup("ordinary: restore native holders", None);
+    steps::done("terminals");
     chat::restore_orphaned_native(host, &restored.unattached)?;
     if let Some(detail) = host
         .lock()
@@ -299,15 +303,24 @@ fn restore_ordinary_with(
     {
         return Err(detail.to_owned());
     }
-    publish_ready_effects(host, ready_capture)?;
+    steps::done("chats");
+    // What it didn't reach is no session that ended, so nothing may be made of
+    // its absence.
+    let complete = !host.lifecycle().taking_up().is_interrupted();
+    if complete {
+        publish_ready_effects(host, ready_capture)?;
+    }
     if matches!(admission, Admission::Ordinary { .. }) {
         restored.finish(host)?;
     }
     #[cfg(all(test, target_os = "linux"))]
     super::observe_fixture_startup("ordinary: optional archived proof", None);
-    publish_archived_proof(host);
+    if complete {
+        publish_archived_proof(host);
+    }
     #[cfg(all(test, target_os = "linux"))]
     super::observe_fixture_startup("ordinary: complete", None);
+    steps::done("runs");
     Ok(restored)
 }
 
@@ -450,6 +463,35 @@ pub(super) fn settle_reopened_model(
     settle_in_registry(registry, &boot, &retained)
 }
 
+/// Has the agents whose turns ended with the service an update killed go on
+/// with them, in the permission mode each had there. That service can't have
+/// noted either. `ended` is where the update did. Chats that nothing else has
+/// the windows offer to resume are shown as cut off.
+#[cfg(target_os = "linux")]
+pub(super) fn continue_ended(host: &SharedHost, ended: &std::path::Path) -> Result<(), String> {
+    let hosted = crate::update::Hosted::read(ended).map_err(|error| error.to_string())?;
+    if hosted.ended.is_empty() {
+        return Ok(());
+    }
+    if !hosted.offered
+        && let Some(unfinished) = host.services().unfinished()
+    {
+        for chat in &hosted.ended {
+            unfinished.was_at_work(chat.id(), chat.provider, chat.conversation.clone());
+        }
+    }
+    let registry = agent_execution::registry(host)?;
+    let mut registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+    let now_ms = crate::chat::now_ms().unwrap_or(0);
+    for chat in hosted.ended {
+        if let Err(error) = registry.continue_ended_agent(chat.id(), chat.permission_mode(), now_ms)
+        {
+            tracing::warn!(%error, chat = %chat.id(), "an agent that ended with the service before won't go on by itself");
+        }
+    }
+    Ok(())
+}
+
 fn settle_in_registry(
     registry: &mut super::model::Registry,
     boot: &crate::model::BootId,
@@ -482,12 +524,16 @@ pub(super) fn publish_archived_proof(host: &SharedHost) {
         let Some(settled) = recovery::archived_discovery(&store.path, &daemon)? else {
             return Ok(());
         };
-        if host.startup_state() != crate::terminal_ipc::StartupState::Ready {
+        // Clients are told that it is ready once this is done too.
+        if host.lifecycle().startup_state_before_publication()
+            != crate::terminal_ipc::StartupState::Ready
+        {
             return Ok(());
         }
         let (serving, terminals, chats, aliases) = {
             let state = host.lock().unwrap_or_else(|p| p.into_inner());
-            if state.startup_state() != crate::terminal_ipc::StartupState::Ready {
+            if state.startup_state_before_publication() != crate::terminal_ipc::StartupState::Ready
+            {
                 return Ok(());
             }
             (
@@ -548,6 +594,9 @@ fn restore_recovered(
         .collect();
     super::chat::restore_orphaned_native_preserving(host, &[], &preserved_chats)?;
     ensure_no_ambiguous_adoption(host)?;
+    if host.lifecycle().taking_up().is_interrupted() {
+        return Ok(true);
+    }
     super::chat::retained_actor::reconcile_retired_actors(host)?;
     super::chat::retained_actor::reconcile_startup_losses(host)?;
 
@@ -2059,7 +2108,8 @@ mod tests {
 
     /// A power cut can leave the checkpoint at any point of an update. The next
     /// boot must serve, with every ID the checkpoint alone recorded either on
-    /// its pane or named to the person.
+    /// its pane or named to the person. That holds too when the daemon refused
+    /// and a person set the checkpoint aside.
     #[cfg(target_os = "linux")]
     #[test]
     fn a_reboot_during_an_update_starts_and_accounts_for_every_conversation() {
@@ -2078,9 +2128,16 @@ mod tests {
             host_incarnation: HostIncarnation::new(name),
         };
         let runtime = tempfile::tempdir().unwrap();
-        for (archived, phase) in [Phase::Prepared, Phase::Ready, Phase::Restoring]
-            .into_iter()
-            .enumerate()
+        for (archived, (phase, by_hand)) in [
+            (Phase::Prepared, false),
+            (Phase::Ready, false),
+            (Phase::Restoring, false),
+            (Phase::Prepared, true),
+            (Phase::Ready, true),
+            (Phase::Restoring, true),
+        ]
+        .into_iter()
+        .enumerate()
         {
             let directory = tempfile::tempdir().unwrap();
             let root = directory.path().canonicalize().unwrap();
@@ -2113,6 +2170,13 @@ mod tests {
             };
             let (shown, moved_on) = (chat(), chat());
             let (shown_launch, moved_on_launch) = (named(&shown), named(&moved_on));
+            let mut codex = chat();
+            codex.launch.provider = Provider::Codex;
+            codex.launch.recipe.program = "codex".into();
+            codex.launch.recipe.arguments = vec!["--remote".into(), "unix://".into()];
+            codex.native_continuity = NativeContinuity::ReconnectOnly;
+            assert!(codex.claim_owned_codex_listener(&root, &old));
+            let codex_launch = named(&codex);
             let mut other = moved_on.clone();
             other.proof = None;
             let terminal = shell_terminal(&root, &old);
@@ -2126,14 +2190,18 @@ mod tests {
                     relaunches: Vec::new(),
                     options: Default::default(),
                 }],
-                [(&shown, &shown_launch), (&moved_on, &moved_on_launch)]
-                    .into_iter()
-                    .map(|(source, launch)| Chat {
-                        source: source.clone(),
-                        previous_sources: Vec::new(),
-                        launch: launch.clone(),
-                    })
-                    .collect(),
+                [
+                    (&shown, &shown_launch),
+                    (&moved_on, &moved_on_launch),
+                    (&codex, &codex_launch),
+                ]
+                .into_iter()
+                .map(|(source, launch)| Chat {
+                    source: source.clone(),
+                    previous_sources: Vec::new(),
+                    launch: launch.clone(),
+                })
+                .collect(),
             );
             checkpoint.phase = phase;
             checkpoint.preserve_carried = true;
@@ -2149,6 +2217,7 @@ mod tests {
                     CardKind::Terminal(terminal),
                     CardKind::Chat(shown.clone()),
                     CardKind::Chat(other.clone()),
+                    CardKind::Chat(codex.clone()),
                 ],
             );
             let mut state = state::HostState::new(proof("this-boot", "successor"));
@@ -2182,9 +2251,20 @@ mod tests {
             assert!(store.set_aside().sources.is_empty());
             assert!(host.lock().unwrap().chats.is_empty());
             assert!(host.lock().unwrap().terminals.is_empty());
+            if by_hand {
+                if phase == Phase::Ready {
+                    // As the window's button does.
+                    let refused = crate::upgrade::RefusedUpdate::from_another_boot().unwrap();
+                    refused.unwrap().abandon().unwrap();
+                } else {
+                    crate::upgrade::abandon(crate::upgrade::RunningAgents::Refuse).unwrap();
+                }
+                assert_eq!(store.set_aside().abandoned, [old]);
+            }
             let claim = claim_after_reboot(runtime.path(), None);
-            assert!(
+            assert_eq!(
                 set_aside_ended_by_reboot(&host, Some(&claim)).unwrap(),
+                !by_hand,
                 "{phase:?}"
             );
             assert!(!restore_settled(&host).unwrap(), "{phase:?}");
@@ -2201,14 +2281,22 @@ mod tests {
             );
             let mut learned = shown.clone();
             learned.launch = shown_launch;
+            let mut learned_codex = codex.clone();
+            learned_codex.launch = codex_launch;
             let expected = vec![
                 CardKind::Terminal(hinted),
                 CardKind::Chat(learned),
                 CardKind::Chat(other),
+                CardKind::Chat(learned_codex),
             ];
             assert_eq!(cards(&host), expected, "{phase:?}");
             let told = store.unattached().unwrap();
-            assert!(!told.iter().any(|told| told.id == shown.id), "{phase:?}");
+            assert!(
+                !told
+                    .iter()
+                    .any(|told| [shown.id, codex.id].contains(&told.id)),
+                "{phase:?}"
+            );
             let told: Vec<_> = told.iter().filter(|told| told.id == moved_on.id).collect();
             assert_eq!(told.len(), 1, "{phase:?}");
             assert_eq!(told[0].conversation, moved_on_launch.session_id);
@@ -2665,9 +2753,9 @@ mod tests {
 
         let paths = crate::daemon::RuntimePaths::discover().unwrap();
         drop(crate::daemon::HostLease::acquire(&paths, &old).unwrap());
-        let abandoned = crate::upgrade::abandon().unwrap();
+        let abandoned = crate::upgrade::abandon(crate::upgrade::RunningAgents::Ignore).unwrap();
         assert_eq!(abandoned.checkpoint_only.unwrap().len(), 4);
-        assert_eq!(store.set_aside().sources, [old.clone()]);
+        assert_eq!(store.set_aside().sources, std::slice::from_ref(&old));
         assert_eq!(store.set_aside().abandoned, [old]);
 
         let mut kept = [&unpaired, &paired, &legacy]
@@ -2798,7 +2886,7 @@ mod tests {
         // This start ends between setting the checkpoint aside and saving.
         let claim = claim_after_reboot(&root, None);
         assert!(set_aside_ended_by_reboot(&start(), Some(&claim)).unwrap());
-        assert_eq!(store.set_aside().sources, [old.clone()]);
+        assert_eq!(store.set_aside().sources, std::slice::from_ref(&old));
 
         // The next can't read the archives.
         let archives: Vec<_> = std::fs::read_dir(store.path.parent().unwrap())
@@ -2819,7 +2907,7 @@ mod tests {
         let host = start();
         super::super::save_abandoned_identities(&host);
         assert_eq!(named(&host), None);
-        assert_eq!(store.set_aside().sources, [old.clone()]);
+        assert_eq!(store.set_aside().sources, std::slice::from_ref(&old));
         set_mode(0o600);
 
         // The one after that can't save, and says so.
