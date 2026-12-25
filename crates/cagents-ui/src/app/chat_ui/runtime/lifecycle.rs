@@ -756,8 +756,13 @@ impl Runtime {
     /// Composer text, attached files, managed image receipts and the messages
     /// waiting for their turn are included in the workspace snapshot flushed
     /// before the window goes. An image whose
-    /// receipt is malformed, answers and in-flight work still need a live UI.
+    /// receipt is malformed, answers and in-flight work still need a live UI,
+    /// and so does an attachment only this window can still send to a device.
     pub(in crate::app) fn restart_blocker(&self) -> Option<&'static str> {
-        self.transition_blocker()
+        self.transition_blocker().or_else(|| {
+            self.attachment_inserts
+                .owes_device()
+                .then_some(UNSENT_ATTACHMENT_BLOCKER)
+        })
     }
 }

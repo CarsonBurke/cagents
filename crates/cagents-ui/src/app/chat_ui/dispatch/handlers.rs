@@ -26,6 +26,7 @@ impl Cagents {
                 Arc::make_mut(&mut self.durable)
                     .kept_chat_drafts
                     .remove(&origin);
+                self.chat_ui.kept_attachments.remove(&origin);
             }
             runtime.show(true);
             runtime.refresh();

@@ -501,6 +501,7 @@ impl Cagents {
         if let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&source) {
             runtime.replace_draft(text_editor::Content::new());
             runtime.replace_attachments(Vec::new());
+            runtime.attachment_inserts.unsent = None;
         }
         let card = CardId::new();
         self.move_chat_draft(source, card);

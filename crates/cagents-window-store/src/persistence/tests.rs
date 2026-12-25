@@ -2267,6 +2267,7 @@ fn kept_chat_drafts_survive_a_restart() {
         closed_at_unix_ms: at,
         returned_terminal: None,
         unconfirmed: Vec::new(),
+        unsent_attachments: false,
     };
     let returned = KeptChatDraft {
         returned_terminal: Some(returned_terminal),

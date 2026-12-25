@@ -276,6 +276,26 @@ pub(super) struct Unsent {
 }
 
 impl Unsent {
+    /// The memory its images take. Files are only named.
+    pub(super) fn byte_len(&self) -> usize {
+        self.sources
+            .iter()
+            .map(|source| match source {
+                Source::Image(image) => image.byte_len(),
+                Source::Files(_) => 0,
+            })
+            .sum()
+    }
+
+    /// Adds what a later draft of the same pane left. The two drafts are one
+    /// now, which was never asked to be sent.
+    pub(super) fn append(&mut self, mut later: Self) {
+        self.sources.append(&mut later.sources);
+        self.arrived.append(&mut later.arrived);
+        self.reason = later.reason;
+        self.send = None;
+    }
+
     /// What the composer says of them: why, and what didn't happen.
     pub(super) fn caption(&self) -> String {
         let count: usize = self.sources.iter().map(Source::count).sum();
@@ -425,6 +445,16 @@ impl Pending {
         unsent.sources.extend(sources);
         unsent.reason = reason;
         unsent.send = unsent.send.or(send);
+    }
+
+    /// Leaves an image and a file a device didn't receive.
+    #[cfg(test)]
+    pub(super) fn leave_unsent_for_test(&mut self, image: clipboard_image::Image, file: PathBuf) {
+        self.keep_unsent(
+            vec![Source::Image(image), Source::Files(vec![file])],
+            "The device stopped responding.".into(),
+            None,
+        );
     }
 
     pub(super) fn count(&self) -> usize {

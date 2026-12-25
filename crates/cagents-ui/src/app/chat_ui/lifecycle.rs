@@ -1999,6 +1999,7 @@ impl Cagents {
                 .held_for_update
                 .get(&card)
                 .is_some_and(|held| !held.is_empty())
+            || self.chat_ui.unsent_attachments.contains_key(&card)
     }
 
     /// Gives `to` the model and effort picked in `from`'s draft, when a shared
@@ -2054,6 +2055,9 @@ impl Cagents {
                 .draft_attachments
                 .insert(canonical, attachments);
         }
+        if let Some(unsent) = self.chat_ui.unsent_attachments.remove(&alias) {
+            self.chat_ui.unsent_attachments.insert(canonical, unsent);
+        }
         if let Some(draft) = self.chat_ui.drafts.remove(&alias) {
             self.chat_ui.drafts.insert(canonical, draft);
         }
@@ -2086,6 +2090,7 @@ impl Cagents {
         self.forget_saved_draft_echo(card);
         self.chat_ui.drafts.remove(&card);
         self.chat_ui.draft_attachments.remove(&card);
+        self.chat_ui.unsent_attachments.remove(&card);
         self.chat_ui.unconfirmed.remove(&card);
         self.chat_ui.recovered_draft_selections.remove(&card);
     }
@@ -3178,6 +3183,19 @@ impl Cagents {
             .parked
             .values()
             .find_map(|runtime| runtime.restart_blocker())
+            .or_else(|| {
+                // An open chat between runtimes holds them for its next one.
+                self.chat_ui
+                    .unsent_attachments
+                    .keys()
+                    .any(|card| {
+                        !self.returned_close_is_hidden(*card)
+                            && self.card_state(*card).is_some_and(|state| {
+                                state.existence.is_open() && matches!(state.kind, CardKind::Chat(_))
+                            })
+                    })
+                    .then_some(UNSENT_ATTACHMENT_BLOCKER)
+            })
     }
     /// The conversation a close of `card` would stop while it is working, or
     /// while something it left running goes on, and whether that is known.

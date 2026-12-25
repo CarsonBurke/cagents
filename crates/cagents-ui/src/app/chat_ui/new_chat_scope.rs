@@ -622,6 +622,7 @@ impl Cagents {
         if let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&source) {
             runtime.replace_draft(text_editor::Content::new());
             runtime.replace_attachments(Vec::new());
+            runtime.attachment_inserts.unsent = None;
         }
         let title = self.chrome_ui.user_titles.get(&source).cloned();
         let (card, opened) =

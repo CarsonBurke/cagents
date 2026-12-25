@@ -676,6 +676,11 @@ pub struct KeptChatDraft {
     /// Messages the conversation may already have: see [`UnconfirmedMessage`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unconfirmed: Vec<UnconfirmedMessage>,
+    /// Whether the window that closed the chat still holds attachments its
+    /// device never received. They last no longer than that window, so
+    /// storage never says so.
+    #[serde(skip)]
+    pub unsent_attachments: bool,
     pub closed_at_unix_ms: i64,
 }
 
@@ -755,6 +760,7 @@ impl KeptChatDraft {
             && self.attachments.is_empty()
             && self.waiting.is_empty()
             && self.unconfirmed.is_empty()
+            && !self.unsent_attachments
     }
 
     pub fn has_saved_data(&self) -> bool {
