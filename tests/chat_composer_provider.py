@@ -372,6 +372,29 @@ esac
         self.assertEqual(lines[1], b"\0" * 64)
         self.assertEqual(json.loads(lines[2])["parentUuid"], "prompt-0")
 
+    def test_a_transcript_ending_in_a_title_goes_on_from_its_last_message(self):
+        session = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+        mangled = "".join(c if c.isalnum() else "-" for c in str(self.project.resolve()))
+        history = self.config / "projects" / mangled / f"{session}.jsonl"
+        history.parent.mkdir(parents=True)
+        history.write_text(json.dumps({**prompt(0), "sessionId": session, "parentUuid": None}) + "\n"
+                           + json.dumps({"type": "custom-title", "customTitle": "Check"}) + "\n")
+        result, _, _ = self.run_provider("--resume", session)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(history.read_text().splitlines()[2])["parentUuid"], "prompt-0")
+
+    def test_a_transcript_that_cannot_be_read_is_refused_and_left_alone(self):
+        session = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+        mangled = "".join(c if c.isalnum() else "-" for c in str(self.project.resolve()))
+        history = self.config / "projects" / mangled / f"{session}.jsonl"
+        history.parent.mkdir(parents=True)
+        # Claude Code writes an origin as an object.
+        saved = json.dumps({**prompt(0), "origin": "human"}) + "\n"
+        history.write_text(saved)
+        result, _, _ = self.run_provider("--resume", session)
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertEqual(history.read_text(), saved)
+
     def test_compact_starts_a_new_chain_that_a_resumed_provider_goes_on_from(self):
         session = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
         compact = {"type": "user", "uuid": "compact", "origin": {"kind": "human"},

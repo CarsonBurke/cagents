@@ -3273,6 +3273,10 @@ fn a_review_here_lets_its_fetch_run_longer() {
         };
         assert!(refused.is_err());
         let commands = service.executor.commands.lock().unwrap();
+        let fetch = &commands.last().unwrap().arguments;
+        for argument in ["fetch", "--no-auto-maintenance"] {
+            assert!(fetch.iter().any(|given| given == argument), "{fetch:?}");
+        }
         commands
             .iter()
             .map(|command| command.timeout.unwrap())

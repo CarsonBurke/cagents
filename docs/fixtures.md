@@ -1281,7 +1281,8 @@ entry when none is marked), and reports an effort only when the launch chose
 one. Model and effort overrides sent with later turns are retained when the
 fixture thread resumes. Without the file, it keeps the usual `fixture-mini`
 catalog. This exercises catalog and selection handling, without checking
-which models or efforts a live account can use.
+which models or efforts a live account can use. Permissions chosen in the
+chat are retained too, and count over `home/.codex/fixture-permissions.json`.
 With `home/.codex/fixture-unconfirmed-model` present, thread start/resume omits
 the model field while turns keep their ordinary activity and completion frames.
 Remove the marker to report the selected model on the next start/resume.
@@ -1297,7 +1298,10 @@ a `turn/steer` naming its active turn. With `home/.codex/fixture-user-items`
 present, the peer reports each prompt and steer as a `userMessage` item of its
 turn, as Codex does, so the reader's own messages appear in the transcript.
 Without it, a sent prompt and its attachments never show, so create it before
-capturing anything sent from the composer.
+capturing anything sent from the composer. With `home/.codex/fixture-unread-steers`
+also present, a steer is accepted but not reported, as Codex takes one in only
+after the step under way, so pressing Stop shows what becomes of a message Codex
+never read.
 While `home/.codex/fixture-hold-thread-resume` is present, and for at most 30
 seconds, the peer leaves each `thread/resume` unanswered and appends its thread
 to that file, as when Codex reads a long conversation it reopens. Remove the
