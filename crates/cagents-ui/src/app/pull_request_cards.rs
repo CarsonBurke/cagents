@@ -395,22 +395,24 @@ impl Cagents {
             | pull_request_review::Action::ReviewChanges(number) => Some(*number),
             _ => None,
         };
-        // A step past a file's last change closes a comment nothing is written
-        // in, and leaves any other with its file. What had the keyboard goes
-        // with it.
+        // A step to another file, also from a file's last change, closes a
+        // comment nothing is written in, and leaves any other with its file.
+        // What had the keyboard goes with it.
         let leaves = !crate::interaction::pointer_pressed_last()
             && matches!(
                 &action,
                 pull_request_review::Action::NextChange
                     | pull_request_review::Action::PreviousChange
+                    | pull_request_review::Action::NextFile
+                    | pull_request_review::Action::PreviousFile
+                    | pull_request_review::Action::NextUnviewed
+                    | pull_request_review::Action::MarkViewedAndAdvance
             )
             && pane.review.writes_comment_here();
-        let file = leaves.then(|| pane.review.selected().cloned());
+        let file = pane.review.selected().filter(|_| leaves).cloned();
         let (review_task, applied) = pane.review.apply_action(card, action, &mut pane.runtime);
-        let comment_left = file.is_some_and(|file| {
-            let shown = pane.review.selected();
-            shown.is_some() && shown != file.as_ref()
-        });
+        // The description comes before the first file.
+        let comment_left = file.is_some() && pane.review.selected() != file.as_ref();
         pane.keep_origin();
         // A draft can keep the pane from opening another. The person asked
         // for that one, not for what is new in this.
@@ -1056,6 +1058,11 @@ mod tests {
     /// Opens pull request 7, which changes `a.rs` and `b.rs`, in a pane of
     /// its own.
     fn open_review(app: &mut Cagents) -> CardId {
+        open_review_listing(app, &[])
+    }
+
+    /// [`open_review`], where GitHub has said that `unviewed` aren't viewed.
+    fn open_review_listing(app: &mut Cagents, unviewed: &[&str]) -> CardId {
         let (card, _) = app.add_pull_requests_card("/repo".into());
         let action = Action::Select(7);
         drop(app.update(Message::PullRequestReview { card, action }));
@@ -1063,7 +1070,8 @@ mod tests {
             panic!("a pull request pane");
         };
         let files = ["a.rs", "b.rs"].map(|file| review::entry(file, ChangeKind::Modified));
-        let mut loaded = review::loaded(files.into(), Vec::new());
+        let marks = unviewed.iter().map(|file| review::remote_file(file, false));
+        let mut loaded = review::loaded(files.into(), marks.collect());
         loaded.pull_request = review::pull_request(7);
         loaded.range.number = 7;
         review::finish_load(&mut pane.review, loaded);
@@ -1470,16 +1478,27 @@ mod tests {
         assert_ne!(shown.review.changes_read(&shown.runtime).units(), 0);
     }
 
-    /// A step past a file's last change closes a comment nothing is written in.
-    /// The keyboard goes from its box to the next file's diff.
+    /// A step to another file closes a comment nothing is written in. The
+    /// keyboard goes from its box to that file's diff, or from the first file
+    /// to the title over the description.
     #[test]
     fn a_step_out_of_an_empty_comment_takes_the_keyboard_along() {
         use pull_request_review::discussion_ui::Action as Discussion;
 
-        for comments in [true, false] {
+        let steps = [
+            (Action::NextChange, Some("b.rs")),
+            (Action::NextFile, Some("b.rs")),
+            (Action::NextUnviewed, Some("b.rs")),
+            (Action::MarkViewedAndAdvance, Some("b.rs")),
+            (Action::PreviousFile, None),
+        ];
+        let steps = steps
+            .iter()
+            .flat_map(|step| [true, false].map(|comments| (step, comments)));
+        for ((step, leads_to), comments) in steps {
             let (mut app, _) = pull_request_test_app(&[7]);
             drop(app.workspace.resize_viewport(3000.0));
-            let card = open_review(&mut app);
+            let card = open_review_listing(&mut app, &["a.rs", "b.rs"]);
             app.workspace.focus(card).unwrap();
             let action = Action::SelectFile(RepoPath::parse("a.rs").unwrap());
             drop(app.update(Message::PullRequestReview { card, action }));
@@ -1496,16 +1515,14 @@ mod tests {
                 let action = Action::Discussion(Discussion::BeginFile("a.rs".into()));
                 drop(app.update(Message::PullRequestReview { card, action }));
             }
-            let action = Action::NextChange;
+            let action = step.clone();
             drop(app.update(Message::PullRequestReview { card, action }));
             let shown = pane(&app, card);
-            assert_eq!(
-                shown.review.selected(),
-                RepoPath::parse("b.rs").ok().as_ref()
-            );
+            let selected = shown.review.selected().map(|path| path.display());
+            assert_eq!(selected.as_deref(), *leads_to, "{step:?}");
             // Without a comment the keyboard stays where it was.
             let owed = shown.opened_file.map(|opened| opened.owed);
-            assert_eq!(owed, comments.then_some(true));
+            assert_eq!(owed, comments.then_some(true), "{step:?}");
         }
     }
 
