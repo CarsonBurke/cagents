@@ -268,6 +268,8 @@ impl Claude {
                 send_now_advertised,
                 saved_root,
                 saved_source,
+                // Where the account keeps transcripts, the next one included.
+                transcripts,
                 plans,
                 mode_before_plan,
                 history_only,
@@ -374,6 +376,7 @@ impl Claude {
                 history,
                 history_error,
                 pending,
+                branch,
                 retired,
                 permissions,
                 queued,
