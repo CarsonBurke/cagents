@@ -21606,6 +21606,34 @@ fn the_inspector_git_views_are_named_pills() {
     assert_eq!(tabs, vec![ChangesTab::Branch, ChangesTab::History]);
 }
 
+/// Under a summary that counts them, the uncommitted files aren't counted
+/// again on their pill, whose name still says how many there are.
+#[test]
+fn a_summary_and_the_pill_beneath_it_count_the_changes_once() {
+    let model = panel_model();
+    let mut state = panel_state(&model);
+    state.changes_tab = ChangesTab::Changes;
+    let source = model.source_control.as_ref();
+    let count = source.unwrap().change_count_label.clone().unwrap();
+    let counts = |panel: InspectorPanel<'_>| {
+        laid_out_texts(panel.body, Size::new(400.0, 2000.0))
+            .iter()
+            .filter(|(text, _)| text.as_str() == &*count)
+            .count()
+    };
+    let scope = PanelScope::Standalone;
+    let alone = git_inspector_panel_for(&model, &state, source, scope, false);
+    let beneath = || summarized_git_inspector_panel_for(&model, &state, source, scope, false);
+    assert_eq!(counts(alone), counts(beneath()) + 1);
+    let names = accessible_names(&headless_renderer(), beneath().body);
+    assert!(
+        names
+            .iter()
+            .any(|name| name == "Uncommitted changes in this worktree: 4"),
+        "{names:?}"
+    );
+}
+
 /// Changed files list flat until someone picks the tree, and a saved pick
 /// survives a restart; a view saved before the pick was recorded wrote the
 /// old tree default whether or not anyone chose it.

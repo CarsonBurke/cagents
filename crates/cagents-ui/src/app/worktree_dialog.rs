@@ -1114,7 +1114,7 @@ impl Cagents {
                 "Branch or Linear issue",
                 input(
                     WorktreeField::Branch,
-                    "feature/name, ENG-123, or a Linear URL",
+                    "feature/name or ENG-123",
                     &dialog.draft.branch,
                     Message::WorktreeBranchChanged,
                 ),
