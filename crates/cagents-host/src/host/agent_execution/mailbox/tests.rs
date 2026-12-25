@@ -101,6 +101,13 @@ fn an_agent_name_matching_another_lineages_id_prefix_is_refused() {
             "{error}"
         );
     }
+    // Anyone else couldn't, so isn't told to.
+    let other = Origin::Child {
+        parent: Lineage(TerminalId::new()),
+    };
+    let error = agent_called(&store, &other, "idle").unwrap_err();
+    assert!(error.contains("Try again once it has started"), "{error}");
+    assert!(!error.contains("agent send"), "{error}");
 }
 
 fn prompt_item(text: String) -> chat::Item {

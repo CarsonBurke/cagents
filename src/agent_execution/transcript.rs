@@ -33,8 +33,9 @@ const EDITED_PATHS: usize = 8;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Query {
-    /// The session, named as `cagents send` names a recipient: at least four
-    /// characters of its session ID, lineage or agent ID, or `parent`.
+    /// The session, named as `cagents send` names a recipient: an open agent's
+    /// name, at least four characters of its session ID, lineage or agent ID,
+    /// or `parent`.
     pub session: String,
     /// Where an earlier page's `earlier` says the conversation goes on, as
     /// that entry ID or its [`cursor`]; the page ends just before it.
