@@ -2026,6 +2026,186 @@ mod tests {
         (app, card, key)
     }
 
+    /// A window whose focused pane works in another folder of its device than
+    /// the workspace's, with the Files of both kept current: the workspace's,
+    /// which the window is bound to, and the pane's.
+    fn showing_two_device_folders() -> (Cagents, CardId, ActiveWorktreeKey, ActiveWorktreeKey) {
+        use super::super::context_sections::{Action as ContextAction, WorkspaceView};
+
+        let mut app = super::super::tests::context_inspector_test_app(true);
+        let card = app.workspace.focused().unwrap();
+        let directory = app.inspected_directory(card).unwrap().to_path_buf();
+        for folder in [PathBuf::from("/remote/notes"), directory.clone()] {
+            app.sidebar_model.projects.push(
+                SidebarProject::new(
+                    ProjectId::new(),
+                    RepositoryId::new(),
+                    "Folder".into(),
+                    folder,
+                    Vec::new(),
+                    Vec::new(),
+                )
+                .with_kind(ProjectKind::Folder),
+            );
+        }
+        app.active_workspace = Some("/remote/notes".into());
+        let _ = app.workspace.resize_viewport(1_600.0);
+        app.open_pane_inspector_now(card);
+        drop(app.handle_context_section(ContextAction::Show(WorkspaceView::Files)));
+        drop(app.rebind_source_control());
+        let bound = app.sidebar_model.source_control.as_ref().unwrap();
+        assert_eq!(bound.key.canonical_path, PathBuf::from("/remote/notes"));
+        let bound = bound.key.clone();
+        let other = app.sidebar_model.worktree_at(&directory).unwrap();
+        assert!(app.inspector_sources.entries.contains_key(&other));
+        (app, card, bound, other)
+    }
+
+    /// What a folder's read for `query` answers.
+    fn folder_found(
+        key: &ActiveWorktreeKey,
+        query: &str,
+    ) -> Result<Option<Box<SourceControlModel>>, String> {
+        let found = repository_widget::RepositoryFile {
+            path: format!("{query}.md").into(),
+            ..Default::default()
+        };
+        source_control_ui::folder_read(
+            key.clone(),
+            None,
+            query.into(),
+            Ok(repository_widget::FileMatches::listing(vec![found])),
+        )
+    }
+
+    /// Answers the latest read of both folders with what `query` finds.
+    fn land_folders(
+        app: &mut Cagents,
+        bound: &ActiveWorktreeKey,
+        other: &ActiveWorktreeKey,
+        query: &str,
+    ) {
+        drop(app.update(Message::DirectoryFilesLoaded {
+            key: bound.clone(),
+            request: app.refresh_ui.source_generation,
+            result: folder_found(bound, query),
+        }));
+        drop(app.update(Message::SecondaryDirectoryFilesLoaded {
+            key: other.clone(),
+            request: app.inspector_sources.entries[other].generation,
+            result: folder_found(other, query),
+        }));
+    }
+
+    /// What a filter found stands though the device reports a change, in
+    /// every pane; a whole folder is read again.
+    #[test]
+    fn a_devices_changes_leave_what_a_filter_found() {
+        use crate::file_watch::{FileWatch, Reply, device::DeviceWatches};
+
+        if !in_a_device_window(
+            "app::refresh_ui::tests::a_devices_changes_leave_what_a_filter_found",
+        ) {
+            return;
+        }
+        let (mut app, card, bound, other) = showing_two_device_folders();
+        let watches = DeviceWatches::asking(|_, _| Ok(Reply { observed: vec![] }));
+        let watch = FileWatch::through(&watches);
+        app.refresh_ui.device_source_watch =
+            device_source_watch::DeviceSourceWatch::through(watch.clone());
+        let changed = || Message::RefreshUi(Action::DeviceSourceChanged(watch.id()));
+        drop(app.update(Message::InspectorSidebar(
+            card,
+            SidebarAction::FilesQueryChanged {
+                key: other.clone(),
+                query: "to".into(),
+            },
+        )));
+        land_folders(&mut app, &bound, &other, "to");
+        drop(app.update(changed()));
+        assert_eq!(app.refresh_ui.source_reload.due(), None);
+        assert!(app.refresh_ui.source_cancel.is_none());
+        assert_eq!(app.inspector_sources.read_due(), None);
+        assert!(app.inspector_sources.entries[&other].cancel.is_none());
+
+        drop(
+            app.update(Message::Sidebar(SidebarAction::ToggleFilesFilter {
+                key: other.clone(),
+            })),
+        );
+        land_folders(&mut app, &bound, &other, "");
+        assert!(app.inspector_sources.entries[&other].cancel.is_none());
+        drop(app.update(changed()));
+        assert!(app.inspector_sources.entries[&other].cancel.is_some());
+        let due = app.refresh_ui.source_reload.due().unwrap();
+        assert!(due <= Instant::now() + SOURCE_RELOAD_DELAY);
+    }
+
+    /// Every pane shares one filter. Clearing it in one reads the folder of
+    /// the other again, whose rows are only what the filter found.
+    #[test]
+    fn a_filter_cleared_in_one_pane_is_cleared_in_the_other() {
+        if !in_a_device_window(
+            "app::refresh_ui::tests::a_filter_cleared_in_one_pane_is_cleared_in_the_other",
+        ) {
+            return;
+        }
+        for in_the_first in [true, false] {
+            let (mut app, card, bound, other) = showing_two_device_folders();
+            drop(app.update(Message::InspectorSidebar(
+                card,
+                SidebarAction::FilesQueryChanged {
+                    key: other.clone(),
+                    query: "to".into(),
+                },
+            )));
+            land_folders(&mut app, &bound, &other, "to");
+            assert_eq!(app.refresh_ui.source_reload.due(), None);
+            assert_eq!(app.inspector_sources.read_due(), None, "results stand");
+
+            let key = if in_the_first { &bound } else { &other };
+            drop(
+                app.update(Message::Sidebar(SidebarAction::ToggleFilesFilter {
+                    key: key.clone(),
+                })),
+            );
+            assert_eq!(app.sidebar_state.files_query(), "");
+            let soon = Instant::now() + Duration::from_secs(1);
+            if in_the_first {
+                let due = app.inspector_sources.read_due().expect("read again");
+                assert!(due <= soon);
+                let entry = &app.inspector_sources.entries[&other];
+                assert!(entry.model.is_reloading(), "the pane says it searches");
+                // Later updates don't keep putting it off.
+                drop(app.rebind_source_control());
+                assert_eq!(app.inspector_sources.read_due(), Some(due));
+                drop(app.update(Message::RefreshUi(Action::SecondarySourcesDue(due))));
+                assert!(app.inspector_sources.entries[&other].cancel.is_some());
+            } else {
+                let due = app.refresh_ui.source_reload.due().expect("read again");
+                assert!(due <= soon);
+                drop(app.rebind_source_control());
+                assert_eq!(app.refresh_ui.source_reload.due(), Some(due));
+                drop(app.update(Message::RefreshUi(Action::SourceReload(due))));
+                assert!(app.refresh_ui.source_cancel.is_some());
+            }
+        }
+    }
+
+    /// What `card`'s inspector says above the changes in `source`.
+    fn said_above_changes(app: &Cagents, card: CardId, source: &SourceControlModel) -> Vec<String> {
+        use super::super::{chat_ui::test_support::texts, context_sections::WorkspaceView};
+
+        app.workspace_panel_for(card, WorkspaceView::SourceControl, Some(source), true)
+            .notices
+            .map_or_else(Vec::new, |notices| {
+                texts(
+                    &mut notices.map(Message::Sidebar),
+                    iced::Size::new(400.0, 400.0),
+                )
+            })
+    }
+
     /// A device that reports changes is read when it does and otherwise
     /// left alone, until the panel goes away and takes its watch along.
     #[test]
@@ -2151,7 +2331,7 @@ mod tests {
             return;
         }
         let digest = crate::repository::SnapshotDigest::fixture(1);
-        let (mut app, _, first) = showing_device_changes(digest);
+        let (mut app, card, first) = showing_device_changes(digest);
         app.refresh_ui.focused = true;
         let shown = app.sidebar_model.source_control.as_ref().unwrap();
         let snapshot = Arc::clone(shown.source_snapshot().unwrap());
@@ -2212,6 +2392,8 @@ mod tests {
         assert!(!entry.dirty, "no other pane's update reads it sooner");
         assert!(entry.cancel.is_none());
         assert!(app.status.is_none(), "nobody asked for that read");
+        let outdated = ["Couldn’t refresh these changes, so they may be out of date."];
+        assert_eq!(said_above_changes(&app, card, &entry.model), outdated);
 
         // Asked for by a person, a failure is said.
         drop(app.reload_secondary_source_control(&key));
@@ -2228,6 +2410,8 @@ mod tests {
         assert!(app.inspector_sources.entries[&key].cancel.is_some());
         let due = read(&mut app, unchanged());
         assert!(due <= Instant::now() + Duration::from_secs(3));
+        let entry = &app.inspector_sources.entries[&key];
+        assert!(said_above_changes(&app, card, &entry.model).is_empty());
         assert!(!app.inspector_sources.take_model(&key).unwrap().1);
     }
 
@@ -2243,8 +2427,9 @@ mod tests {
             return;
         }
         let digest = crate::repository::SnapshotDigest::fixture(1);
-        let (mut app, _, key) = showing_device_changes(digest);
+        let (mut app, card, key) = showing_device_changes(digest);
         let shown = app.sidebar_model.source_control.clone().unwrap();
+        assert!(said_above_changes(&app, card, &shown).is_empty());
         let lose = |app: &mut Cagents| {
             let request = app.refresh_ui.source_generation;
             let lost = "Lost the connection to poll-test.";
@@ -2257,6 +2442,8 @@ mod tests {
         assert!(app.status.is_none(), "nobody asked for that read");
         let due = app.refresh_ui.source_reload.due().unwrap();
         assert!(due > Instant::now() + Duration::from_secs(20));
+        let outdated = ["Couldn’t refresh these changes, so they may be out of date."];
+        assert_eq!(said_above_changes(&app, card, &shown), outdated);
 
         // Asked for by a person, a failure is said, and the rows stay.
         drop(app.reload_source_control(&key));
@@ -2282,37 +2469,12 @@ mod tests {
     /// filter searches the folder once typing pauses, as the bound one does.
     #[test]
     fn a_filter_typed_over_another_folder_than_the_workspaces_searches_it() {
-        use super::super::context_sections::{Action as ContextAction, WorkspaceView};
-
         if !in_a_device_window(
             "app::refresh_ui::tests::a_filter_typed_over_another_folder_than_the_workspaces_searches_it",
         ) {
             return;
         }
-        let mut app = super::super::tests::context_inspector_test_app(true);
-        let card = app.workspace.focused().unwrap();
-        let directory = app.inspected_directory(card).unwrap().to_path_buf();
-        for folder in [PathBuf::from("/remote/notes"), directory.clone()] {
-            app.sidebar_model.projects.push(
-                SidebarProject::new(
-                    ProjectId::new(),
-                    RepositoryId::new(),
-                    "Folder".into(),
-                    folder,
-                    Vec::new(),
-                    Vec::new(),
-                )
-                .with_kind(ProjectKind::Folder),
-            );
-        }
-        app.active_workspace = Some("/remote/notes".into());
-        let _ = app.workspace.resize_viewport(1_600.0);
-        app.open_pane_inspector_now(card);
-        drop(app.handle_context_section(ContextAction::Show(WorkspaceView::Files)));
-        drop(app.rebind_source_control());
-        let bound = app.sidebar_model.source_control.as_ref().unwrap();
-        assert_eq!(bound.key.canonical_path, PathBuf::from("/remote/notes"));
-        let key = app.sidebar_model.worktree_at(&directory).unwrap();
+        let (mut app, card, _, key) = showing_two_device_folders();
         let first = app.inspector_sources.entries[&key].generation;
 
         let mut due = Instant::now();
@@ -2332,20 +2494,10 @@ mod tests {
             due = next;
         }
         let land = |app: &mut Cagents, request, query: &str| {
-            let found = repository_widget::RepositoryFile {
-                path: format!("{query}.md").into(),
-                ..Default::default()
-            };
-            let result = source_control_ui::folder_read(
-                key.clone(),
-                None,
-                query.into(),
-                Ok(repository_widget::FileMatches::listing(vec![found])),
-            );
             drop(app.update(Message::SecondaryDirectoryFilesLoaded {
                 key: key.clone(),
                 request,
-                result,
+                result: folder_found(&key, query),
             }));
         };
         // The read that showing the folder began is for no filter.

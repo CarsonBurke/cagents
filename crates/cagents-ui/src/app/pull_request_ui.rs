@@ -784,10 +784,12 @@ impl Cagents {
         };
         let show = self.show_worktree_changes(card, path);
         // Showing a worktree reads it once, and one whose read failed is
-        // shown already, so asking again reads it again, in view.
-        let failed = self
-            .source_control_model(&worktree)
-            .is_some_and(|source| source.failure().is_some());
+        // shown already, so asking again reads it again, in view. It may
+        // still show the rows of an earlier read.
+        let failed = self.source_read_failed(&worktree)
+            || self
+                .source_control_model(&worktree)
+                .is_some_and(|source| source.failure().is_some());
         let again = if failed {
             Task::batch([
                 self.reload_source_control(&worktree),
@@ -2024,6 +2026,18 @@ pub(super) mod tests {
         assert!(app.refresh_ui.source_generation > before, "read again");
         let waiting = Some((chat, fix.clone()));
         assert_eq!(app.pull_request_inspector.unread_review, waiting);
+
+        // One that kept its rows opens from them, and is read again too.
+        let snapshot = test_support::snapshot();
+        let kept = SourceControlModel::ready(fix.clone(), &snapshot);
+        app.sidebar_model.source_control = Some(kept.built_from(snapshot.into(), None));
+        for failed in [false, true] {
+            app.refresh_ui.source_failed = failed;
+            let before = app.refresh_ui.source_generation;
+            let pressed = app.handle_pull_request_ui(open());
+            assert_eq!(opened_change(pressed, chat), Some(fix.clone()));
+            assert_eq!(app.refresh_ui.source_generation > before, failed);
+        }
 
         drop(app.handle_pull_request_ui(Action::ShowChanges {
             card: chat,
