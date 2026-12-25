@@ -515,7 +515,7 @@ impl Attempt<'_> {
             .wait
             .on
             .as_ref()
-            .and_then(|on| accounts.account(provider, on))
+            .and_then(|on| accounts.own(provider, on))
             .and_then(|own| {
                 accounts.stops(&own, model.as_deref(), self.wait.kept.reasoning.as_deref())
             });

@@ -1052,14 +1052,32 @@ impl AccountSelection {
         self.of(provider).find(|account| account.id() == *id)
     }
 
+    /// The account `id` of a conversation that is on it. It goes on there also
+    /// once the reader has archived that account, which takes no other work.
+    pub(in crate::host) fn own(&self, provider: Provider, id: &AccountId) -> Option<Account> {
+        self.with_archived(provider)
+            .find(|account| account.id() == *id)
+    }
+
     /// The account whose home `launch` opens its provider in, also while no
-    /// process runs it.
+    /// process runs it, and also an archived one.
     pub(in crate::host) fn bound(&self, launch: &crate::chat::Launch) -> Option<Account> {
         let recipe = &launch.recipe;
-        self.of(launch.provider).find(|account| {
+        self.with_archived(launch.provider).find(|account| {
             let mut bound = recipe.clone();
             account.bind_home(&mut bound).is_ok() && bound == *recipe
         })
+    }
+
+    /// `provider`'s accounts, those the reader archived last: one of them can
+    /// have the home of a listed one.
+    fn with_archived(&self, provider: Provider) -> impl Iterator<Item = Account> {
+        self.of(provider).chain(
+            self.registry
+                .all_accounts(self.homes.as_ref())
+                .into_iter()
+                .filter(move |account| account.provider == provider),
+        )
     }
 
     /// The name the reader gave the account `id`, if any.

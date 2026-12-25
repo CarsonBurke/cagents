@@ -1487,7 +1487,7 @@ impl<'a> Attempt<'a> {
                     .wait
                     .on
                     .as_ref()
-                    .and_then(|on| accounts.account(provider, on)),
+                    .and_then(|on| accounts.own(provider, on)),
             };
             if self.has_room_here(&accounts, current.as_ref(), handle, model, effort) {
                 return Ok(Go::Here);
