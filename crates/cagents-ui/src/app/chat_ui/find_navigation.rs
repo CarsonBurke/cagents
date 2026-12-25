@@ -1178,6 +1178,9 @@ impl Cagents {
         let Some(runtime) = self.chat_runtime_mut(target) else {
             return Task::none();
         };
+        // The window on its way to rows kept over a reconnect is only shown
+        // once it holds the reader's place, wherever among them that is.
+        let moves = moves && runtime.kept_place.is_none();
         let away = place
             .item
             .as_ref()
