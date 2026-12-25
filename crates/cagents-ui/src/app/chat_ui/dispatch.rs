@@ -3336,8 +3336,8 @@ impl Cagents {
                             let note = runtime.choice_refused(choice, &error);
                             runtime.note_attempt(note);
                         // The chat ended without these messages, which is no
-                        // failure of it. Scrolling on over the space left for
-                        // them says nothing.
+                        // failure of it. The space left for them says so where
+                        // it can; scrolling on over it says nothing more.
                         } else if reading && chat::failure::history_not_kept(&error) {
                             let said_in_place = runtime.history_kept_back().is_some()
                                 && runtime.failed_history_seek().is_some();
