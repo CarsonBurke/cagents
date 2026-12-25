@@ -660,6 +660,7 @@ pub(super) fn prepare_upgrade_with_carry_policy(
         unfinished.exit_confirmed();
     }
     state.begin_shutdown();
+    state.stay_away();
     state.shutdown_capabilities.clear();
     Ok(counts)
 }
@@ -1547,108 +1548,117 @@ pub(in crate::host) fn restore_orphaned_holders_preserving(
         .unwrap_or_else(|p| p.into_inner())
         .proof()
         .clone();
-    let records = crate::daemon::holder_registry::recovery_candidates(
+    let mut records = crate::daemon::holder_registry::recovery_candidates(
         &directory,
         &proof.boot_id,
         crate::daemon::holder_registry::Kind::Terminal,
     )?;
     let stopped = crate::upgrade::floor::load()?;
-    for record in records {
-        if stopped.blocks_terminal(record.terminal) && !preserved.contains(&record.terminal) {
-            continue;
+    {
+        let state = host.lock().unwrap_or_else(|p| p.into_inner());
+        records.retain(|record| {
+            (!stopped.blocks_terminal(record.terminal) || preserved.contains(&record.terminal))
+                && !state.terminals.contains_key(&record.terminal)
+        });
+    }
+    // A holder answers within its own deadline or is left as it is, and
+    // neither its silence nor its refusal concerns another terminal.
+    side_by_side::each(&records, |record| {
+        if !crate::daemon::termination_requested() {
+            adopt_orphaned_holder(host, &directory, &proof, record);
         }
-        if crate::daemon::termination_requested() {
-            break;
-        }
-        if host
-            .lock()
+    });
+    Ok(())
+}
+
+/// Adopts the terminal of one holder that an earlier daemon left. A failure
+/// is this terminal's alone: it is held when its worker was already installed,
+/// and otherwise its holder keeps it for a later attempt.
+fn adopt_orphaned_holder(
+    host: &SharedHost,
+    directory: &std::path::Path,
+    proof: &crate::model::HostSessionProof,
+    record: &crate::daemon::holder_registry::Record,
+) {
+    let socket = crate::terminal::holder::socket(directory, record.terminal);
+    // What the adopted worker inherits, until it is recorded on it.
+    let mut unrecorded = None;
+    let restored = (|| {
+        let (recovery, screen_lost) = crate::terminal::inspect_holder(&socket, record, proof)?;
+        let mut session = recovery.source.clone();
+        session.continuity = TerminalContinuity::RelaunchAvailable {
+            recipe: session.launch.clone(),
+            last_exit: None,
+        };
+        unrecorded = Some((recovery.clone(), screen_lost));
+        start_terminal_view(
+            host,
+            0,
+            session,
+            recovery.options.clone(),
+            recovery.execution_environment.clone(),
+            false,
+            Some(socket.clone()),
+            Some(recovery),
+        )
+        .map_err(|error| error.message)?;
+        let (recovery, screen_lost) = unrecorded.take().expect("inherited before starting");
+        host.lock()
             .unwrap_or_else(|p| p.into_inner())
-            .terminals
-            .contains_key(&record.terminal)
-        {
-            continue;
-        }
-        let socket = crate::terminal::holder::socket(&directory, record.terminal);
-        // What the adopted worker inherits, until it is recorded on it.
-        let mut unrecorded = None;
-        let restored = (|| {
-            let (recovery, screen_lost) =
-                crate::terminal::inspect_holder(&socket, &record, &proof)?;
-            let mut session = recovery.source.clone();
-            session.continuity = TerminalContinuity::RelaunchAvailable {
-                recipe: session.launch.clone(),
-                last_exit: None,
-            };
-            unrecorded = Some((recovery.clone(), screen_lost));
-            start_terminal_view(
-                host,
-                0,
-                session,
-                recovery.options.clone(),
-                recovery.execution_environment.clone(),
-                false,
-                Some(socket.clone()),
-                Some(recovery),
+            .record_adopted_original(
+                &recovery,
+                screen_lost,
+                recovery.source.resume_hint.as_deref(),
             )
             .map_err(|error| error.message)?;
-            let (recovery, screen_lost) = unrecorded.take().expect("inherited before starting");
-            host.lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .record_adopted_original(
-                    &recovery,
-                    screen_lost,
-                    recovery.source.resume_hint.as_deref(),
-                )
-                .map_err(|error| error.message)?;
-            restore_adopted_authority(host, &recovery.source, &recovery.previous_sources);
-            Ok::<_, String>(())
-        })();
-        if let Err(error) = restored {
-            let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
-            if state.terminals.contains_key(&record.terminal) {
-                // A failed source publication returns before the inheritance
-                // is recorded. Record it on the worker this attempt installed,
-                // live or already completed, so it keeps the lineage and
-                // recovery facts of an original whose later restoration
-                // failed. Recording it also releases client 0.
-                let inherited = unrecorded.take().map(|(recovery, screen_lost)| {
-                    state.record_adopted_original(
-                        &recovery,
-                        screen_lost,
-                        recovery.source.resume_hint.as_deref(),
-                    )
-                });
-                // Adoption may already have committed and activated the
-                // reader before its publication or lineage failed. Hold that
-                // exact owner alone and forbid automatic execution; this
-                // does not claim its already-active prefix is still unparsed.
-                // Nothing about it affects the originals after it. One that
-                // has exited keeps its custody too, and startup would wait
-                // for that without a hold.
-                let mut message = format!(
-                    "Orphan terminal {} retained its original owner after restore failed: {error}",
-                    record.terminal
-                );
-                // Restoration starts the view attached. With nothing left to
-                // record, release client 0 directly. If the worker refuses the
-                // visibility change, detach keeps client 0 attached.
-                let released = inherited.unwrap_or_else(|| state.detach(0, record.terminal));
-                if let Err(detach) = released {
-                    tracing::warn!(terminal = %record.terminal, error = %detach.message, "failed orphan restore could not release its client 0 attachment");
-                    message.push_str(&format!(
-                        "; restoration could not release its attachment: {}",
-                        detach.message
-                    ));
-                }
-                state.hold_original(record.terminal, message);
-                tracing::warn!(terminal = %record.terminal, %error, "orphan adoption retained original ownership; the terminal is held until it is closed");
-                continue;
-            }
-            drop(state);
-            tracing::warn!(terminal = %record.terminal, %error, "could not adopt orphaned terminal; preserved its holder");
+        restore_adopted_authority(host, &recovery.source, &recovery.previous_sources);
+        Ok::<_, String>(())
+    })();
+    let Err(error) = restored else {
+        return;
+    };
+    let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
+    if state.terminals.contains_key(&record.terminal) {
+        // A failed source publication returns before the inheritance
+        // is recorded. Record it on the worker this attempt installed,
+        // live or already completed, so it keeps the lineage and
+        // recovery facts of an original whose later restoration
+        // failed. Recording it also releases client 0.
+        let inherited = unrecorded.take().map(|(recovery, screen_lost)| {
+            state.record_adopted_original(
+                &recovery,
+                screen_lost,
+                recovery.source.resume_hint.as_deref(),
+            )
+        });
+        // Adoption may already have committed and activated the
+        // reader before its publication or lineage failed. Hold that
+        // exact owner alone and forbid automatic execution; this
+        // does not claim its already-active prefix is still unparsed.
+        // Nothing about it affects the other originals. One that
+        // has exited keeps its custody too, and startup would wait
+        // for that without a hold.
+        let mut message = format!(
+            "Orphan terminal {} retained its original owner after restore failed: {error}",
+            record.terminal
+        );
+        // Restoration starts the view attached. With nothing left to
+        // record, release client 0 directly. If the worker refuses the
+        // visibility change, detach keeps client 0 attached.
+        let released = inherited.unwrap_or_else(|| state.detach(0, record.terminal));
+        if let Err(detach) = released {
+            tracing::warn!(terminal = %record.terminal, error = %detach.message, "failed orphan restore could not release its client 0 attachment");
+            message.push_str(&format!(
+                "; restoration could not release its attachment: {}",
+                detach.message
+            ));
         }
+        state.hold_original(record.terminal, message);
+        tracing::warn!(terminal = %record.terminal, %error, "orphan adoption retained original ownership; the terminal is held until it is closed");
+        return;
     }
-    Ok(())
+    drop(state);
+    tracing::warn!(terminal = %record.terminal, %error, "could not adopt orphaned terminal; preserved its holder");
 }
 
 /// Sentinel restore failure for an operator-requested stop; see

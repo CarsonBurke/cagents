@@ -2356,7 +2356,6 @@ fn verified_console_terminal(
 ) -> bool {
     let paired = census.chats.iter().any(|chat| {
         chat.id == known.id
-            && chat.launch.provider == crate::agent::Provider::Claude
             && chat.native_continuity.is_supported_retained_actor()
             && chat
                 .terminal

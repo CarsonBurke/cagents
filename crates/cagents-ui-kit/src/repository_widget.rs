@@ -3713,6 +3713,9 @@ pub struct RepositoryRuntime {
     /// A line, and column on it, asked of a file still loading, as
     /// "path:line" in quick open names one. See [`Self::go_to_line_on_open`].
     pending_line: Option<(PathBuf, usize, Option<usize>)>,
+    /// A conflicted text file opened from Source Control, waiting to land in
+    /// the editor at its first conflict marker once its buffer loads.
+    pending_conflict_open: Option<PathBuf>,
     /// A match to show in the file still loading, and whether the reader goes
     /// to it.
     pending_match: Option<(PathBuf, Box<MatchTarget>, bool)>,

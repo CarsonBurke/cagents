@@ -364,6 +364,7 @@ impl Cagents {
             saw_disk_is_full: self.device_ui.disk_notice.seen,
             slots: self.slots_ui.slots.clone(),
             put_away: self.put_away.cards().collect(),
+            frame: self.window_geometry.frame(),
         };
         // The workspace's camera is not the scope's under it.
         if !self.slots_ui.installed {

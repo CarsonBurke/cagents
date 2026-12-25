@@ -2016,14 +2016,16 @@ approve or decline them.
 
 ## What agents used
 
-`cagents usage` shows what agents used in the last seven days, by project.
-Every chat on this computer counts, open or closed, with its helpers, whether
-it ran in a chat, in a terminal or outside cagents.
+`cagents usage` shows what agents used in the last seven days, by project, along
+with the top chats. Every chat on this computer counts, open or closed, with its
+helpers, whether it ran in a chat, in a terminal or outside cagents.
 
 - `--by model` breaks the total down by model instead of project.
 - `--days N` counts N days, today among them.
 - `--account ACCOUNT` counts one account, and `--cagents-only` counts only
   cagents chats, not terminals or what ran outside cagents.
+- `--limit N` shows at most N groups and top chats, or `0` for all of them
+  (text shows up to 20 groups and 5 top chats by default).
 - `--json` gives scripts the same figures, with the use of every day and each
   account.
 
@@ -2449,7 +2451,9 @@ after its writers have stopped. Keep their paths relative to that home.
 
 To back up cagents' own list of chats, use SQLite's `.backup` command on the
 primary `sessions.sqlite3`, the `workspace-model.sqlite3` beside it, and each
-named-window `sessions.sqlite3` you use. Keep `daemon-upgrade/` with the backup
+named-window `sessions.sqlite3` you use. If a window is open, include the
+`carried.sqlite3` beside its database: it can hold text you typed a moment ago.
+Keep `daemon-upgrade/` with the backup
 too: it can hold parts of a stopped chat that exist nowhere else. Don't copy it during
 an update. Account homes also hold credentials: copy only the
 history files you intend to keep from them, and store the backup privately.

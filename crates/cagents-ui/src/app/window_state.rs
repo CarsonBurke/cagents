@@ -16,7 +16,7 @@ use crate::settings::{self, AppSettings};
 use crate::sidebar::{self, ActiveWorktreeKey};
 
 use super::{
-    DIALOG_TRANSITION_DURATION, SaveHealthState, SettingsCategory, context_sections,
+    DIALOG_TRANSITION_DURATION, SaveHealthState, SettingsCategory, WindowFrame, context_sections,
     pane_inspector, pull_request_ui, slots,
 };
 
@@ -121,6 +121,14 @@ pub struct Startup {
     pub(super) bootstrap: Bootstrap,
     pub(super) window_view: Option<WindowView>,
     pub(super) pull_request_memory: pull_request_ui::PullRequestMemory,
+    pub(super) carried: super::carried_state::State,
+}
+
+impl Startup {
+    /// `settings` for this window, which opens as it was last.
+    pub fn placed(&self, settings: iced::window::Settings) -> iced::window::Settings {
+        WindowFrame::of(self.window_view.as_ref()).placed(settings)
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -245,6 +253,9 @@ pub(super) struct WindowView {
     /// from a window saved when closing a tab always closed the chat.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) put_away: Vec<CardId>,
+    /// Absent from a window saved before it kept its size and place.
+    #[serde(default, deserialize_with = "sidebar::known_or_default")]
+    pub(super) frame: WindowFrame,
 }
 
 /// Has a window open on Home rather than with the panes it showed last. They
