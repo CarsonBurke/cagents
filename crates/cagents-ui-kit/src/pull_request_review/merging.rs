@@ -57,9 +57,14 @@ impl State {
     }
 
     /// Whether merging is what the page offers first, rather than reviewing:
-    /// nothing stands against it, and no comments wait to be submitted.
+    /// it is the reader's own, which they can't approve, nothing stands
+    /// against it, and no comments wait to be submitted.
     pub(super) fn merging_leads(&self) -> bool {
         self.offers_merging()
+            && self
+                .context
+                .as_ref()
+                .is_some_and(|context| context.viewer_is_author)
             && self.has_discussion_authority()
             && self.pending_count() == 0
             && self
@@ -213,7 +218,9 @@ mod tests {
         assert!(unsaid.offers_merging() && unsaid.held().is_none());
         assert_eq!(unsaid.merge_notes().len(), 1);
         assert!(!held.merging_leads() && !settling.merging_leads() && !unsaid.merging_leads());
-        let ready = reviewing(Some(standing(Vec::new(), None)));
+        let mut ready = reviewing(Some(standing(Vec::new(), None)));
+        assert!(!ready.merging_leads(), "another's is there to be reviewed");
+        ready.context.as_mut().unwrap().viewer_is_author = true;
         assert!(ready.merging_leads());
         assert!(ready.merge_notes().is_empty());
     }
