@@ -1,5 +1,5 @@
 use super::*;
-use crate::process::CancellationToken;
+use crate::{process::CancellationToken, worktree_content::Operation};
 use std::path::Path;
 use std::time::Duration;
 

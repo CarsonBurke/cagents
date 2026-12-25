@@ -775,6 +775,189 @@ fn terminal_handoff_uses_confirmed_claude_permissions_without_changing_identity(
     );
 }
 
+const CODEX_THREAD: &str = "d1714898-6c54-4727-8113-0d5b9db7aeb9";
+
+fn codex_launch(session_id: Option<&str>, arguments: &[&str]) -> Launch {
+    Launch {
+        provider: Provider::Codex,
+        recipe: LaunchRecipe {
+            program: "codex".into(),
+            arguments: arguments.iter().map(|&argument| argument.into()).collect(),
+            working_directory: "/project".into(),
+            environment: [("CODEX_HOME".into(), "/account".into())].into(),
+            unset_environment: Default::default(),
+        },
+        session_id: session_id.map(Into::into),
+        draft_model: None,
+    }
+}
+
+/// Codex sets a resumed thread to the permission options it is given, and
+/// won't resume one on another server with any. With none it keeps the
+/// thread's own, which a chat changes as it changes its mode.
+#[test]
+fn a_codex_terminal_resumes_with_its_threads_own_permissions() {
+    const BYPASS: &str = "--dangerously-bypass-approvals-and-sandbox";
+    let recorded: &[&[&str]] = &[
+        &[],
+        &[BYPASS],
+        &["-a", "never", "-s", "danger-full-access"],
+        &["--ask-for-approval=on-request", "--sandbox=read-only"],
+        &["--add-dir", "../lib"],
+        &["--add-dir=../lib", "-s", "workspace-write"],
+        &["-c", "approval_policy=never"],
+        &["--config=sandbox_mode=\"danger-full-access\""],
+        &["-c", "sandbox_workspace_write.network_access=true"],
+        &["-c", "default_permissions=full"],
+        &["-c", "permissions.full.network.enabled=true"],
+        &["-c", "network.enabled=true"],
+        &["-c", "approvals_reviewer=user"],
+    ];
+    for remote in ["unix://", "unix:///run/cagents-codex-1/control.sock"] {
+        for options in recorded {
+            let launch = codex_launch(
+                Some(CODEX_THREAD),
+                &[
+                    &["--remote", remote, "-c", "model_verbosity=low"],
+                    *options,
+                    &["--model", "gpt-5"],
+                ]
+                .concat(),
+            );
+            // Unchanged, tightened, loosened, a pair, and not reported yet.
+            for mode in [
+                Some("yolo"),
+                Some("readOnly"),
+                Some("workspaceWrite"),
+                Some("never/workspace-write"),
+                None,
+            ] {
+                let recipe = launch.terminal_recipe_with_permission_mode(mode).unwrap();
+                assert_eq!(
+                    recipe.arguments,
+                    [
+                        "resume",
+                        CODEX_THREAD,
+                        "--remote",
+                        remote,
+                        "-c",
+                        "model_verbosity=low",
+                        "--model",
+                        "gpt-5"
+                    ],
+                    "{options:?} {mode:?}"
+                );
+                assert_eq!(recipe.environment, launch.recipe.environment);
+                assert_eq!(recipe.working_directory, launch.recipe.working_directory);
+                assert!(launch.resumes_in_terminal(&recipe), "{options:?}");
+            }
+            // An older daemon returned the chat with the options it recorded.
+            assert!(launch.resumes_in_terminal(&launch.terminal_recipe().unwrap()));
+        }
+    }
+}
+
+/// Only the options it was launched with may tell a Codex terminal from the
+/// chat's resume.
+#[test]
+fn a_codex_chat_refuses_a_terminal_that_differs_in_more_than_permissions() {
+    let launch = codex_launch(
+        Some(CODEX_THREAD),
+        &[
+            "--dangerously-bypass-approvals-and-sandbox",
+            "--model",
+            "gpt-5",
+        ],
+    );
+    let returned = launch
+        .terminal_recipe_with_permission_mode(Some("readOnly"))
+        .unwrap();
+    assert!(launch.resumes_in_terminal(&returned));
+    let changed = |change: &dyn Fn(&mut LaunchRecipe)| {
+        let mut recipe = returned.clone();
+        change(&mut recipe);
+        recipe
+    };
+    for wrong in [
+        changed(&|recipe| recipe.arguments.push("--search".into())),
+        changed(&|recipe| recipe.arguments.insert(0, "--search".into())),
+        changed(&|recipe| {
+            recipe
+                .arguments
+                .extend(["--sandbox".into(), "danger-full-access".into()]);
+        }),
+        changed(&|recipe| *recipe.arguments.last_mut().unwrap() = "anything".into()),
+        changed(&|recipe| recipe.arguments[1] = "88888888-1111-4111-8111-111111111111".into()),
+        changed(&|recipe| recipe.arguments[3] = "another".into()),
+        changed(&|recipe| recipe.working_directory = "/elsewhere".into()),
+        changed(&|recipe| recipe.program = "claude".into()),
+        changed(&|recipe| {
+            recipe
+                .environment
+                .insert("CODEX_HOME".into(), "/another".into());
+        }),
+    ] {
+        assert!(!launch.resumes_in_terminal(&wrong), "{wrong:?}");
+    }
+}
+
+/// Released versions refuse a whole update checkpoint holding a launch they
+/// have no resume for, so this one offers none for Codex's other name for the
+/// switch either.
+#[test]
+fn a_codex_launch_by_the_switchs_other_name_has_no_resume() {
+    let launch = codex_launch(Some(CODEX_THREAD), &["--yolo"]);
+    assert_eq!(launch.terminal_recipe(), None);
+    assert!(launch.terminal_recipe_with_permission_mode(None).is_err());
+}
+
+/// A new thread has no permissions of its own for Codex to restore.
+#[test]
+fn a_new_codex_terminal_starts_in_the_mode_the_chat_showed() {
+    let terminal = |recorded: &[&str], mode| {
+        let mut recipe = codex_launch(None, recorded).recipe;
+        apply_terminal_permission_mode(&mut recipe, Provider::Codex, mode).unwrap();
+        recipe.arguments
+    };
+    let edits = [
+        "--ask-for-approval",
+        "on-request",
+        "--sandbox",
+        "workspace-write",
+    ];
+    assert_eq!(terminal(&[], Some("workspaceWrite")), edits);
+    assert_eq!(terminal(&["--yolo"], Some("workspaceWrite")), edits);
+    assert_eq!(terminal(&edits, Some("workspaceWrite")), edits);
+    assert_eq!(terminal(&edits, None), edits);
+    assert_eq!(terminal(&["--yolo"], None), ["--yolo"]);
+    assert_eq!(terminal(&["--yolo"], Some("yolo")), ["--yolo"]);
+    let elsewhere = ["--add-dir", "../lib", "--sandbox", "read-only"];
+    assert_eq!(
+        terminal(&elsewhere, Some("yolo")),
+        [
+            "--add-dir",
+            "../lib",
+            "--dangerously-bypass-approvals-and-sandbox"
+        ]
+    );
+    // A policy Codex's own option no longer takes.
+    assert_eq!(
+        terminal(&["--yolo"], Some("on-failure/workspace-write")),
+        [
+            "--config",
+            "approval_policy=on-failure",
+            "--sandbox",
+            "workspace-write"
+        ]
+    );
+
+    let mut recipe = codex_launch(None, &["--yolo"]).recipe;
+    let refusal = apply_terminal_permission_mode(&mut recipe, Provider::Codex, Some("sometimes"))
+        .unwrap_err();
+    assert!(refusal.contains("Choose a supported mode in chat"));
+    assert_eq!(recipe.arguments, ["--yolo"]);
+}
+
 #[cfg(any(feature = "host", feature = "ui"))]
 #[test]
 fn a_fresh_claude_chat_uses_its_accounts_configured_default_mode() {

@@ -1012,6 +1012,37 @@ pub(super) fn press_named<'a>(
     Some(messages)
 }
 
+/// A file that isn't opened over another says what that one still needs, for
+/// as long as it does.
+#[test]
+fn a_file_kept_open_says_what_it_waits_for() {
+    use crate::repository_widget::RepositoryRuntime;
+
+    let card = crate::model::CardId::new();
+    let (mut state, _) = state();
+    open_with(
+        &mut state,
+        loaded(vec![entry("a.rs", ChangeKind::Modified)], vec![]),
+    );
+    drop(state.take_effects());
+    let (mut runtime, saved) = RepositoryRuntime::post_persist_failure_fixture(card);
+    let _ = state.apply_action(card, Action::SelectFile(path("a.rs")), &mut runtime);
+    assert_eq!(state.notice.as_deref(), Some(EDITS_SAVING));
+    drop(runtime.update(saved));
+    drop(state.changes_read(&runtime));
+    assert_eq!(state.notice.as_deref(), Some(SAVE_UNCONFIRMED));
+
+    drop(state.changes_read(&RepositoryRuntime::dirty_fixture(card)));
+    assert_eq!(state.notice.as_deref(), Some(UNSAVED_EDITS));
+    let (saved, _) = RepositoryRuntime::open_fixture(card, "notes.txt", "saved\n");
+    drop(state.changes_read(&saved));
+    assert_eq!(state.notice, None);
+
+    state.notice = Some("Comment posted to GitHub.".into());
+    drop(state.changes_read(&saved));
+    assert!(state.notice.is_some(), "it is about something else");
+}
+
 /// Every read that fails says why and offers Try again that repeats
 /// that read, except while GitHub's pacing holds reads, which resume on
 /// their own; a review read again successfully drops the failure.
@@ -3190,6 +3221,48 @@ fn a_review_that_takes_a_while_to_load_is_waited_for() {
     assert!(left.is_cancelled());
 }
 
+/// The next read waits its turn from the end of a slow one.
+#[test]
+fn a_slow_read_is_not_followed_by_another_at_once() {
+    let (mut state, answer) = reading("slow-read-turn.invalid", &["a.rs"]);
+    let asked = Instant::now() - 2 * REVIEW_REFRESH_INTERVAL;
+    state.last_refresh = Some(asked);
+    state.load_started = Some(asked);
+    assert!(state.is_reading());
+    finish_load(&mut state, answer);
+    assert!(!state.is_reading());
+    assert!(!state.review_refresh_due(Instant::now()));
+    assert!(state.review_refresh_due(Instant::now() + REVIEW_REFRESH_INTERVAL));
+}
+
+/// Why a press failed goes once what it asked for is so all the same, and a
+/// read that fails in the background doesn't take its place.
+#[test]
+fn why_a_mark_failed_goes_once_github_has_it() {
+    let (mut state, answer) = reading("kept-mark-answered.invalid", &["a.rs"]);
+    finish_load(&mut state, answer.clone());
+    drop(state.update(Action::ToggleViewed(path("a.rs"))));
+    let refused = ViewedOutcome::NotApplied("GitHub refused.".into());
+    let refused = viewed_answer(&state, vec![(path("a.rs"), true, refused)]);
+    drop(state.update(refused));
+    let failed = state.notice.clone();
+    assert!(failed.is_some());
+    read_when_due(&mut state, answer.clone());
+    drop(
+        state.update(Action::Discussion(discussion_ui::Action::Loaded {
+            generation: state.generation,
+            load: state.load_generation,
+            result: Err("The connection was lost.".into()),
+        })),
+    );
+    assert_eq!(state.notice, failed);
+
+    let mut marked = answer;
+    marked.files.files = vec![remote_file("a.rs", true)];
+    read_when_due(&mut state, marked);
+    assert_eq!(state.notice, None);
+}
+
 /// Reads in the background don't take away why something pressed failed.
 #[test]
 fn why_a_press_failed_stays_until_it_is_dismissed_or_pressed_again() {
@@ -3761,9 +3834,10 @@ fn a_step_past_a_files_changes_goes_to_the_next_file() {
     }
 }
 
-/// A step stays with a comment that has words in it, and says so.
+/// Every key goes on from a comment that has words in it. They stay with their
+/// file, and the page leads back to them.
 #[test]
-fn a_step_past_a_files_changes_leaves_no_comment_behind() {
+fn going_on_from_a_half_written_comment_leads_back_to_it() {
     use cosmic::iced::widget::text_editor;
     use discussion_ui::Action as Discussion;
 
@@ -3804,25 +3878,138 @@ fn a_step_past_a_files_changes_leaves_no_comment_behind() {
     );
     let write = text_editor::Action::Edit(text_editor::Edit::Insert('?'));
     discuss(&mut state, Discussion::Composer(write));
-    let said = step_change(&mut state, &mut runtime, true).expect("it says why it stays");
-    assert!(said.contains("c.rs"), "{said}");
-    assert_eq!(state.selected, Some(path("c.rs")));
-    assert_eq!(state.draft_path(), Some("c.rs"));
+    let leads_back = |state: &State, runtime: &_| {
+        state
+            .left_draft_notice(false, state.draft_room(runtime))
+            .map(element_texts)
+            .is_some_and(|texts| texts[0] == "Your comment on c.rs isn’t sent yet.")
+    };
+    assert!(!leads_back(&state, &runtime), "it is on screen");
+    assert_eq!(step_change(&mut state, &mut runtime, true), None);
+    for key in [
+        None,
+        Some(Action::NextFile),
+        Some(Action::MarkViewedAndAdvance),
+    ] {
+        if let Some(key) = key {
+            let _ = state.apply_action(card, key, &mut runtime);
+        }
+        assert_eq!(state.selected, Some(path("d.rs")));
+        assert_eq!(state.draft_path(), Some("c.rs"));
+        assert!(leads_back(&state, &runtime));
 
-    // At the list's end there is nothing to say.
-    assert_eq!(step_change(&mut state, &mut runtime, false), None);
+        let back = state.review_action(Discussion::ShowComposer);
+        let _ = state.apply_action(card, back, &mut runtime);
+        assert_eq!(state.selected, Some(path("c.rs")));
+        assert_eq!(runtime.selected_path(), Some(Path::new("c.rs")));
+        assert!(!leads_back(&state, &runtime));
+        // The keyboard follows once there is a box to have it.
+        assert!(state.discussion.focus_waits);
+        drop(state.changes_read(&runtime));
+        assert!(state.discussion.focus_waits);
+        read_changes(&mut runtime);
+        drop(state.changes_read(&runtime));
+        assert!(!state.discussion.focus_waits);
+    }
+
+    // The pane can go from the file without the review knowing, as to one of
+    // the worktree or to none, or not be able to show the comment.
+    let back = |state: &State| state.review_action(Discussion::ShowComposer);
+    let leave = crate::repository_widget::RepositoryAction::BackToFiles { card };
+    drop(runtime.update(leave.clone()));
+    assert_eq!(runtime.selected_path(), None);
+    assert_eq!(state.selected, Some(path("c.rs")));
+    assert!(leads_back(&state, &runtime));
+    let action = back(&state);
+    let _ = state.apply_action(card, action, &mut runtime);
+    assert_eq!(runtime.selected_path(), Some(Path::new("c.rs")));
+    assert!(!leads_back(&state, &runtime));
+
+    // So it does in a review shown from the cache.
+    drop(runtime.update(leave.clone()));
+    let context = state.context.take();
+    assert!(leads_back(&state, &runtime));
+    let action = back(&state);
+    let _ = state.apply_action(card, action, &mut runtime);
+    assert_eq!(runtime.selected_path(), Some(Path::new("c.rs")));
+    state.context = context;
+
+    // The answer to "Find its line again" doesn't open the file over what the
+    // person went on to.
+    let answer = |state: &State| {
+        Action::Discussion(Discussion::Reanchored {
+            generation: state.generation,
+            composer_revision: state.discussion.composer_revision(),
+            context: Box::new(state.context.clone().unwrap()),
+            result: Ok(discussion::Anchor {
+                path: "c.rs".into(),
+                side: crate::github::ReviewDiffSide::Right,
+                start_line: 10,
+                line: 10,
+            }),
+            away: false,
+        })
+    };
+    drop(runtime.update(leave));
+    let action = answer(&state);
+    let _ = state.apply_action(card, action, &mut runtime);
+    assert_eq!(runtime.selected_path(), None);
+    assert!(leads_back(&state, &runtime));
+    let action = back(&state);
+    let _ = state.apply_action(card, action, &mut runtime);
+    drop(state.update(Action::SelectFile(path("d.rs"))));
+    let _ = state.apply_repository_effects(card, &mut runtime);
+    let action = answer(&state);
+    let _ = state.apply_action(card, action, &mut runtime);
+    assert_eq!(runtime.selected_path(), Some(Path::new("c.rs")));
+
+    let current = state.range.as_ref().unwrap().basis();
+    let mut earlier = current.clone();
+    if let DiffBasis::PullRequest { head, .. } = &mut earlier {
+        *head = Oid::parse("2".repeat(40)).unwrap();
+    }
+    assert_ne!(earlier, current);
+    for (name, basis) in [("d.rs", current), ("c.rs", earlier)] {
+        drop(runtime.update(
+            crate::repository_widget::RepositoryAction::OpenCommittedFile {
+                card,
+                path: path(name),
+                old_path: None,
+                basis,
+            },
+        ));
+        assert_eq!(leads_back(&state, &runtime), name == "d.rs");
+        let action = back(&state);
+        let _ = state.apply_action(card, action, &mut runtime);
+        assert_eq!(runtime.selected_path(), Some(Path::new("c.rs")));
+        assert!(state.is_current(runtime.selected_diff_basis()), "{name}");
+    }
 
     // Without words there is nothing to lose, or to stand in the way of a
     // comment on the next file.
     let erase = text_editor::Action::Edit(text_editor::Edit::Backspace);
     let action = state.review_action(Discussion::Composer(erase));
     let _ = state.apply_action(card, action, &mut runtime);
-    assert_eq!(step_change(&mut state, &mut runtime, true), None);
+    let _ = state.apply_action(card, Action::NextFile, &mut runtime);
     assert_eq!(state.selected, Some(path("d.rs")));
     assert_eq!(state.draft_path(), None);
-    let action = state.review_action(Discussion::BeginFile("d.rs".into()));
+    let action = state.review_action(Discussion::Begin(discussion::Anchor {
+        path: "d.rs".into(),
+        side: crate::github::ReviewDiffSide::Right,
+        start_line: 10,
+        line: 10,
+    }));
     let _ = state.apply_action(card, action, &mut runtime);
     assert_eq!(state.draft_path(), Some("d.rs"));
+    read_changes(&mut runtime);
+    // Its own change can come first.
+    for _ in 0..2 {
+        if state.selected == Some(path("d.rs")) {
+            step_change(&mut state, &mut runtime, true);
+        }
+    }
+    assert_eq!(state.selected, Some(path("e.rs")));
+    assert_eq!(state.draft_path(), None);
 }
 
 /// Going back can show another file, or this one as it was: neither is what
@@ -3860,6 +4047,10 @@ fn the_shortcut_marks_only_the_file_on_screen() {
     assert!(state.files.iter().all(|file| !file.viewed));
     assert_eq!(state.selected, Some(path("b.rs")));
     assert_eq!(state.notice.as_deref(), Some(NOT_UNDER_REVIEW));
+    drop(runtime.update(crate::repository_widget::RepositoryAction::BackToFiles { card }));
+    let _ = state.apply_action(card, Action::MarkViewedAndAdvance, &mut runtime);
+    assert!(state.files.iter().all(|file| !file.viewed));
+    assert_eq!(state.notice.as_deref(), Some(NO_FILE_OPEN));
 
     let _ = state.apply_action(card, Action::SelectFile(path("b.rs")), &mut runtime);
     assert!(state.notice.is_none(), "it is on screen again");

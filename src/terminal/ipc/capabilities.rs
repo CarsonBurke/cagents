@@ -94,6 +94,7 @@ pub enum Capability {
     WatchFiles,
     SearchFiles,
     ProjectOrigins,
+    SendOnce,
 }
 
 impl Capability {
@@ -179,6 +180,7 @@ impl Capability {
         Self::WatchFiles,
         Self::SearchFiles,
         Self::ProjectOrigins,
+        Self::SendOnce,
     ];
 
     pub(crate) fn name(self) -> &'static str {
@@ -266,6 +268,7 @@ impl Capability {
             Self::WatchFiles => "device.files.watch.v1",
             Self::SearchFiles => "device.files.search.v1",
             Self::ProjectOrigins => "project.origins.v1",
+            Self::SendOnce => "agent.send_once.v1",
         }
     }
 

@@ -6,6 +6,9 @@ use super::*;
 const COMMAND: &str = "goal";
 /// Codex refuses a longer objective.
 const MAX_OBJECTIVE: usize = 4_000;
+/// How long a stop's pause may go unanswered. Codex takes milliseconds.
+const STOP_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+const STOP_UNANSWERED: &str = "Codex hasn't confirmed that the goal is paused, so it may start working again. Press Stop again if it does.";
 const NO_GOAL: &str = "No goal is set. Send /goal followed by what to finish.";
 
 pub(super) fn listed() -> chat::SlashCommand {
@@ -70,6 +73,30 @@ fn goal(value: &Value) -> Option<Goal> {
     })
 }
 
+/// How the latest turn began.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Began {
+    /// Nothing says yet.
+    #[default]
+    Unknown,
+    /// With a message.
+    Prompted,
+    /// By Codex itself, for the goal.
+    Itself,
+}
+
+/// What a stop does with a turn that begins before Codex answers its pause.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum NextTurn {
+    /// Ends it, if Codex began it for the goal.
+    End,
+    /// Leaves it: the stop's interrupt waits for a `turn/start` to name its
+    /// turn, and goes by itself.
+    Held,
+    /// Leaves it: a `/goal` typed since has Codex work on the goal again.
+    Wanted,
+}
+
 /// The thread's goal as Codex's notifications last told it. An answer can
 /// overtake the notifications of the changes before it, so it isn't read here.
 #[derive(Default)]
@@ -81,6 +108,10 @@ pub(super) struct Goals {
     asked: Option<String>,
     /// A `/goal` here sets Codex to work, which it has yet to report.
     starting: bool,
+    latest_turn: Began,
+    /// The turn to end once its first item shows that it is the goal's, as a
+    /// stop asked before it was known.
+    unwanted: Option<String>,
     /// Rows that arrived before the answer to the `/goal` that caused them.
     held: Vec<Event>,
 }
@@ -98,6 +129,33 @@ impl Goals {
         self.current
             .as_ref()
             .is_some_and(|goal| goal.status == status)
+    }
+
+    /// A message was sent that begins a turn.
+    pub(super) fn turn_prompted(&mut self) {
+        self.latest_turn = Began::Prompted;
+    }
+
+    /// A turn began that no message sent from here is known to have begun. One
+    /// from Codex's queue shows as the turn's first item.
+    pub(super) fn turn_began(&mut self) {
+        self.latest_turn = Began::Unknown;
+    }
+
+    /// An item of the latest turn, in the order they came.
+    pub(super) fn turn_item(&mut self, item: &Value) {
+        if self.latest_turn == Began::Unknown {
+            self.latest_turn = if item["type"] == "userMessage" {
+                Began::Prompted
+            } else {
+                Began::Itself
+            };
+        }
+    }
+
+    /// No stop is to end the turn under way any more.
+    pub(super) fn keep_turn(&mut self) {
+        self.unwanted = None;
     }
 
     /// Whether Codex would start another turn for the goal by itself.
@@ -232,6 +290,7 @@ impl Codex {
             }
             _ => Call::Set(arguments.to_owned()),
         };
+        let starts = call.starts();
         let request = Request {
             typed: typed.trim().to_owned(),
             asked: None,
@@ -241,6 +300,14 @@ impl Codex {
             before: self.goals.current.clone(),
         };
         let id = self.goal_call(request, step)?;
+        if starts {
+            self.goals.keep_turn();
+            for pending in self.pending.values_mut() {
+                if let Pending::GoalStop { next_turn, .. } = pending {
+                    *next_turn = NextTurn::Wanted;
+                }
+            }
+        }
         step.prompt_acknowledgement = Some(PromptAcknowledgement::Pending(id));
         Ok(())
     }
@@ -420,6 +487,9 @@ impl Codex {
             .find(|frame| frame["method"] == "turn/interrupt")
             .and_then(|frame| frame["params"]["turnId"].as_str())
             .map(str::to_owned);
+        if between {
+            self.stop_queue();
+        }
         self.idle_retirement.refresh_goal();
         let mut pause = Step::default();
         let paused = self.call(
@@ -428,7 +498,12 @@ impl Codex {
             json!({"threadId":self.thread,"status":"paused","origin":origin}),
             Pending::GoalStop {
                 turn,
-                held: self.held_stop == HeldStop::Waiting,
+                next_turn: if self.held_stop == HeldStop::Waiting {
+                    NextTurn::Held
+                } else {
+                    NextTurn::End
+                },
+                until: Some(std::time::Instant::now() + STOP_WAIT),
             },
         );
         match paused {
@@ -449,23 +524,129 @@ impl Codex {
     pub(super) fn goal_stop_answered(
         &mut self,
         interrupted: Option<&str>,
-        held: bool,
+        next_turn: NextTurn,
         frame: &Value,
         step: &mut Step,
     ) -> Result<(), String> {
         match frame.get("error") {
-            // The goal had begun another turn before cagents heard of it. A
-            // held stop goes to its turn by itself.
-            None if !held && self.turn().is_some() && self.turn() != interrupted => {
-                let interrupt = self.command(Command::Interrupt)?;
-                step.writes.extend(interrupt.writes);
-            }
-            None => {}
+            // The goal can have begun another turn before cagents heard of it.
+            // It is the same stop, so a message queued since still goes after
+            // it.
+            None => self.end_next_turn(interrupted, next_turn, step)?,
             // It ended before the stop reached it, so nothing goes on.
             Some(error) if has_no_goal(error) => {}
+            Some(_) if next_turn == NextTurn::Wanted => {}
             Some(error) => step.events.push(not_paused(reason(error))),
         }
+        self.goal_stop_settled(interrupted, step);
         Ok(())
+    }
+
+    /// Ends a turn the goal began after the one a stop interrupted. One that a
+    /// message or `/compact` began is the reader's, and goes on.
+    fn end_next_turn(
+        &mut self,
+        interrupted: Option<&str>,
+        next_turn: NextTurn,
+        step: &mut Step,
+    ) -> Result<(), String> {
+        let Some(turn) = self.turn().filter(|turn| Some(*turn) != interrupted) else {
+            return Ok(());
+        };
+        let compacts = self
+            .tracked_compaction
+            .as_ref()
+            .is_some_and(|compaction| compaction.turn.as_deref() == Some(turn));
+        if next_turn == NextTurn::End && !compacts {
+            self.goals.unwanted = Some(turn.to_owned());
+        }
+        self.end_unwanted_turn(step)
+    }
+
+    /// Whether the turn under way is one a stop may still end.
+    pub(super) fn unwanted_turn_runs(&self) -> bool {
+        self.goals.unwanted.is_some() && self.goals.unwanted.as_deref() == self.turn()
+    }
+
+    /// Interrupts the turn a stop may still end, once it is known whose it is.
+    pub(super) fn end_unwanted_turn(&mut self, step: &mut Step) -> Result<(), String> {
+        if !self.unwanted_turn_runs() || self.goals.latest_turn == Began::Unknown {
+            return Ok(());
+        }
+        let turn = self.goals.unwanted.take();
+        if self.goals.latest_turn == Began::Itself {
+            let params = json!({"threadId":self.thread,"turnId":turn});
+            self.call(step, "turn/interrupt", params, Pending::Other)?;
+        }
+        Ok(())
+    }
+
+    /// When the first stop still without an answer is given up. One whose own
+    /// turn runs isn't: what is sent waits for that turn anyway.
+    pub(super) fn goal_stop_deadline(&self) -> Option<std::time::Instant> {
+        self.pending
+            .values()
+            .filter_map(|pending| match pending {
+                Pending::GoalStop { turn, until, .. }
+                    if turn.is_none() || turn.as_deref() != self.turn() =>
+                {
+                    *until
+                }
+                _ => None,
+            })
+            .min()
+    }
+
+    /// Gives up a stop whose pause Codex left unanswered, or nothing could be
+    /// sent again.
+    pub(super) fn give_up_goal_stop(&mut self, now: std::time::Instant) -> Option<Step> {
+        let due = self.goal_stop_deadline().filter(|until| *until <= now)?;
+        let (interrupted, next_turn) =
+            self.pending
+                .values_mut()
+                .find_map(|pending| match pending {
+                    Pending::GoalStop {
+                        turn,
+                        next_turn,
+                        until,
+                    } if *until == Some(due) => {
+                        *until = None;
+                        Some((turn.clone(), *next_turn))
+                    }
+                    _ => None,
+                })?;
+        let mut step = Step::default();
+        // A later stop still waits for its own answer.
+        if self.stop_unconfirmed() {
+            return Some(step);
+        }
+        if let Err(error) = self.end_next_turn(interrupted.as_deref(), next_turn, &mut step) {
+            tracing::debug!(%error, "Could not interrupt the goal's next turn");
+        }
+        if next_turn != NextTurn::Wanted {
+            step.events.push(Event::Error {
+                message: STOP_UNANSWERED.into(),
+                fatal: false,
+            });
+        }
+        self.goal_stop_settled(interrupted.as_deref(), &mut step);
+        Some(step)
+    }
+
+    /// Lets what was queued since a stop go, now that nothing it could still
+    /// end is awaited.
+    fn goal_stop_settled(&mut self, interrupted: Option<&str>, step: &mut Step) {
+        if !self.activity.is_busy() {
+            self.read_stopped_queue(step);
+            if interrupted.is_some()
+                && let Some(stopped) = &self.stopped
+                && stopped.written.is_empty()
+            {
+                // The turn ended before the stop reached it, and Codex goes on
+                // to its queue.
+                self.stopped = None;
+            }
+        }
     }
 }
 

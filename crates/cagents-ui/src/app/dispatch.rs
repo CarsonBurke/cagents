@@ -1493,7 +1493,11 @@ impl Cagents {
                     }
                     self.status = Some(notice);
                 }
-                self.refresh_settings_feedback();
+                // Window state is saved with the settings, which is not a
+                // change the person made to report on.
+                if self.settings_ui.feedback.is_some() || self.settings_ui.save_error.is_some() {
+                    self.refresh_settings_feedback();
+                }
                 let trust = self.project_trust_saved(generation, saved);
                 Task::batch([effects, trust])
             }
@@ -1769,6 +1773,16 @@ impl Cagents {
                     return Task::none();
                 }
                 self.dialogs.transient_work_close = None;
+                cosmic::task::message(Message::WindowCloseRequested(window))
+            }
+            Message::DiscardUnsentChangesAndClose(generation) => {
+                if generation != self.dialogs.automation_close_generation {
+                    return Task::none();
+                }
+                let Some(window) = self.dialogs.transient_work_close.take() else {
+                    return Task::none();
+                };
+                self.give_up_unsent_changes();
                 cosmic::task::message(Message::WindowCloseRequested(window))
             }
             Message::ReturnToDeviceBeforeClose => {
@@ -3001,6 +3015,7 @@ impl Cagents {
                 self.settings_ui.search.clear();
                 self.settings_ui.shortcut_conflict_layout = cagents_ui_settings::ConflictLayout::Active;
                 self.settings_ui.category = category;
+                self.settings_ui.dismiss_saved();
                 crate::settings_widgets::reveal_content_start()
             }
             Message::SettingsSearchChanged(query) => {
@@ -3019,7 +3034,9 @@ impl Cagents {
             Message::SettingsChanged { field, value } => self.apply_setting_input(field, value),
             Message::TrustProject { project, trusted } => {
                 self.settings.project_trust.insert(project, trusted);
-                self.save_settings_task(false)
+                let save = self.save_settings_task(false);
+                self.refresh_settings_feedback();
+                save
             }
             Message::SettingsDraftChanged { field, value } => {
                 self.queue_setting_input(field, value)

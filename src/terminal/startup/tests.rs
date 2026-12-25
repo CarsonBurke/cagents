@@ -1228,6 +1228,30 @@ fn scoped_launch_passes_reserved_lease_through_the_scope_launcher() {
     assert!(command.status().unwrap().success());
 }
 
+/// A command that runs out of memory beside the daemon must not end it, and
+/// systemd before 253 refuses the property, which would leave the daemon
+/// without a scope.
+#[test]
+fn scoped_launch_outlives_a_memory_kill_where_systemd_can_do_that() {
+    for (said, version) in [
+        ("systemd 262 (262.2-1-arch)\n+PAM +AUDIT", Some(262)),
+        ("systemd 252 (252.39-1~deb12u1)", Some(252)),
+        ("systemd 253", Some(253)),
+        ("systemd-run: unknown", None),
+        ("", None),
+    ] {
+        assert_eq!(systemd_version(said), version, "{said:?}");
+    }
+    let stated = daemon_launch_command(
+        Path::new("/opt/cagents/bin/cagentsd"),
+        crate::notifications::Application::Cagents,
+        true,
+    )
+    .get_args()
+    .any(|argument| argument == "--property=OOMPolicy=continue");
+    assert_eq!(stated, scopes_take_oom_policy());
+}
+
 /// systemd before 254 refuses `--expand-environment=no`, which would leave
 /// the daemon without a scope, so it is passed only for a path it protects.
 #[test]
