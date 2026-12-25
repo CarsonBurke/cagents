@@ -1345,6 +1345,8 @@ credentials or account changes.
 The `tool-rows` peer can play a second Codex account. A home's
 `fixture-account-email` names the login its account check reports, so a
 second linked home is a different account rather than a login conflict. With
+`fixture-account-key` in a home, its account is an API key, which has no name and
+no plan limits. With
 `fixture-rollouts` in a home, a new thread writes a minimal rollout under
 `sessions/`, as Codex keeps one; a peer asked to resume a thread it doesn't
 know takes it over when its own home has that rollout, as it does once an
