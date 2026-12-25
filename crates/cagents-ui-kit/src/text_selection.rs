@@ -27,6 +27,7 @@ use iced_accessibility::{
 use unicode_segmentation::UnicodeSegmentation;
 
 pub mod document;
+pub mod links;
 
 /// The shaped text a selection is hit-tested and painted against.
 pub type Paragraph = <Renderer as iced::advanced::text::Renderer>::Paragraph;
