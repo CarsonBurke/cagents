@@ -1485,9 +1485,11 @@ use another for a run yet to start, press **Cancel run**, choose Auto, then pres
 stopped continues in the same chat with a short prompt saying what happened; its own
 prompt is never sent twice.
 
-Pausing an automation, or closing its project, ends a run of it that is
-waiting, and the run says so. One that is working goes on, but if something stops it
-before it is done, it ends there instead of waiting. A run you start with
+Pausing an automation, or closing its project, ends a run of it that is waiting,
+also one that was to go on by itself later. It ends at once and says why, and
+resuming the automation doesn't bring it back. A run that is working goes on, but if
+something stops it before it is done, it ends there instead of waiting, even if you
+have resumed the automation by then. A run you start with
 **Run now…** while the automation is paused still goes on after its wait,
 also when you enable the automation meanwhile.
 
