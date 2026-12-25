@@ -5000,6 +5000,74 @@ fn a_graceful_shutdown_terminates_and_reaps_the_server_process() {
     });
 }
 
+/// A deleted worktree must have no program left in it, and the servers of the
+/// other worktrees have nothing to do with that.
+#[test]
+#[cfg(target_os = "linux")]
+fn retired_servers_are_awaited_without_stopping_the_ones_in_use() {
+    block_on(async {
+        let (_removed_guard, removed, removed_file) = workspace();
+        let (_kept_guard, kept, kept_file) = workspace();
+        // It ignores its closed input, so it has to be terminated.
+        let child = spawn_test_child(
+            &["--exact", CHILD_HELPER_TEST, "--test-threads=1"],
+            Helper::Sleeps,
+            false,
+        );
+        let process = PathBuf::from(format!("/proc/{}", child.process_group));
+        let mut manager = rust_manager();
+        // Only the first server is given the child.
+        install_fake_with_child(
+            &mut manager,
+            incremental_capabilities(),
+            |_| Vec::new(),
+            Arc::new(Mutex::new(Some(child))),
+        );
+        let events = manager.events();
+        let (first, second) = (LspDocumentId(1), LspDocumentId(2));
+        manager.open_for_test(first, &removed_file, &removed, rust_language(), 1, "a\n");
+        await_ready(&events, first).await;
+        manager.open_for_test(second, &kept_file, &kept, rust_language(), 1, "a\n");
+        await_ready(&events, second).await;
+
+        manager.remove_worktree(&removed);
+        assert!(process.exists(), "the server is still stopping");
+        tokio::time::timeout(WAIT, manager.retired_servers_stopped())
+            .await
+            .expect("the retired server stops");
+        assert!(!process.exists(), "the wait ends once the process is gone");
+        assert_eq!(manager.status(second), LspStatus::Ready);
+
+        manager.begin_shutdown().await;
+    });
+}
+
+#[test]
+fn waiting_for_retired_servers_ends_at_the_reap_limit() {
+    block_on(async {
+        tokio::time::pause();
+        let (_guard, worktree, file) = workspace();
+        // The session waits for a predecessor that never finishes, so only
+        // the reap limit ends it.
+        let mut manager = rust_manager().after_shutdown(std::future::pending());
+        install_fake(&mut manager, incremental_capabilities(), |_| Vec::new());
+        manager.open_for_test(
+            LspDocumentId(1),
+            &file,
+            &worktree,
+            rust_language(),
+            1,
+            "a\n",
+        );
+        manager.remove_worktree(&worktree);
+        let started = tokio::time::Instant::now();
+        tokio::time::timeout(WAIT, manager.retired_servers_stopped())
+            .await
+            .expect("the wait is bounded");
+        assert!(started.elapsed() >= SESSION_REAP_TIMEOUT);
+    });
+}
+
 /// Installs a fake server that keeps one handle per discovered root, so a
 /// test can address each session separately.
 fn install_fake_registry(
