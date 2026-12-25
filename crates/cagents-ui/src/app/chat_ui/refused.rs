@@ -185,7 +185,14 @@ impl Runtime {
             commands::Choice::PermissionMode(_) => "the permissions",
             commands::Choice::Model { .. } => "the model",
         };
-        let error = error.trim_end();
+        let plain = chat::failure::internal_failure(self.session.launch.provider, error);
+        if plain.is_some() {
+            // This note has no Details to keep the report under.
+            tracing::warn!(%error, "a chosen setting was refused");
+        }
+        let error = plain
+            .as_ref()
+            .map_or(error.trim_end(), |(summary, _)| summary.as_str());
         let stop = if error.ends_with(['.', '!', '?']) {
             ""
         } else {
@@ -533,6 +540,14 @@ mod tests {
         let runtime = chat_runtime(&app, card);
         assert!(runtime.error.is_none());
         assert!(note(&app, card).contains("permissions"));
+
+        // cagents' own reason is said in plain words.
+        drop(app.chat_send(target, mode(), false));
+        settle(&mut app, card, Err("Chat command queue is full".into()));
+        assert_eq!(
+            note(&app, card),
+            "Couldn't change the permissions: Codex is still busy with earlier requests, so this wasn't done."
+        );
 
         drop(app.chat_send(target, mode(), false));
         settle(

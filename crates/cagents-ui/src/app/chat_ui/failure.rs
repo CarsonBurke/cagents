@@ -780,6 +780,9 @@ impl State {
                 )
             } else if known_only {
                 return None;
+            } else if let Some((summary, action)) = chat::failure::internal_failure(provider, text)
+            {
+                (diagnostic_key(text), summary, action, None, None, false)
             } else {
                 // Nothing is known about what to do next, so the notice says
                 // only what happened; its details hold the rest. An adapter's

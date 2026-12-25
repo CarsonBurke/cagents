@@ -947,6 +947,76 @@ pub fn connection_cause(provider: Provider, message: &str) -> Cow<'_, str> {
     said
 }
 
+/// What happened and what to do next, where `message` is cagents' own report
+/// of its workings rather than anything a provider said. Such a report is
+/// written for whoever fixes cagents, and stays under Details.
+pub fn internal_failure(provider: Provider, message: &str) -> Option<(String, &'static str)> {
+    /// Words only cagents' own reports use. Each is a phrase, as a provider
+    /// can say "native", "daemon" or "protocol" of something of its own.
+    const OURS: &[&str] = &[
+        "another writer",
+        "command acknowledgement",
+        "command capacity",
+        "daemon identity",
+        "daemon proof",
+        "exact chat",
+        "exact closed chat",
+        "exact conversation",
+        "exact native",
+        "exact reattachment",
+        "exact replacement",
+        "exact reservation",
+        "exact session",
+        "exact source",
+        "native chat protocol",
+        "native chat teardown",
+        "native chat worker",
+        "native holder",
+        "native ownership",
+        "native restart",
+        "native startup",
+        "native writer",
+        "ownership acknowledgement",
+        "protocol stream",
+        "provider actor",
+        "provider stdin",
+        "provider stdout",
+        "request capacity",
+        "terminal handoff",
+    ];
+    // An envelope marks the provider's own words.
+    if reported_text(message) != message
+        || message.trim_start().starts_with(['{', '['])
+        || message.trim_start().starts_with("API Error:")
+    {
+        return None;
+    }
+    let (_, name) = provider_marker(provider);
+    let said = headline(message);
+    if [COMMAND_UNACKNOWLEDGED, REQUEST_UNACKNOWLEDGED]
+        .iter()
+        .any(|lost| said.ends_with(lost))
+    {
+        return Some((
+            format!("{name} hasn't confirmed this."),
+            "It may still go through, so check the chat before trying again.",
+        ));
+    }
+    let said = said.to_ascii_lowercase();
+    if said == "chat command queue is full" {
+        return Some((
+            format!("{name} is still busy with earlier requests, so this wasn't done."),
+            "Try again in a moment.",
+        ));
+    }
+    if said.contains("already owns work") {
+        return Some(("This chat is already running.".into(), ""));
+    }
+    OURS.iter()
+        .any(|phrase| said.contains(phrase))
+        .then(|| ("Something went wrong with this chat.".into(), ""))
+}
+
 /// The first sentence of a provider's prose, without a parenthesis that
 /// only holds a link: the details keep the whole of it.
 fn first_sentence(prose: &str) -> String {
@@ -1766,6 +1836,53 @@ mod tests {
             ),
         ] {
             assert_eq!(connection_cause(provider, message), cause);
+        }
+    }
+
+    #[test]
+    fn only_reports_of_our_own_workings_are_put_in_plain_words() {
+        let said = |message: &str| internal_failure(Provider::Claude, message);
+        for lost in [COMMAND_UNACKNOWLEDGED, REQUEST_UNACKNOWLEDGED] {
+            assert_eq!(
+                said(lost),
+                Some((
+                    "Claude hasn't confirmed this.".into(),
+                    "It may still go through, so check the chat before trying again."
+                ))
+            );
+        }
+        for (message, summary) in [
+            (
+                "Chat command queue is full",
+                "Claude is still busy with earlier requests, so this wasn't done.",
+            ),
+            (
+                "Chat already owns work; attach instead of starting another writer",
+                "This chat is already running.",
+            ),
+            (
+                "Native ownership update was not acknowledged",
+                "Something went wrong with this chat.",
+            ),
+            (
+                "Provider stdin stalled for 30 seconds",
+                "Something went wrong with this chat.",
+            ),
+        ] {
+            assert_eq!(said(message).unwrap().0, summary, "{message}");
+        }
+        // What a provider says, and a sentence that only quotes ours further
+        // down, stay as they are.
+        for message in [
+            "",
+            "Codex RPC error: the thread is closed",
+            "Claude Code native binary not installed",
+            "Provider returned error: model is overloaded",
+            "Unsupported protocol version 7",
+            "API Error: 400 {\"error\":{\"message\":\"exact conversation id required\"}}",
+            "The first message arrived.\n\nChat command queue is full",
+        ] {
+            assert_eq!(said(message), None, "{message}");
         }
     }
 
