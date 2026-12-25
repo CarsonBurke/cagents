@@ -1103,10 +1103,17 @@ impl Cagents {
                     }
                     Err(failure) => {
                         // The failed start then closes the replacement by its
-                        // chat ID, as for any account recovery that failed.
-                        drop(ready.fail(format!(
-                            "The account change was not saved: {failure}. The chat stays on its original account."
-                        )));
+                        // chat ID, as for any account recovery that failed. A
+                        // chat that ran before goes on where it runs.
+                        let message = match self.moved_chat_account(target, &ready) {
+                            Some(account) => format!(
+                                "This chat runs on {account} now, but its pane couldn't be saved there: {failure}. Try again to show it."
+                            ),
+                            None => format!(
+                                "The account change was not saved: {failure}. The chat stays on its original account."
+                            ),
+                        };
+                        drop(ready.fail(message));
                     }
                 }
                 return self.dispatch(Message::ChatUi(Action::Ready(target, ready)));

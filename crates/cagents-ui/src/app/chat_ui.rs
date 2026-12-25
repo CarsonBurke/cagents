@@ -436,6 +436,11 @@ impl Ready {
         *reply = Some(Err(chat::StartFailure::retry(message)));
         started
     }
+
+    /// What the start attached, left for its answer.
+    fn attached(&self) -> Option<Arc<ClientHandle>> {
+        self.0.lock().ok()?.as_ref()?.as_ref().ok().cloned()
+    }
 }
 
 /// Waits for the session writer's answer to a card rebind.
