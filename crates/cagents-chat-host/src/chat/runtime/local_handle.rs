@@ -1059,7 +1059,12 @@ impl LocalHandle {
             recv(reply) -> outcome => Ok(CourierAnswer::answered(
                 outcome.unwrap_or_else(|_| Err(unacknowledged_command())),
             )),
-            recv(deferred) -> _ => Ok(CourierAnswer::pending(reply, true)),
+            recv(deferred) -> signal => match signal {
+                Ok(()) => Ok(CourierAnswer::pending(reply, true)),
+                Err(_) => Ok(CourierAnswer::answered(
+                    reply.try_recv().unwrap_or_else(|_| Err(unacknowledged_command())),
+                )),
+            },
             // A prompt the actor has yet to reach still gets its answer.
             default(wait) => Ok(CourierAnswer::pending(reply, false)),
         }
