@@ -267,9 +267,10 @@ impl Cagents {
                 self.carried.terminals.observed.remove(&card);
                 continue;
             }
-            let Some(CardRuntime::Terminal(handle)) = self.cards.get(&card).cloned() else {
+            let Some(CardRuntime::Terminal(handle)) = self.cards.get(&card) else {
                 continue;
             };
+            let handle = handle.clone();
             if handle.terminal_id() != terminal {
                 continue;
             }
@@ -377,9 +378,10 @@ impl Cagents {
                 self.carried.terminals.observed.remove(&card);
                 continue;
             };
-            let Some(CardRuntime::Terminal(handle)) = self.cards.get(&card).cloned() else {
+            let Some(CardRuntime::Terminal(handle)) = self.cards.get(&card) else {
                 continue;
             };
+            let handle = handle.clone();
             if handle.terminal_id() != terminal {
                 self.carried.terminals.settling.remove(&card);
                 self.carried.terminals.observed.remove(&card);
