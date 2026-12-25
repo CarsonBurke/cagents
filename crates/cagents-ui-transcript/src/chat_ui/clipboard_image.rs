@@ -8,6 +8,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use super::image_decode::Unattachable;
 use cosmic::iced::clipboard::mime::AllowedMimeTypes;
 
 /// An image offered by the system clipboard. The MIME type decides the file
@@ -124,10 +125,9 @@ fn save_checked(
     transfer: &crate::device_service::file_upload::Cancellation,
 ) -> Result<crate::chat::Attachment, StagingError> {
     active().map_err(StagingError::Refused)?;
-    if image.oversized() {
+    let Some(extension) = checked_extension(&image).map_err(StagingError::Refused)? else {
         return attach_kept(&image, provider, progress, &active, transfer);
-    }
-    let extension = checked_extension(&image).map_err(StagingError::Refused)?;
+    };
     active().map_err(StagingError::Refused)?;
     publish(
         &image.bytes,
@@ -185,15 +185,23 @@ fn offered_format(mime: &str) -> Option<image::ImageFormat> {
 }
 
 /// The file extension for a clipboard image whose bytes decode as the type
-/// the clipboard offered them as.
-fn checked_extension(image: &Image) -> Result<&'static str, String> {
+/// the clipboard offered them as, or none for one too large for the image
+/// store, in bytes or in pixels.
+fn checked_extension(image: &Image) -> Result<Option<&'static str>, String> {
+    if image.oversized() {
+        return Ok(None);
+    }
     let expected =
         offered_format(&image.mime).ok_or_else(|| "Unsupported clipboard image type".to_owned())?;
-    let actual = super::image_decode::validate_attachment(&image.bytes)?;
+    let (actual, fits) = match super::image_decode::validate_attachment(&image.bytes) {
+        Ok(actual) => (actual, true),
+        Err(Unattachable::TooLarge(actual)) => (actual, false),
+        Err(refused) => return Err(refused.to_string()),
+    };
     if actual != expected {
         return Err("Clipboard image data does not match its image type.".into());
     }
-    extension(actual)
+    Ok(fits.then_some(extension(actual)?))
 }
 
 /// Keeps a clipboard image as a private file of its own in the paste cache,
@@ -222,11 +230,7 @@ pub fn stage_for_terminal(
 ) -> Result<PathBuf, String> {
     cancellation.check()?;
     // An image too large to check is named for the type its bytes start as.
-    let extension = if image.oversized() {
-        sniffed_extension(image)
-    } else {
-        checked_extension(image)?
-    };
+    let extension = checked_extension(image)?.unwrap_or_else(|| sniffed_extension(image));
     let path = keep(image, extension)?;
     if !crate::device::is_remote() {
         return Ok(path);
@@ -377,8 +381,8 @@ pub fn stage_file_active(
     ticket.check().map_err(StagingError::Refused)?;
     let actual = match super::image_decode::validate_attachment(&bytes) {
         Ok(actual) => actual,
-        Err(busy) if busy == super::image_decode::IMAGE_MEMORY_BUSY => {
-            return Err(StagingError::Refused(busy));
+        Err(busy @ Unattachable::Busy) => {
+            return Err(StagingError::Refused(busy.to_string()));
         }
         // It grew past the bound since its size was read, or it is no
         // image the store keeps; the agent can still open it.
@@ -693,6 +697,40 @@ mod tests {
         let path = save(image).unwrap().path;
         assert_eq!(path.extension().and_then(|e| e.to_str()), Some("webp"));
         std::fs::remove_file(path).unwrap();
+    }
+
+    /// A picture with more pixels than the app decodes is a small file as
+    /// often as not. It attaches by its path too, for a chat as for a
+    /// terminal, while one that isn't what it was offered as is refused.
+    #[test]
+    fn a_clipboard_image_past_the_pixel_bounds_attaches_by_its_path() {
+        for (format, mime, extension) in [
+            (image::ImageFormat::Png, "image/png", "png"),
+            (image::ImageFormat::Jpeg, "image/jpeg", "jpg"),
+        ] {
+            let mut bytes = Vec::new();
+            image::write_buffer_with_format(
+                &mut std::io::Cursor::new(&mut bytes),
+                &[90; 32_769],
+                32_769,
+                1,
+                image::ExtendedColorType::L8,
+                format,
+            )
+            .unwrap();
+            let wide = Image::try_from((bytes.clone(), mime.into())).unwrap();
+            let attachment = save(wide.clone()).unwrap();
+            assert!(attachment.reference.is_none());
+            let terminal = stage_for_terminal(&wide, &mut |_, _| {}, &Default::default()).unwrap();
+            for path in [attachment.path, terminal] {
+                assert!(is_pasted(&path), "{}", path.display());
+                assert_eq!(path.extension().and_then(|e| e.to_str()), Some(extension));
+                assert!(std::fs::read(&path).unwrap() == bytes);
+                std::fs::remove_file(path).unwrap();
+            }
+            let mislabeled = Image::try_from((bytes, "image/webp".into())).unwrap();
+            assert!(save(mislabeled).is_err());
+        }
     }
 
     /// A paste cancelled while its large image was being kept leaves no
