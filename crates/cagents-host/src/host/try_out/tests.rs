@@ -355,6 +355,8 @@ fn a_store_that_is_a_link_is_no_reason() {
 fn a_store_that_only_the_installed_version_opens_is_a_reason() {
     for (name, holds) in [
         (candidates::FILE_NAME, "candidates"),
+        ("usage.sqlite3", "the count of what agents used"),
+        ("carried.sqlite3", "what a window was showing"),
         (model::FILE_NAME, "your projects and agents"),
     ] {
         let (_root, data, copies) = tried();
@@ -767,6 +769,14 @@ fn what_stands_in_the_way_of_a_write_is_a_reason() {
             candidates::FILE_NAME,
             "CREATE UNIQUE INDEX theirs ON candidates(project)".into(),
         ),
+        (
+            "usage.sqlite3",
+            "CREATE UNIQUE INDEX theirs ON conversations(provider)".into(),
+        ),
+        (
+            "windows/second/carried.sqlite3",
+            "CREATE UNIQUE INDEX theirs ON carried(facet)".into(),
+        ),
     ] {
         let copy = copy_in(&copies, name);
         change(&copy, &addition);
@@ -805,6 +815,94 @@ fn what_stands_in_the_way_of_a_write_is_a_reason() {
         refused.reason
     );
     assert!(!refused.passing);
+}
+
+/// An installation's accounts as this version saves them, and what is tried on
+/// a copy.
+fn accounts_saved() -> (tempfile::TempDir, PathBuf, PathBuf) {
+    let (root, data, copies) = saved();
+    let config = data.with_file_name("config");
+    crate::account::registry::Store::at(&config)
+        .try_out()
+        .unwrap();
+    try_out_in(&data, &copies).unwrap();
+    (root, config.join("accounts.toml"), copies)
+}
+
+/// Has a later version have saved `accounts` under a number of its own.
+fn renumber(accounts: &Path) {
+    let saved = fs::read_to_string(accounts).unwrap();
+    let theirs = saved.replacen("version = 5", "version = 9999", 1);
+    assert_ne!(saved, theirs);
+    fs::write(accounts, theirs).unwrap();
+}
+
+#[test]
+fn accounts_both_versions_can_use_are_no_reason() {
+    let (_root, original, copies) = accounts_saved();
+    let config = original.parent().unwrap();
+    let mut saved = fs::read_to_string(&original).unwrap();
+    saved.push_str("theirs = \"kept\"\n");
+    fs::write(&original, &saved).unwrap();
+
+    accounts::try_out(config, &copies).unwrap();
+    let copy = copies.join("config/accounts.toml");
+    assert!(fs::read_to_string(&copy).unwrap().contains("theirs"));
+    accounts::try_back(config, &copies).unwrap();
+    assert!(fs::read_to_string(&copy).unwrap().contains("theirs"));
+    assert_eq!(fs::read_to_string(&original).unwrap(), saved);
+
+    // Nor are none.
+    let (_root, data, copies) = tried();
+    let config = data.with_file_name("config");
+    accounts::try_out(&config, &copies).unwrap();
+    accounts::try_back(&config, &copies).unwrap();
+    assert!(!config.exists());
+}
+
+#[test]
+fn accounts_only_the_installed_version_can_use_are_a_reason() {
+    let (_root, original, copies) = accounts_saved();
+    let config = original.parent().unwrap();
+    let copy = copies.join("config/accounts.toml");
+    let own = crate::version();
+    mark(&copies, |_| {});
+    let refused = || accounts::try_back(config, &copies).unwrap_err();
+
+    accounts::try_out(config, &copies).unwrap();
+    renumber(&copy);
+    let later = refused();
+    assert_eq!(
+        later.reason,
+        format!("cagents {own} can't go on with your accounts: a later version saved them")
+    );
+    assert!(!later.passing);
+
+    fs::write(&copy, format!("{SECRET} = [")).unwrap();
+    let broken = refused();
+    assert_eq!(
+        broken.reason,
+        format!("cagents {own} can't go on with your accounts: it can't read them")
+    );
+    assert!(!broken.passing);
+
+    fs::remove_file(&copy).unwrap();
+    let unread = refused();
+    assert_eq!(
+        unread.reason,
+        format!("cagents {NEWER} can't open your accounts, which cagents {own} can.")
+    );
+    assert!(!unread.passing);
+}
+
+#[test]
+fn accounts_no_version_can_use_are_no_reason() {
+    let (_root, original, copies) = accounts_saved();
+    let config = original.parent().unwrap();
+    renumber(&original);
+    accounts::try_out(config, &copies).unwrap();
+    assert!(!copies.join("config/accounts.toml").exists());
+    accounts::try_back(config, &copies).unwrap();
 }
 
 #[test]

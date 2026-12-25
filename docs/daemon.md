@@ -690,13 +690,14 @@ Whether another version can use what is saved here, and whether the one that
 runs could go on after it, is found out on copies before an update is offered:
 
 1. The new version's `cagentsd --try-out DIR` copies the databases, opens the
-   copies as a start would, and reads what a start and the windows read. The
-   daemon that runs goes on; its databases are only read.
+   copies as a start would, and reads what a start and the windows read. It also
+   saves a copy of the accounts. The daemon that runs goes on; its files are only
+   read.
 2. The installed version's `cagentsd --try-out DIR --back` then opens what the
    new one left there, reads it, and tries its own changes on further copies of
    it.
 
-Four databases in the data directory aren't tried: `usage.sqlite3`,
+Three databases in the data directory aren't tried:
 `pull-request-memory.sqlite3`, `update-resume.sqlite3`, and the
 `permission-review.sqlite3` that versions before 0.2.13 left.
 
@@ -706,6 +707,7 @@ the room the databases take, and apart from the data directory. It holds:
 | Path | What |
 |------|------|
 | `DIR/data` | The copies, laid out as in the data directory |
+| `DIR/config` | `accounts.toml` as the version that tried it last saves it. It is missing if the new version can't read the accounts |
 | `DIR/run` | Reserved for the runtime directory of a start on the copies |
 | `DIR/try-out.json` | Empty until the new version has tried the copies to the end; then its version, the databases it copied (`stores`), those of them it can't open (`unopened`), and the rows its lists leave out because it can't read them, by table and id (`left_out`) |
 
