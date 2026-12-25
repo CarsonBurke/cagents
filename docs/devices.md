@@ -257,7 +257,10 @@ When the connection is
 lost, as when this computer sleeps or changes network, a banner says so, and
 open terminals and chats reconnect by themselves once the device answers. Chats
 and terminals rejoin only what still runs there; otherwise a chat keeps
-**Reconnect** and a terminal **Retry**. Startup failures identify the selected device and include
+**Reconnect** and a terminal **Retry**. When this computer wakes, a window asks
+the device at once whether their connection still works, and tries another
+after three seconds without an answer. One that does answer is kept, with
+everything under way on it. Startup failures identify the selected device and include
 SSH diagnostics. When SSH itself cannot reach the device (no answer within its
 15-second connect timeout, a name that does not resolve, a refused login), the
 window or command says so after that one attempt, with SSH's reason. A device
@@ -282,6 +285,11 @@ connection banner; a switch or new window that failed shows it in the window you
 started from, one device at a time. When this computer cannot update the
 device, such as one whose cagents was not installed with `install.sh`, the
 banner says why instead of offering to.
+
+A device that hears nothing from a window for two and a half minutes, as when
+the window's computer went to sleep, ends that window's connections itself. The
+person then no longer counts as reading there, and other windows can size its
+terminals.
 
 ## Links to a device's localhost
 
