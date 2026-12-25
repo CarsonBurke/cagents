@@ -2856,7 +2856,11 @@ impl Runtime {
                                 || snapshot.history_loading
                                 || self.paging() == Some(Page::Latest)
                                 || self.deferred_page == Some(HistoryNavigation::Latest)))
-                        || {
+                        || if edge != scroll::Edge::Start
+                            && self.scroll_memory.unread(self.selected_subagent.as_deref())
+                        {
+                            self.opening_pending(selected, content_width)
+                        } else {
                             let items = selected
                                 .map_or(snapshot.items.as_slice(), |agent| agent.items.as_slice());
                             match edge {

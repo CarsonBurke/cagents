@@ -197,7 +197,7 @@ impl Memory {
     /// Where the reader is in each transcript that may not open there.
     pub(in crate::app::chat_ui) fn spots(&self) -> Vec<Spot> {
         let mut agents: Vec<_> = (self.0.borrow().contexts.iter())
-            .filter(|context| context.read)
+            .filter(|context| context.read || context.edge.is_some())
             .filter_map(|context| Some((context.used, context.subagent.clone()?)))
             .collect();
         agents.sort_unstable_by_key(|(used, _)| std::cmp::Reverse(*used));
@@ -221,9 +221,10 @@ impl Memory {
         anchor.revision = anchor.revision.wrapping_add(1);
         let index = anchor.context_index(reading.subagent());
         // One on screen says itself where it is, unless it was still empty.
-        // What it says from now on is no longer about this place.
+        // What it says from now on is no longer about this place, and neither
+        // is the conversation's own once a subagent's takes the pane.
         let empty = !anchor.contexts[index].read;
-        if empty {
+        if empty || !shown && reading.subagent.is_none() {
             anchor.active.take_if(|active| *active == index);
         }
         if anchor.active != Some(index) {
@@ -238,7 +239,9 @@ impl Memory {
                 follow_end: reading.at_end,
                 edge: reading.at_end.then_some(Edge::End),
                 used: anchor.clock,
-                read: true,
+                // What fills the pane at the end is prepared before it shows,
+                // as in any chat that opens.
+                read: !reading.at_end,
                 ..Context::default()
             };
         }
@@ -452,6 +455,7 @@ mod tests {
                 Shown::new(&memory, &[]).draw();
             }
             memory.take_up(read(&spots).remove(0), true);
+            assert!(memory.unread(None), "what fills the pane is waited for");
             assert_eq!(answered(&memory).top(), 2200.0);
         }
     }
@@ -468,7 +472,7 @@ mod tests {
 
     /// As it is behind the transcript of a subagent.
     #[test]
-    fn a_place_out_of_sight_is_kept_in_a_chat_that_was_shown_empty() {
+    fn a_place_out_of_sight_is_kept_in_a_chat_that_was_shown_without_it() {
         const ROWS: &[(&str, f32)] = &[("a", 1000.0), ("b", 2000.0)];
         let (memory, _) = watched();
         let mut shown = Shown::new(&memory, ROWS);
@@ -476,10 +480,13 @@ mod tests {
         shown.draw();
         let spot = read(&memory.spots()).remove(0);
 
-        let memory = Memory::default();
-        Shown::new(&memory, &[]).draw();
-        memory.take_up(spot, false);
-        assert_eq!(Shown::new(&memory, ROWS).top(), 1100.0);
+        let others: [&[(&str, f32)]; 2] = [&[], &[("c", 3000.0)]];
+        for before in others {
+            let memory = Memory::default();
+            Shown::new(&memory, before).draw();
+            memory.take_up(spot.clone(), false);
+            assert_eq!(Shown::new(&memory, ROWS).top(), 1100.0, "{before:?}");
+        }
     }
 
     #[test]
