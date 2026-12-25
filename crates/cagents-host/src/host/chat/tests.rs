@@ -7056,8 +7056,9 @@ for line in sys.stdin:
     };
 
     // 1. Exact terminal origin (such as `end_codex` or a returned terminal)
-    // keeps the terminal's verified key over both the window's execution
-    // environment and any window-seeded `OPENAI_BASE_URL` in the recipe.
+    // keeps the terminal's verified key over the window's execution
+    // environment, window-seeded `OPENAI_BASE_URL`, and window-seeded
+    // `unset_environment` (such as a Linked account's credential removals).
     let exact_id = "12345678-1234-4234-8234-123456789abc";
     let exact_origin = crate::host::state::TerminalConversationOrigin::Exact(
         crate::terminal_ipc::ChatExecutionEnvironment(BTreeMap::from([
@@ -7076,6 +7077,9 @@ for line in sys.stdin:
     exact_recipe
         .environment
         .insert("OPENAI_BASE_URL".into(), "https://window.example".into());
+    exact_recipe
+        .unset_environment
+        .insert("OPENAI_API_KEY".into());
     let exact_session = Session {
         id: TerminalId::new(),
         launch: chat::Launch {
@@ -7116,11 +7120,13 @@ for line in sys.stdin:
     exact_handle.close().unwrap();
 
     // 2. Daemon-spawned terminal origin (retired terminal reopened from Resume
-    // chat) ignores the window's `OPENAI_API_KEY` and window-seeded
-    // `OPENAI_BASE_URL`.
+    // chat) ignores the window's `OPENAI_API_KEY`, window-seeded
+    // `OPENAI_BASE_URL`, and window-seeded `unset_environment`.
     let daemon_id = "22345678-1234-4234-8234-123456789abc";
+    let mut daemon_terminal_env = base_recipe.environment.clone();
+    daemon_terminal_env.insert("OPENAI_BASE_URL".into(), "https://terminal.example".into());
     let daemon_origin = crate::host::state::TerminalConversationOrigin::Daemon {
-        environment: base_recipe.environment.clone(),
+        environment: daemon_terminal_env,
         unset_environment: Default::default(),
     };
     assert!(!format!("{daemon_origin:?}").contains(&home_text));
@@ -7134,6 +7140,9 @@ for line in sys.stdin:
     daemon_resume_recipe
         .environment
         .insert("OPENAI_BASE_URL".into(), "https://window.example".into());
+    daemon_resume_recipe
+        .unset_environment
+        .insert("OPENAI_BASE_URL".into());
     let daemon_session = Session {
         id: TerminalId::new(),
         launch: chat::Launch {
@@ -7166,10 +7175,64 @@ for line in sys.stdin:
         daemon_started.get("OPENAI_API_KEY").map(String::as_str),
         Some("window-override-key")
     );
-    assert!(!daemon_started.contains_key("OPENAI_BASE_URL"));
+    assert_eq!(
+        daemon_started.get("OPENAI_BASE_URL").map(String::as_str),
+        Some("https://terminal.example")
+    );
     daemon_handle.close().unwrap();
 
-    // 3. Ordinary brand-new standalone chat still inherits the window's key.
+    // 3. Explicit account recovery (even with `state.account_moves` empty, as
+    // when `automatic` is `None`) bypasses any stale terminal origin.
+    let recovery_session = Session {
+        id: TerminalId::new(),
+        launch: chat::Launch {
+            provider: Provider::Omp,
+            recipe: base_recipe.clone(),
+            session_id: Some(exact_id.into()),
+            draft_model: None,
+        },
+        proof: None,
+        terminal: None,
+        owned_codex_listener: None,
+        native_continuity: Default::default(),
+    };
+    assert!(host.lock().unwrap().account_moves.is_empty());
+    start_for_account_recovery(&host, 1, recovery_session.clone(), window_env.clone()).unwrap();
+    let recovery_handle = host.lock().unwrap().chats[&recovery_session.id]
+        .handle()
+        .clone();
+    let recovery_started = recovery_handle.execution_environment().0;
+    assert_eq!(
+        recovery_started.get("OPENAI_API_KEY").map(String::as_str),
+        Some("window-override-key")
+    );
+    recovery_handle.close().unwrap();
+
+    // 4. Symlinked uncreated account roots canonicalize to the same origin key
+    // before and after the directory is created.
+    let link_home = directory.path().join("home-link");
+    std::os::unix::fs::symlink(&home, &link_home).unwrap();
+    let mut linked_recipe = base_recipe.clone();
+    linked_recipe
+        .environment
+        .insert("HOME".into(), link_home.to_string_lossy().into_owned());
+    assert!(
+        host.lock()
+            .unwrap()
+            .terminal_conversation_origin(Provider::Omp, exact_id, &linked_recipe)
+            .is_some(),
+        "symlinked ancestor must resolve to the same terminal origin key even before .omp exists"
+    );
+    std::fs::create_dir_all(home.join(".omp/agent")).unwrap();
+    assert!(
+        host.lock()
+            .unwrap()
+            .terminal_conversation_origin(Provider::Omp, exact_id, &linked_recipe)
+            .is_some(),
+        "creating the account root directory must keep matching the recorded terminal origin key"
+    );
+
+    // 5. Ordinary brand-new standalone chat still inherits the window's key.
     let standalone_session = Session {
         id: TerminalId::new(),
         launch: chat::Launch {

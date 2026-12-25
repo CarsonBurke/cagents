@@ -120,6 +120,37 @@ impl StartPublication {
     }
 }
 
+pub(super) fn start_for_account_recovery(
+    host: &SharedHost,
+    client: ClientId,
+    session: Session,
+    execution_environment: crate::terminal_ipc::ChatExecutionEnvironment,
+) -> Result<ServerResponse, ProtocolError> {
+    let id = session.id;
+    let mut superseded = false;
+    let start = start_publishing_inner(
+        host,
+        client,
+        session,
+        None,
+        false,
+        None,
+        execution_environment,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        true,
+        &mut superseded,
+    )?;
+    let (response, _published) = start.into_response(host)?;
+    finish_start(host, id, &response);
+    Ok(response)
+}
+
 pub(super) fn start_publishing(
     host: &SharedHost,
     client: ClientId,
@@ -151,6 +182,7 @@ pub(super) fn start_publishing(
         direct_resume,
         replacing_completed,
         None,
+        false,
         &mut superseded,
     )
 }
@@ -187,6 +219,7 @@ pub(super) fn start_publishing_fenced(
         direct_resume,
         replacing_completed,
         launch_fence,
+        false,
         &mut superseded,
     );
     if superseded {
@@ -210,6 +243,7 @@ fn start_publishing_inner(
     direct_resume: Option<(&CloseTarget, &DirectResume, Option<&Origin>)>,
     replacing_completed: Option<&CloseTarget>,
     launch_fence: Option<LaunchFence<'_>>,
+    bypass_terminal_origin: bool,
     superseded: &mut bool,
 ) -> Result<StartPublication, ProtocolError> {
     // Only a window from before this marker sends such a draft: it shows the
@@ -690,6 +724,7 @@ fn start_publishing_inner(
         resume_launch = Some(launch);
     }
     let terminal_origin = if !saved_history_only
+        && !bypass_terminal_origin
         && source.is_none()
         && resume_environment.is_none()
         && direct_resume.is_none()
@@ -698,27 +733,22 @@ fn start_publishing_inner(
         && session.terminal.is_none()
         && let Some(session_id) = recorded_process_launch.session_id.as_deref()
     {
-        let state = host.lock().unwrap_or_else(|p| p.into_inner());
-        let moving_account = state
-            .account_moves
-            .values()
-            .any(|moving| *moving == session.id);
-        (!moving_account)
-            .then(|| {
-                state.terminal_conversation_origin(
-                    recorded_process_launch.provider,
-                    session_id,
-                    &recorded_process_launch.recipe,
-                )
-            })
-            .flatten()
+        host.lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .terminal_conversation_origin(
+                recorded_process_launch.provider,
+                session_id,
+                &recorded_process_launch.recipe,
+            )
     } else {
         None
     };
     let (terminal_launch, terminal_exact_environment, terminal_from_daemon) = match terminal_origin
     {
         Some(super::super::state::TerminalConversationOrigin::Exact(environment)) => {
-            (None, Some(environment.0), false)
+            let mut launch = recorded_process_launch.clone();
+            launch.recipe.unset_environment.clear();
+            (Some(launch), Some(environment.0), false)
         }
         Some(super::super::state::TerminalConversationOrigin::Daemon {
             environment,
@@ -726,7 +756,7 @@ fn start_publishing_inner(
         }) => {
             let mut launch = recorded_process_launch.clone();
             launch.recipe.environment = environment;
-            launch.recipe.unset_environment.extend(unset_environment);
+            launch.recipe.unset_environment = unset_environment;
             (Some(launch), None, true)
         }
         None => (None, None, false),

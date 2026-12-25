@@ -1,6 +1,7 @@
 use super::*;
 
 impl Cagents {
+    #[cfg(test)]
     pub(super) fn connect_chat_actor(
         admission: super::super::workspace_model_sync::WorkspaceWriteAdmission,
         endpoint: super::super::device_keys::PaneEndpoint,
