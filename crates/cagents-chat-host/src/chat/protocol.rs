@@ -1290,6 +1290,12 @@ pub trait Adapter: Send {
         None
     }
     fn command(&mut self, command: Command) -> Result<Step, String>;
+    /// Stops the one task [`super::Snapshot::left_running`] lists as `item`,
+    /// and nothing else that runs. The step's acknowledgement is
+    /// [`PromptAcknowledgement::Pending`] until the provider says how it went.
+    fn stop_task(&mut self, _item: &str) -> Result<Step, String> {
+        Err("This agent can't stop one command".into())
+    }
     /// An earlier page nobody asked for, to fill a window that has room for
     /// it. `None` if it would take reading far more than a page, which waits
     /// until someone pages back.
