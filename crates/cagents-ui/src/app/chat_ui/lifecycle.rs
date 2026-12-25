@@ -2239,6 +2239,28 @@ impl Cagents {
         self.chat_ui.started_elsewhere.remove(&card);
     }
 
+    /// Drops chat state that does not belong on a pane once it has become a
+    /// terminal and its chat's work is kept apart: whether a message may have
+    /// arrived, prompts held for an update, provider queues and attachments
+    /// owed to a device. Only an ordinary draft mirror stays for older saves.
+    pub(super) fn forget_terminal_chat_state(&mut self, card: CardId) {
+        if self.chat_ui.draft_deliveries.contains_key(&card)
+            || self.chat_ui.sending_on_close.contains_key(&card)
+        {
+            self.chat_ui.drafts.remove(&card);
+            self.chat_ui.draft_attachments.remove(&card);
+        }
+        self.forget_saved_draft_echo(card);
+        self.chat_ui.unconfirmed.remove(&card);
+        self.chat_ui.held_for_start.remove(&card);
+        self.chat_ui.held_for_update.remove(&card);
+        self.chat_ui.waiting.remove(&card);
+        self.chat_ui.restored_queues.remove(&card);
+        self.chat_ui.restored_draft_queues.remove(&card);
+        self.chat_ui.draft_models.remove(&card);
+        self.chat_ui.unsent_attachments.remove(&card);
+    }
+
     /// Moves the unsent text and attachments of chat `from`, about to be
     /// retired, to chat `to`, whose own draft is empty. Messages not confirmed
     /// go along, for [`Self::ask_moved_unconfirmed`] to ask about.

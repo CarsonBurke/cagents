@@ -155,6 +155,33 @@ fn shown(app: &Cagents, card: CardId) -> (String, Vec<String>) {
     (unsent.text, sent.map(|message| message.text).collect())
 }
 
+fn queued(id: &str, text: &str) -> crate::chat::QueuedMessage {
+    crate::chat::QueuedMessage {
+        id: id.into(),
+        text: text.into(),
+        editable: true,
+        delivery: crate::chat::QueueDelivery::default(),
+        attachments: Vec::new(),
+    }
+}
+
+fn publish_waiting(
+    app: &mut Cagents,
+    card: CardId,
+    busy: bool,
+    messages: Vec<crate::chat::QueuedMessage>,
+) {
+    let handle = chat_runtime(app, card).handle().unwrap().clone();
+    let mut snapshot = (*handle.snapshot()).clone();
+    snapshot.generation += 1;
+    snapshot.busy = busy;
+    snapshot.queued_messages = messages;
+    handle.publish_snapshot_for_test(snapshot);
+    if let Some(CardRuntime::Chat(runtime)) = app.cards.get_mut(&card) {
+        runtime.refresh();
+    }
+}
+
 fn composed(app: &mut Cagents, card: CardId, action: text_editor::Action) {
     let target = chat_runtime(app, card).target;
     drop(app.update(Message::ChatUi(chat_ui::Action::Composer(target, action))));
@@ -557,6 +584,206 @@ fn a_message_held_for_the_next_turn_is_in_one_place() {
             assert_eq!(texts, Vec::from_iter(held), "after {left:?}");
             window = window.killed(&mut app);
             assert_eq!(window.aside(card).as_deref(), aside);
+        }
+    }
+}
+
+/// Closing a chat with a message waiting for the next turn before the window's
+/// store hears of the close opens it again with the queue marked stopped, or
+/// keeps it with the closed chat when the store never knew the pane.
+#[test]
+fn what_a_closed_chat_had_waiting_is_in_one_place() {
+    let message = queued("q-1", "waiting for the next turn");
+    for known in [false, true] {
+        let mut window = Window::new();
+        let mut app = window.open();
+        window.save(&mut app);
+        let card = live_chat(&mut app, Some("a thread"));
+        publish_waiting(&mut app, card, true, vec![message.clone()]);
+        if known {
+            window.save(&mut app);
+        }
+        close_confirmed(&mut app, card);
+        assert!(open_panes(&app).is_empty());
+        assert_eq!(
+            app.durable.kept_chat_drafts[&card].waiting,
+            [message.clone()]
+        );
+        for saved in [false, true] {
+            if saved {
+                window.save(&mut app);
+            }
+            let mut next = window.killed(&mut app);
+            for _ in 0..2 {
+                let mut opened = next.open();
+                let waiting = opened.unsent_in_pane(card).waiting;
+                let kept = opened
+                    .durable
+                    .kept_chat_drafts
+                    .get(&card)
+                    .map_or_else(Vec::new, |draft| draft.waiting.clone());
+                let open = known && !saved;
+                if open {
+                    assert_eq!(open_panes(&opened), [card], "{known} {saved}");
+                    assert!(waiting.stopped, "{known} {saved}");
+                    assert_eq!(waiting.messages, [message.clone()], "{known} {saved}");
+                    assert!(kept.is_empty(), "{known} {saved}");
+                } else {
+                    assert!(open_panes(&opened).is_empty(), "{known} {saved}");
+                    assert!(waiting.is_empty(), "{known} {saved}");
+                    assert_eq!(kept, [message.clone()], "{known} {saved}");
+                }
+                assert_eq!(opened.kept_chat_entry(card).is_some(), !open);
+                next = next.killed(&mut opened);
+            }
+        }
+    }
+}
+
+/// A chat that becomes a terminal keeps what it sent with the closed chat made
+/// for that terminal, and leaves none of that chat-only state on the terminal.
+#[test]
+fn a_pane_that_became_a_terminal_drops_sent_chat_state() {
+    use crate::chat::failure::delivery;
+    const TEXT: &str = "do this";
+    for provider in [Provider::Claude, Provider::Codex] {
+        let mut window = Window::new();
+        let mut app = window.open();
+        let card = live_chat_for_provider(&mut app, provider, Some(THREAD));
+        write(&mut app, card, TEXT);
+        submit(&mut app, card);
+        settle(&mut app, card, Err(delivery::LOST_DELIVERY_OUTCOME.into()));
+        window.save(&mut app);
+        let (_, terminal) = switch_to_terminal(&mut app, card);
+        let origin = app.terminal_return_draft(terminal.id, None).unwrap();
+        let check = |app: &Cagents, label: &str| {
+            let unsent = app.unsent_in_pane(card);
+            assert!(unsent.delivery.is_none(), "{label}");
+            assert!(unsent.sending.is_none(), "{label}");
+            assert!(unsent.unconfirmed.is_empty(), "{label}");
+            assert!(unsent.update_held.is_empty(), "{label}");
+            assert!(unsent.waiting.is_empty(), "{label}");
+            let kept = &app.durable.kept_chat_drafts[&origin];
+            assert_eq!(kept.unconfirmed.len(), 1, "{label}");
+            assert_eq!(kept.unconfirmed[0].text, TEXT, "{label}");
+        };
+        check(&app, "after switch");
+        for saved in [false, true] {
+            if saved {
+                window.save(&mut app);
+            }
+            let mut next = window.killed(&mut app);
+            for _ in 0..2 {
+                let mut opened = next.open();
+                check(&opened, &format!("{provider:?} saved={saved}"));
+                next = next.killed(&mut opened);
+            }
+        }
+    }
+}
+
+/// A chat that came back from its terminal just before a kill opens as that
+/// terminal, keeping its waiting queue through another kill; once the store
+/// saves it as a terminal, chat-only state clears.
+#[test]
+fn a_waiting_message_of_a_chat_that_was_a_terminal_survives_a_second_kill() {
+    let message = queued("q-1", "wait for the next turn");
+    let mut window = Window::new();
+    let mut app = window.open();
+    let card = live_chat_for_provider(&mut app, Provider::Claude, Some(THREAD));
+    publish_waiting(&mut app, card, false, vec![message.clone()]);
+    let (chat, terminal) = switch_to_terminal(&mut app, card);
+    window.save(&mut app);
+
+    app.reclaim_shared_terminal_draft(card, terminal.id, &chat);
+    app.card_state_mut(card).unwrap().kind = CardKind::Chat(chat);
+    let waiting = app.unsent_in_pane(card).waiting;
+    assert!(waiting.stopped);
+    assert_eq!(waiting.messages, [message.clone()]);
+    assert!(app.durable.kept_chat_drafts.is_empty());
+
+    for _ in 0..2 {
+        window = window.killed(&mut app);
+        app = window.open();
+        assert!(!matches!(
+            app.card_state(card).unwrap().kind,
+            CardKind::Chat(_)
+        ));
+        let waiting = app.unsent_in_pane(card).waiting;
+        assert!(waiting.stopped);
+        assert_eq!(waiting.messages, [message.clone()]);
+        assert!(app.durable.kept_chat_drafts.is_empty());
+    }
+
+    // Once saved while it stays a terminal, nothing keeps the queue alive.
+    window.save(&mut app);
+    for _ in 0..2 {
+        window = window.killed(&mut app);
+        app = window.open();
+        assert!(app.unsent_in_pane(card).waiting.is_empty());
+    }
+    window = window.killed(&mut app);
+    assert!(!window.carried_cards(DRAFT).contains(&card));
+}
+
+/// A terminal that holds state of a message its chat sent or held for an
+/// update clears it once the window's store saves it as a terminal.
+#[test]
+fn a_pane_that_stays_a_terminal_clears_sent_and_update_held_state() {
+    use crate::chat::failure::delivery;
+    const TEXT: &str = "do this";
+    #[derive(Clone, Copy, Debug)]
+    enum Kind {
+        Sending,
+        Unconfirmed,
+        UpdateHeld,
+    }
+    for kind in [Kind::Sending, Kind::Unconfirmed, Kind::UpdateHeld] {
+        let mut window = Window::new();
+        let mut app = window.open();
+        let card = live_chat_for_provider(&mut app, Provider::Claude, Some(THREAD));
+        let (chat, _) = switch_to_terminal(&mut app, card);
+        window.save(&mut app);
+        let from = live_chat_for_provider(&mut app, Provider::Claude, Some("a thread"));
+        write(&mut app, from, TEXT);
+        match kind {
+            Kind::Sending => submit(&mut app, from),
+            Kind::Unconfirmed => {
+                submit(&mut app, from);
+                settle(&mut app, from, Err(delivery::LOST_DELIVERY_OUTCOME.into()));
+            }
+            Kind::UpdateHeld => {
+                hold_for_the_next_turn(&mut app, from);
+                window = window.killed(&mut app);
+                app = window.open();
+            }
+        }
+        app.card_state_mut(card).unwrap().kind = CardKind::Chat(chat);
+        app.move_unsent_chat(from, card);
+        for _ in 0..2 {
+            window = window.killed(&mut app);
+            app = window.open();
+            let unsent = app.unsent_in_pane(card);
+            match kind {
+                Kind::Sending => assert!(unsent.sending.is_some(), "{kind:?}"),
+                Kind::Unconfirmed => assert_eq!(unsent.unconfirmed.len(), 1, "{kind:?}"),
+                Kind::UpdateHeld => assert_eq!(unsent.update_held.len(), 1, "{kind:?}"),
+            }
+        }
+        window.save(&mut app);
+        for _ in 0..2 {
+            window = window.killed(&mut app);
+            app = window.open();
+            let unsent = app.unsent_in_pane(card);
+            assert!(unsent.delivery.is_none(), "{kind:?}");
+            assert!(unsent.sending.is_none(), "{kind:?}");
+            assert!(unsent.unconfirmed.is_empty(), "{kind:?}");
+            assert!(unsent.update_held.is_empty(), "{kind:?}");
+            assert!(unsent.waiting.is_empty(), "{kind:?}");
+        }
+        window = window.killed(&mut app);
+        if !matches!(kind, Kind::Sending) {
+            assert!(!window.carried_cards(DRAFT).contains(&card), "{kind:?}");
         }
     }
 }
