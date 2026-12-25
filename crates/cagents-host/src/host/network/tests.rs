@@ -102,15 +102,23 @@ fn a_version_that_did_not_work_is_told_until_there_is_another() {
     seen().show(News::default(), &mut status);
     let told = status.went_back().unwrap();
     assert!(told.ends_with("It ended (signal: 11)"), "{told}");
-    // The same one again, as somebody asked for it, is no other one.
-    for (offer, told) in [("0.2.21", true), ("0.2.22", false)] {
-        let offers = Seen {
-            offer: some(offer),
-            ..seen()
-        };
-        offers.show(News::default(), &mut status);
-        assert_eq!(status.went_back().is_some(), told, "{offer}");
-    }
+    let offers = |offer| Seen {
+        offer: some(offer),
+        ..seen()
+    };
+    let stays = |seen: Seen| {
+        let mut status = status.clone();
+        seen.show(News::default(), &mut status);
+        status.here.went_back.is_some()
+    };
+    assert!(stays(offers("0.2.21")));
+    assert!(!stays(offers("0.2.22")));
+    // Somebody tries the same one again.
+    let again = Seen {
+        coming: some("0.2.21"),
+        ..seen()
+    };
+    assert!(!stays(again));
 }
 
 #[test]

@@ -1411,6 +1411,12 @@ impl Line {
         Ok(())
     }
 
+    /// Whether there is a supervisor that could have another daemon take this
+    /// one's place.
+    pub(crate) fn is_kept(&self) -> bool {
+        self.lock().channel.is_some()
+    }
+
     /// The program that is to take this daemon's place.
     pub(crate) fn wanted(&self) -> Option<PathBuf> {
         let state = self.lock();
