@@ -7,10 +7,10 @@
 //! schedules, mail and computers that are real.
 
 use std::{
-    io,
+    io::{self, BufRead as _},
     os::unix::process::ExitStatusExt,
     path::Path,
-    process::{Child, Command, ExitStatus, Stdio},
+    process::{Child, ChildStderr, Command, ExitStatus, Stdio},
     thread,
     time::{Duration, Instant},
 };
@@ -94,9 +94,15 @@ impl Start<'_> {
                     .stdin(Stdio::piped())
                     // Whoever asked reads an answer from this one's.
                     .stdout(Stdio::null())
+                    .stderr(Stdio::piped())
                     .spawn()
             })
-            .map(Service)
+            .map(|mut service| {
+                if let Some(errors) = service.stderr.take() {
+                    pass_on(errors);
+                }
+                Service(service)
+            })
             .map_err(|error| {
                 Refusal::passing(format!(
                     "cagents {version} can't be started on the copies now: {error}"
@@ -153,6 +159,25 @@ impl Drop for Service {
     fn drop(&mut self) {
         let _ = self.0.kill();
         let _ = self.0.wait();
+    }
+}
+
+/// Repeats what a service says on its way, for whoever keeps this process's
+/// errors, without what it quotes from the copies.
+fn pass_on(errors: ChildStderr) {
+    // Read to its end, or the service would stop at a full pipe.
+    let reading = thread::Builder::new()
+        .name("cagents-try-errors".into())
+        .spawn(move || {
+            for line in io::BufReader::new(errors)
+                .split(b'\n')
+                .map_while(Result::ok)
+            {
+                eprintln!("{}", unquoted(&String::from_utf8_lossy(&line)));
+            }
+        });
+    if let Err(error) = reading {
+        tracing::warn!(%error, "what a service on the copies says is lost");
     }
 }
 

@@ -16,6 +16,11 @@ fn a_service_on_the_copies() {
     let (Ok(mode), Some(directory)) = (std::env::var(MODE), std::env::var_os(DIRECTORY)) else {
         return;
     };
+    // Ends with whoever started it, as the real one does.
+    thread::spawn(|| {
+        let _ = io::copy(&mut io::stdin().lock(), &mut io::sink());
+        std::process::exit(0);
+    });
     let directory = PathBuf::from(directory);
     let starts = directory.join("starts");
     writeln!(
@@ -125,7 +130,7 @@ fn a_version_that_does_not_come_up_is_refused_for_what_it_did() {
         ("is killed", LONG, 1, true, "ends when it starts"),
         (
             "never serves",
-            Duration::from_secs(2),
+            Duration::from_secs(5),
             1,
             true,
             "takes too long",

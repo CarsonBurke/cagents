@@ -50,6 +50,9 @@ use super::{
 };
 use crate::model::{CardId, WorkspaceId};
 
+/// The versions that can be gone back to refuse a higher number, and with it the
+/// update: raise it only once all of them read what it stands for. Until then
+/// what is new goes into tables of its own.
 const SCHEMA: u32 = 1;
 const FILE: &str = "carried.sqlite3";
 
