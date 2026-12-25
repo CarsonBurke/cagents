@@ -862,7 +862,12 @@ impl Cagents {
         self.source_control_is_active(key)
             || self.cards.values().any(|runtime| {
                 matches!(runtime, CardRuntime::Repository(runtime)
-                    if runtime.descriptor.worktree == key.canonical_path)
+                    if runtime.descriptor.worktree == key.canonical_path
+                        || self
+                            .sidebar_model
+                            .worktree_at(&runtime.descriptor.worktree)
+                            .as_ref()
+                            == Some(key))
             })
     }
 

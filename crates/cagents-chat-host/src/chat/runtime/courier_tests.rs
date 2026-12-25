@@ -29,6 +29,7 @@ struct GatedAdapter {
     fail_after_input: bool,
     compact_supported: bool,
     compaction_pending: bool,
+    stop_unconfirmed: bool,
     /// Whether the running turn takes a courier's steer as it is sent.
     steerable: bool,
     /// Whether the provider refuses a steer the actor sends it, as one
@@ -144,6 +145,11 @@ impl Adapter for GatedAdapter {
                         ..Step::default()
                     });
                 }
+                // A stop the provider has yet to answer, and its answer.
+                "stopping" | "stopped" => {
+                    self.stop_unconfirmed = model == "stopping";
+                    Vec::new()
+                }
                 "waiting" => vec![Event::Waiting(true)],
                 "courier-awaited" => {
                     self.awaiting_courier = true;
@@ -254,6 +260,10 @@ impl Adapter for GatedAdapter {
 
     fn compaction_pending(&self) -> bool {
         self.compaction_pending
+    }
+
+    fn stop_unconfirmed(&self) -> bool {
+        self.stop_unconfirmed
     }
 
     fn courier_steers(&self) -> bool {
@@ -510,6 +520,7 @@ impl RequestRaceFixture {
             fail_after_input,
             compact_supported,
             compaction_pending: false,
+            stop_unconfirmed: false,
             steerable: false,
             refuses_steer: false,
             defers_steer: None,
@@ -820,6 +831,43 @@ fn compaction_rechecks_actor_admission_and_blocks_courier_until_acknowledged() {
     fixture.finish_compaction();
     assert!(fixture.handle.takes_courier());
     assert_eq!(fixture.prompt_available_count(), announced + 1);
+    fixture.close();
+}
+
+/// The provider can have begun a turn that the stop still ends, along with
+/// what joined it.
+#[test]
+fn an_unconfirmed_stop_holds_the_courier_and_a_run_until_it_is_answered() {
+    let mut fixture = RequestRaceFixture::new();
+    fixture.set_state("stopping");
+    assert!(!fixture.handle.is_idle());
+    assert!(!fixture.handle.takes_courier());
+    refused(
+        fixture
+            .handle
+            .try_courier_prompt("mail during the stop".into(), CourierEntry::Prompt),
+    );
+    let run = fixture.handle.command_for_run(
+        crate::model::RunId::new(),
+        Command::Prompt {
+            text: "run during the stop".into(),
+            attachments: Vec::new(),
+            mode: super::super::PromptMode::Send,
+        },
+    );
+    assert!(run.unwrap_err().run_busy());
+    assert_eq!(fixture.prompt_count(), 0);
+
+    let announced = fixture.prompt_available_count();
+    fixture.set_state("stopped");
+    assert!(fixture.handle.takes_courier());
+    assert_eq!(fixture.prompt_available_count(), announced + 1);
+
+    fixture.set_state("busy");
+    fixture.set_state("steerable");
+    assert_eq!(fixture.handle.courier_entry(), Some(CourierEntry::Steer));
+    fixture.set_state("stopping");
+    assert_eq!(fixture.handle.courier_entry(), None);
     fixture.close();
 }
 

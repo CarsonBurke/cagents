@@ -196,7 +196,8 @@ impl State {
             return ActionTask::none();
         }
         if !self.existing_checkout_plan_is_current(&target, &plan) {
-            self.notice = Some(
+            self.keep_notice(
+                Pressed::Checkout,
                 "The PR branch, source or head changed. Check it out again once the review updates."
                     .into(),
             );

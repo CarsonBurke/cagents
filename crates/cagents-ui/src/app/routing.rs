@@ -379,6 +379,7 @@ pub(super) fn user_message_blocked_during_update(message: &Message) -> bool {
                 | Message::DiscardCommandAndClose(_)
                 | Message::ReturnToFeedbackBeforeClose
                 | Message::DiscardFeedbackAndClose(_)
+                | Message::DiscardUnsentChangesAndClose(_)
                 | Message::CommitClose(_)
                 | Message::ConfirmTerminalClose
                 | Message::CancelTerminalClose
@@ -604,10 +605,7 @@ pub(super) fn completion_navigates(message: &Message) -> bool {
             }
             | Message::PrWorktreeCreated { .. }
             | Message::WorktreeCreated { .. }
-            | Message::PullRequestCreated {
-                result: Ok(PullRequestCreationOutcome::Created { .. }),
-                ..
-            }
+            | Message::OpenCreatedPullRequest(_)
     )
 }
 

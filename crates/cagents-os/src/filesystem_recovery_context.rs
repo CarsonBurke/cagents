@@ -185,30 +185,12 @@ impl FilesystemRecoveryContext {
         if let Some(target) = &target {
             target.validate_for_source(source)?;
         }
-        if known.len() > 256 {
-            return Err(io::Error::other(
-                "The known checkout census exceeds the bounded recovery inspection; no file was changed",
-            ).into());
-        }
         let protection = crate::worktree_protection::protect_root_operation(source)?;
         let source = match &target {
             Some(target) => target.source().clone(),
             None => Arc::new(source.try_clone()?),
         };
-        let mut excluded = Vec::with_capacity(known.len());
-        for path in known {
-            // A pane names its directory as the user reached it, which may be
-            // through their own link (`~/.gemini` into a dotfiles checkout).
-            // Exclude the directory it names.
-            match std::fs::canonicalize(path).and_then(|path| Root::open(&path)) {
-                Ok(root) => excluded.push(Arc::new(root)),
-                // An absent negative-census spelling cannot contain the
-                // current holding. The actual source is separately pinned.
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error.into()),
-            }
-        }
-        let excluded: Arc<[Arc<Root>]> = excluded.into();
+        let excluded = crate::fs_safety::enclosing_known_roots(&source, known)?;
         let mut last_error = None;
         let mut sticky_candidates = Vec::new();
         for parent in RecoveryParentCandidates::new(source.clone())? {
@@ -266,11 +248,6 @@ impl FilesystemRecoveryContext {
         relative: &std::path::Path,
         known: &[PathBuf],
     ) -> Result<Self, RecoveryAcquireError> {
-        if known.len() > 256 {
-            return Err(
-                io::Error::other("Save recovery exceeds the bounded checkout census").into(),
-            );
-        }
         let target = SaveTargetAuthority::acquire(Arc::new(source.try_clone()?), relative)?;
         let root_stamp = crate::fs_safety::recovery_directory_stamp(source)?;
         let parent_stamp = crate::fs_safety::recovery_directory_stamp(target.parent())?;
