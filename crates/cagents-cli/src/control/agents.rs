@@ -10,9 +10,9 @@ use cagents::{
         Accepted, Agent, Authority, Control, Destination, HostedSession, Operation, Placement,
         ProviderExit, Reply, Run, Spec, State, Submit, Summary, Surface,
         TAKEN_OVER_AFTER_INTERRUPTION, Target,
-        directory::{self, Member, Relation, Scope, UsageLimit},
+        directory::{self, Member, Relation, Scope},
     },
-    model::{AgentId, RunId, TerminalId},
+    model::{AgentId, RunId, TerminalId, id_prefix},
     terminal::ipc::{capabilities::Capability, named::AgentLost},
     workspace_model::primary_checkout,
 };
@@ -1082,6 +1082,7 @@ fn resolve(summaries: &[Summary], handle: &str) -> Result<Option<Handle>, AppErr
     {
         return Ok(Some(Handle::Agent(summary.agent.id)));
     }
+    let prefix = id_prefix(&wanted);
     let mut matches: Vec<(Handle, String)> = Vec::new();
     for summary in summaries {
         for (candidate, text) in [
@@ -1094,7 +1095,11 @@ fn resolve(summaries: &[Summary], handle: &str) -> Result<Option<Handle>, AppErr
             if text == wanted {
                 return Ok(Some(candidate));
             }
-            if text.starts_with(&wanted) && !matches.iter().any(|(known, _)| *known == candidate) {
+            if prefix
+                .as_deref()
+                .is_some_and(|prefix| text.starts_with(prefix))
+                && !matches.iter().any(|(known, _)| *known == candidate)
+            {
                 matches.push((candidate, text));
             }
         }
@@ -1106,7 +1111,7 @@ fn resolve(summaries: &[Summary], handle: &str) -> Result<Option<Handle>, AppErr
             Err(_) => Err(AppError::new(
                 "handle",
                 format!(
-                    "No open agent or run of yours is named or starts with {handle}; `{} agent list` lists them",
+                    "No open agent or run of yours goes by {handle}; `{} agent list` lists them",
                     super::format::program()
                 ),
             )),
@@ -1996,8 +2001,6 @@ pub(super) fn execute_with_context(
                 prompt,
                 idempotency_key: retry_key(retry),
             };
-            // The daemon refuses an agent stopped until a known reset, after
-            // answering a retry of an accepted submission with its acceptance.
             let now = super::sessions::now_ms();
             let waited = wait.wait;
             let mut output = submitted(
@@ -2008,11 +2011,10 @@ pub(super) fn execute_with_context(
                 acknowledge_interrupted,
                 wait,
                 show,
-            )
-            .map_err(|error| limited_refusal(error, limit.as_ref(), now))?;
+            )?;
             if let Some(limit) = limit {
                 let notice = format!(
-                    "Its provider last stopped at a usage limit ({}); if it still holds, a Claude or Codex run waits until there is usage again, and any other fails.",
+                    "Its provider last stopped at a usage limit ({}). While that holds, a Claude or Codex agent goes on under another account or once there is usage again. Any other, or one a person took over, is sent the prompt at the reset; without a known reset it is sent now and may fail. A turn of the person's that the limit stopped goes on first.",
                     super::sessions::limit_phrase(&limit, now)
                 );
                 output.human = format!("{}\n{notice}", output.human);
@@ -2729,32 +2731,6 @@ fn close_interrupted(session: &mut Session) -> Result<CommandOutput, AppError> {
     })
 }
 
-/// The daemon's refusal of a follow-up for an agent a usage limit stops
-/// until a known reset, reported as `agent_limited`. The refusal names the
-/// reset in the provider's words; the limit read before submitting dates it
-/// where the account's usage readings do.
-fn limited_refusal(mut error: AppError, limit: Option<&UsageLimit>, now: u64) -> AppError {
-    if !is_limited_refusal(&error) {
-        return error;
-    }
-    error.kind = "agent_limited";
-    if let Some(limit) = limit.filter(|limit| limit.resets_at.is_some()) {
-        error.message = format!(
-            "{} ({}), so the prompt was not sent. {}",
-            cagents::agent_execution::LIMITED_REFUSAL,
-            super::sessions::limit_phrase(limit, now),
-            cagents::agent_execution::LIMITED_ADVICE,
-        );
-    }
-    error
-}
-
-fn is_limited_refusal(error: &AppError) -> bool {
-    error
-        .message
-        .starts_with(cagents::agent_execution::LIMITED_REFUSAL)
-}
-
 /// A refusal for the runs holding agent slots, listing them for a person by
 /// the handles and names the caller knows them by, with what frees one.
 /// JSON output keeps the daemon's sentence and the structured details.
@@ -2836,10 +2812,9 @@ fn limit_message(
 /// `error` with the key that makes retrying its submission safe, when a
 /// retry could still start the work.
 fn with_retry_key(mut error: AppError, key: &str) -> AppError {
-    // A limit's refusal is definite: nothing was accepted to retry. A run
-    // that ended has spent its key: retrying reports the same end. One that
-    // stopped nothing still waits to go.
-    if is_limited_refusal(&error) || ended_run(&error) || error.kind == "limit_reached" {
+    // A run that ended has spent its key: retrying reports the same end. One
+    // that stopped nothing still waits to go.
+    if ended_run(&error) || error.kind == "limit_reached" {
         return error;
     }
     if let Some(run) = waiting_run(&error) {
@@ -2908,12 +2883,13 @@ fn start_phrase(start: &cagents::agent_execution::Start, run: &Run, handles: Han
         Start::Queued { behind: None } if waits_for_slot(start, run) => {
             "; no agent slot is free, so it waits, unsent, and starts once one is".into()
         }
-        Start::Queued { behind } => {
-            let ahead = match behind {
-                Some(run) => format!("run {}", handles.name(*run)),
-                None => "the agent's current turn".into(),
-            };
-            format!("; it waits, unsent, until {ahead} ends, then starts")
+        Start::Queued { behind: Some(run) } => format!(
+            "; it waits, unsent, until run {} ends, then starts",
+            handles.name(*run)
+        ),
+        // A turn no run started, or a usage limit.
+        Start::Queued { behind: None } => {
+            "; it waits, unsent, and starts once the agent can take it".into()
         }
     }
 }

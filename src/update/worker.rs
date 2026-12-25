@@ -1537,7 +1537,7 @@ pub(super) fn finish_handoff(
         return finish_recording_recovery(&verified, recording_errors);
     }
     if needed {
-        let permission = match census.inspect_restart() {
+        let permission = match census.inspect_restart(None) {
             Ok(p) => p,
             Err(error) => {
                 let receipt = census.unverified(error.to_string())?;

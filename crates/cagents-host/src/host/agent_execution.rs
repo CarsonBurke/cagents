@@ -1027,8 +1027,8 @@ fn accept_with_acknowledgment(
             None => store.previous_agent_acceptance(&origin, &request)?,
         };
         if previous.is_none() {
-            // Report the interruption before examining the usage limit or
-            // handing pending messages to the provider.
+            // Report the interruption before handing pending messages to the
+            // provider.
             store.validate_agent_follow_up(&origin, agent, acknowledge_interrupted)?;
         }
         previous
@@ -1039,28 +1039,13 @@ fn accept_with_acknowledgment(
         let start = start_with_interrupt(host, &previous, false);
         return Ok((without_slot_taken(&registry, previous), start));
     }
-    // One reading of the agent's usage limit both refuses the follow-up and
-    // decides how the messages sent before it go.
-    //
-    // A run that may go on under another account takes the follow-up behind
-    // it, to be sent once it has.
-    let held = registry
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .agent_waits_at_limit(agent)?;
-    let limit = usage_limit(host, &registry, agent)?;
-    refuse_limited(limit.as_ref().filter(|_| !held))?;
-    // Earlier messages wait out a limit known to end, whether or not a run
-    // does: made a run now, one would be used up if that run can't go on. A
-    // limit of unknown end lets both through, in order, to test it.
-    let limited = limit.is_some_and(|limit| limit.resets_at.is_some());
     // Messages sent to the agent earlier become runs first, so its runs keep
     // the order they were accepted in, behind one that interrupts. One sent
     // meanwhile is handed over too.
     let mut attempts = 0;
     let accepted = loop {
         if acknowledge_interrupted.is_none() {
-            mailbox::hand_earlier(host, &registry, &origin, agent, limited)?;
+            mailbox::hand_earlier(host, &registry, &origin, agent)?;
         }
         // A conditional close holds the same gate from checking the
         // interruption through teardown. Release it before calling start.
@@ -1429,6 +1414,20 @@ fn start_with_interrupt(
         return Ok((Start::Queued { behind: None }, None));
     }
     let provider = provider(host, &registry, &agent, interrupt)?;
+    // What carries on a stopped turn finds out for itself whether the limit
+    // holds, and goes before a prompt sent since. The courier looks again once
+    // the limit resets, and once that turn has gone on.
+    let new = goes_on_in.is_none() && !resumes && !cut_off;
+    if new
+        && matches!(provider, Some(Provider::Ready | Provider::Gone(_)))
+        && stopped_turn_goes_first(host, &registry, accepted, now())?.is_some()
+    {
+        return Ok((Start::Queued { behind: None }, None));
+    }
+    if new && matches!(provider, Some(Provider::Ready)) && waits_for_reset(host, &registry, &agent)?
+    {
+        return Ok((Start::Queued { behind: None }, None));
+    }
     // One accepted without an agent slot takes one here, before anything of it
     // starts or anything is stopped for it. The courier asks again whenever a
     // run ends, and every so often.
@@ -1474,21 +1473,15 @@ fn start_with_interrupt(
     match provider {
         Some(Provider::Busy(target)) => Ok((Start::Queued { behind: None }, target)),
         None | Some(Provider::Ready) => {
-            // One queued before the limit was reached is refused as one sent
-            // now is. What carries on a stopped turn finds out for itself, and
-            // so does an automation's, which its scheduler follows.
-            if goes_on_in.is_none()
-                && !resumes
-                && !matches!(agent.origin, Origin::Automation { .. })
-            {
-                refuse_limited(usage_limit(host, &registry, agent.id)?.as_ref()).map_err(&fail)?;
-            }
             if cut_off {
                 host.execution().cut_run_goes_on(now());
                 // It was opened again without this, as for a person to read.
                 if let Err(error) = continuation::owe_chosen_mode(host, &agent) {
                     return give_up(hosted_chat(&agent), error);
                 }
+            }
+            if new && let Some(chat) = hosted_chat(&agent) {
+                continuation::begins_anew(host, chat.id);
             }
             dispatch_accepted(host, current(agent))?;
             Ok((Start::Sent { resumed: false }, None))
@@ -1944,28 +1937,54 @@ pub(super) fn current_chat_limit(
     )
 }
 
-/// Refuses a follow-up run for an agent whose conversation a usage limit stops
-/// until a known reset: its provider would refuse the prompt at once, and the
-/// caller is better told now. A limit of unknown end is let through, since a
-/// new turn is what shows whether it still holds, as after the conversation's
-/// account changed.
-fn refuse_limited(
-    limit: Option<&crate::agent_execution::directory::UsageLimit>,
-) -> Result<(), String> {
-    let Some(limit) = limit.filter(|limit| limit.resets_at.is_some()) else {
-        return Ok(());
+/// Until when at most `accepted`, a prompt sent to an agent, waits for a turn
+/// a usage limit stopped in its conversation to go on, such as one of a person
+/// who took it over: begun first, the prompt would come instead of that turn.
+/// `None` where nothing goes first, or it is `accepted` itself that goes on.
+pub(super) fn stopped_turn_goes_first(
+    host: &SharedHost,
+    registry: &SharedRegistry,
+    accepted: &Accepted,
+    now: u64,
+) -> Result<Option<u64>, String> {
+    let run = accepted.run.id;
+    let chat = {
+        let store = registry.lock().unwrap_or_else(|p| p.into_inner());
+        if store.agent_run_is_held(run)?
+            || store.held_run_goes_on_in(run)?.is_some()
+            || store.agent_run_resumes_after_update(run)?
+            || store.agent_run_was_cut_off(run)?
+        {
+            return Ok(None);
+        }
+        match store.agent(accepted.agent.id)?.session {
+            Some(HostedSession::Chat(session)) => session.id,
+            _ => return Ok(None),
+        }
     };
-    let reset = limit
-        .reset
-        .as_deref()
-        .map(|reset| format!(", resets {reset}"))
-        .unwrap_or_default();
-    Err(format!(
-        "{} ({}{reset}), so the prompt was not sent. {}",
-        crate::agent_execution::LIMITED_REFUSAL,
-        limit.summary,
-        crate::agent_execution::LIMITED_ADVICE,
-    ))
+    continuation::goes_on_first(host, chat, now)
+}
+
+/// Whether a prompt for `agent`, whose provider is idle, stays unsent because
+/// a usage limit stops its conversation until a known reset, and the refused
+/// prompt would be lost. Where the daemon carries on what a limit stops, under
+/// another account or once this one is back, the prompt goes at once, and an
+/// automation's run is its scheduler's to follow. A limit of unknown end holds
+/// nothing back, since a new turn is what shows whether it still holds.
+fn waits_for_reset(
+    host: &SharedHost,
+    registry: &SharedRegistry,
+    agent: &Agent,
+) -> Result<bool, String> {
+    if matches!(agent.origin, Origin::Automation { .. })
+        || registry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .carries_on_past_limits(agent)?
+    {
+        return Ok(false);
+    }
+    Ok(usage_limit(host, registry, agent.id)?.is_some_and(|limit| limit.resets_at.is_some()))
 }
 
 /// Accepts only an exact committed record. The once-only dispatch claim itself
@@ -2176,6 +2195,61 @@ fn withdraw_undelivered(
 
 const UNDELIVERED_CANCELLATION: &str = "Cancelled before the provider received the prompt";
 const WITHDRAWN: &str = "Withdrawn by an interrupt before it was sent";
+const REMOVED: &str = "The person removed it from the chat's queue before it was sent";
+pub(super) const LEFT_THE_QUEUE: &str = "That message has left the queue, so it can't be removed.";
+
+/// Drops `run`, which waits for `agent`, as the person asked from the chat's
+/// queue. It never goes to the provider, and whoever gave it can see why: the
+/// run says [`REMOVED`], and the sender of a message is told. An error says
+/// why it can't be dropped.
+pub(super) fn remove_waiting(
+    host: &SharedHost,
+    agent: &crate::agent_execution::Agent,
+    run: RunId,
+) -> Result<(), String> {
+    let registry = registry(host)?;
+    let gate = agent_gate(host, agent.id);
+    let mut dispatch = gate.lock().unwrap_or_else(|p| p.into_inner());
+    // Its dispatcher then finds the claim withdrawn, as after
+    // `withdraw_undelivered`.
+    let claim = dispatch
+        .as_mut()
+        .filter(|claim| claim.run == run && claim.admission.is_some());
+    let removed = {
+        let mut registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+        match registry.drop_waiting_run(agent.id, run, claim.is_some(), REMOVED, now())? {
+            Some(removed) => removed,
+            None => {
+                let sent = registry.agent_run(run).is_ok_and(|run| {
+                    run.agent == agent.id
+                        && (run.provider_key.is_some() || !run.state.is_terminal())
+                });
+                return Err(if sent {
+                    "That message was already sent to the agent, so it can't be removed."
+                } else {
+                    LEFT_THE_QUEUE
+                }
+                .into());
+            }
+        }
+    };
+    if let Some(claim) = claim {
+        claim.admission = None;
+    }
+    drop(dispatch);
+    announce(host, &registry);
+    if let Some(message) = removed
+        .key
+        .strip_prefix(crate::agent_execution::MESSAGE_RUN_KEY)
+        .and_then(|id| id.parse().ok())
+        && let Err(error) = mailbox::tell_removed(&registry, agent, message)
+    {
+        tracing::warn!(%error, %run, "the sender of a removed message could not be told");
+    }
+    // Something may have waited behind it.
+    mailbox::wake(host);
+    Ok(())
+}
 
 /// Waits, without the agent's gate, until a bound provider can take its
 /// first prompt.
