@@ -22,7 +22,7 @@ use std::{
     env,
     ffi::OsString,
     io,
-    os::unix::net::UnixStream,
+    os::{fd::OwnedFd, unix::net::UnixStream},
     path::PathBuf,
     sync::Mutex,
     thread,
@@ -52,6 +52,9 @@ use proxy::{Proxy, log};
 pub const KEEPER: &str = "CAGENTS_WINDOW_KEEPER";
 /// Set for a program that is to connect to the display by itself.
 pub const NO_KEEPER: &str = "CAGENTS_NO_KEEPER";
+/// Tells a program that comes back which service its successor followed, as it called it, so
+/// that it doesn't ask for that successor once more.
+pub const TRIED: &str = "CAGENTS_WINDOW_TRIED";
 
 /// A program that was told to end has this long.
 const TO_END: Duration = Duration::from_secs(2);
@@ -62,8 +65,20 @@ const TO_RECONNECT: Duration = Duration::from_secs(5);
 
 /// Runs a program with a window that outlives it. Returns the status to end with, or an error
 /// when there never was a window; the program can then run without a keeper.
-pub fn run(program: OsString, arguments: Vec<OsString>) -> io::Result<i32> {
-    let start = Start { program, arguments };
+///
+/// `once` names variables that tell of this one start, so only the first program gets them,
+/// as it does the descriptors this process was started with.
+///
+/// # Safety
+///
+/// This process has no other thread.
+pub unsafe fn run(
+    program: OsString,
+    arguments: Vec<OsString>,
+    once: &[&str],
+) -> io::Result<i32> {
+    let start = first(program, arguments);
+    let inherited = process::inherited();
     let display = connect()?;
     let signals = Signals::new()?;
     step_aside_on_panic(start.clone());
@@ -78,6 +93,11 @@ pub fn run(program: OsString, arguments: Vec<OsString>) -> io::Result<i32> {
     };
     let todo = keeper.course.begin(start);
     let mut end = keeper.carry_out(todo);
+    if end.is_none() {
+        // SAFETY: the caller promises that nobody else reads the environment, and nothing
+        // here has opened what was there before it.
+        unsafe { process::forget_the_start(once, inherited) };
+    }
     while end.is_none() {
         end = keeper.turn();
     }
@@ -95,7 +115,15 @@ pub fn run(program: OsString, arguments: Vec<OsString>) -> io::Result<i32> {
 
 /// Becomes the program itself, connected to the display directly.
 pub fn step_aside(program: OsString, arguments: Vec<OsString>) -> io::Error {
-    process::become_program(&Start { program, arguments })
+    process::become_program(&first(program, arguments))
+}
+
+fn first(program: OsString, arguments: Vec<OsString>) -> Start {
+    Start {
+        program,
+        arguments,
+        tried: env::var(TRIED).ok(),
+    }
 }
 
 /// The compositor, found the way every program does.
@@ -130,7 +158,7 @@ struct Keeper {
     programs: BTreeMap<Id, Running>,
     signals: Signals,
     /// Descriptors the old program left for the new one.
-    left: Vec<std::os::fd::OwnedFd>,
+    left: Vec<OwnedFd>,
     started: Id,
     asked_to_end: bool,
 }
@@ -255,12 +283,18 @@ impl Keeper {
                         Ok(id) => self.course.started(id, Instant::now()),
                         Err(error) => {
                             log(format_args!("{}: {error}", start.program.display()));
-                            self.course.not_started(&error.to_string())
+                            self.course.not_started()
                         }
                     });
                 }
-                Do::Say(id, word) => self.say(id, &word, false),
-                Do::Pass(id, word) => self.say(id, &word, true),
+                Do::Say(id, word) => self.say(id, &word, Vec::new()),
+                Do::Pass(id, mut word) => {
+                    let left = std::mem::take(&mut self.left);
+                    if !left.is_empty() {
+                        word["descriptors"] = left.len().into();
+                    }
+                    self.say(id, &word, left);
+                }
                 Do::Kill(id) => {
                     if let Some(running) = self.programs.get_mut(&id) {
                         running.program.kill();
@@ -278,7 +312,7 @@ impl Keeper {
                         Some(Ok(shown)) => {
                             let took = shown.took.as_micros() as u64;
                             let word = json!({ "shown": { "same": shown.same, "us": took } });
-                            self.say(id, &word, false);
+                            self.say(id, &word, Vec::new());
                             self.remember();
                         }
                         Some(Err(error)) => {
@@ -297,7 +331,7 @@ impl Keeper {
     }
 
     fn start(&mut self, start: &Start) -> io::Result<Id> {
-        let (program, display) = Program::start(start, self.started == 0)?;
+        let (program, display) = Program::start(start)?;
         self.started += 1;
         if let Ok(mut pids) = LAST_RESORT.pids.try_lock() {
             pids.push(program.pid());
@@ -314,12 +348,7 @@ impl Keeper {
         Ok(self.started)
     }
 
-    fn say(&mut self, id: Id, word: &Value, with_left: bool) {
-        let fds = if with_left {
-            std::mem::take(&mut self.left)
-        } else {
-            Vec::new()
-        };
+    fn say(&mut self, id: Id, word: &Value, fds: Vec<OwnedFd>) {
         if let Some(running) = self.programs.get_mut(&id) {
             if word.get("end").is_some() {
                 running.until = Some(Instant::now() + TO_END);

@@ -14,7 +14,7 @@ use std::{
 };
 
 use crate::{
-    KEEPER, NO_KEEPER,
+    KEEPER, NO_KEEPER, TRIED,
     course::{Ended, Start},
     wire,
     words::Words,
@@ -33,19 +33,14 @@ pub(crate) struct Program {
 impl Program {
     /// Starts it with its end of a connection to the display and of the words. Returns the
     /// keeper's end of the first.
-    pub fn start(start: &Start, first: bool) -> io::Result<(Self, UnixStream)> {
+    pub fn start(start: &Start) -> io::Result<(Self, UnixStream)> {
         let (display, its_display) = UnixStream::pair()?;
         let (words, its_words) = UnixStream::pair()?;
-        let mut command = Command::new(&start.program);
-        command.args(&start.arguments).env(
+        let mut command = command(start);
+        command.env(
             KEEPER,
             format!("{},{}", its_display.as_raw_fd(), its_words.as_raw_fd()),
         );
-        if !first {
-            LAUNCHED_BY.iter().for_each(|name| {
-                command.env_remove(name);
-            });
-        }
         let passed = [its_display.as_raw_fd(), its_words.as_raw_fd()];
         // SAFETY: only system calls that are allowed between fork and exec.
         unsafe {
@@ -207,11 +202,48 @@ pub(crate) fn wait(on: &[(RawFd, bool, bool)], timeout: Option<std::time::Durati
 /// Becomes the program, without a keeper. Returns only if that fails.
 pub(crate) fn become_program(start: &Start) -> io::Error {
     let _ = hear_signals(false);
-    Command::new(&start.program)
-        .args(&start.arguments)
+    command(start)
         .env_remove(KEEPER)
         .env(NO_KEEPER, "1")
         .exec()
+}
+
+fn command(start: &Start) -> Command {
+    let mut command = Command::new(&start.program);
+    command.args(&start.arguments);
+    match &start.tried {
+        Some(service) => command.env(TRIED, service),
+        None => command.env_remove(TRIED),
+    };
+    command
+}
+
+/// The descriptors this process was started with, besides the usual three.
+pub(crate) fn inherited() -> Vec<RawFd> {
+    let Ok(open) = std::fs::read_dir("/proc/self/fd") else {
+        return Vec::new();
+    };
+    open.filter_map(|entry| entry.ok()?.file_name().to_str()?.parse().ok())
+        // SAFETY: only looks at a number. What was opened here would close at the start of a
+        // program.
+        .filter(|fd| *fd > 2 && unsafe { libc::fcntl(*fd, libc::F_GETFD) } == 0)
+        .collect()
+}
+
+/// Whoever waits for the end of the program that was started first waits for nobody else.
+///
+/// # Safety
+///
+/// This process has no other thread, and `inherited` belongs to nobody.
+pub(crate) unsafe fn forget_the_start(once: &[&str], inherited: Vec<RawFd>) {
+    for name in once.iter().chain(&LAUNCHED_BY) {
+        // SAFETY: nobody else reads the environment.
+        unsafe { std::env::remove_var(name) };
+    }
+    for fd in inherited {
+        // SAFETY: the caller's promise.
+        unsafe { libc::close(fd) };
+    }
 }
 
 /// Ends a process that isn't there to be asked, and waits until it's gone.

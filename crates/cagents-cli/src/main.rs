@@ -46,7 +46,9 @@ fn keep_window() -> std::process::ExitCode {
         return std::process::ExitCode::from(2);
     };
     let arguments: Vec<_> = arguments.collect();
-    match cagents_window_keeper::run(program.clone(), arguments.clone()) {
+    let once = &cagents::instance::UI_LAUNCH_ENVIRONMENT;
+    // SAFETY: this is the first thing the process does.
+    match unsafe { cagents_window_keeper::run(program.clone(), arguments.clone(), once) } {
         Ok(status) => std::process::ExitCode::from(status as u8),
         Err(error) => {
             eprintln!("cagents window keeper: {error}");

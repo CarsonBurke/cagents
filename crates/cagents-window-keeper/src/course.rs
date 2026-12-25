@@ -23,6 +23,9 @@ const TO_RETURN: Duration = Duration::from_secs(30);
 const UNASKED: Duration = Duration::from_millis(1500);
 /// The picture that belongs to `show` may still be on its way.
 const LAST_PICTURE: Duration = Duration::from_millis(34);
+/// A new program that crashes this soon after it was shown is a bad one, and the one before
+/// it comes back.
+const TO_SETTLE: Duration = Duration::from_secs(10);
 /// How often in what time a crashed program is started again.
 const RESTARTS: usize = 2;
 const RESTARTS_IN: Duration = Duration::from_secs(60);
@@ -33,6 +36,9 @@ pub(crate) type Id = u32;
 pub(crate) struct Start {
     pub program: OsString,
     pub arguments: Vec<OsString>,
+    /// The service whose program has just failed here, so that this one doesn't ask for it
+    /// again.
+    pub tried: Option<String>,
 }
 
 /// How a program ended.
@@ -78,7 +84,21 @@ struct Side {
     /// How to start it again.
     again: Start,
     closing: bool,
+    /// It was asked to let go, so it has to be told when that's off.
+    asked: bool,
     gone: bool,
+    /// The service it follows, as it calls it.
+    follows: Option<String>,
+}
+
+impl Side {
+    /// How to start it in place of the program that should have followed it.
+    fn come_back(self) -> Start {
+        Start {
+            tried: self.follows.or(self.again.tried),
+            ..self.again
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -89,10 +109,17 @@ enum Stage {
     Waiting,
     /// The old one lets go.
     Letting,
-    /// The window is its own, but it isn't shown yet. After a crash it begins here.
-    Given { drew: Option<Instant> },
+    /// The window is its own, but it isn't shown yet. After a crash it begins here. How many
+    /// pictures it had drawn before that, and since when there is one to show.
+    Given {
+        before: Option<u32>,
+        drew: Option<Instant>,
+    },
     /// It wants to be shown, with a picture later than these or soon with the last it drew.
-    Showing { after: u32, soon: Option<Instant> },
+    Showing {
+        before: u32,
+        soon: Option<Instant>,
+    },
 }
 
 #[derive(Debug)]
@@ -112,8 +139,10 @@ pub(crate) struct Course {
     asked: Option<(Start, bool)>,
     /// The last thing the old program said, for the new one.
     left: Option<Value>,
-    /// The program that had the window before `next` and has ended.
+    /// The program that had the window before `next` and has ended, or before the one that
+    /// has it, which until this time has yet to prove itself.
     before: Option<Start>,
+    unproven: Option<Instant>,
     crashes: VecDeque<Instant>,
 }
 
@@ -131,14 +160,20 @@ impl Course {
             id,
             again: start,
             closing: false,
+            asked: false,
             gone: false,
+            follows: None,
         };
         if self.has.is_none() && !again {
             self.has = Some(side);
             return Vec::new();
         }
         let (stage, until) = if again {
-            (Stage::Given { drew: None }, now + TO_RETURN)
+            let from_the_start = Stage::Given {
+                before: Some(0),
+                drew: None,
+            };
+            (from_the_start, now + TO_RETURN)
         } else {
             (Stage::Coming, now + TO_READY)
         };
@@ -161,9 +196,10 @@ impl Course {
     }
 
     /// What was to be started can't be.
-    pub fn not_started(&mut self, why: &str) -> Vec<Do> {
+    pub fn not_started(&mut self) -> Vec<Do> {
         match self.asked.take() {
-            Some(_) if self.has.is_some() => self.keep_the_old(why),
+            // It hasn't heard of the other one yet.
+            Some(_) if self.has.is_some() => Vec::new(),
             // Without a keeper it may do.
             Some((start, _)) => vec![Do::StepAside(start)],
             None => Vec::new(),
@@ -176,22 +212,30 @@ impl Course {
                 .is_some_and(|value| *value == Value::Bool(true))
         };
         if let Some(side) = self.side(id) {
-            if let Some(arguments) = word.get("window").and_then(|w| arguments_again(w)) {
-                side.again.arguments = arguments;
+            if let Some(window) = word.get("window") {
+                if let Some(arguments) = arguments_again(window) {
+                    side.again.arguments = arguments;
+                }
+                if let Some(follows) = window.get("follows") {
+                    side.follows = Some(match follows {
+                        Value::String(name) => name.clone(),
+                        other => other.to_string(),
+                    });
+                }
             }
             side.closing |= is("closing");
         }
         let mut todo = Vec::new();
         if self.has.as_ref().is_some_and(|side| side.id == id) {
             if is("closing") || is("withdraw") {
-                todo.extend(self.give_up_next(None));
+                todo.extend(self.give_up_next());
             }
             if let Some(start) = word.get("replace").and_then(start_of)
                 && self.asked.is_none()
             {
                 match self.next.as_ref().map(|next| next.stage) {
                     None => {}
-                    Some(Stage::Coming | Stage::Waiting) => todo.extend(self.give_up_next(None)),
+                    Some(Stage::Coming | Stage::Waiting) => todo.extend(self.give_up_next()),
                     // It's too late to change that.
                     Some(_) => return todo,
                 }
@@ -210,14 +254,16 @@ impl Course {
         let Some(next) = self.next.as_mut().filter(|next| next.side.id == id) else {
             return todo;
         };
-        if let Some(why) = word.get("cant") {
-            todo.extend(self.give_up_next(Some(why.as_str().unwrap_or("it can't"))));
+        if word.contains_key("cant") {
+            todo.extend(self.give_up_next());
         } else if is("ready") && next.stage == Stage::Coming {
             next.stage = Stage::Waiting;
             next.until = now + TO_QUIET;
-        } else if is("show") && matches!(next.stage, Stage::Given { .. }) {
+        } else if is("show")
+            && let Stage::Given { before, .. } = next.stage
+        {
             next.stage = Stage::Showing {
-                after: u32::MAX,
+                before: before.unwrap_or(0),
                 soon: Some(now + LAST_PICTURE),
             };
         }
@@ -228,14 +274,18 @@ impl Course {
         if self.has.as_ref().is_some_and(|side| side.id == id) {
             let side = self.has.take().expect("just seen");
             if side.closing || how.meant && !side.gone {
-                let mut todo = self.give_up_next(None);
+                let mut todo = self.give_up_next();
                 todo.push(Do::End(how.status));
                 return todo;
             }
             return match self.next.as_ref().map(|next| next.stage) {
-                None => self.start_again(side.again, how, sight, now),
+                None => {
+                    let unproven = self.unproven.take().is_some_and(|until| now < until);
+                    let before = self.before.take().filter(|_| unproven);
+                    self.start_again(before.unwrap_or(side.again), how, sight, now)
+                }
                 Some(stage) => {
-                    self.before = Some(side.again);
+                    self.before = Some(side.come_back());
                     // Otherwise the next one gets the window once it's ready.
                     if stage == Stage::Letting {
                         self.give(now)
@@ -249,7 +299,7 @@ impl Course {
             return Vec::new();
         };
         match &self.has {
-            Some(_) => self.keep_the_old("the new program ended"),
+            Some(_) => self.keep_the_old(),
             None if next.again && (how.meant || next.side.closing) => vec![Do::End(how.status)],
             None => {
                 let start = self.before.take().unwrap_or(next.side.again);
@@ -260,6 +310,7 @@ impl Course {
 
     /// The compositor has ended the connection, and every window with it.
     pub fn lost(&mut self, now: Instant) -> Vec<Do> {
+        self.unproven = None;
         let sides = [self.has.take(), self.next.take().map(|next| next.side)];
         let mut todo: Vec<Do> = Vec::new();
         todo.extend(sides.iter().flatten().map(|side| Do::Kill(side.id)));
@@ -286,11 +337,15 @@ impl Course {
         };
         let id = next.side.id;
         let late = now >= next.until;
+        if let Stage::Given { before, .. } = &mut next.stage {
+            before.get_or_insert_with(|| sight.pictures(id));
+        }
         match next.stage {
             Stage::Waiting if sight.quiet() || late || self.has.is_none() => {
-                let Some(old) = &self.has else {
+                let Some(old) = &mut self.has else {
                     return self.give(now);
                 };
+                old.asked = true;
                 next.stage = Stage::Letting;
                 next.until = now + TO_GONE;
                 vec![Do::Hold, Do::Say(old.id, json!({ "let_go": true }))]
@@ -300,24 +355,25 @@ impl Course {
                 next.until = now + TO_GONE;
                 self.has.iter().map(|old| Do::Kill(old.id)).collect()
             }
-            Stage::Given { drew: None } if sight.pictures(id) > 0 => {
-                next.stage = Stage::Given { drew: Some(now) };
+            Stage::Given { before, drew: None } if sight.pictures(id) > 0 => {
+                let drew = Some(now);
+                next.stage = Stage::Given { before, drew };
                 Vec::new()
             }
-            Stage::Given { drew: Some(drew) } if now >= drew + UNASKED => self.show(),
-            Stage::Showing { after, soon } => {
+            Stage::Given {
+                drew: Some(drew), ..
+            } if now >= drew + UNASKED => self.show(now),
+            Stage::Showing { before, soon } => {
                 let pictures = sight.pictures(id);
                 let waited = soon.is_none_or(|soon| now >= soon);
-                if pictures > 0 && (pictures > after || waited) {
-                    return self.show();
+                if pictures > before || waited && pictures > 0 {
+                    return self.show(now);
                 }
                 if late {
                     return self.too_late(id);
                 }
-                next.stage = Stage::Showing {
-                    after: after.min(pictures),
-                    soon: soon.filter(|_| !waited),
-                };
+                let soon = soon.filter(|_| !waited);
+                next.stage = Stage::Showing { before, soon };
                 Vec::new()
             }
             Stage::Coming | Stage::Given { .. } if late => self.too_late(id),
@@ -328,7 +384,9 @@ impl Course {
     pub fn next_turn(&self) -> Option<Instant> {
         let next = self.next.as_ref()?;
         Some(match next.stage {
-            Stage::Given { drew: Some(drew) } => next.until.min(drew + UNASKED),
+            Stage::Given {
+                drew: Some(drew), ..
+            } => next.until.min(drew + UNASKED),
             Stage::Showing { soon, .. } => soon.map_or(next.until, |soon| next.until.min(soon)),
             _ => next.until,
         })
@@ -350,28 +408,26 @@ impl Course {
         let Some(next) = &mut self.next else {
             return Vec::new();
         };
-        next.stage = Stage::Given { drew: None };
+        next.stage = Stage::Given {
+            before: None,
+            drew: None,
+        };
         next.until = now + TO_SHOW;
         let left = self.left.take().unwrap_or_else(|| json!({}));
         vec![Do::Pass(next.side.id, json!({ "yours": left }))]
     }
 
-    fn show(&mut self) -> Vec<Do> {
+    fn show(&mut self, now: Instant) -> Vec<Do> {
         let Some(next) = self.next.take() else {
             return Vec::new();
         };
         let mut todo = vec![Do::Show(next.side.id)];
         // Two seconds are enough to end; what mattered was written before `gone`.
-        todo.extend(
-            self.has
-                .take()
-                .map(|old| Do::Say(old.id, json!({ "end": true }))),
-        );
-        if !next.again {
-            // It works: what crashed earlier says nothing about this one.
-            self.crashes.clear();
+        if let Some(old) = self.has.take() {
+            todo.push(Do::Say(old.id, json!({ "end": true })));
+            self.before = Some(old.come_back());
         }
-        self.before = None;
+        self.unproven = (!next.again).then(|| now + TO_SETTLE);
         self.has = Some(next.side);
         todo
     }
@@ -384,33 +440,24 @@ impl Course {
         vec![Do::Kill(id)]
     }
 
-    fn give_up_next(&mut self, why: Option<&str>) -> Vec<Do> {
+    fn give_up_next(&mut self) -> Vec<Do> {
         self.asked = None;
         let Some(next) = self.next.take() else {
             return Vec::new();
         };
         let mut todo = vec![Do::Kill(next.side.id)];
-        if let Some(why) = why {
-            todo.extend(self.keep_the_old(why));
-        } else if matches!(
-            next.stage,
-            Stage::Letting | Stage::Given { .. } | Stage::Showing { .. }
-        ) {
-            todo.extend(self.keep_the_old("withdrawn"));
-        }
+        todo.extend(self.keep_the_old());
         todo
     }
 
-    fn keep_the_old(&mut self, why: &str) -> Vec<Do> {
+    /// Until it's asked to let go, a program hears nothing of the one that would follow it.
+    fn keep_the_old(&mut self) -> Vec<Do> {
         self.left = None;
-        let Some(old) = &mut self.has else {
+        let Some(old) = self.has.as_mut().filter(|old| old.asked) else {
             return Vec::new();
         };
-        old.gone = false;
-        vec![
-            Do::Say(old.id, json!({ "stay": { "why": why } })),
-            Do::LetThrough,
-        ]
+        (old.asked, old.gone) = (false, false);
+        vec![Do::Say(old.id, json!({ "stay": true })), Do::LetThrough]
     }
 
     fn start_again(
@@ -444,6 +491,7 @@ fn start_of(word: &Value) -> Option<Start> {
     Some(Start {
         program: word.get("program")?.as_str()?.into(),
         arguments: strings(word.get("arguments")).unwrap_or_default(),
+        tried: None,
     })
 }
 
