@@ -82,8 +82,7 @@ impl SavedKept {
     }
 
     fn has_prompts(&self, prompts: &RecoveredChatPrompts) -> bool {
-        let hash = digest(prompts);
-        self.prompts.iter().any(|saved| *saved == hash)
+        self.prompts.contains(&digest(prompts))
     }
 }
 

@@ -168,6 +168,9 @@ impl Window {
         let mut workspace = self.store.load_workspace(self.id, None).unwrap().unwrap();
         workspace.active_worktree = Some(format!("/{}", CardId::new()).into());
         workspace.cards.retain(|known| known.id != card);
+        if workspace.focused == Some(card) {
+            workspace.focused = None;
+        }
         workspace.chat_drafts.remove(&card);
         workspace.kept_chat_drafts.remove(&card);
         self.write(&workspace);
