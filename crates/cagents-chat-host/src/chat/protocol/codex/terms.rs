@@ -219,7 +219,7 @@ fn decision_label(asked: Asked, id: &str, value: &Value) -> String {
         "decline" | "deny" => "Deny",
         "cancel" if asked == Asked::Page => "Cancel",
         "cancel" if asked == Asked::Form => "Deny and cancel",
-        "cancel" => "Deny and stop the turn",
+        "cancel" => chat::DENY_AND_STOP,
         "grant-turn" => "Allow for this turn",
         "grant-session" => "Allow in this chat",
         "submit" => "Submit answers",

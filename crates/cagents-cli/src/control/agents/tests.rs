@@ -1375,11 +1375,30 @@ fn requests_say_what_each_action_does() {
         ),
         "{text}"
     );
-    let text = requests_lines(agent, &[claude], Handles::default());
+    let text = requests_lines(agent, std::slice::from_ref(&claude), Handles::default());
     assert!(
         text.contains("  --field Which crash report?=…  Report\n"),
         "{text}"
     );
+
+    // One the caller has no answer to give offers none, and still says what
+    // is asked.
+    let unanswerable = Request {
+        id: "theirs".into(),
+        description: "Ask the person to answer it.".into(),
+        actions: vec![],
+        ..claude
+    };
+    assert_eq!(
+        requests_lines(
+            agent,
+            std::slice::from_ref(&unanswerable),
+            Handles::default()
+        ),
+        "request theirs: Claude questions\n  Ask the person to answer it.\n  asks:  Report Which crash report?"
+    );
+    let text = requests_lines(agent, &[unanswerable, request.clone()], Handles::default());
+    assert!(text.contains(" plan-1 ACTION"), "{text}");
 
     // A patch keeps its tabs and shows what would act on the terminal.
     let patch = Request {

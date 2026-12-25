@@ -6004,6 +6004,14 @@ fn an_agent_gives_its_children_no_more_permission_than_its_own() {
         panic!("{asked:?}")
     };
     assert_eq!(asked.kind, chat::RequestKind::Approval);
+    assert_eq!(action_ids(asked), ["deny"]);
+    assert!(
+        asked
+            .description
+            .contains("so it can't approve its child's tool requests"),
+        "{}",
+        asked.description
+    );
     let control = |command| -> Result<Vec<chat::Request>, String> {
         match process(
             &host,
@@ -6042,6 +6050,7 @@ fn an_agent_gives_its_children_no_more_permission_than_its_own() {
         .try_into()
         .unwrap();
     assert_eq!(plan.kind, chat::RequestKind::Plan);
+    assert_eq!(action_ids(&plan), ["approve:manual", "deny"]);
     let answer_plan = |action: &str| {
         process(
             &host,
@@ -6181,6 +6190,7 @@ done
         panic!("{asked:?}")
     };
     assert_eq!(asked.kind, chat::RequestKind::Question);
+    assert_eq!(action_ids(asked), ["cancel"]);
     let answer = |action: &str| {
         process(
             &host,
@@ -6353,6 +6363,11 @@ fn a_person_approving_a_limited_agent_s_child_leaves_the_child_with_it() {
         std::fs::read_to_string(root.join("decisions")).unwrap(),
         "allow\nallow\ndeny\n"
     );
+}
+
+fn action_ids(request: &chat::Request) -> Vec<&str> {
+    let actions = request.actions.iter();
+    actions.map(|action| action.id.as_str()).collect()
 }
 
 fn pending(host: &SharedHost, authority: &Authority, agent: AgentId) -> Vec<chat::Request> {
@@ -6587,8 +6602,21 @@ fn an_owner_declines_a_background_request_its_settled_run_left_but_cannot_approv
     );
     assert!(!handle.is_completed());
 
+    let refusal = "The child's run has ended, so you can only refuse this request. Refuse it, then send the child a new message that asks for the work again, or ask the person to answer it in the child's pane in cagents.";
     let error = control(answer(&asked.id, "allow")).unwrap_err();
-    assert!(error.contains("only decline"), "{error}");
+    assert_eq!(error, refusal);
+    // The owner is offered what it may answer, and told why the rest is
+    // missing. The person, who asked above, may give every answer.
+    let [offered] = pending(&host, &owner, agent).try_into().unwrap();
+    assert_eq!(action_ids(&offered), ["deny"]);
+    assert!(
+        offered.description.ends_with(refusal),
+        "{}",
+        offered.description
+    );
+    let [every] = pending_requests(&host, agent).try_into().unwrap();
+    assert_eq!(action_ids(&every), ["allow", "deny"]);
+    assert_eq!(every, *asked);
     let error = control(Control::Interrupt {
         including_subagents: true,
     })
