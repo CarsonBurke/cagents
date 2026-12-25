@@ -336,6 +336,8 @@ pub enum SendError {
     Refused(String),
     /// The device could not be asked.
     Failed(String),
+    /// The device could not be reached, or stopped answering.
+    Lost(String),
 }
 
 /// The most bytes a person's attachment sends in one part. Smaller than
@@ -382,7 +384,6 @@ pub(super) fn connect_for_transfer(
     device: &str,
     refused: impl FnOnce(crate::device_service::Failure, &str) -> SendError,
 ) -> Result<crate::control::ControlClient, SendError> {
-    use crate::device_service::Failure;
     crate::device_service::connect_described(
         crate::agent_execution::Authority::from_environment(),
         crate::control::daemon_autostart_disabled(),
@@ -393,19 +394,63 @@ pub(super) fn connect_for_transfer(
                 .map_err(|error| error.to_string())
         },
         crate::device_service::ready_client_for_explicit_action,
-        failure,
+        Unopened::from,
     )
-    .map_err(|failure| match failure {
-        Failure::Failed(detail) => unreachable(device, &detail),
-        failure => refused(failure, device),
-    })
+    .map_err(|unopened| unopened.message(device, refused))
+}
+
+/// Why no connection for a transfer opened.
+#[cfg(feature = "ui")]
+pub(super) struct Unopened {
+    failure: crate::device_service::Failure,
+    /// The device gave no answer, rather than another computer, this one or
+    /// the device itself refusing.
+    lost: bool,
+}
+
+#[cfg(feature = "ui")]
+impl From<crate::control::ControlError> for Unopened {
+    fn from(error: crate::control::ControlError) -> Self {
+        Self {
+            lost: crate::device_service::gave_no_answer(&error),
+            failure: failure(error),
+        }
+    }
+}
+
+#[cfg(feature = "ui")]
+impl From<String> for Unopened {
+    fn from(message: String) -> Self {
+        Self {
+            lost: false,
+            failure: message.into(),
+        }
+    }
+}
+
+#[cfg(feature = "ui")]
+impl Unopened {
+    /// What a person reads: `refused` words every failure but the device not
+    /// being reached.
+    pub(super) fn message(
+        self,
+        device: &str,
+        refused: impl FnOnce(crate::device_service::Failure, &str) -> SendError,
+    ) -> SendError {
+        match self.failure {
+            crate::device_service::Failure::Failed(detail) if self.lost => {
+                unreachable(device, &detail)
+            }
+            failure => refused(failure, device),
+        }
+    }
 }
 
 /// What a person reads when the device could not be reached at all.
 #[cfg(feature = "ui")]
 fn unreachable(device: &str, detail: &str) -> SendError {
     let detail = crate::device::newest_stream_diagnostic().unwrap_or_else(|| detail.to_owned());
-    SendError::Failed(format!(
+    SendError::Lost(format!(
         "Can't reach {device} ({}).",
         detail.trim_end_matches('.')
     ))
@@ -423,16 +468,18 @@ pub(super) fn part_failure(
 ) -> SendError {
     use crate::control::ControlError;
     if crate::control::is_timeout_error(&error) {
-        return SendError::Failed(format!(
+        return SendError::Lost(format!(
             "{device} stopped responding while the {noun} was sent."
         ));
     }
     match error {
+        ControlError::ConnectionRejected { .. } => SendError::Failed(format!(
+            "The connection to {device} ended while the {noun} was sent."
+        )),
         ControlError::ConnectionClosed
-        | ControlError::ConnectionRejected { .. }
-        | ControlError::Frame(crate::terminal::ipc::FrameError::Io(_)) => SendError::Failed(
-            format!("The connection to {device} ended while the {noun} was sent."),
-        ),
+        | ControlError::Frame(crate::terminal::ipc::FrameError::Io(_)) => SendError::Lost(format!(
+            "The connection to {device} ended while the {noun} was sent."
+        )),
         error => other(failure(error), device),
     }
 }
@@ -900,7 +947,7 @@ mod tests {
         );
         assert_eq!(
             stalled,
-            SendError::Failed("desktop stopped responding while the image was sent.".into())
+            SendError::Lost("desktop stopped responding while the image was sent.".into())
         );
         for lost in [
             ControlError::ConnectionClosed,
@@ -908,9 +955,7 @@ mod tests {
         ] {
             assert_eq!(
                 part_failure(lost, "desktop", "file", words),
-                SendError::Failed(
-                    "The connection to desktop ended while the file was sent.".into()
-                )
+                SendError::Lost("The connection to desktop ended while the file was sent.".into())
             );
         }
         let refused = part_failure(

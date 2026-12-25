@@ -8,6 +8,8 @@ pub(super) struct ExternalOpensState {
     pub(super) device_file_opens: HashMap<uuid::Uuid, DeviceFileOpen>,
     /// Device files open in this computer's app whose saves go back to the device.
     pub(super) device_copies: HashMap<uuid::Uuid, device_copy::EditedCopy>,
+    /// Those going to the device again now that it answers.
+    pub(super) copies_returning: device_copy::Returning,
     /// Images the app stores itself being copied for another app, by
     /// digest, with the progress notice of one read from the device.
     pub(super) stored_image_opens: HashMap<String, Option<TransientNotice>>,

@@ -2405,9 +2405,9 @@ pub fn request_observed_unless(
             revision: Some(looked.revision),
         }),
         Err(file_replace::Failure::Outdated) => Err(ReadOnly::NotText),
-        Err(
-            file_replace::Failure::Failed(message) | file_replace::Failure::Unanswered(message),
-        ) => Err(ReadOnly::Unreadable(message)),
+        Err(file_replace::Failure::Failed(reason) | file_replace::Failure::Unanswered(reason)) => {
+            Err(ReadOnly::Unreadable(reason.text))
+        }
     }
 }
 
@@ -2430,14 +2430,58 @@ pub fn request_editor_save(
 /// A publication can be confirmed even if its response cannot name the
 /// resulting revision. Write-back reads it again and keeps any sync warning.
 #[cfg(feature = "ui")]
-pub fn request_editor_write(request: editor::Request) -> Result<editor::Saved, FileSaveFailure> {
+pub fn request_editor_write(
+    request: editor::Request,
+) -> Result<editor::Saved, copy_edits::SaveFailure> {
+    use copy_edits::SaveFailure;
+    editor_write(request).map_err(|failure| {
+        if failure.outcome_unknown {
+            SaveFailure::Unanswered(failure.reason)
+        } else {
+            SaveFailure::Failed(failure.reason)
+        }
+    })
+}
+
+/// [`FileSaveFailure`] that says whether the device answered at all.
+#[cfg(feature = "ui")]
+struct WriteFailure {
+    reason: copy_edits::Reason,
+    outcome_unknown: bool,
+}
+
+#[cfg(feature = "ui")]
+fn write_failure(error: crate::control::ControlError) -> WriteFailure {
+    let lost = gave_no_answer(&error);
+    let failure = editor_save_failure(error);
+    WriteFailure {
+        reason: copy_edits::Reason {
+            text: failure.message,
+            lost,
+        },
+        outcome_unknown: failure.outcome_unknown,
+    }
+}
+
+/// Why a request a save needs, which itself writes nothing, failed.
+#[cfg(feature = "ui")]
+fn save_reason(error: crate::control::ControlError) -> copy_edits::Reason {
+    let lost = gave_no_answer(&error);
+    copy_edits::Reason {
+        text: reader_message(error),
+        lost,
+    }
+}
+
+#[cfg(feature = "ui")]
+fn editor_write(request: editor::Request) -> Result<editor::Saved, WriteFailure> {
     use crate::terminal_ipc::capabilities::Capability;
 
-    let unasked = |message: String| FileSaveFailure {
-        message,
+    let unasked = |reason: copy_edits::Reason| WriteFailure {
+        reason,
         outcome_unknown: false,
     };
-    let mut client = editor_client().map_err(unasked)?;
+    let mut client = editor_client_or(save_reason).map_err(unasked)?;
     if !client.supports(Capability::DeviceEditorFile) {
         return Err(unasked(
             "Update the selected device's cagents daemon before saving this file.".into(),
@@ -2448,11 +2492,11 @@ pub fn request_editor_write(request: editor::Request) -> Result<editor::Saved, F
         Ok(None) => Err(unasked(
             "This device does not support versioned file saves.".into(),
         )),
-        Ok(Some(_)) => Err(FileSaveFailure {
-            message: "Unexpected device editor reply".into(),
+        Ok(Some(_)) => Err(WriteFailure {
+            reason: "Unexpected device editor reply".into(),
             outcome_unknown: true,
         }),
-        Err(error) => Err(editor_save_failure(error)),
+        Err(error) => Err(write_failure(error)),
     }
 }
 
@@ -2506,12 +2550,20 @@ fn connect_unless<'token, E: From<String>>(
 
 #[cfg(feature = "ui")]
 fn editor_client() -> Result<crate::control::ControlClient, String> {
+    editor_client_or(reader_message)
+}
+
+/// [`editor_client`] whose failure `describe` words.
+#[cfg(feature = "ui")]
+fn editor_client_or<E: From<String>>(
+    describe: impl FnMut(crate::control::ControlError) -> E,
+) -> Result<crate::control::ControlClient, E> {
     connect_described(
         crate::agent_execution::Authority::from_environment(),
         crate::control::daemon_autostart_disabled(),
         || crate::terminal::ipc::daemon_socket_path().map_err(|error| error.to_string()),
         ready_client,
-        reader_message,
+        describe,
     )
 }
 
@@ -2924,6 +2976,16 @@ fn request_read_failure_from(
         }
     } else {
         read_failure_from(device, diagnostic, error)
+    }
+}
+
+/// Whether the device said nothing to what failed with `error`: it couldn't
+/// be reached, or the connection ended or went silent first.
+#[cfg(feature = "ui")]
+fn gave_no_answer(error: &crate::control::ControlError) -> bool {
+    match error {
+        crate::control::ControlError::NotSent(error) => gave_no_answer(error),
+        error => connection_lost(error) || crate::control::is_timeout_error(error),
     }
 }
 

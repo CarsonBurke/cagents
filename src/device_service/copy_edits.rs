@@ -661,10 +661,10 @@ pub enum Sent {
     Resend(Base),
     /// The device refused it or was never asked: it holds nothing of this
     /// save.
-    Failed(String),
+    Failed(Reason),
     /// The device didn't say how it went, and what it holds since doesn't
     /// tell: it may hold what was sent, now or in a moment.
-    Unconfirmed(String),
+    Unconfirmed(Reason),
     /// Not sent: it isn't text the device's editor saves, and the device's
     /// cagents saves nothing else.
     Outdated,
@@ -689,26 +689,37 @@ pub enum Save {
     },
 }
 
+/// Why a save didn't happen, or can't be told to have.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Reason {
+    pub text: String,
+    /// The device gave no answer: it couldn't be reached, or the connection
+    /// to it ended or went silent first. Otherwise this is what the device or
+    /// this computer answered.
+    pub lost: bool,
+}
+
+impl From<String> for Reason {
+    fn from(text: String) -> Self {
+        Self { text, lost: false }
+    }
+}
+
+impl From<&str> for Reason {
+    fn from(text: &str) -> Self {
+        text.to_owned().into()
+    }
+}
+
 /// Why a [`Save`] gave no answer.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SaveFailure {
     /// See [`Sent::Outdated`].
     Outdated,
     /// Nothing was written.
-    Failed(String),
+    Failed(Reason),
     /// It may have been written.
-    Unanswered(String),
-}
-
-#[cfg(feature = "ui")]
-impl From<super::FileSaveFailure> for SaveFailure {
-    fn from(failure: super::FileSaveFailure) -> Self {
-        if failure.outcome_unknown {
-            Self::Unanswered(failure.message)
-        } else {
-            Self::Failed(failure.message)
-        }
-    }
+    Unanswered(Reason),
 }
 
 /// Saves `content`, which `copy` holds, from `record`, as it was before this
@@ -781,7 +792,7 @@ pub fn send(
             let failure = saved.durability_error.clone().unwrap_or_else(|| {
                 "Could not confirm the revision after saving on the device.".into()
             });
-            (Sent::Unconfirmed(failure), saved.durability_error)
+            (Sent::Unconfirmed(failure.into()), saved.durability_error)
         }
         Err(SaveFailure::Outdated) => {
             keep(record);
@@ -1238,7 +1249,9 @@ mod tests {
         let Save::Text(request) = save else {
             panic!("text goes through the editor");
         };
-        let Reply::Saved(saved) = execute(request).map_err(SaveFailure::Failed)? else {
+        let Reply::Saved(saved) =
+            execute(request).map_err(|refusal| SaveFailure::Failed(refusal.into()))?
+        else {
             panic!("expected an editor save reply");
         };
         Ok(saved)

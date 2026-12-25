@@ -82,6 +82,8 @@ impl Cagents {
             // saved ones it couldn't be asked about.
             self.release_owed_terminals(),
             self.recheck_unavailable_saved_terminals(),
+            // The edits it gave no answer to go to it again.
+            self.send_unanswered_device_copies(),
         ])
     }
 

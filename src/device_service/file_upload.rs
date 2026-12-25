@@ -837,7 +837,7 @@ pub(super) fn send_saved(
     path: &std::path::Path,
     sha256: &str,
     mut sent: impl FnMut(u64, u64),
-) -> Result<std::path::PathBuf, String> {
+) -> Result<std::path::PathBuf, super::copy_edits::Reason> {
     send_source(
         || {
             let source = Source::snapshot(path, Rule::Terminal, &|| Ok(()))?;
@@ -858,12 +858,16 @@ pub(super) fn send_saved(
         &Cancellation::default(),
     )
     .map_err(|error| {
-        let (SendError::Refused(message) | SendError::Failed(message)) = error;
+        let (message, lost) = match error {
+            SendError::Refused(message) | SendError::Failed(message) => (message, false),
+            SendError::Lost(message) => (message, true),
+        };
         // The person saved a file rather than pasting one, and the notice
         // offers to try again.
-        message
+        let text = message
             .strip_suffix(Rule::Terminal.retry())
-            .map_or(message.clone(), |message| message.trim_end().to_owned())
+            .map_or(message.clone(), |message| message.trim_end().to_owned());
+        super::copy_edits::Reason { text, lost }
     })
 }
 
