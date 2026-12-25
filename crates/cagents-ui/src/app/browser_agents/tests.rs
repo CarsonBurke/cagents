@@ -286,6 +286,33 @@ fn an_agents_page_is_titled_for_its_agent() {
 }
 
 #[test]
+fn browser_agent_indicator_resolves_owner_provider_and_open_session() {
+    let (mut app, card, browser) = app_with_agent_page(BrowserControl::Agent);
+    let owner_lineage = app.workspace_model.browser_agents[0].lineage.0;
+    let dir = tempfile::tempdir().unwrap();
+    let owner_session = crate::chat::fresh_session(
+        Provider::Codex,
+        owner_lineage,
+        dir.path().to_path_buf(),
+        &crate::account::Account::system(Provider::Codex),
+    )
+    .unwrap();
+    let owner_card = CardState {
+        id: CardId::new(),
+        kind: CardKind::Chat(owner_session),
+        ..super::super::tests::terminal_card_state()
+    };
+    Arc::make_mut(&mut app.durable).cards.push(owner_card);
+
+    let agent = app.browser_agent(browser).unwrap();
+    assert_eq!(
+        app.browser_agent_owner(agent),
+        (Some(Provider::Codex), Some((owner_lineage, false)))
+    );
+    assert!(app.browser_agent_indicator(card, browser).is_some());
+}
+
+#[test]
 fn a_hand_over_is_asked_for_once_and_never_for_an_ended_page() {
     let (mut app, _, browser) = app_with_agent_page(BrowserControl::Agent);
     drop(app.update_browser_agent(Action::SetControl {
