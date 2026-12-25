@@ -2307,6 +2307,7 @@ impl HostState {
     pub(super) fn chat_added(&mut self, id: TerminalId) {
         self.stopped_automation_chats.remove(&id);
         self.services.sandbox_approvals().remove_chat(id);
+        self.native_actor_outcomes.forget(id);
         self.sync_claude_settings_watch(id);
         if let (Some(work), Some(record)) = (self.services.work(), self.chats.get(&id)) {
             work.chat_added(id, record.session().launch.provider);
@@ -2759,6 +2760,7 @@ impl HostState {
         let record = self.chats.remove(&id)?;
         self.services.sandbox_approvals().remove_chat(id);
         self.claude_settings.unwatch(id);
+        self.native_actor_outcomes.forget(id);
         self.chat_work_instances.remove(&id);
         self.execution.remove_console_run_read(id);
         self.stopped_automation_chats.remove(&id);

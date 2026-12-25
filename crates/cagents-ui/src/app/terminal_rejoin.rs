@@ -113,6 +113,7 @@ impl Refused {
         use crate::terminal_ipc::FrameError;
         let message = error.to_string();
         match error {
+            ControlError::NotSent(error) => Self::connecting(*error, daemon_missing),
             ControlError::Connect(_)
             | ControlError::Configure(_)
             | ControlError::Frame(FrameError::Io(_))

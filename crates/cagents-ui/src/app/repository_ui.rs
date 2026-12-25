@@ -20,6 +20,7 @@ pub(super) struct EditorProjectionInputs {
     card: Option<CardState>,
     selected_path: Option<PathBuf>,
     worktree: PathBuf,
+    shows_diff: bool,
     blocks_navigation: bool,
     navigation: Option<(PathBuf, bool)>,
     focused: Option<CardId>,
@@ -53,6 +54,7 @@ impl EditorProjectionInputs {
             card: app.card_state(card).cloned(),
             selected_path: runtime.selected_path().map(Path::to_path_buf),
             worktree: runtime.descriptor.worktree.clone(),
+            shows_diff: runtime.shows_diff(),
             blocks_navigation: runtime.blocks_navigation(),
             navigation: app
                 .durable

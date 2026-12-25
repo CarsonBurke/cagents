@@ -1165,6 +1165,9 @@ impl Cagents {
         {
             return Task::none();
         }
+        // A retry supersedes the previous failure so an identical second
+        // failure changes the status bar's live region and is announced again.
+        self.resolve_notice(NoticeKey::WindowCloseSave);
         if self.session.is_none() {
             self.snapshot_workspace_scope();
             let workspace = self.persistent_workspace();

@@ -655,6 +655,10 @@ pub(super) fn notice_restore_id(id: u64) -> String {
     format!("chrome.notices.restore.{id}")
 }
 
+pub(super) fn notice_release_notes_id(id: u64) -> String {
+    format!("chrome.notices.release-notes.{id}")
+}
+
 pub(super) fn notice_show_window_id(id: u64) -> String {
     format!("chrome.notices.show-window.{id}")
 }
@@ -3159,7 +3163,9 @@ impl Cagents {
             _ if self.first_send_held(id) => Some(busy("Waiting to send")),
             _ if self.terminal_switch_pending(id) => Some(busy("Switching to chat")),
             _ if self.chat_account_move_pending(id) => Some(busy("Moving account")),
-            _ if self.chat_start_pending(id) => Some(busy("Updating chat")),
+            _ if self.chat_start_pending(id) && !self.chat_reconnects_quietly(id) => {
+                Some(busy("Updating chat"))
+            }
             _ if self.saved_terminal_current(id).is_some() => {
                 self.saved_terminal_status(id).map(from_pair)
             }
