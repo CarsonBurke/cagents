@@ -14,6 +14,46 @@ pub(super) enum PushEvidence {
     Unclear,
 }
 
+/// The configuration that decides where a repository's branches publish.
+#[derive(Default)]
+struct PublishingConfig {
+    remotes: Vec<RemoteRecord>,
+    values: BTreeMap<String, String>,
+}
+
+impl PublishingConfig {
+    fn remote(&self, branch: &ValidatedBranchName) -> Option<&RemoteRecord> {
+        let branch = branch.as_str();
+        let selected = self
+            .values
+            .get(&format!("branch.{branch}.pushremote"))
+            .or_else(|| self.values.get("remote.pushdefault"))
+            .or_else(|| self.values.get(&format!("branch.{branch}.remote")));
+        let named = |name: &str| self.remotes.iter().find(|remote| remote.name == name);
+        match selected {
+            Some(name) => named(name),
+            None => named("origin").or(match self.remotes.as_slice() {
+                [only] => Some(only),
+                _ => None,
+            }),
+        }
+    }
+
+    /// Whether an `includeIf` can give another checkout other values. Git
+    /// lists one whether or not its condition holds here.
+    fn is_conditional(&self) -> bool {
+        self.values.keys().any(|key| key.starts_with("includeif."))
+    }
+}
+
+/// The common Git directory `worktree` takes its configuration from, or `None`
+/// when it may have some of its own in a `config.worktree`.
+fn shared_configuration(worktree: &Path) -> Option<PathBuf> {
+    let directories = crate::project_location::git_directories(worktree)?;
+    let own = directories.private.join("config.worktree");
+    matches!(fs::exists(own), Ok(false)).then_some(directories.common)
+}
+
 impl RepositoryService<SystemProcessExecutor> {
     /// Git on this machine. Status reads go through this process's private
     /// index copies once [`PrivateIndexes::enable`] has been called.
@@ -60,6 +100,11 @@ impl<E: ProcessExecutor> GitQuery<'_, E> {
             .through_private_index(worktree, self.command, refresh);
         self.command = command;
         self.copy = copy;
+        self
+    }
+
+    pub fn stdin(mut self, input: impl Into<Vec<u8>>) -> Self {
+        self.command = self.command.stdin(input);
         self
     }
 
@@ -514,10 +559,10 @@ impl<E: ProcessExecutor> RepositoryService<E> {
     }
 
     /// Refuses removing `worktree` while its detached HEAD holds commits that
-    /// no branch, remote-tracking branch or tag contains. Removing the
-    /// worktree drops its HEAD, the one thing that points at them, so they
-    /// would be lost without a word. A worktree on a branch keeps its commits
-    /// on that branch and is never refused.
+    /// none of [`Self::keeping_revisions`] contains. Removing the worktree
+    /// drops its HEAD, the one thing sure to point at them, so they could be
+    /// lost without a word. A worktree on a branch keeps its commits on that
+    /// branch and is never refused.
     ///
     /// The count runs from `repository` against the commit Git listed, so it
     /// works for a worktree whose directory is already gone. A count that
@@ -531,17 +576,17 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         match self.unkept_commits(repository, worktree, cancellation)? {
             None => Ok(()),
             Some((short, count)) => Err(format!(
-                "Detached HEAD {short} has {count} commit{} on no branch, tag or remote, \
-                 which deleting the worktree would lose. Keep {} on a branch first, \
-                 for example with `git branch NAME {short}`.",
+                "Detached HEAD {short} has {count} commit{} on no branch or tag here, which \
+                 deleting the worktree could lose, pushed or not. Keep {} on a branch \
+                 first, for example with `git branch NAME {short}`.",
                 if count == 1 { "" } else { "s" },
                 if count == 1 { "it" } else { "them" },
             )),
         }
     }
 
-    /// The detached HEAD of `worktree`, shortened, and how many commits only
-    /// it holds, when there are any.
+    /// The detached HEAD of `worktree`, shortened, and how many commits of its
+    /// none of [`Self::keeping_revisions`] contains, when there are any.
     pub(super) fn unkept_commits(
         &self,
         repository: &Path,
@@ -559,27 +604,16 @@ impl<E: ProcessExecutor> RepositoryService<E> {
             );
         };
         let short = head.get(..12).unwrap_or(head);
-        let command = self
-            .git_read(
-                repository,
-                [
-                    "rev-list",
-                    "--count",
-                    head,
-                    "--not",
-                    "--branches",
-                    "--remotes",
-                    "--tags",
-                ],
-            )
-            .timeout(Duration::from_secs(30))
-            .output_limits(64, 64 * 1024);
         let count = self
-            .run_checked(&command, cancellation)
-            .map_err(RepositoryError::from)
-            .and_then(|output| {
-                let parsed = parse_utf8_line(&output.stdout, "rev-list count")?;
-                parsed
+            .keeping_revisions(repository, cancellation)
+            .and_then(|keeping| {
+                let command = self
+                    .git_read(repository, ["rev-list", "--count", head, "--not"])
+                    .args(keeping)
+                    .timeout(Duration::from_secs(30))
+                    .output_limits(64, 64 * 1024);
+                let output = self.run_checked(&command, cancellation)?;
+                parse_utf8_line(&output.stdout, "rev-list count")?
                     .parse::<u64>()
                     .map_err(|_| RepositoryError::InvalidOutput {
                         field: "rev-list count",
@@ -588,8 +622,8 @@ impl<E: ProcessExecutor> RepositoryService<E> {
             })
             .map_err(|error| {
                 format!(
-                    "Could not check whether detached HEAD {short} has commits on no branch, \
-                     tag or remote, so the worktree was kept: {error}"
+                    "Could not check whether detached HEAD {short} has commits on no branch \
+                     or tag, so the worktree was kept: {error}"
                 )
             })?;
         Ok((count > 0).then(|| (short.to_owned(), count)))
@@ -829,6 +863,33 @@ impl<E: ProcessExecutor> RepositoryService<E> {
                 process: Box::new(output),
             }),
         }
+    }
+
+    /// [`Self::list_worktrees`] by the folders a person works in: a
+    /// submodule's main checkout, which Git lists as the directory holding
+    /// its data, takes the path of its own folder. So does one made with
+    /// `--separate-git-dir`, if `repository` is that folder.
+    pub(crate) fn list_checkouts(
+        &self,
+        repository: &Path,
+        cancellation: &CancellationToken,
+    ) -> Result<Vec<WorktreeRecord>, RepositoryError> {
+        let mut worktrees = self.list_worktrees(repository, cancellation)?;
+        // Git lists the main checkout first.
+        let key = worktrees
+            .first()
+            .map(|main| main.path.clone())
+            .filter(|path| path.join("HEAD").is_file());
+        if let Some(key) = key {
+            crate::project_location::resolve_primary_row(
+                &mut worktrees,
+                repository,
+                None,
+                &key,
+                cancellation,
+            );
+        }
+        Ok(worktrees)
     }
 
     pub fn status(
@@ -2025,6 +2086,9 @@ impl<E: ProcessExecutor> RepositoryService<E> {
                     "--no-tags",
                     "--no-recurse-submodules",
                     "--no-write-fetch-head",
+                    // It could remove the unfinished record of a worktree that
+                    // is made meanwhile.
+                    "--no-auto-maintenance",
                     "--refmap=",
                     "--end-of-options",
                     remote,
@@ -2238,14 +2302,27 @@ impl<E: ProcessExecutor> RepositoryService<E> {
                 // index read, even if that pathname is replaced afterward.
                 let root = fs_safety::Root::open(worktree);
                 let stages = self.index_entries(worktree, old_path, cancellation)?;
+                let stage = |number: u8| stages.iter().find(|entry| entry.stage == number);
+                let unmerged = stage(0).is_none() && (1..=3).any(|number| stage(number).is_some());
+                // The sides are still worth showing when this can't be read:
+                // only choosing one isn't offered.
+                #[cfg(any(feature = "ui", feature = "host"))]
+                let conflict = match &root {
+                    Ok(root) if unmerged => self
+                        .named_conflict(root, &request.path, &stages, cancellation)
+                        .ok()
+                        .map(Box::new),
+                    _ => None,
+                };
+                #[cfg(not(any(feature = "ui", feature = "host")))]
+                let conflict = None;
                 let mut worktree_side = match root {
                     Ok(root) => read_worktree_side(&root, &request.path),
                     Err(error) => DiffSide::Unreadable {
                         reason: error.to_string(),
                     },
                 };
-                let stage = |number: u8| stages.iter().find(|entry| entry.stage == number);
-                if stage(0).is_none() && (1..=3).any(|number| stage(number).is_some()) {
+                if unmerged {
                     // An unmerged path has no stage 0. Treating that absence as
                     // an empty old side would claim the file was added, so the
                     // three conflict stages are reported instead.
@@ -2254,6 +2331,7 @@ impl<E: ProcessExecutor> RepositoryService<E> {
                         ours: self.entry_side(worktree, stage(2), cancellation)?,
                         theirs: self.entry_side(worktree, stage(3), cancellation)?,
                         worktree: worktree_side,
+                        conflict,
                     });
                 }
                 let staged = self.entry_side(worktree, stage(0), cancellation)?;
@@ -2922,36 +3000,68 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         branch: &ValidatedBranchName,
         cancellation: &CancellationToken,
     ) -> Result<Option<RemoteRecord>, RepositoryError> {
+        let config = self.publishing_config(worktree, cancellation)?;
+        Ok(config.remote(branch).cloned())
+    }
+
+    /// What [`Self::branch_remote`] answers for each checkout and its branch,
+    /// in their order, with `None` for one it can't read. Checkouts of one
+    /// repository share a read of its configuration, unless theirs may differ.
+    pub fn branch_remotes<'a>(
+        &self,
+        checkouts: impl IntoIterator<Item = (&'a Path, &'a str)>,
+        cancellation: &CancellationToken,
+    ) -> Vec<Option<RemoteRecord>> {
+        let mut shared = HashMap::new();
+        checkouts
+            .into_iter()
+            .map(|(worktree, branch)| {
+                let branch = ValidatedBranchName::parse(branch).ok()?;
+                if let Some(common) = shared_configuration(worktree)
+                    && let Some(config) = shared.entry(common).or_insert_with(|| {
+                        self.publishing_config(worktree, cancellation)
+                            .ok()
+                            .filter(|config| !config.is_conditional())
+                    })
+                {
+                    return config.remote(&branch).cloned();
+                }
+                self.branch_remote(worktree, &branch, cancellation)
+                    .ok()
+                    .flatten()
+            })
+            .collect()
+    }
+
+    fn publishing_config(
+        &self,
+        worktree: &Path,
+        cancellation: &CancellationToken,
+    ) -> Result<PublishingConfig, RepositoryError> {
         let command = self.git_read(
             worktree,
-            ["config", "-z", "--get-regexp", r"^(remote|branch)\."],
+            [
+                "config",
+                "-z",
+                "--get-regexp",
+                r"^(remote|branch|includeif)\.",
+            ],
         );
         let output = self.run(&command, cancellation)?;
         if !output.success {
             return if output.exit_code == Some(1) {
-                Ok(None)
+                Ok(PublishingConfig::default())
             } else {
                 Err(git_failure(&command, output).into())
             };
         }
-        let config = String::from_utf8_lossy(&output.stdout).into_owned();
-        let remotes = invalid_output(parse_remote_config(&output.stdout), output)?;
-        let values: BTreeMap<_, _> = config
+        let values = String::from_utf8_lossy(&output.stdout)
             .split('\0')
             .filter_map(|entry| entry.split_once('\n'))
+            .map(|(key, value)| (key.to_owned(), value.to_owned()))
             .collect();
-        let selected = values
-            .get(format!("branch.{}.pushremote", branch.as_str()).as_str())
-            .or_else(|| values.get("remote.pushdefault"))
-            .or_else(|| values.get(format!("branch.{}.remote", branch.as_str()).as_str()));
-        Ok(match selected {
-            Some(name) => remotes.into_iter().find(|remote| remote.name == *name),
-            None => remotes
-                .iter()
-                .find(|remote| remote.name == "origin")
-                .cloned()
-                .or_else(|| (remotes.len() == 1).then(|| remotes[0].clone())),
-        })
+        let remotes = invalid_output(parse_remote_config(&output.stdout), output)?;
+        Ok(PublishingConfig { remotes, values })
     }
 
     pub(super) fn branch_config(
@@ -3642,7 +3752,10 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         cancellation: &CancellationToken,
     ) -> Result<CreateWorktreeRequest, RepositoryError> {
         let discovered = self.discover(&input.repository, cancellation)?;
-        let repository = discovered.worktree_root.unwrap_or(discovered.common_dir);
+        let common_dir = discovered.common_dir;
+        let repository = discovered
+            .worktree_root
+            .unwrap_or_else(|| common_dir.clone());
         let output = self.run_checked(&self.refs_command(&repository), cancellation)?;
         let refs = parse_refs(&output.stdout)?;
         let remotes = self.remotes(&repository, cancellation)?;
@@ -3728,7 +3841,7 @@ impl<E: ProcessExecutor> RepositoryService<E> {
                 "An existing branch keeps its history; clear the base override or choose a new branch".into()
             ).into());
         }
-        let listed = self.list_worktrees(&repository, cancellation)?;
+        let listed = self.list_checkouts(&repository, cancellation)?;
         let (base, track) = if let Some((remote, name)) = selected_remote {
             (
                 BaseRevision::remote_ref(format!("refs/remotes/{remote}/{name}"))?,
@@ -3797,16 +3910,29 @@ impl<E: ProcessExecutor> RepositoryService<E> {
             worktree.branch.as_deref() == Some(branch.full_ref().as_str())
                 && !missing_registration(worktree, &destination)
         }) {
-            return Err(ValidationError::BranchCheckedOut {
-                branch: branch.as_str().to_owned(),
-                path: worktree.path.clone(),
-                missing: !worktree.path.exists(),
-            }
-            .into());
+            return Err(self.branch_in_use(
+                &repository,
+                &common_dir,
+                &destination,
+                &branch,
+                worktree,
+                cancellation,
+            ));
         }
         // Said after it, as the folder in the way is often that worktree's.
         if inspect_destination(&destination) != DestinationResidualState::Absent {
             return Err(ValidationError::DestinationOccupied.into());
+        }
+        if replaces_missing {
+            // Asked again right before Git runs; the form can say it now.
+            self.replaceable_worktree(
+                &repository,
+                &common_dir,
+                &destination,
+                &branch,
+                &listed,
+                cancellation,
+            )?;
         }
         Ok(CreateWorktreeRequest {
             replaces_missing,
@@ -4014,6 +4140,105 @@ impl<E: ProcessExecutor> RepositoryService<E> {
                 )
                 .env("GIT_NO_LAZY_FETCH", "1"),
         })
+    }
+
+    /// The missing worktree whose record the creation of `journal` replaces, if
+    /// Git still lists it, once nothing in it would be lost.
+    pub(super) fn replaced_worktree(
+        &self,
+        journal: &WorktreeJournal,
+        cancellation: &CancellationToken,
+    ) -> Result<Option<MissingWorktree>, RepositoryError> {
+        let request = &journal.request;
+        self.replaceable_worktree(
+            &request.repository,
+            &journal.common_dir,
+            &request.destination,
+            &request.branch,
+            &self.list_worktrees(&request.repository, cancellation)?,
+            cancellation,
+        )
+    }
+
+    /// The missing worktree whose record a new one on `branch` at
+    /// `destination` replaces, if it is `listed`. Refuses while that record
+    /// holds what no snapshot keeps: `git worktree add --force` drops it
+    /// without a look.
+    fn replaceable_worktree(
+        &self,
+        repository: &Path,
+        common_dir: &Path,
+        destination: &Path,
+        branch: &ValidatedBranchName,
+        listed: &[WorktreeRecord],
+        cancellation: &CancellationToken,
+    ) -> Result<Option<MissingWorktree>, RepositoryError> {
+        let Some(record) = listed.iter().find(|record| record.path == destination) else {
+            return Ok(None);
+        };
+        MissingWorktree::check(
+            self,
+            repository,
+            common_dir,
+            record,
+            &MissingWorktree::elsewhere(record, destination, branch),
+            cancellation,
+        )
+        .map(Some)
+        .map_err(|refusal| self.missing_refusal(refusal, cancellation))
+    }
+
+    /// Why `branch`, which `worktree` has checked out, can't be at
+    /// `destination` too. A `worktree` whose folder is gone lets go of it only
+    /// with Git's record, so the command for that is given once nothing would
+    /// go along.
+    pub(super) fn branch_in_use(
+        &self,
+        repository: &Path,
+        common_dir: &Path,
+        destination: &Path,
+        branch: &ValidatedBranchName,
+        worktree: &WorktreeRecord,
+        cancellation: &CancellationToken,
+    ) -> RepositoryError {
+        let missing = !worktree.path.exists();
+        if missing
+            && let Err(refusal) = MissingWorktree::check_unsaved(
+                self,
+                repository,
+                common_dir,
+                worktree,
+                &MissingWorktree::elsewhere(worktree, destination, branch),
+                cancellation,
+            )
+        {
+            return self.missing_refusal(refusal, cancellation);
+        }
+        ValidationError::BranchCheckedOut {
+            branch: branch.as_str().to_owned(),
+            path: worktree.path.clone(),
+            missing,
+        }
+        .into()
+    }
+
+    /// A `refusal` of [`MissingWorktree`], which a cancelled check gives too.
+    fn missing_refusal(
+        &self,
+        refusal: String,
+        cancellation: &CancellationToken,
+    ) -> RepositoryError {
+        if cancellation.is_cancelled() {
+            process_failure(
+                &CommandSpec::new(&self.git),
+                ProcessFailureKind::Cancelled,
+                "termination requested before Git",
+                false,
+            )
+            .into()
+        } else {
+            RepositoryError::ReplacesWork(refusal)
+        }
     }
 
     pub fn create_worktree_command(

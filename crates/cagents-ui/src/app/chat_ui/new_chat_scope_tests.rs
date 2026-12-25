@@ -242,6 +242,71 @@ fn a_key_that_chooses_a_project_twice_starts_no_chat() {
     }
 }
 
+/// The project list opened with a click leaves the keyboard in the message,
+/// where the next Enter used to send it from under the list.
+#[test]
+fn keys_after_a_click_on_the_project_are_the_lists() {
+    use crate::app::tests::Keyboard;
+    use keyboard::key::Named;
+    let Fixture { mut app, card, .. } = new_chat();
+    app.settings.chat_enter_sends = true;
+    drop(app.workspace.resize_viewport(1600.0));
+    write(&mut app, card, "Fix the checkout");
+    let composer = card_control_id(card, "chat-composer");
+    let project = card_control_id(card, PROJECT_CONTROL);
+    let mut window = Keyboard::new(&mut app);
+    window.focus(&composer);
+    window.click(&project);
+    let runtime = chat_runtime(window.app, card);
+    assert!(runtime.scope_picker.is_some());
+    let ring = window.app.scope_ring(runtime);
+    let [first, second, .., last] = ring.as_slice() else {
+        panic!("two projects and the row that adds one: {ring:?}");
+    };
+    let unsent = |window: &Keyboard| {
+        let runtime = chat_runtime(window.app, card);
+        assert!(runtime.is_draft() && runtime.queued.is_none());
+        assert!(!window.app.chat_start_pending(card));
+    };
+
+    // Nothing is ringed for the pointer, and a letter is still the draft's.
+    assert_eq!(window.focused(), Some(composer.clone()));
+    let (messages, heard) = window.deliver_letter("x");
+    for message in messages.into_iter().chain([heard]) {
+        window.update(message);
+    }
+    let written = chat_runtime(window.app, card).composer.text();
+    assert_eq!(written.trim_end().len(), "Fix the checkout".len() + 1);
+    assert!(chat_runtime(window.app, card).scope_picker.is_some());
+
+    // Enter goes to the project in use, and Down on from it.
+    window.press(Named::Enter);
+    unsent(&window);
+    assert!(chat_runtime(window.app, card).scope_picker.is_some());
+    assert_eq!(window.focused().as_ref(), Some(first));
+    window.press(Named::End);
+    assert_eq!(window.focused().as_ref(), Some(last));
+    window.press(Named::Home);
+    assert_eq!(window.focused().as_ref(), Some(first));
+
+    // Escape closes the list and goes back to the message.
+    window.press(Named::Escape);
+    assert!(chat_runtime(window.app, card).scope_picker.is_none());
+    assert_eq!(window.focused(), Some(composer));
+    unsent(&window);
+
+    // Down first, then Enter, chooses the next project.
+    chat_runtime(window.app, card).composer_rests.set(None);
+    window.click(&project);
+    window.press(Named::ArrowDown);
+    assert_eq!(window.focused().as_ref(), Some(second));
+    unsent(&window);
+    window.press(Named::Enter);
+    let moved = drafts(window.app)[0];
+    assert_ne!(moved.target.card, card, "it moved to the project chosen");
+    assert!(moved.queued.is_none());
+}
+
 /// A device's window can fail to open, or the chat be kept here after all.
 #[test]
 fn a_key_that_chooses_a_device_or_keeps_the_chat_here_starts_no_chat() {
@@ -451,6 +516,62 @@ fn an_unreadable_project_is_listed_but_takes_no_chat() {
     assert!(note(&app, card).contains("can't be read"));
 }
 
+/// A folder named as its project says nothing new. It is written where it
+/// tells two projects apart, where it has another name, where the search found
+/// the project by it, and in place of a project that can't be read.
+#[test]
+fn a_projects_folder_is_shown_where_its_name_does_not_say_it() {
+    let Fixture {
+        mut app,
+        shop,
+        card,
+        ..
+    } = new_chat();
+    add_project(&mut app, "docs", "/workspace/handbook");
+    let shown = |app: &Cagents, query: &str| {
+        let rows = app.scope_rows(chat_runtime(app, card), ScopeKind::Project);
+        rows.iter()
+            .map(|row| row.shown_detail(&rows, query).map(str::to_owned))
+            .collect::<Vec<_>>()
+    };
+    let docs = Some("/workspace/handbook".to_owned());
+    assert_eq!(shown(&app, ""), [None, None, docs.clone()]);
+    assert_eq!(
+        shown(&app, "Web shop"),
+        [Some(API.into()), None, docs.clone()]
+    );
+    assert_eq!(
+        shown(&app, "workspace"),
+        [Some(API.into()), Some(SHOP.into()), docs.clone()]
+    );
+    let other = "/elsewhere/acme-api";
+    let namesake = add_project(&mut app, "acme-api", other);
+    assert_eq!(
+        shown(&app, ""),
+        [Some(API.into()), None, docs.clone(), Some(other.into())]
+    );
+    // Names that differ only in case are as hard to tell apart.
+    let cased = "/elsewhere/Acme-API";
+    app.sidebar_model
+        .projects
+        .retain(|project| project.id != namesake);
+    add_project(&mut app, "Acme-API", cased);
+    assert_eq!(
+        shown(&app, ""),
+        [Some(API.into()), None, docs.clone(), Some(cased.into())]
+    );
+    app.sidebar_model
+        .projects
+        .iter_mut()
+        .find(|project| project.id == shop)
+        .unwrap()
+        .unreachable = Some("gone".into());
+    assert_eq!(
+        shown(&app, "")[1].as_deref(),
+        Some("Can't be read right now")
+    );
+}
+
 #[test]
 fn a_long_project_list_is_searched_and_walked_by_keyboard() {
     let Fixture {
@@ -576,7 +697,7 @@ fn attachments_not_received_go_with_a_chat_to_another_project() {
     assert!(
         !app.notices
             .recent()
-            .any(|entry| entry.notice.message.contains("Unsent chat work kept"))
+            .any(|entry| entry.notice.message.contains("Resume chat"))
     );
 }
 

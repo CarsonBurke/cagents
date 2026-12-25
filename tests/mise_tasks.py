@@ -28,7 +28,7 @@ LANES = {"cli": set(), "host": {"host"}, "ui": {"ui"}, "editor": set(),
          "dictate": {"engine"}}
 # The UI lane selects the application and its view packages. The CLI, host
 # and UI lanes also select their shared library tests.
-PACKAGES = {"cli": {"cagents", "cagents-os", "cagents-ids", "cagents-repository", "cagents-cli", "cagents-terminal-client", "cagents-work-client", "cagents-mobile-api"}, "host": {"cagents", "cagents-os", "cagents-ids", "cagents-repository", "cagents-chat-host", "cagents-terminal-host", "cagents-git-watch", "cagents-source-control", "cagents-conversation-history", "cagents-fixture-workspace", "cagents-window-store", "cagents-host", "ghostty-vt", "ghostty-vt-sys"}, "ui": {"cagents", "cagents-os", "cagents-ids", "cagents-repository", "cagents-ui", "cagents-ui-accounts", "cagents-ui-composer", "cagents-ui-kit", "cagents-terminal-client", "cagents-work-client", "cagents-ui-terminal", "cagents-ui-settings", "cagents-ui-transcript", "cagents-git-watch", "cagents-source-control", "cagents-conversation-history", "cagents-fixture-workspace", "cagents-window-store", "cagents-browser-import", "cagents-iced-contracts", "cagents-cosmic-text-contracts"},
+PACKAGES = {"cli": {"cagents", "cagents-os", "cagents-ids", "cagents-repository", "cagents-cli", "cagents-terminal-client", "cagents-work-client", "cagents-mobile-api"}, "host": {"cagents", "cagents-os", "cagents-ids", "cagents-repository", "cagents-chat-host", "cagents-terminal-host", "cagents-git-watch", "cagents-source-control", "cagents-conversation-history", "cagents-fixture-workspace", "cagents-window-store", "cagents-host", "ghostty-vt", "ghostty-vt-sys"}, "ui": {"cagents", "cagents-os", "cagents-ids", "cagents-repository", "cagents-ui", "cagents-ui-accounts", "cagents-ui-composer", "cagents-ui-kit", "cagents-terminal-client", "cagents-work-client", "cagents-ui-terminal", "cagents-ui-settings", "cagents-ui-transcript", "cagents-git-watch", "cagents-source-control", "cagents-conversation-history", "cagents-fixture-workspace", "cagents-window-store", "cagents-browser-import", "cagents-iced-contracts", "cagents-cosmic-text-contracts", "iced_wgpu"},
             "editor": {"ceditor"}, "dictate": {"cagents-dictate"}}
 
 
@@ -131,7 +131,7 @@ class Structure(unittest.TestCase):
 
     def test_every_workspace_member_is_checked_and_tested(self):
         # Cargo lints and tests only the packages a command selects.
-        members = cargo_warnings.workspace_packages(ROOT)
+        members = cargo_warnings.workspace_packages(ROOT, vendored=True)
         self.assertLessEqual(set(UNLANED), members, "UNLANED names a package the workspace no longer has")
         sentinel = load_sentinel()
         variables = self.config["vars"]
@@ -388,7 +388,7 @@ class Behavior(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         lane = ["--locked", "--no-default-features", "--package", "cagents", "--package", "cagents-os", "--package", "cagents-ids", "--package", "cagents-repository", "--package", "cagents-ui",
                 "--package", "cagents-ui-accounts", "--package", "cagents-ui-composer", "--package", "cagents-ui-kit", "--package", "cagents-terminal-client", "--package", "cagents-work-client", "--package", "cagents-ui-terminal", "--package", "cagents-ui-settings", "--package", "cagents-ui-transcript", "--package", "cagents-git-watch", "--package", "cagents-source-control", "--package", "cagents-conversation-history", "--package", "cagents-fixture-workspace", "--package", "cagents-window-store",
-                "--package", "cagents-browser-import", "--package", "cagents-iced-contracts", "--package", "cagents-cosmic-text-contracts", "--features", "cagents/ui"]
+                "--package", "cagents-browser-import", "--package", "cagents-iced-contracts", "--package", "cagents-cosmic-text-contracts", "--package", "iced_wgpu", "--features", "cagents/ui"]
         self.assertEqual(self.calls(), [
             ["cargo-lane", "test", *lane, "--no-fail-fast", "--lib", "app::chat ui", "--", "--exact"],
             # Narrowed, it then lints what its tests' build may have hidden.

@@ -8,7 +8,18 @@ use super::{FrameError, read_frame_decoding};
 use crate::device::DeviceId;
 
 const MAGIC: [u8; 4] = *b"CAC1";
-const MAX_NAMES_BYTES: usize = 2048;
+/// How much of a list of names is read. Names past it are ignored, as unknown
+/// ones are.
+const MAX_READ_NAMES_BYTES: usize = 16 * 1024;
+/// The longest list a hello may carry. Lists are read only between equal
+/// protocol versions, and a daemon of protocol 330 built before
+/// [`MAX_READ_NAMES_BYTES`] refuses a client that sends more than 2048 bytes.
+#[cfg(test)]
+const MAX_SENT_NAMES_BYTES: usize = if crate::terminal_ipc::PROTOCOL_VERSION > 330 {
+    MAX_READ_NAMES_BYTES
+} else {
+    2048
+};
 
 /// A capability name identifies an immutable revision of an optional operation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -54,6 +65,9 @@ pub enum Capability {
     AgentSettings,
     Arrange,
     WorktreeDeletion,
+    /// Reads `worktree_deletion::Content::Disconnected`, which a review holds
+    /// for no other client. It is no operation of its own.
+    WorktreeDisconnected,
     CandidateItems,
     StewardQueue,
     WorktreeClearing,
@@ -94,6 +108,10 @@ pub enum Capability {
     WatchFiles,
     SearchFiles,
     SendOnce,
+    ProjectTrust,
+    ChatReopens,
+    LinkedPrompts,
+    DeviceSessions,
 }
 
 impl Capability {
@@ -139,6 +157,7 @@ impl Capability {
         Self::AgentSettings,
         Self::Arrange,
         Self::WorktreeDeletion,
+        Self::WorktreeDisconnected,
         Self::CandidateItems,
         Self::StewardQueue,
         Self::WorktreeClearing,
@@ -179,6 +198,10 @@ impl Capability {
         Self::WatchFiles,
         Self::SearchFiles,
         Self::SendOnce,
+        Self::ProjectTrust,
+        Self::ChatReopens,
+        Self::LinkedPrompts,
+        Self::DeviceSessions,
     ];
 
     pub(crate) fn name(self) -> &'static str {
@@ -224,6 +247,7 @@ impl Capability {
             Self::AgentSettings => "agent.settings.v1",
             Self::Arrange => "workspace.arrange.v1",
             Self::WorktreeDeletion => "worktree.deletion.v1",
+            Self::WorktreeDisconnected => "worktree.away.v1",
             Self::CandidateItems => "candidate.items.v1",
             Self::StewardQueue => "steward.queue.v1",
             Self::WorktreeClearing => "worktree.clearing.v1",
@@ -266,6 +290,12 @@ impl Capability {
             Self::WatchFiles => "device.files.watch.v1",
             Self::SearchFiles => "device.files.search.v1",
             Self::SendOnce => "agent.send_once.v1",
+            Self::ProjectTrust => "project.trust.v1",
+            Self::ChatReopens => "chat.reopens.v1",
+            // No request: the daemon shows a prompt a linked computer's
+            // session gives an agent as that session's, or refuses it.
+            Self::LinkedPrompts => "agent.linked_prompts.v1",
+            Self::DeviceSessions => "device.sessions.v1",
         }
     }
 
@@ -392,13 +422,11 @@ fn read_capabilities(
     let Some(trailing) = trailing.strip_prefix(&MAGIC) else {
         return Ok(None);
     };
-    if trailing.len() > MAX_NAMES_BYTES {
-        return Err(postcard::Error::DeserializeBadEncoding);
-    }
     let (names, remaining): (&str, _) = postcard::take_from_bytes(trailing)?;
     if !remaining.is_empty() {
         return Err(postcard::Error::DeserializeBadEncoding);
     }
+    let names = whole_names(names);
     let mut known = Capabilities::default();
     let mut device_id = None;
     for name in names.split('\n') {
@@ -419,6 +447,18 @@ fn read_capabilities(
         }
     }
     Ok(Some((known, device_id)))
+}
+
+/// The names that end within the first [`MAX_READ_NAMES_BYTES`].
+fn whole_names(names: &str) -> &str {
+    if names.len() <= MAX_READ_NAMES_BYTES {
+        return names;
+    }
+    let end = names.as_bytes()[..=MAX_READ_NAMES_BYTES]
+        .iter()
+        .rposition(|byte| *byte == b'\n')
+        .unwrap_or(0);
+    &names[..end]
 }
 
 #[cfg(test)]
@@ -517,7 +557,7 @@ mod tests {
         assert_eq!(hello.capabilities.unwrap(), None);
     }
 
-    /// Every released reader refuses a longer list, and with it every name.
+    /// Adding a name past the limit needs a new protocol version.
     #[test]
     fn every_capability_has_its_own_bit_and_all_fit_in_one_hello() {
         let mut bits = 0;
@@ -533,7 +573,7 @@ mod tests {
             &Capabilities::supported().with_device_id((), Some(device)),
         )
         .unwrap();
-        assert!(frame.len() <= MAX_NAMES_BYTES, "{} bytes", frame.len());
+        assert!(frame.len() <= MAX_SENT_NAMES_BYTES, "{} bytes", frame.len());
     }
 
     #[test]
@@ -561,7 +601,25 @@ mod tests {
     }
 
     #[test]
-    fn capability_hello_refuses_a_truncated_or_oversized_recognized_trailer() {
+    fn a_hello_of_more_than_2048_bytes_is_read() {
+        let mut names = "future.v1\n".repeat(256);
+        names.push_str("workspace.sequence.v1");
+        let mut frame = Vec::new();
+        write_frame(&mut frame, &(283_u16, MAGIC, names)).unwrap();
+        let hello = read_hello::<u16>(&mut frame.as_slice(), MAX_FRAME_BYTES)
+            .unwrap()
+            .unwrap();
+        assert!(
+            hello
+                .capabilities
+                .unwrap()
+                .unwrap()
+                .contains(Capability::WorkspaceSequence)
+        );
+    }
+
+    #[test]
+    fn capability_hello_refuses_a_truncated_trailer() {
         let mut frame = Vec::new();
         write_frame(&mut frame, &(283_u16, MAGIC)).unwrap();
         assert!(
@@ -571,16 +629,35 @@ mod tests {
                 .capabilities
                 .is_err()
         );
+    }
 
-        frame.clear();
-        let oversized = "x".repeat(MAX_NAMES_BYTES);
-        write_frame(&mut frame, &(283_u16, MAGIC, oversized)).unwrap();
-        assert!(
-            read_hello::<u16>(&mut frame.as_slice(), MAX_FRAME_BYTES)
+    #[test]
+    fn a_hello_past_what_is_read_keeps_the_whole_names_before_it() {
+        let known = "workspace.sequence.v1\n";
+        // The second name starts before the limit and ends after it.
+        let filler = "x".repeat(MAX_READ_NAMES_BYTES - known.len() - 5);
+        for names in [
+            format!("{known}{filler}\nworkspace.sequence.named.v1"),
+            format!("{known}{}", "x".repeat(MAX_READ_NAMES_BYTES)),
+        ] {
+            let mut frame = Vec::new();
+            write_frame(&mut frame, &(283_u16, MAGIC, names)).unwrap();
+            let hello = read_hello::<u16>(&mut frame.as_slice(), MAX_FRAME_BYTES)
                 .unwrap()
-                .unwrap()
-                .capabilities
-                .is_err()
-        );
+                .unwrap();
+            assert_eq!(hello.envelope, 283);
+            assert_eq!(
+                hello.capabilities.unwrap(),
+                Some(Capabilities::default().with(Capability::WorkspaceSequence))
+            );
+        }
+
+        let mut frame = Vec::new();
+        let one = "x".repeat(MAX_READ_NAMES_BYTES + 1);
+        write_frame(&mut frame, &(283_u16, MAGIC, one)).unwrap();
+        let hello = read_hello::<u16>(&mut frame.as_slice(), MAX_FRAME_BYTES)
+            .unwrap()
+            .unwrap();
+        assert_eq!(hello.capabilities.unwrap(), Some(Capabilities::default()));
     }
 }

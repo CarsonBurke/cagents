@@ -33,7 +33,6 @@ use crate::{
 pub const MAX_PROMPT_BYTES: usize = 256 * 1024;
 pub const MAX_RESULT_BYTES: usize = 1024 * 1024;
 pub const MAX_DIAGNOSTIC_BYTES: usize = 16 * 1024;
-pub const MAX_CHILDREN: usize = 64;
 pub const MAX_PARENT_DEPTH: usize = 8;
 
 /// The identity shown for a delegated agent, before or after its conversation
@@ -506,7 +505,9 @@ pub fn check_start_attachments(attachments: &[chat::Attachment]) -> Result<(), S
 pub const MESSAGE_RUN_KEY: &str = "cagents-message:";
 
 /// Prefixes the idempotency key of a run an agent session gave an agent it
-/// started, followed by that session's ID: `cagents-owner:SESSION:KEY`. The
+/// started, followed by that session's ID: `cagents-owner:SESSION:KEY`. A
+/// linked computer's session has none here, so its peer lineage's ID stands
+/// there, which is also the agent's owner's. The
 /// daemon writes it when it accepts the run, where it knows who asked, so
 /// the run is delivered as that session's message rather than as the
 /// person's words. Clients cannot use it, as with [`MESSAGE_RUN_KEY`].
@@ -964,6 +965,46 @@ pub struct Run {
     pub result: ResultSummary,
 }
 
+/// How many times a run that was cut off goes on by itself, where each cut
+/// came within a day of the last.
+pub const MOST_CUTS: u32 = 3;
+
+/// A run whose turn ended with its process, because cagents or the computer
+/// stopped, and that cagents has go on without anyone asking. It is kept with
+/// what the run left, not sent: [`Run`] reaches older programs in a form that
+/// takes no new fields.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CutOff {
+    /// Which time this is, of [`MOST_CUTS`].
+    pub times: u32,
+    /// When it went on. `None` while it has yet to.
+    pub went_on_ms: Option<u64>,
+    /// Whether the computer went down under it, without being shut down.
+    pub went_down: bool,
+}
+
+#[cfg(feature = "host")]
+impl CutOff {
+    /// Whether the run has yet to go on.
+    pub fn is_pending(&self) -> bool {
+        self.went_on_ms.is_none()
+    }
+
+    /// That the run was cut off and cagents had it go on without being asked.
+    pub fn said(&self, calendar: &crate::moment::Calendar) -> String {
+        let attempt = format!("attempt {} of {MOST_CUTS}", self.times);
+        match self.went_on_ms.and_then(crate::moment::timestamp_ms) {
+            Some(at) => format!(
+                "It was cut off, and cagents had it go on by itself at {} ({attempt}).",
+                calendar.dated(at)
+            ),
+            None => format!(
+                "It was cut off, and cagents has it go on by itself as soon as it can ({attempt})."
+            ),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Accepted {
     pub agent: Agent,
@@ -1212,6 +1253,19 @@ pub struct ConsoleView {
     pub requests: Vec<chat::Request>,
     pub ready: bool,
     pub run: Run,
+}
+
+impl Operation {
+    /// Whether this gives an agent that exists another prompt.
+    pub fn follows_up(&self) -> bool {
+        matches!(
+            self,
+            Self::Submit(request)
+                | Self::Prompt { request, .. }
+                | Self::ContinueInterrupted { request, .. }
+                if matches!(request.destination, Destination::Existing(_))
+        )
+    }
 }
 
 /// An open agent and its standing run: its unacknowledged interruption,

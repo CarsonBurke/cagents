@@ -962,7 +962,8 @@ impl Cagents {
                                     pane.id, &runtime.session, canonical,
                                 ))
                             {
-                                self.stash_unsent_chat(pane.id);
+                                self.stash_for_successor(pane.id);
+                                self.carry_unsent_answers(pane.id, canonical);
                             } else if let CardKind::Terminal(terminal) = &pane.kind
                                 && (matches!(&*saved, CardKind::Chat(_))
                                     || matches!(
@@ -1033,6 +1034,10 @@ impl Cagents {
                         }
                         if !keeps_chat_start {
                             current.kind = kind.into_owned();
+                        }
+                        // The daemon can say so before the terminal itself.
+                        if observed_exit.is_none() {
+                            self.terminal_end_seen(pane.id);
                         }
                     }
                     // Publishing a locally opened chat can echo its pane
@@ -1920,9 +1925,13 @@ impl Cagents {
         };
         let replaced = self.workspace.focused() != front;
         let viewport = if replaced && !asked {
-            self.unasked_after(front, |app| {
+            let viewport = self.unasked_after(front, |app| {
                 app.apply_viewport(update, true, DurableChange::None)
-            })
+            });
+            if let Some(card) = front {
+                self.note_read_ahead(card);
+            }
+            viewport
         } else if !replaced
             && update == ViewportUpdate::unchanged()
             && self.workspace.focused() == self.durable.focused

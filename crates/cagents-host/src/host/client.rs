@@ -1165,6 +1165,7 @@ struct TerminalCloseRetirement {
     proof: Arc<HostSessionProof>,
     generation: Result<Option<String>, String>,
     ticket: uuid::Uuid,
+    started: Instant,
     deadline: Instant,
     _interrupted: ExplicitCloseGuard,
     previous: Option<super::state::Retirement>,
@@ -1214,12 +1215,34 @@ impl Drop for ExplicitCloseGuard {
 /// The client allows TERMINAL_CLOSE_TIMEOUT, which also covers its teardown.
 const CLOSE_FENCE_BUDGET: Duration = Duration::from_secs(10);
 
-fn close_busy() -> ProtocolError {
-    ProtocolError::new(
-        ProtocolErrorCode::TerminalUnavailable,
-        "Cagents is busy; retry closing this terminal",
-        true,
-    )
+/// What a close has at least once its terminal ended, however much of
+/// CLOSE_FENCE_BUDGET that took: a slow end is no sign that anything is busy.
+const CLOSE_FINISH_BUDGET: Duration = Duration::from_secs(5);
+
+/// How long one fence of a close may wait, and what a refusal logs about it.
+#[derive(Clone, Copy)]
+struct CloseWait {
+    fence: &'static str,
+    /// When the close began to reserve its terminal.
+    started: Instant,
+    deadline: Instant,
+}
+
+impl CloseWait {
+    fn refuse(self, terminal: crate::model::TerminalId, held: &'static str) -> ProtocolError {
+        tracing::warn!(
+            %terminal,
+            fence = self.fence,
+            elapsed = ?self.started.elapsed(),
+            held,
+            "refused to close a terminal at its deadline"
+        );
+        ProtocolError::new(
+            ProtocolErrorCode::TerminalUnavailable,
+            "Cagents is busy; retry closing this terminal",
+            true,
+        )
+    }
 }
 
 /// Take the writer and read the saved pin under it. A close is routine, so it
@@ -1231,13 +1254,23 @@ fn close_fence<'gate>(
     host: &SharedHost,
     gate: &'gate ControlGate,
     terminal: crate::model::TerminalId,
-    deadline: Instant,
+    wait: CloseWait,
 ) -> Result<(Exclusive<'gate>, Result<Option<String>, String>), ProtocolError> {
     let registry = super::agent_execution::registry(host);
+    let mut registry_locked = false;
     loop {
         let admission = gate
-            .exclusive_when_free_until(deadline)
-            .ok_or_else(close_busy)?;
+            .exclusive_when_free_until(wait.deadline)
+            .ok_or_else(|| {
+                let held = if gate.try_exclusive().is_none() {
+                    "control gate"
+                } else if registry_locked {
+                    "registry"
+                } else {
+                    "nothing"
+                };
+                wait.refuse(terminal, held)
+            })?;
         let registry = match &registry {
             Ok(registry) => registry,
             Err(cause) => return Ok((admission, Err(cause.clone()))),
@@ -1253,8 +1286,9 @@ fn close_fence<'gate>(
             return Ok((admission, pin));
         }
         drop(admission);
-        if Instant::now() >= deadline {
-            return Err(close_busy());
+        registry_locked = true;
+        if Instant::now() >= wait.deadline {
+            return Err(wait.refuse(terminal, "registry"));
         }
         thread::sleep(Duration::from_millis(5));
     }
@@ -1272,7 +1306,13 @@ fn reserve_terminal_close(
     capture: Option<&crate::workspace_model::views::CapturedTerminalSource>,
 ) -> Result<TerminalCloseRetirement, ProtocolError> {
     let gate = control_gate(host);
-    let deadline = Instant::now() + CLOSE_FENCE_BUDGET;
+    let started = Instant::now();
+    let deadline = started + CLOSE_FENCE_BUDGET;
+    let wait = CloseWait {
+        fence: "reserve",
+        started,
+        deadline,
+    };
     let reserve = |current: Result<Option<String>, String>| -> Result<TerminalCloseRetirement, ProtocolError> {
     ensure_terminal_close_open(host)?;
     let unavailable =
@@ -1356,6 +1396,7 @@ fn reserve_terminal_close(
             proof: state.proof_handle(),
             generation,
             ticket: entry.ticket,
+            started,
             deadline,
             _interrupted: ExplicitCloseGuard {
                 host: Arc::downgrade(host),
@@ -1372,9 +1413,9 @@ fn reserve_terminal_close(
     Ok(reservation)
     };
     if let Some(capture) = capture {
-        with_source_close_fence(host, &gate, terminal, deadline, capture, reserve)
+        with_source_close_fence(host, &gate, terminal, wait, capture, reserve)
     } else {
-        let (_admission, current) = close_fence(host, &gate, terminal, deadline)?;
+        let (_admission, current) = close_fence(host, &gate, terminal, wait)?;
         reserve(current)
     }
 }
@@ -1393,7 +1434,7 @@ fn with_source_close_fence<T>(
     host: &SharedHost,
     gate: &ControlGate,
     terminal: crate::model::TerminalId,
-    deadline: Instant,
+    wait: CloseWait,
     capture: &crate::workspace_model::views::CapturedTerminalSource,
     reserve: impl FnOnce(Result<Option<String>, String>) -> Result<T, ProtocolError>,
 ) -> Result<T, ProtocolError> {
@@ -1403,6 +1444,11 @@ fn with_source_close_fence<T>(
             Ok(registry) => Some(registry),
             Err(TryLockError::Poisoned(p)) => Some(p.into_inner()),
             Err(TryLockError::WouldBlock) => None,
+        };
+        let held = if registry.is_some() {
+            "control gate"
+        } else {
+            "registry"
         };
         if let Some(mut registry) = registry {
             let sql = registry
@@ -1419,8 +1465,8 @@ fn with_source_close_fence<T>(
                 return reserve(current);
             }
         }
-        if Instant::now() >= deadline {
-            return Err(close_busy());
+        if Instant::now() >= wait.deadline {
+            return Err(wait.refuse(terminal, held));
         }
         thread::sleep(Duration::from_millis(5));
     }
@@ -1456,10 +1502,15 @@ fn finish_terminal_close(
     host: &SharedHost,
     close: TerminalCloseRetirement,
 ) -> Result<(), ProtocolError> {
+    let mut wait = CloseWait {
+        fence: "finish",
+        started: close.started,
+        deadline: close.deadline.max(Instant::now() + CLOSE_FINISH_BUDGET),
+    };
     let retirement =
         close
             .handle
-            .completed_retirement_until(&close.source, &close.proof, close.deadline);
+            .completed_retirement_until(&close.source, &close.proof, wait.deadline);
     let result = match retirement {
         crate::terminal::TerminalRetirement::Released => Ok(()),
         crate::terminal::TerminalRetirement::Pending => {
@@ -1490,7 +1541,7 @@ fn finish_terminal_close(
         return Err(error(message));
     }
     let gate = control_gate(host);
-    let (mut admission, current) = close_fence(host, &gate, close.terminal, close.deadline)?;
+    let (mut admission, current) = close_fence(host, &gate, close.terminal, wait)?;
     ensure_terminal_close_open(host)?;
     // None is a known unpinned local window, not an unavailable Registry.
     // The writer also drains publications that passed their initial check
@@ -1547,7 +1598,8 @@ fn finish_terminal_close(
             }
             return Err(error(message));
         }
-        let (fenced, current) = close_fence(host, &gate, close.terminal, close.deadline)?;
+        wait.fence = "finish after removing the pin";
+        let (fenced, current) = close_fence(host, &gate, close.terminal, wait)?;
         admission = fenced;
         ensure_terminal_close_open(host)?;
         let current = current.map_err(|cause| {
@@ -1631,11 +1683,6 @@ pub(super) fn process_request(
         shutdown,
     ))
 }
-
-/// No client sends this yet; its GitHub read has already spent part of the
-/// 120-second device-operation deadline before the writer is wanted. Cleanup is
-/// routine, so it waits for a free gate without holding anyone back.
-const MERGED_WORKTREE_REMOVAL_PATIENCE: Duration = Duration::from_secs(10);
 
 /// The requests that hold the control gate exclusively, and how long each waits
 /// for it: half of what its client allows for the reply, leaving the other
@@ -1991,19 +2038,10 @@ fn answer_wire_request(
     })?;
     let gate = control_gate(host);
     if let ClientRequest::DeviceOperation {
-        operation:
-            crate::device_service::Operation::RemoveMergedWorktree {
-                request: removal_request,
-            },
+        operation: crate::device_service::Operation::RemoveMergedWorktree { .. },
     } = &request
     {
-        return own_admission::remove_merged_worktree(
-            host,
-            client_id,
-            &gate,
-            &request,
-            removal_request,
-        );
+        return own_admission::keep_merged_worktree(host, client_id, &gate, &request);
     }
     if let ClientRequest::DeviceOperation {
         operation: crate::device_service::Operation::CloseTerminalProof(proof),

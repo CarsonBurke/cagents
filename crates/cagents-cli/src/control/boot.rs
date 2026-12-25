@@ -511,8 +511,8 @@ fn status_output(unit: &Path, status: &Status) -> CommandOutput {
 fn human(status: &Status) -> String {
     let mut lines = starting(status);
     lines.push(match &status.resume_sessions {
-        Ok(true) => "Stopped chats and agents resume when this computer starts.".to_owned(),
-        Ok(false) => "Stopped chats and agents stay stopped when this computer starts; `cagents daemon boot enable --resume-sessions` resumes them.".to_owned(),
+        Ok(true) => "Stopped chats and agents resume when this computer starts; agent apps in terminals, such as Claude Code, don't.".to_owned(),
+        Ok(false) => "Stopped chats and agents stay stopped when this computer starts, except agents cut off in a task they were given, which go on by themselves; `cagents daemon boot enable --resume-sessions` resumes the others.".to_owned(),
         Err(error) => format!("Whether stopped chats and agents resume when this computer starts is unknown: {error}"),
     });
     lines.join("\n")
@@ -1225,7 +1225,7 @@ esac
         };
         assert_eq!(
             human(&ready),
-            "The background service starts at boot, before anyone logs in.\nStopped chats and agents resume when this computer starts."
+            "The background service starts at boot, before anyone logs in.\nStopped chats and agents resume when this computer starts; agent apps in terminals, such as Claude Code, don't."
         );
     }
 
@@ -1243,6 +1243,7 @@ esac
         };
         let text = human(&off);
         assert!(text.contains("stay stopped"), "{text}");
+        assert!(text.contains("go on by themselves"), "{text}");
         assert!(
             text.contains("`cagents daemon boot enable --resume-sessions`"),
             "{text}"
@@ -1259,7 +1260,7 @@ esac
             resume_sessions: Ok(true),
             ..off.clone()
         };
-        assert!(human(&foreign).ends_with("resume when this computer starts."));
+        assert!(human(&foreign).contains("resume when this computer starts;"));
         assert_eq!(
             status_output(&unit, &foreign).data["resume_sessions"],
             json!(true)

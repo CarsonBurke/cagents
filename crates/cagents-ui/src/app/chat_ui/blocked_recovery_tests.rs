@@ -1,6 +1,6 @@
 use super::tests::{
     KNOWN_THREAD, answer_local_fresh_record, answer_start, chat_runtime, chat_runtime_attempt,
-    fresh_close_answer, fresh_close_request, live_chat,
+    chat_runtime_mut, fresh_close_answer, fresh_close_request, live_chat,
 };
 use super::*;
 use crate::app::chat_ui::test_support::{a11y_nodes, operated};
@@ -682,6 +682,41 @@ fn a_stopped_pane_follows_a_new_conversation_another_window_started() {
     );
     // Attaching the new conversation settles attach notices, not this one.
     assert!(notice.key.is_none());
+}
+
+/// Up asks for the last one first, and they come back in the order they waited.
+#[test]
+fn messages_on_their_way_back_open_in_the_conversation_that_replaces_theirs() {
+    let (mut app, card) = shared_blocked_app();
+    let target = chat_runtime(&app, card).target;
+    let view = app.chat_runtime_mut(target).unwrap();
+    let blocked = view.start_blocked.take();
+    let handle = view.handle().unwrap().clone();
+    super::tests::publish(&mut app, target, &handle, |snapshot| {
+        snapshot.capabilities.queue_remove = true;
+        snapshot.queued_messages = ["one", "two"]
+            .map(|text| chat::QueuedMessage::new(text.into(), text.into()))
+            .to_vec();
+    });
+    for _ in 0..2 {
+        drop(app.handle_chat_ui(Action::TakeBackQueued(target, None)));
+    }
+    assert!(["one", "two"].map(|id| chat_runtime(&app, card).is_recalling(id)) == [true; 2]);
+    app.chat_runtime_mut(target).unwrap().start_blocked = blocked;
+
+    publish_peer_fresh(&mut app, card);
+    let (kept, doubted) = match app.cards.get(&card) {
+        Some(CardRuntime::Chat(runtime)) => (runtime.composer.text(), runtime.restored_waiting),
+        _ => (
+            app.chat_ui.drafts[&card].clone(),
+            app.chat_ui.restored_draft_queues.get(&card).copied(),
+        ),
+    };
+    assert_eq!(kept.trim_end(), "one\ntwo\nKeep this unsent note.");
+    assert_eq!(
+        doubted.map(|notice| (notice.count, notice.delivery)),
+        Some((2, RecoveredDelivery::Uncertain))
+    );
 }
 
 #[test]
@@ -1811,6 +1846,52 @@ fn blocked_saved_source_cannot_retry_through_auth_text_or_stale_account_recovery
     }
 }
 
+/// Restarting the window's own computer brings back no chat of another one,
+/// so the headline and the caption name the one the chat ran on.
+#[test]
+fn a_chat_that_waits_for_a_restart_names_the_computer_it_ran_on() {
+    use blocked_recovery::{Reopen, restart_guidance, restart_headline};
+    for runtime in [false, true] {
+        let (mut app, card) = blocked_app_with(true, true, runtime, Reopen::AfterRestart);
+        let computer = if runtime {
+            chat_runtime_mut(&mut app, card).files_elsewhere = Some("studio".into());
+            "studio"
+        } else {
+            // One this window has no name for.
+            let id = "5d0c2a9e-2f4b-4b8e-9a43-0f6f1f3e8b17".parse().unwrap();
+            crate::app::device_keys::place_card_on(
+                &mut app,
+                card,
+                crate::device::DeviceKey::Device(id),
+            );
+            "another computer"
+        };
+        let (tree, _) = frame(app.card_view(card, true, false), 900.0, None);
+        let mut said: Vec<String> = labels(&tree).into_iter().map(str::to_owned).collect();
+        if runtime {
+            let runtime = chat_runtime_mut(&mut app, card);
+            runtime.refresh_failure_ui();
+            let incident = runtime.failure_ui.incidents.last().unwrap();
+            let (tree, _) = frame(runtime.failure_view(incident), 900.0, None);
+            said.extend(labels(&tree).into_iter().map(str::to_owned));
+        } else {
+            // Until this window has read what is shared, the pane says that
+            // it waits for that instead.
+            said.extend(app.blocked_failure_guidance(card));
+        }
+        assert!(said.contains(&restart_headline(computer)), "{said:?}");
+        let guidance = restart_guidance(computer);
+        assert!(
+            said.iter().any(|label| label.starts_with(&guidance)),
+            "{said:?}"
+        );
+        assert!(
+            said.iter().all(|label| !label.contains("this computer")),
+            "{said:?}"
+        );
+    }
+}
+
 /// Each permanent refusal's visible headline and caption say what the reason
 /// does, and none promises Resume conversation from the new tab (+) menu: it
 /// prepares or starts the same saved conversation and meets the same refusal.
@@ -1818,10 +1899,13 @@ fn blocked_saved_source_cannot_retry_through_auth_text_or_stale_account_recovery
 fn each_blocked_refusal_kind_renders_its_own_headline_and_caption() {
     use blocked_recovery::{
         CLOSE_GUIDANCE, FRESH_EXPLANATION, HEADLINE, RESTART_CLOSE_TRADEOFF,
-        RESTART_FRESH_TRADEOFF, RESTART_GUIDANCE, RESTART_HEADLINE, Reopen,
+        RESTART_FRESH_TRADEOFF, Reopen, restart_guidance, restart_headline,
     };
-    let fresh_restart = format!("{RESTART_GUIDANCE} {RESTART_FRESH_TRADEOFF}");
-    let close_restart = format!("{RESTART_GUIDANCE} {RESTART_CLOSE_TRADEOFF}");
+    let here = "this computer";
+    let restart = restart_headline(here);
+    let guidance = restart_guidance(here);
+    let fresh_restart = format!("{guidance} {RESTART_FRESH_TRADEOFF}");
+    let close_restart = format!("{guidance} {RESTART_CLOSE_TRADEOFF}");
     for (recovery, reopen, headline, fresh, close_only) in [
         (
             chat::Recovery::Blocked,
@@ -1833,13 +1917,13 @@ fn each_blocked_refusal_kind_renders_its_own_headline_and_caption() {
         (
             chat::Recovery::AfterRestart,
             Reopen::AfterRestart,
-            RESTART_HEADLINE,
+            restart.as_str(),
             fresh_restart.as_str(),
             close_restart.as_str(),
         ),
     ] {
         assert_eq!(Reopen::of(recovery), Some(reopen));
-        assert_eq!(reopen.headline(), headline);
+        assert_eq!(reopen.headline(here), headline);
         // Waiting is the way back only after a restart; no button then
         // stands out as the next step.
         assert_eq!(reopen.waits(), reopen == Reopen::AfterRestart);
