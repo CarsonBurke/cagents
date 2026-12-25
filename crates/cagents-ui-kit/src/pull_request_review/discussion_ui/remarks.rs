@@ -3,9 +3,11 @@
 
 use std::{collections::HashSet, hash::Hasher};
 
-use super::super::description::{HTML_LEFT_OUT, missing};
 use super::*;
-use crate::github::{PullRequestComment, PullRequestReview};
+use crate::{
+    github::{GitHubRepoKey, PullRequestComment, PullRequestReview},
+    github_markdown::Comment,
+};
 
 /// How many of the latest remarks show before the older ones are asked for.
 const RECENT: usize = 5;
@@ -24,6 +26,8 @@ pub(super) struct Remarks {
     listed: Vec<Remark>,
     /// What was posted from here since the conversation was last read.
     posted: Vec<Remark>,
+    /// Whether some were left out because GitHub hides them.
+    left_out: bool,
     /// How many of the older ones show too.
     earlier: usize,
     /// The bots' reports that show whole.
@@ -44,9 +48,7 @@ struct Remark {
     /// How a bot's long report starts, which stands for it.
     start: Option<String>,
     /// `text`, once it shows.
-    markdown: Option<Arc<[markdown::Item]>>,
-    /// Whether `markdown` lacks what `text` says in HTML.
-    leaves_out: bool,
+    read: Option<Comment>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -101,8 +103,7 @@ impl Remark {
             verdict: None,
             text,
             start: None,
-            markdown: None,
-            leaves_out: false,
+            read: None,
         }
     }
 
@@ -120,7 +121,7 @@ impl Remark {
         if long && author.is_some_and(|author| author.is_bot) {
             // One all in HTML has nothing to unfold.
             remark.start = crate::work::first_sentence(&comment.body).or_else(|| {
-                (!crate::code_fence::parse(&comment.body).is_empty()).then(|| "A report".into())
+                (!Comment::read(&comment.body, None).items.is_empty()).then(|| "A report".into())
             });
         }
         remark
@@ -162,6 +163,8 @@ impl Remarks {
         // What GitHub hides would take the place of what is said now.
         let comments = (conversation.comments.iter()).filter(|comment| !comment.is_minimized);
         let reviews = (conversation.reviews.iter()).filter(|review| !review.comment.is_minimized);
+        self.left_out = comments.clone().count() < conversation.comments.len()
+            || reviews.clone().count() < conversation.reviews.len();
         let mut listed: Vec<Remark> = (comments.map(Remark::comment))
             .chain(reviews.filter_map(Remark::review))
             .collect();
@@ -180,8 +183,7 @@ impl Remarks {
             if let Some(before) = read.remove(&remark.id)
                 && before.text == remark.text
             {
-                remark.markdown = before.markdown;
-                remark.leaves_out = before.leaves_out;
+                remark.read = before.read;
             }
         }
         self.listed = listed;
@@ -209,36 +211,35 @@ impl Remarks {
     }
 
     /// Parses what shows and wasn't parsed before.
-    pub(super) fn parse(&mut self) {
+    pub(super) fn parse(&mut self, repository: Option<&GitHubRepoKey>) {
         let hidden = self.hidden();
         for remark in self.listed[hidden..].iter_mut().chain(&mut self.posted) {
             let folded = remark.start.is_some() && !self.whole.contains(&remark.id);
-            if !folded && !remark.is_blank() && remark.markdown.is_none() {
-                remark.markdown = Some(crate::code_fence::parse(&remark.text));
-                remark.leaves_out = crate::github_markdown::says_html(&remark.text);
+            if !folded && !remark.is_blank() && remark.read.is_none() {
+                remark.read = Some(Comment::read(&remark.text, repository));
             }
         }
     }
 
-    pub(super) fn parsed(&self) -> impl Iterator<Item = &Arc<[markdown::Item]>> {
-        (self.listed.iter().chain(&self.posted)).filter_map(|remark| remark.markdown.as_ref())
+    pub(super) fn read(&self) -> impl Iterator<Item = &Comment> {
+        (self.listed.iter().chain(&self.posted)).filter_map(|remark| remark.read.as_ref())
     }
 
     /// Shows more of the older ones, or once all show, none.
-    pub(super) fn toggle_earlier(&mut self) {
+    pub(super) fn toggle_earlier(&mut self, repository: Option<&GitHubRepoKey>) {
         self.earlier = if self.hidden() == 0 {
             0
         } else {
             self.earlier + PAGE
         };
-        self.parse();
+        self.parse(repository);
     }
 
-    pub(super) fn toggle_report(&mut self, id: String) {
+    pub(super) fn toggle_report(&mut self, id: String, repository: Option<&GitHubRepoKey>) {
         if !self.whole.remove(&id) {
             self.whole.insert(id);
         }
-        self.parse();
+        self.parse(repository);
     }
 }
 
@@ -278,7 +279,7 @@ impl State {
         let mut remark = Remark::new(id, context.viewer.clone(), at, url, text);
         remark.verdict = verdict;
         remarks.posted.push(remark);
-        remarks.parse();
+        remarks.parse(Some(&target.repository));
         self.discussion.style_fences(self.syntax_theme);
     }
 
@@ -318,7 +319,11 @@ impl State {
                     ),
                 );
             }
-        } else if self.is_reading() || self.discussion.loading {
+            if remarks.left_out && !conversation.truncated {
+                parts.push(self.leads_to_github("Comments hidden on GitHub aren’t shown here."));
+            }
+        } else if self.is_reading() || self.discussion.loading || self.discussion.busy {
+            // After a change it is read again.
             parts.push(missing("Reading the comments…", None));
         } else {
             // When a rate limit lifts is said elsewhere.
@@ -385,31 +390,13 @@ impl State {
         }
         let whole = self.discussion.remarks.whole.contains(&remark.id);
         let folded = remark.start.as_ref().filter(|_| !whole);
-        let mut body: Element<'a, Action> = match (folded, &remark.markdown) {
+        let body: Element<'a, Action> = match (folded, &remark.read) {
             (Some(start), _) => design::body(start.as_str())
                 .wrapping(iced::widget::text::Wrapping::Word)
                 .into(),
-            (_, Some(items)) => crate::code_fence::view(
-                items,
-                design::markdown_settings(&cosmic::theme::active(), design::TEXT_BODY),
-                &self.discussion.fences,
-            )
-            .map(|uri| Action::OpenLink(uri.to_string())),
+            (_, Some(read)) => self.comment_text(read, &remark.url),
             _ => design::body(remark.text.as_str()).into(),
         };
-        if folded.is_none() && remark.leaves_out {
-            let way = crate::ui_controls::button::quiet("Open on GitHub")
-                .on_press(Action::OpenLink(remark.url.clone()));
-            let said = missing(HTML_LEFT_OUT, Some(way.into()));
-            let reads = (remark.markdown.as_ref()).is_some_and(|items| !items.is_empty());
-            body = if reads {
-                widget::column::with_children(vec![body, said])
-                    .spacing(space::S)
-                    .into()
-            } else {
-                said
-            };
-        }
         let mut beside = widget::row::with_capacity(3)
             .spacing(space::XS)
             .align_y(Alignment::Center);

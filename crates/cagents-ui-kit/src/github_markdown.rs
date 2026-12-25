@@ -11,8 +11,6 @@ mod links;
 mod read;
 mod view;
 
-pub(crate) use read::says_html;
-
 use crate::{
     code_fence::Fences, github::GitHubRepoKey, settings::SyntaxTheme, table_layout::Measure,
 };
@@ -33,6 +31,24 @@ use std::{
 
 /// The pictures of a text that are shown, by the address it gives each.
 type Pictures = HashMap<String, Handle>;
+
+/// A comment as it is drawn, its pictures links to them.
+pub(crate) struct Comment {
+    pub items: Arc<[Item]>,
+    /// Whether it says something in HTML, which `items` lack.
+    pub leaves_out: bool,
+}
+
+impl Comment {
+    /// Reads `text`, written about `repository`.
+    pub fn read(text: &str, repository: Option<&GitHubRepoKey>) -> Self {
+        let read = read::read(text, repository, &Pictures::new());
+        Self {
+            items: read.items.into(),
+            leaves_out: read.leaves_out,
+        }
+    }
+}
 
 /// Reads a picture from the repository a checkout is in, or nothing where it
 /// isn't there. Called away from the interface's thread.

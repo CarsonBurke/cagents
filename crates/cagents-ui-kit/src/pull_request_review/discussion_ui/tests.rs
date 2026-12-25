@@ -1722,14 +1722,93 @@ mod conversation {
         read_discussion(&mut state, PullRequestConversation::default());
         assert!(shown(&state, &said).is_empty());
 
+        // What is posted meanwhile holds the reading up, and another try too.
+        let mut posting = page();
+        drop(posting.load_discussion());
+        write_comment(&mut posting, "Reads well.");
+        drop(posting.update_discussion(Action::PostComment));
+        assert!(posting.discussion.busy && !posting.discussion.loading);
+        assert_eq!(shown(&posting, &said), said[..1]);
+
         // Nothing else of the review could be read either.
         let mut offline = page();
         offline.load = LoadState::Failed("The connection was lost.".into());
         assert_eq!(shown(&offline, &said), said[1..]);
     }
 
-    /// A pasted screenshot is HTML, which isn't shown, so its card says so and
-    /// leads to it. So does a report with nothing else to unfold.
+    /// A screenshot isn't shown, and can be opened from the comment instead,
+    /// however it was put there.
+    #[test]
+    fn a_picture_in_a_comment_is_a_link_to_it() {
+        use cosmic::iced::widget::markdown::Item;
+
+        let mut state = page();
+        let body = "See:\n\n![the menu](https://example.com/a.png)\n\n![](https://example.com/b.png)\n\n<img width=\"800\" src=\"https://example.com/c.png\">";
+        let mut on_a_line = pending_comment();
+        on_a_line.threads[0].comments[0].body = body.into();
+        read_discussion(
+            &mut state,
+            PullRequestConversation {
+                comments: vec![comment("ana", 1, body)],
+                ..on_a_line
+            },
+        );
+        let read = state.discussion.markdown.values();
+        let read: Vec<_> = read.chain(state.discussion.remarks.read()).collect();
+        assert_eq!(read.len(), 2);
+        for comment in read {
+            let links: Vec<_> = (comment.items.iter())
+                .filter_map(|item| match item {
+                    Item::Paragraph(text) => Some(text.runs().collect::<Vec<_>>()),
+                    _ => None,
+                })
+                .flatten()
+                .filter_map(|run| Some((run.text, run.link?)))
+                .collect();
+            let link = |name: &str, file: &str| {
+                (name.to_owned(), format!("https://example.com/{file}.png"))
+            };
+            assert_eq!(
+                links,
+                [
+                    link("the menu", "a"),
+                    link("Picture", "b"),
+                    link("Picture", "c")
+                ]
+            );
+            assert!(!comment.leaves_out);
+        }
+        assert_eq!(shown(&state, &["the menu"]), ["the menu"]);
+    }
+
+    /// A comment on a line says so as one on the pull request does.
+    #[test]
+    fn a_comment_on_a_line_says_what_html_it_lacks() {
+        use crate::pull_request_review::tests::element_texts;
+
+        let mut state = ready();
+        let mut conversation = pending_comment();
+        let comment = &mut conversation.threads[0].comments[0];
+        comment.body = "<video src=\"https://example.com/a.mp4\"></video>".into();
+        let url = comment.url.clone();
+        read_discussion(&mut state, conversation);
+        let line = || state.annotation("file.rs", None, Some(7), false);
+        let texts = element_texts(line());
+        let said = "Parts written in HTML aren't shown.";
+        assert!(texts.iter().any(|text| text == said), "{texts:?}");
+        let pressed = press_named(line, "Open on GitHub").expect("a way to it");
+        drop(state.take_effects());
+        for action in pressed {
+            drop(state.update(action));
+        }
+        assert!(matches!(
+            state.take_effects().as_slice(),
+            [super::super::super::Effect::OpenUrl(opened)] if *opened == url
+        ));
+    }
+
+    /// HTML isn't shown, so the comment's card says so and leads to it. So
+    /// does a report with nothing else to unfold.
     #[test]
     fn a_comment_in_html_says_what_it_lacks_and_leads_to_it() {
         let mut state = page();
@@ -1737,13 +1816,13 @@ mod conversation {
         for (author, body, reads) in [
             (
                 "ana",
-                "<img width=\"800\" src=\"https://example.com/a.png\">",
+                "<video src=\"https://example.com/a.mp4\"></video>",
                 None,
             ),
             ("checker", table.as_str(), None),
             (
                 "ana",
-                "It moved.\n\n<img src=\"https://example.com/a.png\">",
+                "It moved.\n\n<video src=\"https://example.com/a.mp4\"></video>",
                 Some("It moved."),
             ),
         ] {
@@ -1782,18 +1861,32 @@ mod conversation {
         }));
         let mut outdated = review("ben", 9, "COMMENTED", "Buy that.");
         outdated.comment.is_minimized = true;
-        read_discussion(
-            &mut state,
-            PullRequestConversation {
-                comments,
-                reviews: vec![outdated],
-                ..Default::default()
-            },
-        );
-        assert_eq!(
-            shown(&state, &["Why a new cache?", "Buy", "earlier"]),
-            ["Why a new cache?"]
-        );
+        let mut conversation = PullRequestConversation {
+            comments,
+            reviews: vec![outdated],
+            ..Default::default()
+        };
+        read_discussion(&mut state, conversation.clone());
+        let said = [
+            "Comments hidden on GitHub",
+            "Why a new cache?",
+            "Buy",
+            "earlier",
+        ];
+        assert_eq!(shown(&state, &said), said[..2]);
+        let way = |state: &State| {
+            press_named(|| state.description_page(None, 900.0), "Open on GitHub").is_some()
+        };
+        assert!(way(&state));
+
+        // The page isn't empty where nothing else was said.
+        conversation.comments.remove(0);
+        read_discussion(&mut state, conversation.clone());
+        assert_eq!(shown(&state, &said), said[..1]);
+        conversation.comments.clear();
+        conversation.reviews.clear();
+        read_discussion(&mut state, conversation);
+        assert!(!way(&state), "nothing is left out");
     }
 
     /// A long one is unfolded in steps.
@@ -1814,7 +1907,7 @@ mod conversation {
                 ..Default::default()
             },
         );
-        let parsed = |state: &State| state.discussion.remarks.parsed().count();
+        let parsed = |state: &State| state.discussion.remarks.read().count();
         assert_eq!(parsed(&state), 5);
         press(&mut state, "Show 50 of 75 earlier");
         assert_eq!(parsed(&state), 55);

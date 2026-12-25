@@ -1,10 +1,12 @@
 //! Shared discussion state and widgets for the workspace and standalone editor.
+use super::description::{HTML_LEFT_OUT, missing};
 use super::discussion::{Anchor, Authority, Mutation, Outcome};
 use super::*;
 use crate::github::{
     ConversationPart, PullRequestConversation, PullRequestReviewThread, ReviewEvent,
     SubmitReviewRequest,
 };
+use crate::github_markdown;
 use crate::repository_widget::CommentRoom;
 use cosmic::iced::widget::{markdown, text_editor};
 
@@ -327,7 +329,7 @@ pub(super) struct DiscussionState {
     /// The files with threads that the pull request changes no more, which
     /// no diff shows.
     left_behind: Vec<String>,
-    markdown: HashMap<String, Arc<[markdown::Item]>>,
+    markdown: HashMap<String, github_markdown::Comment>,
     /// The conversation beneath the description.
     remarks: remarks::Remarks,
     /// The fences of every comment in [`Self::markdown`] and of the remarks.
@@ -500,7 +502,8 @@ impl DiscussionState {
     }
 
     fn style_fences(&mut self, theme: crate::settings::SyntaxTheme) {
-        let documents = self.markdown.values().chain(self.remarks.parsed());
+        let comments = self.markdown.values().chain(self.remarks.read());
+        let documents = comments.map(|comment| &comment.items);
         self.fences.sync(theme, documents);
     }
 
@@ -935,6 +938,32 @@ impl State {
         Some(self.compose(destination, &comment.body))
     }
 
+    /// What the comment at `url` says, and that some of it is missing if so.
+    fn comment_text<'a>(
+        &'a self,
+        comment: &'a github_markdown::Comment,
+        url: &str,
+    ) -> Element<'a, Action> {
+        let text = || {
+            crate::code_fence::view(
+                &comment.items,
+                design::markdown_settings(&cosmic::theme::active(), design::TEXT_BODY),
+                &self.discussion.fences,
+            )
+            .map(|uri| Action::OpenLink(uri.to_string()))
+        };
+        if !comment.leaves_out {
+            return text();
+        }
+        let way = crate::ui_controls::button::quiet("Open on GitHub")
+            .on_press(Action::OpenLink(url.to_owned()));
+        widget::column::with_capacity(2)
+            .push_maybe((!comment.items.is_empty()).then(text))
+            .push(missing(HTML_LEFT_OUT, Some(way.into())))
+            .spacing(space::S)
+            .into()
+    }
+
     fn thread(&self, id: &str) -> Option<&PullRequestReviewThread> {
         let conversation = self.discussion.conversation.as_ref()?;
         conversation.threads.iter().find(|thread| thread.id == id)
@@ -1226,17 +1255,18 @@ impl State {
                             }
                         }
                         self.find_left_behind();
+                        let repository = self.target.as_ref().map(|target| &target.repository);
                         self.discussion.markdown = conversation
                             .threads
                             .iter()
                             .flat_map(|t| &t.comments)
                             .filter_map(|c| {
-                                c.id.as_ref()
-                                    .map(|id| (id.clone(), crate::code_fence::parse(&c.body)))
+                                let id = c.id.clone()?;
+                                Some((id, github_markdown::Comment::read(&c.body, repository)))
                             })
                             .collect();
                         self.discussion.remarks.list(&conversation);
-                        self.discussion.remarks.parse();
+                        self.discussion.remarks.parse(repository);
                         self.discussion.style_fences(self.syntax_theme);
                         self.discussion.conversation = Some(conversation);
                         self.discussion.read_as = viewer;
@@ -1393,11 +1423,13 @@ impl State {
                 }
             }
             Action::ToggleEarlier => {
-                self.discussion.remarks.toggle_earlier();
+                let repository = self.target.as_ref().map(|target| &target.repository);
+                self.discussion.remarks.toggle_earlier(repository);
                 self.discussion.style_fences(self.syntax_theme);
             }
             Action::ToggleReport(id) => {
-                self.discussion.remarks.toggle_report(id);
+                let repository = self.target.as_ref().map(|target| &target.repository);
+                self.discussion.remarks.toggle_report(id, repository);
                 self.discussion.style_fences(self.syntax_theme);
             }
             Action::CancelSubmit if !self.discussion.submitting || !self.discussion.busy => {
@@ -3568,18 +3600,12 @@ impl State {
                 continue;
             }
             for comment in &thread.comments {
-                let body = if let Some(items) = comment
+                let body = if let Some(read) = comment
                     .id
                     .as_ref()
                     .and_then(|id| self.discussion.markdown.get(id))
                 {
-                    let theme = cosmic::theme::active();
-                    crate::code_fence::view(
-                        items,
-                        design::markdown_settings(&theme, design::TEXT_BODY),
-                        &self.discussion.fences,
-                    )
-                    .map(|uri| Action::OpenLink(uri.to_string()))
+                    self.comment_text(read, comment.url.as_str())
                 } else {
                     design::body(&comment.body).into()
                 };
