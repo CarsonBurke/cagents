@@ -721,7 +721,26 @@ mod tests {
                 app.chat_ui.held_for_update.insert(card, vec![held]);
             },
             |app, card| {
-                chat_runtime_mut(app, card).answers.insert(
+                let runtime = chat_runtime_mut(app, card);
+                Arc::make_mut(&mut runtime.snapshot).requests = vec![chat::Request {
+                    kind: chat::RequestKind::Question,
+                    id: "request".into(),
+                    title: "Questions".into(),
+                    description: String::new(),
+                    fields: vec![chat::Field {
+                        id: "question".into(),
+                        label: "Question".into(),
+                        description: String::new(),
+                        choices: Vec::new(),
+                        multiple: false,
+                        secret: false,
+                        initial: String::new(),
+                        choices_only: false,
+                    }],
+                    actions: Vec::new(),
+                    subject: None,
+                }];
+                runtime.answers.insert(
                     ("request".into(), "question".into()),
                     FieldValue {
                         typed: "half an answer".into(),
