@@ -111,7 +111,7 @@ impl State {
         {
             reasons.push(crate::design::body(skip.why()).into());
         }
-        let diagnostic = firing.diagnostic.as_deref();
+        let diagnostic = firing.note();
         reasons.extend(diagnostic.map(&reason));
         // What else its agent's process reported.
         reasons.extend(
@@ -133,14 +133,17 @@ impl State {
             let cut_off = firing.state == FiringState::Interrupted
                 && !run.chat_detached
                 && !run.definition.when.outlives_interruption();
-            reasons.push(
-                crate::design::body(stuck.unwrap_or(if cut_off {
-                    "Its automation is paused, because its agent may still be at work. End its agent, then enable the automation again."
-                } else {
-                    "Its session hasn't closed yet, and the automation counts it as running until it has. Subagents that are still working keep it open."
-                }))
-                .into(),
-            );
+            let note = stuck.or(if cut_off {
+                Some("Its automation is paused, because its agent may still be at work. End its agent, then enable the automation again.")
+            } else if firing.awaits_subagents() {
+                // Its own note says what keeps it open.
+                None
+            } else {
+                Some("Its session hasn't closed yet, and the automation counts it as running until it has. Subagents that are still working keep it open.")
+            });
+            if let Some(note) = note {
+                reasons.push(crate::design::body(note).into());
+            }
         }
         if firing
             .account
@@ -181,8 +184,12 @@ impl State {
         Some(part.into())
     }
 
-    /// What the run's agent said last.
+    /// What the run's agent said last, once it is the last: until then the
+    /// reasons say what it waits for.
     fn run_answer<'a>(&'a self, run: &'a RunDetail) -> Vec<Element<'a, Action>> {
+        if run.firing.awaits_subagents() {
+            return Vec::new();
+        }
         let Some(result) = run.run.as_ref().map(|run| &run.result) else {
             return Vec::new();
         };
