@@ -147,6 +147,9 @@ impl StartupTrouble {
                 vec![
                     "If another computer uses that folder, close cagents there first. It may still be updating.",
                     "Open cagents starts without reopening your chats for you. Open a chat to continue it. Terminals that were running need to be started again.",
+                    // Any provider's agent does after a restart. In the same boot
+                    // some wait for proof that their old program has ended.
+                    "Agents that were cut off carry on by themselves.",
                 ],
             ),
         }
@@ -1306,8 +1309,8 @@ fn startup_error_height(message: &str) -> f32 {
 fn startup_dialog_height(trouble: StartupTrouble, message: &str) -> f32 {
     match trouble {
         // Room for what "Open cagents" says when it refuses.
-        StartupTrouble::UpdateInterrupted => 360.0,
-        StartupTrouble::UpdateFromAnotherBoot => 520.0,
+        StartupTrouble::UpdateInterrupted => 540.0,
+        StartupTrouble::UpdateFromAnotherBoot => 620.0,
         _ => startup_error_height(message),
     }
 }
@@ -1508,6 +1511,9 @@ mod startup_trouble_tests {
         assert_eq!(trouble, StartupTrouble::UpdateInterrupted);
         assert_eq!(trouble.action(), "Open cagents");
         assert_eq!(StartupTrouble::Failed.action(), "Retry");
+        // In the same boot some providers' agents wait for the person.
+        let (_, _, advice) = trouble.words(&error.to_string());
+        assert!(!advice.iter().any(|line| line.contains("by themselves")));
     }
 
     #[test]
@@ -1525,32 +1531,33 @@ mod startup_trouble_tests {
                 vec![
                     "If another computer uses that folder, close cagents there first. It may still be updating.",
                     "Open cagents starts without reopening your chats for you. Open a chat to continue it. Terminals that were running need to be started again.",
+                    "Agents that were cut off carry on by themselves.",
                 ],
             )
         );
     }
 
     /// By estimate: lines of 68 characters, and 20 points for each, between a
-    /// header, a title and buttons that take 235 with their spacing.
+    /// header, a title and buttons that take 255 with their spacing.
     #[test]
     fn a_refusal_to_open_leaves_the_buttons_in_the_window() {
-        let refusal = format!(
-            "Agents from before are still running: {} and 12 more. Opening cagents now could put two agents in one chat, so nothing was changed. Stop them or restart this computer, then press Open cagents again.",
-            ["claude (PID 1234567)"; 6].join(", ")
-        );
-        let trouble = StartupTrouble::UpdateFromAnotherBoot;
-        let (_, happened, advice) = trouble.words("");
-        let lines: usize = [happened.as_str(), refusal.as_str()]
-            .into_iter()
-            .chain(advice)
-            .map(|text| text.len().div_ceil(68))
-            .sum();
-        let needed = 235.0 + 20.0 * f32::from(u8::try_from(lines).unwrap());
-        assert!(needed <= startup_dialog_height(trouble, ""), "{needed}");
-        assert_eq!(
-            startup_dialog_height(StartupTrouble::UpdateInterrupted, ""),
-            360.0
-        );
+        // The longest name six programs and a command with its path, or the
+        // path of an ownership record that can't be read.
+        let refusal = "a".repeat(600);
+        for trouble in [
+            StartupTrouble::UpdateInterrupted,
+            StartupTrouble::UpdateFromAnotherBoot,
+        ] {
+            let (_, happened, advice) = trouble.words("");
+            let lines: usize = [happened.as_str(), refusal.as_str()]
+                .into_iter()
+                .chain(advice)
+                .map(|text| text.len().div_ceil(68))
+                .sum();
+            let needed = 255.0 + 20.0 * f32::from(u8::try_from(lines).unwrap());
+            let height = startup_dialog_height(trouble, "");
+            assert!(needed <= height, "{trouble:?}: {needed}");
+        }
     }
 
     #[test]
