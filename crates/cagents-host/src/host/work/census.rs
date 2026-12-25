@@ -3,7 +3,7 @@
 //! asks about, and a worktree status that never descends into an untracked or
 //! ignored tree such as `node_modules`.
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     ffi::{OsStr, OsString},
     path::{Path, PathBuf},
     time::Duration,
@@ -441,6 +441,40 @@ impl<'a, E: ProcessExecutor> Census<'a, E> {
         Ok(matching.is_some())
     }
 
+    /// Which of `oids` are not here, asked in one process however many there
+    /// are. Asking about a commit that is not here any other way is a failed
+    /// command each time.
+    pub(super) fn missing(
+        &self,
+        repository: &Path,
+        oids: &BTreeSet<&str>,
+        cancellation: &CancellationToken,
+    ) -> Result<BTreeSet<String>, RepositoryError> {
+        // Anything but an object's name would be read as a revision, or as
+        // more than one line.
+        let mut asked = String::new();
+        for oid in oids {
+            if !oid.is_empty() && oid.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                asked.push_str(oid);
+                asked.push('\n');
+            }
+        }
+        if asked.is_empty() {
+            return Ok(BTreeSet::new());
+        }
+        let output = self
+            .git
+            .query(repository, ["cat-file", "--batch-check=%(objectname)"])
+            .local_objects()
+            .stdin(asked)
+            .run(cancellation)?;
+        Ok(String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .filter_map(|line| line.strip_suffix(" missing"))
+            .map(str::to_owned)
+            .collect())
+    }
+
     /// The current branch's exact bytes, including an unborn branch. A
     /// detached head has no branch; unlike status, this read never decodes
     /// the ref name for display.
@@ -576,7 +610,7 @@ fn malformed(format: &'static str, record: usize, reason: impl Into<String>) -> 
 mod tests {
     use super::*;
     use crate::repository::PrivateIndexes;
-    use std::{collections::BTreeSet, fs, sync::Arc};
+    use std::{fs, sync::Arc};
 
     const A: &str = "0123456789012345678901234567890123456789";
     const B: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";

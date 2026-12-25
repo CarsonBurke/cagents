@@ -19,7 +19,10 @@ use crate::{
     github::{GitHubRepoKey, remote_repository_key},
     linear::context::LinkedIssue,
     model::{ProjectId, WorktreeId},
-    repository::{CancellationToken, HeadState, RepositoryService, StatusSnapshot, WorktreeRecord},
+    repository::{
+        CancellationToken, HeadState, ProcessExecutor, RepositoryService, StatusSnapshot,
+        WorktreeRecord,
+    },
     work::{Comparison, Dirty, Head, branch_identity, branch_name},
 };
 
@@ -155,8 +158,14 @@ fn text(error: impl std::fmt::Display) -> String {
 }
 
 pub(super) fn scan(input: Input<'_>) -> Result<Local, String> {
-    let git = RepositoryService::system("git");
-    let census = Census::new(&git);
+    scan_with(input, &RepositoryService::system("git"))
+}
+
+fn scan_with<E: ProcessExecutor>(
+    input: Input<'_>,
+    git: &RepositoryService<E>,
+) -> Result<Local, String> {
+    let census = Census::new(git);
     let Input {
         id,
         repository,
@@ -226,7 +235,7 @@ pub(super) fn scan(input: Input<'_>) -> Result<Local, String> {
                 {
                     previous.tracking.clone()
                 }
-                _ => tracking_refs(&git, repository, &tracked, cancellation),
+                _ => tracking_refs(git, repository, &tracked, cancellation),
             };
             let mut patterns = vec!["refs/heads"];
             if let Some(base) = &base_ref {
@@ -588,7 +597,38 @@ pub(super) fn scan(input: Input<'_>) -> Result<Local, String> {
     // fetch that brings it moves them.
     let census_kept = previous.is_some_and(|previous| Arc::ptr_eq(&previous.tips, &tips));
     let mut reachable = HashMap::new();
-    let mut unreadable = BTreeSet::new();
+    // A busy project has over a hundred pull requests whose heads were never
+    // fetched. They are found in one process, rather than by one that fails
+    // for each.
+    let new_heads = hints
+        .merged
+        .iter()
+        .flat_map(|(name, heads)| heads.iter().map(move |head| (name, head)))
+        .chain(
+            hints
+                .open
+                .iter()
+                .flat_map(|(name, heads)| heads.keys().map(move |head| (name, head))),
+        )
+        .filter(|(name, head)| {
+            let Some(branch) = branches.get(*name) else {
+                return false;
+            };
+            let answered = previous.is_some_and(|previous| {
+                let key = (branch.oid.clone(), (*head).clone());
+                previous.reachable.contains_key(&key)
+                    || census_kept && previous.unreadable.contains(*head)
+            });
+            branch.oid != **head && !answered
+        })
+        .map(|(_, head)| head.as_str())
+        .collect::<BTreeSet<_>>();
+    let mut unreadable = census
+        .missing(repository, &new_heads, cancellation)
+        .unwrap_or_else(|error| {
+            tracing::debug!(%error, "which pull request heads are here could not be read at once");
+            BTreeSet::new()
+        });
     let mut contains = |ancestor: &str, descendant: &str| -> Option<bool> {
         if ancestor == descendant {
             return Some(true);
@@ -840,8 +880,8 @@ fn tracked_branches(hints: &ForgeHints) -> Vec<(String, GitHubRepoKey)> {
 /// Each tracked branch's remote-tracking refs: the branch under every remote
 /// that names the repository its pull request comes from. A configuration
 /// Git cannot read names none.
-fn tracking_refs(
-    git: &RepositoryService,
+fn tracking_refs<E: ProcessExecutor>(
+    git: &RepositoryService<E>,
     repository: &Path,
     tracked: &[(String, GitHubRepoKey)],
     cancellation: &CancellationToken,
@@ -963,6 +1003,7 @@ fn dirty(root: &Path, status: &StatusSnapshot) -> Dirty {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::repository::{CommandSpec, ProcessFailure, ProcessOutput, SystemProcessExecutor};
     use std::time::Duration;
 
     struct Fixture {
@@ -1314,6 +1355,135 @@ mod tests {
         let refetched = scan(Some(&unchanged), &moved);
         assert_eq!(contains(&refetched, &behind), Some(false));
         assert_eq!(contains(&refetched, &unfetched), Some(false));
+    }
+
+    /// Runs Git, and keeps what it was asked and whether it failed.
+    #[derive(Default)]
+    struct Asked(std::sync::Mutex<Vec<(Vec<String>, bool)>>);
+
+    impl ProcessExecutor for Asked {
+        fn execute(
+            &self,
+            command: &CommandSpec,
+            cancellation: &CancellationToken,
+        ) -> Result<ProcessOutput, ProcessFailure> {
+            let answer = SystemProcessExecutor.execute(command, cancellation);
+            let failed = !answer
+                .as_ref()
+                .is_ok_and(|output| matches!(output.exit_code, Some(0 | 1)));
+            let arguments = command
+                .arguments
+                .iter()
+                .map(|argument| argument.to_string_lossy().into_owned())
+                .collect();
+            self.0.lock().unwrap().push((arguments, failed));
+            answer
+        }
+    }
+
+    /// Most of a busy project's pull requests come from elsewhere, so Git
+    /// lacks their heads. Each used to cost a failed command after every
+    /// change of the refs or of the open pull requests.
+    #[test]
+    fn heads_git_does_not_have_are_found_in_one_command() {
+        let fixture = fixture();
+        let head = git(&fixture.root, &["rev-parse", "feature"])
+            .trim()
+            .to_owned();
+        let absent = |count: u32| {
+            (1..=count)
+                .map(|index| format!("{index:040x}"))
+                .collect::<Vec<_>>()
+        };
+        let theirs = GitHubRepoKey::new("github.com", None, "me", "repo").unwrap();
+        let here = git(
+            &fixture.root,
+            &[
+                "commit-tree",
+                "feature^{tree}",
+                "-p",
+                "feature",
+                "-m",
+                "here",
+            ],
+        )
+        .trim()
+        .to_owned();
+        let hints = |merged: u32, open: u32| ForgeHints {
+            branches: BTreeSet::from(["mine".to_owned(), "theirs".to_owned()]),
+            merged: BTreeMap::from([("mine".to_owned(), absent(merged).into_iter().collect())]),
+            open: BTreeMap::from([(
+                "theirs".to_owned(),
+                absent(open)
+                    .into_iter()
+                    .chain([here.clone()])
+                    .map(|head| (head, theirs.clone()))
+                    .collect(),
+            )]),
+        };
+        let repository = fixture.root.join(".git");
+        let asked = Arc::new(Asked::default());
+        let service = RepositoryService::new("git", asked.clone());
+        let id = ProjectId::new();
+        let scan = |previous: Option<&Local>, references: bool, hints: &ForgeHints| {
+            let change = git_watch::Change {
+                references,
+                ..git_watch::Change::default()
+            };
+            let local = scan_with(
+                Input {
+                    id,
+                    repository: &repository,
+                    previous,
+                    change: &change,
+                    full: false,
+                    in_use: &BTreeSet::new(),
+                    hints,
+                    now_unix_ms: crate::chat::now_ms().unwrap(),
+                    cancellation: &CancellationToken::new(),
+                },
+                &service,
+            )
+            .unwrap();
+            let commands = std::mem::take(&mut *asked.0.lock().unwrap());
+            let named = |name: &str| {
+                commands
+                    .iter()
+                    .filter(|(arguments, _)| arguments.iter().any(|argument| argument == name))
+                    .count()
+            };
+            for head in absent(30) {
+                assert_eq!(named(&head), 0, "no command is spent on one absent head");
+            }
+            let failed = commands
+                .iter()
+                .filter(|(_, failed)| *failed)
+                .map(|(arguments, _)| arguments)
+                .collect::<Vec<_>>();
+            assert!(failed.is_empty(), "{failed:?}");
+            (local, named("--batch-check=%(objectname)"))
+        };
+
+        let few = hints(20, 20);
+        let (first, looks) = scan(None, false, &few);
+        assert_eq!(looks, 1);
+        for absent in absent(20) {
+            let key = (head.clone(), absent);
+            assert_eq!(first.behind.get(&key), Some(&true));
+            assert_eq!(first.ancestry.get(&key), Some(&false));
+        }
+        let key = (head.clone(), here.clone());
+        assert_eq!(first.ancestry.get(&key), Some(&true));
+        assert_eq!(first.behind.get(&key), Some(&true));
+
+        let (same, looks) = scan(Some(&first), false, &few);
+        assert_eq!(looks, 0, "nothing new to ask");
+        let (more, looks) = scan(Some(&same), false, &hints(20, 30));
+        assert_eq!(looks, 1, "one more look for the new ones");
+        let (moved, looks) = scan(Some(&more), true, &hints(20, 30));
+        assert_eq!(looks, 1, "a fetch may have brought some");
+        assert_eq!(moved.ancestry, more.ancestry);
+        assert_eq!(moved.behind, more.behind);
     }
 
     #[test]
