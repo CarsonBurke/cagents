@@ -991,6 +991,7 @@ pub(super) fn spawn<E: From<AcceptanceError>>(
                 directory: Some(recorded),
                 attachments,
                 waits_for_slot: true,
+                title: None,
                 led,
             },
             None,
