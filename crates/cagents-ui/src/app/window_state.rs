@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use cosmic::iced::{self, window};
 
 use crate::github::{GitHubAvailability, GitHubRepoKey};
+use crate::line_target::LineTarget;
 use crate::model::{CardId, ProjectId, ProjectState, WorkspaceState, WorktreeState};
 use crate::session::SessionRuntime;
 use crate::settings::{self, AppSettings};
@@ -494,6 +495,8 @@ pub(super) struct PendingPanelOpen {
     /// The match of a search to show in it, and whether to give the editor
     /// the keyboard.
     pub(super) found: Option<(Box<crate::repository_widget::MatchTarget>, bool)>,
+    /// The line to open it at.
+    pub(super) line: Option<LineTarget>,
 }
 
 pub(super) struct DirtyRepositoryClose {

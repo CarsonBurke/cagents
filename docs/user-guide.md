@@ -322,7 +322,9 @@ determine which models and permissions are available.
   not to a channel with the word in its title. Common other words for a command
   find it too, such as `theme` or `new chat`, and a command that would do
   nothing now is left out. Start the search with `>` for actions only, `/` for saved
-  commands, `@` for panes, or `#` for channels and worktrees. With a file open, `:42`
+  commands, `@` for panes, or `#` for channels and worktrees. Typing part of a
+  file's name or path also finds files of the project's checkout or worktree in
+  front, and `main.rs:42` opens the file at that line. With a file open, `:42`
   or `:42:7` goes to that line and column of it, and so does its path with them, as
   a compiler prints it. **Up** and **Down**, or
   **Tab** and **Shift+Tab**, move the highlight while you keep typing;

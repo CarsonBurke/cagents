@@ -450,6 +450,7 @@ impl Cagents {
                 path,
                 ignored: false,
                 found: Some((target, focus)),
+                line: None,
             });
             // The room the editor takes would push the search aside, and the
             // rest of its matches with it.
@@ -477,6 +478,7 @@ impl Cagents {
                 path,
                 ignored: false,
                 found: Some((target, focus)),
+                line: None,
             });
             Task::none()
         } else {

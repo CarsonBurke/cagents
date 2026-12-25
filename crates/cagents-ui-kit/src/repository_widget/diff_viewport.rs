@@ -579,6 +579,31 @@ impl RepositoryRuntime {
         self.open_file_entry(card, file)
     }
 
+    /// Goes to `target` in `path`, opening the file first if it isn't.
+    pub(super) fn open_file_at(
+        &mut self,
+        card: CardId,
+        path: PathBuf,
+        target: LineTarget,
+    ) -> Task<RepositoryAction> {
+        if self.has_open_file(&path) {
+            // Reading the file again would drop edits a save still holds.
+            return self
+                .go_to_line(card, target.line, target.column)
+                .unwrap_or_else(|| {
+                    Task::done(RepositoryAction::MatchMissed {
+                        card,
+                        miss: MatchMiss::Busy,
+                    })
+                });
+        }
+        let opened = self.open_file(card, path.clone());
+        if self.selected_path() == Some(path.as_path()) {
+            self.go_to_line_on_open(target.line, target.column);
+        }
+        opened
+    }
+
     pub(super) fn retain_current_file_history(&mut self) {
         // A clean buffer left while a Reload reads it is still the buffer
         // its first read attested.

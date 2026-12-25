@@ -269,6 +269,40 @@ mod tests {
     }
 
     #[test]
+    fn a_file_opens_at_a_line_and_one_already_open_goes_there() {
+        let card = CardId::new();
+        let (mut runtime, _) = RepositoryRuntime::selection_fixture(card, "notes.txt");
+        runtime.document = DocumentState::Editable(EditorDocument::unlinked(
+            "notes.txt".into(),
+            "one\ntwo\nthree\n".into(),
+            blake3::hash(b"one\ntwo\nthree\n"),
+            false,
+        ));
+        let open = |runtime: &mut RepositoryRuntime, path: &str| {
+            drop(runtime.update(RepositoryAction::OpenFileAt {
+                card,
+                path: path.into(),
+                target: LineTarget {
+                    line: 2,
+                    column: Some(3),
+                },
+            }));
+        };
+        open(&mut runtime, "notes.txt");
+        let DocumentState::Editable(document) = &runtime.document else {
+            panic!("the open buffer is not read again");
+        };
+        let cursor = document.content.cursor();
+        assert_eq!((cursor.position.line, cursor.position.column), (1, 2));
+        // The line waits for the text of a file that isn't open yet.
+        open(&mut runtime, "other.txt");
+        assert_eq!(runtime.pending_line, Some(("other.txt".into(), 2, Some(3))));
+        // One the list doesn't hold leaves the other's line alone.
+        open(&mut runtime, "missing.txt");
+        assert_eq!(runtime.selected_path(), Some(Path::new("other.txt")));
+    }
+
+    #[test]
     fn a_match_is_selected_and_one_that_is_gone_is_said_to_be() {
         let card = CardId::new();
         let (mut runtime, _) = RepositoryRuntime::selection_fixture(card, "notes.txt");

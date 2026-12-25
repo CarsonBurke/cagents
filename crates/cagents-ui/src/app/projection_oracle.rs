@@ -446,6 +446,8 @@ impl Cagents {
                             | palette_ui::Action::Query(_)
                             | palette_ui::Action::QueryEntered
                             | palette_ui::Action::Scrolled { .. }
+                            | palette_ui::Action::FilesListed { .. }
+                            | palette_ui::Action::FilesRanked { .. }
                     )
                     | Message::RunCommand(
                         workspace_widget::GlobalShortcut::CommandPalette

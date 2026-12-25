@@ -328,11 +328,14 @@ impl RepositoryRuntime {
             }
             RepositoryAction::OpenFile { .. }
             | RepositoryAction::OpenFileFromBrowser { .. }
+            | RepositoryAction::OpenFileAt { .. }
             | RepositoryAction::OpenMatch { .. }
                 if self.blocks_navigation()
                     && !matches!(
                         &action,
-                        RepositoryAction::OpenMatch { path, .. } if self.has_open_file(path)
+                        RepositoryAction::OpenFileAt { path, .. }
+                        | RepositoryAction::OpenMatch { path, .. }
+                            if self.has_open_file(path)
                     ) =>
             {
                 self.defer_open(action)
@@ -340,6 +343,10 @@ impl RepositoryRuntime {
             RepositoryAction::OpenFile { card, path } => {
                 self.deferred_open = None;
                 self.open_file(card, path)
+            }
+            RepositoryAction::OpenFileAt { card, path, target } => {
+                self.deferred_open = None;
+                self.open_file_at(card, path, target)
             }
             RepositoryAction::OpenFileFromBrowser { card, path } => {
                 self.deferred_open = None;
