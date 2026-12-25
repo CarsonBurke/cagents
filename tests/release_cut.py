@@ -397,6 +397,15 @@ class ReleaseCut(unittest.TestCase):
         self.git("commit", "-q", "--allow-empty", "-m", message)
         return self.git("rev-parse", "HEAD")
 
+    def missing_worktree(self, repository):
+        """Somebody's worktree whose folder is gone, with staged work: its record holds the only trace of it."""
+        folder = repository / ".worktrees/theirs"
+        self.git("worktree", "add", "-q", "--detach", str(folder), "origin/main", cwd=repository)
+        (folder / "staged").touch()
+        self.git("add", "staged", cwd=folder)
+        shutil.rmtree(folder)
+        return repository / ".git/worktrees/theirs/index"
+
     def set_version(self, version):
         for path in [*self.repo.rglob("Cargo.toml"), self.repo / "Cargo.lock"]:
             lines = path.read_text().splitlines(keepends=True)
@@ -761,6 +770,19 @@ class ReleaseCut(unittest.TestCase):
         self.assertEqual(sum(line.startswith("release download") for line in self.log("gh.log")), 1)
         self.assertEqual(self.release("rehearse", "0.2.4").returncode, 0)
         self.assertEqual(sum(line.startswith("release download") for line in self.log("gh.log")), 1)
+
+    def test_a_rehearsal_drops_only_its_own_record_of_a_missing_harness(self):
+        self.cut_signed()
+        self.git("push", "-q", "origin", "main")
+        host = self.host / "repo"
+        harness = host / ".worktrees/.rehearse-release"
+        self.git("worktree", "add", "-q", "--detach", str(harness), "origin/main", cwd=host)
+        shutil.rmtree(harness)
+        theirs = self.missing_worktree(host)
+        result = self.release("rehearse", "0.2.4")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.log("rehearse-heads.log"), [self.fix])
+        self.assertTrue(theirs.exists())
 
     def test_rehearsal_reads_what_the_published_source_tag_supports(self):
         candidate = self.bundle(self.fix, where=self.root / "candidate", version="0.2.6")
@@ -1155,6 +1177,21 @@ exec /usr/bin/git "$@"
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("signed already", result.stdout)
         self.assertEqual(self.git("rev-parse", "v0.2.4^{commit}"), self.feature)
+
+    def test_a_bump_drops_only_its_own_record_of_a_missing_worktree(self):
+        self.cut_signed()
+        self.git("push", "-q", "origin", "main")
+        (self.root / "release-draft").write_text("false\n")
+        # An attempt that opened no pull request, whose worktree was then deleted by hand.
+        leftover = self.repo / ".worktrees/release-bump-0.2.5"
+        self.git("worktree", "add", "-q", "-b", "release/bump-0.2.5", str(leftover))
+        shutil.rmtree(leftover)
+        theirs = self.missing_worktree(self.repo)
+        result = self.release("publish", "0.2.4")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('version = "0.2.5"',
+                      self.git("show", "release/bump-0.2.5:Cargo.lock", cwd=self.origin))
+        self.assertTrue(theirs.exists())
 
     def test_a_bump_attempt_that_opened_nothing_is_rebuilt(self):
         self.cut_signed()

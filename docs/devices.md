@@ -53,6 +53,23 @@ name keeps its connection: saving the same name with another host or executable
 is refused. The file holds at most 64 devices and 64 KiB, and a save that would
 exceed either is refused. Windows saving at the same time each keep their device.
 
+Once a device has connected, its ID is saved with its profile as `device_id`, and
+also in `device-bindings.json` in the same directory, so that another computer
+answering at the same address is refused. When the two files give a device
+different IDs, as after editing or syncing only one of them, that device is
+refused until they agree. It stays in the list, your other devices work as
+before, and cagents changes neither ID. Give the device the same ID in both
+files, or remove its name from both and connect to it again as a new device.
+
+A mistake in one device's entry costs only that device: a missing or unusable
+`host`, `executable` or `device_id`, or an ID in `device-bindings.json` that
+isn't one or is there twice. The device stays in the list and is refused with
+what is wrong and which file to correct, and `cagents device list` shows the
+same. Saving other devices keeps what you typed. When the mistake can't be put
+down to one device, none can be used until it is corrected: a file that can't be
+read, a name in either file that can't be used, a device without a name, or two
+devices with the same name in `devices.json`. The message says where it is.
+
 A profile can also have a `carrier`, whose `kind` says what the connection runs
 over. Without one, or with `{"kind": "ssh"}`, it is SSH to `host`. SSH is the only
 kind this version connects with: a profile a newer version saved for another kind
@@ -89,10 +106,18 @@ device user's home directory. Hover for cores and load average, memory and swap
 in gigabytes, and disk use of its capacity. A device that isn't reporting shows
 empty rings and a dash. The daemon reads these only while a window is
 watching, every two seconds, and sends a reading only when a shown figure
-changes.
+changes. A window stops watching while its status bar is off, or while the
+desktop reports the window hidden, such as when it is minimized; not every
+desktop reports that. Back in view, it shows its last figures until new ones
+arrive, and only then says whether the disk filled up meanwhile.
 Named windows are scoped to their device; the internal `device-` namespace is reserved.
 
 Settings such as Appearance, Editor, and Keyboard are saved on this computer.
+What the device's own daemon reads is set in cagents on the device, or in its
+[`settings.toml`](configuration.md), and shows **Chosen on DEVICE** here: where
+new worktrees go, trust, when work is stale, deleting finished worktrees,
+crediting cagents, sending problems back, reopening chats and agents, and the
+notice about a merged worktree that still has your files.
 Under **Settings → Accounts**, provider switches and usage display are also
 local preferences. Provider availability, default accounts, and sign-ins
 belong to the device named in the window. **Open Accounts** shows that device's
@@ -234,11 +259,33 @@ stream. Each transport carries eight streams, below sshd's default
 connecting separately. Where SSH cannot share a connection, each stream
 connects separately under your own configuration, as before.
 
-Closing the window leaves the device's jobs running. When the connection is
+Closing the window doesn't stop the device's terminals and agents, but the
+device itself may. A Linux computer stops an account's programs, the background
+service and its terminals and agents included, soon after the account's last
+sign-out: 10 seconds later, unless its `logind.conf` says otherwise. Your
+connection ending counts as one when you aren't signed in there some other way,
+whether you close your last window on the device or this computer goes to sleep
+and the device notices that it is gone. To keep them running, turn lingering on
+once for your account, in a terminal on the device:
+
+```sh
+loginctl enable-linger
+```
+
+If the device refuses, an administrator can run
+`sudo loginctl enable-linger NAME` with your account's name there. Your
+account's programs then go on while you're signed out, and those set to start
+with it start when the computer does. `loginctl show-user "$USER" -p Linger`
+says whether it is on, and `loginctl disable-linger` turns it off again.
+
+When the connection is
 lost, as when this computer sleeps or changes network, a banner says so, and
 open terminals and chats reconnect by themselves once the device answers. Chats
 and terminals rejoin only what still runs there; otherwise a chat keeps
-**Reconnect** and a terminal **Retry**. Startup failures identify the selected device and include
+**Reconnect** and a terminal **Retry**. When this computer wakes, a window asks
+the device at once whether their connection still works, and tries another
+after three seconds without an answer. One that does answer is kept, with
+everything under way on it. Startup failures identify the selected device and include
 SSH diagnostics. When SSH itself cannot reach the device (no answer within its
 15-second connect timeout, a name that does not resolve, a refused login), the
 window or command says so after that one attempt, with SSH's reason. A device
@@ -263,6 +310,11 @@ connection banner; a switch or new window that failed shows it in the window you
 started from, one device at a time. When this computer cannot update the
 device, such as one whose cagents was not installed with `install.sh`, the
 banner says why instead of offering to.
+
+A device that hears nothing from a window for two and a half minutes, as when
+the window's computer went to sleep, ends that window's connections itself. The
+person then no longer counts as reading there, and other windows can size its
+terminals.
 
 ## Links to a device's localhost
 
@@ -341,6 +393,20 @@ terminal to review it, or pass `--yes` to accept it; active turns are then
 interrupted and resumed after the update. Add `--wait-for-idle` to let them
 finish first. `--check` reports what would happen
 without changing the device.
+
+An update started from a window can be cancelled while it checks, sends and
+unpacks. The device keeps running its old version, and the temporary folder is
+removed, or named when it can't be. A new version that was already unpacked
+stays beside the old one, so the next update needn't send it. Closing the
+window cancels too. Once the device takes over, or a first install starts to
+unpack, the update can't be cancelled.
+
+From the handover on, the device installs the update by itself. If the
+connection is lost then, cagents looks for the device for up to two minutes and
+says how the update ended. When it can't be reached, or is already being updated,
+the window offers **Check again**, which only looks and starts nothing. A device
+that can be reached but whose cagents is too old to say offers **Try again**. It
+refuses a second update while one is running.
 
 A device this computer can already use is updated too when it runs an older
 release; a different build of the same release stays as it is. Its window
@@ -458,7 +524,8 @@ agents and sessions, and the `send parent` messages its agents there send it,
 arrive in the session here as soon as they are sent, as messages from this
 computer's own sessions do: in a chat as its next prompt, or in a
 terminal through its hook or `cagents inbox`. A chat sees each marked
-`sent from build-host`. The session answers with `cagents reply`, as it would
+`sent from build-host`, and `cagents inbox` names the device before the
+sender's title. The session answers with `cagents reply`, as it would
 anything else, and its reply goes to the device at once. `cagents reply
 --wait` waits for the answer as it does between sessions here, and an agent on
 the device can wait for this session's answer while this computer is

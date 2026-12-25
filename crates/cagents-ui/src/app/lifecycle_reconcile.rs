@@ -789,7 +789,7 @@ impl Cagents {
         if self.chat_start_pending(card) {
             return (Task::none(), Projection::Unchanged);
         }
-        let (proof, worker, collected, clear, resumed, typing_lost) = {
+        let (proof, worker, collected, clear, resumed, typing_lost, paste_held) = {
             let Some(CardRuntime::Terminal(handle)) = self.cards.get(&card) else {
                 return (Task::none(), Projection::Unchanged);
             };
@@ -803,15 +803,21 @@ impl Cagents {
                 handle.take_scrollback_clear_updates(),
                 handle.take_input_resumed(),
                 handle.take_typing_lost(),
+                handle.take_paste_held(),
             )
         };
-        if typing_lost && self.ended_terminal(card).is_none() && !self.terminal_close_pending(card)
+        if (typing_lost || paste_held)
+            && self.ended_terminal(card).is_none()
+            && !self.terminal_close_pending(card)
         {
             // Recorded, not set as the status: the failure that lost it may
             // be told in this same update.
             let pane = self.terminal_notice_pane(card);
-            self.notices
-                .record(terminal_notices::typing_lost_notice(card, &pane));
+            self.notices.record(if paste_held {
+                terminal_notices::paste_held_notice(card, &pane)
+            } else {
+                terminal_notices::typing_lost_notice(card, &pane)
+            });
         }
         if clear.accepted {
             self.terminal_scrollback_clear_accepted(card);
@@ -836,6 +842,7 @@ impl Cagents {
         // can wait; see `REPORTED_TITLE_SAVE_DELAY`.
         let mut title_changed = false;
         let mut recovery = None;
+        let mut paste_lost = false;
         let mut clipboard_task = Task::none();
         let mut rejoin_look = Task::none();
         let mut exit_look = Task::none();
@@ -1041,6 +1048,18 @@ impl Cagents {
                     let notice =
                         terminal_notices::failure_notice(card, &pane, operation, &message);
                     let message = format!("terminal {operation}: {message}");
+                    if matches!(
+                        operation,
+                        "connect to cagents daemon" | "attach hosted terminal"
+                    ) {
+                        self.note_terminal_lost(card);
+                        if self.has_terminal_transfer(card) {
+                            // It goes with this connection.
+                            paste_lost = true;
+                            self.notices
+                                .record(terminal_notices::paste_held_notice(card, &pane));
+                        }
+                    }
                     if operation == "connect to cagents daemon"
                         && let Some(proof) = terminal_continuity(self.card_state(card))
                             .and_then(TerminalContinuity::live_proof)
@@ -1133,10 +1152,12 @@ impl Cagents {
                 Instant::now(),
             );
             self.cards.insert(card, CardRuntime::Loading);
+            let typing_waits = self.wait_for_terminal(card, paste_lost);
             return (
                 Task::batch([
                     title_save,
                     rejoin_look,
+                    typing_waits,
                     self.start_terminal(card, session, visible, TerminalStartIntent::Background),
                 ]),
                 Projection::Full,
@@ -1196,11 +1217,6 @@ impl Cagents {
         let mut tasks = Vec::new();
         let mut durable_changed = false;
         match event {
-            BrowserEvent::ActiveDocumentChanged => {
-                if let Some(CardRuntime::Browser(browser)) = self.cards.get_mut(&id) {
-                    browser.document = None;
-                }
-            }
             BrowserEvent::UrlChanged(url) => {
                 self.browser_document_left(id, &url);
                 if let Some(CardRuntime::Browser(browser)) = self.cards.get_mut(&id) {
@@ -1211,6 +1227,11 @@ impl Cagents {
                 {
                     session.current_url = url;
                     durable_changed = true;
+                }
+                // The person may have gone somewhere in a pane that stood in
+                // blank only until they did.
+                if self.settle_stand_in(id) {
+                    tasks.push(cosmic::task::message(Message::LifecycleSweep));
                 }
                 // The site is the page's saved name. An address reported
                 // again also replaces a page's title an earlier build saved.
@@ -1358,6 +1379,9 @@ impl Cagents {
                 if let Some(CardRuntime::Browser(browser)) = self.cards.get_mut(&id) {
                     browser.lifecycle = lifecycle;
                 }
+                if lifecycle == crate::browser::BrowserLifecycle::Hibernated {
+                    self.browser_document_slept(id);
+                }
             }
             BrowserEvent::Error(error) => {
                 tracing::warn!(card = ?id, %error, "browser operation failed");
@@ -1377,6 +1401,14 @@ impl Cagents {
                     )
                     .with_key(NoticeKey::PaneFailure(id)),
                 );
+                tasks.push(cosmic::task::message(Message::LifecycleSweep));
+            }
+            BrowserEvent::InUse => {
+                // Its pane says so, with what to do; nothing went wrong that
+                // a notice would add to.
+                let failure = terminal_failure::Failure::BrowserInUse;
+                self.fail_runtime_with(id, failure.message().to_owned(), failure);
+                durable_changed = true;
                 tasks.push(cosmic::task::message(Message::LifecycleSweep));
             }
             BrowserEvent::ClosedByContent => {
@@ -1417,12 +1449,25 @@ impl Cagents {
                     browser.load_state = (!state.eq_ignore_ascii_case("complete")).then_some(state);
                 }
             }
-            BrowserEvent::DocumentStarted(arrival) => {
+            BrowserEvent::DocumentStarted {
+                arrival,
+                unverified,
+            } => {
+                if let Some(CardRuntime::Browser(browser)) = self.cards.get_mut(&id) {
+                    browser.unverified = unverified;
+                    browser.cut_off = false;
+                }
+                self.browser_document_replaced(id, arrival);
                 // The page that asked is gone.
                 self.refuse_browser_clipboard_read(id);
                 tasks.push(self.browser_menu_document_started(id));
                 tasks.push(self.update_browser_view(id, browser_view::Action::CloseFind));
                 self.browser_document_started(id, arrival);
+            }
+            BrowserEvent::CutOff(cut_off) => {
+                if let Some(CardRuntime::Browser(browser)) = self.cards.get_mut(&id) {
+                    browser.cut_off = cut_off;
+                }
             }
             BrowserEvent::Dialog(dialog) => {
                 tasks.push(self.browser_dialog_changed(id, dialog));

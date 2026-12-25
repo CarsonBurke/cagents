@@ -351,6 +351,9 @@ pub(super) fn background_poll(message: &Message) -> bool {
             | Message::ChatActivity(_)
             // Relabels chats' links, which every update ends by doing.
             | Message::RefreshUi(refresh_ui::Action::LabelsLapsed)
+            // A project's folder is still missing, which only decides when to
+            // look for it again. One that is back is read.
+            | Message::RefreshUi(refresh_ui::Action::RootChecked { present: false, .. })
             // Other devices' registries, which nothing the window shows
             // reads yet (#5592).
             | Message::DeviceMirrorsListed(_)
@@ -369,9 +372,9 @@ pub(super) fn user_message_blocked_during_update(message: &Message) -> bool {
             message,
             Message::KeyEvent { .. }
                 | Message::Viewport { .. }
-                | Message::NewWindow
                 | Message::WindowCloseRequested(_)
                 | Message::CancelTransientWorkClose
+                | Message::CloseWithoutSaving
                 | Message::ReturnToDeviceBeforeClose
                 | Message::ReturnToAutomationBeforeClose
                 | Message::DiscardAutomationAndClose(_)
@@ -379,6 +382,7 @@ pub(super) fn user_message_blocked_during_update(message: &Message) -> bool {
                 | Message::DiscardCommandAndClose(_)
                 | Message::ReturnToFeedbackBeforeClose
                 | Message::DiscardFeedbackAndClose(_)
+                | Message::DiscardUnsentChangesAndClose(_)
                 | Message::CommitClose(_)
                 | Message::ConfirmTerminalClose
                 | Message::CancelTerminalClose
@@ -408,6 +412,7 @@ pub(super) fn user_message_blocked_during_update(message: &Message) -> bool {
                 | Message::PullRequestBodyCursor(_)
                 | Message::PullRequestDraftChanged(_)
                 | Message::PullRequestRetryConfirmed(_)
+                | Message::PullRequestReadAgain
                 | Message::PullRequestDictate
                 | Message::PullRequestDictationStop
                 | Message::PullRequestDictationDiscard
@@ -415,6 +420,7 @@ pub(super) fn user_message_blocked_during_update(message: &Message) -> bool {
                 | Message::PullRequestDictationDismiss
                 | Message::SubmitPullRequest
                 | Message::CancelDialog
+                | Message::EscapeDialog
                 | Message::SelectSettingsCategory(_)
                 | Message::SettingsSearchChanged(_)
                 | Message::SelectConflictLayout(_)
@@ -606,36 +612,6 @@ pub(super) fn completion_navigates(message: &Message) -> bool {
             | Message::WorktreeCreated { .. }
             | Message::OpenCreatedPullRequest(_)
     )
-}
-
-pub(super) fn next_dirty_close_control(
-    current: DirtyCloseControl,
-    backwards: bool,
-    saving: bool,
-    discardable: bool,
-) -> DirtyCloseControl {
-    if saving {
-        return DirtyCloseControl::Cancel;
-    }
-    if !discardable {
-        return match current {
-            DirtyCloseControl::Cancel => DirtyCloseControl::Save,
-            DirtyCloseControl::Save => DirtyCloseControl::Cancel,
-            DirtyCloseControl::Discard if backwards => DirtyCloseControl::Cancel,
-            DirtyCloseControl::Discard => DirtyCloseControl::Save,
-        };
-    }
-    match (current, backwards) {
-        (DirtyCloseControl::Cancel, false) | (DirtyCloseControl::Save, true) => {
-            DirtyCloseControl::Discard
-        }
-        (DirtyCloseControl::Discard, false) | (DirtyCloseControl::Cancel, true) => {
-            DirtyCloseControl::Save
-        }
-        (DirtyCloseControl::Save, false) | (DirtyCloseControl::Discard, true) => {
-            DirtyCloseControl::Cancel
-        }
-    }
 }
 
 pub(super) fn repository_task(task: iced::Task<RepositoryAction>) -> Task<Message> {

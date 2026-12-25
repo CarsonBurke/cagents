@@ -186,6 +186,8 @@ mod disclosure;
 mod edits;
 mod failed_reply;
 mod failure;
+mod field_menu;
+mod field_value;
 mod file_suggestions;
 mod filed_turn;
 mod find_navigation;
@@ -196,7 +198,9 @@ pub(super) mod images;
 mod kept_draft;
 pub(in crate::app) mod limit_wait;
 mod reported_reset;
+use field_value::FieldValue;
 use kept_draft::ConfirmedLoss;
+pub(super) use kept_draft::KeptWork;
 use revised::Revised;
 mod held_first_send;
 mod history_resume;
@@ -251,6 +255,7 @@ mod thumbnails;
 mod tool_text;
 mod turn;
 mod unanswered;
+pub(super) use request_keys::SECOND_PRESS;
 pub(super) use unanswered::{AfterSignIn, send_again_id};
 mod update_held;
 mod update_recovery;
@@ -563,6 +568,7 @@ mod draft_start;
 mod lifecycle;
 mod runtime;
 mod unsent_answers;
+use account_routing::MenuKey;
 pub use action::{Action, AnswerContext, AnswerSubmission, CapacityRouteOutcome};
 
 /// Why the daemon does not host a pane's conversation yet; see
@@ -777,6 +783,9 @@ struct CapacityRoute {
     revision: u64,
     launch: chat::Launch,
     settings: SendSettings,
+    /// The skills the draft offered, which the chosen account's were
+    /// compared with.
+    skills: Vec<chat::Skill>,
     cancel: RouteCancel,
 }
 
@@ -1221,6 +1230,9 @@ pub(super) struct State {
     /// been dropped, until the next one opens. They last as long as the
     /// window: what they were made from is on this computer.
     unsent_attachments: HashMap<CardId, attachment_inserts::Unsent>,
+    /// Those of closed chats, for as long as `kept_chat_drafts` keeps a draft
+    /// under the same card that says so.
+    kept_attachments: HashMap<CardId, attachment_inserts::Unsent>,
     recovered_draft_selections: HashMap<CardId, pending_admission::RecoveredDraftSelection>,
     restored_draft_queues: HashMap<CardId, RestoredWaiting>,
     /// The model and effort of drafts whose runtime has been dropped, and what
@@ -1321,6 +1333,8 @@ pub(super) struct State {
     pub(super) dictation: dictation::Shared,
     /// The turn that filed a candidate, while the reader is on the way to it.
     filed_turn: filed_turn::State,
+    /// The session links being looked for, by the ID or start of one in them.
+    session_links_sought: HashSet<String>,
 }
 impl Default for State {
     fn default() -> Self {
@@ -1363,6 +1377,7 @@ impl Default for State {
             drafts: HashMap::new(),
             draft_attachments: HashMap::new(),
             unsent_attachments: HashMap::new(),
+            kept_attachments: HashMap::new(),
             recovered_draft_selections: HashMap::new(),
             restored_draft_queues: HashMap::new(),
             draft_models: HashMap::new(),
@@ -1402,6 +1417,7 @@ impl Default for State {
             copied_images: None,
             dictation: dictation::Shared::default(),
             filed_turn: filed_turn::State::default(),
+            session_links_sought: HashSet::new(),
         }
     }
 }
@@ -1501,7 +1517,9 @@ impl State {
             fresh_starts: _,
             deferred_pane_resumes: _,
             // Intentionally outlive card tombstoning (in-flight stops, return
-            // guards, cross-card queue recovery checkpoints, or window-wide state):
+            // guards, cross-card queue recovery checkpoints, what a closed
+            // chat reopens with, or window-wide state):
+            kept_attachments: _,
             checked_titles: _,
             image_dialog: _,
             sender: _,
@@ -1533,6 +1551,8 @@ impl State {
             unsent_answers: _,
             // One wish for the window, which lapses by itself.
             filed_turn: _,
+            // Each goes with its answer.
+            session_links_sought: _,
         } = self;
 
         channel_names.retain(|target, _| target.card != card);
@@ -1593,6 +1613,16 @@ impl State {
         }
         self
     }
+    /// Settles what is saved of `card`'s queue against the one its chat ended
+    /// with; see [`SavedQueue::settle`].
+    fn settle_waiting(&mut self, card: CardId, named: impl Fn(&str) -> bool) {
+        if let Some(queue) = self.waiting.get_mut(&card) {
+            queue.settle(named);
+            if queue.messages.is_empty() {
+                self.waiting.remove(&card);
+            }
+        }
+    }
     pub(super) fn with_draft_models(mut self, models: HashMap<CardId, ChatDraftModel>) -> Self {
         self.draft_models = models;
         self
@@ -1621,7 +1651,7 @@ impl State {
     /// is gone, so this holds nothing the reader is looking at; only work that
     /// replaces the daemon or the process hearing its answer waits for it.
     /// A stop parked while its computer is away waits for nothing here: it
-    /// is saved, and the next window resumes it.
+    /// is saved, and the next window offers it again.
     pub(super) fn closing_in_background(&self) -> bool {
         self.background_closes
             .values()
@@ -2296,6 +2326,9 @@ struct CachedItem {
     /// app could be given it either; otherwise its bytes were read and only
     /// drawing them here failed.
     image_unreadable: bool,
+    /// Its stored copy couldn't be read for a reason that may pass, so the
+    /// reader can have it read again.
+    image_passing: bool,
     image_error: Option<String>,
     image_attempt: u64,
     image_wait: Option<images::Pressure>,
@@ -2394,6 +2427,9 @@ impl<'c> turn::Presented<'c> for Grouping<'c> {
     }
     fn working(&self) -> bool {
         self.working
+    }
+    fn being_written(&self, item: &chat::Item) -> bool {
+        self.working && self.provider == Provider::Claude && item.being_written()
     }
     fn settled(&self, key: &str) -> bool {
         self.settled_folds.contains(key)
@@ -2623,6 +2659,7 @@ impl CachedItem {
             cached.image_source = previous.image_source.clone();
             cached.image_unavailable = previous.image_unavailable;
             cached.image_unreadable = previous.image_unreadable;
+            cached.image_passing = previous.image_passing;
             cached.image_error = previous.image_error.clone();
             cached.image_attempt = previous.image_attempt;
             cached.image_wait = previous.image_wait.clone();
@@ -2834,7 +2871,7 @@ impl CachedItem {
             image_source,
             image_item,
             image_unavailable,
-            image_unreadable,
+            (image_unreadable, image_passing),
             image_error,
             image_attempt,
             image_wait,
@@ -2851,7 +2888,7 @@ impl CachedItem {
                     cached.image_source.clone(),
                     cached.image_item.clone(),
                     cached.image_unavailable,
-                    cached.image_unreadable,
+                    (cached.image_unreadable, cached.image_passing),
                     cached.image_error.clone(),
                     cached.image_attempt,
                     cached.image_wait.clone(),
@@ -3013,6 +3050,7 @@ impl CachedItem {
             image_item,
             image_unavailable,
             image_unreadable,
+            image_passing,
             image_error,
             image_attempt,
             image_wait,
@@ -3809,7 +3847,8 @@ impl Queued {
 /// provider keeps no queue of its own.
 ///
 /// Each stays its own entry so one can be revised or dropped without the
-/// others; they are sent together, as one prompt, when the turn ends.
+/// others; they are sent together, as one prompt, when the turn ends. A
+/// command goes by itself: see [`Runtime::next_followups`].
 struct Followup {
     id: u64,
     text: String,
@@ -3850,6 +3889,15 @@ impl Followup {
             resumes_work: false,
         }
     }
+}
+
+/// Whether `text` is one of the provider's commands. The provider reads one
+/// only where a message begins, and takes all that follows for its arguments.
+fn is_command(text: &str, snapshot: &Snapshot) -> bool {
+    matches!(
+        slash_invocation(text, snapshot),
+        Some(SlashInvocation::Command(_))
+    )
 }
 
 /// Held follow-ups as the one prompt they are sent as: their text in order,
@@ -4488,8 +4536,11 @@ pub(super) struct Runtime {
     composer_actions: bool,
     /// The `+` menu's search, cleared each time the menu opens.
     composer_actions_query: String,
+    /// The control of the row the arrows marked in the `+` menu's search.
+    /// Until they do, its first row that can be pressed is the marked one.
+    composer_marked: Option<widget::Id>,
     /// Whether the `+` menu's search has the keyboard, so Enter there takes
-    /// the menu's first row and that row shows the key.
+    /// the marked row and that row shows the key.
     composer_search_focused: bool,
     /// The permission mode plan mode replaced, which leaving it restores.
     mode_before_plan: Option<String>,
@@ -4648,6 +4699,9 @@ pub(super) struct Runtime {
     settled_folds: HashSet<String>,
     /// The turn `settled_folds` was recorded for, by its generation.
     settled_generation: u64,
+    /// When the turn under way was asked for, in the daemon's time, where
+    /// this window knows which message asked for it.
+    turn_began: Option<u64>,
     /// The live previews the reader opened a row in, by group key, each as
     /// the id of the item naming the first row it shows.
     ///
@@ -4721,9 +4775,9 @@ pub(super) struct Runtime {
     /// The card whose answers have the keyboard, and which of them, as it
     /// last said.
     keyboard_card: Option<(u64, request_keys::CardFocus)>,
-    /// Until when the composer ignores Enter and Escape: see
+    /// The keys that do nothing pressed again, and until when: see
     /// [`request_keys::SECOND_PRESS`].
-    composer_rests: std::cell::Cell<Option<Instant>>,
+    composer_rests: std::cell::Cell<Option<request_keys::KeyRest>>,
     commands: commands::Commands,
     next_command: u64,
     disconnected: bool,
@@ -4925,10 +4979,22 @@ pub(super) const PERMISSION_PICKER_CONTROL: &str = "chat-permission-picker";
 pub(super) const PERMISSION_RESOLVE_CONTROL: &str = "chat-permission-resolve";
 /// The `+` menu's search field.
 pub(super) const COMPOSER_SEARCH: &str = "chat-actions-search";
+/// What the open `+` menu, or its fork chooser, holds.
+const COMPOSER_MENU: &str = "chat-actions-menu";
+/// The `+` menu's rows, which scroll beneath its search.
+const COMPOSER_ROWS: &str = "chat-actions-rows";
+/// Those rows as the list box its search controls.
+const COMPOSER_OPTIONS: &str = "chat-actions-options";
 /// The way from the fork chooser back to the `+` menu.
 const FORK_BACK_CONTROL: &str = "chat-fork-back";
 /// The permission mode in which a provider plans before it changes anything.
 pub(super) const PLAN_MODE: &str = chat::permission_mode::PLAN;
+/// Closing the window, or installing an update, would lose what a chat's
+/// device never received, which nothing saves.
+const UNSENT_ATTACHMENT_BLOCKER: &str =
+    "An attachment hasn't reached its chat's device. Retry or discard it in that chat first.";
+/// The same of a chat without a connection, whose pane offers neither.
+const UNCONNECTED_ATTACHMENT_BLOCKER: &str = "An attachment hasn't reached its chat's device, and that chat isn't connected. Close that chat first, or reconnect it to send the attachment.";
 pub(super) use chat::compose::{COMPACT_COMMAND, PERMISSIONS_COMMAND, permissions_available};
 use chat::compose::{SlashInvocation, slash_invocation};
 
@@ -5099,7 +5165,7 @@ fn succession_root(session: &chat::Session) -> TerminalId {
 }
 
 fn return_terminal(session: &chat::Session) -> Result<TerminalSession, String> {
-    session.launch.session_id.as_ref().ok_or_else(|| "This chat can't go back to a terminal yet: its agent hasn't said which chat to resume. Try again in a moment.".to_owned())?;
+    session.launch.session_id.as_ref().ok_or_else(|| "This chat can't open in a terminal yet: its agent hasn't said which chat to resume. Try again in a moment.".to_owned())?;
     if session.launch.provider == Provider::Codex
         && let Some(source) = &session.terminal
         && source.continuity.live_proof().is_some()
@@ -5109,7 +5175,7 @@ fn return_terminal(session: &chat::Session) -> Result<TerminalSession, String> {
     let recipe = session
         .launch
         .terminal_recipe()
-        .ok_or_else(|| "Can't return this chat to a terminal: cagents couldn't build a command that resumes exactly this chat.".to_owned())?;
+        .ok_or_else(|| "Can't open this chat in a terminal: cagents couldn't build a command that resumes exactly this chat.".to_owned())?;
     let id = TerminalId::new();
     let mut terminal = session
         .terminal
@@ -5356,7 +5422,7 @@ fn local_return_launch(
             recipe.arguments = interactive;
         }
         let mut recipe = crate::model::agent_recovery::fresh_recipe(&recipe)
-            .ok_or_else(|| "Can't return this chat to a terminal: cagents couldn't build a command that starts the agent's CLI.".to_owned())?;
+            .ok_or_else(|| "Can't open this chat in a terminal: cagents couldn't build a command that starts the agent's CLI.".to_owned())?;
         chat::apply_terminal_permission_mode(&mut recipe, session.launch.provider, mode)?;
         return Ok(recipe);
     }
@@ -5452,4 +5518,12 @@ thread_local! { static REPORT_COLLAPSE_VISITS: std::cell::Cell<usize> = const { 
 #[cfg(test)]
 pub(super) fn report_collapse_visits() -> usize {
     REPORT_COLLAPSE_VISITS.with(std::cell::Cell::get)
+}
+#[cfg(test)]
+thread_local! { static TRANSCRIPT_PASSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+/// How many times chats on this thread passed over their whole transcript to
+/// prepare its messages.
+#[cfg(test)]
+fn transcript_passes() -> usize {
+    TRANSCRIPT_PASSES.with(std::cell::Cell::get)
 }

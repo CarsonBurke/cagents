@@ -79,9 +79,11 @@ const MAX_SEGMENT_IDS: usize = 4096;
 /// The approvals that may be open at once; an agent asking for more is
 /// refused rather than piling them up in front of the reader.
 const MAX_PERMISSIONS: usize = 64;
-/// Bound recoverable input until it reaches the transport, including inline images.
+/// Bound recoverable input until it reaches the transport, including inline
+/// images. A turn takes all of it in one frame, which the runtime bounds at
+/// 32 MiB.
 const MAX_QUEUED: usize = 32;
-const MAX_QUEUED_BYTES: usize = 64 * 1024 * 1024;
+const MAX_QUEUED_BYTES: usize = 31 * 1024 * 1024;
 /// Let the actor retire an unconfirmed start before its command wait expires.
 const FIRST_MODEL_SETTINGS_TIMEOUT: Duration = Duration::from_secs(8);
 
@@ -359,6 +361,26 @@ fn prepare_startup(
         reasoning,
         mode,
     } = startup.settings;
+    let shown = if bypass {
+        Some(BYPASS)
+    } else {
+        mode.as_deref().map(|own| profile.mode_meaning(own))
+    };
+    // A reopened conversation still in the mode the reader chose for it keeps
+    // that receipt, so that opening it once more follows the choice too.
+    let chosen_mode = launch
+        .session_id
+        .as_deref()
+        .and_then(|id| antigravity_records.as_ref()?.permission_choice(id))
+        .filter(|(saved, chosen)| *chosen && Some(saved.as_str()) == shown)
+        .map(|(saved, _)| saved);
+    let mode = if bypass {
+        // Only a launch from outside cagents names Plan beside the switch.
+        mode.filter(|own| own == "plan")
+            .or_else(|| Some(crate::agent::antigravity::BYPASS_SESSION_MODE.to_owned()))
+    } else {
+        mode
+    };
     let selection = match model {
         Some(model) => Some(Setting::Model { model, reasoning }),
         None => reasoning.map(Setting::Reasoning),
@@ -377,6 +399,7 @@ fn prepare_startup(
             separate_antigravity_home: launch.provider == crate::agent::Provider::Antigravity
                 && crate::agent::antigravity::selected_home(&launch.recipe.arguments)?.is_some(),
             bypass,
+            chosen_mode,
             antigravity_launch: (launch.provider == crate::agent::Provider::Antigravity)
                 .then(|| launch.clone()),
             permission_arguments,
@@ -1044,10 +1067,18 @@ impl Acp {
             || !self.staged_queue.is_empty()
             || self.tracked_compaction.is_some()
             || self.first_model_deadline.is_some()
-            || self
-                .pending
-                .values()
-                .any(|pending| !matches!(pending, Pending::ListTitle { .. }))
+            || self.reply_pending()
+    }
+
+    /// Whether the agent has yet to answer a request that counts. The reply
+    /// to a prompt whose turn has ended may never come: the agent can answer
+    /// only one of a stopped turn's prompts.
+    fn reply_pending(&self) -> bool {
+        self.pending.values().any(|pending| match pending {
+            Pending::ListTitle { .. } => false,
+            Pending::Prompt => self.turn.is_some(),
+            _ => true,
+        })
     }
 
     /// The status that says a mode change waits on the running turn.
@@ -1096,14 +1127,6 @@ impl Acp {
             .ok_or_else(|| format!("{label} has not named this conversation yet."))?;
         launch.session_id = Some(session);
         let bypass = target == BYPASS;
-        if !bypass {
-            // Should the new process never confirm it, the saved receipt
-            // already asks, so a reopened conversation does not bypass.
-            self.guard_antigravity_mode_change(self.profile.own_mode(target))
-                .map_err(|error| {
-                    format!("Could not protect Antigravity's saved permission mode: {error}. The mode change was not made.")
-                })?;
-        }
         let mut startup = (self.profile.launch)(&launch)?;
         startup.bypass = bypass;
         startup.settings = Settings {
@@ -1171,6 +1194,12 @@ impl Acp {
                 )),
             ],
         );
+        // The subagents the process left at work end with it.
+        initial.events.extend(self.subagents.settle(
+            Kind::Cancelled,
+            self.session.as_deref(),
+            true,
+        ));
         fresh.queue_changed(&mut initial);
         Ok(super::ProviderRestart {
             remove: self.permission_arguments.clone(),
@@ -1190,6 +1219,16 @@ impl Acp {
         }
     }
 
+    /// Whether a saved receipt of `mode` counts as the reader's choice, which
+    /// outranks the mode the conversation's launch named. Once they chose to
+    /// be asked, so do the modes that ask about everything: one the agent
+    /// moved to, or fell back to, must not reopen in a launch's broader mode.
+    fn outranks_launch(&self, mode: &str) -> bool {
+        self.chosen_mode.as_deref().is_some_and(|chosen| {
+            chosen == mode || chosen != BYPASS && matches!(mode, "default" | "plan")
+        })
+    }
+
     fn guard_antigravity_mode_change(&mut self, requested: &str) -> std::io::Result<()> {
         let Some((records, session)) = self.antigravity_records.as_ref().zip(self.session.as_ref())
         else {
@@ -1205,10 +1244,29 @@ impl Acp {
         } else {
             "default"
         };
+        let chosen = self.outranks_launch(fallback);
         self.last_saved_antigravity_mode = records
-            .save_permission_mode(session, fallback, false)?
+            .save_permission_mode(session, fallback, chosen)?
             .then(|| fallback.into());
-        self.last_saved_chosen = false;
+        self.last_saved_chosen = chosen && self.last_saved_antigravity_mode.is_some();
+        Ok(())
+    }
+
+    /// Saves the asking mode the reader chose while the process still approves
+    /// everything: should it end before the new one starts, or the new one
+    /// never confirm the mode, a reopened conversation asks all the same.
+    fn save_awaited_mode(&mut self, mode: &str) -> Result<(), String> {
+        let Some((records, session)) = self.antigravity_records.as_ref().zip(self.session.as_ref())
+        else {
+            return Ok(());
+        };
+        let saved = records
+            .save_permission_mode(session, mode, true)
+            .map_err(|error| {
+                format!("Could not protect Antigravity's saved permission mode: {error}. The mode change was not made.")
+            })?;
+        self.last_saved_antigravity_mode = saved.then(|| mode.to_owned());
+        self.last_saved_chosen = saved;
         Ok(())
     }
 
@@ -1217,8 +1275,10 @@ impl Acp {
         else {
             return;
         };
-        let chosen = self.chosen_mode.as_deref() == Some(mode);
+        let chosen = self.outranks_launch(mode);
         if self.stage != Stage::Ready
+            // The asking mode saved for the next process stands until then.
+            || self.restart_to.as_deref().is_some_and(|next| next != BYPASS)
             || self.last_saved_antigravity_mode.as_deref() == Some(mode)
                 && self.last_saved_chosen == chosen
             || self.setting_in_flight
@@ -1245,22 +1305,25 @@ impl Acp {
         };
         let fallback = if mode == "plan" { "plan" } else { "default" };
         let previous = self.last_saved_antigravity_mode.take();
-        self.last_saved_chosen = false;
+        let previously_chosen = std::mem::take(&mut self.last_saved_chosen);
         let protected = match previous.as_deref() {
             Some("plan") => true,
             Some("default") => fallback == "default",
             _ => false,
         } && records.permission_mode(session) == previous;
+        let fallback_chosen = self.outranks_launch(fallback);
         if protected {
             self.last_saved_antigravity_mode = previous;
+            self.last_saved_chosen = previously_chosen;
         } else {
             // An unsolicited change had no guard. Try to replace or clear the
             // older receipt before reporting a failure to save the new mode.
             if records
-                .save_permission_mode(session, fallback, false)
+                .save_permission_mode(session, fallback, fallback_chosen)
                 .is_ok_and(|saved| saved)
             {
                 self.last_saved_antigravity_mode = Some(fallback.into());
+                self.last_saved_chosen = fallback_chosen;
             } else if records.invalidate_permission_mode(session).is_ok() && fallback == "default" {
                 self.last_saved_antigravity_mode = None;
             } else {
@@ -1332,6 +1395,14 @@ impl Acp {
                 *model = base;
                 reasoning.get_or_insert(level);
             }
+            // The switch already names this conversation's mode, so a version
+            // without session modes has nothing more to be told.
+            if self.bypass
+                && matches!(setting, Setting::Mode(_))
+                && self.config.mode_setter().is_none()
+            {
+                continue;
+            }
             let (what, value) = setting.choice();
             let (setter, offered) = match &setting {
                 Setting::Model { model, .. } => {
@@ -1364,6 +1435,7 @@ impl Acp {
                 continue;
             };
             if let Setting::Mode(requested) = &setting
+                && !self.bypass
                 && (self.stage == Stage::Ready || self.resume.is_some())
                 && let Err(error) = self.guard_antigravity_mode_change(requested)
             {
@@ -1445,8 +1517,19 @@ impl Acp {
         true
     }
 
-    fn setting_failed(&mut self, setting: &Setting, message: String, step: &mut Step) {
+    fn setting_failed(&mut self, setting: &Setting, mut message: String, step: &mut Step) {
         let required = match setting {
+            // The switch still approves what it can on its own.
+            Setting::Mode(_) if self.bypass => {
+                if !message.starts_with(chat::ACP_SIGN_IN_PREFIX)
+                    && !message.starts_with(chat::ACP_NO_ALLOWANCE_PREFIX)
+                {
+                    let end = message.trim_end().trim_end_matches('.').len();
+                    message.truncate(end);
+                    message.push_str(". It may still ask before it edits files.");
+                }
+                false
+            }
             Setting::Mode(_) => self.stage == Stage::Configuring,
             _ => self.choosing_first_model(),
         };
@@ -1579,6 +1662,7 @@ impl Acp {
                     self.antigravity_authorized_mode = Some(self.shown_mode(mode));
                 }
                 if confirmed
+                    && !self.bypass
                     && (self.stage == Stage::Configuring
                         || (std::ptr::eq(self.profile, &antigravity::PROFILE)
                             && !self.first_prompt_started))
@@ -1961,8 +2045,21 @@ impl Acp {
         items: Vec<Item>,
     ) -> Result<Queued, String> {
         let message = self.message(text, attachments, blocks, items);
+        let (count, held) = self.held_for_agent();
+        if count >= MAX_QUEUED || held + message.bytes > MAX_QUEUED_BYTES {
+            self.next_queued -= 1;
+            return Err(format!(
+                "{} has as many messages waiting as it can hold. Send the queued ones first, or remove one.",
+                self.profile.label
+            ));
+        }
+        Ok(message)
+    }
+
+    /// How many messages wait for the agent, and their blocks' size.
+    fn held_for_agent(&self) -> (usize, usize) {
         let listed = self.listed_steers().map(|steered| &steered.message);
-        let (count, held) = self.staged_queue.values().fold(
+        self.staged_queue.values().fold(
             (
                 self.queued.len() + listed.clone().count(),
                 self.queued
@@ -1972,15 +2069,7 @@ impl Acp {
                     .sum::<usize>(),
             ),
             |(count, held), staged| (count + staged.inputs.len(), held + staged.bytes),
-        );
-        if count >= MAX_QUEUED || held + message.bytes > MAX_QUEUED_BYTES {
-            self.next_queued -= 1;
-            return Err(format!(
-                "{} has as many messages waiting as it can hold. Send the queued ones first, or remove one.",
-                self.profile.label
-            ));
-        }
-        Ok(message)
+        )
     }
 
     /// The reader's messages steered into the turn that the agent has yet
@@ -2332,7 +2421,9 @@ impl Acp {
         let held = if cancelling {
             !goes_after_stop
         } else {
-            returned
+            // Held through a command, which lets go of nothing.
+            self.queue_held
+                || returned
                 || kind == Kind::Cancelled
                 || turn
                     .queue_blocked_at

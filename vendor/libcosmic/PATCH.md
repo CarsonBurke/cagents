@@ -261,13 +261,30 @@ A context menu is an overlay, which iced's accessibility tree never reads, and
 its rows are shared widgets with no names of their own (cagents #9687).
 `menu_items` now names each row it makes and `Tree::named` names a custom one;
 `ContextMenu::open_menus` lists the menus open now with their rows' names,
-states and bounds. cagents' menu surface makes its accessibility nodes from it.
+states, key bindings and bounds. cagents' menu surface makes its accessibility
+nodes from it, each item described by its shortcut in words (cagents #4751).
 `ContextMenu::activation` is the message a row sends, for the surface to publish
 when a screen reader chooses that row's node.
 
 `interaction::context_menu::tests::an_open_menu_reads_as_a_menu_of_its_items`
 and `a_reader_chooses_an_item_of_an_open_menu` in `crates/cagents-ui-kit` cover
 it.
+
+# A screen reader can use a text field's own menu
+
+The menu with Cut, Copy, Paste and Select All that `text_input`, `text_editor`
+and `selectable_text` open had no accessibility nodes (cagents #9687). On
+Wayland it is a popup, whose widget now makes them, as a modal menu so that the
+popup holds the reader's focus. Elsewhere it is an overlay over the window,
+which only the widget that opened it can speak for: `text_editor` and
+`selectable_text` add the menu's nodes to their own, and `text_input`, which has
+no nodes, gives them to the widget around it with `TextInput::open_menu_nodes`,
+as cagents' field does. Either menu does what a reader chooses in it.
+
+`a_reader_reads_a_fields_open_menu_and_chooses_from_it` and
+`a_reader_reads_the_open_menu_of_selectable_text_and_copies_from_it` in
+`crates/cagents-ui-kit/src/ui_controls/editable.rs` cover the overlay, and the
+nodes and choices both kinds share. No test opens the popup.
 
 # Applications hear that Tab moved the focus
 

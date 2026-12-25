@@ -1736,6 +1736,15 @@ for line in sys.stdin:
             (root/'stop-on-prompt').unlink()
             message_id=f'stopping-{received}'
             send({'type':'assistant','uuid':message_id,'message':{'id':message_id,'role':'assistant','content':[{'type':'text','text':'STOPPING|'}]}})
+            if (root/'stop-with-one-waiting').exists():
+                # Claude Code takes one more message, and reports it queued.
+                (root/'stop-with-one-waiting').unlink()
+                send({'type':'system','subtype':'init','claude_code_version':'2.1.325','session_id':session})
+                waiting=json.loads(sys.stdin.readline())['uuid']
+                send({'type':'command_lifecycle','command_uuid':waiting,'state':'queued','session_id':session,'uuid':'lifecycle-'+waiting})
+                # An ordinary crash. After a forced kill, below, cagents stops
+                # what the provider left running, to give its memory back.
+                os._exit(1)
             import signal
             os.kill(os.getpid(), signal.SIGKILL)
         send({'type':'command_lifecycle','command_uuid':received,'state':'started','session_id':session,'uuid':'lifecycle-'+received})
@@ -2754,10 +2763,9 @@ fn sigkill_host_fixture(semantic_held: bool) {
         snapshot.generation,
         crate::daemon::owned_children::DetachedWork::Stop,
     );
-    assert_eq!(
-        retirement,
-        Ok(false),
-        "idle retirement must keep the provider"
+    assert!(
+        matches!(retirement, Ok(false)),
+        "idle retirement must keep the provider: {retirement:?}"
     );
     assert!(
         handle
@@ -4970,6 +4978,22 @@ fn abandoned_claude_actor_resumes_only_without_a_surviving_group_member() {
         "{}",
         refused.message
     );
+    // A window that comes back rejoins what runs and starts nothing. It
+    // learns that the conversation stopped once that is certain. The end of a
+    // login session takes the helper's record too.
+    use crate::daemon::holder_registry::{self as holders, Kind};
+    let record = holders::socket(&holders::directory(Kind::Native).unwrap(), confirmed.id)
+        .with_extension("json");
+    let away = root.join("holder-record");
+    fs::rename(&record, &away).unwrap();
+    let _window = successor.lock().unwrap().register_client(17);
+    let rejoin = || {
+        upgrade_resolution::resolve_existing(&successor, 17, &confirmed)
+            .expect_err("nothing hosts the conversation")
+    };
+    let unknown = rejoin();
+    assert_eq!(unknown.code, ProtocolErrorCode::TerminalUnavailable);
+    assert!(unknown.retryable);
     unsafe {
         libc::kill(pid, libc::SIGKILL);
     }
@@ -4977,6 +5001,19 @@ fn abandoned_claude_actor_resumes_only_without_a_surviving_group_member() {
         || !Path::new(&format!("/proc/{pid}")).exists(),
         "the survivor never exited",
     );
+    let stopped = rejoin();
+    assert_eq!(
+        stopped.code,
+        ProtocolErrorCode::TerminalNotFound,
+        "{}",
+        stopped.message
+    );
+    assert!(stopped.retryable);
+    assert!(
+        successor.lock().unwrap().chats.is_empty(),
+        "rejoining must not launch a provider"
+    );
+    fs::rename(&away, &record).unwrap();
     let ServerResponse::ChatResumePrepared { session } = prepare().unwrap() else {
         panic!("a proved abandoned actor must prepare its exact saved conversation");
     };
@@ -5736,6 +5773,21 @@ fn exited_claude_card_resumes_its_conversation_once_in_the_same_daemon() {
     resume_exited_claude(ExitedClaudeCase::ProviderExit);
 }
 
+/// A card whose provider died doesn't keep an update from installing, though
+/// its helper lives on. The next daemon finds it stopped, with its queue and
+/// what it left running, and it resumes there.
+#[cfg(target_os = "linux")]
+#[test]
+fn exited_claude_card_resumes_its_conversation_after_an_update() {
+    resume_exited_claude(ExitedClaudeCase::ProviderExitThenUpdate);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn closing_an_exited_claude_card_ends_its_helper() {
+    resume_exited_claude(ExitedClaudeCase::ProviderExitThenClose);
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn a_late_switch_failure_can_resume_the_exact_retained_claude_conversation() {
@@ -5752,6 +5804,8 @@ fn a_retained_claude_conversation_can_switch_accounts_twice() {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ExitedClaudeCase {
     ProviderExit,
+    ProviderExitThenUpdate,
+    ProviderExitThenClose,
     LateSwitchFailure,
     ConsecutiveSwitches,
 }
@@ -5759,11 +5813,13 @@ enum ExitedClaudeCase {
 #[cfg(target_os = "linux")]
 fn resume_exited_claude(case: ExitedClaudeCase) {
     let late_switch = case == ExitedClaudeCase::LateSwitchFailure;
+    let update = case == ExitedClaudeCase::ProviderExitThenUpdate;
     if crate::retained_fixture::run_isolated() {
         return;
     }
     let _helper_executable = retained_helper_executable();
     const MODE: &str = "CAGENTS_EXITED_CLAUDE_RESUME_TEST";
+    const STILL_WAITING: &str = "A message still waiting when the provider dies";
     if std::env::var_os(MODE).is_none() {
         let directory = tempfile::tempdir_in("/var/tmp").unwrap();
         let root = directory.path();
@@ -5815,25 +5871,28 @@ fn resume_exited_claude(case: ExitedClaudeCase) {
     let root = std::path::PathBuf::from(std::env::var_os("CAGENTS_HOLDER_ROOT").unwrap());
     install_provider(&root.join("bin/claude"));
     let paths = crate::daemon::RuntimePaths::discover().unwrap();
-    let proof = HostSessionProof {
-        host_session_id: HostSessionId::new("exited-resume-fixture"),
-        boot_id: crate::daemon::read_boot_id().unwrap(),
-        host_incarnation: HostIncarnation::new("only"),
-    };
-    let _lease = crate::daemon::HostLease::acquire(&paths, &proof).unwrap();
-    let mut state = HostState::new(proof.clone());
-    state.enable_holder_recovery();
-    state.install_model(super::super::model::Registry::at(&root.join("registry.sqlite3")).unwrap());
-    let host = Arc::new(HostLock::new(state));
-    let _notifications = {
+    let start_daemon = |incarnation: &str| {
+        let proof = HostSessionProof {
+            host_session_id: HostSessionId::new("exited-resume-fixture"),
+            boot_id: crate::daemon::read_boot_id().unwrap(),
+            host_incarnation: HostIncarnation::new(incarnation),
+        };
+        let lease = crate::daemon::HostLease::acquire(&paths, &proof).unwrap();
+        let mut state = HostState::new(proof.clone());
+        state.enable_holder_recovery();
+        state.install_model(
+            super::super::model::Registry::at(&root.join("registry.sqlite3")).unwrap(),
+        );
+        let host = Arc::new(HostLock::new(state));
         let broker = super::super::notifications::Broker::start(
             &host,
             crate::notifications::Application::Cagents,
         )
         .unwrap();
         host.services().set_notifications(Some(broker.handle()));
-        broker
+        (proof, lease, host, broker)
     };
+    let (proof, mut _lease, mut host, mut _notifications) = start_daemon("only");
     struct Cleanup(crate::daemon::holder_registry::Record);
     impl Drop for Cleanup {
         fn drop(&mut self) {
@@ -5896,7 +5955,7 @@ fn resume_exited_claude(case: ExitedClaudeCase) {
         Arc::new(chat::protocol::ExecutionContext::capture(&root.join("project")).unwrap()),
     )
     .unwrap();
-    let handle = host.lock().unwrap().chats[&id].handle();
+    let mut handle = host.lock().unwrap().chats[&id].handle();
     let identity = handle.actor_identity().unwrap();
     let _cleanup = Cleanup(identity.record.clone());
     wait_until(
@@ -5921,7 +5980,7 @@ fn resume_exited_claude(case: ExitedClaudeCase) {
     else {
         panic!("the daemon did not list its chats");
     };
-    let card = sessions
+    let mut card = sessions
         .into_iter()
         .find(|session| session.id == id)
         .unwrap();
@@ -6063,7 +6122,28 @@ fn resume_exited_claude(case: ExitedClaudeCase) {
         // The provider dies mid-turn; its helper and the daemon keep running.
         fs::remove_file(root.join("provider-done")).unwrap();
         fs::write(root.join("stop-on-prompt"), "").unwrap();
+        if update {
+            fs::write(root.join("stop-with-one-waiting"), "").unwrap();
+            fs::write(root.join("leave-detached-work"), "").unwrap();
+        }
         prompt(&handle, "A turn the provider dies during");
+        if update {
+            wait_until(
+                || {
+                    handle
+                        .snapshot(None)
+                        .is_some_and(|snapshot| snapshot.capabilities.queue)
+                },
+                "the provider never said it takes queued messages",
+            );
+            handle
+                .command(chat::Command::Prompt {
+                    text: STILL_WAITING.into(),
+                    attachments: Vec::new(),
+                    mode: chat::PromptMode::Queue,
+                })
+                .unwrap();
+        }
         wait_until(
             || handle.is_completed() && handle.attachment_snapshot().exited,
             "the provider's death never reached the card",
@@ -6075,6 +6155,86 @@ fn resume_exited_claude(case: ExitedClaudeCase) {
         identity.record.holder.is_current(),
         "the helper outlives its provider"
     );
+    if !late_switch {
+        use crate::update::impact::{Disposition, Policy, SessionCause};
+        assert!(!identity.record.root.is_current());
+        let impact = host
+            .lock()
+            .unwrap()
+            .upgrade_impact(Policy::WhenIdle)
+            .unwrap();
+        assert!(impact.blockers.is_empty(), "{:?}", impact.blockers);
+        let [session] = impact.sessions.as_slice() else {
+            panic!("expected only the stopped chat, got {:?}", impact.sessions);
+        };
+        assert_eq!(session.id, id);
+        assert_eq!(
+            (session.disposition, session.reason.clone()),
+            (Disposition::Resumes, SessionCause::ProviderEnded),
+            "a stopped chat must not hold up the update"
+        );
+    }
+    if case == ExitedClaudeCase::ProviderExitThenClose {
+        process(&host, 1, ClientRequest::ChatClose { chat_id: id }).unwrap();
+        wait_until(
+            || !identity.record.holder.is_current(),
+            "closing the stopped card left its helper running",
+        );
+        assert!(!host.lock().unwrap().chats.contains_key(&id));
+        return;
+    }
+    // Resuming decides what becomes of it, as without an update.
+    let left_running = update.then(|| DetachedFixtureWork::pin(&root));
+    if update {
+        let queued = handle.exited_recovery_queue().unwrap();
+        assert_eq!(
+            queued
+                .iter()
+                .map(|message| message.text.as_str())
+                .collect::<Vec<_>>(),
+            [STILL_WAITING]
+        );
+        let control_gate = host.lock().unwrap().control_gate.clone();
+        let control = control_gate.exclusive();
+        let capability = host
+            .lock()
+            .unwrap()
+            .shutdown_preflight(Instant::now())
+            .unwrap()
+            .capability;
+        super::super::state::prepare_upgrade(&host, capability, false).unwrap();
+        drop(control);
+        super::super::finish_chat_shutdown(&host).unwrap();
+        let old_host = Arc::downgrade(&host);
+        let proxy_alive = handle.resource_lifetime();
+        drop((handle, _notifications, host));
+        wait_until(
+            || old_host.strong_count() == 0 && !proxy_alive(),
+            "the updated daemon did not detach from its helper",
+        );
+        drop(_lease);
+        (_, _lease, host, _notifications) = start_daemon("updated");
+        assert!(
+            super::super::state::restore_upgrade(&host)
+                .unwrap()
+                .is_empty()
+        );
+        super::restore_orphaned_native(&host, &[]).unwrap();
+        {
+            let state = host.lock().unwrap();
+            handle = state.chats[&id].handle();
+            card = state.chats[&id].current_session();
+        }
+        assert_eq!(handle.actor_identity(), Some(identity.clone()));
+        assert!(handle.is_completed());
+        assert_eq!(card.launch.session_id, conversation);
+        assert_eq!(
+            handle.exited_recovery_queue(),
+            Some(queued),
+            "the update lost what was queued"
+        );
+        left_running.as_ref().unwrap().assert_running();
+    }
     // Attaching again, all Reconnect used to do, only brings it back stopped.
     let ServerResponse::ChatAttached { snapshot, .. } = process(
         &host,
@@ -6521,11 +6681,56 @@ fn a_full_daemon_stops_a_finished_hidden_chat_to_make_room() {
     let handed = crate::host::agent_execution::tests::HandedOver::record(&host, &current);
     assert!(!handed.closed_on_purpose());
 
-    // Hidden, the finished chat makes room.
+    // The chat's pane is saved, as every window's is.
+    {
+        use crate::workspace_model::views::{Pane, Scope};
+        let registry = super::super::workspace::writer(&host).unwrap();
+        let mut registry = registry.lock().unwrap();
+        registry
+            .apply(&ModelEdit::OpenProject {
+                repository: root.join("project"),
+                name: "Make room fixture".into(),
+                kind: ProjectKind::Folder,
+            })
+            .unwrap();
+        registry
+            .apply(&ModelEdit::SeedView {
+                scope: Scope::Worktree {
+                    repository: root.join("project"),
+                    path: root.join("project"),
+                },
+                panes: vec![Pane {
+                    id: crate::model::CardId::new(),
+                    title: "Finished Claude".into(),
+                    user_title: None,
+                    agent_title: None,
+                    kind: crate::model::CardKind::Chat(current),
+                    width_fraction: 1.0,
+                    scope: Some(root.join("project")),
+                    pending_terminal_start: false,
+                }],
+                closed: vec![],
+            })
+            .unwrap();
+    }
+
+    // A window that holds follow-ups for the chat would have none to send
+    // them to.
     set_visible(first, false);
+    host.held_followups().set_held(first, 9, true);
+    let refused = start(1).unwrap_err();
+    assert_eq!(refused.code, ProtocolErrorCode::ChatCapacity, "{refused:?}");
+    assert!(!first_handle.is_completed());
+    host.held_followups().set_held(first, 9, false);
+
+    // Hidden, the finished chat makes room.
     let second = start(1).unwrap();
     assert!(first_handle.is_completed() && first_handle.attachment_snapshot().exited);
     assert!(!first_handle.owns_work());
+    assert!(
+        first_handle.provider_parked(),
+        "a message to the stopped chat could not reopen it"
+    );
     assert!(handed.closed_on_purpose());
     {
         let state = host.lock().unwrap();
@@ -6579,6 +6784,10 @@ fn a_full_daemon_stops_a_finished_hidden_chat_to_make_room() {
     let resumed = host.lock().unwrap().chats[&started.id].handle();
     cleanup.0.push(resumed.actor_identity().unwrap().record);
     assert!(second_handle.is_completed());
+    assert!(
+        !second_handle.provider_parked(),
+        "no saved pane could reopen it, so a message to it must be refused"
+    );
     assert_eq!(capacity::usage(&host.lock().unwrap()), 1);
     wait_until(
         || resumed.attachment_snapshot().ready,
