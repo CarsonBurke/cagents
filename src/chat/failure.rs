@@ -186,6 +186,19 @@ pub const CONNECTION_LOST: &str = "The connection to this chat's agent was lost,
 /// The exact Oh My Pi request was refused before it accepted the prompt.
 pub const OMP_PROMPT_REFUSED: &str = "Oh My Pi refused the prompt.";
 
+/// How a report that Claude didn't change its permission settings opens.
+pub const PERMISSION_CHANGE_FAILED: &str = "Claude couldn't change its permission settings";
+/// How a report that Claude didn't say what its permission settings are opens.
+pub const PERMISSION_READ_FAILED: &str = "Claude couldn't report its permission settings";
+
+/// Whether `message` reports a failure to change or read permission settings,
+/// rather than a failure of a turn or of the conversation.
+pub fn is_of_permission_settings(message: &str) -> bool {
+    [PERMISSION_CHANGE_FAILED, PERMISSION_READ_FAILED]
+        .iter()
+        .any(|opening| message.starts_with(opening))
+}
+
 /// Daemon refusals for cache reads when the requester's chat view changes.
 pub mod cache_read {
     pub const HIDDEN: &str = "Make the chat visible before reading its cached content";

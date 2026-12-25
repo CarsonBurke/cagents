@@ -822,9 +822,9 @@ impl Claude {
                         let what = if request.get("_cagents_permission_update").is_some()
                             || request.get("_cagents_deferred_update").is_some()
                         {
-                            "Claude couldn't change its permission settings"
+                            chat::failure::PERMISSION_CHANGE_FAILED
                         } else {
-                            "Claude couldn't report its permission settings"
+                            chat::failure::PERMISSION_READ_FAILED
                         };
                         step.events.push(Event::Error {
                             message: format!("{what}: {}", string(response, "error")),
@@ -960,9 +960,9 @@ impl Claude {
                                         if request.get("_cagents_permission_update").is_some()
                                             || request.get("_cagents_deferred_update").is_some()
                                         {
-                                            "Claude couldn't change its permission settings"
+                                            chat::failure::PERMISSION_CHANGE_FAILED
                                         } else {
-                                            "Claude couldn't report its permission settings"
+                                            chat::failure::PERMISSION_READ_FAILED
                                         };
                                     step.events.push(Event::Error {
                                         message: format!("{what}: {error}"),

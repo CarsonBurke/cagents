@@ -120,6 +120,19 @@ pub(super) struct PendingCommand {
 }
 
 impl PendingCommand {
+    /// Whether this is a change the person made to the conversation's
+    /// permissions.
+    fn changes_permissions(&self) -> bool {
+        matches!(self.choice, Some(Choice::PermissionMode(_)))
+            || matches!(
+                self.repeat,
+                Some(
+                    Command::UpdatePermissionSettings { .. }
+                        | Command::DismissPermissionDenial { .. }
+                )
+            )
+    }
+
     pub(super) fn new(id: u64, command: &Command) -> Self {
         let text = match command {
             Command::Prompt { text, .. } if !text.trim().is_empty() => Some(text.clone()),
@@ -805,6 +818,8 @@ pub(super) struct Commands {
     /// Whether the messages [`Self::accepted`], which are saved, changed
     /// since [`Self::take_accepted_changed`].
     accepted_changed: bool,
+    /// See [`Self::permission_error`].
+    permission_error: Option<String>,
 }
 
 /// Where a message not confirmed stands, as its row says.
@@ -1000,16 +1015,23 @@ impl Commands {
     /// is still on its way, which the permissions panel says it is waiting
     /// on. Reading the settings again is the app's own doing, not theirs.
     pub(super) fn awaiting_permissions(&self) -> bool {
-        self.iter().any(|pending| {
-            matches!(pending.choice, Some(Choice::PermissionMode(_)))
-                || matches!(
-                    pending.repeat,
-                    Some(
-                        Command::UpdatePermissionSettings { .. }
-                            | Command::DismissPermissionDenial { .. }
-                    )
-                )
-        })
+        self.iter().any(PendingCommand::changes_permissions)
+    }
+
+    /// The error a change of this conversation's permissions last came to. It
+    /// stands for as long as the conversation reports it.
+    pub(super) fn permission_error(&self) -> Option<&str> {
+        self.permission_error.as_deref()
+    }
+
+    /// Keeps `error`, which `pending` came to, where that was a change of
+    /// permissions. The same words said of anything else are no longer of it.
+    pub(super) fn failed_with(&mut self, pending: &PendingCommand, error: &str) {
+        if pending.changes_permissions() {
+            self.permission_error = Some(error.to_owned());
+        } else {
+            self.permission_error.take_if(|known| known == error);
+        }
     }
 
     /// Adds a command to the end of the line without dispatching yet. Callers
@@ -1434,6 +1456,13 @@ impl Commands {
                 Effect::Choice(ref choice) => {
                     if !settling.choice_settled_by(choice, snapshot) {
                         self.settling.push(settling);
+                    } else if matches!(choice, Choice::PermissionMode(_))
+                        && !choice.shown_by(snapshot)
+                        && !snapshot.exited
+                        && snapshot.error != settling.error
+                    {
+                        // What undid the choice is what went wrong with it.
+                        self.permission_error = snapshot.error.clone();
                     }
                 }
                 Effect::Outgoing(mut outgoing) => {
