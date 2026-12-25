@@ -728,6 +728,14 @@ class CodexToolRowsFixture(unittest.TestCase):
             Path(home, "config.toml").write_text('model = "offline-max"\n')
             [read] = scenario.request({"id": 2, "method": "config/read", "params": {}}, home)
             self.assertEqual(read["result"]["config"]["model"], "offline-max")
+            self.assertNotIn("layers", read["result"])
+            Path(home, "config.toml").write_text('model = "offline-max"\ndefault_permissions = "mine"\n')
+            [read] = scenario.request(
+                {"id": 4, "method": "config/read", "params": {"includeLayers": True}}, home)
+            self.assertEqual(read["result"]["config"]["default_permissions"], "mine")
+            [layer] = read["result"]["layers"]
+            self.assertEqual(layer["config"]["default_permissions"], "mine")
+            self.assertIsNone(layer["disabledReason"])
             [started] = scenario.request({"id": 3, "method": "thread/start", "params": {}}, home)
             self.assertEqual(started["result"]["model"], "offline-max")
 

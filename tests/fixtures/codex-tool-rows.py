@@ -1150,7 +1150,12 @@ class Scenario:
             # Like Codex: the configured model and effort, which model/list's
             # isDefault ignores.
             config = self.config(codex_home)
-            result = {"config": {key: config.get(key) for key in ("model", "model_reasoning_effort")}}
+            read = {key: config.get(key)
+                    for key in ("model", "model_reasoning_effort", "default_permissions")}
+            result = {"config": read}
+            if params.get("includeLayers"):
+                # The home's config.toml is the only layer here.
+                result["layers"] = [{"config": config, "disabledReason": None}]
         elif method == "thread/list" and self.v2:
             # Newest first, each once its turn has started.
             result = {"data": [self._metadata(thread) for thread in (self.second, self.child)
