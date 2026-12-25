@@ -1666,6 +1666,10 @@ mod tests {
             event(serde_json::json!({"type":"turn_aborted","reason":"interrupted"})),
             event(serde_json::json!({"type":"error","message":"stream lost"}))
                 + &complete(Some("Done.")),
+            event(
+                serde_json::json!({"type":"task_complete","last_agent_message":"Done.",
+                "error":{"message":"stream lost"}}),
+            ),
         ] {
             assert!(!read(&ending), "{ending}");
         }

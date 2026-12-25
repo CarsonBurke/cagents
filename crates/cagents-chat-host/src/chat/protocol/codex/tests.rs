@@ -7166,6 +7166,51 @@ fn child_embedded_history_settles_only_the_commands_of_ended_turns() {
 }
 
 #[test]
+fn history_says_what_a_turn_failed_on_once() {
+    let page = json!({"data":[{"id":"failed","status":"failed","items":[],"error":{
+        "message":"stream disconnected","codexErrorInfo":null,"additionalDetails":null}}],
+        "nextCursor":null});
+    let shown = |adapter: &mut Codex| {
+        let mut step = Step::default();
+        adapter.page(&page, &mut step, true).unwrap();
+        step.events
+            .into_iter()
+            .find_map(|event| match event {
+                Event::History { items, .. } | Event::LatestHistory { items, .. } => Some(items),
+                _ => None,
+            })
+            .unwrap()
+    };
+    let mut adapter = adapter();
+    let items = shown(&mut adapter);
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].id, "codex-notice:failed:failed");
+    assert_eq!(
+        chat::failure::provider_error_text(Provider::Codex, &items[0]),
+        Some("stream disconnected")
+    );
+    // The child's transcript has the failure it was seen to end on.
+    adapter.is_child = true;
+    let mut seen = || {
+        let step = adapter
+            .receive(
+                json!({"method":"error","params":{"threadId":"thread-exact","turnId":"failed",
+                "error":{"message":"stream disconnected"}}}),
+            )
+            .unwrap();
+        let [Event::Item(item)] = step.events.as_slice() else {
+            panic!("{:?}", step.events)
+        };
+        item.id.clone()
+    };
+    // One failure, whether its history or its notification comes first. Codex
+    // gives another error in the same turn no ID to know it by.
+    assert_eq!(seen(), items[0].id);
+    assert_ne!(seen(), items[0].id);
+    assert!(shown(&mut adapter).is_empty());
+}
+
+#[test]
 fn child_resume_without_embedded_turns_reads_history_and_settles_idle() {
     let mut adapter = adapter();
     let mut discovered = Step::default();

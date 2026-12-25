@@ -1894,6 +1894,17 @@ impl Codex {
                 }
                 items.push(marker);
             }
+            // A failure this child was seen to end on is in its transcript
+            // already, with details its history doesn't keep.
+            if turn["status"] == "failed"
+                && turn["error"].is_object()
+                && !self
+                    .child_failure
+                    .as_ref()
+                    .is_some_and(|(turn, _)| turn == turn_id)
+            {
+                items.push(failed_marker(turn_id, errors::error_report(&turn["error"])));
+            }
         }
         if !earlier {
             self.child_history_outcome(turns.first(), step);

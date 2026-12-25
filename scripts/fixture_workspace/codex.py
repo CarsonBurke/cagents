@@ -116,7 +116,6 @@ class Rollout:
         if ending == "usage-limit":
             self.now += self.stream.uniform(1, 5)
             message = "You've hit your usage limit. Try again later."
-            self.event({"type": "error", "message": message, "codex_error_info": "usage_limit_exceeded"})
             self.event({"type": "task_complete", "root_turn_id": turn, "turn_id": turn, "last_agent_message": None,
                         "started_at": started, "completed_at": int(self.now),
                         "duration_ms": (int(self.now) - started) * 1000,

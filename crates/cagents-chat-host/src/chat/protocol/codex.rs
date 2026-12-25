@@ -1606,6 +1606,21 @@ fn provider_error_notice(text: String) -> Event {
 }
 
 impl Codex {
+    /// The item for a failure this child reported in `turn`. Codex gives a
+    /// repeated error no ID of its own, so only the turn's first can be known
+    /// again in its history.
+    fn child_failed(&mut self, turn: &str, message: String) -> Event {
+        let first = self
+            .child_failure
+            .as_ref()
+            .is_none_or(|(failed, _)| failed != turn);
+        self.child_failure = Some((turn.to_owned(), message.clone()));
+        if first {
+            Event::Item(failed_marker(turn, message))
+        } else {
+            provider_error_notice(message)
+        }
+    }
     fn observe_thread_status(&mut self, status: &Value, step: &mut Step) -> bool {
         let kind = status["type"].as_str();
         if self.subagent_detail == chat::UNLOADED_CHILD_RUNNING
@@ -1813,6 +1828,24 @@ fn status_detail(status: &Value) -> String {
 /// seen ending or read back from history.
 fn stopped_marker(turn: &str) -> Item {
     crate::chat::stopped_notice(format!("codex-stopped:{turn}"))
+}
+
+/// What turn `turn` failed on: one item, whether the turn is seen failing or
+/// read back from history.
+fn failed_marker(turn: &str, text: String) -> Item {
+    let mut failure = Item {
+        id: format!("codex-notice:failed:{turn}"),
+        role: Role::System,
+        content: ItemContent::Text {
+            text,
+            thinking: false,
+            phase: Phase::Commentary,
+        },
+        started_at: None,
+        at: None,
+    };
+    chat::failure::mark_provider_error(crate::agent::Provider::Codex, &mut failure);
+    failure
 }
 
 /// A turn status as a line a reader can act on.
