@@ -674,10 +674,10 @@ struct RepositorySearch {
     cursor: Option<String>,
 }
 
-/// One stream of browser requests: the open list, or the repository search.
-/// Each has its own cancellation and error, so neither interrupts the other.
 const TIMED_OUT: &str = "Timed out waiting for GitHub to answer.";
 
+/// One stream of browser requests: the open list, or the repository search.
+/// Each has its own cancellation and error, so neither interrupts the other.
 #[derive(Debug, Default)]
 struct BrowserRequest {
     /// The browser generation the in-flight answer carries.
@@ -1016,7 +1016,6 @@ pub struct State {
     authority_revision: u64,
     range: Option<PullRequestRange>,
     files: Vec<ReviewFile>,
-    files_truncated: bool,
     pages: file_pages::Pages,
     file_scroll_id: widget::Id,
     /// The answers of the question the pane asks, this pane's own.
@@ -1037,8 +1036,6 @@ pub struct State {
     /// The load whose adoption keeps `notice`: the reload a review write
     /// starts must not erase the write's own outcome.
     notice_survives_load: Option<u64>,
-    /// Why the latest viewed mark failed, for the summary of the operation
-    /// it belonged to.
     effects: Vec<Effect>,
     /// What the discussion's code is highlighted in.
     syntax_theme: crate::settings::SyntaxTheme,
@@ -1327,7 +1324,6 @@ impl State {
             authority_revision: 0,
             range: None,
             files: Vec::new(),
-            files_truncated: false,
             pages: file_pages::Pages::default(),
             file_scroll_id: widget::Id::unique(),
             question_ids: QuestionIds::default(),
@@ -3034,7 +3030,6 @@ impl State {
         self.pages = file_pages::Pages::default();
         self.file_scroll_id = widget::Id::unique();
         self.reveal_row = None;
-        self.files_truncated = false;
         self.rows.clear();
         self.collapsed_directories.clear();
         // The shell's viewer is showing a file of the review that is going
@@ -3397,7 +3392,6 @@ impl State {
                 .files
                 .iter()
                 .any(|file| previous.get(&file.entry.path) != Some(&(file.viewed, file.sync)));
-        self.files_truncated = loaded.files.truncated;
         self.find_left_behind();
         self.rebuild_rows();
         self.clear_answered_mark();
@@ -3409,12 +3403,6 @@ impl State {
         self.invalidate_stale_existing_checkout();
         self.load = LoadState::Ready;
         self.land();
-        if self.files_truncated && self.notice.is_none() {
-            self.notice = Some(
-                "GitHub listed only part of this pull request; viewed marks past that point are not shown."
-                    .into(),
-            );
-        }
         if let Some(selected) = self.selected.clone() {
             match self.file_index(&selected) {
                 Some(index) if basis_changed || other_viewer || self.opening_waits => {
@@ -5521,9 +5509,6 @@ pub fn prune_fetched_refs(
     })
 }
 
-/// The whole load, on the blocking pool: GitHub's view of the pull request,
-/// then the fetch that brings its objects here, then the file list from the
-/// fetched range. A head that moves between the two is re-read once.
 fn metadata_matches_context(pull_request: &PullRequest, context: &ReviewContext) -> bool {
     pull_request.head_ref_oid == context.head_oid
         && pull_request
@@ -5557,6 +5542,9 @@ fn read_failure(error: impl std::fmt::Display) -> String {
     }
 }
 
+/// The whole load, on the blocking pool: GitHub's view of the pull request,
+/// then the fetch that brings its objects here, then the file list from the
+/// fetched range. A head that moves between the two is re-read once.
 fn load_review(
     api: &dyn GitHubReviewApi,
     git: &dyn crate::repository::PullRequestGit,
@@ -5696,9 +5684,6 @@ fn load_review(
         merging,
     })
 }
-
-/// Shared by shells that hand out one API to many panes.
-pub type SharedApi = Arc<dyn GitHubReviewApi>;
 
 /// A review API that records mutations and answers from a script, for tests
 /// of the state machine above and of the shells that drive it.
