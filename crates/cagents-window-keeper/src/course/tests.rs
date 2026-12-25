@@ -263,6 +263,55 @@ fn before_the_old_program_lets_go_a_failure_changes_nothing() {
 }
 
 #[test]
+fn a_wish_made_while_the_last_one_ends_comes_after_it() {
+    let now = Instant::now();
+    let ask = |ask: u32| json!({"replace": {"program": "new"}, "ask": ask});
+    let of = |word: &str, ask: u32| Do::Say(1, json!({ word: true, "ask": ask }));
+    for withdraws in [true, false] {
+        let mut course = Course::default();
+        course.begin(start("old", &[]));
+        course.started(1, now);
+        say(&mut course, 1, ask(7), now);
+        course.started(2, now);
+        let view = View::default();
+        say(&mut course, 2, json!({"ready": true}), now);
+        assert_eq!(course.turn(&view, now), [Do::Hold, of("let_go", 7)]);
+        // It hasn't heard that yet.
+        let mut ends = Vec::new();
+        if withdraws {
+            ends.extend(say(&mut course, 1, json!({"withdraw": true}), now));
+        }
+        ends.extend(say(&mut course, 1, ask(8), now));
+        assert_eq!(ends, [Do::Kill(2)]);
+        assert_eq!(
+            course.ended(2, CRASH, &view, now),
+            [of("stay", 7), Do::LetThrough, Do::Start(start("new", &[]))]
+        );
+        assert_eq!(course.started(3, now), []);
+        assert_eq!(course.ended(3, CRASH, &view, now), [of("stay", 8)]);
+        assert_eq!(course.next_turn(), None);
+    }
+    // Taken back as well, or its window closed, it's never started.
+    for word in ["withdraw", "closing"] {
+        let (mut course, view) = asked(now);
+        course.turn(&view, now);
+        say(&mut course, 1, ask(8), now);
+        assert_eq!(say(&mut course, 1, json!({ word: true }), now), []);
+        assert_eq!(course.ended(2, CRASH, &view, now), stay());
+    }
+}
+
+#[test]
+fn a_window_that_is_closing_doesnt_come_back_with_the_connection() {
+    let now = Instant::now();
+    let mut course = Course::default();
+    course.begin(start("old", &[]));
+    course.started(1, now);
+    say(&mut course, 1, json!({"closing": true}), now);
+    assert_eq!(course.lost(now), [Do::Kill(1), Do::End(0)]);
+}
+
+#[test]
 fn a_new_program_that_dies_with_the_window_in_hand_gives_it_back() {
     let now = Instant::now();
     let (mut course, view) = given(now);

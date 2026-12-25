@@ -142,11 +142,31 @@ enum End {
 
 struct Running {
     program: Program,
-    client: Option<u32>,
+    /// Its number on the display's side, and whether it's still connected there.
+    client: u32,
+    connected: bool,
     /// It has said something, so it listens too.
     speaks: bool,
+    /// It has said that it closes the window, and may have something to write.
+    closing: bool,
     /// It's killed if it's still there then.
     until: Option<Instant>,
+    /// The same if it still hasn't got a window then, having taken its own away.
+    apart: Option<Instant>,
+}
+
+impl Running {
+    fn deadline(&self) -> Option<Instant> {
+        self.until.into_iter().chain(self.apart).min()
+    }
+
+    fn end_if_late(&mut self, now: Instant) {
+        if self.deadline().is_some_and(|until| now >= until) {
+            self.program.kill();
+            self.until = Some(now + TO_END);
+            self.apart = None;
+        }
+    }
 }
 
 struct Keeper {
@@ -171,8 +191,8 @@ impl Sight for Seen<'_> {
     }
 
     fn pictures(&self, id: Id) -> u32 {
-        let client = self.1.get(&id).and_then(|running| running.client);
-        client.map_or(0, |client| self.0.pictures(client))
+        let running = self.1.get(&id);
+        running.map_or(0, |running| self.0.pictures(running.client))
     }
 
     fn stands(&self) -> bool {
@@ -213,21 +233,22 @@ impl Keeper {
             }
         };
         let now = Instant::now();
-        // A window nobody draws any more is there to be seen; one that is gone may still have
-        // something to write.
-        let to_end = if self.proxy.stands() {
-            TO_END
-        } else {
-            TO_END_ASKED
-        };
-        let falls_apart = self.proxy.falls_apart();
+        let (stands, falls_apart) = (self.proxy.stands(), self.proxy.falls_apart());
         for running in self.programs.values_mut() {
-            if running.client.is_some_and(|client| left.contains(&client)) {
-                running.client = None;
+            if left.contains(&running.client) {
+                running.connected = false;
+                // A window nobody draws any more is there to be seen; a program whose window
+                // is gone may still have something to write.
+                let to_end = if stands && !running.closing {
+                    TO_END
+                } else {
+                    TO_END_ASKED
+                };
                 running.until.get_or_insert(now + to_end);
-            } else if running.client.is_some() && running.client == falls_apart {
-                running.until.get_or_insert(now + TO_END_ASKED);
             }
+            // It may still make itself a new one.
+            let apart = running.connected && falls_apart == Some(running.client);
+            running.apart = apart.then(|| running.apart.unwrap_or(now + TO_END_ASKED));
         }
         for id in self.programs.keys().copied().collect::<Vec<_>>() {
             if let Some(end) = self.hear(id) {
@@ -242,10 +263,9 @@ impl Keeper {
                 if let Some(end) = self.hear(id) {
                     return Some(end);
                 }
-                let client = self.programs.remove(&id).and_then(|running| running.client);
                 // Its last messages may have come after the look at the display above.
-                if let Some(client) = client {
-                    self.proxy.leave(client);
+                if let Some(running) = self.programs.remove(&id) {
+                    self.proxy.leave(running.client);
                 }
                 let seen = Seen(&self.proxy, &self.programs);
                 let todo = self.course.ended(id, how, &seen, now);
@@ -255,9 +275,8 @@ impl Keeper {
                 if let Some(end) = self.carry_out(todo) {
                     return Some(end);
                 }
-            } else if running.until.is_some_and(|until| now >= until) {
-                running.program.kill();
-                running.until = Some(now + TO_END);
+            } else {
+                running.end_if_late(now);
             }
         }
         let seen = Seen(&self.proxy, &self.programs);
@@ -276,12 +295,15 @@ impl Keeper {
             }
             let (word, fds) = running.program.words.hear()?;
             let closing = word.get("closing") == Some(&Value::Bool(true));
-            if (closing || !running.speaks)
-                && let Some(client) = running.client
-            {
-                self.proxy.says_when(client, closing);
+            if closing || !running.speaks {
+                self.proxy.says_when(running.client, closing);
             }
             running.speaks = true;
+            running.closing |= closing;
+            // Said on another connection, it may come after what it's about.
+            if let Some(until) = running.until.as_mut().filter(|_| closing) {
+                *until = (*until).max(Instant::now() + TO_END_ASKED);
+            }
             let todo = self.course.said(id, &word, Instant::now());
             // They belong to this word only if someone is told of it.
             if todo.iter().any(|next| matches!(next, Do::Pass(..))) {
@@ -313,7 +335,7 @@ impl Keeper {
             self.course.next_turn(),
             self.proxy.paces().then(|| now + proxy::PACE),
         ];
-        let ends = self.programs.values().filter_map(|running| running.until);
+        let ends = self.programs.values().filter_map(Running::deadline);
         let more = (self.more || self.proxy.has_more()).then_some(now);
         let next = times.into_iter().flatten().chain(ends).chain(more).min();
         process::wait(&on, next.map(|next| next.saturating_duration_since(now)));
@@ -359,8 +381,8 @@ impl Keeper {
                     }
                 }
                 Do::Show(id) => {
-                    let client = self.programs.get(&id).and_then(|running| running.client);
-                    match client.map(|client| self.proxy.show(client)) {
+                    let running = self.programs.get(&id).filter(|running| running.connected);
+                    match running.map(|running| self.proxy.show(running.client)) {
                         Some(Ok(took)) => {
                             let word = json!({ "shown": { "us": took.as_micros() as u64 } });
                             self.say(id, &word, Vec::new());
@@ -392,9 +414,12 @@ impl Keeper {
             self.started,
             Running {
                 program,
-                client: Some(client),
+                client,
+                connected: true,
                 speaks: false,
+                closing: false,
                 until: None,
+                apart: None,
             },
         );
         Ok(self.started)
@@ -420,9 +445,8 @@ impl Keeper {
     fn reconnect(&mut self) -> Option<End> {
         // They see the end of their connection and save what they owe.
         for running in self.programs.values_mut() {
-            if let Some(client) = running.client.take() {
-                self.proxy.leave(client);
-            }
+            running.connected = false;
+            self.proxy.leave(running.client);
         }
         let begun = Instant::now();
         let display = loop {
@@ -453,14 +477,11 @@ impl Keeper {
             let now = Instant::now();
             self.programs
                 .retain(|_, running| running.program.ended().is_none());
-            let Some(next) = self.programs.values().filter_map(|r| r.until).min() else {
+            let Some(next) = self.programs.values().filter_map(Running::deadline).min() else {
                 return;
             };
             for running in self.programs.values_mut() {
-                if running.until.is_some_and(|until| now >= until) {
-                    running.program.kill();
-                    running.until = Some(now + TO_END);
-                }
+                running.end_if_late(now);
             }
             let on: Vec<_> = self
                 .programs

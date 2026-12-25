@@ -38,7 +38,7 @@
 //! started yet refuses. Should the turn end or never begin meanwhile, a
 //! message waiting for it is sent as a message of its own.
 use super::*;
-use crate::model::{BootId, MessageSending, UnconfirmedMessage};
+use crate::model::{BootId, DaemonRun, MessageSending, UnconfirmedMessage};
 use std::collections::VecDeque;
 use unsent_answers::AskedField;
 
@@ -410,9 +410,9 @@ pub(super) struct Outgoing {
     /// What this message is called, so that the daemon delivers it at most
     /// once and can say what became of it.
     pub(super) delivery: chat::DeliveryKey,
-    /// The daemon it was sent to, once it was: only that one can say that it
-    /// never arrived.
-    service: Option<HostSessionProof>,
+    /// The run of the daemon it was sent to, once it was: only that one can
+    /// say that it never arrived.
+    service: Option<DaemonRun>,
     /// See [`UnconfirmedMessage::distinct`].
     distinct: bool,
     /// See [`MessageSending::lost`].
@@ -584,7 +584,7 @@ impl Outgoing {
         self.service
             .as_ref()
             .zip(boot)
-            .is_some_and(|(service, boot)| service.boot_id != *boot)
+            .is_some_and(|(service, boot)| service.proof.boot_id != *boot)
     }
 
     /// Whether this message, not yet answered for, is saved as not confirmed:
@@ -982,7 +982,7 @@ impl Commands {
 
     /// Notes that the message in flight as `id` goes to the daemon at
     /// `service`.
-    pub(super) fn goes_to(&mut self, id: u64, service: HostSessionProof) {
+    pub(super) fn goes_to(&mut self, id: u64, service: DaemonRun) {
         if let Some(pending) = self.in_flight.as_mut().filter(|pending| pending.id == id)
             && pending.request.is_none()
             && let Some(message) = pending.outgoing.as_mut().or(pending.carried.as_mut())
@@ -3388,7 +3388,7 @@ mod tests {
             let mut app = crate::app::tests::context_inspector_test_app(false);
             let card = live_chat(&mut app, Some(KNOWN_THREAD));
             let target = sending(&mut app, card, "Only once");
-            let service = chat_runtime(&app, card).handle().unwrap().proof();
+            let service = Some(chat_runtime(&app, card).handle().unwrap().run());
             settle(
                 &mut app,
                 card,
@@ -3532,11 +3532,14 @@ mod tests {
         let key = commands.unconfirmed()[0].outgoing.delivery;
         assert!(commands.ask_unconfirmed().is_empty(), "it went nowhere");
         assert_eq!(commands.unconfirmed()[0].doubt, Doubt::Unknown);
-        commands.unconfirmed[0].outgoing.service = Some(HostSessionProof {
-            host_session_id: crate::model::HostSessionId::new("host"),
-            boot_id: crate::model::BootId::new("boot"),
-            host_incarnation: crate::model::HostIncarnation::new("incarnation"),
-        });
+        commands.unconfirmed[0].outgoing.service = Some(
+            HostSessionProof {
+                host_session_id: crate::model::HostSessionId::new("host"),
+                boot_id: crate::model::BootId::new("boot"),
+                host_incarnation: crate::model::HostIncarnation::new("incarnation"),
+            }
+            .into(),
+        );
         commands.ask_all_unconfirmed_again();
         let questions = commands.ask_unconfirmed();
         assert_eq!(questions.len(), 1);
@@ -3703,7 +3706,7 @@ mod tests {
         let mut commands = Commands::default();
         let mut outgoing = Outgoing::new(text.into(), Vec::new(), mode, snapshot);
         outgoing.leaves_after(snapshot, true);
-        outgoing.service = Some(daemon_of("first"));
+        outgoing.service = Some(daemon_of("first").into());
         let command = Command::Prompt {
             text: text.into(),
             attachments: Vec::new(),
