@@ -290,7 +290,7 @@ mod tests {
         let path = fixture.install.prefix().join(STATE);
         let text = r#"{"status_number":7}"#;
         fs::write(&path, text).unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0)).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
         if fs::read(&path).is_ok() {
             // Root reads everything.
             return;
