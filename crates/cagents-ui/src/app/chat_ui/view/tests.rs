@@ -1220,6 +1220,104 @@ fn a_question_offers_a_box_to_type_in_only_where_the_agent_takes_typed_text() {
     }
 }
 
+/// Unchosen answers without a mark read as plain text, and nothing told one
+/// answer from several.
+#[test]
+fn every_answer_carries_a_mark_and_stays_one_control() {
+    use iced::advanced::{
+        Layout, mouse,
+        widget::{Operation, operation::Focusable},
+    };
+    use iced_accessibility::accesskit::Role;
+
+    /// How many controls Tab stops at.
+    #[derive(Default)]
+    struct Stops(usize);
+    impl Operation for Stops {
+        fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
+            visit(self);
+        }
+        fn focusable(
+            &mut self,
+            _: Option<&widget::Id>,
+            _: iced::Rectangle,
+            state: &mut dyn Focusable,
+        ) {
+            self.0 += usize::from(state.is_focus_stop());
+        }
+    }
+
+    /// The squares the size of a mark in `layout`.
+    fn marks(layout: Layout<'_>) -> usize {
+        let size = f32::from(design::ROW_ICON_SIZE);
+        if layout.bounds().size() == iced::Size::new(size, size) {
+            return 1;
+        }
+        layout.children().map(marks).sum()
+    }
+
+    let answer = |id: &str| chat::Choice {
+        id: id.into(),
+        label: format!("The {id} one"),
+        description: "What it means.".into(),
+    };
+    let target = Target {
+        card: CardId::new(),
+        generation: 1,
+    };
+    let context = AnswerContext::fixture(TerminalId::new());
+    let renderer = crate::app::tests::headless_renderer();
+    for multiple in [false, true] {
+        let request = chat::Request {
+            kind: chat::RequestKind::Question,
+            id: "ask".into(),
+            title: "Questions".into(),
+            description: String::new(),
+            fields: vec![chat::Field {
+                id: "color".into(),
+                label: "Color".into(),
+                description: String::new(),
+                choices: ["green", "red", "blue"].map(answer).to_vec(),
+                multiple,
+                secret: false,
+                initial: String::new(),
+                choices_only: true,
+            }],
+            actions: vec![],
+            subject: None,
+        };
+        for chosen in [None, Some("red")] {
+            let answers: Answers = chosen
+                .map(|id| (("ask".to_owned(), "color".to_owned()), vec![id.to_owned()]))
+                .into_iter()
+                .collect();
+            let mut element = field_view(target, &context, &request, 0, &answers, true, true);
+            let (mut tree, node) = laid_out(&mut element, &renderer, iced::Size::new(520.0, 600.0));
+            let case = format!("several: {multiple}, chosen: {chosen:?}");
+            assert_eq!(marks(Layout::new(&node)), 3, "{case}");
+
+            let stops = operated(&mut element, &mut tree, &node, &renderer, Stops::default());
+            assert_eq!(stops.0, 3, "{case}");
+
+            let heard = element.as_widget().a11y_nodes(
+                Layout::new(&node),
+                &tree,
+                mouse::Cursor::Unavailable,
+            );
+            let controls: Vec<_> = a11y_nodes(&heard)
+                .map(|node| node.node().role())
+                .filter(|role| matches!(role, Role::Button | Role::CheckBox | Role::RadioButton))
+                .collect();
+            let row = if multiple {
+                Role::Button
+            } else {
+                Role::RadioButton
+            };
+            assert_eq!(controls, [row; 3], "{case}");
+        }
+    }
+}
+
 #[test]
 fn pending_request_title_is_live_in_the_conversation_only() {
     use iced::Size;

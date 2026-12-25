@@ -50,7 +50,7 @@ pub fn choice_radio<'a, Message: Clone + 'a>(
     on_press: Option<Message>,
 ) -> Element<'a, Message> {
     let mut button = widget::button::custom(
-        widget::container(Element::new(Mark { choice }))
+        widget::container(mark(choice))
             .center_x(Length::Fixed(design::DENSE_ROW_HEIGHT))
             .center_y(Length::Fixed(design::DENSE_ROW_HEIGHT)),
     )
@@ -63,6 +63,11 @@ pub fn choice_radio<'a, Message: Clone + 'a>(
         button = button.description("In use, chosen automatically");
     }
     crate::interaction::radio(button, choice == Choice::Chosen)
+}
+
+/// A radio button's mark alone, for a control that is a radio button itself.
+pub(super) fn mark<'a, Message: 'a>(choice: Choice) -> Element<'a, Message> {
+    Element::new(Mark { choice })
 }
 
 struct Mark {

@@ -4452,18 +4452,10 @@ fn field_view<'a>(
         }
         let mut control = widget::button::custom(
             widget::row::with_children(vec![
-                // The mark keeps its column whether or not this row
-                // carries it, so a list of answers reads as a list
-                // rather than stepping in and out at its left edge.
-                if selected {
-                    widget::icon(Icon::Check.handle())
-                        .size(design::COMPACT_ICON_SIZE)
-                        .into()
-                } else {
-                    iced::widget::Space::new()
-                        .width(f32::from(design::COMPACT_ICON_SIZE))
-                        .into()
-                },
+                // A mark on every answer, chosen or not: it says that the
+                // row is an answer, and by its shape whether one or
+                // several can be chosen.
+                crate::ui_controls::option_mark(selected, field.multiple),
                 widget::column::with_children(label)
                     .spacing(step::GAP_XS)
                     .width(Length::Fill)

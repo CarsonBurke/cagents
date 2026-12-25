@@ -38,6 +38,8 @@ mod list_row;
 mod menu_focus;
 pub use menu_focus::pointer_moves_focus;
 pub mod listbox;
+mod option_mark;
+pub use option_mark::option_mark;
 pub mod option_row;
 mod owned;
 mod pane_toolbar;
