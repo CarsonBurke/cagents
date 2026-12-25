@@ -523,6 +523,7 @@ impl Server {
             turn_outcome,
             parent_turn: Some(parent_turn),
             stops_one_turn: true,
+            takes_once: true,
             ended_turn,
             work_hold: Some(work_hold),
             account_reports,
@@ -934,6 +935,15 @@ impl Server {
                 self.changed.fetch_add(1, Ordering::Release);
                 Ok(Value::Null)
             }
+            "taken" => {
+                let (names,) = decode!((Vec<String>,));
+                value!(
+                    self.journal
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .taken(names)
+                )
+            }
             "input_receipt" => {
                 let (identity,) = decode!((InputIdentity,));
                 value!(
@@ -1046,6 +1056,16 @@ impl Server {
                     // this helper does not.
                     Err(error) => refuse!(UNSUPPORTED_INPUT, error),
                 };
+                let (names, payload) = match payload {
+                    InputPayload::Once { names, input } => (names, *input),
+                    input => (Vec::new(), input),
+                };
+                if !journal::can_name(&names) {
+                    refuse!(UNSUPPORTED_INPUT, "an input has too many or too long names");
+                }
+                if journal.was_given(&names) {
+                    refuse!(ALREADY_TAKEN, "an earlier daemon gave some of it");
+                }
                 let provider = |run, command, decline_only, by_agent| {
                     let state = Arc::new(std::sync::atomic::AtomicU8::new(0));
                     let command = super::super::super::ActorCommand::RetainedProvider {
@@ -1133,8 +1153,12 @@ impl Server {
                         None,
                         None,
                     ),
+                    InputPayload::Once { .. } => {
+                        refuse!(UNSUPPORTED_INPUT, "a named input is named again")
+                    }
                 };
                 let receipt = journal.admit_with_run(&identity, run)?;
+                journal.remember_names(&identity, names);
                 self.changed.fetch_add(1, Ordering::Release);
                 match self.actor.enqueue_actor(command) {
                     Ok(reply) => {

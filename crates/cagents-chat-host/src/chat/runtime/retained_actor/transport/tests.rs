@@ -5476,6 +5476,112 @@ fn resident_parent_turn_defaults_to_none_for_older_helpers_and_round_trips() {
     assert_eq!(older.parent_turn, None);
 }
 
+/// A daemon that stops before it noted that a helper had its message gives it
+/// again. The helper takes it once, however often it is given.
+#[test]
+fn a_helper_takes_what_is_named_only_once() {
+    let mut fixture = resident_fixture();
+    let server = &mut fixture.server;
+    let identify = |server: &Server, payload: &Value| InputIdentity {
+        sequence: server.journal.lock().unwrap().next_input().unwrap(),
+        id: uuid::Uuid::new_v4(),
+        hash: payload_digest(&serde_json::to_vec(payload).unwrap()),
+    };
+    let give = |server: &mut Server, payload: &InputPayload| -> InputReceipt {
+        let payload = serde_json::to_value(payload).unwrap();
+        let identity = identify(server, &payload);
+        let receipt = server
+            .invoke(Invocation {
+                proof: server.proof.clone(),
+                epoch: Some(server.epoch),
+                method: "input".into(),
+                args: json!([identity, payload]),
+            })
+            .unwrap();
+        serde_json::from_value(receipt).unwrap()
+    };
+    let taken = |server: &mut Server, names: &[&str]| -> Vec<String> {
+        let taken = server
+            .invoke(Invocation {
+                proof: server.proof.clone(),
+                epoch: Some(server.epoch),
+                method: "taken".into(),
+                args: json!([names]),
+            })
+            .unwrap();
+        serde_json::from_value(taken).unwrap()
+    };
+    let named = |names: &[&str]| InputPayload::Once {
+        names: names.iter().map(ToString::to_string).collect(),
+        input: Box::new(InputPayload::Command {
+            run: None,
+            command: Command::Refresh,
+            decline_only: false,
+            by_agent: false,
+        }),
+    };
+    let settle = |server: &mut Server| {
+        let deadline = Instant::now() + TIMEOUT;
+        while !server.pending.is_empty() {
+            assert!(Instant::now() < deadline);
+            server.finish_inputs();
+            thread::sleep(Duration::from_millis(1));
+        }
+    };
+    let already = InputState::Acknowledged(Err(ALREADY_TAKEN.into()));
+
+    assert_eq!(
+        give(server, &named(&["a", "b"])).state,
+        InputState::Accepted
+    );
+    // Until its outcome is known, it is neither taken again nor settled.
+    assert_eq!(give(server, &named(&["b", "c"])).state, already);
+    assert!(taken(server, &["a", "b", "c"]).is_empty());
+    settle(server);
+    assert_eq!(taken(server, &["a", "b", "c"]), ["a", "b"]);
+    assert_eq!(give(server, &named(&["a"])).state, already);
+    assert_eq!(give(server, &named(&["c"])).state, InputState::Accepted);
+    settle(server);
+
+    // What was refused may be given again under its name.
+    let identity = identify(server, &Value::Null);
+    {
+        let mut journal = server.journal.lock().unwrap();
+        journal.admit(&identity).unwrap();
+        journal.remember_names(&identity, vec!["d".into()]);
+        assert!(journal.was_given(&["d".into()]));
+        journal
+            .finish(&identity, InputState::Acknowledged(Err("busy".into())))
+            .unwrap();
+        assert!(!journal.was_given(&["d".into()]));
+        assert!(journal.was_given(&["c".into()]));
+    }
+
+    let again = InputPayload::Once {
+        names: vec!["e".into()],
+        input: Box::new(named(&["f"])),
+    };
+    assert_eq!(
+        give(server, &again).state,
+        InputState::Acknowledged(Err(UNSUPPORTED_INPUT.into()))
+    );
+}
+
+/// A helper that predates names says nothing of them, so it is given its
+/// input as it reads it.
+#[test]
+fn an_older_helper_is_given_its_input_without_names() {
+    let actor = RemoteActor::fixture();
+    let mut encoded = serde_json::to_value(actor.state().as_ref()).unwrap();
+    assert_eq!(encoded["takes_once"], json!(true));
+    encoded.as_object_mut().unwrap().remove("takes_once");
+    assert!(
+        !serde_json::from_value::<Resident>(encoded)
+            .unwrap()
+            .takes_once
+    );
+}
+
 /// A helper that can't stop only one turn says nothing of it, so it is never
 /// sent the stop it doesn't know.
 #[test]

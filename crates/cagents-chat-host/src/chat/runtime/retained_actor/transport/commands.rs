@@ -906,6 +906,13 @@ impl RemoteActor {
             steer: entry == super::super::super::CourierEntry::Steer,
         })
     }
+    /// See [`super::super::super::Handle::already_taken`].
+    pub(in crate::chat::runtime) fn already_taken(
+        &self,
+        names: &[String],
+    ) -> Result<Vec<String>, String> {
+        self.call("taken", json!([names]))
+    }
     /// Has the helper admit the courier's prompt, waiting for that at most
     /// `wait`: the call to the helper can take up to [`TIMEOUT`], and the
     /// courier must not hold its caller that long. A prompt still being
@@ -915,6 +922,7 @@ impl RemoteActor {
         text: String,
         entry: super::super::super::CourierEntry,
         evidence: Option<crate::agent_execution::mailbox::FrameEvidence>,
+        names: Vec<String>,
         wait: Duration,
     ) -> Result<super::super::super::CourierAnswer, Rejection> {
         let steer = entry == super::super::super::CourierEntry::Steer;
@@ -926,6 +934,14 @@ impl RemoteActor {
                 steer,
             },
             None => InputPayload::IdlePrompt { text, steer },
+        };
+        let payload = if names.is_empty() || !self.state().takes_once {
+            payload
+        } else {
+            InputPayload::Once {
+                names,
+                input: Box::new(payload),
+            }
         };
         // Its place in the helper's order is taken here, so no later input
         // overtakes it, and what refuses it at once is answered at once.

@@ -1,7 +1,7 @@
 //! Authenticated retained Claude helper and bounded attachment transport.
 use super::super::{
-    IDLE_CLOSE_CHANGED, IDLE_CLOSE_UNREADY, IdleClose, IdleCloseOutcome, LocalHandle, QueueRefusal,
-    Rejection, RetainedObserver, Update,
+    ALREADY_TAKEN, IDLE_CLOSE_CHANGED, IDLE_CLOSE_UNREADY, IdleClose, IdleCloseOutcome,
+    LocalHandle, QueueRefusal, Rejection, RetainedObserver, Update,
 };
 pub use super::final_snapshot::{RetirementInspection, VerifiedRetirement};
 use super::journal::Journal;
@@ -230,6 +230,15 @@ enum InputPayload {
     /// predates it refuses it as unsupported, which leaves the request
     /// for them to answer in the conversation.
     Pending(Box<chat::PendingAnswer>),
+    /// `input`, unless the helper already took one under any of these names.
+    /// A daemon can stop once the helper has an input and before it noted
+    /// that; the next one then gives it again under the same names, and it
+    /// still runs once. Only a helper that publishes
+    /// [`Resident::takes_once`] is sent it.
+    Once {
+        names: Vec<String>,
+        input: Box<InputPayload>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -416,6 +425,11 @@ pub struct Resident {
     /// and is never asked.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub stops_one_turn: bool,
+    /// Whether the helper remembers inputs by name and takes each one only
+    /// once ([`InputPayload::Once`]). One that predates it reports false, and
+    /// is given them without their names.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub takes_once: bool,
     /// The last confirmed turn known to have ended. A helper that predates
     /// it reports none, so no Stop is held back from its conversation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1070,6 +1084,7 @@ impl RemoteActor {
             turn_outcome: None,
             parent_turn: Some(false),
             stops_one_turn: true,
+            takes_once: true,
             ended_turn: None,
             work_hold: None,
             account_reports: Vec::new(),
