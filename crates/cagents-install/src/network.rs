@@ -27,7 +27,7 @@
 
 mod answer;
 
-pub use answer::{Here, Running, Service, TARGET, answer_to, serve};
+pub use answer::{Here, Running, Service, TARGET, answer_to, plain, serve};
 
 use semver::Version;
 use serde::{Deserialize, Serialize};

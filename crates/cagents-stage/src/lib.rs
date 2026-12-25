@@ -471,24 +471,29 @@ impl Stager<'_> {
         let Some(status) = self.feed.status(patience)? else {
             return Ok(state);
         };
-        if status.age() <= (state.status_turn, state.status_number) {
+        let newer = |state: &State| status.age() > (state.status_turn, state.status_number);
+        if !newer(&state) {
             return Ok(state);
         }
         let note = |state: &mut State| {
+            // Somebody else may have read a newer one meanwhile.
+            if !newer(state) {
+                return;
+            }
             (state.status_turn, state.status_number) = status.age();
             state.withdrawn = status.withdrawn(self.feed.target);
             state.candidate.clone_from(&status.candidate);
         };
         note(&mut state);
-        // It counts now, also if the disk is full.
         let noted = self
             .install
             .lock()
             .and_then(|lock| self.install.update_state(&lock, note));
-        if let Err(error) = noted {
+        Ok(noted.unwrap_or_else(|error| {
+            // It counts now, also if the disk is full.
             tracing::warn!(%error, "could not remember what became of the releases");
-        }
-        Ok(state)
+            state
+        }))
     }
 }
 

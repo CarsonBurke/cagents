@@ -7,6 +7,7 @@
 use crate::{Error, Fetch, FetchError, Folder, Patience, Result, Web};
 use cagents_install::{
     Digest, FileList, Withdrawn,
+    network::{SENTENCE, plain},
     signature::{self, Purpose, TrustedKey},
 };
 use serde::Deserialize;
@@ -248,12 +249,19 @@ impl Feed {
                 Some(turn)
             }
         };
-        let status: Status = serde_json::from_str(&envelope.signed).map_err(unreadable)?;
+        let mut status: Status = serde_json::from_str(&envelope.signed).map_err(unreadable)?;
         if status.product != "cagents" || status.schema != STATUS_SCHEMA {
             return Err(invalid("the status is not one this version reads"));
         }
         if turn.is_some_and(|turn| turn != status.turn) {
             return Err(invalid("the status is signed with the key of another turn"));
+        }
+        for TakenBack { withdrawn, .. } in &mut status.withdrawn {
+            // People read it in cagents' own words.
+            withdrawn.reason = plain(&withdrawn.reason, SENTENCE);
+            // Offering a version less takes nothing away. Leaving the one that
+            // runs does, so that needs a release key's word.
+            withdrawn.go_back &= turn.is_none();
         }
         Ok(status)
     }

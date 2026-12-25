@@ -5,7 +5,7 @@ use crate::{
     only_one,
 };
 use cagents_install::{
-    FileList, Wanted,
+    FileList, Wanted, Withdrawn,
     signature::{Purpose, sign_for_test},
 };
 use ed25519_dalek::SigningKey;
@@ -14,6 +14,7 @@ use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
 use tempfile::TempDir;
 
 const METADATA: &str = "release-metadata-2.json";
+const STATUS: &str = "download/update-status/cagents-update-status.json";
 pub(crate) const TARGET: &str = "x86_64-unknown-linux-gnu";
 
 /// Publishes releases, and can be told to misbehave.
@@ -26,6 +27,8 @@ struct Server {
     requests: Cell<u32>,
     /// Ends each of the next connections after this many bytes.
     cuts: RefCell<Vec<u64>>,
+    /// Happens while somebody reads the status.
+    meanwhile: RefCell<Option<Box<dyn FnOnce()>>>,
 }
 
 struct Connection(Rc<Server>, io::Take<io::Cursor<Vec<u8>>>);
@@ -44,6 +47,11 @@ impl Fetch for Rc<Server> {
     }
 
     fn small(&self, path: &str, _: u64) -> Result<Vec<u8>, FetchError> {
+        if path == STATUS
+            && let Some(meanwhile) = self.meanwhile.take()
+        {
+            meanwhile();
+        }
         let files = self.files.borrow();
         let bytes = files.get(path).cloned();
         bytes.ok_or_else(|| FetchError::Missing(path.into()))
@@ -139,10 +147,23 @@ impl World {
     }
 
     fn publish_status(&self, envelope: &Value) {
-        self.server.files.borrow_mut().insert(
-            "download/update-status/cagents-update-status.json".into(),
-            serde_json::to_vec(envelope).unwrap(),
-        );
+        let bytes = serde_json::to_vec(envelope).unwrap();
+        self.server.files.borrow_mut().insert(STATUS.into(), bytes);
+    }
+
+    /// The status that is published, if this version can use it.
+    fn said(&self) -> Option<crate::feed::Status> {
+        self.feed.status(&mut Patience::default()).unwrap()
+    }
+
+    /// Publishes the status of `turn` as `key` signs it, which a release key
+    /// allows.
+    fn say_with(&self, key: &SigningKey, turn: u64, mut status: Value) {
+        status["turn"] = json!(turn);
+        let mut envelope = enveloped(Purpose::Status, key, status);
+        let words = json!({"turn": turn, "key": public(key)});
+        envelope["key"] = enveloped(Purpose::StatusKey, &self.key, words);
+        self.publish_status(&envelope);
     }
 
     /// Makes a release that is published already the one for everybody.
@@ -511,9 +532,7 @@ fn a_release_key_says_who_else_signs_the_status() {
     };
     let read = |envelope: &Value| {
         world.publish_status(envelope);
-        let patience = &mut Patience::default();
-        let status = world.feed.status(patience).unwrap();
-        status.map(|status| status.age())
+        world.said().map(|status| status.age())
     };
 
     let named = statement(release, 1, &first);
@@ -525,9 +544,14 @@ fn a_release_key_says_who_else_signs_the_status() {
 
     let mut damaged = named.clone();
     damaged["signed"] = json!(damaged["signed"].as_str().unwrap().replace(":1", ":2"));
-    let as_status = |statement: Value| enveloped(Purpose::Status, release, statement);
-    let as_release = |statement: Value| enveloped(Purpose::Release, release, statement);
-    let words = json!({"turn": 1, "key": public(&first)});
+    let words = |purpose: Purpose, other: Value| {
+        let mut words = json!({"turn": 1, "key": public(&first)});
+        for (name, value) in other.as_object().unwrap() {
+            words[name] = value.clone();
+        }
+        enveloped(purpose, release, words)
+    };
+    let kind = |other: Value| words(Purpose::StatusKey, other);
     for (case, wrong) in [
         ("nobody's word", status(&first, 1, 9, Value::Null)),
         ("no statement", status(&first, 1, 9, json!("damaged"))),
@@ -544,11 +568,19 @@ fn a_release_key_says_who_else_signs_the_status() {
         ),
         (
             "a status as its word",
-            status(&first, 1, 9, as_status(words.clone())),
+            status(&first, 1, 9, words(Purpose::Status, json!({}))),
         ),
         (
             "a release as its word",
-            status(&first, 1, 9, as_release(words)),
+            status(&first, 1, 9, words(Purpose::Release, json!({}))),
+        ),
+        (
+            "a later kind of word",
+            status(&first, 1, 9, kind(json!({"schema": 2}))),
+        ),
+        (
+            "another product's",
+            status(&first, 1, 9, kind(json!({"product": "another"}))),
         ),
     ] {
         assert_eq!(read(&wrong), None, "{case}");
@@ -567,45 +599,95 @@ fn whoever_has_the_status_key_does_not_have_the_last_word() {
     let world = World::new("0.2.19", &old());
     world.publish("0.2.20", &new(), &old());
     let [lost, next] = [21, 22].map(|seed| SigningKey::from_bytes(&[seed; 32]));
-    let say = |signer: &SigningKey, turn: u64, number: u64, withdrawn: Value| {
-        let key = json!({"turn": turn, "key": public(signer)});
-        let status = json!({"turn": turn, "number": number, "withdrawn": withdrawn});
-        let mut envelope = enveloped(Purpose::Status, signer, status);
-        envelope["key"] = enveloped(Purpose::StatusKey, &world.key, key);
-        world.publish_status(&envelope);
+    let nothing = |number: u64| json!({"number": number});
+    let everything = |number: u64| {
+        let withdrawn = [json!({"version": "0.2.20", "reason": "no"})];
+        json!({"number": number, "withdrawn": withdrawn})
     };
-    let nothing = || json!([]);
-    let everything = || json!([{"version": "0.2.20", "reason": "no"}]);
     let offered = || world.prepare().unwrap().is_some();
-    say(&lost, 1, u64::MAX, everything());
+    world.say_with(&lost, 1, everything(u64::MAX));
     assert!(!offered());
-    say(&next, 2, 1, nothing());
+    world.say_with(&next, 2, nothing(1));
     assert!(offered());
-    say(&lost, 1, u64::MAX, everything());
+    world.say_with(&lost, 1, everything(u64::MAX));
+    assert!(offered());
+    // The first one with a number stands.
+    world.say_with(&next, 2, everything(1));
     assert!(offered());
     let state = world.install.state();
     assert_eq!((state.status_turn, state.status_number), (2, 1));
     // Nor does a status by the release key itself wait for a higher number.
-    say(&next, 2, u64::MAX, everything());
+    world.say_with(&next, 2, everything(u64::MAX));
     assert!(!offered());
     world.say(Purpose::Status, json!({"turn": 3, "number": 1}));
     assert!(offered());
 }
 
 #[test]
-fn the_status_key_signs_no_release() {
+fn the_status_key_signs_nothing_but_the_status() {
     let world = World::new("0.2.19", &old());
     world.publish("0.2.20", &new(), &old());
-    let other = SigningKey::from_bytes(&[21; 32]);
+    let key = SigningKey::from_bytes(&[21; 32]);
+    world.say_with(&key, 1, json!({"number": 1}));
+    assert_eq!(world.said().unwrap().age(), (1, 1));
     let path = format!("download/v0.2.20/{METADATA}");
-    for purpose in [Purpose::Release, Purpose::Status, Purpose::StatusKey] {
+    for (purpose, refusal) in [
+        (Purpose::Release, "does not trust"),
+        (Purpose::Status, "not a cagents release signature"),
+        (Purpose::StatusKey, "not a cagents release signature"),
+    ] {
         let mut files = world.server.files.borrow_mut();
-        let (_, signature) = sign_for_test(purpose, &other, &files[&path]);
+        let (_, signature) = sign_for_test(purpose, &key, &files[&path]);
         files.insert(format!("{path}.sig"), signature.into_bytes());
         drop(files);
         let error = world.prepare().unwrap_err();
-        assert!(error.to_string().contains("does not trust"), "{error}");
+        assert!(error.to_string().contains(refusal), "{error}");
     }
+}
+
+#[test]
+fn a_reason_is_plain_and_only_a_release_key_sends_anybody_back() {
+    let world = World::new("0.2.19", &old());
+    let reason = format!("it is\u{1b}[2J slow\n{}", "!".repeat(1000));
+    let taken_back = json!({"version": "0.2.20", "reason": reason, "go_back": true});
+    let status = json!({"number": 1, "withdrawn": [taken_back]});
+    let read = || world.said().unwrap().withdrawn(TARGET).remove(0);
+    world.say_with(&SigningKey::from_bytes(&[21; 32]), 1, status.clone());
+    let by_status_key = read();
+    assert!(!by_status_key.go_back);
+    world.say(Purpose::Status, status);
+    let by_release_key = read();
+    assert!(by_release_key.go_back);
+    for it in [by_status_key, by_release_key] {
+        assert!(it.reason.starts_with("it is[2J slow!!!"), "{}", it.reason);
+        assert_eq!(it.reason.len(), 300);
+    }
+}
+
+#[test]
+fn a_slow_look_does_not_undo_what_another_one_read() {
+    let world = World::new("0.2.19", &old());
+    world.publish("0.2.20", &new(), &old());
+    world.say(Purpose::Status, json!({"number": 1}));
+    let install = Install::at(&world.prefix).unwrap();
+    let newer = Box::new(move || {
+        let lock = install.lock().unwrap();
+        let withdrawn = Withdrawn {
+            version: "0.2.20".into(),
+            reason: "it lost messages".into(),
+            go_back: false,
+        };
+        install
+            .update_state(&lock, |state| {
+                state.status_number = 2;
+                state.withdrawn = vec![withdrawn];
+            })
+            .unwrap();
+    });
+    *world.server.meanwhile.borrow_mut() = Some(newer);
+    assert!(world.prepare().unwrap().is_none());
+    let state = world.install.state();
+    assert_eq!((state.status_number, state.withdrawn.len()), (2, 1));
 }
 
 #[test]

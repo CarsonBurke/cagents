@@ -193,7 +193,7 @@ pub fn answer_to(ask: &Ask, here: &Here) -> Answer {
 }
 
 /// The first `most` letters of `words`, fit to be kept, sent and shown.
-fn plain(words: &str, most: usize) -> String {
+pub fn plain(words: &str, most: usize) -> String {
     let words = words.chars().filter(|letter| !letter.is_control());
     words.take(most).collect()
 }
