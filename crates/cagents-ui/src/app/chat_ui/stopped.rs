@@ -975,30 +975,41 @@ impl Runtime {
         .into()
     }
 
-    /// How `stopped` reads where nothing has to be pressed: one row, with its
-    /// buttons as text after what it says.
+    /// How `stopped` reads where nothing has to be pressed: one row while the
+    /// guidance text keeps a legible measure beside the buttons, or the
+    /// buttons stacked cleanly beneath it when the pane is narrow.
     pub(super) fn quiet_notice(
         &self,
         stopped: Stopped,
         details: Option<Element<'static, Message>>,
     ) -> Element<'_, Message> {
-        let mut row = vec![design::caption(stopped.guidance).width(Length::Fill).into()];
-        row.extend(
-            stopped
-                .primary
-                .into_iter()
-                .map(|(label, pressed, enabled)| {
-                    crate::ui_controls::button::quiet(label)
-                        .keep_room_for(stopped.primary_labels.iter().copied())
-                        .on_press_maybe(enabled.then(|| pressed.message(self.target)))
-                        .into()
-                }),
-        );
-        row.extend(details);
-        widget::row::with_children(row)
-            .spacing(space::S)
-            .align_y(Alignment::Center)
-            .into()
+        /// Minimum width reserved for guidance text beside quiet action buttons
+        /// before the buttons stack beneath the text.
+        const MIN_TEXT_WIDTH: f32 = 160.0;
+
+        let mut controls: Vec<Element<'_, Message>> = stopped
+            .primary
+            .into_iter()
+            .map(|(label, pressed, enabled)| {
+                crate::ui_controls::button::quiet(label)
+                    .keep_room_for(stopped.primary_labels.iter().copied())
+                    .on_press_maybe(enabled.then(|| pressed.message(self.target)))
+                    .into()
+            })
+            .collect();
+        controls.extend(details);
+        crate::ui_controls::labeled_controls(
+            design::caption(stopped.guidance).width(Length::Fill),
+            controls,
+        )
+        .min_label(MIN_TEXT_WIDTH)
+        .spacing(space::S)
+        .label_gap(space::S)
+        .stacked_gap(space::XS)
+        .stacked_align(cosmic::iced::alignment::Horizontal::Left)
+        .stacked_outdent(space::M)
+        .stack_if_shorter()
+        .into()
     }
 
     /// How `stopped` reads above the composer: its guidance, then its

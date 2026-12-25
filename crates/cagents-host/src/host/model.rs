@@ -116,7 +116,9 @@ mod workspace_snapshot_tests;
 mod worktree_repair;
 pub(in crate::host) use worktree_repair::strip_checkout;
 
-const SCHEMA_VERSION: u32 = 72;
+/// The number this version leaves a store at: the oldest schema that may use it.
+/// Added tables [don't raise it](schema).
+const SCHEMA_VERSION: u32 = 73;
 #[cfg(test)]
 const COMMAND_RUNTIME_TABLES: &[&str] = &[
     "command_project_defaults",
@@ -155,6 +157,9 @@ const STEWARD_QUEUE_RETIRED_SCHEMA: u32 = 67;
 const STEWARD_QUEUE_SCHEMA: u32 = 71;
 /// An agent keeps its sandbox setting, and whether an agent started it.
 const AGENT_SANDBOX_SCHEMA: u32 = 72;
+/// A release leaves the tables it doesn't know as they are, so that a later one
+/// can add its own and still be followed by this one.
+const ADDITIONS_SCHEMA: u32 = 73;
 pub(in crate::host) use execution::live_agent_source;
 pub(in crate::host) use execution::sandbox::{Led, Sandbox, started_by_person};
 
@@ -601,6 +606,16 @@ impl Registry {
     /// [`schema::stored_version`].
     pub(crate) fn stored_schema() -> Result<Option<u32>, String> {
         schema::stored_version(&Self::installed_path()?)
+    }
+
+    /// The schema of this installation's store, if only a newer release can use
+    /// it.
+    pub(crate) fn newer_schema() -> Result<Option<u32>, String> {
+        Self::newer_schema_at(&Self::installed_path()?)
+    }
+
+    fn newer_schema_at(path: &Path) -> Result<Option<u32>, String> {
+        Ok(schema::stored_version(path)?.filter(|&stored| stored > SCHEMA_VERSION))
     }
 
     /// Converts this installation's store back to schema `target`; see
@@ -2374,6 +2389,11 @@ fn migrate_through(
     if version < AGENT_SANDBOX_SCHEMA && target >= AGENT_SANDBOX_SCHEMA {
         execution::sandbox::migrate(tx)?;
         schema::migration_checkpoint(AGENT_SANDBOX_SCHEMA)?;
+    }
+    // Changes nothing the store has. An earlier release refuses one with any
+    // table it doesn't know.
+    if version < ADDITIONS_SCHEMA && target >= ADDITIONS_SCHEMA {
+        schema::migration_checkpoint(ADDITIONS_SCHEMA)?;
     }
     Ok(())
 }

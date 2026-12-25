@@ -521,19 +521,18 @@ fn candidate_writer(
     host: &SharedHost,
     client: ClientId,
     authority: &crate::agent_execution::Authority,
+    request: crate::candidates::Request,
 ) -> Result<super::super::candidates::Handle, ProtocolError> {
     let gate = control_gate(host);
     let _shared = gate.shared();
-    // These writes are admitted as the baseline's that are only the person's.
+    // Admitted as the baseline's write of the same kind. Its handler then goes
+    // by the authority the request carries.
     admit_shared_request(
         host,
         client,
         &ClientRequest::Candidates {
             authority: authority.clone(),
-            request: crate::candidates::Request::MarkViewed {
-                id: uuid::Uuid::nil(),
-                through_ms: 0,
-            },
+            request,
         },
     )?;
     host.services()
