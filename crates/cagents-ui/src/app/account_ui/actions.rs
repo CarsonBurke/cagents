@@ -2888,8 +2888,8 @@ impl Cagents {
     }
 
     /// Whether the Accounts pane shows `provider`'s usage history above its
-    /// accounts: as the person chose, and otherwise once there is some, so
-    /// an empty chart takes no room until asked for.
+    /// accounts: as the person chose, and otherwise once there is a chart to
+    /// draw, so an empty chart takes no room until asked for.
     pub(super) fn shows_usage_history(&self, provider: Provider) -> bool {
         self.settings
             .usage_history_shown(provider)
@@ -2901,7 +2901,7 @@ impl Cagents {
             .forecasts
             .providers
             .get(&provider)
-            .is_some_and(forecast::ProviderForecast::has_history)
+            .is_some_and(forecast::ProviderForecast::has_chart)
     }
 
     pub(super) fn account_probed(&mut self, reply: Reply) -> Task<Message> {

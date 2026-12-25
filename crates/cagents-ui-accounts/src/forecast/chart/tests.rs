@@ -346,3 +346,35 @@ fn only_projected_members_mark_their_resets() {
     }];
     assert!(plot(&unprojected, T, 3 * DAY, 3 * DAY).resets.is_empty());
 }
+
+#[test]
+fn a_single_reading_does_not_count_as_chart_history() {
+    let pace = Pace::Unknown {
+        covered: 0,
+        needed: 12 * HOUR,
+    };
+    let single = history(&[(T, T, 0.35, T + 3 * DAY)]);
+    let member = forecast(0.65, T + 3 * DAY, pace);
+    let one_dot = plot(
+        &[Member {
+            history: Some(&single),
+            forecast: &member,
+        }],
+        T,
+        3 * DAY,
+        3 * DAY,
+    );
+    assert!(!one_dot.has_history());
+
+    let span = history(&[(T - HOUR, T, 0.35, T + 3 * DAY)]);
+    let line = plot(
+        &[Member {
+            history: Some(&span),
+            forecast: &member,
+        }],
+        T,
+        3 * DAY,
+        3 * DAY,
+    );
+    assert!(line.has_history());
+}

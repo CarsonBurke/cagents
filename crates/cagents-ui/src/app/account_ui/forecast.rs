@@ -130,9 +130,8 @@ pub struct ProviderForecast {
     /// The mean central weekly pace of the accounts with one, in fraction
     /// of a week per second.
     pub pace: Option<f64>,
-    /// How much history the best-covered account has toward a pace, while
-    /// none has one: covered and needed seconds.
-    pub learning: Option<(u64, u64)>,
+    /// Whether the provider is still gathering history toward a pace.
+    pub learning: bool,
     /// The pooled weekly chart, where any account has history.
     pub chart: Option<Arc<UsageChartData>>,
     /// Unix seconds of the latest reading any pooled account's history
@@ -142,6 +141,11 @@ pub struct ProviderForecast {
 }
 
 impl ProviderForecast {
+    /// Whether there is a chart to draw within the current range.
+    pub fn has_chart(&self) -> bool {
+        self.chart.is_some()
+    }
+
     /// Whether there is any usage history, though maybe none within the
     /// range the chart covers.
     pub fn has_history(&self) -> bool {
@@ -430,18 +434,12 @@ fn forecast(
                 .filter_map(|forecast| forecast.pace.central())
                 .collect();
             let pace = (!paces.is_empty()).then(|| paces.iter().sum::<f64>() / paces.len() as f64);
-            let learning = (!history_unavailable && pace.is_none())
-                .then(|| {
-                    weekly
-                        .iter()
-                        .flatten()
-                        .filter_map(|forecast| match forecast.pace {
-                            Pace::Unknown { covered, needed } => Some((covered, needed)),
-                            _ => None,
-                        })
-                        .max()
-                })
-                .flatten();
+            let learning = !history_unavailable
+                && pace.is_none()
+                && weekly
+                    .iter()
+                    .flatten()
+                    .any(|forecast| matches!(forecast.pace, Pace::Unknown { .. }));
             let mut names = Vec::new();
             let chart_members: Vec<Member> = members
                 .iter()
@@ -679,11 +677,6 @@ fn run_out_range(from: u64, to: u64, now: u64) -> Option<String> {
     })
 }
 
-/// How long, in whole hours, as a reader counts history: `2 h`.
-fn hours(seconds: u64) -> String {
-    format!("{} h", seconds / 3_600)
-}
-
 /// What a pace rests on: the span its central figure comes from, and
 /// whether that figure is rough.
 fn basis(forecast: &WindowForecast) -> String {
@@ -725,17 +718,9 @@ pub(super) fn verdict_words(forecast: &WindowForecast, now: u64) -> Option<Verdi
     };
     Some(match forecast.verdict {
         Verdict::Stale => return None,
-        Verdict::Unknown { covered, needed } => words(
+        Verdict::Unknown { .. } => words(
             "Too soon to tell".into(),
-            if covered < needed {
-                format!(
-                    "Not enough usage history yet ({} of the {} a forecast needs).",
-                    hours(covered),
-                    hours(needed)
-                )
-            } else {
-                "Not enough readings yet for a forecast.".into()
-            },
+            "Not enough usage history for a forecast yet.".into(),
             false,
             "too soon to tell".into(),
         ),
@@ -852,18 +837,7 @@ pub(super) fn pool_outlook(
     let pace = if let Some(pace) = forecast.pace {
         Some(format!("Pace {}", pace_rate(WindowKind::Weekly, pace)))
     } else {
-        forecast.learning.map(|(covered, needed)| {
-            // Covered in all, yet with too few readings close together.
-            if covered < needed {
-                format!(
-                    "No pace yet: {} of the {} it needs",
-                    hours(covered),
-                    hours(needed)
-                )
-            } else {
-                "No pace yet".to_owned()
-            }
-        })
+        forecast.learning.then(|| "Learning your pace".to_owned())
     };
     let until = |until: Option<u64>| {
         until
@@ -1050,7 +1024,7 @@ mod tests {
         assert_eq!(unknown.short, "Too soon to tell");
         assert_eq!(
             unknown.detail,
-            "Not enough usage history yet (2 h of the 12 h a forecast needs)."
+            "Not enough usage history for a forecast yet."
         );
         assert_eq!(verdict_words(&weekly(pace, Verdict::Stale), NOW), None);
     }
@@ -1093,7 +1067,10 @@ mod tests {
             NOW,
         )
         .unwrap();
-        assert_eq!(unread.detail, "Not enough readings yet for a forecast.");
+        assert_eq!(
+            unread.detail,
+            "Not enough usage history for a forecast yet."
+        );
     }
 
     const NOW_MS: u64 = NOW * 1_000;
@@ -1309,7 +1286,7 @@ mod tests {
             },
             accounts: vec![first.clone()],
             pace: Some(0.09 / 86_400.0),
-            learning: None,
+            learning: false,
             chart: None,
             latest_reading: None,
         };
@@ -1361,23 +1338,14 @@ mod tests {
             Some("work may run out before it resets")
         );
         assert!(!risky.warning);
-        // Until there is a pace, how much of what it needs is recorded.
-        let learning = |covered: u64| {
-            let mut provider = provider(PoolVerdict::Unknown, 0);
-            provider.pace = None;
-            provider.learning = Some((covered * 3_600, 12 * 3_600));
-            pool_outlook(&provider, NOW, name).unwrap().pace.unwrap()
-        };
+        // Until there is a pace, say so plainly without internal hour quotas.
+        let mut learning = provider(PoolVerdict::Unknown, 0);
+        learning.pace = None;
+        learning.learning = true;
         assert_eq!(
-            learning(3),
-            format!(
-                "No pace yet: {} of the {} it needs",
-                hours(3 * 3_600),
-                hours(12 * 3_600)
-            )
+            pool_outlook(&learning, NOW, name).unwrap().pace.as_deref(),
+            Some("Learning your pace")
         );
-        assert_eq!(learning(12), "No pace yet");
-        assert_eq!(learning(26), "No pace yet");
         let lasts = outlook(PoolVerdict::Lasts, 0);
         assert_eq!(
             lasts.verdict.as_deref(),
@@ -1422,7 +1390,7 @@ mod tests {
             .get(&Provider::Claude)
             .expect("pool summary is still computed from snapshots");
         assert!(provider.chart.is_none());
-        assert!(provider.learning.is_none());
+        assert!(!provider.learning);
         assert!(provider.latest_reading.is_none());
         assert_eq!(
             pool_outlook(provider, NOW, |_| Some("account".into())),

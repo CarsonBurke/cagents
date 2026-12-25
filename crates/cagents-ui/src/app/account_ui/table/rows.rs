@@ -1517,7 +1517,7 @@ pub(super) fn pool_summary<'a>(
     if together {
         let figure = usage_figure(1.0 - pool.left as f32, app.settings.account_usage_display);
         headline.push(
-            design::heading(figure.text)
+            design::heading(format!("{} this week", figure.text))
                 .wrapping(cosmic::iced::widget::text::Wrapping::None)
                 .into(),
         );

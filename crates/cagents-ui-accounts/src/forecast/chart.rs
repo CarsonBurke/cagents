@@ -117,11 +117,15 @@ impl Plot {
             .collect()
     }
 
-    /// Whether anything at all was observed in the span.
+    /// Whether at least two moments were observed in the span, so a chart
+    /// draws a line across time rather than a lone dot.
     pub fn has_history(&self) -> bool {
         self.samples
             .iter()
-            .any(|(_, sample)| matches!(sample, Sample::Observed { .. }))
+            .filter(|(_, sample)| matches!(sample, Sample::Observed { .. }))
+            .take(2)
+            .count()
+            >= 2
     }
 }
 

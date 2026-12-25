@@ -3238,6 +3238,7 @@ fn a_heading_folds_its_accounts_and_shows_their_history() {
         assert!(shown.contains(&unavailable), "width {width}: {shown:?}");
         assert!(
             !shown.iter().any(|text| text.contains("History starts now")
+                || text.contains("Learning your pace")
                 || text.contains("No pace yet")
                 || text.contains("too soon to tell")
                 || text.contains("Weekly forecast")),
@@ -3309,7 +3310,7 @@ fn a_summary_of_one_account_leaves_its_figure_to_the_row() {
         let summary = pool_summary(&app, Provider::Claude).expect("a measured account");
         let texts = rendered_texts(summary, 1_000.0);
         assert_eq!(
-            texts.iter().any(|text| text == "60% left"),
+            texts.iter().any(|text| text == "60% left this week"),
             leads,
             "{count}: {texts:?}"
         );
@@ -3344,9 +3345,9 @@ fn the_chart_range_is_remembered() {
     );
 }
 
-/// A provider with usage history shows it without being asked, even when
-/// none of it falls in the chart's range, until the person hides it: a choice
-/// kept in the settings, for that provider alone.
+/// A provider with a chart shows its usage history without being asked until
+/// the person hides it, while an empty chart takes no room until asked for.
+/// That choice is kept in the settings, for that provider alone.
 #[test]
 fn usage_history_shows_by_default_until_hidden() {
     let directory = tempfile::tempdir().unwrap();
@@ -3360,6 +3361,7 @@ fn usage_history_shows_by_default_until_hidden() {
     // One cagents added stays listed while its CLI is missing.
     app.account_ui.add_managed_fixture(Provider::Claude, 8802);
     let now = 1_790_000_000_000;
+    let now_secs = unix_seconds(now) as u64;
     app.account_ui.now_ms = now;
     let mut snapshot = UsageSnapshot::state(UsageStatus::Ok, "", now);
     snapshot.windows = vec![UsageWindow {
@@ -3371,41 +3373,107 @@ fn usage_history_shows_by_default_until_hidden() {
         span_secs: Some(7 * 86_400),
         binding: false,
     }];
-    let inputs = [Provider::Claude, Provider::Codex]
-        .map(|provider| forecast::Input {
-            id: Account::system(provider).id(),
-            name: provider.label().into(),
-            cache_key: None,
-            account: Account::system(provider),
-            snapshot: Some(snapshot.clone()),
-            listed: true,
-            enabled: true,
-            signed_in: true,
-        })
-        .into();
-    let mut forecasts = forecast::compute_from_remote_result(
-        inputs,
-        Ok(Some(Default::default())),
-        &forecast::Forecasts::default(),
-        now,
-        forecast::ChartRange::ThreeDays,
-    );
-    for forecast in forecasts.providers.values_mut() {
-        forecast.chart = None;
-        forecast.latest_reading = Some(unix_seconds(now) as u64 - 5 * 86_400);
-    }
-    app.account_ui.forecasts = Arc::new(forecasts);
-    let shows = |app: &Cagents, provider| {
+    let make_inputs = || {
+        [Provider::Claude, Provider::Codex]
+            .map(|provider| forecast::Input {
+                id: Account::system(provider).id(),
+                name: provider.label().into(),
+                cache_key: Some(format!("{}:test", provider.as_str())),
+                account: Account::system(provider),
+                snapshot: Some(snapshot.clone()),
+                listed: true,
+                enabled: true,
+                signed_in: true,
+            })
+            .into()
+    };
+    let history_with = |from: u64, until: u64| {
+        let mut history = account::history::UsageHistory::default();
+        for provider in [Provider::Claude, Provider::Codex] {
+            let mut account_history = account::history::AccountHistory::default();
+            account_history.windows.insert(
+                "weekly".into(),
+                account::history::WindowHistory {
+                    kind: account::WindowKind::Weekly,
+                    label: "Weekly".into(),
+                    span_secs: Some(7 * 86_400),
+                    points: vec![account::history::Point {
+                        from,
+                        until,
+                        used: 4_000,
+                        resets_at: Some(unix_seconds(now) + 3 * 86_400),
+                    }],
+                },
+            );
+            history
+                .accounts
+                .insert(format!("{}:test", provider.as_str()), account_history);
+        }
+        history
+    };
+    let texts_for = |app: &Cagents, provider| {
         let (_, layout) = table_layout(&app.account_ui, 1_400.0);
-        let texts = rendered_texts(group(app, provider, &layout, None), 1_400.0 - 2.0 * GUTTER);
+        rendered_texts(group(app, provider, &layout, None), 1_400.0 - 2.0 * GUTTER)
+    };
+    let shows_empty = |app: &Cagents, provider| {
+        let texts = texts_for(app, provider);
         // What the chart waits for is said in its place, and nowhere else.
         assert!(
-            !texts.iter().any(|text| text.contains("No pace yet")),
+            !texts
+                .iter()
+                .any(|text| text.contains("Learning your pace") || text.contains("No pace yet")),
             "{texts:?}"
         );
         texts
             .iter()
             .any(|text| text.contains("Nothing to chart from the last"))
+    };
+
+    // A lone observation or an older reading outside the range produces no
+    // chart to draw, so the card stays closed until asked for.
+    for (from, until) in [
+        (now_secs, now_secs),
+        (now_secs - 5 * 86_400, now_secs - 5 * 86_400),
+    ] {
+        app.account_ui.forecasts = Arc::new(forecast::compute_from_remote_result(
+            make_inputs(),
+            Ok(Some(history_with(from, until))),
+            &forecast::Forecasts::default(),
+            now,
+            forecast::ChartRange::ThreeDays,
+        ));
+        assert!(!shows_empty(&app, Provider::Claude));
+        assert!(!shows_empty(&app, Provider::Codex));
+    }
+    // Asking for history opens the empty card with range controls; closing it
+    // resets the choice to automatic rather than hiding future charts.
+    drop(app.update(Message::AccountUi(Action::History(Provider::Claude))));
+    assert!(shows_empty(&app, Provider::Claude));
+    assert!(
+        texts_for(&app, Provider::Claude)
+            .iter()
+            .any(|t| t == "7 days")
+    );
+    drop(app.update(Message::AccountUi(Action::History(Provider::Claude))));
+    assert!(!shows_empty(&app, Provider::Claude));
+    assert_eq!(app.settings.usage_history_shown(Provider::Claude), None);
+
+    // Once readings span enough time to draw a chart, it opens by default
+    // until the person hides it.
+    app.account_ui.forecasts = Arc::new(forecast::compute_from_remote_result(
+        make_inputs(),
+        Ok(Some(history_with(now_secs - 2 * 3_600, now_secs))),
+        &forecast::Forecasts::default(),
+        now,
+        forecast::ChartRange::ThreeDays,
+    ));
+    let shows = |app: &Cagents, provider| {
+        let texts = texts_for(app, provider);
+        assert!(
+            !texts.iter().any(|text| text.contains("No pace yet")),
+            "{texts:?}"
+        );
+        texts.iter().any(|text| text == "Learning your pace")
     };
     assert!(shows(&app, Provider::Claude));
     assert!(shows(&app, Provider::Codex));
