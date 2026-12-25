@@ -64,7 +64,7 @@ internal fun DecisionOverList(vm: MainViewModel, session: String, snackbar: Snac
     }.collectAsStateWithLifecycle(remember(session) { ConversationView.of(vm.remote.value, vm.name.value, session) })
     val conversation = view.conversation?.takeIf { it.loaded }
     val among by vm.among.collectAsStateWithLifecycle()
-    val decisions = rememberDecisionSheetState(session, request = view.leadingRequest) { vm.leftAnswers.leave(session, it) }
+    val decisions = rememberDecisionSheetState(session, request = view.leadingRequest) { vm.leftAnswers.leave(session, it, boxShows = false) }
     val requests = conversation?.state?.requests.orEmpty()
     // Before it closes, which it does once nothing waits.
     if (conversation != null && !conversation.stale) LaunchedEffect(requests) { decisions.keepOnly(requests) }

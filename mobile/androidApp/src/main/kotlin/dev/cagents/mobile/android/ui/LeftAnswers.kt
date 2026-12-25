@@ -9,8 +9,13 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 
-internal const val LEFT_ANSWER_IN_BOX = "This was already answered. What you typed is in the message box."
-internal const val LEFT_ANSWER_KEPT = "This was already answered. What you typed is kept."
+/**
+ * Says, as the desktop does, that a question went before its answer did,
+ * and where what was typed is: [here], or with the chat it was asked in.
+ */
+internal fun leftAnswerNote(inDoubt: Boolean, here: Boolean): String =
+    (if (inDoubt) "The question you answered is no longer open, and your answer may have reached the agent." else "The question you were answering is no longer open.") +
+        if (here) " What you typed is here." else " What you typed is kept with its chat."
 
 /**
  * What the person typed towards a question or a refusal that was settled on
@@ -21,50 +26,62 @@ internal class LeftAnswers(
     private val scope: CoroutineScope,
     private val drafts: OpenChatDrafts,
     private val computer: () -> String,
+    /** The id a session goes by now. */
+    private val now: (String) -> String,
     private val say: (String) -> Unit,
 ) {
-    private val _waiting = MutableStateFlow<Map<String, String>>(emptyMap())
+    private val _waiting = MutableStateFlow<Map<String, LeftAnswer>>(emptyMap())
 
     /** What waits to be added to a message, by session. */
-    val waiting: StateFlow<Map<String, String>> = _waiting.asStateFlow()
+    val waiting: StateFlow<Map<String, LeftAnswer>> = _waiting.asStateFlow()
 
-    /** [typed] was for a question of [session] that is gone. */
-    fun leave(session: String, typed: String) = withDraft(session) { draft ->
-        if (draft.draft.isEmpty) {
-            draft.add(typed)
-            say(LEFT_ANSWER_IN_BOX)
-        } else {
-            keep(session, typed)
-        }
+    /** [left] was for a question of [session] that is gone; [boxShows] when the person has its message box in front of them. */
+    fun leave(session: String, left: LeftAnswer, boxShows: Boolean) = withDraft(session) { chat, draft ->
+        val free = draft.draft.isEmpty
+        if (free) draft.add(left.text) else keep(chat, left)
+        // Beside a message box that shows, a notice says what waits for it.
+        if (free || !boxShows) say(leftAnswerNote(left.inDoubt, here = boxShows))
     }
 
     /** Adds what waits for [session] to its message. */
-    fun bringBack(session: String) = withDraft(session) { draft ->
-        val typed = _waiting.value[session] ?: return@withDraft
-        _waiting.update { it - session }
-        draft.add(typed)
+    fun bringBack(session: String) = withDraft(session) { chat, draft ->
+        val left = _waiting.value[chat] ?: return@withDraft
+        _waiting.update { it - chat }
+        draft.add(left.text)
     }
 
     /** [from] goes on as [to]. */
     fun moved(from: String, to: String) {
-        val typed = _waiting.value[from] ?: return
+        val left = _waiting.value[from] ?: return
         _waiting.update { it - from }
-        keep(to, typed)
+        keep(to, left)
     }
 
-    private fun keep(session: String, typed: String) =
-        _waiting.update { it + (session to listOfNotNull(it[session], typed).joinToString("\n\n")) }
+    private fun keep(session: String, left: LeftAnswer) = _waiting.update { waiting ->
+        val before = waiting[session] ?: return@update waiting + (session to left)
+        waiting + (session to LeftAnswer("${before.text}\n\n${left.text}", before.inDoubt || left.inDoubt))
+    }
 
-    /** Runs [use] on the message box of [session] once it has what the phone kept, also when no screen shows it. */
-    private fun withDraft(session: String, use: (ChatDraft) -> Unit) {
+    /**
+     * Runs [use] on the message box of [session] once it has what the phone
+     * kept, also when no screen shows it, and under the id it goes by then.
+     */
+    private fun withDraft(session: String, use: (chat: String, ChatDraft) -> Unit) {
         val computer = computer()
-        val draft = drafts.open(computer, session)
         scope.launch {
-            try {
-                snapshotFlow { draft.restored }.first { it }
-                use(draft)
-            } finally {
-                drafts.close(computer, session)
+            var done = false
+            while (!done) {
+                val chat = now(session)
+                val draft = drafts.open(computer, chat)
+                try {
+                    snapshotFlow { draft.restored }.first { it }
+                    if (now(session) == chat) {
+                        use(chat, draft)
+                        done = true
+                    }
+                } finally {
+                    drafts.close(computer, chat)
+                }
             }
         }
     }

@@ -531,7 +531,8 @@ private fun BottomPanel(
     // It opens on the request the lists name, which the person tapped the
     // row for, and keeps what it opened on in front: a request that comes
     // later and leads doesn't take its place under the person's finger.
-    val decisions = rememberDecisionSheetState(session, request = leadingRequest) { vm.leftAnswers.leave(session, it) }
+    val blocked = whyClosed(conversation, watch)
+    val decisions = rememberDecisionSheetState(session, request = leadingRequest) { vm.leftAnswers.leave(session, it, boxShows = blocked == null) }
     val requests = state.requests
     // Not of what is stale: what it lacks may only not have come back yet.
     if (conversation.loaded && !conversation.stale) LaunchedEffect(requests) { decisions.keepOnly(requests) }
@@ -546,7 +547,6 @@ private fun BottomPanel(
             watch.showDraft = false
         }
     }
-    val blocked = whyClosed(conversation, watch)
     val deciding = requests.isNotEmpty() && blocked == null && !decisions.replying
 
     // On the chat's own ground: the message box is what stands out.
@@ -741,9 +741,9 @@ private fun UnconfirmedNotice(vm: MainViewModel, session: String, watch: Convers
 @Composable
 private fun LeftAnswerNotice(vm: MainViewModel, session: String) {
     val waiting by vm.leftAnswers.waiting.collectAsStateWithLifecycle()
-    if (session !in waiting) return
+    val left = waiting[vm.now(session)] ?: return
     Box(Modifier.semantics { liveRegion = LiveRegionMode.Polite }) {
-        Notice(LEFT_ANSWER_KEPT, action = "Add to message") { vm.leftAnswers.bringBack(session) }
+        Notice(leftAnswerNote(left.inDoubt, here = true), action = "Add to message") { vm.leftAnswers.bringBack(session) }
     }
 }
 

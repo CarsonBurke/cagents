@@ -1,6 +1,8 @@
 package dev.cagents.mobile.android
 
+import dev.cagents.mobile.android.ui.AnswerEnd
 import dev.cagents.mobile.android.ui.DecisionSheetState
+import dev.cagents.mobile.android.ui.LeftAnswer
 import dev.cagents.mobile.android.ui.asSentence
 import dev.cagents.mobile.android.ui.atEnd
 import dev.cagents.mobile.android.ui.moreBelow
@@ -67,7 +69,7 @@ class DecisionSheetStateTest {
     private val asked = PendingRequest("ask", RequestKind.Question, fields = listOf(RequestField("where"), RequestField("key", secret = true)))
 
     private fun writing(left: MutableList<String>) = DecisionSheetState(selected = null).apply {
-        onLeft = { left += it }
+        onLeft = { left += it.text }
         keepOnly(listOf(asked, approval))
         setAnswers("ask", mapOf("where" to FieldValue(typed = "In the "), "key" to FieldValue(typed = "hunter2")))
         setNote("release", "Not before")
@@ -93,10 +95,10 @@ class DecisionSheetStateTest {
         val state = writing(left)
         // Taken before and after the computer stopped waiting for it.
         state.sends("ask", "submit")
-        state.sent("ask", taken = true)
+        state.sent("ask", AnswerEnd.Taken)
         state.sends("release", "deny")
         state.keepOnly(emptyList())
-        state.sent("release", taken = true)
+        state.sent("release", AnswerEnd.Taken)
         assertEquals(emptyList(), left)
     }
 
@@ -107,13 +109,31 @@ class DecisionSheetStateTest {
         state.sends("ask", "submit")
         state.keepOnly(listOf(approval))
         assertEquals(emptyList(), left)
-        state.sent("ask", taken = false)
+        state.sent("ask", AnswerEnd.NotTaken)
         assertEquals(listOf("In the"), left)
         // One that failed while it still waits can be sent again from the sheet.
         state.sends("release", "deny")
-        state.sent("release", taken = false)
+        state.sent("release", AnswerEnd.NotTaken)
         assertEquals("Not before", state.noteFor("release"))
         assertEquals(1, left.size)
+    }
+
+    @Test
+    fun anAnswerThatMayHaveArrivedIsKeptAsSuch() {
+        val left = mutableListOf<LeftAnswer>()
+        val state = writing(mutableListOf()).apply { onLeft = { left += it } }
+        // The question goes after the connection did, and before.
+        state.sends("ask", "submit")
+        state.sent("ask", AnswerEnd.InDoubt)
+        state.sends("release", "deny")
+        state.keepOnly(emptyList())
+        state.sent("release", AnswerEnd.InDoubt)
+        assertEquals(listOf(LeftAnswer("In the", inDoubt = true), LeftAnswer("Not before", inDoubt = true)), left)
+        // A later question of the same ID starts over.
+        state.keepOnly(listOf(asked))
+        state.setAnswers("ask", mapOf("where" to FieldValue(typed = "Here")))
+        state.keepOnly(emptyList())
+        assertEquals(LeftAnswer("Here"), left.last())
     }
 
     @Test

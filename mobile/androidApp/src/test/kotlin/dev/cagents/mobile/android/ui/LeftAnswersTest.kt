@@ -26,6 +26,7 @@ private const val S = "session"
 class LeftAnswersTest {
     private val dir: File = Files.createTempDirectory("drafts").toFile()
     private val said = mutableListOf<String>()
+    private val moves = mutableMapOf<String, String>()
 
     @AfterTest
     fun cleanUp() {
@@ -53,23 +54,23 @@ class LeftAnswersTest {
 
     @Test
     fun itGoesToAnEmptyMessageBoxAlsoWhenNoScreenShowsIt() = withApp { app ->
-        val left = LeftAnswers(app, drafts(app), { DESK }) { said += it }
-        left.leave(S, "Not before Monday")
+        val left = LeftAnswers(app, drafts(app), { DESK }, { moves[it] ?: it }) { said += it }
+        left.leave(S, LeftAnswer("Not before Monday"), boxShows = true)
         settle()
         assertEquals("Not before Monday", kept())
-        assertEquals(listOf(LEFT_ANSWER_IN_BOX), said)
+        assertEquals(listOf("The question you were answering is no longer open. What you typed is here."), said)
         assertEquals(emptyMap(), left.waiting.value)
     }
 
     @Test
     fun itWaitsBesideAMessageBeingWrittenUntilItIsAdded() = withApp { app ->
         val drafts = drafts(app)
-        val left = LeftAnswers(app, drafts, { DESK }) { said += it }
+        val left = LeftAnswers(app, drafts, { DESK }, { moves[it] ?: it }) { said += it }
         val box = drafts.open(DESK, S)
         settle()
         box.input = TextFieldValue("Look at the log")
-        left.leave(S, "Not before Monday")
-        left.leave(S, "In the header")
+        left.leave(S, LeftAnswer("Not before Monday"), boxShows = true)
+        left.leave(S, LeftAnswer("In the header"), boxShows = true)
         settle()
         assertEquals("Look at the log", box.text)
         assertEquals(emptyList(), said)
@@ -83,11 +84,36 @@ class LeftAnswersTest {
     @Test
     fun itFollowsAChatToItsNewId() = withApp { app ->
         val drafts = drafts(app)
-        val left = LeftAnswers(app, drafts, { DESK }) { said += it }
+        val left = LeftAnswers(app, drafts, { DESK }, { moves[it] ?: it }) { said += it }
         drafts.open(DESK, "old").also { settle(); it.input = TextFieldValue("A draft") }
-        left.leave("old", "Not before Monday")
+        left.leave("old", LeftAnswer("Not before Monday"), boxShows = true)
         settle()
         left.moved("old", S)
-        assertEquals(mapOf(S to "Not before Monday"), left.waiting.value)
+        assertEquals(mapOf(S to LeftAnswer("Not before Monday")), left.waiting.value)
+    }
+
+    @Test
+    fun itIsLeftWithTheIdAChatGoesByOnceItsDraftIsThere() = withApp { app ->
+        val left = LeftAnswers(app, drafts(app), { DESK }, { moves[it] ?: it }) { said += it }
+        left.leave("old", LeftAnswer("Not before Monday"), boxShows = true)
+        moves["old"] = S
+        settle()
+        assertEquals("Not before Monday", kept())
+    }
+
+    @Test
+    fun awayFromTheMessageBoxItSaysWhereItIs() = withApp { app ->
+        val drafts = drafts(app)
+        val left = LeftAnswers(app, drafts, { DESK }, { it }) { said += it }
+        drafts.open(DESK, S).also { settle(); it.input = TextFieldValue("Look at the log") }
+        left.leave(S, LeftAnswer("Not before Monday", inDoubt = true), boxShows = false)
+        settle()
+        val note = "The question you answered is no longer open, and your answer may have reached the agent. What you typed is kept with its chat."
+        assertEquals(listOf(note), said)
+        // What may have been sent stays so with more beside it.
+        left.leave(S, LeftAnswer("In the header"), boxShows = true)
+        settle()
+        assertEquals(LeftAnswer("Not before Monday\n\nIn the header", inDoubt = true), left.waiting.value[S])
+        assertEquals(1, said.size)
     }
 }

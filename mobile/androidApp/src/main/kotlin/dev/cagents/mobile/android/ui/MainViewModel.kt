@@ -163,7 +163,7 @@ class MainViewModel(app: Application, private val on: ComputerLink) : AndroidVie
     internal val chatDrafts = OpenChatDrafts(viewModelScope) { computer, session, scope -> ChatDraft(outgoing, graph.drafts, computer, session, scope) }
 
     /** What was typed towards questions that were gone before it was sent. */
-    internal val leftAnswers = LeftAnswers(viewModelScope, chatDrafts, { settings.value.computer }) { _messages.trySend(ShortMessage(it)) }
+    internal val leftAnswers = LeftAnswers(viewModelScope, chatDrafts, { settings.value.computer }, ::now) { _messages.trySend(ShortMessage(it)) }
 
     /** The messages that weren't sent or may not have been, also from before the app last ended. */
     internal val unconfirmed = UnconfirmedMessages(
@@ -177,7 +177,7 @@ class MainViewModel(app: Application, private val on: ComputerLink) : AndroidVie
     internal fun wentTo(session: String): String? = generateSequence(moved.value[session]) { moved.value[it] }.lastOrNull()
 
     /** The id [session] goes by now, changed or not. */
-    private fun now(session: String): String = wentTo(session) ?: session
+    internal fun now(session: String): String = wentTo(session) ?: session
 
     /** [session]'s conversation as it is now, if it is followed. */
     internal fun conversation(session: String): Conversation? = remote.value.conversations[now(session)]
@@ -670,21 +670,25 @@ class MainViewModel(app: Application, private val on: ComputerLink) : AndroidVie
         answers: List<FieldAnswer>,
         note: String = "",
         settled: SettledRequest? = null,
-        done: (Boolean) -> Unit,
+        done: (AnswerEnd) -> Unit,
     ) {
+        var inDoubt = false
         val changes = remote.value.computerChanges
         openConversation(session)
         act(
             onSuccess = {
                 closeConversation(session)
                 settled?.let { settledRequests.add(it, changes) }
-                done(true)
+                done(AnswerEnd.Taken)
             },
             onFailure = {
                 closeConversation(session)
-                done(false)
+                done(if (inDoubt) AnswerEnd.InDoubt else AnswerEnd.NotTaken)
             },
-            explain = { answerFailure(it, computer()) },
+            explain = {
+                inDoubt = mayHaveBeenDone(it)
+                answerFailure(it, computer())
+            },
         ) { controller.answer(session, request, action, answers, note) }
     }
 
@@ -978,8 +982,12 @@ class MainViewModel(app: Application, private val on: ComputerLink) : AndroidVie
         if (failure == null) {
             onSuccess()
         } else {
-            onFailure()
-            _messages.send(ShortMessage(failure))
+            // First, so what [onFailure] has to say isn't covered by it.
+            try {
+                _messages.send(ShortMessage(failure))
+            } finally {
+                onFailure()
+            }
         }
     }
 
