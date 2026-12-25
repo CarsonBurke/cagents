@@ -364,12 +364,13 @@ fn a_run_cut_off_says_what_still_runs_and_goes_on_once_that_ends() {
         .trim()
         .parse()
         .unwrap();
-    eventually(|| work.told().0.is_some(), "it never said why it waits");
+    // The status says from the start that it was cut off, so the chat tells.
+    eventually(|| work.told().1.is_some(), "it never said why it waits");
     let (status, chat) = work.told();
     let status = status.unwrap();
     assert!(status.contains(&format!("(PID {pid})")), "{status}");
     assert!(status.contains("earlier agent"), "{status}");
-    // The status then says how often it was cut off.
+    // The status then says how often it was.
     assert_eq!(status.lines().next(), chat.as_deref(), "{status}");
     // It outlasts every attempt that another refusal would get.
     std::thread::sleep(Duration::from_millis(500));
