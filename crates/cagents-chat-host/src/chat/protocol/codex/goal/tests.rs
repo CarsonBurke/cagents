@@ -547,7 +547,10 @@ fn a_goal_left_with_another_account_is_told_once() {
     assert_eq!(
         rows(&snapshot),
         [
-            (Role::System, "Goal paused: Fix the build"),
+            (
+                Role::System,
+                "Goal paused: Fix the build. Send /goal resume to go on with it."
+            ),
             (Role::System, "Goal cleared.")
         ]
     );
