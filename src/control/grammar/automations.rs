@@ -76,7 +76,7 @@ pub enum AutomationCommand {
         #[arg(help = super::PAGE_HELP)]
         limit: Option<usize>,
     },
-    /// Read the current saved definition and its revision.
+    /// Read the current saved definition and its revisions.
     Show {
         #[arg(help = "The stable resource ID.")]
         id: Uuid,
@@ -128,7 +128,7 @@ pub enum AutomationCommand {
     },
     /// Run an automation once, now.
     #[command(
-        after_help = "Runs the exact execution revision. Reuse --request-id to retry safely."
+        after_help = "Runs the exact execution revision. Reuse --request-id to retry safely. Exits 4 if the run fails, is cancelled, or its outcome is unknown."
     )]
     RunNow {
         #[arg(help = "The stable resource ID.")]

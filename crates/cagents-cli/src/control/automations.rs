@@ -132,8 +132,33 @@ pub(super) fn execute_with_context(
             }
         }
     }
-    let outcome = match (&reply, wait) {
-        (Response::Proposal(proposal), Some(_)) => Some(proposal_outcome(&proposal.state)),
+    Ok(response_output(
+        name,
+        reply,
+        wait.is_some(),
+        unchanged.is_some(),
+        context.hosted_agent(),
+        &again,
+        page,
+        now_ms(),
+    ))
+}
+
+/// Formats a daemon `Response` into the CLI's JSON payload, human text, and
+/// scriptable exit outcome.
+fn response_output(
+    command: &'static str,
+    reply: Response,
+    waited: bool,
+    unchanged: bool,
+    hosted: bool,
+    again: &str,
+    page: usize,
+    now_ms: u64,
+) -> CommandOutput {
+    let outcome = match (&reply, waited) {
+        (Response::Proposal(proposal), true) => Some(proposal_outcome(&proposal.state)),
+        (Response::Firing(firing), _) => firing_outcome(firing.state),
         _ => None,
     };
     let (mut data, human) = match reply {
@@ -161,31 +186,27 @@ pub(super) fn execute_with_context(
             "Automation approval requests".into(),
         ),
         Response::Listed(entries) => {
-            let human = list_human(&entries, &again, page);
+            let human = list_human(&entries, again, page, now_ms);
             (json!({"automations": entries}), human)
         }
         Response::Automation(automation) => {
-            let human = automation_human(&automation, unchanged.is_some(), context.hosted_agent());
+            let human = automation_human(&automation, unchanged, hosted, now_ms);
             (json!({"automation": automation}), human)
         }
         Response::Firing(firing) => {
-            let human = firing_human(&firing, now_ms());
+            let human = firing_human(&firing, now_ms);
             (json!({"firing": firing}), human)
         }
         Response::History(history) => {
-            let human = history_human(&history, &again, now_ms());
+            let human = history_human(&history, again, now_ms);
             (json!({"history": history}), human)
         }
         Response::Audit(page) => {
-            let human = audit_human(&page, &again, now_ms());
+            let human = audit_human(&page, again, now_ms);
             (json!({"audit": page}), human)
         }
         Response::Detail(detail) => {
-            let human = detail_human(
-                &detail.firing,
-                detail.run.as_ref().map(|run| &run.result),
-                now_ms(),
-            );
+            let human = detail_human(&detail, now_ms);
             (json!({"run": detail}), human)
         }
         Response::Removed => (
@@ -208,52 +229,136 @@ pub(super) fn execute_with_context(
     if let Some(outcome) = outcome {
         data["outcome"] = json!(outcome);
     }
-    Ok(CommandOutput {
-        command: name,
+    CommandOutput {
+        command,
         data,
         human,
-    })
+    }
 }
 
-/// `automation`, why it is paused and what turns it on again. One just saved
-/// `unchanged` has its folder. Only the person can confirm one, so an agent
-/// `hosted` here isn't told how.
-fn automation_human(automation: &Automation, unchanged: bool, hosted: bool) -> String {
-    let mut human = format!(
-        "{}\t{}\trevision {}\n{}",
-        automation.id,
-        if automation.enabled {
-            "enabled"
-        } else {
-            "paused"
+fn schedule_pattern_human(pattern: &cagents::automations::SchedulePattern) -> String {
+    use cagents::automations::SchedulePattern;
+    const WEEKDAYS: [&str; 7] = [
+        "Monday",
+        "Tuesday",
+        "Wednesday",
+        "Thursday",
+        "Friday",
+        "Saturday",
+        "Sunday",
+    ];
+    match pattern {
+        SchedulePattern::Hourly { minute } => format!("Every hour at :{minute:02}"),
+        SchedulePattern::Daily { hour, minute } => {
+            format!("Every day at {hour:02}:{minute:02}")
+        }
+        SchedulePattern::Weekdays { hour, minute } => {
+            format!("Weekdays at {hour:02}:{minute:02}")
+        }
+        SchedulePattern::Weekly {
+            weekday,
+            hour,
+            minute,
+        } => match WEEKDAYS.get(usize::from(*weekday).wrapping_sub(1)) {
+            Some(day) => format!("Every {day} at {hour:02}:{minute:02}"),
+            None => "Invalid schedule".into(),
         },
-        automation.revision,
-        automation.definition.name
-    );
+        SchedulePattern::Cron { expression } => {
+            format!("Cron {}", super::format::plain(expression))
+        }
+    }
+}
+
+fn when_human(when: &cagents::automations::When) -> String {
+    match when {
+        cagents::automations::When::Schedule(schedule) => format!(
+            "{} ({})",
+            schedule_pattern_human(&schedule.pattern),
+            super::format::plain(&schedule.timezone)
+        ),
+        cagents::automations::When::PermissionPrompt { .. }
+        | cagents::automations::When::PullRequestMerged { .. }
+        | cagents::automations::When::StewardQueue { .. } => {
+            when.event_summary().unwrap_or_default().to_owned()
+        }
+    }
+}
+
+/// `automation`, its revisions and configuration, why it is paused, and what
+/// turns it on again. One just saved `unchanged` has its folder. Only the
+/// person can confirm one, so an agent `hosted` here isn't told how.
+fn automation_human(automation: &Automation, unchanged: bool, hosted: bool, now_ms: u64) -> String {
+    let mut lines = vec![
+        format!(
+            "{}\t{}\trevision {}\texecution revision {}",
+            automation.id,
+            if automation.enabled {
+                "enabled"
+            } else {
+                "paused"
+            },
+            automation.revision,
+            automation.execution_revision,
+        ),
+        super::format::plain(&automation.definition.name),
+        format!("Starts: {}", when_human(&automation.definition.when)),
+    ];
+    let agent = &automation.definition.agent;
+    let mut agent_line = format!("Agent: {}", agent.provider.executable());
+    if let Some(model) = &agent.model {
+        agent_line.push_str(&format!(" · {}", super::format::plain(model)));
+    }
+    if let Some(effort) = &agent.reasoning_effort {
+        agent_line.push_str(&format!(" · {}", super::format::plain(effort)));
+    }
+    if let Some(account) = &agent.account {
+        agent_line.push_str(&format!(
+            " · account {}",
+            super::format::plain(&account.to_string())
+        ));
+    }
+    lines.push(agent_line);
+    lines.push(format!(
+        "Directory: {}",
+        super::format::plain(&agent.target.directory.to_string_lossy())
+    ));
+    if automation.enabled
+        && let Some(next) = &automation.next
+    {
+        let when = super::format::relative_time(next.due_ms, now_ms);
+        let local = super::format::plain(&next.local);
+        if local.trim().is_empty() {
+            lines.push(format!("Next run: {when}"));
+        } else {
+            lines.push(format!("Next run: {local} ({when})"));
+        }
+    }
+    let active: Vec<String> = automation.held().map(|id| id.to_string()).collect();
+    match active.as_slice() {
+        [] => {}
+        [only] => lines.push(format!("Active run: {only}")),
+        several => lines.push(format!("Active runs: {}", several.join(", "))),
+    }
     let why = automation.paused_because.as_deref();
     if let Some(why) = why.or(automation.blocked.as_deref()) {
-        human.push('\n');
-        human.push_str(why);
+        lines.push(why.to_owned());
     }
-    if hosted {
-        return human;
+    if !hosted {
+        if why.and_then(StartProblem::folder_doubt).is_some() {
+            lines.push(confirm_folder_hint(automation));
+        } else if unchanged && !automation.enabled {
+            lines.push(super::format::hint(&[(
+                format!(
+                    "{} automation enable {} --revision {} --confirm",
+                    super::format::program(),
+                    automation.id,
+                    automation.revision
+                ),
+                "turns it on",
+            )]));
+        }
     }
-    if why.and_then(StartProblem::folder_doubt).is_some() {
-        human.push('\n');
-        human.push_str(&confirm_folder_hint(automation));
-    } else if unchanged && !automation.enabled {
-        human.push('\n');
-        human.push_str(&super::format::hint(&[(
-            format!(
-                "{} automation enable {} --revision {} --confirm",
-                super::format::program(),
-                automation.id,
-                automation.revision
-            ),
-            "turns it on",
-        )]));
-    }
-    human
+    lines.join("\n")
 }
 
 /// How to confirm the folder now at `automation`'s path from here.
@@ -267,7 +372,14 @@ fn confirm_folder_hint(automation: &Automation) -> String {
         ),
         format!(
             "confirms the folder now at {}",
-            automation.definition.agent.target.directory.display()
+            super::format::plain(
+                &automation
+                    .definition
+                    .agent
+                    .target
+                    .directory
+                    .to_string_lossy()
+            )
         )
         .as_str(),
     )])
@@ -384,26 +496,60 @@ fn audit_human(page: &cagents::automations::LifecyclePage, again: &str, now_ms: 
     human
 }
 
-/// Whether an automation runs, and what keeps it or its run from going on.
-fn status_human(entry: &cagents::automations::Summary) -> String {
+/// Whether an automation runs, how its newest or active run stands, and when it
+/// runs next.
+fn status_human(entry: &cagents::automations::Summary, now_ms: u64) -> String {
+    let run_state: Option<&str> = match (&entry.waiting, entry.last_state) {
+        (Some(why), _) => Some(why.as_str()),
+        (None, Some(state)) => Some(state.label()),
+        (None, None) if entry.active_firing.is_some() => Some("Running"),
+        (None, None) => None,
+    };
+    let active = entry.waiting.is_some()
+        || entry
+            .last_state
+            .is_some_and(cagents::automations::FiringState::is_active)
+        || (entry.last_state.is_none() && entry.active_firing.is_some());
+
+    let mut parts: Vec<String> = Vec::new();
     if let Some(why) = &entry.paused_because {
-        format!("Paused: {why}")
+        parts.push(format!("Paused: {why}"));
+        if active && let Some(state) = run_state {
+            parts.push(state.to_owned());
+        }
     } else if let Some(why) = &entry.blocked {
-        format!("Blocked: {why}")
+        parts.push(format!("Blocked: {why}"));
+        if active && let Some(state) = run_state {
+            parts.push(state.to_owned());
+        }
     } else if !entry.enabled {
-        "Paused".into()
-    } else if let Some(why) = &entry.waiting {
-        format!("Enabled · {why}")
-    } else if entry.last_state == Some(cagents::automations::FiringState::Waiting) {
-        "Enabled · Waiting for input".into()
+        parts.push("Paused".into());
+        if let Some(state) = run_state {
+            parts.push(state.to_owned());
+        }
     } else {
-        "Enabled".into()
+        parts.push("Enabled".into());
+        if let Some(state) = run_state {
+            parts.push(state.to_owned());
+        }
+        if let Some(next) = &entry.next {
+            parts.push(format!(
+                "Next: {}",
+                super::format::relative_time(next.due_ms, now_ms)
+            ));
+        }
     }
+    parts.join(" · ")
 }
 
 /// `entries`, then, where they fill the `page` that `again` asked for, how
 /// to list those after them.
-fn list_human(entries: &[cagents::automations::Summary], again: &str, page: usize) -> String {
+fn list_human(
+    entries: &[cagents::automations::Summary],
+    again: &str,
+    page: usize,
+    now_ms: u64,
+) -> String {
     let mut human = super::format::table(
         ["AUTOMATION", "NAME", "PROVIDER", "STATUS", "DIRECTORY"],
         entries
@@ -413,7 +559,7 @@ fn list_human(entries: &[cagents::automations::Summary], again: &str, page: usiz
                     entry.id.to_string(),
                     entry.name.clone(),
                     entry.provider.executable().into(),
-                    status_human(entry),
+                    status_human(entry, now_ms),
                     entry.directory.display().to_string(),
                 ]
             })
@@ -498,56 +644,285 @@ fn history_human(history: &cagents::automations::HistoryPage, again: &str, now_m
     human
 }
 
+fn trigger_human(firing: &cagents::automations::Firing, now_ms: u64) -> String {
+    use cagents::automations::Trigger;
+    match &firing.trigger {
+        // A group's skipped summary gives its time range.
+        Trigger::Scheduled { .. } if firing.skipped_occurrences.is_some() => "Scheduled".into(),
+        Trigger::Scheduled { occurrence } => format!(
+            "Scheduled ({})",
+            super::format::relative_time(occurrence.due_ms, now_ms)
+        ),
+        Trigger::Manual { .. } => "Started by hand".into(),
+        Trigger::PermissionPrompts { prompts, .. } => format!(
+            "{prompts} permission prompt{}",
+            if *prompts == 1 { "" } else { "s" }
+        ),
+        Trigger::PullRequestMerged {
+            repository, number, ..
+        } => format!("{}#{number} merged", super::format::plain(repository)),
+        Trigger::StewardQueue { work, mode, .. } => {
+            format!("{}: {}", mode.label(), super::format::plain(work))
+        }
+        Trigger::RetiredCandidateSteward { .. } => "Candidate steward".into(),
+    }
+}
+
+/// How long something took, to the unit a reader would give it in.
+fn took(milliseconds: u64) -> String {
+    let seconds = milliseconds / 1000;
+    match (seconds / 3600, seconds / 60 % 60, seconds % 60) {
+        (0, 0, 0) => "less than a second".into(),
+        (0, 0, seconds) => format!("{seconds} s"),
+        (0, minutes, _) => format!("{minutes} min"),
+        (hours, 0, _) => format!("{hours} h"),
+        (hours, minutes, _) => format!("{hours} h {minutes} min"),
+    }
+}
+
+/// Non-zero token usage and cost for a run, if any was recorded.
+fn usage_human(usage: &cagents::chat::Usage) -> Option<String> {
+    let mut parts = Vec::new();
+    if usage.input_tokens > 0 || usage.output_tokens > 0 {
+        parts.push(format!(
+            "{} in / {} out",
+            super::sessions::token_count(usage.input_tokens),
+            super::sessions::token_count(usage.output_tokens)
+        ));
+    } else if usage.context_tokens > 0 {
+        parts.push(format!(
+            "{} context",
+            super::sessions::token_count(usage.context_tokens)
+        ));
+    }
+    if let Some(microusd) = usage.cost_microusd.filter(|&cost| cost > 0) {
+        parts.push(cagents::usage::dollars(microusd));
+    } else if let Some(estimate) = usage.cost_estimate.filter(|estimate| estimate.microusd > 0) {
+        let dollars = cagents::usage::dollars(estimate.microusd);
+        let amount = if dollars.starts_with('<') {
+            dollars
+        } else {
+            format!("~{dollars}")
+        };
+        parts.push(if estimate.partial {
+            format!("{amount} (partial estimate)")
+        } else {
+            format!("{amount} (est.)")
+        });
+    }
+    (!parts.is_empty()).then(|| format!("Usage: {}", parts.join(" · ")))
+}
+
 /// One run's outcome, in the order the native run view shows it. A run that
 /// failed to start has no result text, and its agent diagnostic usually repeats
 /// the firing's; neither may hide the failure or print it twice.
-fn detail_human(
-    firing: &cagents::automations::Firing,
-    result: Option<&cagents::agent_execution::ResultSummary>,
-    now_ms: u64,
-) -> String {
-    let mut lines = vec![format!("{}\t{}", firing.id, firing.state_label())];
+fn detail_human(detail: &cagents::automations::RunDetail, now_ms: u64) -> String {
+    use cagents::automations::{FiringState, Trigger};
+    let firing = &detail.firing;
+    let result = detail.run.as_ref().map(|run| &run.result);
+    let name = super::format::plain(if !firing.name.is_empty() {
+        firing.name.as_str()
+    } else {
+        detail.definition.name.as_str()
+    });
+    let header = if name.trim().is_empty() {
+        format!("{}\t{}", firing.id, firing.state_label())
+    } else {
+        format!("{}\t{}\t{name}", firing.id, firing.state_label())
+    };
+    let mut lines = vec![header];
+
+    let mut facts = vec![trigger_human(firing, now_ms)];
+    if let Some(started) = firing.started_ms {
+        facts.push(format!(
+            "Started {}",
+            super::format::relative_time(started, now_ms)
+        ));
+        if let Some(finished) = firing.finished_ms {
+            // One that was cut off or cancelled is dated by when cagents
+            // learned of it, which says nothing of how long it worked.
+            facts.push(match firing.state {
+                FiringState::Succeeded | FiringState::Failed => format!(
+                    "Finished {} · Took {}",
+                    super::format::relative_time(finished, now_ms),
+                    took(finished.saturating_sub(started))
+                ),
+                _ => format!("Ended {}", super::format::relative_time(finished, now_ms)),
+            });
+        }
+    } else if firing.awaits_start() {
+        facts.push(if now_ms >= firing.created_ms {
+            format!("Waiting {}", took(now_ms - firing.created_ms))
+        } else {
+            format!(
+                "Requested {}",
+                super::format::relative_time(firing.created_ms, now_ms)
+            )
+        });
+    } else {
+        if !matches!(firing.trigger, Trigger::Scheduled { .. }) {
+            facts.push(format!(
+                "Requested {}",
+                super::format::relative_time(firing.created_ms, now_ms)
+            ));
+        }
+        if firing.state != FiringState::Skipped
+            && let Some(finished) = firing.finished_ms
+        {
+            facts.push(format!(
+                "Ended {}",
+                super::format::relative_time(finished, now_ms)
+            ));
+        }
+    }
+    let target = detail
+        .agent
+        .as_ref()
+        .map_or(&detail.definition.agent.target, |agent| &agent.spec.target);
+    if !target.directory.as_os_str().is_empty() {
+        facts.push(super::format::plain(&target.directory.to_string_lossy()));
+    }
+    lines.push(facts.join(" · "));
+
+    if detail.chat_detached && (firing.state.is_active() || firing.release_pending) {
+        lines.push("This chat is now managed from its own pane.".into());
+    }
     lines.extend(firing.describe_account(ToString::to_string));
     // One skipped for a run that asked something says so in its diagnostic.
     let skip = firing.skip.as_ref().filter(|_| !firing.awaited_answer());
     lines.extend(skip.map(|skip| skip.why().to_owned()));
     lines.extend(firing.note().map(str::to_owned));
+    if firing.release_pending && !firing.awaits_subagents() {
+        let cut_off = firing.state == FiringState::Interrupted
+            && !detail.chat_detached
+            && !detail.definition.when.outlives_interruption();
+        lines.push(
+            if cut_off {
+                "Its automation is paused because this run was cut off. Check what its chat got done, end that chat, then enable the automation again."
+            } else {
+                "Its session hasn't closed yet, and the automation counts it as running until it has. Subagents that are still working keep it open."
+            }
+            .into(),
+        );
+    }
     if let Some(result) = result {
+        lines.extend(usage_human(&result.usage));
         // Until its subagents are done, its diagnostic says so instead.
         if !result.text.is_empty() && !firing.awaits_subagents() {
             lines.push(result.text.clone());
+            if result.truncated {
+                lines.push("This result was shortened to keep history bounded.".into());
+            }
         }
         lines.extend(firing.also_reported(result).map(str::to_owned));
     }
     lines.extend(skipped_occurrences_human(firing, now_ms));
-    if let (cagents::automations::FiringState::Waiting, Some(agent)) = (firing.state, firing.agent)
-    {
-        lines.push(super::format::hint(&[(
-            format!("{} agent requests {agent}", super::format::program()),
-            "lists what it asks",
-        )]));
+
+    let program = super::format::program();
+    let provider = detail
+        .agent
+        .as_ref()
+        .map_or(detail.definition.agent.provider, |agent| {
+            agent.spec.provider
+        });
+    let readable_chat = provider != cagents::agent::Provider::Omp
+        && detail
+            .agent
+            .as_ref()
+            .is_none_or(|agent| agent.session.is_some() || agent.console.is_some());
+    let mut steps = Vec::new();
+    if let Some(agent) = firing.agent {
+        match firing.state {
+            FiringState::Waiting => {
+                steps.push((
+                    format!("{program} agent requests {agent}"),
+                    "lists what it asks",
+                ));
+                steps.push((
+                    format!("{program} agent status {agent}"),
+                    "shows its latest status",
+                ));
+                if readable_chat {
+                    steps.push((format!("{program} transcript {agent}"), "reads its chat"));
+                }
+            }
+            FiringState::Failed | FiringState::Interrupted | FiringState::Cancelled => {
+                if readable_chat {
+                    steps.push((format!("{program} transcript {agent}"), "reads its chat"));
+                }
+                steps.push((
+                    format!("{program} agent status {agent}"),
+                    "shows its latest status",
+                ));
+            }
+            FiringState::Running | FiringState::Accepted => {
+                steps.push((
+                    format!("{program} agent status {agent}"),
+                    "shows its latest status",
+                ));
+            }
+            FiringState::Succeeded
+                if result.is_some_and(|result| result.truncated) && readable_chat =>
+            {
+                steps.push((
+                    format!("{program} transcript {agent}"),
+                    "reads the full chat",
+                ));
+            }
+            FiringState::Prechecking | FiringState::Succeeded | FiringState::Skipped => {}
+        }
     }
     if firing.folder_doubt().is_some() {
-        lines.push(super::format::hint(&[(
-            format!(
-                "{} automation show {}",
-                super::format::program(),
-                firing.automation
-            ),
+        steps.push((
+            format!("{program} automation show {}", firing.automation),
             "shows its folder, and the revision that `automation edit` confirms it at",
-        )]));
+        ));
+    }
+    if !steps.is_empty() {
+        lines.push(super::format::hint(&steps));
     }
     lines.join("\n")
 }
 
-/// A firing just requested or changed: its state, and for one that waits, what
-/// holds it.
+/// A firing just requested or changed: its state, what holds or stopped it,
+/// and how to inspect it when it has ended or waits for input.
 fn firing_human(firing: &cagents::automations::Firing, now_ms: u64) -> String {
+    use cagents::automations::FiringState;
     let mut lines = vec![format!("{}\t{}", firing.id, firing.state_label())];
     if firing.waits_for().is_some() {
-        lines.extend(firing.diagnostic.clone());
+        lines.extend(firing.note().map(str::to_owned));
+    } else if !firing.state.is_active() {
+        // One skipped for a run that asked something says so in its diagnostic.
+        let skip = firing.skip.as_ref().filter(|_| !firing.awaited_answer());
+        lines.extend(skip.map(|skip| skip.why().to_owned()));
+        lines.extend(firing.note().map(str::to_owned));
     }
     lines.extend(skipped_occurrences_human(firing, now_ms));
+    let mut steps = Vec::new();
+    if !firing.state.is_active() {
+        steps.push((
+            format!("{} automation run {}", super::format::program(), firing.id),
+            "shows the run",
+        ));
+        if firing.folder_doubt().is_some() {
+            steps.push((
+                format!(
+                    "{} automation show {}",
+                    super::format::program(),
+                    firing.automation
+                ),
+                "shows its folder, and the revision that `automation edit` confirms it at",
+            ));
+        }
+    } else if let (FiringState::Waiting, Some(agent)) = (firing.state, firing.agent) {
+        steps.push((
+            format!("{} agent requests {agent}", super::format::program()),
+            "lists what it asks",
+        ));
+    }
+    if !steps.is_empty() {
+        lines.push(super::format::hint(&steps));
+    }
     lines.join("\n")
 }
 
@@ -604,6 +979,21 @@ fn proposal_outcome(state: &cagents::automations::ProposalState) -> WaitOutcome 
         cagents::automations::ProposalState::Pending => WaitOutcome::TimedOut,
         cagents::automations::ProposalState::Declined => WaitOutcome::Failed,
         cagents::automations::ProposalState::Approved { .. } => WaitOutcome::Succeeded,
+    }
+}
+
+fn firing_outcome(state: cagents::automations::FiringState) -> Option<WaitOutcome> {
+    use cagents::automations::FiringState;
+    match state {
+        FiringState::Failed | FiringState::Interrupted | FiringState::Cancelled => {
+            Some(WaitOutcome::Failed)
+        }
+        FiringState::Prechecking
+        | FiringState::Accepted
+        | FiringState::Running
+        | FiringState::Waiting
+        | FiringState::Succeeded
+        | FiringState::Skipped => None,
     }
 }
 
@@ -831,7 +1221,7 @@ mod tests {
     #[test]
     fn readable_automation_lists_have_headers_empty_states_and_plain_values() {
         assert_eq!(
-            list_human(&[], "cagents automation list", 20),
+            list_human(&[], "cagents automation list", 20, 120_000),
             "No automations"
         );
         let entry = cagents::automations::Summary {
@@ -851,7 +1241,12 @@ mod tests {
             event: None,
             builtin: None,
         };
-        let human = list_human(std::slice::from_ref(&entry), "cagents automation list", 20);
+        let human = list_human(
+            std::slice::from_ref(&entry),
+            "cagents automation list",
+            20,
+            120_000,
+        );
         assert_eq!(human.lines().count(), 2);
         assert_eq!(
             human
@@ -869,7 +1264,7 @@ mod tests {
             let mut entry = entry.clone();
             entry.blocked = None;
             change(&mut entry);
-            status_human(&entry)
+            status_human(&entry, 120_000)
         };
         assert_eq!(status(|_| ()), "Enabled");
         assert_eq!(status(|entry| entry.enabled = false), "Paused");
@@ -895,6 +1290,7 @@ mod tests {
             std::slice::from_ref(&entry),
             "cagents automation list --limit 1",
             1,
+            120_000,
         );
         assert!(
             full.ends_with(&format!(
@@ -903,6 +1299,71 @@ mod tests {
             )),
             "{full}"
         );
+    }
+
+    fn test_definition() -> Definition {
+        Definition {
+            name: "Nightly review".into(),
+            prompt: "Review changes.".into(),
+            agent: cagents::agent_execution::Spec {
+                provider: cagents::agent::Provider::Claude,
+                account: None,
+                target: cagents::agent_execution::Target {
+                    repository: "/repo".into(),
+                    directory: "/repo".into(),
+                    placement: None,
+                },
+                surface: Surface::Chat,
+                model: None,
+                permission_mode: None,
+                reasoning_effort: None,
+            },
+            when: cagents::automations::When::Schedule(cagents::automations::Schedule {
+                pattern: cagents::automations::SchedulePattern::Daily { hour: 9, minute: 0 },
+                timezone: "UTC".into(),
+            }),
+            session_mode: SessionMode::Fresh,
+            reuse_minutes: None,
+            account_chosen: false,
+            precheck: None,
+            visibility: Some(Visibility::Headless),
+            builtin: None,
+        }
+    }
+
+    fn test_detail(
+        firing: cagents::automations::Firing,
+        result: Option<cagents::agent_execution::ResultSummary>,
+    ) -> cagents::automations::RunDetail {
+        use cagents::agent_execution::{Run, State};
+        use cagents::automations::FiringState;
+        let run = result.map(|result| Run {
+            id: firing.run.unwrap_or_else(cagents::model::RunId::new),
+            agent: firing.agent.unwrap_or_else(cagents::model::AgentId::new),
+            state: match firing.state {
+                FiringState::Running => State::Running,
+                FiringState::Waiting => State::Waiting,
+                FiringState::Succeeded => State::Succeeded,
+                FiringState::Cancelled => State::Cancelled,
+                FiringState::Interrupted => State::Interrupted,
+                FiringState::Prechecking | FiringState::Accepted => State::Accepted,
+                FiringState::Failed | FiringState::Skipped => State::Failed,
+            },
+            revision: 1,
+            accepted_ms: firing.created_ms,
+            started_ms: firing.started_ms,
+            finished_ms: firing.finished_ms,
+            provider_key: None,
+            result,
+        });
+        cagents::automations::RunDetail {
+            definition: test_definition(),
+            firing,
+            agent: None,
+            run,
+            chat_detached: false,
+            prompt: None,
+        }
     }
 
     /// `cagents automation run` at the agent limit says the run waits for a
@@ -974,18 +1435,19 @@ mod tests {
             said: None,
             stopped_by: None,
         };
-        let id = "00000000-0000-0000-0000-000000000001\tFailed";
+        let id = "00000000-0000-0000-0000-000000000001\tFailed\tNightly review";
+        let facts = "Started by hand · Requested 1 min ago · Ended 59 sec ago · /repo";
         let failed = ResultSummary {
             diagnostic: Some(diagnostic.into()),
             ..Default::default()
         };
         assert_eq!(
-            detail_human(&firing, Some(&failed), 120_000),
-            format!("{id}\n{diagnostic}")
+            detail_human(&test_detail(firing.clone(), Some(failed)), 120_000),
+            format!("{id}\n{facts}\n{diagnostic}")
         );
         assert_eq!(
-            detail_human(&firing, None, 120_000),
-            format!("{id}\n{diagnostic}")
+            detail_human(&test_detail(firing.clone(), None), 120_000),
+            format!("{id}\n{facts}\n{diagnostic}")
         );
         // Skipped for a run that asked something, it gives only that reason.
         let waited = Firing {
@@ -995,9 +1457,9 @@ mod tests {
             ..firing.clone()
         };
         assert_eq!(
-            detail_human(&waited, None, 120_000)
+            detail_human(&test_detail(waited, None), 120_000)
                 .lines()
-                .skip(1)
+                .skip(2)
                 .collect::<Vec<_>>(),
             [cagents::automations::WAITED_FOR_ANSWER]
         );
@@ -1007,8 +1469,8 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            detail_human(&firing, Some(&distinct), 120_000),
-            format!("{id}\n{diagnostic}\nPartial result\nProvider exited with status 1")
+            detail_human(&test_detail(firing.clone(), Some(distinct)), 120_000),
+            format!("{id}\n{facts}\n{diagnostic}\nPartial result\nProvider exited with status 1")
         );
         let succeeded = Firing {
             state: FiringState::Succeeded,
@@ -1020,8 +1482,13 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            detail_human(&succeeded, Some(&result), 120_000),
-            "00000000-0000-0000-0000-000000000001\tFinished\nAll checks passed"
+            detail_human(
+                &test_detail(succeeded.clone(), Some(result.clone())),
+                120_000
+            ),
+            format!(
+                "00000000-0000-0000-0000-000000000001\tFinished\tNightly review\n{facts}\nAll checks passed"
+            )
         );
         let went_on = "It was cut off, and cagents had it go on by itself.";
         let at_work = cagents::automations::SUBAGENTS_AT_WORK;
@@ -1035,9 +1502,9 @@ mod tests {
             ..result.clone()
         };
         assert_eq!(
-            detail_human(&awaiting, Some(&resumed), 120_000)
+            detail_human(&test_detail(awaiting, Some(resumed)), 120_000)
                 .lines()
-                .skip(1)
+                .skip(2)
                 .collect::<Vec<_>>(),
             [format!("{at_work} {went_on}")]
         );
@@ -1050,8 +1517,10 @@ mod tests {
             ..succeeded
         };
         assert_eq!(
-            detail_human(&routed, Some(&result), 120_000),
-            "00000000-0000-0000-0000-000000000001\tFinished\nRan on claude/system, the default account for its project.\nAll checks passed"
+            detail_human(&test_detail(routed.clone(), Some(result)), 120_000),
+            format!(
+                "00000000-0000-0000-0000-000000000001\tFinished\tNightly review\n{facts}\nRan on claude/system, the default account for its project.\nAll checks passed"
+            )
         );
         let asking = Uuid::from_u128(4);
         let waiting = Firing {
@@ -1060,10 +1529,10 @@ mod tests {
             account: None,
             ..routed
         };
-        let shown = detail_human(&waiting, None, 120_000);
+        let shown = detail_human(&test_detail(waiting, None), 120_000);
         assert!(
             shown.ends_with(&format!(
-                "\nhint: `cagents agent requests {asking}` lists what it asks"
+                "\nhint: `cagents agent requests {asking}` lists what it asks; `cagents agent status {asking}` shows its latest status; `cagents transcript {asking}` reads its chat"
             )),
             "{shown}"
         );
@@ -1780,7 +2249,11 @@ mod tests {
             requested_by: None,
         };
         let confirm = "\nhint: `cagents automation edit 00000000-0000-0000-0000-000000000001 --revision 5` confirms the folder now at /repo";
-        let plain = automation_human(&automation, false, false);
+        let plain = automation_human(&automation, false, false, 120_000);
+        assert!(
+            plain.contains("revision 5\texecution revision 4"),
+            "{plain}"
+        );
         for doubt in [
             StartProblem::FolderUnconfirmed,
             StartProblem::FolderDifferent,
@@ -1790,23 +2263,799 @@ mod tests {
             let shown = json!({"automation": &automation});
             assert_eq!(shown["automation"]["paused_because"], why);
             assert_eq!(
-                automation_human(&automation, false, false),
+                automation_human(&automation, false, false, 120_000),
                 format!("{plain}\n{why}{confirm}")
             );
             assert_eq!(
-                automation_human(&automation, false, true),
+                automation_human(&automation, false, true, 120_000),
                 format!("{plain}\n{why}"),
                 "an agent can't confirm it"
             );
         }
         automation.paused_because = Some(StartProblem::Folder.why_paused().into());
-        assert!(!automation_human(&automation, false, false).contains("hint:"));
+        assert!(!automation_human(&automation, false, false, 120_000).contains("hint:"));
         automation.paused_because = None;
         assert_eq!(
-            automation_human(&automation, true, false),
+            automation_human(&automation, true, false, 120_000),
             format!(
                 "{plain}\nhint: `cagents automation enable 00000000-0000-0000-0000-000000000001 --revision 5 --confirm` turns it on"
             )
+        );
+    }
+
+    #[test]
+    fn manual_run_reports_terminal_diagnostics_and_exits_nonzero_on_failure() {
+        use cagents::automations::{Firing, FiringState, SkipReason, Trigger};
+        let base = Firing {
+            id: Uuid::from_u128(1),
+            automation: Uuid::from_u128(2),
+            name: "Nightly review".into(),
+            revision: 1,
+            trigger: Trigger::Manual {
+                request: Uuid::from_u128(3),
+            },
+            state: FiringState::Failed,
+            release_pending: false,
+            cancel_requested: false,
+            created_ms: 60_000,
+            started_ms: None,
+            finished_ms: Some(61_000),
+            agent: None,
+            run: None,
+            skip: None,
+            diagnostic: Some("Cannot start claude: No such file or directory".into()),
+            skipped_occurrences: None,
+            account: None,
+            said: None,
+            stopped_by: None,
+        };
+        let run_now = |firing: Firing| {
+            response_output(
+                "automation.run_now",
+                Response::Firing(Box::new(firing)),
+                false,
+                false,
+                false,
+                "",
+                20,
+                120_000,
+            )
+        };
+        let failed = run_now(base.clone());
+        assert_eq!(failed.exit_code(), ExitCode::from(4));
+        assert_eq!(failed.data["outcome"], "failed");
+        assert_eq!(
+            failed.data["firing"]["id"],
+            "00000000-0000-0000-0000-000000000001"
+        );
+        assert_eq!(
+            failed.human,
+            "00000000-0000-0000-0000-000000000001\tFailed\n\
+             Cannot start claude: No such file or directory\n\
+             hint: `cagents automation run 00000000-0000-0000-0000-000000000001` shows the run"
+        );
+
+        let folder_doubt = run_now(Firing {
+            diagnostic: Some(StartProblem::FolderDifferent.why_paused().into()),
+            ..base.clone()
+        });
+        assert_eq!(folder_doubt.exit_code(), ExitCode::from(4));
+        assert!(
+            folder_doubt
+                .human
+                .contains(StartProblem::FolderDifferent.why_paused())
+        );
+        assert!(
+            folder_doubt.human.contains(
+                "`cagents automation show 00000000-0000-0000-0000-000000000002` shows its folder"
+            ),
+            "{}",
+            folder_doubt.human
+        );
+
+        let interrupted = run_now(Firing {
+            state: FiringState::Interrupted,
+            diagnostic: Some("Cannot prove precheck ownership".into()),
+            ..base.clone()
+        });
+        assert_eq!(interrupted.exit_code(), ExitCode::from(4));
+        assert_eq!(interrupted.data["outcome"], "failed");
+        assert_eq!(
+            interrupted.human,
+            "00000000-0000-0000-0000-000000000001\tOutcome unknown\n\
+             Cannot prove precheck ownership\n\
+             hint: `cagents automation run 00000000-0000-0000-0000-000000000001` shows the run"
+        );
+
+        let cancelled = run_now(Firing {
+            state: FiringState::Cancelled,
+            diagnostic: Some("Cancelled before start".into()),
+            ..base.clone()
+        });
+        assert_eq!(cancelled.exit_code(), ExitCode::from(4));
+        assert_eq!(cancelled.data["outcome"], "failed");
+        assert!(
+            cancelled
+                .human
+                .contains("Cancelled\nCancelled before start")
+        );
+
+        let skipped = run_now(Firing {
+            state: FiringState::Skipped,
+            skip: Some(SkipReason::PrecheckExit),
+            diagnostic: Some("Precheck exited with status 1".into()),
+            ..base.clone()
+        });
+        assert_eq!(skipped.exit_code(), ExitCode::SUCCESS);
+        assert!(skipped.data.get("outcome").is_none());
+        assert_eq!(
+            skipped.human,
+            "00000000-0000-0000-0000-000000000001\tSkipped\n\
+             Its first command said not to run.\n\
+             Precheck exited with status 1\n\
+             hint: `cagents automation run 00000000-0000-0000-0000-000000000001` shows the run"
+        );
+
+        let waited_skip = run_now(Firing {
+            state: FiringState::Skipped,
+            skip: Some(SkipReason::Overlap),
+            diagnostic: Some(cagents::automations::WAITED_FOR_ANSWER.into()),
+            ..base.clone()
+        });
+        assert!(
+            waited_skip
+                .human
+                .contains(cagents::automations::WAITED_FOR_ANSWER)
+        );
+        assert!(!waited_skip.human.contains(SkipReason::Overlap.why()));
+
+        let asking = Uuid::from_u128(4);
+        let waiting = run_now(Firing {
+            state: FiringState::Waiting,
+            agent: Some(asking.into()),
+            diagnostic: None,
+            finished_ms: None,
+            ..base.clone()
+        });
+        assert_eq!(waiting.exit_code(), ExitCode::SUCCESS);
+        assert!(waiting.data.get("outcome").is_none());
+        assert_eq!(
+            waiting.human,
+            format!(
+                "00000000-0000-0000-0000-000000000001\tWaiting for input\n\
+                 hint: `cagents agent requests {asking}` lists what it asks"
+            )
+        );
+
+        for (state, code, outcome) in [
+            (FiringState::Prechecking, 0, None),
+            (FiringState::Accepted, 0, None),
+            (FiringState::Running, 0, None),
+            (FiringState::Waiting, 0, None),
+            (FiringState::Succeeded, 0, None),
+            (FiringState::Skipped, 0, None),
+            (FiringState::Failed, 4, Some("failed")),
+            (FiringState::Interrupted, 4, Some("failed")),
+            (FiringState::Cancelled, 4, Some("failed")),
+        ] {
+            let output = run_now(Firing {
+                state,
+                diagnostic: None,
+                ..base.clone()
+            });
+            assert_eq!(output.exit_code(), ExitCode::from(code), "{state:?}");
+            assert_eq!(
+                output.data.get("outcome").and_then(Value::as_str),
+                outcome,
+                "{state:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn showing_an_automation_prints_execution_revision_schedule_and_active_runs() {
+        use cagents::automations::{
+            DirectoryIdentity, Occurrence, PromptScope, Schedule, SchedulePattern, When,
+        };
+        let mut definition = test_definition();
+        definition.when = When::Schedule(Schedule {
+            pattern: SchedulePattern::Daily {
+                hour: 9,
+                minute: 30,
+            },
+            timezone: "America/Vancouver".into(),
+        });
+        definition.agent.model = Some("claude-sonnet-4-5".into());
+        definition.agent.reasoning_effort = Some("high".into());
+        definition.agent.account = Some("claude/system".parse().unwrap());
+        let mut automation = Automation {
+            id: Uuid::from_u128(1),
+            revision: 9,
+            execution_revision: 4,
+            definition,
+            target_identity: DirectoryIdentity {
+                device: 1,
+                inode: 1,
+            },
+            enabled: true,
+            created_ms: 1,
+            updated_ms: 9,
+            next: Some(Occurrence {
+                due_ms: 120_000 + 3_600_000,
+                local: "2026-09-29T09:30".into(),
+            }),
+            active_firing: Some(Uuid::from_u128(10)),
+            reuse_agent: None,
+            channel: None,
+            blocked: None,
+            also_active: Vec::new(),
+            paused_because: None,
+            requested_by: None,
+        };
+        assert_eq!(
+            automation_human(&automation, false, false, 120_000),
+            "00000000-0000-0000-0000-000000000001\tenabled\trevision 9\texecution revision 4\n\
+             Nightly review\n\
+             Starts: Every day at 09:30 (America/Vancouver)\n\
+             Agent: claude · claude-sonnet-4-5 · high · account claude/system\n\
+             Directory: /repo\n\
+             Next run: 2026-09-29T09:30 (in 1 hr)\n\
+             Active run: 00000000-0000-0000-0000-00000000000a"
+        );
+        automation.also_active = vec![Uuid::from_u128(11)];
+        assert!(
+            automation_human(&automation, false, false, 120_000).contains(
+                "Active runs: 00000000-0000-0000-0000-00000000000a, 00000000-0000-0000-0000-00000000000b"
+            )
+        );
+        // Paused automations do not claim a next scheduled run.
+        automation.enabled = false;
+        assert!(!automation_human(&automation, false, false, 120_000).contains("Next run:"));
+        assert_eq!(
+            schedule_pattern_human(&SchedulePattern::Hourly { minute: 5 }),
+            "Every hour at :05"
+        );
+        assert_eq!(
+            schedule_pattern_human(&SchedulePattern::Weekdays { hour: 8, minute: 0 }),
+            "Weekdays at 08:00"
+        );
+        assert_eq!(
+            schedule_pattern_human(&SchedulePattern::Weekly {
+                weekday: 1,
+                hour: 10,
+                minute: 15,
+            }),
+            "Every Monday at 10:15"
+        );
+        assert_eq!(
+            schedule_pattern_human(&SchedulePattern::Weekly {
+                weekday: 7,
+                hour: 20,
+                minute: 0,
+            }),
+            "Every Sunday at 20:00"
+        );
+        assert_eq!(
+            schedule_pattern_human(&SchedulePattern::Cron {
+                expression: "0 9 * * 1-5".into(),
+            }),
+            "Cron 0 9 * * 1-5"
+        );
+        assert_eq!(
+            when_human(&When::PullRequestMerged {
+                scope: PromptScope::Project,
+            }),
+            "When a pull request of a worktree in this project merges"
+        );
+        assert_eq!(
+            when_human(&When::StewardQueue {
+                scope: PromptScope::Everywhere,
+                at_once: 2,
+            }),
+            "When the steward queue has items"
+        );
+    }
+
+    #[test]
+    fn automation_list_status_reflects_run_states_active_manual_runs_and_next_occurrence() {
+        use cagents::automations::{FiringState, Occurrence, Summary};
+        let base = Summary {
+            id: Uuid::from_u128(1),
+            revision: 2,
+            name: "Morning check".into(),
+            provider: cagents::agent::Provider::Claude,
+            directory: "/repo".into(),
+            enabled: true,
+            next: None,
+            active_firing: None,
+            last_state: None,
+            waiting: None,
+            blocked: None,
+            paused_because: None,
+            visibility: Visibility::Headless,
+            event: None,
+            builtin: None,
+        };
+        let next = Occurrence {
+            due_ms: 120_000 + 7_200_000,
+            local: "2026-09-29T11:00".into(),
+        };
+        let firing = Uuid::from_u128(9);
+        let status = |change: &dyn Fn(&mut Summary)| {
+            let mut entry = base.clone();
+            change(&mut entry);
+            status_human(&entry, 120_000)
+        };
+        assert_eq!(
+            status(&|entry| {
+                entry.last_state = Some(FiringState::Failed);
+                entry.next = Some(next.clone());
+            }),
+            "Enabled · Failed · Next: in 2 hr"
+        );
+        assert_eq!(
+            status(&|entry| entry.last_state = Some(FiringState::Interrupted)),
+            "Enabled · Outcome unknown"
+        );
+        assert_eq!(
+            status(&|entry| {
+                entry.active_firing = Some(firing);
+                entry.last_state = Some(FiringState::Running);
+            }),
+            "Enabled · Running"
+        );
+        assert_eq!(
+            status(&|entry| {
+                entry.active_firing = Some(firing);
+                entry.last_state = Some(FiringState::Prechecking);
+            }),
+            "Enabled · Checking"
+        );
+        assert_eq!(
+            status(&|entry| {
+                entry.active_firing = Some(firing);
+                entry.last_state = Some(FiringState::Accepted);
+            }),
+            "Enabled · Queued"
+        );
+        assert_eq!(
+            status(&|entry| {
+                entry.last_state = Some(FiringState::Skipped);
+                entry.next = Some(next.clone());
+            }),
+            "Enabled · Skipped · Next: in 2 hr"
+        );
+        assert_eq!(
+            status(&|entry| entry.last_state = Some(FiringState::Cancelled)),
+            "Enabled · Cancelled"
+        );
+        assert_eq!(
+            status(&|entry| {
+                entry.last_state = Some(FiringState::Succeeded);
+                entry.next = Some(next.clone());
+            }),
+            "Enabled · Finished · Next: in 2 hr"
+        );
+        assert_eq!(
+            status(&|entry| entry.active_firing = Some(firing)),
+            "Enabled · Running"
+        );
+        // Active manual runs under a paused automation stay visible, while next
+        // scheduled times are not shown for paused automations.
+        assert_eq!(
+            status(&|entry| {
+                entry.enabled = false;
+                entry.active_firing = Some(firing);
+                entry.last_state = Some(FiringState::Running);
+                entry.next = Some(next.clone());
+            }),
+            "Paused · Running"
+        );
+        assert_eq!(
+            status(&|entry| {
+                entry.enabled = false;
+                entry.active_firing = Some(firing);
+                entry.last_state = Some(FiringState::Waiting);
+            }),
+            "Paused · Waiting for input"
+        );
+        assert_eq!(
+            status(&|entry| {
+                entry.enabled = false;
+                entry.active_firing = Some(firing);
+                entry.waiting = Some("Waiting for an agent slot".into());
+            }),
+            "Paused · Waiting for an agent slot"
+        );
+        assert_eq!(
+            status(&|entry| {
+                entry.enabled = false;
+                entry.last_state = Some(FiringState::Failed);
+            }),
+            "Paused · Failed"
+        );
+        // An interrupted run still held for release is not misreported as Running.
+        assert_eq!(
+            status(&|entry| {
+                entry.enabled = false;
+                entry.paused_because = Some("Its last run was cut off.".into());
+                entry.active_firing = Some(firing);
+                entry.last_state = Some(FiringState::Interrupted);
+            }),
+            "Paused: Its last run was cut off."
+        );
+        assert_eq!(
+            status(&|entry| {
+                entry.enabled = false;
+                entry.paused_because = Some("Its folder is gone.".into());
+                entry.active_firing = Some(firing);
+                entry.waiting = Some("Waiting for an agent slot".into());
+            }),
+            "Paused: Its folder is gone. · Waiting for an agent slot"
+        );
+    }
+
+    #[test]
+    fn run_detail_shows_name_timing_usage_release_detached_truncation_and_hints() {
+        use cagents::agent_execution::ResultSummary;
+        use cagents::automations::{Firing, FiringState, Trigger};
+        use cagents::chat::{Usage, pricing::CostEstimate};
+        let agent_id = Uuid::from_u128(4);
+        let base = Firing {
+            id: Uuid::from_u128(1),
+            automation: Uuid::from_u128(2),
+            name: "Nightly review".into(),
+            revision: 1,
+            trigger: Trigger::Manual {
+                request: Uuid::from_u128(3),
+            },
+            state: FiringState::Succeeded,
+            release_pending: false,
+            cancel_requested: false,
+            created_ms: 290_000,
+            started_ms: Some(300_000),
+            finished_ms: Some(420_000),
+            agent: Some(agent_id.into()),
+            run: None,
+            skip: None,
+            diagnostic: None,
+            skipped_occurrences: None,
+            account: None,
+            said: None,
+            stopped_by: None,
+        };
+        let truncated_result = ResultSummary {
+            text: "Summary...".into(),
+            truncated: true,
+            usage: Usage {
+                input_tokens: 12_400,
+                output_tokens: 850,
+                cost_microusd: Some(42_000),
+                ..Default::default()
+            },
+            diagnostic: None,
+        };
+        assert_eq!(
+            detail_human(&test_detail(base.clone(), Some(truncated_result)), 600_000),
+            "00000000-0000-0000-0000-000000000001\tFinished\tNightly review\n\
+             Started by hand · Started 5 min ago · Finished 3 min ago · Took 2 min · /repo\n\
+             Usage: 12k in / 850 out · $0.04\n\
+             Summary...\n\
+             This result was shortened to keep history bounded.\n\
+             hint: `cagents transcript 00000000-0000-0000-0000-000000000004` reads the full chat"
+        );
+
+        assert_eq!(usage_human(&Usage::default()), None);
+        assert_eq!(
+            usage_human(&Usage {
+                cost_microusd: Some(0),
+                ..Default::default()
+            }),
+            None
+        );
+        assert_eq!(
+            usage_human(&Usage {
+                input_tokens: 1_500_000,
+                output_tokens: 2_300,
+                cost_estimate: Some(CostEstimate {
+                    microusd: 150_000,
+                    partial: false,
+                }),
+                ..Default::default()
+            }),
+            Some("Usage: 1.5M in / 2k out · ~$0.15 (est.)".into())
+        );
+        assert_eq!(
+            usage_human(&Usage {
+                cost_estimate: Some(CostEstimate {
+                    microusd: 150_000,
+                    partial: true,
+                }),
+                ..Default::default()
+            }),
+            Some("Usage: ~$0.15 (partial estimate)".into())
+        );
+        assert_eq!(
+            usage_human(&Usage {
+                cost_estimate: Some(CostEstimate {
+                    microusd: 5_000,
+                    partial: false,
+                }),
+                ..Default::default()
+            }),
+            Some("Usage: <$0.01 (est.)".into())
+        );
+        assert_eq!(
+            usage_human(&Usage {
+                cost_estimate: Some(CostEstimate {
+                    microusd: 5_000,
+                    partial: true,
+                }),
+                ..Default::default()
+            }),
+            Some("Usage: <$0.01 (partial estimate)".into())
+        );
+        assert_eq!(
+            usage_human(&Usage {
+                context_tokens: 50_000,
+                ..Default::default()
+            }),
+            Some("Usage: 50k context".into())
+        );
+
+        let waiting_start = Firing {
+            state: FiringState::Accepted,
+            created_ms: 540_000,
+            started_ms: None,
+            finished_ms: None,
+            agent: None,
+            diagnostic: Some("Waiting for an agent slot: busy".into()),
+            ..base.clone()
+        };
+        let waiting_shown = detail_human(&test_detail(waiting_start, None), 600_000);
+        assert!(waiting_shown.contains("Waiting 1 min"), "{waiting_shown}");
+
+        let interrupted = Firing {
+            state: FiringState::Interrupted,
+            release_pending: true,
+            diagnostic: Some("Provider process exited unexpectedly".into()),
+            ..base.clone()
+        };
+        let cut_off = detail_human(&test_detail(interrupted.clone(), None), 600_000);
+        assert!(
+            cut_off.contains("Started 5 min ago · Ended 3 min ago"),
+            "{cut_off}"
+        );
+        assert!(!cut_off.contains("Took "), "{cut_off}");
+        assert!(
+            cut_off.contains("Its automation is paused because this run was cut off."),
+            "{cut_off}"
+        );
+        assert!(
+            cut_off.ends_with(&format!(
+                "\nhint: `cagents transcript {agent_id}` reads its chat; `cagents agent status {agent_id}` shows its latest status"
+            )),
+            "{cut_off}"
+        );
+
+        let mut detached_detail = test_detail(interrupted, None);
+        detached_detail.chat_detached = true;
+        let detached = detail_human(&detached_detail, 600_000);
+        assert!(
+            detached.contains("This chat is now managed from its own pane."),
+            "{detached}"
+        );
+        assert!(
+            detached.contains("Its session hasn't closed yet"),
+            "{detached}"
+        );
+        assert!(
+            !detached.contains("Its automation is paused because this run was cut off."),
+            "{detached}"
+        );
+
+        let mut closed_detached = test_detail(base.clone(), None);
+        closed_detached.chat_detached = true;
+        let closed_shown = detail_human(&closed_detached, 600_000);
+        assert!(
+            !closed_shown.contains("This chat is now managed from its own pane."),
+            "{closed_shown}"
+        );
+
+        let mut active_detached = test_detail(
+            Firing {
+                state: FiringState::Running,
+                finished_ms: None,
+                ..base.clone()
+            },
+            None,
+        );
+        active_detached.chat_detached = true;
+        let active_shown = detail_human(&active_detached, 600_000);
+        assert!(
+            active_shown.contains("This chat is now managed from its own pane."),
+            "{active_shown}"
+        );
+
+        // An agent that never started a chat or console has no transcript to read.
+        let mut unstarted_agent = test_detail(
+            Firing {
+                state: FiringState::Failed,
+                ..base.clone()
+            },
+            None,
+        );
+        unstarted_agent.agent = Some(cagents::agent_execution::Agent {
+            name: None,
+            id: agent_id.into(),
+            origin: cagents::agent_execution::Origin::Automation {
+                id: base.automation,
+            },
+            spec: unstarted_agent.definition.agent.clone(),
+            placement: cagents::agent_execution::Placement::Channel(ChannelId::new()),
+            session: None,
+            console: None,
+            created_ms: 290_000,
+            closed: true,
+        });
+        let unstarted = detail_human(&unstarted_agent, 600_000);
+        assert!(
+            unstarted.ends_with(&format!(
+                "\nhint: `cagents agent status {agent_id}` shows its latest status"
+            )),
+            "{unstarted}"
+        );
+        assert!(!unstarted.contains("transcript"), "{unstarted}");
+
+        let mut omp_detail = test_detail(
+            Firing {
+                state: FiringState::Failed,
+                ..base
+            },
+            None,
+        );
+        omp_detail.definition.agent.provider = cagents::agent::Provider::Omp;
+        let omp = detail_human(&omp_detail, 600_000);
+        assert!(
+            omp.ends_with(&format!(
+                "\nhint: `cagents agent status {agent_id}` shows its latest status"
+            )),
+            "{omp}"
+        );
+        assert!(!omp.contains("transcript"), "{omp}");
+
+        for (milliseconds, said) in [
+            (400, "less than a second"),
+            (41_900, "41 s"),
+            (14 * 60_000 + 59_000, "14 min"),
+            (3_600_000, "1 h"),
+            (2 * 3_600_000 + 5 * 60_000, "2 h 5 min"),
+        ] {
+            assert_eq!(took(milliseconds), said);
+        }
+    }
+
+    #[test]
+    fn single_line_automation_fields_strip_control_characters_and_escapes() {
+        use cagents::automations::{
+            DirectoryIdentity, Firing, FiringState, Occurrence, Schedule, SchedulePattern, Trigger,
+            When,
+        };
+        let mut definition = test_definition();
+        definition.name = "Bad\n\t\x1b[31mname".into();
+        definition.when = When::Schedule(Schedule {
+            pattern: SchedulePattern::Cron {
+                expression: "0\t9 * * *\n1".into(),
+            },
+            timezone: "UTC\x1b[0m".into(),
+        });
+        definition.agent.model = Some("claude\n-opus\x1b[1m".into());
+        definition.agent.reasoning_effort = Some("high\r\t".into());
+        definition.agent.target.directory = "/repo/\nline\t\x1b[32mdir".into();
+        let mut automation = Automation {
+            id: Uuid::from_u128(1),
+            revision: 3,
+            execution_revision: 2,
+            definition: definition.clone(),
+            target_identity: DirectoryIdentity {
+                device: 1,
+                inode: 1,
+            },
+            enabled: true,
+            created_ms: 1,
+            updated_ms: 9,
+            next: Some(Occurrence {
+                due_ms: 120_000 + 3_600_000,
+                local: "2026-09-29\n09:30\x1b[0m".into(),
+            }),
+            active_firing: None,
+            reuse_agent: None,
+            channel: None,
+            blocked: None,
+            also_active: Vec::new(),
+            paused_because: None,
+            requested_by: None,
+        };
+        let shown = automation_human(&automation, false, false, 120_000);
+        assert!(!shown.contains('\x1b') && !shown.contains('\r'), "{shown}");
+        let shown_lines: Vec<&str> = shown.lines().collect();
+        assert_eq!(shown_lines.len(), 6, "{shown}");
+        assert_eq!(shown_lines[0].split('\t').count(), 4, "{shown}");
+        assert_eq!(shown_lines[1], "Bad   [31mname");
+        assert_eq!(shown_lines[2], "Starts: Cron 0 9 * * * 1 (UTC [0m)");
+        assert_eq!(shown_lines[3], "Agent: claude · claude -opus [1m · high  ");
+        assert_eq!(shown_lines[4], "Directory: /repo/ line  [32mdir");
+        assert_eq!(shown_lines[5], "Next run: 2026-09-29 09:30 [0m (in 1 hr)");
+
+        automation.enabled = false;
+        automation.paused_because = Some(StartProblem::FolderDifferent.why_paused().into());
+        let paused = automation_human(&automation, false, false, 120_000);
+        assert!(
+            !paused.contains('\x1b') && !paused.contains('\r'),
+            "{paused}"
+        );
+        assert!(
+            paused.contains("confirms the folder now at /repo/ line  [32mdir"),
+            "{paused}"
+        );
+
+        let firing = Firing {
+            id: Uuid::from_u128(1),
+            automation: Uuid::from_u128(2),
+            name: "Nightly\t\n\x1b[31mreview".into(),
+            revision: 1,
+            trigger: Trigger::StewardQueue {
+                attempt: Uuid::from_u128(5),
+                work: "feat/\nbranch\x1b[1m".into(),
+                pull_request: None,
+                mode: cagents::candidates::steward::Mode::Soft,
+            },
+            state: FiringState::Succeeded,
+            release_pending: false,
+            cancel_requested: false,
+            created_ms: 60_000,
+            started_ms: Some(60_000),
+            finished_ms: Some(120_000),
+            agent: None,
+            run: None,
+            skip: None,
+            diagnostic: None,
+            skipped_occurrences: None,
+            account: None,
+            said: None,
+            stopped_by: None,
+        };
+        let mut detail = test_detail(firing, None);
+        detail.definition = definition;
+        let run_shown = detail_human(&detail, 120_000);
+        assert!(
+            !run_shown.contains('\x1b') && !run_shown.contains('\r'),
+            "{run_shown}"
+        );
+        let run_lines: Vec<&str> = run_shown.lines().collect();
+        assert_eq!(run_lines.len(), 2, "{run_shown}");
+        assert_eq!(run_lines[0].split('\t').count(), 3, "{run_shown}");
+        assert!(
+            run_lines[0].ends_with("\tNightly   [31mreview"),
+            "{run_shown}"
+        );
+        assert!(
+            run_lines[1].contains("Steward: feat/ branch [1m")
+                && run_lines[1].contains("/repo/ line  [32mdir"),
+            "{run_shown}"
+        );
+
+        let merge_firing = Firing {
+            trigger: Trigger::PullRequestMerged {
+                request: Uuid::from_u128(6),
+                repository: "org/\nrepo\x1b[0m".into(),
+                number: 42,
+            },
+            ..detail.firing
+        };
+        assert_eq!(
+            trigger_human(&merge_firing, 120_000),
+            "org/ repo [0m#42 merged"
         );
     }
 
