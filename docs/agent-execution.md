@@ -216,6 +216,8 @@ report the current activity alongside the saved run. Their JSON includes a
 
 `wait` returns once every handle has settled or is waiting for input, or with `--any` once one has. An agent handle waits for its standing run and checks the live turn. An explicit run ID waits for that run's recorded outcome. `--wait` on spawn or send does the same for the run just accepted. Both are bounded by `--timeout` seconds (60 by default) and report the last known state when it passes; a waiting run is polled until then, so one answered meanwhile is not reported stale.
 
+Waiting commands outlast the background service. When an update, a crash or `cagents daemon restart` replaces it, `agent wait`, `agent spawn --wait`, `agent send --wait`, `ask`, `reply --wait`, `inbox --wait`, `command run --wait`, `automation propose --wait`, `automation proposal --wait`, `terminal wait` and `transcript --follow` go on with the one that takes over, still bounded by their timeout. They never start it on this computer, and give up once none has answered for five minutes, or at once when the new one no longer speaks their protocol. `send`, `ask` and `reply` also look for the service that takes over, for 90 seconds, and leave their message once even if the first had already kept it. Where that can't be told, as with an older service, the error says the message may or may not have been sent. `agent spawn`, `agent send` and `command run`, `create` and `edit` in a session look for it as long, and their key does the work once.
+
 Waiting commands use exit code **0** for success, **3** for timeout, **4** for failed, cancelled or interrupted work, and **5** for input, approval or an arrived message requiring attention. General errors remain **1** and usage errors **2**. This applies to `agent wait`, `agent spawn --wait`, `agent send --wait`, and `automation propose --wait` / `automation proposal --wait` (pending at the deadline is 3; declined is 4). `terminal wait` timeout also returns 3. An uncompleted wait never returns success. With `--any`, the first ready run in polling order determines the outcome. With all handles, failure outranks input/approval, which outranks timeout, which outranks success. Results retain each run's individual outcome.
 
 `requests` lists what an agent is waiting on: each request's ID, its actions, and its fields with their choices. `answer` sends one of the listed actions, with `--field FIELD=VALUE` repeated for several fields or values. A choice is given as `requests` lists it, usually by its label, which the daemon turns into the value the agent named it by; the daemon rejects a request, action, or field the agent did not ask for. Field values are command arguments, visible to other local processes, so do not pass secrets this way. `interrupt` stops the active run and withdraws, unsent, the prompts its owner left waiting behind it, naming them; messages other sessions sent stay, and the earliest runs next. With `--json` these are `data.withdrawn` and `data.next`, run IDs that a daemon older than the command leaves out. An owner's `answer` and `interrupt` work only while the agent's latest run is active, except that it may still decline a request that run left waiting. They don't count as a person taking the agent over, so it stays under its owner's control. An agent may refuse its child's tool request or consent request (Claude's `deny`, Codex's `decline`, `cancel` or `deny`), but approves one only when nothing asks the agent itself, as in `bypassPermissions`; otherwise a person answers it in the child's pane or console in cagents. No agent gives an answer that is kept for later chats, such as **Always allow**. A person's answer to such a request, including an Oh My Pi child's question, doesn't take the child over, so the agent keeps its controls. Questions are answered as before, except that such an agent may only cancel an Oh My Pi child's, since Oh My Pi asks its tool approvals as questions. Once a person has taken the agent over in cagents or its console, an agent that owns it is refused both: its turns and the questions they raise are that person's. Secret field values the provider prefilled are never returned.
@@ -266,28 +268,28 @@ reports that descriptor. Inspect or close it before deciding how to proceed.
 
 ### Concurrent runs
 
-A run holds an agent slot while it is accepted, running or waiting. An interrupted run keeps its slot until its owner acknowledges it with a new prompt or closes the agent. Runs queued behind their agent's current run hold none until it finishes. All callers together may hold one slot for each GiB of the computer's memory, at least 32 and at most 128, and each caller a quarter of that, at least 8. A computer with 64 GB allows about 62 in all and 15 for each caller. The limits keep agents from using up the computer's memory, and one caller that starts agents without end from taking every slot. A caller is a session lineage or one automation. What a person starts from their own shells counts only toward the total, so they can hand over ten things at once. These are the daemon's own limits, separate from a provider's limit on its subagents. An automation started by permission prompts, such as the Permission reviewer, starts past the total: the agents holding those slots may be stopped on the prompts it answers. It still runs once at a time.
+A run holds an agent slot while it is accepted, running or waiting. An interrupted run keeps its slot until its owner acknowledges it with a new prompt or closes the agent. Runs queued behind their agent's current run hold none until it finishes. A computer has one slot for each GiB of its memory, at least 32 and at most 128, which everyone shares: a computer with 64 GB allows about 62 runs at once. The limit stops agents that start agents without end from using up the computer's memory. It is the daemon's own, separate from a provider's limit on its subagents. An automation started by permission prompts, such as the Permission reviewer, starts past it: the agents holding the slots may be stopped on the prompts it answers. It still runs once at a time.
 
-A follow-up for an agent that is idle when either limit is reached is accepted and waits, unsent and without a slot. It starts once one is free, and `cagents agent status` says that is what it waits for. It has no claim on the next free slot: a new agent started first takes it. The daemon looks when a run ends and about every 15 seconds, so a raised limit starts it too. `cagents agent interrupt` withdraws it. With `--interrupt`, nothing is stopped for a prompt that has no slot. `agent send --wait --json` prints nothing until the run ends or the wait times out; meanwhile the run's `result.diagnostic` in `agent status --json` says that it waits for a slot. A prompt typed in the agent's own console is refused at the limit, unless prompts already wait there.
+A new agent, or a follow-up for an idle one, submitted while every slot is taken is accepted and waits, unsent and without a slot. It starts once one is free, and `cagents agent status` says that is what it waits for. A free slot goes first to what a person started from their own shells or the app, then to the session with the least unfinished work, and then to what has waited longest, so an agent that starts others without end can't keep a person or another agent waiting behind its own. The daemon looks when a run ends and about every 15 seconds, so a raised limit starts what waits too. What is submitted just as a slot frees may take it first. `cagents agent interrupt` withdraws a run that waits, and an update leaves it for the daemon that serves next. A new agent whose channel is deleted while it waits fails instead of starting. With `--interrupt`, nothing is stopped for a prompt that has no slot. `agent spawn --wait --json` and `agent send --wait --json` print nothing until the run ends or the wait times out; meanwhile the run's `result.diagnostic` in `agent status --json` says that it waits for a slot.
 
-A new agent past either limit is refused before anything is accepted, so the same command succeeds once a slot frees. The CLI reports it as `limit_reached`, retryable, listing the caller's own runs that hold slots; other callers' runs are only counted:
+A few things are refused instead, before anything is accepted, so the same request succeeds once a slot frees: a new Antigravity agent that has to inherit its parent's sandbox, which is known only as it starts; an ACP conversation reopened after signing in to send its first prompt; and a prompt typed in the console of an automation's agent. The CLI reports such a refusal as `limit_reached`, retryable, listing the caller's own runs that hold slots; other callers' runs are only counted:
 
 ```text
-cagents: Agent limit reached: you have 8 agent runs active or unconfirmed, and may have 8 at once. Nothing was started.
+cagents: Agent limit reached: 32 agent runs are active or unconfirmed, and 32 may be at once. Nothing was started.
 Yours:
   1a2b3c4d  reviewer  running
   5e6f7a8b  interrupted
-  ...
-Retry once one finishes (`cagents agent wait AGENT`), or close one you no longer need (`cagents agent close AGENT`). Use `cagents agent close --interrupted` to close your interrupted agents, or inspect a conversation and transfer its slot to a new run with `cagents agent send AGENT --acknowledge-interrupted RUN PROMPT`.
+  and 30 held by other callers
+Retry once one finishes (`cagents agent wait AGENT`), or close one you no longer need (`cagents agent close AGENT`). Use `cagents agent close --interrupted` to close your interrupted agents, or inspect a chat and transfer its slot to a new run with `cagents agent send AGENT --acknowledge-interrupted RUN PROMPT`.
 ```
 
-With `--json`, `error.details` has `scope` (`caller` or `global`), `running`, `limit`, `retryable: true`, `yours` (how many of the runs are the caller's) and `holders`: up to 64 of the caller's own runs, each with its `agent`, `run` and `state`. The daemon sends the refusal as `QueueFull` with `retryable: true`, and its message carries the same fields, so an older client still sees a refusal it can retry.
+With `--json`, `error.details` has `running`, `limit`, `retryable: true`, `yours` (how many of the runs are the caller's) and `holders`: up to 64 of the caller's own runs, each with its `agent`, `run` and `state`. The daemon sends the refusal as `QueueFull` with `retryable: true`, and its message carries the same fields, so an older client still sees a refusal it can retry.
 
 `cagents agent close --interrupted` closes every open agent of yours whose interruption still needs acknowledgment, freeing its slot.
 
-An automation's run refused for either limit waits instead of failing. Its firing stays queued without a run and gives the counts in its details. It remains the automation's active firing, so later occurrences are skipped as overlapping and only the automation's name can be edited while it waits. The scheduler starts the run when another run's end frees a slot. It also asks after 2 seconds, doubling the delay up to a minute, which covers a slot freed another way, such as a raised limit. `cagents automation cancel` ends the wait. Pausing or resuming the automation, or closing its project, skips the firing.
+An automation's run waits in its own way. Its firing stays queued without a run and gives the counts in its details. It remains the automation's active firing, so later occurrences are skipped as overlapping and only the automation's name can be edited while it waits. The scheduler starts the run when another run's end frees a slot. It also asks after 2 seconds, doubling the delay up to a minute, which covers a slot freed another way, such as a raised limit. `cagents automation cancel` ends the wait. Pausing or resuming the automation, or closing its project, skips the firing.
 
-`cagents agent limits` shows the limits. Nobody needs to set them, but a person can override them with `cagents agent limits --per-caller 16 --total 64`; each is 1 to 256, and the per-caller limit cannot exceed the total. A limit that isn't named keeps following the computer, and the per-caller limit then follows the total. The command refuses a change from a session's agents; that guards against an agent raising its own limit by accident, not against one that writes the file. The limits are kept in `agent-concurrency.toml` in the configuration directory, and the daemon reads the file again at its next submission after it changes. Deleting the file returns to the limits chosen for the computer. The daemon applies them at a submission at least 2 seconds after the first one that found the file gone, since an editor that replaces the file leaves it missing for a moment. If the file is invalid, unreadable or empty, as while an editor rewrites it, the last valid limits stay in effect, or 8 for each caller and 32 in all if the daemon started with the file like that, and it logs a warning; giving both options replaces it. As with the other configuration files, the daemon does not follow a symbolic link in its path.
+Nobody needs to set the limit. To have another, write `total = 64`, from 1 to 256, in `agent-concurrency.toml` in the configuration directory. The daemon reads the file again at its next submission after it changes. Deleting the file returns to the limit chosen for the computer. The daemon applies that at a submission at least 2 seconds after the first one that found the file gone, since an editor that replaces the file leaves it missing for a moment. If the file is invalid, unreadable or empty, as while an editor rewrites it, the last valid limit stays in effect, or 32 if the daemon started with the file like that, and it logs a warning. As with the other configuration files, the daemon does not follow a symbolic link in its path. Earlier versions also limited each caller; a `per_caller` left in the file is ignored.
 
 ## Reading context and account budgets
 
@@ -699,7 +701,7 @@ With `--json`, `artifact.show` returns the copy as `data.artifact`, with its
 
 `cagents ls --channel` lists the sessions in the caller's channel, or in `--channel CHANNEL`. It includes native chats whose provider has exited, for example after a usage limit, until their card is closed, and lists the most recently active first, with when each conversation was last saved. With `--json` it returns `data.channel` and `data.sessions`, rows as `cagents ls` reports them without the channel, each with `failure` and `active_at` where known; an exited member's `state` is `exited`. `--all` also lists the channel's sessions of automations that answer permission prompts. `whoami` marks the peers that share the caller's channel.
 
-A session its provider refused at an account usage limit is listed as `limited` rather than idle, with the limit as `limit`: its `summary`, the provider's own `reset` wording and, when the account's usage readings date it, `resets_at` (Unix seconds). The daemon judges the limit from the provider's last error. A reading taken after the refusal dates it by the latest reset among the account's used-up windows. The limit lifts when that reset passes, when a reading taken after the refusal shows allowance again, or when the conversation's own next turn is accepted; background subagents still working do not lift it. Without a dating reading, the limit lasts until the conversation continues. Each live session also names its `account`: the provider account it runs on, listed once with its usage status, the allowance left in each window with its reset, and whether that reading is stale. `ls`, `whoami` and `agent status` print both, plain and in JSON. `agent status` also says when the agent's provider is starting, was told to stop, can't be reached, or failed and hasn't been tried again, and gives what the daemon knows of it as `standing` with `--json`. In the counts of `ls --tree` and `ls --rollup`, agents that crashed or were cut off count as failed. Because agents call them in loops, `agent status`, `agent wait`, `agent spawn --wait` and `agent send --wait` name the account in plain text only alongside a limit, or while its allowance is past the warning mark, used up or signed out, or the provider refuses its ordinary use (once one of the reading's windows has reset, only while another is still past the mark), and name each account once however many runs they print. The app marks a limited conversation's tab and project with an alarm badge.
+A session its provider refused at an account usage limit is listed as `limited` rather than idle, with the limit as `limit`: its `summary`, the provider's own `reset` wording and, when the account's usage readings date it, `resets_at` (Unix seconds). The daemon judges the limit from the provider's last error. A reading taken after the refusal dates it by the latest reset among the account's used-up windows. The limit lifts when that reset passes, when a reading taken after the refusal shows allowance again, or when the conversation's own next turn is accepted; background subagents still working do not lift it. Without a dating reading, the limit lasts until the conversation continues. Each live session also names its `account`: the provider account it runs on, listed once with its usage status, the allowance left in each window with its reset, and whether that reading is stale. `ls`, `whoami` and `agent status` print both, plain and in JSON. `agent status` also says when the agent's provider is starting, was told to stop, can't be reached, or failed and hasn't been tried again, and what it left running or waits for, such as `A background command is still running: npm run dev`. With `--json` it gives what the daemon knows of the agent as `standing`, and what was left running as `background`. `agent wait`, `agent spawn --wait` and `agent send --wait` say the same, and `agent wait --json` puts `background` on each of its `results`. In the counts of `ls --tree` and `ls --rollup`, agents that crashed or were cut off count as failed. Because agents call them in loops, `agent status`, `agent wait`, `agent spawn --wait` and `agent send --wait` name the account in plain text only alongside a limit, or while its allowance is past the warning mark, used up or signed out, or the provider refuses its ordinary use (once one of the reading's windows has reset, only while another is still past the mark), and name each account once however many runs they print. The app marks a limited conversation's tab and project with an alarm badge.
 
 `cagents transcript SESSION` (alias `history`) reads a page of another session's conversation from the provider's saved history. It supports Claude project transcripts, Codex rollouts (including archived threads), Antigravity transcript logs, and Muse session logs. It names sessions as `cagents send` does. The daemon locates the file from that session's provider, conversation, working directory and account home. Callers name a session. The provider may be running or stopped. Reading grants the same access as listing a session.
 
@@ -908,6 +910,174 @@ paths from the start, so each keeps its last directories (`…/repositories/note
 Session directory tables abbreviate session and agent IDs and name a shared
 project once; see [Finding other sessions](#finding-other-sessions). Session
 and whoami JSON retain their original directory metadata.
+
+## Work board, issues, automations and Linear
+
+What these commands report as JSON, and the rules a script that calls them needs.
+
+### The Work board
+
+`cagents work` is short for `cagents work ls`. With `--json` it lists the same cards the text does, so `--limit 0` reports every one. It returns the scope it
+covered as `data.scope`, each project once in `data.projects` (its name,
+primary checkout, the default branch cards compare against, and whether its
+forge could be read), the cards in `data.cards`, and how many cards of each
+column it left out as `data.omitted`. A card is a compact row: `card` is the
+name `rm`, `pin` and `unpin` take, and a fact the card lacks, such as a pull
+request, no commits ahead or no changed paths, is left out rather than given
+as null or zero. Its pull request has its number, title, check outcome and
+review, `state` unless it is open, `unpushed` when it does not contain the
+local head, and, while it is open, `unpulled` when it has commits the local
+head lacks (neither is given until Git has answered); `head` is the commit's first 12 hexadecimal digits.
+Its `holder` is the [session that holds it](user-guide.md#who-holds-a-card): `id`, `provider`,
+`title` and `state`, `limit` and `cache` as `cagents ls --json` reports them,
+`last_action` (`created`, `pushed` or `edited`) with `last_at` and `first_at`,
+`by_subagent` where only its subagents did the work, and `moved_on`. Its
+`state` is `working`, `stopping` on a turn it was told to stop, `starting` until
+its provider has come up, `waiting` for the user, `background` while something it
+started still runs, `left_running` when it finished and something it started goes on,
+`scheduled` when it goes on by itself later, `idle`, `failed`, `crashed` or `cut_off`
+when its last run went wrong and it was not tried again since,
+`limited`, `exited` when its agent has ended, `closed` when you closed it, its tab
+or its channel, or `unknown`. Its `sent_back` says what became of its pull request's
+[problems](user-guide.md#problems-go-back-to-the-agent): a `label` in words, and `needs_you`
+when nothing more happens without you.
+`--fields` names the fields of each card to keep and prints only the cards,
+each with every field named, even one the row would leave out, and
+`data.omitted`; with `holder` among them, also `data.reading_holders` and
+`data.holders_unavailable` where some holders can't be known yet. It implies `--json`; an unknown field is refused with the list
+of valid ones.
+
+With `cagents work show PR_OR_CARD --json`, `data` has the `project`, `branch`,
+`worktree`, `column` and
+`pull_request` (with its `url` and `state`, unless GitHub didn't give them), the
+`holder` and the `others`, each a session as a card's `holder` reports it, and
+the agents only `in_worktree`, with `relation` `me` on the caller's own.
+`last_action` can also be `checked_out`, `updated` or `reviewed` there.
+`reading_holders` marks an answer from a daemon that is still reading what earlier
+sessions did, and `forge_error` says why GitHub could not be asked. When GitHub
+never said which pull request it is, sessions that worked on it can be missing,
+which `holders_incomplete` marks.
+
+The default branch that cards compare against is what `upstream/HEAD` (a fork's
+parent) or else `origin/HEAD` points at, falling back to `origin/main`,
+`origin/master` or a local `main` or `master`. A card's last activity is the
+newest of its own head commit (a branch still at its base has none of its own),
+its newest changed file and the last time an agent worked in it.
+
+### Finished issues
+
+With `cagents gh issue-status N... -R OWNER/REPO --json`, `data.items` has
+each number's `state` (`finished`, `open`, `closed`, `not_found` or `unknown`),
+`finished_by`, `open_pull_requests`, `linked_merged_pull_requests` and
+`age_seconds`. Each pull request in them has its `base` branch, and
+`base_is_default` says whether that is the default one; it is false too when
+GitHub doesn't say which branch is the default. A `last_read` beside an
+`unknown` state is out of date; ask again after `data.retry_at`. If
+`open_pull_requests_complete` is false, more pull requests are linked to the
+issue than were read. The exit status is 0 when every number was answered,
+finished or not, 4 when any is unknown, and 1 when nothing could be read, as for
+a wrong repository name's form.
+
+### Automations
+
+`cagents automation list`, `history` and `audit` read 20 rows, or 50 with
+`--json`, unless given `--limit`, and a page with more after it
+ends with the command that lists the next one: History's `next` is the paired
+`--before-ms` and `--before-id` cursor, and a full `list` page continues with
+`--after` its last ID. `--json` returns the same typed results for scripts. A definition file has
+this shape (the repository must already be open):
+
+```json
+{
+  "name": "Daily review",
+  "prompt": "Review the changes and summarize risks.",
+  "agent": {
+    "provider": "Claude",
+    "account": null,
+    "target": {
+      "repository": "/absolute/project",
+      "directory": "/absolute/project",
+      "channel": null
+    },
+    "surface": "Chat",
+    "model": null,
+    "permission_mode": null,
+    "reasoning_effort": null
+  },
+  "schedule": {
+    "pattern": { "daily": { "hour": 9, "minute": 0 } },
+    "timezone": "America/Vancouver"
+  },
+  "session_mode": "fresh",
+  "precheck": null
+}
+```
+
+With `"session_mode": "reuse"`, `"reuse_minutes": 30` starts a new
+chat once the last run finished 30 minutes ago, from 1 minute to 30
+days; leave it out to keep the chat for as long as it stays open.
+
+To answer permission prompts instead of running on a schedule, replace `schedule` with
+`"permission_prompt": { "scope": "everywhere" }`, or `"project"` for the
+definition's own project only.
+`"steward_queue": { "scope": "project", "at_once": 1 }` starts it on the steward
+queue in the same way.
+
+`reasoning_effort` is optional: omit it, or use `null`, for the provider's
+default, or name a level the model offers, such as `"low"`. The app's
+**Reasoning effort** picker lists the levels of the chosen model.
+
+An omitted or `null` `account` is **Auto**: each run's account is chosen as it
+starts. `cagents automation run` says which account a run went to and why. Name
+an account to keep every run on it. `cagents automation show` then lists
+`"account_chosen": true`. An automation saved before Auto was offered lacks it.
+Editing one leaves it so while the definition names the same account; add
+`"account_chosen": true` to keep every run there.
+
+A proposal's defaults are resolved when the request is prepared, and approval
+verifies the account, where one is named, the directory and the channel again.
+Reusing a request ID returns the same definition and receipt; use a new ID for
+changed settings. After a wait ends, `cagents automation proposal UUID --wait`
+resumes reading that chat's request.
+
+`cagents automation audit` returns one receipt for each committed change:
+
+Each receipt identifies its exact revision, time, cause and actor class; these
+classes describe an admitted user management request or a system operation,
+not a person's identity. Run outcomes remain in **Run history**. Audit reads do
+not launch providers or change a schedule. The last 256 receipts per
+automation are retained, including after removal; pages contain at most 100.
+Use the audit page's `next` value as `--before SEQUENCE` for an older page.
+Earlier unrecorded or expired events remain explicitly unavailable: their actor
+and cause cannot be recovered from the current enabled state. Prompt bodies,
+launch environment and provider diagnostics are excluded from these receipts.
+Hosted chats can read only receipts committed in their own project.
+Moving a definition does not move its earlier audit receipts into the new
+project; management inspection retains the complete retained chain. Run history
+follows the same rule: a hosted chat sees only the runs that ran in its
+project.
+
+### Linear
+
+Issue reads accept an identifier, UUID, or official `https://linear.app` issue
+URL. Lists return `nodes` and `pageInfo`; check `hasNextPage` and pass its
+`endCursor` as `--cursor` to continue; the text output ends with the whole
+command that does. Pages hold 20 rows, or 50 with `--json`, unless given
+`--limit`, which goes up to 100. `issue --full` includes the first 100
+comments, attachments, children, and relations, each with pagination
+information. Use `comments`, `attachments`,
+`children`, or `relations` with `--id ENG-123` and `--cursor` to read more.
+Descriptions and comment bodies retain Markdown, including media URLs. Linear
+file-storage URLs in responses are signed for five minutes; fetch them promptly.
+
+JSON uses the regular CLI envelope: `{ "ok": true, "command": "linear.issue",
+"data": ... }`; errors go to stderr and return a nonzero exit code. Mutations
+are attempted once. A `linear_write_unconfirmed` error means the remote write
+may have succeeded: inspect its `details.writeContext` and read back the issue,
+comments, or attachments before retrying. Create/comment/relation commands
+accept `--request-id <uuid>` for reconciliation; this identifies the created
+object, rather than promising automatic retries. GraphQL partial responses are
+errors, and rate limits are reported without automatic retries.
 
 ## Terminal inventory output
 

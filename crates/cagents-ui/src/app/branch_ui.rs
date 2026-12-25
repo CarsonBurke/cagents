@@ -49,6 +49,10 @@ fn comparison_state(
         return Some(match shown {
             DiffBasis::HeadToIndex => ("Staged", "This change is staged now"),
             DiffBasis::IndexToWorktree => ("Unstaged", "This change isn’t staged any more"),
+            _ if runtime.followed_commit_is_gone() => (
+                "Not on this branch",
+                "The commit this change was in isn’t on the branch that’s checked out",
+            ),
             _ => ("Committed", "This change is committed now"),
         });
     }
@@ -555,7 +559,7 @@ impl Cagents {
         if let Some(CardRuntime::Repository(runtime)) =
             card.and_then(|card| self.cards.get_mut(&card))
         {
-            runtime.review_origin = Some((origin, area));
+            runtime.review_origins.insert(origin, area);
         }
         (task, card)
     }
@@ -599,10 +603,10 @@ impl Cagents {
                         .is_some_and(|group| group.rows().iter().any(|row| row.entry.path == path))
                 };
                 let origin = runtime
-                    .review_origin
-                    .as_ref()
-                    .filter(|(origin, area)| origin == selected && *area != ChangeArea::Staged)
-                    .map(|(_, area)| *area);
+                    .review_origins
+                    .get(selected)
+                    .copied()
+                    .filter(|area| *area != ChangeArea::Staged);
                 let area = origin
                     .filter(|area| holds(*area))
                     .or_else(|| {
@@ -786,6 +790,17 @@ impl Cagents {
         Some((key, scope, file))
     }
 
+    /// Whether the next change, or with `forward` false the one before, is in
+    /// another file than the one `card` shows.
+    pub(super) fn goes_past_changes(&self, card: CardId, forward: bool) -> bool {
+        match self.cards.get(&card) {
+            Some(CardRuntime::PullRequests(pane)) => {
+                pane.review.goes_past_changes(&pane.runtime, forward)
+            }
+            _ => self.file_past_changes(card, forward).is_some(),
+        }
+    }
+
     /// Goes on from the last change of `card`'s file to the first of the next
     /// file, or back from its first to the last of the one before. `None`
     /// while the file has another change to go to, and at the list's ends.
@@ -794,6 +809,17 @@ impl Cagents {
         card: CardId,
         forward: bool,
     ) -> Option<Task<Message>> {
+        if matches!(self.cards.get(&card), Some(CardRuntime::PullRequests(_))) {
+            // The review knows its files, and what is being written on them.
+            let action = if forward {
+                pull_request_review::Action::NextChange
+            } else {
+                pull_request_review::Action::PreviousChange
+            };
+            return self
+                .goes_past_changes(card, forward)
+                .then(|| self.apply_pull_request_review(card, action));
+        }
         let (key, scope, file) = self.file_past_changes(card, forward)?;
         self.review_advanced = None;
         let path = file.path.clone();
@@ -1513,6 +1539,7 @@ mod tests {
             remote_heads: Vec::new(),
             operation: None,
             upstream_replaced: 0,
+            upstream_others: None,
             created_base: None,
         }
     }

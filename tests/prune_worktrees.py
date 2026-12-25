@@ -2,16 +2,21 @@
 """Contract tests for scripts/prune-worktrees."""
 from __future__ import annotations
 
+import io
 import json
 import os
+import pty
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "scripts" / "prune-worktrees"
@@ -42,7 +47,7 @@ def run_prune(cwd: Path, *args: str) -> subprocess.CompletedProcess[str]:
 
 class PruneWorktreesTest(unittest.TestCase):
     def setUp(self) -> None:
-        self._tmp = tempfile.TemporaryDirectory()
+        self._tmp = tempfile.TemporaryDirectory(prefix="cagents-prune-worktrees-test-", dir="/var/tmp")
         self.tmp = Path(self._tmp.name)
         self.origin = self.tmp / "origin.git"
         self.repo = self.tmp / "repo"
@@ -549,9 +554,128 @@ class PruneWorktreesTest(unittest.TestCase):
         )
         self.assertEqual([item.path for item in worktrees if item.action == "remove"], [str(path)])
         (path / ".env").write_text("TOKEN=1\n")
-        with self.assertRaisesRegex(RuntimeError, r"changed after planning: ignored files \(\.env\)"):
-            mod.apply_prune(self.repo, worktrees, branches, prunable_admin, base_ref="origin/main")
+        refused = mod.apply_prune(self.repo, worktrees, branches, prunable_admin, base_ref="origin/main")
+        reason = "changed after planning: ignored files (.env)"
+        self.assertEqual(refused, [f"kept worktree {path}: {reason}"])
+        self.assertIn((str(path), "keep", reason), [(item.path, item.action, item.reason) for item in worktrees])
         self.assertTrue((path / ".env").exists())
+
+    def test_apply_goes_on_after_a_refusal_and_reports_what_it_removed(self) -> None:
+        mod = self.script()
+        plan = mod.plan_prune
+        for output in ("--json", "--verbose"):
+            with self.subTest(output):
+                first, busy, last = (self.merged_worktree(f"{name}{output}") for name in ("a", "b", "c"))
+
+                def plan_then_change(**arguments):
+                    planned = plan(**arguments)
+                    (busy / "notes.txt").write_text("someone started here\n")
+                    return planned
+
+                out, err = (io.TextIOWrapper(io.BytesIO(), encoding="utf-8") for _ in range(2))
+                with patch.object(mod, "plan_prune", plan_then_change), redirect_stdout(out), redirect_stderr(err):
+                    status = mod.main(["--repository", str(self.repo), "--apply", output, "--min-age-seconds", "0"])
+                for stream in (out, err):
+                    stream.seek(0)
+                said, refusal = out.read(), err.read()
+                self.assertEqual(status, 1)
+                reason = "worktree became dirty before removal"
+                self.assertEqual(refusal, f"prune-worktrees: kept worktree {busy}: {reason}\n")
+                self.assertFalse(first.exists())
+                self.assertFalse(last.exists())
+                self.assertTrue((busy / "notes.txt").exists())
+                branch = git(busy, "branch", "--show-current").stdout.strip()
+                if output == "--json":
+                    result = json.loads(said)
+                    actions = {item["path"]: (item["action"], item["reason"]) for item in result["worktrees"]}
+                    self.assertEqual(actions[str(busy)], ("keep", reason))
+                    self.assertEqual({actions[str(path)][0] for path in (first, last)}, {"remove"})
+                    self.assertIn((branch, "keep", "checked out"),
+                                  [(item["branch"], item["action"], item["reason"]) for item in result["branches"]])
+                else:
+                    self.assertIn(f"Removed worktree: {first} ", said)
+                    self.assertNotIn(f"Removed worktree: {busy}", said)
+                    self.assertIn(f"Keep branch: {branch} [checked out]", said)
+                (busy / "notes.txt").unlink()
+                git(self.repo, "worktree", "remove", str(busy))
+
+    @unittest.skipIf(os.geteuid() == 0, "root removes files from a read-only directory")
+    def test_a_worktree_git_removed_only_in_part_is_not_called_kept(self) -> None:
+        self.ignore("target/")
+        path = self.merged_worktree("stuck")
+        built = path / "target" / "debug"
+        built.mkdir(parents=True)
+        (built / "app").write_text("binary\n")
+        built.chmod(0o555)
+
+        result = run_prune(self.repo, "--apply", "--json", "--min-age-seconds", "0")
+
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertTrue((built / "app").exists())
+        self.assertNotIn(str(path), git(self.repo, "worktree", "list").stdout)
+        self.assertIn(f"partly removed worktree {path}, which Git no longer lists", result.stderr)
+        actions = {item["path"]: item["action"] for item in json.loads(result.stdout)["worktrees"]}
+        self.assertEqual(actions[str(path)], "partly removed")
+
+    def test_an_interrupted_apply_reports_what_it_removed(self) -> None:
+        first, last = self.merged_worktree("a"), self.merged_worktree("b")
+        # Interrupts the script's process group, as Ctrl-C does, while Git removes the first.
+        shim = self.tmp / "bin" / "git"
+        shim.parent.mkdir()
+        shim.write_text(f'''#!/bin/sh
+case "$*" in *"worktree remove"*) kill -INT -- "-$PPID" ;; esac
+exec {shutil.which("git")} "$@"
+''')
+        shim.chmod(0o755)
+        result = subprocess.run(
+            [str(SCRIPT), "--apply", "--verbose", "--min-age-seconds", "0"],
+            cwd=self.repo,
+            env={**os.environ, "PATH": f"{shim.parent}:{os.environ['PATH']}"},
+            capture_output=True,
+            text=True,
+            stdin=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        self.assertEqual(result.returncode, 128 + signal.SIGINT, result.stderr)
+        self.assertFalse(first.exists())
+        self.assertTrue((last / "a.txt").exists())
+        self.assertIn(f"Removed worktree: {first} ", result.stdout)
+        self.assertIn(f"Keep worktree: {last} (feat/b) [interrupted before its turn]", result.stdout)
+        self.assertNotIn("Deleted branch", result.stdout)
+        self.assertIn("feat/a", git(self.repo, "branch", "--list", "feat/a").stdout)
+
+    def test_a_terminal_that_closes_ends_no_removal_halfway(self) -> None:
+        # Hangs up as Git removes the first, a second time as its shell does too.
+        shim = self.tmp / "bin" / "git"
+        shim.parent.mkdir()
+        shim.write_text(f'''#!/bin/sh
+case "$*" in *"worktree remove"*) kill -HUP "$PPID"; kill -HUP "$PPID" ;; esac
+exec {shutil.which("git")} "$@"
+''')
+        shim.chmod(0o755)
+        for name, report_lost in (("a", False), ("c", True)):
+            with self.subTest(report_lost=report_lost):
+                first, last = self.merged_worktree(name), self.merged_worktree(f"{name}2")
+                master, terminal = pty.openpty()
+                self.addCleanup(os.close, terminal)
+                os.close(master)
+                result = subprocess.run(
+                    [str(SCRIPT), "--apply", "--verbose", "--min-age-seconds", "0"],
+                    cwd=self.repo,
+                    env={**os.environ, "PATH": f"{shim.parent}:{os.environ['PATH']}"},
+                    stdin=subprocess.DEVNULL,
+                    stdout=terminal if report_lost else subprocess.PIPE,
+                    stderr=terminal,
+                    text=True,
+                    start_new_session=True,
+                )
+                self.assertEqual(result.returncode, 128 + signal.SIGHUP)
+                self.assertFalse(first.exists())
+                self.assertTrue((last / f"{name}2.txt").exists())
+                if not report_lost:
+                    self.assertIn(f"Removed worktree: {first} ", result.stdout)
+                    self.assertIn(f"Keep worktree: {last} (feat/a2) [interrupted before its turn]", result.stdout)
+                git(self.repo, "worktree", "remove", str(last))
 
     def test_apply_refuses_if_worktree_or_branch_advances_after_planning(self) -> None:
         mod = self.script()
@@ -578,8 +702,8 @@ class PruneWorktreesTest(unittest.TestCase):
         git(wt, "add", "new-work.txt")
         git(wt, "commit", "-m", "concurrent commit")
 
-        with self.assertRaisesRegex(RuntimeError, "HEAD moved after planning"):
-            mod.apply_prune(self.repo, worktrees, branches, prunable_admin, base_ref="origin/main")
+        refused = mod.apply_prune(self.repo, worktrees, branches, prunable_admin, base_ref="origin/main")
+        self.assertEqual(refused, [f"kept worktree {wt}: HEAD moved after planning"])
         self.assertTrue(wt.exists())
 
     def test_prunes_only_empty_untracked_stray_shots_wrappers(self) -> None:

@@ -360,7 +360,7 @@ impl Editor {
         self.saved_session = session.clone();
         let save = self.capture_preference(PreferenceWrite::Session(session));
         if let Err(error) = save.run() {
-            self.notice = Some(error);
+            self.push_notice(error);
         }
     }
 
@@ -553,6 +553,8 @@ impl Editor {
             snapshot_loading: false,
             snapshot_refresh_pending: false,
             close_when_saved: false,
+            leaving_for_folder: None,
+            discard_on_exit: false,
             deleted: false,
             carried_text: None,
             pending_sidebar_focus: None,
@@ -640,13 +642,13 @@ impl Editor {
             return Task::none();
         }
         let Some(directory) = self.untitled_root() else {
-            self.notice = Some("ceditor configuration directory is unavailable".into());
+            self.push_notice("ceditor configuration directory is unavailable".into());
             return Task::none();
         };
         let path = match allocate_untitled_path(&directory) {
             Ok(path) => path,
             Err(error) => {
-                self.notice = Some(error);
+                self.push_notice(error);
                 return Task::none();
             }
         };
@@ -683,11 +685,17 @@ impl Editor {
                 .update(RepositoryAction::CloseToolbarOverflow { card: id }),
         );
         let Some(image) = image else {
-            self.notice = Some("That image is no longer shown. Open it again to copy it.".into());
+            self.set_notice(
+                NoticeSource::ImageCopy,
+                Some("That image is no longer shown. Open it again to copy it.".into()),
+            );
             return close;
         };
         if !image_clipboard::supported() {
-            self.notice = Some(image_clipboard::UNSUPPORTED.into());
+            self.set_notice(
+                NoticeSource::ImageCopy,
+                Some(image_clipboard::UNSUPPORTED.into()),
+            );
             return close;
         }
         self.clipboard_copy += 1;
@@ -797,7 +805,7 @@ impl Editor {
             Ok(Some(path)) => path,
             Ok(None) => return Task::none(),
             Err(error) => {
-                self.notice = Some(error);
+                self.push_notice(error);
                 return Task::none();
             }
         };
@@ -805,7 +813,7 @@ impl Editor {
             path.parent()
                 .is_some_and(|parent| paths_equal(parent, &directory))
         }) {
-            self.notice = Some("Choose a location outside Untitled notes.".into());
+            self.push_notice("Choose a location outside Untitled notes.".into());
             return Task::none();
         }
         // Edits made while the chooser was open belong to the saved note: its
@@ -824,7 +832,7 @@ impl Editor {
             (pending.text, pending.language)
         };
         if let Err(error) = create_new_file(&path, &text) {
-            self.notice = Some(error);
+            self.push_notice(error);
             return Task::none();
         }
         if self.exiting {
@@ -914,7 +922,7 @@ impl Editor {
             let opened = match result {
                 Ok(opened) => opened,
                 Err(error) => {
-                    self.notice = Some(error);
+                    self.push_notice(error);
                     return Task::none();
                 }
             };
@@ -936,7 +944,7 @@ impl Editor {
         if text != note.text
             && let Err(error) = std::fs::write(&note.path, &text)
         {
-            self.notice = Some(format!("{}: {error}", note.path.display()));
+            self.push_notice(format!("{}: {error}", note.path.display()));
             return Task::none();
         }
         let active = self.active == Some(note.card);
@@ -952,7 +960,7 @@ impl Editor {
         let opened = match result {
             Ok(opened) => opened,
             Err(error) => {
-                self.notice = Some(error);
+                self.push_notice(error);
                 return Task::none();
             }
         };
@@ -991,8 +999,15 @@ impl Editor {
         let _ = self.keep_carried_text(id);
         self.close_document(id);
         if let Some(index) = self.tabs.iter().position(|tab| tab.id == id) {
-            self.tabs.remove(index);
+            let root = self.tabs.remove(index).runtime.descriptor.worktree.clone();
             self.tab_removed(id, index);
+            if self
+                .tabs
+                .iter()
+                .all(|tab| tab.runtime.descriptor.worktree != root)
+            {
+                self.set_notice(NoticeSource::Repository(root), None);
+            }
         }
         self.history.forget(id);
         if self.active == Some(id) {
@@ -1145,6 +1160,14 @@ impl Editor {
                 tab.suppress_editor_focus = None;
             }
         }
+        // Comes before saving or leaving anything here: this tab keeps what
+        // it shows when the change belongs to another.
+        if let Some(tab) = self.tab(id) {
+            let file = tab.runtime.descriptor.worktree.join(path.as_path());
+            if let Some(owner) = self.file_owner(&file).filter(|owner| *owner != id) {
+                return self.open_change_in_owner(id, owner, path, area, origin);
+            }
+        }
         let travel = match origin {
             OpenOrigin::History(direction, _) => Some(direction),
             OpenOrigin::Initial(_) | OpenOrigin::Visit => None,
@@ -1157,7 +1180,7 @@ impl Editor {
             // the change beside edits that need the reader.
             let Some(save) = self.leave_file(id) else {
                 if travel.is_some() {
-                    self.notice = Some(
+                    self.push_notice(
                         "Save or discard the current file before opening another file.".into(),
                     );
                     return Task::none();
@@ -1188,36 +1211,11 @@ impl Editor {
         let Some(tab) = self.tab_mut(id) else {
             return Task::none();
         };
-        let Some((file, basis)) = tab
-            .sidebar
-            .source_control
-            .as_ref()
-            .and_then(|source| source.working_diff_target(path, area))
-        else {
+        let Some((file, basis)) = tab.working_diff_target(path, area) else {
             return Task::none();
         };
-        let file_name = path
-            .as_path()
-            .file_name()
-            .unwrap_or(path.as_path().as_os_str())
-            .to_string_lossy()
-            .into_owned();
         let changed = tab.runtime.selected_path() != Some(path.as_path());
-        tab.title = file_name;
-        // The row may not exist on disk. Record it anyway, so the session and
-        // the language-server document follow this change rather than the
-        // file that was open before the click.
-        tab.owned_file = Some(tab.runtime.descriptor.worktree.join(path.as_path()));
-        tab.opened_symlinks.clear();
-        tab.deleted = false;
-        tab.pending_file = None;
-        tab.clear_pending_view();
-        let task = repository_task(tab.runtime.update(RepositoryAction::OpenWorkingDiff {
-            card: id,
-            file,
-            basis,
-        }));
-        tab.sync_file_selection();
+        let task = tab.show_working_change(file, basis);
         if !matches!(origin, OpenOrigin::Initial(_))
             && (travel.is_some() || (changed && self.active == Some(id)))
             && let Some(previous) = previous
@@ -1228,10 +1226,83 @@ impl Editor {
         task
     }
 
+    /// Opens a change listed in `id` in the tab that already has its file. A
+    /// second copy would take edits of its own, and the two would overwrite
+    /// or conflict with each other. Edits not saved yet stay on screen there
+    /// instead of the change.
+    fn open_change_in_owner(
+        &mut self,
+        id: CardId,
+        owner: CardId,
+        path: &RepoPath,
+        area: cagents::repository::ChangeArea,
+        origin: OpenOrigin,
+    ) -> Task<Message> {
+        // A tab opening in the background must not steal a later selection.
+        if matches!(origin, OpenOrigin::Initial(_)) && self.active != Some(id) {
+            return Task::none();
+        }
+        let Some(tab) = self.tab(id) else {
+            return Task::none();
+        };
+        // The list that was clicked is the fresher one: a tab in the
+        // background is not refreshed until it is shown.
+        let Some((file, basis)) = tab.working_diff_target(path, area) else {
+            return Task::none();
+        };
+        let root = tab.runtime.descriptor.worktree.clone();
+        let opened = root.join(path.as_path());
+        if let OpenOrigin::History(direction, _) = origin
+            && let Some(from) = self.current().map(Tab::location)
+        {
+            self.history.depart(from, Some(direction));
+            self.active = Some(owner);
+        }
+        let select = self.select_tab(owner);
+        let shown = match self.tab_mut(owner) {
+            Some(tab) if tab.git && tab.runtime.descriptor.worktree == root => {
+                if tab.runtime.blocks_navigation() {
+                    // Still leaving another file for this one: the change
+                    // opens once that file is saved. An open of anything
+                    // else gives way to this one.
+                    tab.pending_file = tab
+                        .pending_file
+                        .take()
+                        .filter(|pending| pending.canonical.as_ref() == Some(&opened))
+                        .map(|pending| PendingFile {
+                            origin: OpenOrigin::Visit,
+                            path: path.as_path().to_owned(),
+                            change: Some(area),
+                            ..pending
+                        });
+                    Task::none()
+                } else {
+                    tab.show_working_change(file, basis)
+                }
+            }
+            // Opened from another folder, it has no such change to show.
+            _ => Task::none(),
+        };
+        Task::batch([select, shown, self.focus_active_editor()])
+    }
+
     pub(super) fn resume_pending_files(&mut self) -> Task<Message> {
         if self.modal_open() || self.exiting {
             return Task::none();
         }
+        let mut leaving = Vec::new();
+        for tab in &mut self.tabs {
+            if !tab.runtime.blocks_navigation()
+                && let Some((direction, epoch)) = tab.leaving_for_folder.take()
+                && epoch == self.selection_epoch
+            {
+                leaving.push((tab.id, direction));
+            }
+        }
+        let mut tasks: Vec<_> = leaving
+            .into_iter()
+            .map(|(id, direction)| self.travel_to_folder(id, direction))
+            .collect();
         let pending: Vec<_> = self
             .tabs
             .iter()
@@ -1247,7 +1318,6 @@ impl Editor {
                     .flatten()
             })
             .collect();
-        let mut tasks = Vec::new();
         for (id, canonical) in pending {
             let Some(tab) = self.tab(id) else { continue };
             let Some(pending) = &tab.pending_file else {
@@ -1494,6 +1564,9 @@ impl Editor {
     /// background operation.
     pub(super) fn close_prompt_focus(&self, id: CardId) -> Option<&'static str> {
         let tab = self.tab(id)?;
+        if tab.discard_on_exit {
+            return None;
+        }
         // Window shutdown keeps untitled notes on disk for the next session,
         // so only closing one on its own asks what to do with its text. An
         // editor that doesn't keep the saved tabs has no next session.
@@ -1535,7 +1608,7 @@ impl Editor {
             self.closing = None;
             self.close_confirmed = false;
         }
-        self.notice = Some(reason.to_owned());
+        self.push_notice(reason.to_owned());
         Some(self.cancel_exit())
     }
 
@@ -1565,12 +1638,7 @@ impl Editor {
         }
         if self.exiting {
             // This tab is settled; shutdown closes it with the others once
-            // every tab is, so cancelling a later prompt keeps it open. A
-            // note the reader discarded where no session reopens it closes
-            // now, or the next prompt would ask about it again.
-            if !self.owns_session && self.tab(id).is_some_and(|tab| self.tab_is_untitled(tab)) {
-                self.remove_tab(id);
-            }
+            // every tab is, so cancelling a later prompt keeps it open.
             self.closing = None;
             self.close_confirmed = false;
             return self.continue_exit();
@@ -1623,7 +1691,7 @@ impl Editor {
             return task;
         }
         if self.note_operation_recovery_close_blocked() {
-            self.notice = Some(
+            self.push_notice(
                 "A file change hasn’t finished, so this window stays open. What it needs is at the top of the window.".into(),
             );
             return self.cancel_exit();
@@ -1633,7 +1701,7 @@ impl Editor {
             .iter()
             .find_map(|tab| tab.review.restart_blocker())
         {
-            self.notice = Some(reason.to_owned());
+            self.push_notice(reason.to_owned());
             return self.cancel_exit();
         }
 
@@ -1649,6 +1717,9 @@ impl Editor {
             return self.request_close(id);
         }
         self.close_launch_requests();
+        for tab in self.tabs.iter_mut().filter(|tab| tab.discard_on_exit) {
+            let _ = tab.runtime.abandon_unsaved_changes();
+        }
         for id in self.tabs.iter().map(|tab| tab.id).collect::<Vec<_>>() {
             self.remove_tab(id);
         }
@@ -1672,12 +1743,22 @@ impl Editor {
 
     pub(super) fn save_settings(&mut self, reset: bool) -> Task<Message> {
         if !self.settings_writable {
-            self.notice = Some(SETTINGS_UNWRITABLE.into());
+            self.push_notice(SETTINGS_UNWRITABLE.into());
             return Task::none();
         }
         // Preference changes are low frequency. One ordered atomic write avoids
         // competing snapshots overwriting newer values.
         preference_task(self.capture_settings(reset))
+    }
+
+    /// Saves the shortcuts changed since they were last saved, or all of them
+    /// after a Reset all.
+    pub(super) fn save_shortcuts(&mut self) -> Task<Message> {
+        let write = PreferenceWrite::Shortcuts {
+            shortcuts: self.shortcuts.clone(),
+            resets: self.settings_resets,
+        };
+        preference_task(self.capture_preference(write))
     }
 
     /// Captures the settings to write; `reset` marks a Reset all, which
@@ -1729,7 +1810,7 @@ impl Editor {
                 PreferenceWrite::Assistance { settings, enabled },
             )));
         } else {
-            self.notice = Some(
+            self.push_notice(
                 "Repair the settings file before saving the language-server assistance preference."
                     .into(),
             );
@@ -1759,7 +1840,12 @@ impl Editor {
 
     /// Whether there is a notice to show and dismiss.
     pub(super) fn has_notices(&self) -> bool {
-        self.notice.is_some() || self.tabs.iter().any(|tab| tab.lsp_error.is_some())
+        self.notice.is_some()
+            || self
+                .sourced_notices
+                .values()
+                .any(|notice| !notice.dismissed)
+            || self.tabs.iter().any(|tab| tab.lsp_error.is_some())
     }
 
     /// The last notice cleared on its own while the popover was open, which
@@ -1797,7 +1883,7 @@ impl Editor {
         .on_press_maybe((self.notices_open || !self.modal_open()).then_some(Message::Notices));
         let content = self.notices_open.then(|| {
             let mut details = Vec::new();
-            if let Some(notice) = &self.notice {
+            if let Some(notice) = self.notices_text() {
                 details.push(widget::text::title4("Editor notice").into());
                 details.push(
                     widget::text::body(notice)
@@ -2071,6 +2157,10 @@ impl Editor {
             return Task::none();
         }
         let Some(tab) = self.tab_mut(id) else {
+            // The tab closed before GitHub answered for marks made there.
+            if let Some(said) = action.refused_marks() {
+                self.push_notice(said);
+            }
             return Task::none();
         };
         let Some(action) = tab.review.resolve_action(action, |_| None) else {
@@ -2106,11 +2196,17 @@ impl Editor {
             .into_iter()
             .map(repository_task)
             .collect();
+        tasks.push(
+            applied
+                .focus
+                .map(move |action| Message::PullRequestReview(id, action))
+                .map(cosmic::Action::App),
+        );
         for url in applied.open_urls {
             tasks.push(self.open_external_link(url));
         }
-        if let Some(said) = applied.marks_refused {
-            self.notice = Some(said);
+        if let Some(said) = applied.refused {
+            self.push_notice(said);
         }
         if let Some(target) = applied.checkout {
             self.begin_review_checkout(id, target);
@@ -2241,7 +2337,7 @@ impl Editor {
             tab.runtime.descriptor.worktree == root
                 && (tab.mutation.is_some() || tab.runtime.blocks_navigation())
         }) {
-            self.notice = Some("Save open files and wait for pending Git operations before changing this worktree.".into());
+            self.set_notice(NoticeSource::Git(root), Some("Save open files and wait for pending Git operations before changing this worktree.".into()));
             return None;
         }
         for tab in &mut self.tabs {
@@ -2290,13 +2386,16 @@ impl Editor {
     }
 
     pub(super) fn finish_mutation(&mut self, id: CardId, notice: Option<String>) -> Task<Message> {
-        self.notice = notice;
         let Some(root) = self
             .tab(id)
             .map(|tab| tab.runtime.descriptor.worktree.clone())
         else {
+            if let Some(notice) = notice {
+                self.push_notice(notice);
+            }
             return Task::none();
         };
+        self.set_notice(NoticeSource::Git(root.clone()), notice);
         let mut affected = Vec::new();
         for tab in &mut self.tabs {
             if tab.runtime.descriptor.worktree == root {

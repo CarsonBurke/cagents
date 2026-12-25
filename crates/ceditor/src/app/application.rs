@@ -83,12 +83,13 @@ impl Application for Editor {
                     add_notice(&mut notice, error);
                     false
                 });
-        let shortcuts =
-            crate::preferences::load_shortcuts(&flags.settings_path).unwrap_or_else(|error| {
-                add_notice(&mut notice, error);
-                crate::preferences::EditorShortcuts::default()
-            });
+        let (shortcuts, shortcut_notice) = crate::preferences::load_shortcuts(&flags.settings_path)
+            .unwrap_or_else(|error| (crate::preferences::EditorShortcuts::default(), Some(error)));
+        if let Some(shortcut_notice) = shortcut_notice {
+            add_notice(&mut notice, shortcut_notice);
+        }
         let shortcut_draft = shortcuts.clone();
+        let shortcuts_base = shortcuts.clone();
         let mut targets = flags.targets;
         let mut startup_paths = saved_session.startup_paths(targets.is_empty());
         if startup_paths.is_empty() && targets.is_empty() {
@@ -160,6 +161,7 @@ impl Application for Editor {
             quick_open: None,
             quick_open_generation: 0,
             notice,
+            sourced_notices: BTreeMap::new(),
             clipboard_read_failed: false,
             clipboard_copy: 0,
             notices_open: false,
@@ -200,6 +202,8 @@ impl Application for Editor {
                 applied: [0; PreferenceFile::COUNT],
                 settings_base: settings,
                 resets_written: 0,
+                shortcuts_base,
+                shortcut_resets_written: 0,
             })),
             preference_generation: 0,
             settings_resets: 0,
@@ -274,10 +278,7 @@ impl Application for Editor {
             self.retain_repository_operation(action);
         }
         if let Some(notice) = cagents::diagnostics::take_notice() {
-            self.notice = Some(match self.notice.take() {
-                Some(previous) => format!("{previous}\n{notice}"),
-                None => notice.to_owned(),
-            });
+            self.push_notice(notice.to_owned());
         }
         self.tab_history.observe(self.active);
         let had_notices = self.has_notices();
@@ -575,7 +576,7 @@ impl Application for Editor {
                         Ok(opened) if !self.exiting => opened,
                         Ok(_) => return Task::none(),
                         Err(error) => {
-                            self.notice = Some(error);
+                            self.push_notice(error);
                             return Task::none();
                         }
                     };
@@ -612,7 +613,7 @@ impl Application for Editor {
                 }
                 Message::Chosen(_, Ok(None)) => Task::none(),
                 Message::Chosen(_, Err(error)) | Message::Opened(_, Err(error)) => {
-                    self.notice = Some(error);
+                    self.push_notice(error);
                     Task::none()
                 }
                 Message::SessionOpened(epoch, opened, launched) => {
@@ -709,7 +710,7 @@ impl Application for Editor {
                             if let OpenOrigin::History(direction, _) = origin {
                                 self.history.discard(direction);
                             }
-                            self.notice = Some(error);
+                            self.push_notice(error);
                         }
                     }
                     self.resume_pending_files()
@@ -740,7 +741,7 @@ impl Application for Editor {
                 Message::CloseTab(id) => self.request_close(id),
                 Message::CloseWindow => {
                     if self.note_operation_recovery_close_blocked() {
-                        self.notice = Some("A file change hasn’t finished, so this window stays open. What it needs is at the top of the window.".into());
+                        self.push_notice("A file change hasn’t finished, so this window stays open. What it needs is at the top of the window.".into());
                         return Task::none();
                     }
                     if self
@@ -748,8 +749,9 @@ impl Application for Editor {
                         .as_ref()
                         .is_some_and(|dialog| dialog.busy())
                     {
-                        self.notice =
-                            Some("Cancel or finish the worktree operation before closing.".into());
+                        self.push_notice(
+                            "Cancel or finish the worktree operation before closing.".into(),
+                        );
                         return Task::none();
                     }
                     if let Some(reason) = self
@@ -757,7 +759,7 @@ impl Application for Editor {
                         .iter()
                         .find_map(|tab| tab.review.restart_blocker())
                     {
-                        self.notice = Some(reason.to_owned());
+                        self.push_notice(reason.to_owned());
                         return Task::none();
                     }
                     // Shutdown removes runtime tabs to honor dirty-buffer guards;
@@ -825,6 +827,17 @@ impl Application for Editor {
                             // rather than reopen it as that file.
                             *close = true;
                             return Task::none();
+                        }
+                        if self.exiting
+                            && let Some(tab) = self.tab_mut(id)
+                            && tab.mutation.is_none()
+                            && (tab.runtime.can_abandon_unsaved_changes()
+                                || (untitled && !tab.runtime.blocks_navigation()))
+                        {
+                            tab.discard_on_exit = true;
+                            self.closing = None;
+                            self.close_confirmed = false;
+                            return self.continue_exit();
                         }
                         if untitled {
                             if let Some(tab) = self.tab_mut(id)
@@ -902,15 +915,21 @@ impl Application for Editor {
                     // A deleted file's edits are saved only where the reader
                     // chooses, never by recreating the file they deleted, and
                     // a file being renamed or deleted isn't written meanwhile.
+                    // Edits the reader chose to discard aren't written while
+                    // the window's other tabs still ask about theirs.
+                    let discarding = self
+                        .tab(action.card())
+                        .is_some_and(|tab| tab.discard_on_exit);
                     let held = self.saves_held(action.card());
                     let deleted = self.tab(action.card()).is_some_and(|tab| tab.deleted);
-                    if (held
-                        && match &action {
-                            RepositoryAction::AutoSaveDue { .. } => true,
-                            // Asks where, below.
-                            RepositoryAction::Save { .. } => !deleted,
-                            _ => false,
-                        })
+                    if (discarding && matches!(&action, RepositoryAction::AutoSaveDue { .. }))
+                        || (held
+                            && match &action {
+                                RepositoryAction::AutoSaveDue { .. } => true,
+                                // Asks where, below.
+                                RepositoryAction::Save { .. } => !deleted,
+                                _ => false,
+                            })
                         || (!held
                             && matches!(
                                 &action,
@@ -928,6 +947,9 @@ impl Application for Editor {
                         {
                             tab.runtime
                                 .retire_auto_save_due(identity, *revision, *ticket);
+                        }
+                        if discarding {
+                            return Task::none();
                         }
                         return self.settle_awaited_save(action.card(), true);
                     }
@@ -952,6 +974,23 @@ impl Application for Editor {
                         && !repository_action_allowed_while_modal(&action)
                     {
                         return Task::none();
+                    }
+                    // Past a file's last change in a review is the next file.
+                    let step = match &action {
+                        RepositoryAction::NextChange { .. } => {
+                            Some((true, pull_request_review::Action::NextChange))
+                        }
+                        RepositoryAction::PreviousChange { .. } => {
+                            Some((false, pull_request_review::Action::PreviousChange))
+                        }
+                        _ => None,
+                    };
+                    if let Some((forward, step)) = step
+                        && self
+                            .tab(id)
+                            .is_some_and(|tab| tab.review.goes_past_changes(&tab.runtime, forward))
+                    {
+                        return self.handle_review(id, step);
                     }
                     if matches!(
                         &action,
@@ -1023,7 +1062,7 @@ impl Application for Editor {
                         return self.stage_part(id, staging, *stage);
                     }
                     if let RepositoryAction::LinesRefused { reason, .. } = action {
-                        self.notice = Some(format!("{reason}."));
+                        self.push_notice(format!("{reason}."));
                         return Task::none();
                     }
                     if let RepositoryAction::RefreshFiles { .. } = action {
@@ -1066,7 +1105,7 @@ impl Application for Editor {
                                 });
                             }
                             Err(error) => {
-                                self.notice = Some(error);
+                                self.push_notice(error);
                                 return Task::none();
                             }
                         };
@@ -1198,7 +1237,12 @@ impl Application for Editor {
                     let root_settled = accepted_file_list
                         && (loaded || file_list_unchanged)
                         && !tab.runtime.file_list_loading();
-                    let mut tasks = vec![task];
+                    let read = tab
+                        .review
+                        .changes_read(&tab.runtime)
+                        .map(move |action| Message::PullRequestReview(id, action))
+                        .map(cosmic::Action::App);
+                    let mut tasks = vec![task, read];
                     if focus_loaded {
                         tasks.push(tab.apply_pending_view(id));
                     }
@@ -1295,6 +1339,9 @@ impl Application for Editor {
                             false,
                             loaded_root_failed,
                         ));
+                    }
+                    if accepted_file_list {
+                        tasks.push(self.fill_quick_open(id));
                     }
                     tasks.push(self.drain(id));
                     if let Some(character) = typed {
@@ -1743,9 +1790,10 @@ impl Application for Editor {
                         SidebarAction::FileCommand { path, command, .. } => match command {
                             FileCommand::RevealInFileManager => {
                                 if cagents::device::is_remote() {
-                                    self.notice = Some(
-                                        "This computer's file manager can't show files on another computer."
-                                            .into(),
+                                    self.set_notice(
+                                        NoticeSource::FileReveal,
+                                        Some("This computer's file manager can't show files on another computer."
+                                            .into()),
                                     );
                                     return Task::none();
                                 }
@@ -1928,6 +1976,7 @@ impl Application for Editor {
                                     .set_source(review_source(&root, Some(&snapshot)))
                                     .map(move |action| Message::PullRequestReview(id, action))
                                     .map(cosmic::Action::App);
+                                self.set_notice(NoticeSource::Repository(root), None);
                                 let sidebar_focus =
                                     self.settle_pending_sidebar_focus(id, true, None, true, false);
                                 return Task::batch([
@@ -1938,7 +1987,8 @@ impl Application for Editor {
                                 ]);
                             }
                             Err(error) => {
-                                self.notice = Some(error);
+                                let root = tab.runtime.descriptor.worktree.clone();
+                                self.announce(NoticeSource::Repository(root), error);
                                 return self
                                     .settle_pending_sidebar_focus(id, true, None, true, true);
                             }
@@ -2083,8 +2133,10 @@ impl Application for Editor {
                     self.settings_reset_confirm = false;
                     self.set_ui_scale(AppSettings::default().ui_scale);
                     self.settings = AppSettings::default();
+                    self.line_height_draft = self.settings.terminal_line_height.to_string();
                     self.shortcuts = crate::preferences::EditorShortcuts::default();
                     self.shortcut_draft = self.shortcuts.clone();
+                    self.set_notice(NoticeSource::Shortcut, None);
                     for tab in &mut self.tabs {
                         tab.runtime.set_auto_save(self.settings.editor_auto_save);
                         tab.runtime.set_auto_close(self.settings.editor_auto_close);
@@ -2112,13 +2164,12 @@ impl Application for Editor {
                             ])
                         })
                         .collect::<Vec<_>>();
-                    let shortcuts =
-                        self.capture_preference(PreferenceWrite::Shortcuts(self.shortcuts.clone()));
                     Task::batch([
                         self.set_language_server_assistance(false),
                         self.appearance(),
                         self.save_settings(true),
-                        preference_task(shortcuts),
+                        // After the settings, whose capture counts the reset.
+                        self.save_shortcuts(),
                         Task::batch(runtime_tasks),
                     ])
                 }
@@ -2126,15 +2177,13 @@ impl Application for Editor {
                     self.shortcut_draft.set(action, value);
                     match self.shortcut_draft.validate() {
                         Ok(()) => {
+                            self.set_notice(NoticeSource::Shortcut, None);
                             self.shortcuts = self.shortcut_draft.clone();
                             if self.settings_writable {
-                                let shortcuts = self.shortcuts.clone();
-                                return preference_task(
-                                    self.capture_preference(PreferenceWrite::Shortcuts(shortcuts)),
-                                );
+                                return self.save_shortcuts();
                             }
                         }
-                        Err(error) => self.notice = Some(error),
+                        Err(error) => self.set_notice(NoticeSource::Shortcut, Some(error)),
                     }
                     Task::none()
                 }
@@ -2253,23 +2302,27 @@ impl Application for Editor {
                 }
                 Message::ImageEncoded(copy, _) if copy != self.clipboard_copy => Task::none(),
                 Message::ImageEncoded(_, Ok(png)) => {
-                    self.notice = Some("Copied image".into());
+                    self.set_notice(NoticeSource::ImageCopy, Some("Copied image".into()));
                     iced::clipboard::write_data(png).map(cosmic::Action::App)
                 }
                 Message::ImageEncoded(_, Err(error)) => {
-                    self.notice = Some(format!("Could not copy the image: {error}"));
+                    self.set_notice(
+                        NoticeSource::ImageCopy,
+                        Some(format!("Could not copy the image: {error}")),
+                    );
                     Task::none()
                 }
                 Message::FileRevealed(result) => {
-                    self.notice = Some(match result {
+                    let notice = match result {
                         Ok(outcome) => outcome.notice().to_owned(),
                         Err(error) => error,
-                    });
+                    };
+                    self.set_notice(NoticeSource::FileReveal, Some(notice));
                     Task::none()
                 }
                 Message::SettingsSaved(result) => {
                     if let Err(error) = result {
-                        self.notice = Some(error);
+                        self.push_notice(error);
                     }
                     Task::none()
                 }
@@ -2295,7 +2348,11 @@ impl Application for Editor {
                 Message::CloseNotices => self.close_notices(),
                 Message::DismissNotices(opener) => self.dismiss_notices(opener),
                 Message::Dismiss => {
+                    self.dismiss_requested_review();
                     self.notice = None;
+                    for notice in self.sourced_notices.values_mut() {
+                        notice.dismissed = true;
+                    }
                     for tab in &mut self.tabs {
                         tab.lsp_error = None;
                     }
@@ -2376,7 +2433,7 @@ impl Application for Editor {
                     // buffer has moved past; jumping would land the caret on a
                     // line the diagnostic never named.
                     if !self.diagnostics_are_current(id) {
-                        self.notice = Some(
+                        self.push_notice(
                             "these diagnostics describe an earlier version of the file".into(),
                         );
                         return Task::none();
@@ -2696,6 +2753,7 @@ impl Application for Editor {
                 Some(trailing),
                 &self.shortcuts.chords(),
                 self.shortcuts.tab_focus(self.tab_moves_focus),
+                [false, true].map(|forward| tab.review.goes_past_changes(&tab.runtime, forward)),
                 Message::Repository,
             ) {
                 editor.push(toolbar);
@@ -2710,6 +2768,17 @@ impl Application for Editor {
                 )
                 .map(Message::Repository),
             );
+            // The review's own list says so while it is on screen.
+            let listed = self.sidebar_mounted()
+                && tab.git
+                && self.sidebar_panel == WorktreePanel::PullRequests;
+            if !listed
+                && let Some(left) = tab
+                    .review
+                    .left_draft_notice(self.modal_open(), tab.review.draft_room(&tab.runtime))
+            {
+                editor.push(left.map(move |action| Message::PullRequestReview(tab.id, action)));
+            }
             let locations = language::location_rows(tab);
             // A file with no problems gives the panel no room; one that has
             // had some keeps it until the file closes.
@@ -2829,8 +2898,13 @@ impl Application for Editor {
                         self.modal_open(),
                         panel,
                         tab.git,
-                        review_panel(&tab.review, self.modal_open(), &self.shortcuts.chords())
-                            .map(move |action| Message::PullRequestReview(id, action)),
+                        review_panel(
+                            &tab.review,
+                            self.modal_open(),
+                            tab.review.draft_room(&tab.runtime),
+                            &self.shortcuts.chords(),
+                        )
+                        .map(move |action| Message::PullRequestReview(id, action)),
                         self.settings_footer(),
                         Message::Sidebar,
                     )

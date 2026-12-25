@@ -392,14 +392,18 @@ impl RepositoryRuntime {
                     && !matches!(self.document, DocumentState::Loading { .. });
                 // The link went down under the read, which says nothing of
                 // the file. The watch reads it once the device answers again.
+                let mut line = None;
                 if let Some(watch) = &self.document_watch {
                     match &result {
                         Ok(_) => watch.arrived(),
-                        Err(FileIoError::DeviceLost(_))
-                            if background && watch.error().is_none() =>
-                        {
+                        Err(FileIoError::DeviceLost(_)) if watch.error().is_none() => {
                             watch.missed();
-                            return Task::none();
+                            if background {
+                                return Task::none();
+                            }
+                            // An open has nothing to show meanwhile and says
+                            // so. Its line waits for the read that follows.
+                            line = self.pending_line.clone();
                         }
                         Err(_) => {}
                     }
@@ -648,6 +652,9 @@ impl RepositoryRuntime {
                     if matches!(&result, Ok(LoadedFile { source, content: FileContent::Editable { .. } })
                         if *source == document.source));
                 let task = self.update_inner(RepositoryAction::FileLoaded { identity, result });
+                if matches!(self.document, DocumentState::Failed { .. }) {
+                    self.pending_line = line;
+                }
                 self.original_read_attested = attested;
                 if attested && let DocumentState::Editable(document) = &mut self.document {
                     document.device_revision = device_revision;
@@ -1229,7 +1236,15 @@ impl RepositoryRuntime {
                         // its buffer and scroll stay where the reader has them.
                         if self.source_surface == SourceSurface::Diff {
                             self.restore_native_viewport();
-                            return self.restore_visible_scroll();
+                            let scroll = self.restore_visible_scroll();
+                            if self.followed().is_some() {
+                                // Gone back to, a commit may have been
+                                // rewritten since. Its rows tell what to look
+                                // for.
+                                let recheck = self.refresh_head_basis(identity.card);
+                                return Task::batch([scroll, recheck]);
+                            }
+                            return scroll;
                         }
                     }
                 }
@@ -2087,15 +2102,7 @@ impl RepositoryRuntime {
                 {
                     return Task::none();
                 }
-                let task = self.open_file_entry(card, file);
-                self.set_source_surface(SourceSurface::Diff);
-                self.diff_basis = basis;
-                self.start_opened_comparison();
-                Task::batch([
-                    task,
-                    self.ensure_current_diff(card),
-                    self.trigger_diff_surface_working_diff(card),
-                ])
+                self.open_comparison(card, file, basis, None)
             }
             RepositoryAction::OpenCommittedFile {
                 card,
@@ -2185,7 +2192,9 @@ impl RepositoryRuntime {
                 previous,
                 result,
             } => {
-                if !previous.is_immutable() {
+                if !previous.is_immutable()
+                    || (self.departed.as_ref()).is_some_and(|departed| departed.basis == previous)
+                {
                     return self.settle_departed_change(&identity, &previous, result);
                 }
                 // A comparison that cannot be named for this `HEAD` is
@@ -2385,7 +2394,7 @@ impl RepositoryRuntime {
                 self.realize_current_change();
                 self.scroll_to_change()
             }
-            RepositoryAction::RevealDiffLine { card, line } => {
+            RepositoryAction::RevealDiffLine { card, side, line } => {
                 if self.selected.is_none()
                     || (self.source_surface != SourceSurface::Diff && !self.can_show_diff())
                 {
@@ -2393,11 +2402,15 @@ impl RepositoryRuntime {
                 }
                 let surface = self.show_diff_surface(card);
                 self.pending_diff_source = Some(SourceLineAnchor {
+                    side,
                     line,
                     fraction: 0.0,
                     horizontal: self.live_diff_horizontal(),
                 });
-                self.settle_pending_diff_source();
+                // The number may name another line in the rows on screen.
+                if !self.shows_earlier_rows() {
+                    self.settle_pending_diff_source();
+                }
                 Task::batch([surface, self.restore_visible_scroll()])
             }
             RepositoryAction::RevealDiffTop { card } => {

@@ -86,10 +86,10 @@ impl ReadProgress {
             if let Some((header, length)) = FrameHeader::parse(&mut cursor)
                 .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?
             {
-                if length > FRAME_LIMIT as u64 {
+                if length > READ_LIMIT as u64 {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
-                        "WebSocket frame exceeds 32 MiB",
+                        "WebSocket frame exceeds 128 MiB",
                     ));
                 }
                 let data = matches!(header.opcode, OpCode::Data(_));
@@ -434,8 +434,8 @@ impl Actor {
             .read_buffer_size(8192)
             .write_buffer_size(0)
             .max_write_buffer_size(FRAME_LIMIT + 1024)
-            .max_message_size(Some(FRAME_LIMIT))
-            .max_frame_size(Some(FRAME_LIMIT));
+            .max_message_size(Some(READ_LIMIT))
+            .max_frame_size(Some(READ_LIMIT));
         let stream = Stream {
             socket,
             budget: 64 * 1024,
@@ -657,6 +657,14 @@ impl Actor {
                     "Codex WebSocket write stalled for 30 seconds",
                 ));
             }
+            // An answer already received settles its outcome first.
+            let settles = !close_sent && !peer_closed && !flushing;
+            if settles && !read_again {
+                let now = Instant::now();
+                while let Some(step) = self.adapter.expire_outcome(now) {
+                    self.provider_step(step)?;
+                }
+            }
             self.retry_receipts();
             if self.dirty
                 && self.visible.load(Ordering::Acquire)
@@ -684,7 +692,10 @@ impl Actor {
             } else {
                 -1
             };
-            let timeout = self.receipt_retries.poll_timeout(timeout, Instant::now());
+            let now = Instant::now();
+            let timeout = self.receipt_retries.poll_timeout(timeout, now);
+            let deadline = self.adapter.outcome_deadline().filter(|_| settles);
+            let timeout = Self::poll_timeout_at(timeout, deadline, now);
             let command_stops = self
                 .native_holder
                 .as_ref()
@@ -785,16 +796,17 @@ mod tests {
         let server = thread::spawn(move || {
             let (stream, _) = crate::descriptor::accept(&listener).unwrap();
             stream
-                .set_read_timeout(Some(Duration::from_secs(5)))
+                .set_read_timeout(Some(Duration::from_secs(30)))
                 .unwrap();
             stream
                 .set_write_timeout(Some(Duration::from_secs(5)))
                 .unwrap();
             let mut socket = tungstenite::accept(stream).unwrap();
             assert!(matches!(socket.read().unwrap(), Message::Text(_)));
-            socket
-                .send(Message::Text(json!({"ready":true}).to_string().into()))
-                .unwrap();
+            // More than may be written to a provider, as a page of history with
+            // many pictures is.
+            let page = json!({"ready":true, "page":"x".repeat(FRAME_LIMIT)});
+            socket.send(Message::Text(page.to_string().into())).unwrap();
             assert!(matches!(socket.read().unwrap(), Message::Close(_)));
             // Model an application reply already in flight when the client
             // closes. Write its server frame directly because tungstenite's
@@ -826,7 +838,7 @@ mod tests {
         let mut initial = adapter.initialize().unwrap();
         let store = preflight(&spec, &mut initial).unwrap();
         let handle = LocalHandle::start(spec, adapter, initial, store, None, |_| {}).unwrap();
-        initialized.recv_timeout(Duration::from_secs(5)).unwrap();
+        initialized.recv_timeout(Duration::from_secs(30)).unwrap();
         let (closed, settled) = crossbeam_channel::bounded(1);
         let closing = handle.clone();
         let closer = thread::spawn(move || closed.send(closing.close()).unwrap());
@@ -845,6 +857,117 @@ mod tests {
             Some("Final provider title"),
             "closing must retain semantic events from the in-flight response"
         );
+    }
+
+    /// The server says nothing more, so only the deadline can wake the chat.
+    #[test]
+    fn an_outcome_the_server_never_settles_expires() {
+        use serde_json::{Value, json};
+
+        struct Unanswered(Option<Instant>);
+        impl Adapter for Unanswered {
+            fn initialize(&mut self) -> Result<Step, String> {
+                Ok(Step {
+                    writes: vec![json!({"method":"initialize"})],
+                    ..Step::default()
+                })
+            }
+
+            fn command(&mut self, _: Command) -> Result<Step, String> {
+                Err("fixture does not accept provider commands".into())
+            }
+
+            fn receive(&mut self, _: Value) -> Result<Step, String> {
+                self.0 = Some(Instant::now() + Duration::from_millis(50));
+                Ok(Step {
+                    events: vec![Event::Ready(true)],
+                    ..Step::default()
+                })
+            }
+
+            fn outcome_deadline(&self) -> Option<Instant> {
+                self.0
+            }
+
+            fn expire_outcome(&mut self, now: Instant) -> Option<Step> {
+                self.0.take_if(|deadline| *deadline <= now)?;
+                Some(Step {
+                    writes: vec![json!({"method":"expired"})],
+                    ..Step::default()
+                })
+            }
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("unanswered.sock");
+        let listener = crate::descriptor::bind(&path).unwrap();
+        let metadata = std::fs::metadata(&path).unwrap();
+        let (expired, told) = crossbeam_channel::bounded(1);
+        let server = thread::spawn(move || {
+            let (stream, _) = crate::descriptor::accept(&listener).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut socket = tungstenite::accept(stream).unwrap();
+            assert!(matches!(socket.read().unwrap(), Message::Text(_)));
+            socket.send(Message::Text("{}".into())).unwrap();
+            let sent = socket.read();
+            expired
+                .send(matches!(&sent, Ok(Message::Text(text)) if text.contains("expired")))
+                .unwrap();
+            // Until the chat closes, answering its close.
+            while socket.read().is_ok() {}
+        });
+        let spec = ProcessSpec {
+            execution: None,
+            messages: None,
+            stdout_noise: None,
+            followed: false,
+            transport: TransportSpec::UnixWebSocket {
+                socket: path,
+                device: metadata.dev(),
+                inode: metadata.ino(),
+            },
+            program: "/nonexistent/unanswered-fixture".into(),
+            arguments: Vec::new(),
+            working_directory: directory.path().into(),
+            environment: BTreeMap::new(),
+            unset_environment: Default::default(),
+        };
+        let mut adapter: Box<dyn Adapter> = Box::new(Unanswered(None));
+        let mut initial = adapter.initialize().unwrap();
+        let store = preflight(&spec, &mut initial).unwrap();
+        let handle = LocalHandle::start(spec, adapter, initial, store, None, |_| {}).unwrap();
+        let expired = told.recv_timeout(Duration::from_secs(30));
+        let closed = handle.close();
+        server.join().unwrap();
+        assert_eq!(expired, Ok(true));
+        closed.unwrap();
+    }
+
+    /// A page of a conversation full of screenshots is one large message.
+    #[test]
+    fn a_message_may_be_larger_than_a_request_but_not_boundless() {
+        for (length, fits) in [
+            (FRAME_LIMIT + 1, true),
+            (READ_LIMIT, true),
+            (READ_LIMIT + 1, false),
+        ] {
+            let mut progress = ReadProgress {
+                upgraded: true,
+                ..ReadProgress::default()
+            };
+            let mut header = vec![0x81, 127];
+            header.extend_from_slice(&(length as u64).to_be_bytes());
+            assert_eq!(progress.receive(&header).is_ok(), fits, "{length}");
+            let mut line = Vec::new();
+            // With the newline that ends it.
+            assert_eq!(
+                reserve_frame(&mut line, length + 1).is_ok(),
+                fits,
+                "{length}"
+            );
+        }
     }
 
     #[test]

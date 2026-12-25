@@ -39,7 +39,6 @@ const ELSEWHERE: &[(&str, &[&str], &str)] = &[
     ("", &["spawn", "start", "run"], "agent spawn"),
     ("", &["wait"], "agent wait"),
     ("", &["interrupt"], "agent interrupt"),
-    ("", &["limits"], "agent limits"),
     ("", &["read", "show", "log", "logs"], "transcript"),
     ("", &["message", "tell"], "send"),
     ("", &["version"], "--version"),

@@ -1501,7 +1501,6 @@ impl Runtime {
                 severity,
                 body.into(),
                 notice_actions,
-                false,
             ))
             .max_width(super::super::layout::READING_COLUMN)
             .into(),
@@ -3535,7 +3534,7 @@ impl Runtime {
             // A press while one is already on its way back is still about
             // the queue, and is not left to fall through to that walk.
             let take_back =
-                !recall_newer && (self.newest_take_back().is_some() || !self.recalling.is_empty());
+                !recall_newer && (self.newest_take_back().is_some() || self.awaits_recall());
             let take_back_all = self.take_back_all_answers();
             let viewing = self.image_viewer.is_some();
             let side_question = self.side_question.is_some();

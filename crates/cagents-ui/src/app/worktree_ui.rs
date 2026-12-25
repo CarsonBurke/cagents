@@ -1564,8 +1564,12 @@ impl Cagents {
         {
             // Choosing the channel already open still means going to it: the
             // keyboard returns to its focused pane unless something inside
-            // that pane already holds it.
+            // that pane already holds it. A change nobody asked for chose
+            // nothing, and gives it only where nothing in the window has it.
             return match self.workspace.focused() {
+                Some(_) if self.shows_unasked().is_some() => {
+                    self.focus_pane_keyboard_on_activation()
+                }
                 Some(card) if self.card_holds_keyboard(card) => {
                     self.focus_pane_keyboard_after_press(card)
                 }
@@ -2086,11 +2090,16 @@ impl Cagents {
                         .is_some_and(|physical| {
                             self.worktree_protections.protects_path(&active, physical)
                         });
-                if self.history_workspace() == Some(selected) && worktree_is_missing(&active) {
-                    return self.show_worktree_strip(active, false, DurableChange::Content, true);
-                }
-                self.show_resolved_worktree(active, false, DurableChange::Content, protected)
-                    .1
+                let missing_history =
+                    self.history_workspace() == Some(selected) && worktree_is_missing(&active);
+                self.unasked(|app| {
+                    if missing_history {
+                        app.show_worktree_strip(active, false, DurableChange::Content, true)
+                    } else {
+                        app.show_resolved_worktree(active, false, DurableChange::Content, protected)
+                            .1
+                    }
+                })
             });
         let followed = self.adopt_strip_cards_and_follow();
         let followup = if std::mem::take(&mut self.channel_ui.queued_background_worktree_owners)
@@ -2694,7 +2703,10 @@ impl Cagents {
             return self.install_slots_strip(strip, change);
         }
         self.slots_ui.installed = false;
-        self.install_strip(Self::rebuild_workspace(&scoped), offset, change)
+        let strip = Self::rebuild_workspace(&scoped);
+        self.input_focus.awaiting_pane =
+            (strip.focused().is_none() && self.shows_unasked().is_none()).then(Instant::now);
+        self.install_strip(strip, offset, change)
     }
 
     /// Replaces the strip with `strip`, scrolled to `offset` or else to its
