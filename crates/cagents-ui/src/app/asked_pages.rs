@@ -369,108 +369,132 @@ mod tests {
     }
 
     /// The same through the window itself, whose row says where the pointer
-    /// is at every frame: with the status bar, where the usage figures return
-    /// to a narrow one, and on the card without it.
-    #[test]
-    fn a_second_press_in_the_same_place_opens_nothing_in_the_window() {
+    /// is at every frame: presses Open page, or Hide, twice in one place.
+    fn second_press_in_the_window(width: f32, bar: bool, hide: bool) {
         use cosmic::iced::advanced::clipboard;
         use cosmic::iced::runtime::{UserInterface, user_interface::Cache};
         use cosmic::iced::{Event, Point, Size, mouse, window};
 
-        for (width, bar) in [(1_500.0, true), (1_000.0, true), (1_500.0, false)] {
-            for hide in [false, true] {
-                let case = format!("width {width}, bar {bar}, hide {hide}");
-                let (mut app, [(_, first), (_, second), (_, third)], _) = app();
-                app.settings.show_status_bar = bar;
-                app.account_ui
-                    .add_managed_fixture(crate::agent::Provider::Claude, 9914);
-                app.chrome_ui.projects_collapsed = false;
-                drop(app.resize_main_window(width, 900.0));
-                ask(&mut app, second, "https://evil.test/");
-                ask(&mut app, first, "https://github.com/login");
+        let (mut app, [(_, first), (_, second), (_, third)], _) = app();
+        app.settings.show_status_bar = bar;
+        app.account_ui
+            .add_managed_fixture(crate::agent::Provider::Claude, 9914);
+        app.chrome_ui.projects_collapsed = false;
+        drop(app.resize_main_window(width, 900.0));
+        ask(&mut app, second, "https://evil.test/");
+        ask(&mut app, first, "https://github.com/login");
 
-                let mut renderer = super::super::tests::headless_renderer();
-                let mut cache = Cache::new();
-                // Builds the window, has it take `events` with the pointer at
-                // `at`, and hands on what the row said to them.
-                let mut frame = |app: &mut Cagents, at: Point, events: &[mouse::Event]| {
-                    let mut ui = UserInterface::build(
-                        app.view(),
-                        Size::new(width, 900.0),
-                        std::mem::take(&mut cache),
-                        &mut renderer,
-                    );
-                    let mut messages = Vec::new();
-                    let events: Vec<_> = events
-                        .iter()
-                        .copied()
-                        .map(Event::Mouse)
-                        .chain([Event::Window(
-                            window::Event::RedrawRequested(Instant::now()),
-                        )])
-                        .collect();
-                    let _ = ui.update(
-                        &events,
-                        mouse::Cursor::Available(at),
-                        &mut renderer,
-                        &mut clipboard::Null,
-                        &mut messages,
-                    );
-                    cache = ui.into_cache();
-                    let mut opened = 0;
-                    for message in messages {
-                        if let Message::NoticeRow(action) = message {
-                            opened += usize::from(matches!(action, Action::OpenPage(_)));
-                            drop(app.update(Message::NoticeRow(action)));
-                        }
-                    }
-                    opened
-                };
-                let press = [
-                    mouse::Event::ButtonPressed(mouse::Button::Left),
-                    mouse::Event::ButtonReleased(mouse::Button::Left),
-                ];
-                let away = Point::new(width / 2.0, 300.0);
-
-                let label = if hide {
-                    "Hide"
-                } else {
-                    "Open the page on github.com"
-                };
-                let nodes = super::super::tests::accessible_nodes(
-                    &mut app.view(),
-                    &super::super::tests::headless_renderer(),
-                    Size::new(width, 900.0),
-                );
-                let control = nodes
-                    .iter()
-                    .map(|node| node.node())
-                    .find(|node| node.label() == Some(label))
-                    .and_then(|node| node.bounds())
-                    .unwrap_or_else(|| panic!("no {label}: {case}"));
-                let at = Point::new(
-                    ((control.x0 + control.x1) / 2.0) as f32,
-                    ((control.y0 + control.y1) / 2.0) as f32,
-                );
-
-                assert_eq!(frame(&mut app, at, &[]), 0);
-                assert!(app.notice_row.is_attended(), "{case}");
-                assert_eq!(frame(&mut app, at, &press), usize::from(!hide), "{case}");
-                assert_eq!(says(&app), None, "{case}");
-                assert!(!app.answer_takes_figures(), "the row is empty: {case}");
-                assert_eq!(frame(&mut app, at, &[]), 0);
-                ask(&mut app, third, "https://worse.test/");
-                assert_eq!(frame(&mut app, at, &press), 0, "{case}");
-                assert_eq!(frame(&mut app, at, &[]), 0);
-                assert_eq!(says(&app), None, "{case}");
-
-                assert_eq!(frame(&mut app, away, &[]), 0);
-                assert_eq!(
-                    says(&app).expect(&case).0,
-                    "Open worse.test? A program on build-host asked to."
-                );
+        let mut renderer = super::super::tests::headless_renderer();
+        let mut cache = Cache::new();
+        // Builds the window, has it take `events` with the pointer at
+        // `at`, and hands on what the row said to them.
+        let mut frame = |app: &mut Cagents, at: Point, events: &[mouse::Event]| {
+            let mut ui = UserInterface::build(
+                app.view(),
+                Size::new(width, 900.0),
+                std::mem::take(&mut cache),
+                &mut renderer,
+            );
+            let mut messages = Vec::new();
+            let events: Vec<_> = events
+                .iter()
+                .copied()
+                .map(Event::Mouse)
+                .chain([Event::Window(
+                    window::Event::RedrawRequested(Instant::now()),
+                )])
+                .collect();
+            let _ = ui.update(
+                &events,
+                mouse::Cursor::Available(at),
+                &mut renderer,
+                &mut clipboard::Null,
+                &mut messages,
+            );
+            cache = ui.into_cache();
+            let mut opened = 0;
+            for message in messages {
+                if let Message::NoticeRow(action) = message {
+                    opened += usize::from(matches!(action, Action::OpenPage(_)));
+                    drop(app.update(Message::NoticeRow(action)));
+                }
             }
-        }
+            opened
+        };
+        let press = [
+            mouse::Event::ButtonPressed(mouse::Button::Left),
+            mouse::Event::ButtonReleased(mouse::Button::Left),
+        ];
+        let away = Point::new(width / 2.0, 300.0);
+
+        let label = if hide {
+            "Hide"
+        } else {
+            "Open the page on github.com"
+        };
+        let nodes = super::super::tests::accessible_nodes(
+            &mut app.view(),
+            &super::super::tests::headless_renderer(),
+            Size::new(width, 900.0),
+        );
+        let control = nodes
+            .iter()
+            .map(|node| node.node())
+            .find(|node| node.label() == Some(label))
+            .and_then(|node| node.bounds())
+            .unwrap_or_else(|| panic!("no {label}"));
+        let at = Point::new(
+            ((control.x0 + control.x1) / 2.0) as f32,
+            ((control.y0 + control.y1) / 2.0) as f32,
+        );
+
+        assert_eq!(frame(&mut app, at, &[]), 0);
+        assert!(app.notice_row.is_attended());
+        assert_eq!(frame(&mut app, at, &press), usize::from(!hide));
+        assert_eq!(says(&app), None);
+        assert!(!app.answer_takes_figures(), "the row is empty");
+        assert_eq!(frame(&mut app, at, &[]), 0);
+        ask(&mut app, third, "https://worse.test/");
+        assert_eq!(frame(&mut app, at, &press), 0);
+        assert_eq!(frame(&mut app, at, &[]), 0);
+        assert_eq!(says(&app), None);
+
+        assert_eq!(frame(&mut app, away, &[]), 0);
+        assert_eq!(
+            says(&app).expect("the page that waited").0,
+            "Open worse.test? A program on build-host asked to."
+        );
+    }
+
+    #[test]
+    fn a_second_press_on_open_page_in_the_status_bar_opens_nothing() {
+        second_press_in_the_window(1_500.0, true, false);
+    }
+
+    #[test]
+    fn a_second_press_on_hide_in_the_status_bar_opens_nothing() {
+        second_press_in_the_window(1_500.0, true, true);
+    }
+
+    /// Where the usage figures return as the row empties.
+    #[test]
+    fn a_second_press_on_open_page_in_a_narrow_status_bar_opens_nothing() {
+        second_press_in_the_window(1_000.0, true, false);
+    }
+
+    #[test]
+    fn a_second_press_on_hide_in_a_narrow_status_bar_opens_nothing() {
+        second_press_in_the_window(1_000.0, true, true);
+    }
+
+    #[test]
+    fn a_second_press_on_open_page_on_the_card_opens_nothing() {
+        second_press_in_the_window(1_500.0, false, false);
+    }
+
+    #[test]
+    fn a_second_press_on_hide_on_the_card_opens_nothing() {
+        second_press_in_the_window(1_500.0, false, true);
     }
 
     /// A page moves nothing in Notices, though it be the first there.
