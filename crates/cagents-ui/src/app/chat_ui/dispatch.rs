@@ -2265,6 +2265,7 @@ impl Cagents {
                     runtime.keep_find_place();
                     runtime.close_find();
                 }
+                self.rest_after_answer_key(target.card);
                 return iced::widget::operation::focus(card_control_id(
                     target.card,
                     "chat-composer",
@@ -4158,6 +4159,7 @@ impl Cagents {
             Action::ChangeLimitWait(target, change) => {
                 return self.change_limit_wait(target, change);
             }
+            Action::LimitAnswerLate(target, awaited) => self.limit_answer_late(target, &awaited),
             Action::LimitWaitRead(target, asked, answer) => {
                 return self.limit_wait_read(target, &asked, answer);
             }
@@ -4287,6 +4289,10 @@ impl Cagents {
                 {
                     runtime.copy_feedback = None;
                 }
+            }
+            Action::JumpToLatest(target) => {
+                let latest = self.handle_chat_action(Action::Latest(target));
+                return Task::batch([latest, self.key_goes_to_composer(target.card)]);
             }
             Action::Latest(target) => {
                 let Some(runtime) = self.chat_runtime_mut(target) else {

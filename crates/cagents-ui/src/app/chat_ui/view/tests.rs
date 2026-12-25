@@ -5,7 +5,7 @@ use crate::app::chat_ui::test_support::{
     click, coded_key, laid_out, mount_focused, mounted_chat, operated, said, texts,
 };
 use crate::app::chat_ui::tests::chat_runtime;
-use crate::app::dialog_ui::tests::key_press;
+use crate::app::dialog_ui::tests::{key_control, key_press};
 use crate::chat::waiting_work::{For, Sender};
 
 mod completion_choices;
@@ -18765,6 +18765,18 @@ fn the_new_activity_jump_floats_over_the_transcript_without_taking_a_row() {
     assert!(main.y - (jump.y + jump.height) < 2.0 * LATEST_JUMP_BAND);
     let centre = jump.x + jump.width / 2.0;
     assert!((centre - 300.0).abs() < 1.0, "{jump:?}");
+    let (pressed, _) = key_control(
+        runtime.latest_jump(false).unwrap(),
+        card_control_id(runtime.target.card, LATEST_JUMP),
+        key_press(keyboard::key::Named::Enter),
+    );
+    assert!(
+        matches!(
+            pressed.as_slice(),
+            [Message::ChatUi(Action::JumpToLatest(target))] if *target == runtime.target
+        ),
+        "{pressed:?}"
+    );
     // Disconnected, it stays, unable to act.
     runtime.disconnected = true;
     let (disconnected, _) = strip_scene(&runtime);
