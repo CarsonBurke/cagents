@@ -76,6 +76,10 @@ impl PrCheckoutFailure {
             retained_ref: None,
         }
     }
+
+    fn cancelled(path: &Path) -> Self {
+        Self::refused(path, "The checkout was cancelled. Nothing was changed.")
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -281,6 +285,10 @@ impl<E: ProcessExecutor> RepositoryService<E> {
 
     /// Execute a confirmed plan. Refusal and partial outcomes never authorize
     /// opening a checkout as if it matched the reviewed pull-request head.
+    ///
+    /// Cancelling ends it until it begins to change the checkout or its
+    /// configuration, and leaves nothing of it behind. After that it runs to
+    /// its end, since stopping partway would leave a person to sort it out.
     pub fn reconcile_existing_pr_checkout(
         &self,
         plan: &ExistingPrCheckoutPlan,

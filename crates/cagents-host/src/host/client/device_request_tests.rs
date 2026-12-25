@@ -15,6 +15,7 @@ use std::{
 };
 
 mod device_files;
+mod pull_request_checkouts;
 mod repository_changes;
 mod worktree_creation;
 mod worktree_deletion;

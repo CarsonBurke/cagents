@@ -2,12 +2,17 @@
 //! out here, or asked of the selected device.
 
 use super::*;
-use crate::{device_service::Unanswered, repository::WorktreeOperationState, terminal_ipc::named};
+use crate::{
+    device_service::{Unanswered, repository_change},
+    repository::WorktreeOperationState,
+    terminal_ipc::named,
+};
 use std::time::Duration;
 
 /// Follows "NAME runs an older cagents that".
 const CANNOT_CREATE: &str = "can't set up and follow a new worktree for another computer";
-const CANNOT_CHECK_OUT: &str = "can't check a pull request out for another computer";
+pub(crate) const CANNOT_CHECK_OUT: &str = "can't check a pull request out for another computer";
+const CANNOT_CANCEL_CHECKOUT: &str = "can't cancel a checkout, so this one runs to its end";
 
 fn ask(request: &Request, cancel: &CancellationToken) -> Result<Reply, Unanswered> {
     let (within, cannot) = match request {
@@ -181,6 +186,20 @@ pub fn prepare_pull_request(
     }
 }
 
+/// Why [`reconcile_confirmed_pull_request`] runs to its end whatever is asked,
+/// as the device said when the checkout was prepared, or nothing where it can
+/// be cancelled.
+pub fn checkout_runs_to_its_end() -> Option<String> {
+    (crate::device::is_remote() && !repository_change::device_stops_changes()).then(|| {
+        crate::device_service::device_outdated(
+            crate::device::selected().map(|device| device.name.as_str()),
+            CANNOT_CANCEL_CHECKOUT,
+        )
+    })
+}
+
+/// Checks out what `plan` was confirmed for. Cancelling it leaves the checkout
+/// as it was, or lets it finish where it had begun to change that.
 pub fn reconcile_confirmed_pull_request(
     plan: &ExistingPrCheckoutPlan,
     cancel: &CancellationToken,
@@ -188,14 +207,16 @@ pub fn reconcile_confirmed_pull_request(
     if !crate::device::is_remote() {
         return reconcile_pull_request(plan, cancel);
     }
-    // Never hung up on: it changes a checkout, and only its answer says how
-    // far it got.
-    match ask(
-        &Request::ReconcilePullRequest(Box::new(plan.clone())),
-        &CancellationToken::new(),
-    )? {
-        Reply::Reconciled(receipt) => Ok(*receipt),
-        reply => unexpected(reply).map_err(String::from),
+    repository_change::check_out(plan, cancel).map_err(checkout_failure)
+}
+
+/// Only its answer says how far a checkout got.
+fn checkout_failure(failure: repository_change::Failure) -> String {
+    match failure {
+        repository_change::Failure::Failed(reason) => reason,
+        repository_change::Failure::Unknown(reason) => {
+            format!("{reason} The checkout may or may not have finished.")
+        }
     }
 }
 

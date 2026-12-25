@@ -533,6 +533,75 @@ fn transaction<E: ProcessExecutor>(
     Ok(())
 }
 
+/// Runs `transaction` with a token that `cancellation` cancels only until the
+/// transaction begins to change the checkout. Its script and this decide which
+/// came first by creating the same directory, so a checkout that has begun is
+/// never cut short, and a cancelled one never begins.
+fn until_effects(
+    cancellation: &CancellationToken,
+    private: &Path,
+    transaction: impl FnOnce(&CancellationToken) -> Result<(), String>,
+) -> Result<(), String> {
+    let stop = CancellationToken::default();
+    let (wake, woken) = std::sync::mpsc::sync_channel(1);
+    std::thread::scope(|scope| {
+        let stop = &stop;
+        // Holds the only sender, so dropping it ends the watch.
+        let watched = cancellation.register_signal(wake);
+        std::thread::Builder::new()
+            .name("checkout-cancel".into())
+            .spawn_scoped(scope, move || {
+                while !cancellation.is_cancelled() {
+                    if woken.recv().is_err() {
+                        return;
+                    }
+                }
+                if fs::create_dir(private.join("decided")).is_ok() {
+                    stop.cancel();
+                }
+            })
+            .map_err(|error| error.to_string())?;
+        let result = transaction(stop);
+        drop(watched);
+        result
+    })
+}
+
+/// How long removing what a cancelled checkout fetched may take, repository
+/// policy included.
+const DISCARD_WITHIN: Duration = Duration::from_secs(10);
+
+/// Removes the reference a cancelled checkout fetched the pull request into,
+/// if it got that far.
+fn discard_fetched<E: ProcessExecutor>(
+    service: &RepositoryService<E>,
+    pinned: &PinnedDirectories,
+    private_ref: &str,
+) -> Result<(), String> {
+    let settling = CancellationToken::default();
+    let listed =
+        pinned
+            .command(service, true)?
+            .args(["for-each-ref", "--format=%(refname)", private_ref]);
+    let listed = service
+        .run_checked(&listed, &settling)
+        .map_err(|error| error.reported_detail())?;
+    if !listed.stdout.is_empty() {
+        let delete = pinned
+            .command(service, false)?
+            .args(["update-ref", "-d", private_ref])
+            .timeout(DISCARD_WITHIN);
+        service
+            .run_checked(&delete, &settling)
+            .map_err(|error| error.reported_detail())?;
+    }
+    // A fetch that ended before it wrote the reference leaves its directory.
+    if let (Ok(common), Some(directory)) = (pinned.path(2), Path::new(private_ref).parent()) {
+        let _ = fs::remove_dir(common.join(directory));
+    }
+    Ok(())
+}
+
 /// Keep accepted-operation ownership until every holder has closed the original
 /// flock description. Cancellation requests do not mean detached children exited.
 /// A flock cannot attribute the holder: an unrelated fork can inherit this
@@ -649,11 +718,15 @@ pub(super) fn reconcile<E: ProcessExecutor>(
     cancellation: &CancellationToken,
 ) -> Result<VerifiedPrCheckout, PrCheckoutFailure> {
     let refuse = |detail: String| PrCheckoutFailure::refused(confirmed.path(), detail);
-    let plan = &service.recheck_existing_pr_checkout(
-        confirmed.request(),
-        confirmed.disposition(),
-        cancellation,
-    )?;
+    let plan = &service
+        .recheck_existing_pr_checkout(confirmed.request(), confirmed.disposition(), cancellation)
+        .map_err(|failure| {
+            if cancellation.is_cancelled() {
+                PrCheckoutFailure::cancelled(confirmed.path())
+            } else {
+                failure
+            }
+        })?;
     if plan.plan().map_err(refuse)? != *confirmed {
         return Err(refuse(
             "The checkout changed after confirmation; refresh and review its new state".into(),
@@ -716,7 +789,9 @@ pub(super) fn reconcile<E: ProcessExecutor>(
     let private_ref = format!("refs/cagents/pr-checkout/{}/head", Uuid::new_v4());
     let mut changed = false;
     let mut expected_final = plan.clone();
-    let attempt = (|| -> Result<(), String> {
+    // For what follows the first change, which a cancel no longer stops.
+    let settling = CancellationToken::default();
+    let mut attempt = (|| -> Result<(), String> {
         // Effect-free capability proof: no repository policy or checkout runs.
         transaction(
             service,
@@ -743,7 +818,7 @@ pub(super) fn reconcile<E: ProcessExecutor>(
                 &mut changed,
             )?;
             let current = service
-                .recheck_existing_pr_checkout(&plan.request, plan.disposition, cancellation)
+                .recheck_existing_pr_checkout(&plan.request, plan.disposition, &settling)
                 .map_err(|error| error.to_string())?;
             if current.disposition != PrCheckoutDisposition::OpenPreservingLocal
                 || current.worktree != plan.worktree
@@ -763,7 +838,7 @@ pub(super) fn reconcile<E: ProcessExecutor>(
                 private.path(),
                 &lease,
                 true,
-                cancellation,
+                &settling,
             )?;
             expected_final = current;
             return Ok(());
@@ -833,7 +908,11 @@ pub(super) fn reconcile<E: ProcessExecutor>(
             )?;
         }
         let settled = service
-            .recheck_existing_pr_checkout(&plan.request, plan.disposition, cancellation)
+            .recheck_existing_pr_checkout(
+                &plan.request,
+                plan.disposition,
+                if changed { &settling } else { cancellation },
+            )
             .map_err(|error| error.to_string())?;
         // Repair intentionally changes only tracking configuration. Every
         // physical identity and the exact original commit must still match.
@@ -847,15 +926,22 @@ pub(super) fn reconcile<E: ProcessExecutor>(
         {
             return Err("The checkout changed while its upstream was configured; inspect the retained operation".into());
         }
-        transaction(
-            service,
-            &settled,
-            &pinned,
-            private.path(),
-            &lease,
-            false,
-            cancellation,
-        )?;
+        let update = |cancellation: &CancellationToken| {
+            transaction(
+                service,
+                &settled,
+                &pinned,
+                private.path(),
+                &lease,
+                false,
+                cancellation,
+            )
+        };
+        if changed {
+            update(&settling)?;
+        } else {
+            until_effects(cancellation, private.path(), update)?;
+        }
         changed = true;
         // Cleanup is also a Git mutation that can invoke repository policy.
         // Keep its descendants inside the operation lease and perform final
@@ -870,14 +956,12 @@ pub(super) fn reconcile<E: ProcessExecutor>(
             ])
             .inherit_file(lease.clone())
             .map_err(|error| error.to_string())?;
-        service
-            .run_checked(&cleanup, cancellation)
-            .map_err(|error| {
-                format!("Checkout updated, but private-ref cleanup was refused: {error}")
-            })?;
+        service.run_checked(&cleanup, &settling).map_err(|error| {
+            format!("Checkout updated, but private-ref cleanup was refused: {error}")
+        })?;
         drop(cleanup);
         let current = service
-            .recheck_existing_pr_checkout(&plan.request, plan.disposition, cancellation)
+            .recheck_existing_pr_checkout(&plan.request, plan.disposition, &settling)
             .map_err(|error| error.to_string())?;
         pinned.check(plan)?;
         if current.disposition != PrCheckoutDisposition::AlreadyCurrent
@@ -897,7 +981,7 @@ pub(super) fn reconcile<E: ProcessExecutor>(
             private.path(),
             &lease,
             true,
-            cancellation,
+            &settling,
         )?;
         expected_final = current;
         Ok(())
@@ -932,6 +1016,21 @@ pub(super) fn reconcile<E: ProcessExecutor>(
     let effects = changed
         || private.path().join("checkout-started").exists()
         || private.path().join("ref-committed").exists();
+    // Whoever held the lease was one of the commands the cancel ended, and
+    // none of them had begun to change the checkout.
+    if !effects
+        && cancellation.is_cancelled()
+        && let Err(detail) = attempt
+    {
+        match discard_fetched(service, &pinned, &private_ref) {
+            Ok(()) => return Err(PrCheckoutFailure::cancelled(plan.path())),
+            Err(error) => {
+                attempt = Err(format!(
+                    "{detail}. What it had fetched could not be removed: {error}"
+                ));
+            }
+        }
+    }
     if let Err(detail) = attempt.and(lease_settlement) {
         let current = state();
         let detail = format!(

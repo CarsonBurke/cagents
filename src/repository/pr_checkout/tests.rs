@@ -1665,11 +1665,11 @@ exec /usr/bin/git "$@"
 }
 
 #[test]
-fn cancellation_after_native_index_publication_retains_partial_state() {
+fn cancelling_once_the_checkout_is_being_updated_lets_it_finish() {
     if isolated_fixture_case(concat!(
         module_path!(),
         "::",
-        stringify!(cancellation_after_native_index_publication_retains_partial_state)
+        stringify!(cancelling_once_the_checkout_is_being_updated_lets_it_finish)
     )) {
         return;
     }
@@ -1707,12 +1707,12 @@ printf paused > "$CAGENTS_PR_GITDIR_FD/checkout-paused"
         );
         cancel.cancel();
         fs::write(fixture.root.join(".git/release-checkout"), b"release").unwrap();
-        let failure = worker.join().unwrap().unwrap_err();
-        assert_eq!(failure.kind, PrCheckoutFailureKind::PartialOrUnknown);
+        let receipt = worker.join().unwrap().unwrap();
+        assert_eq!(receipt.head(), &new);
     });
     assert_eq!(
         git_text(&fixture.root, &["rev-parse", "HEAD"]),
-        fixture.original.as_str()
+        new.as_str()
     );
     assert_eq!(
         git_text(&fixture.root, &["symbolic-ref", "HEAD"]),
@@ -1722,6 +1722,100 @@ printf paused > "$CAGENTS_PR_GITDIR_FD/checkout-paused"
         fs::read(fixture.root.join("file")).unwrap(),
         b"native new\n"
     );
+    assert_eq!(git_text(&fixture.root, &["status", "--porcelain"]), "");
+}
+
+/// Cancels a checkout held up in a hook as it prepares to write `reference`.
+fn cancelled_while_a_hook_holds(reference: &str) {
+    let fixture = Fixture::new(true);
+    let new = fixture.advance(|root| fs::write(root.join("file"), "new\n").unwrap());
+    // Another checkout's, which isn't this one's to remove.
+    let kept = "refs/cagents/pr-checkout/another/head";
+    run_git(&fixture.root, &["update-ref", kept, "HEAD"]);
+    let plan = fixture.prepare(&fixture.request(new));
+    let entries = || {
+        let mut entries = fs::read_dir(fixture.root.join(".git"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect::<Vec<_>>();
+        entries.sort();
+        entries
+    };
+    let state = || {
+        (
+            git_text(&fixture.root, &["for-each-ref"]),
+            git_text(&fixture.root, &["status", "--porcelain=v2", "--branch"]),
+            fs::read(fixture.root.join(".git/config")).unwrap(),
+            fs::read(fixture.root.join("file")).unwrap(),
+        )
+    };
+    let hook = fixture.root.join(".git/hooks/reference-transaction");
+    let ran = fixture.root.join(".git/hook-ran");
+    let script = r#"#!/bin/sh
+[ "$1" = prepared ] && /usr/bin/grep -qF ' REFERENCE' || exit 0
+echo $$ > 'RAN.new'
+/bin/mv 'RAN.new' 'RAN'
+exec /bin/sleep 90
+"#;
+    fs::write(
+        &hook,
+        script
+            .replace("REFERENCE", reference)
+            .replace("RAN", ran.to_str().unwrap()),
+    )
+    .unwrap();
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o700)).unwrap();
+    let (before, held) = (state(), entries());
+
+    let cancel = CancellationToken::default();
+    let failure = std::thread::scope(|scope| {
+        let worker = scope.spawn(|| {
+            fixture
+                .service
+                .reconcile_existing_pr_checkout(&plan, &cancel)
+        });
+        let deadline = Instant::now() + crate::test_timing::EVENTUALLY;
+        while !ran.exists() && !worker.is_finished() {
+            assert!(Instant::now() < deadline, "the hook was never reached");
+            thread::sleep(Duration::from_millis(5));
+        }
+        cancel.cancel();
+        worker.join().unwrap().unwrap_err()
+    });
+    assert_eq!(
+        failure,
+        PrCheckoutFailure::cancelled(&fixture.root.canonicalize().unwrap())
+    );
+    fs::remove_file(&ran).unwrap();
+    assert_eq!(state(), before);
+    assert_eq!(entries(), held, "the operation left something behind");
+    let references = fs::read_dir(fixture.root.join(".git/refs/cagents/pr-checkout")).unwrap();
+    assert_eq!(references.count(), 1, "only the other checkout's is kept");
+}
+
+#[test]
+fn cancelling_a_fetch_leaves_the_checkout_and_nothing_else() {
+    if isolated_fixture_case(concat!(
+        module_path!(),
+        "::",
+        stringify!(cancelling_a_fetch_leaves_the_checkout_and_nothing_else)
+    )) {
+        return;
+    }
+    cancelled_while_a_hook_holds("refs/cagents/pr-checkout/");
+}
+
+/// By then the pull request has been fetched, and Git holds the branch.
+#[test]
+fn cancelling_before_the_checkout_is_updated_removes_what_was_fetched() {
+    if isolated_fixture_case(concat!(
+        module_path!(),
+        "::",
+        stringify!(cancelling_before_the_checkout_is_updated_removes_what_was_fetched)
+    )) {
+        return;
+    }
+    cancelled_while_a_hook_holds("refs/heads/feature");
 }
 
 #[test]
