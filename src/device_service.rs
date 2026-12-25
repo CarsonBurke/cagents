@@ -53,6 +53,7 @@ pub mod file_download;
 pub mod file_replace;
 pub mod file_upload;
 pub mod image_upload;
+pub mod project_trust;
 pub mod stored_image;
 pub mod worktree_removal;
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -3249,7 +3250,8 @@ pub enum Unanswered {
     /// The daemon predates the operation, so it wasn't asked, in what the
     /// caller's `outdated` says.
     Outdated(String),
-    /// The daemon carried the operation out and refused it, in its own words.
+    /// The daemon refused the operation, or carried it out and it failed, in
+    /// its own words. Asking again gets the same answer.
     Refused(String),
     /// The daemon wasn't reached, or didn't take the operation up, as when it
     /// is busy; asking again may do.
@@ -3299,7 +3301,9 @@ pub(crate) fn request_named<R: crate::terminal_ipc::named::Operation>(
             cannot,
         ))),
         Err(crate::control::ControlError::Remote {
-            code: crate::terminal_ipc::ProtocolErrorCode::InvalidRequest,
+            code:
+                crate::terminal_ipc::ProtocolErrorCode::InvalidRequest
+                | crate::terminal_ipc::ProtocolErrorCode::PermissionDenied,
             message,
             ..
         }) => Err(Unanswered::Refused(message)),

@@ -85,6 +85,8 @@ A repository can carry configuration for the agents that work in it. Claude Code
 
 To be asked instead, turn off **Trust your projects in chats** under **Settings → Projects → Trust**. When you send the first message of a chat in a project that brings something, the chat says what that is and offers **Trust project** and **Don't trust**. Your message is sent after either answer. A chat of a project you don't trust says what is off. The same setting lists your projects and any other folder you answered for, so you can [turn one off](#turn-a-project-off) or change an answer; a change applies the next time a chat there is started or resumed.
 
+The answers belong to the computer the chats run on. In a window that works with [another device](devices.md), **Trust** shows and changes that device's answers, and nothing in this computer's settings. While the device can't be reached, or if its cagents is too old to be asked, the page says so and shows no switches.
+
 | Provider | What trusting a project turns on in a chat |
 | --- | --- |
 | Claude Code | The permission rules and extra folders in the project's `.claude/settings.json` and `.claude/settings.local.json`, and MCP servers in `.mcp.json` that run a command for their headers. Its hooks and other MCP servers run in a chat either way. Hooks and MCP servers that belong to one of the project's subagents stay off until you trust the folder in Claude Code itself |

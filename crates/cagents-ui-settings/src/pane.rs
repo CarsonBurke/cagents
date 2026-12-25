@@ -28,6 +28,10 @@ use super::{
     shortcut_conflicts::{self, DraftShortcut},
 };
 
+mod device_trust;
+
+pub use device_trust::{DeviceAnswers, Trust, reset_trust_detail};
+
 #[derive(Debug, Clone)]
 pub enum Action {
     SelectSettingsCategory(SettingsCategory),
@@ -46,6 +50,8 @@ pub enum Action {
         project: String,
         trusted: bool,
     },
+    /// Asks the window's device again which projects it trusts.
+    ReadDeviceTrust,
     ResetSettings,
     SetDefaultAccount(account::AccountId),
     SetAutomaticAccount(agent::Provider),
@@ -432,34 +438,13 @@ fn trust_settings<'a>(
     let mut settings = vec![
         toggle(
             SettingsField::TrustProjectsInChats,
-            "Uses the permission rules, tools and settings a project brings. When off, a chat asks first, unless you already trusted the project in the provider. In a terminal, the provider asks you itself.",
+            device_trust::detail("a chat asks first"),
             draft.trust_projects_in_chats,
         )
         .keywords("trust folder workspace MCP hooks security trust_projects_in_chats"),
     ];
     if !answers.is_empty() {
-        let switches = answers.iter().map(|answer| -> Element<'a, Action> {
-            let project = answer.project.clone();
-            let toggle = ui_controls::field::toggle(answer.trusted)
-                .label(answer.name.clone())
-                .spacing(space::M)
-                .width(Length::Fill)
-                .on_toggle(move |trusted| Action::TrustProject {
-                    project: project.clone(),
-                    trusted,
-                });
-            let Some(folder) = &answer.off_with else {
-                return toggle.into();
-            };
-            widget::column::with_children(vec![
-                toggle.into(),
-                design::caption(format!("Off with {folder}"))
-                    .class(cosmic::theme::Text::Custom(design::muted_text))
-                    .into(),
-            ])
-            .width(Length::Fill)
-            .into()
-        });
+        let switches = answers.iter().map(|answer| project_switch(answer, true));
         settings.push(
             setting_field(
                 "Trusted projects",
@@ -475,6 +460,31 @@ fn trust_settings<'a>(
     settings
 }
 
+/// Whether chats trust a project, and the folder it is off with. Turning it on
+/// there answers for this one alone.
+fn project_switch<'a>(answer: &ProjectAnswer, enabled: bool) -> Element<'a, Action> {
+    let project = answer.project.clone();
+    let toggle = ui_controls::field::toggle(answer.trusted)
+        .label(answer.name.clone())
+        .spacing(space::M)
+        .width(Length::Fill)
+        .on_toggle_maybe(enabled.then_some(move |trusted| Action::TrustProject {
+            project: project.clone(),
+            trusted,
+        }));
+    let Some(folder) = &answer.off_with else {
+        return toggle.into();
+    };
+    widget::column::with_children(vec![
+        toggle.into(),
+        design::caption(format!("Off with {folder}"))
+            .class(cosmic::theme::Text::Custom(design::muted_text))
+            .into(),
+    ])
+    .width(Length::Fill)
+    .into()
+}
+
 /// `setting`, which the daemon reads from the settings of the computer it runs
 /// on. A window that works with `device` can't change it there, so it says
 /// where to.
@@ -482,6 +492,19 @@ fn daemon_setting<'a>(setting: Setting<'a, Action>, device: Option<&str>) -> Set
     match device {
         Some(device) => setting.set_elsewhere(chosen_on(device)),
         None => setting,
+    }
+}
+
+/// What a reset leaves as it is. A window that works with `device` doesn't
+/// show this computer's trusted projects, so it doesn't reset them.
+fn reset_detail(device: Option<&str>, trust_unreadable: bool) -> Cow<'static, str> {
+    match device {
+        Some(device) => format!(
+            "Your chats, channels and accounts stay. {}",
+            reset_trust_detail(device, trust_unreadable)
+        )
+        .into(),
+        None => "Your chats, channels and accounts stay. Chats trust your projects again.".into(),
     }
 }
 
@@ -616,8 +639,9 @@ pub struct SettingsContext<'a> {
     pub accounts: Vec<(agent::Provider, Vec<DefaultChoice>)>,
     /// Every provider, in the order the app lists them, and how it stands.
     pub providers: Vec<(agent::Provider, Cow<'a, str>)>,
-    /// The projects the person added.
-    pub project_trust: Vec<ProjectAnswer>,
+    pub project_trust: Trust<'a>,
+    /// This computer's settings file can't say which projects chats trust.
+    pub trust_unreadable: bool,
     pub updates: UpdateSummary,
     /// How CEF browser frames are currently drawn, if a CEF host has reported it.
     pub browser_frames: Option<Cow<'a, str>>,
@@ -882,7 +906,7 @@ vec![settings_group("", "", fields),            settings_group(
                 vec![
                     setting_field(
                         "Reset all settings",
-                        "Your chats, channels and accounts stay. Chats trust your projects again.",
+                        reset_detail(context.device, context.trust_unreadable),
                         ui_controls::button::destructive("Reset…")
                             .name("Reset all settings")
                             .id(widget::Id::new("settings.reset"))
@@ -1038,21 +1062,7 @@ vec![settings_group("", "", fields),            settings_group(
                     )
                     .collect(),
                 ),
-                settings_group(
-                    "Trust",
-                    "",
-                    match context.device {
-                        // One line for the switch and the projects under it.
-                        Some(_) => trust_settings(draft, &[])
-                            .into_iter()
-                            .map(|setting| {
-                                daemon_setting(setting, context.device)
-                                    .keywords("trusted projects project_trust")
-                            })
-                            .collect(),
-                        None => trust_settings(draft, &context.project_trust),
-                    },
-                ),
+                settings_group("Trust", "", context.project_trust.settings(draft)),
                 settings_group(
                     "Work",
                     "",
@@ -2058,15 +2068,16 @@ fn settings_layout<'a>(
         );
         let accounts =
             "Preferences are saved on this computer. Default accounts and sign-ins are on";
+        let trust = format!("Trust is saved on {device}.");
         let scope = if searching {
-            format!("{accounts} {device}. {chosen_there}")
+            format!("{accounts} {device}. {trust} {chosen_there}")
         } else if category == SettingsCategory::Accounts {
             format!("{accounts} {device}.")
+        } else if category == SettingsCategory::Projects {
+            format!("{chosen_there} {trust} Other settings are saved on this computer.")
         } else if matches!(
             category,
-            SettingsCategory::General
-                | SettingsCategory::Projects
-                | SettingsCategory::Notifications
+            SettingsCategory::General | SettingsCategory::Notifications
         ) {
             format!("{chosen_there} Other settings are saved on this computer.")
         } else {
@@ -3265,6 +3276,12 @@ mod keyboard_table_tests {
         context.active_layout = active_layout;
         context.conflict_layout = conflict_layout;
         context.device = device;
+        if let Some(device) = device {
+            context.project_trust = Trust::Device {
+                device,
+                answers: DeviceAnswers::Unreached { again: false },
+            };
+        }
         let mut element = settings_layout(category, &draft, query, &context, width);
         let mut tree = Tree::new(element.as_widget());
         let node = element.as_widget_mut().layout(
@@ -3296,7 +3313,8 @@ mod keyboard_table_tests {
                 .into_iter()
                 .map(|provider| (provider, "Ready".into()))
                 .collect(),
-            project_trust: Vec::new(),
+            project_trust: Trust::Here(Vec::new()),
+            trust_unreadable: false,
             updates: UpdateSummary {
                 status: String::new(),
                 failed: false,
@@ -3340,12 +3358,16 @@ mod keyboard_table_tests {
         query: &str,
         dictation: DictationSettings<'_>,
     ) -> Vec<Announced> {
-        use iced::advanced::{Layout, layout, mouse, widget::Tree};
-        let renderer = ui_controls::accessibility_probe::headless_renderer();
         let draft = SettingsDraft::from_settings(settings);
         let invalid = HashMap::new();
         let context = test_context(&invalid, dictation);
-        let mut element = settings_layout(category, &draft, query, &context, 900.0);
+        announced_in(settings_layout(category, &draft, query, &context, 900.0))
+    }
+
+    /// Every named node of `element`, as assistive technology reads it.
+    fn announced_in(mut element: Element<'_, Action>) -> Vec<Announced> {
+        use iced::advanced::{Layout, layout, mouse, widget::Tree};
+        let renderer = ui_controls::accessibility_probe::headless_renderer();
         let mut tree = Tree::new(element.as_widget());
         let node = element.as_widget_mut().layout(
             &mut tree,
@@ -3376,6 +3398,152 @@ mod keyboard_table_tests {
             .iter()
             .find(|control| control.name == name)
             .unwrap_or_else(|| panic!("no control named {name:?} in {controls:#?}"))
+    }
+
+    fn device_trust(answers: DeviceAnswers<'_>) -> Group<'_, Action> {
+        let draft = SettingsDraft::from_settings(&AppSettings::default());
+        let trust = Trust::Device {
+            device: "amd",
+            answers,
+        };
+        settings_group("Trust", "", trust.settings(&draft))
+    }
+
+    /// A device's answers are switches only once it gave them, and one that
+    /// waits for the device can't be turned over again.
+    #[test]
+    fn a_devices_trust_switches_show_what_it_answered() {
+        let known = |saving, automatic_error, projects_error| {
+            device_trust(DeviceAnswers::Known {
+                automatic: false,
+                projects: vec![ProjectAnswer {
+                    project: "/work/example".into(),
+                    name: "example".into(),
+                    trusted: true,
+                    off_with: None,
+                }],
+                saving,
+                automatic_error,
+                projects_error,
+            })
+        };
+        for saving in [false, true] {
+            let controls = announced_in(known(saving, None, None).view("Projects", "").unwrap());
+            for name in [SettingsField::TrustProjectsInChats.label(), "example"] {
+                let switch = controls.iter().filter(|control| control.name == name);
+                assert!(
+                    switch.clone().any(|control| control.enabled) != saving,
+                    "{name} while saving: {saving}, {controls:#?}"
+                );
+                assert!(switch.count() > 0, "{name}");
+            }
+        }
+        let says = |group, expected: &str| {
+            laid_out_group(group)
+                .1
+                .iter()
+                .any(|(text, _)| text.contains(expected))
+        };
+        assert!(says(known(false, None, None), "chats on amd start without"));
+        assert!(says(
+            known(false, None, None),
+            "unless you already trusted the project in the provider"
+        ));
+        assert!(says(known(false, None, None), "New chats on amd leave out"));
+        assert!(says(known(false, Some("Not saved."), None), "Not saved."));
+        assert!(says(known(false, None, Some("Not saved.")), "Not saved."));
+    }
+
+    /// A project that is off with a folder around it says so on either
+    /// computer, and can be turned on by itself.
+    #[test]
+    fn a_project_off_with_a_folder_says_which_and_can_be_turned_on() {
+        let project = |name: &str, trusted, off_with: Option<&str>| ProjectAnswer {
+            project: format!("/work/{name}"),
+            name: name.into(),
+            trusted,
+            off_with: off_with.map(str::to_owned),
+        };
+        let projects = || {
+            vec![
+                project("inner", false, Some("/work")),
+                project("kept", true, None),
+            ]
+        };
+        let draft = SettingsDraft::from_settings(&AppSettings::default());
+        let here = || settings_group("Trust", "", Trust::Here(projects()).settings(&draft));
+        let there = || {
+            device_trust(DeviceAnswers::Known {
+                automatic: true,
+                projects: projects(),
+                saving: false,
+                automatic_error: None,
+                projects_error: None,
+            })
+        };
+        for group in [&here as &dyn Fn() -> Group<'static, Action>, &there] {
+            let texts = laid_out_group(group()).1;
+            let captions: Vec<_> = texts
+                .iter()
+                .filter(|(text, _)| text.starts_with("Off with"))
+                .map(|(text, _)| text.as_str())
+                .collect();
+            assert_eq!(captions, ["Off with /work"]);
+            let controls = announced_in(group().view("Projects", "").unwrap());
+            for name in ["inner", "kept"] {
+                assert!(
+                    controls
+                        .iter()
+                        .any(|control| control.name == name && control.enabled),
+                    "{name}: {controls:#?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_device_that_gave_no_answers_gets_words_instead_of_switches() {
+        for (answers, expected, elsewhere, controls) in [
+            (DeviceAnswers::Reading, "Reading from amd…", false, 0),
+            (
+                DeviceAnswers::Unreached { again: true },
+                "Couldn’t reach amd.",
+                true,
+                1,
+            ),
+            (
+                DeviceAnswers::Unreached { again: false },
+                "Couldn’t reach amd. This is read again once it’s connected.",
+                true,
+                0,
+            ),
+            (
+                DeviceAnswers::Outdated("amd runs an older cagents."),
+                "amd runs an older cagents.",
+                true,
+                0,
+            ),
+            (
+                DeviceAnswers::Refused("Not from here."),
+                "Not from here.",
+                true,
+                0,
+            ),
+            (
+                DeviceAnswers::Unusable,
+                "The settings.toml on amd can’t be read, so chats there don’t trust projects. Fix the file on amd.",
+                false,
+                1,
+            ),
+        ] {
+            let found = laid_out_group(device_trust(answers));
+            let says = |line: &str| found.1.iter().any(|(text, _)| text == line);
+            assert!(says(expected), "{expected}: {:?}", found.1);
+            assert_eq!(says(&chosen_on("amd")), elsewhere, "{expected}");
+            // The one control is Try again.
+            assert_eq!(found.0.len(), controls, "{expected}");
+            assert_eq!(says("Try again"), controls == 1, "{expected}");
+        }
     }
 
     /// A window that works with a device says where the device's
@@ -3591,6 +3759,12 @@ mod keyboard_table_tests {
                     SettingsCategory::Appearance,
                     "default accounts",
                     "Default accounts and sign-ins are on amd.",
+                ),
+                (SettingsCategory::Projects, "", "Trust is saved on amd."),
+                (
+                    SettingsCategory::Appearance,
+                    "trust",
+                    "Trust is saved on amd.",
                 ),
                 (
                     SettingsCategory::General,
@@ -4019,6 +4193,40 @@ mod keyboard_table_tests {
         let about = announced(SettingsCategory::About, "", DictationSettings::default());
         let last = about.last().expect("About has controls");
         assert_eq!(last.name, "Reset all settings");
+    }
+
+    /// A reset in a device's window leaves trust alone on both computers, and
+    /// says so by the device's name.
+    #[test]
+    fn the_reset_says_what_it_leaves_of_trust() {
+        let says = |device, expected: &str| {
+            laid_out_with(SettingsCategory::About, 700.0, None, "", device)
+                .1
+                .iter()
+                .any(|(text, _)| text.contains(expected))
+        };
+        let again = "Chats trust your projects again.";
+        let stays = "stays as it is, on this computer and on amd.";
+        assert!(says(None, again) && !says(None, stays));
+        assert!(says(Some("amd"), stays) && !says(Some("amd"), again));
+
+        let draft = SettingsDraft::from_settings(&AppSettings::default());
+        let invalid = HashMap::new();
+        let mut context = test_context(&invalid, DictationSettings::default());
+        context.device = Some("amd");
+        context.trust_unreadable = true;
+        let reset = settings_category_controls(SettingsCategory::About, &draft, &context, false)
+            .pop()
+            .unwrap();
+        let unreadable = format!(
+            "Your chats, channels and accounts stay. {}",
+            reset_trust_detail("amd", true)
+        );
+        let found = laid_out_group(reset).1;
+        assert!(
+            found.iter().any(|(text, _)| text.contains(&unreadable)),
+            "{found:?}"
+        );
     }
 
     /// Every control of a setting is on the page its category names, so a

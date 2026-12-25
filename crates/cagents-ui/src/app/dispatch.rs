@@ -3100,12 +3100,8 @@ impl Cagents {
                 crate::settings_widgets::reveal_content_start()
             }
             Message::SettingsChanged { field, value } => self.apply_setting_input(field, value),
-            Message::TrustProject { project, trusted } => {
-                self.settings.project_trust.insert(project, trusted);
-                let save = self.save_settings_task(false);
-                self.refresh_settings_feedback();
-                save
-            }
+            Message::TrustProject { project, trusted } => self.trust_project(project, trusted),
+            Message::DeviceProjectTrust(action) => self.update_device_project_trust(action),
             Message::SettingsDraftChanged { field, value } => {
                 self.queue_setting_input(field, value)
             }
@@ -4029,6 +4025,8 @@ impl Cagents {
         projection_stage!("automation_accounts", self.sync_automation_accounts());
         let installs = projection_stage!("installs", self.sync_installs());
         let start_page = projection_stage!("start_page", self.sync_start_page());
+        let device_trust =
+            projection_stage!("device_project_trust", self.sync_device_project_trust());
         // Last, after everything above that may change the accounts, so the
         // frame this update ends in reads its conversations' account choices.
         projection_stage!(
@@ -4052,6 +4050,7 @@ impl Cagents {
             arrived,
             installs,
             start_page,
+            device_trust,
         ])
     }
 }

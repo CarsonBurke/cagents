@@ -226,6 +226,7 @@ pub(super) fn user_workspace_message_blocked_while_modal(message: &Message) -> b
         | Message::SelectConflictLayout(_)
         | Message::SettingsChanged { .. }
         | Message::TrustProject { .. }
+        | Message::DeviceProjectTrust(device_project_trust::Action::Retry)
         | Message::SettingsDraftChanged { .. }
         | Message::ResetSettings
         | Message::DismissStatus => true,
@@ -428,6 +429,7 @@ pub(super) fn user_message_blocked_during_update(message: &Message) -> bool {
                 | Message::SelectConflictLayout(_)
                 | Message::SettingsChanged { .. }
                 | Message::TrustProject { .. }
+                | Message::DeviceProjectTrust(device_project_trust::Action::Retry)
                 | Message::SettingsDraftChanged { .. }
                 | Message::ResetSettings
                 | Message::ConfirmResetSettings
