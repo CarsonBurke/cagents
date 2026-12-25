@@ -95,9 +95,13 @@ fn remote_ui_launch_timeout() -> Duration {
 }
 
 /// Whether `command` starts a window on a device, which every launch of one
-/// names with `--device`.
+/// names with `--device`. The name `local` is this computer.
 fn opens_device_window(command: &Command) -> bool {
-    command.get_args().any(|argument| argument == "--device")
+    command
+        .get_args()
+        .skip_while(|argument| *argument != "--device")
+        .nth(1)
+        .is_some_and(|device| device != "local")
 }
 
 /// The development runner's foreground UI writes to this file. Its other
@@ -797,5 +801,8 @@ mod tests {
         let mut local = Command::new("cagents-ui");
         local.args(["--new-window", "--window", "device-build-host"]);
         assert!(!opens_device_window(&local));
+        let mut chosen = Command::new("cagents-ui");
+        chosen.args(["--device", "local", "--window", "work"]);
+        assert!(!opens_device_window(&chosen));
     }
 }
