@@ -7,6 +7,7 @@ mod reconcile;
 pub(super) mod seed_refusal;
 mod settled_publication;
 mod settlement;
+mod strip_move;
 mod sync;
 mod view_index;
 
@@ -19,6 +20,7 @@ use crate::workspace_model::{
     views::{self, Change, Pane, PendingPaneClose, Scope, View},
 };
 mod removal;
+pub(super) use strip_move::StripMove;
 /// What became of a pane closed before its views answered, once they have.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum DeferredCapture {
@@ -217,13 +219,12 @@ pub(super) enum FirstSendAdmission {
 
 /// Why a saved channel's checkout was not shared.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(in crate::app) enum CheckoutRefusal {
-    /// This window found something at the saved path that is not one of
-    /// the project's worktrees.
+pub enum CheckoutRefusal {
+    /// Something at the saved path is not one of the project's worktrees.
     Occupied,
     /// The checkout couldn't be confirmed, here or by the daemon, for
-    /// `error`, the most precise reason known. `present` when this window
-    /// found something at the saved path, which then wasn't removed.
+    /// `error`, the most precise reason known. `present` when something
+    /// is at the saved path, which then wasn't removed.
     Failed { error: String, present: bool },
 }
 
@@ -705,6 +706,9 @@ pub(super) struct State {
     pub(super) automation_agent_floor: u64,
     /// Retain an exact source only while a withdrawn pane still projects here.
     withdrawn_automation_agents: HashMap<CardId, crate::agent_execution::Agent>,
+    /// The conversation each hidden run's chat last showed here, which storage
+    /// still holds for it, so that it can return with the one it has now.
+    detached_chats: HashMap<CardId, crate::chat::Session>,
     /// Exact closed pane identities, retained across reconnects to this registry.
     pub(super) closed: HashSet<CardId>,
     /// Line reveal request IDs already seen by this window (including baseline
@@ -1169,6 +1173,7 @@ impl State {
             metadata_revisions,
             automation_agent_floor,
             withdrawn_automation_agents,
+            detached_chats,
             closed,
             seen_reveals,
             pending_reveals,
@@ -1261,6 +1266,7 @@ impl State {
             metadata_revisions: metadata_revisions.clone(),
             automation_agent_floor: *automation_agent_floor,
             withdrawn_automation_agents: withdrawn_automation_agents.clone(),
+            detached_chats: detached_chats.clone(),
             closed: closed.clone(),
             seen_reveals: seen_reveals.clone(),
             pending_reveals: pending_reveals.clone(),

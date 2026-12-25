@@ -167,7 +167,11 @@ mod tests {
             settings,
             "the reader's own file is never changed"
         );
-        let copy = serde_json::from_slice(&fs::read(home.join(FILE)).unwrap()).unwrap();
+        let mut copy: Value = serde_json::from_slice(&fs::read(home.join(FILE)).unwrap()).unwrap();
+        // A daemon adds hooks of its own, which are no one's settings.
+        if !settings.contains("hooks") {
+            copy.as_object_mut().unwrap().remove("hooks");
+        }
         (copy, home::left_out(Provider::Claude, Some(&system), &home))
     }
 
