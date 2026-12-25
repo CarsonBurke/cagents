@@ -13,15 +13,15 @@ use crate::terminal_ipc::named::{
     CandidateItemsReply, CandidateList, CandidateRevision, ChatAccountRoute, ChatAnswerPending,
     ChatAnswerPendingReply, ChatAutomations, ChatChildren, ChatContinueOn, ChatFind, ChatFindReply,
     ChatLatest, ChatLatestReply, ChatOpenHistory, ChatOpenHistoryReply, ChatOwnWindow,
-    ChatPendingRequests, ChatPendingRequestsReply, ChatReopens, ChatRunningCommands,
-    ChatRunningCommandsReply, ChatSent, ChatSentReply, ChatSettle, ChatStop, ChatStopReply,
-    ChatUnfinished, ChatUnfinishedReply, ChatWaitingWork, ChatWaitingWorkReply, CheckoutChannel,
-    HostedChat, InterruptAgent, LimitWaitChange, LimitWaits, MergePullRequest,
-    MergePullRequestReply, MobileSession, MobileSessions, MobileSessionsV2, NamedEnvelope,
-    Operation, PendingRequestLine, PhoneWatching, PhoneWatchingReply, PrepareTerminalTranscript,
-    PresentNotices, PresentNoticesReply, Recorded, RecoverTerminal, RemoveAgentName,
-    ReopenObservedProject, ReopenObservedProjectReply, ResolveExistingChat, RoutingUsage,
-    SearchFiles, SendOnce, SessionListing, SessionListingV2, ShowDeviceNotices,
+    ChatPendingRequests, ChatPendingRequestsReply, ChatReopens, ChatRequestTime, ChatRequestTimes,
+    ChatRequestTimesReply, ChatRunningCommands, ChatRunningCommandsReply, ChatSent, ChatSentReply,
+    ChatSettle, ChatStop, ChatStopReply, ChatUnfinished, ChatUnfinishedReply, ChatWaitingWork,
+    ChatWaitingWorkReply, CheckoutChannel, HostedChat, InterruptAgent, LimitWaitChange, LimitWaits,
+    MergePullRequest, MergePullRequestReply, MobileSession, MobileSessions, MobileSessionsV2,
+    NamedEnvelope, Operation, PendingRequestLine, PhoneWatching, PhoneWatchingReply,
+    PrepareTerminalTranscript, PresentNotices, PresentNoticesReply, Recorded, RecoverTerminal,
+    RemoveAgentName, ReopenObservedProject, ReopenObservedProjectReply, ResolveExistingChat,
+    RoutingUsage, SearchFiles, SendOnce, SessionListing, SessionListingV2, ShowDeviceNotices,
     ShowDeviceNoticesReply, StartAgent, StartAgentReply, StartAttached, StartAttachedReply,
     StartUpdate, StartUpdateReply, StewardQueue, StewardQueueReply, TerminalHookActivity,
     UpdateInterruptionImpact, UpdateStatus, UpdateStatusReply, UsageReport, UsageReportReply,
@@ -394,6 +394,7 @@ fn dispatch(
         Some(ChatPendingRequests::CAPABILITY) => {
             chats::pending_requests(host, client_id, stream, frame, proof)
         }
+        Some(ChatRequestTimes::CAPABILITY) => chats::request_times(host, client_id, frame, proof),
         Some(ArtifactShow::CAPABILITY) => agents::show_artifact_page(host, frame, proof),
         Some(crate::mobile::access::Request::CAPABILITY) => {
             device::phone_access(host, client_id, frame, proof)

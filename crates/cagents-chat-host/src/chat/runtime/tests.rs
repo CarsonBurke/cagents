@@ -9781,7 +9781,19 @@ fn a_pending_answer_goes_only_to_the_request_as_read_and_only_once() {
             ]),
         })
     );
-    assert!(handle.request_summary(None).unwrap().quick.is_empty());
+    let asked_at = snapshot
+        .request_asked_at
+        .get(&request.id)
+        .copied()
+        .expect("pending request should record first-observed timestamp");
+    assert_eq!(handle.request_asked_at(&request.id), Some(asked_at));
+    assert_eq!(
+        handle.request_asked_at_map(),
+        BTreeMap::from([(request.id.clone(), asked_at)])
+    );
+    let summary = handle.request_summary(None).unwrap();
+    assert!(summary.quick.is_empty());
+    assert_eq!(summary.asked_at_ms, Some(asked_at));
     let answer = |expected: super::super::Request, action: &str| crate::chat::PendingAnswer {
         answer: Command::Answer {
             request_id: expected.id.clone(),
@@ -9831,6 +9843,9 @@ fn a_pending_answer_goes_only_to_the_request_as_read_and_only_once() {
         !snapshot.busy && snapshot.requests.is_empty()
     });
     assert!(answered.request_readings.is_empty());
+    assert!(answered.request_asked_at.is_empty());
+    assert_eq!(handle.request_asked_at(&request.id), None);
+    assert!(handle.request_asked_at_map().is_empty());
     // Sent again, as by a retry, it finds nothing to answer.
     assert!(matches!(
         handle.answer_pending(answer(request.clone(), "proceed_once")),

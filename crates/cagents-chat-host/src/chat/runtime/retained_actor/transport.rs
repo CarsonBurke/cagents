@@ -305,6 +305,11 @@ pub struct Resident {
     /// reports none, so its requests offer nothing in one tap.
     #[serde(default)]
     pub request_readings: BTreeMap<String, chat::RequestReading>,
+    /// Unix milliseconds when each pending request was first observed; see
+    /// [`chat::Snapshot::request_asked_at`]. A helper that predates it
+    /// reports none.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub request_asked_at: BTreeMap<String, u64>,
     /// Whether the helper shows and takes its requests under ids cagents
     /// makes. One that predates them reports false and uses its provider's
     /// own, which the attachment replaces before anyone reads them.
@@ -496,6 +501,7 @@ impl Resident {
                 &provider,
                 &mut self.requests,
                 &mut self.request_readings,
+                &mut self.request_asked_at,
             );
         }
     }
@@ -507,6 +513,7 @@ impl Resident {
                 &self.provider_name(actor),
                 &mut snapshot.requests,
                 &mut snapshot.request_readings,
+                &mut snapshot.request_asked_at,
             );
         }
     }
@@ -1111,6 +1118,7 @@ impl RemoteActor {
             native_continuity: Default::default(),
             requests: Vec::new(),
             request_readings: Default::default(),
+            request_asked_at: Default::default(),
             binds_requests: true,
             raw_requests: BTreeMap::new(),
             notification_content: Vec::new(),
@@ -1382,6 +1390,20 @@ impl RemoteActor {
     pub fn asking_fixture(requests: Vec<crate::chat::Request>) -> Self {
         let actor = Self::open_waiting_fixture();
         Arc::make_mut(&mut actor.0.state.lock().unwrap()).requests = requests;
+        actor
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn asking_at_fixture(
+        requests: Vec<crate::chat::Request>,
+        request_asked_at: BTreeMap<String, u64>,
+    ) -> Self {
+        let actor = Self::open_waiting_fixture();
+        let mut guard = actor.0.state.lock().unwrap();
+        let resident = Arc::make_mut(&mut guard);
+        resident.requests = requests;
+        resident.request_asked_at = request_asked_at;
+        drop(guard);
         actor
     }
 
@@ -1789,6 +1811,7 @@ impl RemoteActor {
             usage: state.usage.clone(),
             requests: state.requests.clone(),
             request_readings: state.request_readings.clone(),
+            request_asked_at: state.request_asked_at.clone(),
             native_continuity: state.native_continuity.clone(),
             error: state.failure.clone(),
             exited: state.completed,
