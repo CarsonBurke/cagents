@@ -84,7 +84,7 @@ impl Editor {
         let paths = match self.recovery_checkout_census() {
             Ok(paths) => paths,
             Err(error) => {
-                self.notice = Some(error);
+                self.push_notice(error);
                 return false;
             }
         };

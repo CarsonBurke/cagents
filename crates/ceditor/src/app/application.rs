@@ -160,6 +160,7 @@ impl Application for Editor {
             quick_open: None,
             quick_open_generation: 0,
             notice,
+            sourced_notices: BTreeMap::new(),
             clipboard_read_failed: false,
             clipboard_copy: 0,
             notices_open: false,
@@ -274,10 +275,7 @@ impl Application for Editor {
             self.retain_repository_operation(action);
         }
         if let Some(notice) = cagents::diagnostics::take_notice() {
-            self.notice = Some(match self.notice.take() {
-                Some(previous) => format!("{previous}\n{notice}"),
-                None => notice.to_owned(),
-            });
+            self.push_notice(notice.to_owned());
         }
         self.tab_history.observe(self.active);
         let had_notices = self.has_notices();
@@ -575,7 +573,7 @@ impl Application for Editor {
                         Ok(opened) if !self.exiting => opened,
                         Ok(_) => return Task::none(),
                         Err(error) => {
-                            self.notice = Some(error);
+                            self.push_notice(error);
                             return Task::none();
                         }
                     };
@@ -612,7 +610,7 @@ impl Application for Editor {
                 }
                 Message::Chosen(_, Ok(None)) => Task::none(),
                 Message::Chosen(_, Err(error)) | Message::Opened(_, Err(error)) => {
-                    self.notice = Some(error);
+                    self.push_notice(error);
                     Task::none()
                 }
                 Message::SessionOpened(epoch, opened, launched) => {
@@ -709,7 +707,7 @@ impl Application for Editor {
                             if let OpenOrigin::History(direction, _) = origin {
                                 self.history.discard(direction);
                             }
-                            self.notice = Some(error);
+                            self.push_notice(error);
                         }
                     }
                     self.resume_pending_files()
@@ -740,7 +738,7 @@ impl Application for Editor {
                 Message::CloseTab(id) => self.request_close(id),
                 Message::CloseWindow => {
                     if self.note_operation_recovery_close_blocked() {
-                        self.notice = Some("A file change hasn’t finished, so this window stays open. What it needs is at the top of the window.".into());
+                        self.push_notice("A file change hasn’t finished, so this window stays open. What it needs is at the top of the window.".into());
                         return Task::none();
                     }
                     if self
@@ -748,8 +746,9 @@ impl Application for Editor {
                         .as_ref()
                         .is_some_and(|dialog| dialog.busy())
                     {
-                        self.notice =
-                            Some("Cancel or finish the worktree operation before closing.".into());
+                        self.push_notice(
+                            "Cancel or finish the worktree operation before closing.".into(),
+                        );
                         return Task::none();
                     }
                     if let Some(reason) = self
@@ -757,7 +756,7 @@ impl Application for Editor {
                         .iter()
                         .find_map(|tab| tab.review.restart_blocker())
                     {
-                        self.notice = Some(reason.to_owned());
+                        self.push_notice(reason.to_owned());
                         return Task::none();
                     }
                     // Shutdown removes runtime tabs to honor dirty-buffer guards;
@@ -1053,7 +1052,7 @@ impl Application for Editor {
                                 });
                             }
                             Err(error) => {
-                                self.notice = Some(error);
+                                self.push_notice(error);
                                 return Task::none();
                             }
                         };
@@ -1730,7 +1729,7 @@ impl Application for Editor {
                         SidebarAction::FileCommand { path, command, .. } => match command {
                             FileCommand::RevealInFileManager => {
                                 if cagents::device::is_remote() {
-                                    self.notice = Some(
+                                    self.push_notice(
                                         "This computer's file manager can't show files on another computer."
                                             .into(),
                                     );
@@ -1915,6 +1914,7 @@ impl Application for Editor {
                                     .set_source(review_source(&root, Some(&snapshot)))
                                     .map(move |action| Message::PullRequestReview(id, action))
                                     .map(cosmic::Action::App);
+                                self.set_notice(NoticeSource::Repository(root), None);
                                 let sidebar_focus =
                                     self.settle_pending_sidebar_focus(id, true, None, true, false);
                                 return Task::batch([
@@ -1925,7 +1925,8 @@ impl Application for Editor {
                                 ]);
                             }
                             Err(error) => {
-                                self.notice = Some(error);
+                                let root = tab.runtime.descriptor.worktree.clone();
+                                self.announce(NoticeSource::Repository(root), error);
                                 return self
                                     .settle_pending_sidebar_focus(id, true, None, true, true);
                             }
@@ -2072,6 +2073,7 @@ impl Application for Editor {
                     self.settings = AppSettings::default();
                     self.shortcuts = crate::preferences::EditorShortcuts::default();
                     self.shortcut_draft = self.shortcuts.clone();
+                    self.set_notice(NoticeSource::Shortcut, None);
                     for tab in &mut self.tabs {
                         tab.runtime.set_auto_save(self.settings.editor_auto_save);
                         tab.runtime.set_auto_close(self.settings.editor_auto_close);
@@ -2113,6 +2115,7 @@ impl Application for Editor {
                     self.shortcut_draft.set(action, value);
                     match self.shortcut_draft.validate() {
                         Ok(()) => {
+                            self.set_notice(NoticeSource::Shortcut, None);
                             self.shortcuts = self.shortcut_draft.clone();
                             if self.settings_writable {
                                 let shortcuts = self.shortcuts.clone();
@@ -2121,7 +2124,7 @@ impl Application for Editor {
                                 );
                             }
                         }
-                        Err(error) => self.notice = Some(error),
+                        Err(error) => self.set_notice(NoticeSource::Shortcut, Some(error)),
                     }
                     Task::none()
                 }
@@ -2240,15 +2243,15 @@ impl Application for Editor {
                 }
                 Message::ImageEncoded(copy, _) if copy != self.clipboard_copy => Task::none(),
                 Message::ImageEncoded(_, Ok(png)) => {
-                    self.notice = Some("Copied image".into());
+                    self.push_notice("Copied image".into());
                     iced::clipboard::write_data(png).map(cosmic::Action::App)
                 }
                 Message::ImageEncoded(_, Err(error)) => {
-                    self.notice = Some(format!("Could not copy the image: {error}"));
+                    self.push_notice(format!("Could not copy the image: {error}"));
                     Task::none()
                 }
                 Message::FileRevealed(result) => {
-                    self.notice = Some(match result {
+                    self.push_notice(match result {
                         Ok(outcome) => outcome.notice().to_owned(),
                         Err(error) => error,
                     });
@@ -2256,7 +2259,7 @@ impl Application for Editor {
                 }
                 Message::SettingsSaved(result) => {
                     if let Err(error) = result {
-                        self.notice = Some(error);
+                        self.push_notice(error);
                     }
                     Task::none()
                 }
@@ -2282,7 +2285,11 @@ impl Application for Editor {
                 Message::CloseNotices => self.close_notices(),
                 Message::DismissNotices(opener) => self.dismiss_notices(opener),
                 Message::Dismiss => {
+                    self.dismiss_requested_review();
                     self.notice = None;
+                    for notice in self.sourced_notices.values_mut() {
+                        notice.dismissed = true;
+                    }
                     for tab in &mut self.tabs {
                         tab.lsp_error = None;
                     }
@@ -2363,7 +2370,7 @@ impl Application for Editor {
                     // buffer has moved past; jumping would land the caret on a
                     // line the diagnostic never named.
                     if !self.diagnostics_are_current(id) {
-                        self.notice = Some(
+                        self.push_notice(
                             "these diagnostics describe an earlier version of the file".into(),
                         );
                         return Task::none();

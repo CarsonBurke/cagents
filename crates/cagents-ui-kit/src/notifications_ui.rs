@@ -3,12 +3,38 @@
 use crate::notifications::{Application, Destination, Presence, Snapshot, Target, Update};
 use crate::{control::ControlClient, instance::UiActivationListener};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// How long the daemon may stay out of reach before the person hears of it. A
+/// restart or an update is normally over well within it.
+const LASTING_OUTAGE: Duration = Duration::from_secs(60);
+
+/// Consecutive failures to watch the daemon's notifications.
+#[derive(Default)]
+struct Outage {
+    since: Option<Instant>,
+    told: bool,
+}
+
+impl Outage {
+    /// Counts a failure at `now`; true once per outage, when it has lasted.
+    fn failed(&mut self, now: Instant) -> bool {
+        let since = *self.since.get_or_insert(now);
+        if self.told || now.duration_since(since) < LASTING_OUTAGE {
+            return false;
+        }
+        self.told = true;
+        true
+    }
+}
 
 #[derive(Debug, Clone)]
 pub enum Action {
     Snapshot(Snapshot),
     Activated(Target),
     ActivateWindow(Option<String>),
+    /// The daemon has been out of reach for a while. Told once an outage; the
+    /// next [`Action::Snapshot`] ends it.
     Failed(String),
 }
 
@@ -117,7 +143,6 @@ impl Observer {
             let (wake, receiver) = crossbeam_channel::bounded(1);
             let presence = self.presence.clone();
             let acknowledgements = self.pending_acknowledgements.clone();
-            let actions = self.sender.clone();
             let stopped = self.sender.clone();
             std::thread::Builder::new()
                 .name("ceditor-focus".into())
@@ -126,7 +151,7 @@ impl Observer {
                         receiver,
                         &presence,
                         |presence| {
-                            let result = (|| {
+                            let result: Result<(), String> = (|| {
                                 let socket = crate::terminal_ipc::daemon_socket_path()
                                     .map_err(|e| e.to_string())?;
                                 let mut client =
@@ -141,7 +166,9 @@ impl Observer {
                                 })
                             })();
                             if let Err(error) = &result {
-                                let _ = actions.try_send(Action::Failed(error.clone()));
+                                // Tried again shortly. The watch below tells of
+                                // a daemon that stays out of reach.
+                                tracing::debug!(%error, "review alert focus was not delivered");
                             }
                             result.is_ok()
                         },
@@ -161,7 +188,7 @@ impl Observer {
         std::thread::Builder::new()
             .name("ceditor-attention".into())
             .spawn(move || {
-                let mut reported = None;
+                let mut outage = Outage::default();
                 while !sender.is_closed() {
                     let result = (|| -> Result<(), String> {
                         let mut client =
@@ -179,6 +206,7 @@ impl Observer {
                         sender
                             .send_blocking(Action::Snapshot(snapshot))
                             .map_err(|error| error.to_string())?;
+                        outage = Outage::default();
                         while !sender.is_closed() {
                             let action = match client
                                 .next_notification()
@@ -205,9 +233,8 @@ impl Observer {
                         Ok(())
                     })();
                     if let Err(error) = result
-                        && reported.as_ref() != Some(&error)
+                        && outage.failed(Instant::now())
                     {
-                        reported = Some(error.clone());
                         let _ = sender.send_blocking(Action::Failed(error));
                     }
                     if !sender.is_closed() {
@@ -310,6 +337,25 @@ fn run_presence_updates(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_outage_is_told_once_and_only_when_it_lasts() {
+        let start = Instant::now();
+        let after = |seconds| start + Duration::from_secs(seconds);
+        let mut outage = Outage::default();
+        assert!(!outage.failed(start), "the connection only just dropped");
+        assert!(!outage.failed(after(2)), "a daemon still restarting");
+        assert!(outage.failed(after(60)));
+        assert!(!outage.failed(after(62)), "told already");
+
+        // Reconnecting ends it, so the next restart is quiet again and the
+        // next lasting outage is told.
+        outage = Outage::default();
+        assert!(!outage.failed(after(100)));
+        assert!(!outage.failed(after(102)));
+        assert!(outage.failed(after(160)));
+    }
+
     #[test]
     fn failed_focus_ack_is_retained_and_retried_without_another_ui_edge() {
         let id = uuid::Uuid::new_v4();
