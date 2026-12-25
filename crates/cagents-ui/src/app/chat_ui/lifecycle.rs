@@ -4013,7 +4013,6 @@ impl Cagents {
         let initially_visible = self.workspace.visibility(card) == Some(VisibilityClass::Visible);
         self.chat_ui.deferred_pane_resumes.remove(&card);
         self.chat_ui.completed_queues.remove(&card);
-        let (behind, turn) = self.line_up_chat(card, intent).unzip();
         let target = self.chat_ui.next_target(card);
         self.chat_ui.phases.insert(
             card,
@@ -4028,7 +4027,6 @@ impl Cagents {
                 resume_committed: false,
                 shared_attachment: shared_attachment.clone(),
                 reopening_admission: None,
-                behind,
             })),
         );
         let sender = self.chat_ui.sender.clone();
@@ -4036,14 +4034,7 @@ impl Cagents {
         cosmic::task::future(async move {
             let retired = Arc::new(Mutex::new(None));
             let collected = Arc::clone(&retired);
-            let waited = turn.is_some();
-            let slot = match turn {
-                Some(turn) => turn.come().await,
-                None => None,
-            };
-            // Let through without a slot, it is most likely on screen by now.
-            let initially_visible = initially_visible || (waited && slot.is_none());
-            let start = tokio::task::spawn_blocking(move || {
+            let result = tokio::task::spawn_blocking(move || {
                 // A panic in the provider handshake has to come back as a
                 // failed start. Unwinding here fails the blocking task; the
                 // UI thread then only sees a join error and can still draw.
@@ -4085,11 +4076,10 @@ impl Cagents {
                         })
                     },
                 )))
-            });
-            let result = start_line::answer(slot, start)
-                .await
-                .map_err(|error| chat::StartFailure::retry(error.to_string()))
-                .and_then(|result| result);
+            })
+            .await
+            .map_err(|error| chat::StartFailure::retry(error.to_string()))
+            .and_then(|result| result);
             let ready = Ready(Arc::new(Mutex::new(Some(result))));
             let retired = retired.lock().unwrap_or_else(|p| p.into_inner()).take();
             Message::ChatUi(match retired {

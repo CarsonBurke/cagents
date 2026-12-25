@@ -246,7 +246,6 @@ mod scroll;
 mod selectable_prose;
 mod selection;
 mod side_question;
-mod start_line;
 mod status;
 mod step;
 mod stopped;
@@ -859,8 +858,6 @@ struct Attempt {
     shared_attachment: Option<SharedChatAttachment>,
     /// Scope and observer proof for an attach that does not admit the view.
     reopening_admission: Option<(crate::workspace_model::views::Scope, HostSessionProof)>,
-    /// Its place behind the chats on screen, until it is shown.
-    behind: Option<start_line::Behind>,
 }
 
 impl Attempt {
