@@ -1531,6 +1531,8 @@ impl State {
             copied_images: _,
             dictation: _,
             unsent_answers: _,
+            // One wish for the window, which lapses by itself.
+            filed_turn: _,
         } = self;
 
         channel_names.retain(|target, _| target.card != card);
