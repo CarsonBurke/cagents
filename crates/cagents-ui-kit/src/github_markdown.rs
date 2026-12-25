@@ -97,6 +97,17 @@ impl Document {
         arrange::arrange(read::read(text, repository, shown))
     }
 
+    /// The pictures it names that a repository may have and `shown` lacks, as
+    /// many as are looked for.
+    fn missing(&self, shown: &Pictures) -> Vec<(String, CommittedPicture)> {
+        self.pictures
+            .iter()
+            .filter(|address| !shown.contains_key(*address))
+            .filter_map(|address| Some((address.clone(), chat_pictures::committed(address)?)))
+            .take(MOST_PICTURES.saturating_sub(shown.len()))
+            .collect()
+    }
+
     /// [`Self::read`] on a thread that may block.
     async fn read_aside(
         text: Arc<str>,
@@ -139,8 +150,10 @@ pub struct Article {
     /// Has the pictures of its texts shown, where the repository has them.
     read_picture: Option<ReadPicture>,
     pictures: Pictures,
-    /// Whether a picture the repository should have wasn't found.
-    lacks_pictures: bool,
+    /// The pictures the repository should have that weren't found.
+    missing: Vec<(String, CommittedPicture)>,
+    /// Whether the next [`Self::show`] looks for those again.
+    looks_again: bool,
     /// Whether sections start open. One that holds a picture always does.
     open: bool,
     /// Whether each section opened or folded by hand is open, by where it is.
@@ -167,6 +180,7 @@ impl Action {
 pub struct Reading {
     number: u64,
     /// Taken by whichever article asked for it, with the pictures it shows.
+    /// None when the text is as it was shown.
     document: Arc<Mutex<Option<(Document, Pictures)>>>,
     /// Whether the text is read again once its pictures are.
     more: bool,
@@ -185,7 +199,8 @@ impl Article {
             fences: Fences::default(),
             read_picture: None,
             pictures: Pictures::new(),
-            lacks_pictures: false,
+            missing: Vec::new(),
+            looks_again: false,
             open,
             turned: HashMap::new(),
         }
@@ -207,13 +222,16 @@ impl Article {
     ) -> iced::Task<Action> {
         static READINGS: AtomicU64 = AtomicU64::new(0);
 
-        if self
+        let looks_again = std::mem::take(&mut self.looks_again);
+        let same = self
             .source
             .as_ref()
-            .is_some_and(|(shown, about)| **shown == *text && about.as_ref() == repository)
-        {
+            .is_some_and(|(shown, about)| **shown == *text && about.as_ref() == repository);
+        if same && !looks_again {
             return iced::Task::none();
         }
+        // The same text is read again only for a picture that is found.
+        let missing = same.then(|| self.missing.clone());
         let text: Arc<str> = text.into();
         self.source = Some((text.clone(), repository.cloned()));
         let number = READINGS.fetch_add(1, Ordering::Relaxed);
@@ -224,54 +242,57 @@ impl Article {
         let mut pictures = self.pictures.clone();
         let (task, handle) =
             iced::Task::stream(iced::stream::channel(1, async move |mut output| {
-                let document =
-                    Document::read_aside(text.clone(), repository.clone(), pictures.clone()).await;
-                pictures.retain(|address, _| document.pictures.contains(address));
-                let missing: Vec<_> = match &read_picture {
-                    Some(_) => document
-                        .pictures
-                        .iter()
-                        .filter(|address| !pictures.contains_key(*address))
-                        .filter_map(|address| {
-                            Some((address.clone(), chat_pictures::committed(address)?))
-                        })
-                        .take(MOST_PICTURES.saturating_sub(pictures.len()))
-                        .collect(),
-                    None => Vec::new(),
-                };
-                let reading = |document, pictures, more| {
+                let reading = |document, more| {
                     Action::Read(Reading {
                         number,
-                        document: Arc::new(Mutex::new(Some((document, pictures)))),
+                        document: Arc::new(Mutex::new(document)),
                         more,
                     })
                 };
-                let more = !missing.is_empty();
-                if output
-                    .send(reading(document, pictures.clone(), more))
-                    .await
-                    .is_err()
-                    || !more
-                {
-                    return;
-                }
-                if let Some(read) = read_picture {
-                    pictures.extend(read_pictures(read, checkout, missing).await);
-                }
-                let document = Document::read_aside(text, repository, pictures.clone()).await;
-                let _ = output.send(reading(document, pictures, false)).await;
+                let missing = match missing {
+                    Some(missing) => missing,
+                    None => {
+                        let document = Document::read_aside(
+                            text.clone(),
+                            repository.clone(),
+                            pictures.clone(),
+                        )
+                        .await;
+                        pictures.retain(|address, _| document.pictures.contains(address));
+                        let missing = match &read_picture {
+                            Some(_) => document.missing(&pictures),
+                            None => Vec::new(),
+                        };
+                        let more = !missing.is_empty();
+                        let read = reading(Some((document, pictures.clone())), more);
+                        if output.send(read).await.is_err() || !more {
+                            return;
+                        }
+                        missing
+                    }
+                };
+                let found = match read_picture {
+                    Some(read) => read_pictures(read, checkout, missing).await,
+                    None => Pictures::new(),
+                };
+                let document = if found.is_empty() {
+                    None
+                } else {
+                    pictures.extend(found);
+                    let read = Document::read_aside(text, repository, pictures.clone()).await;
+                    Some((read, pictures))
+                };
+                let _ = output.send(reading(document, false)).await;
             }))
             .abortable();
         self.reading = Some((number, handle.abort_on_drop()));
         task
     }
 
-    /// Has the next [`Self::show`] read even the same text again, if it lacks
-    /// a picture that may be found by now.
+    /// Has the next [`Self::show`] look for the pictures of even the same text
+    /// that weren't found, as they may be there by now.
     pub fn look_again(&mut self) {
-        if self.lacks_pictures && self.reading.is_none() {
-            self.source = None;
-        }
+        self.looks_again = !self.missing.is_empty() && self.reading.is_none();
     }
 
     /// Carries out `action`, and returns the link it opens, if it does.
@@ -328,11 +349,10 @@ impl Article {
             .enumerate()
             .filter_map(|(index, name)| Some((index, *turned.get(&name)?)))
             .collect();
-        self.lacks_pictures = self.read_picture.is_some()
-            && pictures.len() < MOST_PICTURES
-            && document.pictures.iter().any(|address| {
-                !pictures.contains_key(address) && chat_pictures::committed(address).is_some()
-            });
+        self.missing = match &self.read_picture {
+            Some(_) => document.missing(&pictures),
+            None => Vec::new(),
+        };
         self.pictures = pictures;
         self.items = document.items.into();
         self.outline = document.outline;
@@ -710,9 +730,17 @@ mise run test
         assert!(article.pictures.is_empty());
         assert_eq!(show(&mut article).await, 0, "the text is the same");
 
+        let items = article.items.clone();
+        for _ in 0..2 {
+            article.look_again();
+            assert_eq!(show(&mut article).await, 1);
+            assert!(article.reading.is_none());
+            assert!(Arc::ptr_eq(&article.items, &items), "nothing to read again");
+        }
+
         fetched.store(true, Ordering::Relaxed);
         article.look_again();
-        assert_eq!(show(&mut article).await, 2);
+        assert_eq!(show(&mut article).await, 1, "only with its pictures");
         assert_eq!(article.pictures.len(), 2);
         article.look_again();
         assert_eq!(show(&mut article).await, 0, "none is missing");
