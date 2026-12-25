@@ -940,6 +940,15 @@ mod tests {
         );
         assert_eq!(outcome.run.unwrap().result, "Done.");
         assert_eq!(outcome.receipt, None);
+
+        // With every agent slot taken it says at once that it waits for one.
+        let outcome = super::outcome(
+            &prompt,
+            "Accepted agent 1a2b3c4d run 5e6f7a8b; no agent slot is free\nhint: `cagents agent list` shows them\nagent 1a2b3c4d (claude) run 5e6f7a8b Succeeded\n\nDone.",
+        );
+        let run = outcome.run.unwrap();
+        assert_eq!(run.state, Some(crate::agent_execution::State::Succeeded));
+        assert_eq!(run.result, "Done.");
     }
 
     #[test]

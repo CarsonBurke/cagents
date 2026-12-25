@@ -51,6 +51,35 @@ fn read_work_accepted(line: &str) -> Option<crate::chat::coordination::Run> {
     })
 }
 
+/// The agent and run an acceptance line names.
+#[cfg(any(test, feature = "ui", feature = "test-support"))]
+fn read_accepted(line: &str) -> Option<(&str, &str)> {
+    let (agent, run) = line
+        .strip_prefix("Accepted agent ")
+        .or_else(|| line.strip_prefix("Already accepted agent "))?
+        .split_once(" run ")?;
+    // How the run starts can follow: `; no agent slot is free`.
+    let end = run
+        .find(|next: char| !next.is_ascii_alphanumeric() && next != '-')
+        .unwrap_or(run.len());
+    Some((agent, &run[..end]))
+}
+
+/// Whether `line` tells how the run whose acceptance line is `accepted` went,
+/// or that the wait for it failed, as the command that started it prints last.
+#[cfg(any(test, feature = "ui", feature = "test-support"))]
+pub fn settles(line: &str, accepted: &str) -> bool {
+    let Some((agent, run)) = read_accepted(accepted) else {
+        return false;
+    };
+    read_work_accepted(line).is_some()
+        || line
+            .strip_prefix("agent ")
+            .and_then(|line| line.strip_prefix(agent)?.strip_prefix(" ("))
+            .and_then(|line| line.split_once(" run ")?.1.strip_prefix(run))
+            .is_some_and(|state| state.starts_with(' ') && read_run(line).is_some())
+}
+
 /// The run in the acceptance or status line printed by the CLI, or in the
 /// error of a wait that lost it.
 #[cfg(any(test, feature = "ui", feature = "test-support"))]
@@ -62,11 +91,19 @@ pub fn read_run(output: &str) -> Option<crate::chat::coordination::Run> {
         .skip(1)
         .take_while(|line| !line.is_empty())
         .find_map(|line| read_placed_in(line.strip_prefix(PLACED_IN)?));
-    if let Some(accepted) = head
-        .strip_prefix("Accepted agent ")
-        .or_else(|| head.strip_prefix("Already accepted agent "))
-    {
-        let (agent, _) = accepted.split_once(" run ")?;
+    if let Some((agent, _)) = read_accepted(head) {
+        // A wait for an agent slot says so at once and how the run went last.
+        let settled = output
+            .match_indices('\n')
+            .map(|(at, _)| &output[at + 1..])
+            .find(|rest| settles(rest.lines().next().unwrap_or_default(), head))
+            .and_then(read_run);
+        if let Some(settled) = settled {
+            return Some(crate::chat::coordination::Run {
+                placed_in: settled.placed_in.or(placed_in),
+                ..settled
+            });
+        }
         return Some(crate::chat::coordination::Run {
             agent: agent.into(),
             state: None,

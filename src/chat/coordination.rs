@@ -850,6 +850,20 @@ fn printed(
             && (matches!(prints[at], Prints::Line | Prints::Hidden)
                 || (asks(at) && (cold_wake || !blank_between_replies(line_index))))
     };
+    let waits = |at: usize| {
+        prints[at].headed()
+            && matches!(
+                &invoked[at].0,
+                Kind::Message(Outbound {
+                    kind: OutboundKind::Prompt,
+                    waits: true,
+                    ..
+                }) | Kind::Spawn(Spawn { waits: true, .. })
+            )
+    };
+    // The first line of an invocation that waits for its run. Where that is
+    // the acceptance, how the run went is still to come and is its own too.
+    let mut unsettled: Option<&str> = None;
     let mut starts = vec![output.len(); count];
     starts[0] = 0;
     let (mut at, mut opened, mut offset) = (0, false, 0);
@@ -866,7 +880,10 @@ fn printed(
                     .filter(|&next| opens(next, text) || answers(at, next, line_index, text))
             };
             let next_is_blank = blank(line_index + 1);
+            let settled = unsettled
+                .is_some_and(|accepted| crate::control::transcript_output::settles(text, accepted));
             let next = match (prints[at], opened) {
+                _ if settled => None,
                 // Notes may follow a receipt; the next invocation's line
                 // ends them, or else the line after it begins one that has
                 // no line of its own to know it by. A "Session ..." line
@@ -887,6 +904,11 @@ fn printed(
             if let Some(next) = next {
                 starts[at + 1..=next].fill(offset);
                 at = next;
+            }
+            if settled {
+                unsettled = None;
+            } else if next.is_some() || !opened {
+                unsettled = waits(at).then_some(text);
             }
             // Whatever it prints first is its own, the line that began it or
             // what the shell printed in its place, as for a feed it could
@@ -2858,6 +2880,37 @@ mod tests {
         assert!(
             read.iter()
                 .all(|step| step.outcome.receipt.is_some() && step.outcome.error.is_none())
+        );
+    }
+
+    /// One that waits for an agent slot prints the acceptance at once and how
+    /// its run went last; the second is not the next invocation's.
+    #[test]
+    fn a_waited_run_keeps_both_lines_it_prints() {
+        let runs = |line: &str, output: &str| {
+            steps(line, output)
+                .into_iter()
+                .map(|step| step.outcome.run.map(|run| (run.agent, run.result)))
+                .collect::<Vec<_>>()
+        };
+        let run = |agent: &str, result: &str| Some((agent.to_owned(), result.to_owned()));
+        let accepted = "Accepted agent 1a2b3c4d run 5e6f7a8b; no agent slot is free\n";
+        let went = "agent 1a2b3c4d (codex) run 5e6f7a8b Succeeded\n\nDone.\n";
+        let other = "agent 9c8d7e6f (codex) run 11112222 Succeeded\n\nOther.\n";
+        assert_eq!(
+            runs(
+                "cagents agent send 1a2b3c4d --wait go; cagents agent status 9c8d7e6f",
+                &format!("{accepted}{went}{other}"),
+            ),
+            [run("1a2b3c4d", "Done."), run("9c8d7e6f", "Other.")]
+        );
+        // Without a wait, how it went is what the next one says of it.
+        assert_eq!(
+            runs(
+                "cagents agent send 1a2b3c4d go; cagents agent status 1a2b3c4d",
+                &format!("{accepted}{went}"),
+            ),
+            [run("1a2b3c4d", ""), run("1a2b3c4d", "Done.")]
         );
     }
 
