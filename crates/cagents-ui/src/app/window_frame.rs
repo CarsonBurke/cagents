@@ -90,6 +90,15 @@ impl Cagents {
         self.window_geometry.now(self.refresh_ui.focused)
     }
 
+    /// Does what the person asked of the window with the application's own
+    /// header.
+    pub(super) fn native_window_action(&mut self, action: cosmic::app::Action) -> Task<Message> {
+        if matches!(action, cosmic::app::Action::Maximize) {
+            self.window_geometry.filled_by_hand();
+        }
+        Task::done(cosmic::Action::Cosmic(action))
+    }
+
     /// Takes in what the system said of the window, and keeps what it changes
     /// of how the window opens next time.
     pub(super) fn window_observed(
@@ -254,6 +263,40 @@ mod tests {
         drop(app.update(state(main, MAXIMIZED)));
         killed(app);
         assert!(opened(&database).2.maximized);
+    }
+
+    #[test]
+    fn a_window_maximized_from_its_header_as_it_opens_is_maximized_again() {
+        let (_directory, database) = database();
+        let (mut app, main, _) = opened(&database);
+        drop(app.update(state(main, WindowFill::default())));
+        drop(app.update(resized(main, 1_440.0, 900.0)));
+        drop(app.update(Message::NativeWindowAction(cosmic::app::Action::Maximize)));
+        drop(app.update(state(main, MAXIMIZED)));
+        killed(app);
+        let (app, _, opens) = opened(&database);
+        assert!(opens.maximized);
+        // It isn't there yet.
+        assert_eq!(app.window_now(), WindowNow::default());
+    }
+
+    #[test]
+    fn a_window_its_compositor_tiled_keeps_the_size_it_had_before() {
+        let (_directory, database) = database();
+        let (mut app, main, _) = opened(&database);
+        drop(app.update(state(main, WindowFill::default())));
+        drop(app.update(resized(main, 1_200.0, 800.0)));
+        settled(&mut app);
+        drop(app.update(Message::WindowEdgeState {
+            window: main,
+            fill: WindowFill::default(),
+            tiled: true,
+            right_edge_tiled: false,
+        }));
+        drop(app.update(resized(main, 960.0, 1_080.0)));
+        assert!(app.window_now().tiled);
+        killed(app);
+        assert_eq!(opened(&database).2.size, Size::new(1_200.0, 800.0));
     }
 
     /// X11 tells the size first, and what it was the size of when asked.

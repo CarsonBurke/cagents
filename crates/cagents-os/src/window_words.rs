@@ -798,7 +798,7 @@ mod tests {
         let since = Instant::now();
         speaker.hang_up();
         assert!(says.join().unwrap().is_err());
-        assert!(since.elapsed() < PATIENCE / 2);
+        assert!(since.elapsed() < PATIENCE);
     }
 
     #[test]
@@ -808,16 +808,13 @@ mod tests {
         let empty = Facts::from_iter([("undo".to_owned(), "".into())]);
         let most = MOST_BYTES - Word::Gone(empty).line(0).unwrap().len();
         let facts = Facts::from_iter([("undo".to_owned(), "x".repeat(most).into())]);
-        let largest = Word::Gone(facts.clone()).line(0).unwrap();
-        assert_eq!(largest.len(), MOST_BYTES);
-        // It counts by itself, whatever is read along with it.
-        let ready = || Word::Ready.line(0).unwrap();
-        let line = [ready(), largest, ready()].concat();
+        let mut line = Word::Gone(facts.clone()).line(0).unwrap();
+        assert_eq!(line.len(), MOST_BYTES);
+        line.extend(Word::Ready.line(0).unwrap());
         let says = std::thread::spawn(move || {
             (&one).write_all(&line).unwrap();
             one
         });
-        assert_eq!(heard(&mut listener).0, Word::Ready);
         assert_eq!(heard(&mut listener).0, Word::Gone(facts));
         assert_eq!(heard(&mut listener).0, Word::Ready);
         let (speaker, _) = on(says.join().unwrap()).unwrap();

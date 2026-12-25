@@ -1,13 +1,25 @@
-use iced_core::{Point, Rectangle, Size, window::Position};
+use iced_core::{
+    Point, Rectangle, Size,
+    window::{Position, Settings},
+};
 use iced_winit::conversion::within;
 
 const SCREEN: Size = Size::new(1_920.0, 1_080.0);
 const SIZE: Size = Size::new(1_440.0, 900.0);
 
 fn opens(monitors: &[Rectangle], x: f32, y: f32, size: Size) -> Rectangle {
-    match within(monitors, Position::Specific(Point::new(x, y)), size) {
-        (Position::Specific(corner), size) => Rectangle::new(corner, size),
-        (other, _) => panic!("opens at {other:?}"),
+    let settings = Settings {
+        position: Position::Specific(Point::new(x, y)),
+        size,
+        min_size: Some(Size::new(900.0, 850.0)),
+        ..Settings::default()
+    };
+    let opens = within(monitors, settings);
+    let least = opens.min_size.unwrap();
+    assert!(least.width <= opens.size.width && least.height <= opens.size.height);
+    match opens.position {
+        Position::Specific(corner) => Rectangle::new(corner, opens.size),
+        other => panic!("opens at {other:?}"),
     }
 }
 
@@ -42,6 +54,9 @@ fn a_window_whose_monitor_is_gone_or_smaller_can_be_reached_whole() {
     assert!(opens(&[smaller], -4_000.0, -4_000.0, SCREEN).is_within(&smaller));
 
     // One the system places is no larger than its monitor either.
-    let (_, size) = within(&[smaller], Position::Default, SCREEN);
-    assert_eq!(size, smaller.size());
+    let settings = Settings {
+        size: SCREEN,
+        ..Settings::default()
+    };
+    assert_eq!(within(&[smaller], settings).size, smaller.size());
 }

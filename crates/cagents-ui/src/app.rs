@@ -1617,6 +1617,9 @@ impl Application for Cagents {
         }
         let window_view = startup.window_view;
         let opens = WindowFrame::of(window_view.as_ref());
+        // The window is created with it, and says its size in it from the
+        // first: the action that applies it otherwise can come after that.
+        core.set_scale_factor(settings.ui_scale);
         let inspector_open_by_default = settings.inspector_open_by_default;
         if let Some(view) = &window_view {
             settings.sidebar_width = sidebar::clamp_expanded_width(view.sidebar_width);

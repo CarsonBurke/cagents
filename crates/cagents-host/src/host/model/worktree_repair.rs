@@ -84,7 +84,7 @@ impl Registry {
             .db
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(|error| error.to_string())?;
-        super::schema::require_current(&transaction)?;
+        super::schema::require_current_with_cache(&transaction, &self.validated_schema_cookie)?;
         let mut adopted = Adopted::default();
         for (scope, home) in &homes {
             // Each strip moves whole or not at all, and one that cannot move
