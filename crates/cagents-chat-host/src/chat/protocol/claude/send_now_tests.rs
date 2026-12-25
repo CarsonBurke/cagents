@@ -532,6 +532,14 @@ fn expire(adapter: &mut Claude) -> Step {
     adapter.expire_outcome(deadline).unwrap()
 }
 
+/// How long Claude Code still has to go on.
+fn grace(adapter: &Claude) -> Duration {
+    adapter
+        .outcome_deadline()
+        .expect("a grace is running")
+        .saturating_duration_since(Instant::now())
+}
+
 /// How `step` says that `run` ended, if it does.
 fn run_outcome(step: &Step, run: crate::model::RunId) -> Option<crate::notifications::Kind> {
     step.events.iter().find_map(|event| match event {
@@ -807,6 +815,194 @@ fn a_turn_that_compacts_and_goes_idle_without_a_result_frees_the_conversation() 
         assert_eq!(adapter.held.len(), 1, "it waits for the person");
         assert!(!adapter.turn_start.is_started());
     }
+}
+
+/// Claude Code can report idle only while the turn still compacts. Once the
+/// compaction is over, or a Stop was accepted, and nothing follows, that idle
+/// ends the turn, even with every message it was for taken back.
+#[test]
+fn an_idle_seen_only_while_compacting_frees_the_conversation_in_the_end() {
+    use crate::notifications::Kind;
+
+    for taken_back_first in [true, false] {
+        for end in ["success", "failed", "stop"] {
+            let (mut adapter, run, first) = handed_over(true);
+            adapter.receive(compacting(0)).unwrap();
+            if !taken_back_first {
+                idle(&mut adapter);
+            }
+            adapter
+                .command(Command::RemoveQueued { id: first.clone() })
+                .unwrap();
+            let gone = lifecycle(&mut adapter, &first, "cancelled");
+            assert_eq!(run_outcome(&gone, run), None);
+            if taken_back_first {
+                idle(&mut adapter);
+            }
+            assert_eq!(adapter.outcome_deadline(), None, "it is still compacting");
+            assert!(adapter.activity.is_busy());
+
+            let outcome = if end == "stop" {
+                // Claude Code never says that the compaction ended.
+                let asked = adapter.interrupt_by_reader().unwrap();
+                assert_eq!(adapter.outcome_deadline(), None, "nothing answered yet");
+                let still = json!({"still_queued":[]});
+                reply(&mut adapter, &asked, "interrupt", Some(still));
+                Kind::Cancelled
+            } else {
+                adapter.receive(compacted(end)).unwrap();
+                Kind::Interrupted
+            };
+            assert!(adapter.activity.is_busy(), "it can still go on");
+            let wait = grace(&adapter);
+            if end == "stop" {
+                assert!(wait <= IDLE_RESULT_GRACE);
+            } else {
+                assert!(wait > IDLE_RESULT_GRACE && wait <= COMPACTED_IDLE_GRACE);
+            }
+            let ended = expire(&mut adapter);
+            assert!(ended.writes.is_empty(), "nothing is sent");
+            assert_eq!(run_outcome(&ended, run), Some(outcome));
+            assert!(!adapter.activity.is_busy() && !adapter.compacting());
+            assert!(adapter.hand_over.is_none());
+            assert!(adapter.queued.is_empty() && adapter.held.is_empty());
+        }
+    }
+}
+
+/// An idle that trails in while the next turn compacts ends nothing once
+/// Claude Code shows that it is still at work.
+#[test]
+fn work_after_an_idle_seen_while_compacting_keeps_the_turn() {
+    let requesting = || json!({"type":"system","subtype":"status","status":"requesting"});
+    for work in [
+        [compacting(10), compacted("success")],
+        [compacted("success"), requesting()],
+    ] {
+        let (mut adapter, run, first) = handed_over(true);
+        adapter.receive(compacting(0)).unwrap();
+        idle(&mut adapter);
+        adapter
+            .command(Command::RemoveQueued { id: first.clone() })
+            .unwrap();
+        lifecycle(&mut adapter, &first, "cancelled");
+        for frame in work {
+            adapter.receive(frame).unwrap();
+        }
+        assert_eq!(adapter.outcome_deadline(), None);
+        assert!(adapter.activity.is_busy() && adapter.hand_over.is_some());
+        let ended = adapter
+            .receive(
+                json!({"type":"result","uuid":"next","subtype":"success","is_error":false,
+                "terminal_reason":"completed","stop_reason":"end_turn"}),
+            )
+            .unwrap();
+        assert_eq!(
+            run_outcome(&ended, run),
+            Some(crate::notifications::Kind::Succeeded)
+        );
+        assert!(!adapter.activity.is_busy());
+    }
+}
+
+/// A hook or a request made again after the compaction is work too, however
+/// little it says of the turn. A hook's end gives Claude Code the time again,
+/// and an accepted Stop always frees the conversation.
+#[test]
+fn hooks_and_retries_after_an_idle_seen_while_compacting_clear_the_wait() {
+    let system = |subtype: &str| {
+        json!({"type":"system","subtype":subtype,"hook_name":"PostCompact",
+            "attempt":1,"max_retries":10,"retry_delay_ms":500,"error_status":529})
+    };
+    for work in ["hook_started", "hook_progress", "api_retry"] {
+        let (mut adapter, run, first) = handed_over(true);
+        adapter.receive(compacting(0)).unwrap();
+        idle(&mut adapter);
+        adapter
+            .command(Command::RemoveQueued { id: first.clone() })
+            .unwrap();
+        lifecycle(&mut adapter, &first, "cancelled");
+        adapter.receive(system("hook_response")).unwrap();
+        assert_eq!(adapter.outcome_deadline(), None, "it is still compacting");
+        adapter.receive(compacted("success")).unwrap();
+        assert!(grace(&adapter) > IDLE_RESULT_GRACE);
+
+        adapter.receive(system(work)).unwrap();
+        assert_eq!(adapter.outcome_deadline(), None, "{work}");
+        assert!(adapter.activity.is_busy() && adapter.hand_over.is_some());
+        if work != "api_retry" {
+            adapter.receive(system("hook_response")).unwrap();
+            assert!(grace(&adapter) > IDLE_RESULT_GRACE, "{work}");
+        }
+
+        let asked = adapter.interrupt_by_reader().unwrap();
+        let still = json!({"still_queued":[]});
+        reply(&mut adapter, &asked, "interrupt", Some(still));
+        assert!(grace(&adapter) <= IDLE_RESULT_GRACE, "{work}");
+        adapter.receive(system(work)).unwrap();
+        let ended = expire(&mut adapter);
+        assert_eq!(
+            run_outcome(&ended, run),
+            Some(crate::notifications::Kind::Cancelled)
+        );
+        assert!(!adapter.activity.is_busy());
+    }
+}
+
+/// An idle conversation that shows "first" as a message Claude Code lost, and
+/// the message's ID.
+fn lost_first() -> (Claude, String) {
+    let (mut adapter, _, first) = handed_over(true);
+    idle(&mut adapter);
+    let asked = expire(&mut adapter);
+    reply(&mut adapter, &asked, "cancel_async_message", None);
+    expire(&mut adapter);
+    assert_eq!(given_back(&adapter), ["first"]);
+    (adapter, first)
+}
+
+/// A lost message makes way for a new one only once that goes: one that is
+/// refused leaves the text for the chat's end to give back.
+#[test]
+fn a_refused_message_leaves_a_lost_one_to_be_given_back() {
+    let (mut adapter, _) = lost_first();
+    while adapter.submissions.len() < chat::QueuedMessage::LIMIT {
+        queue(&mut adapter, "more", PromptMode::Queue, true);
+    }
+    for refused in [
+        "x".repeat(MAX_TEXT + 1),
+        " ".to_owned(),
+        "/resume another".to_owned(),
+    ] {
+        assert!(
+            adapter
+                .send_prompt(refused, vec![], PromptMode::Queue)
+                .is_err()
+        );
+        assert_eq!(given_back(&adapter)[0], "first");
+    }
+    queue(&mut adapter, "one more", PromptMode::Queue, true);
+    let left = given_back(&adapter);
+    assert_eq!(left.len(), chat::QueuedMessage::LIMIT);
+    assert!(!left.contains(&"first".to_owned()));
+    assert_eq!(left.last().unwrap(), "one more");
+
+    // Letting it go would not make enough room either.
+    let (mut adapter, _) = lost_first();
+    let large = queue(&mut adapter, "large", PromptMode::Queue, true);
+    adapter.submissions.get_mut(&large).unwrap().deferred_bytes = MAX_PAYLOAD;
+    assert!(
+        adapter
+            .send_prompt("next".into(), vec![], PromptMode::Queue)
+            .is_err()
+    );
+    assert_eq!(given_back(&adapter), ["first", "large"]);
+
+    // Where it does, the new one goes.
+    let (mut adapter, first) = lost_first();
+    adapter.submissions.get_mut(&first).unwrap().deferred_bytes = MAX_PAYLOAD;
+    queue(&mut adapter, "next", PromptMode::Queue, true);
+    assert_eq!(given_back(&adapter), ["next"]);
 }
 
 /// Sent again by the person, a lost message has a new one standing for it,

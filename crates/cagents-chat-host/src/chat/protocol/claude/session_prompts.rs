@@ -266,16 +266,22 @@ impl Claude {
             .sum()
     }
 
-    /// Forgets the oldest messages kept only for the chat's end where they
-    /// would keep one of `bytes` from being sent beside `held` others.
-    fn make_room(&mut self, held: usize, bytes: usize) {
-        while !self.shown_missing.is_empty()
-            && (self.submissions.len() + held >= chat::QueuedMessage::LIMIT
-                || bytes > MAX_PAYLOAD.saturating_sub(self.retained_bytes()))
-        {
-            let oldest = self.shown_missing.remove(0);
-            self.submissions.remove(&oldest);
+    /// How many of the oldest messages kept only for the chat's end have to
+    /// go for one of `bytes` to be sent beside `held` others. `None` where
+    /// letting all of them go would not do.
+    fn lost_in_the_way(&self, held: usize, bytes: usize) -> Option<usize> {
+        let mut count = self.submissions.len() + held;
+        let mut retained = self.retained_bytes();
+        let mut lost = self.shown_missing.iter();
+        let mut going = 0;
+        while count >= chat::QueuedMessage::LIMIT || bytes > MAX_PAYLOAD.saturating_sub(retained) {
+            if let Some(submission) = self.submissions.get(lost.next()?) {
+                count -= 1;
+                retained -= submission.deferred_bytes;
+            }
+            going += 1;
         }
+        Some(going)
     }
 
     /// Writes a prompt; `courier` marks one the courier steered in, and `id`
@@ -304,10 +310,11 @@ impl Claude {
         } else {
             self.held.len()
         };
-        self.make_room(held, 0);
-        if self.submissions.len() + held >= chat::QueuedMessage::LIMIT {
+        // A lost message makes way only for one that goes: until nothing can
+        // refuse this one any more, the chat still has the lost one's text.
+        let Some(mut lost_in_the_way) = self.lost_in_the_way(held, 0) else {
             return Err("Too many pending Claude messages".into());
-        }
+        };
         if text.len() > MAX_TEXT {
             return Err("Claude prompt exceeds the native transport limit".into());
         }
@@ -405,10 +412,7 @@ impl Claude {
         }
         let deferred_bytes = if mode != PromptMode::Send {
             let bytes = encoded_len(&frame)?;
-            self.make_room(held, bytes);
-            if bytes > MAX_PAYLOAD.saturating_sub(self.retained_bytes()) {
-                return Err("Claude queued messages exceed the 30 MiB retained input limit; wait for delivery or remove a queued message".into());
-            }
+            lost_in_the_way = self.lost_in_the_way(held, bytes).ok_or("Claude queued messages exceed the 30 MiB retained input limit; wait for delivery or remove a queued message")?;
             bytes
         } else {
             0
@@ -432,6 +436,9 @@ impl Claude {
         self.suggestion_turn = None;
         step.events.push(Event::PromptSuggestionCleared);
         self.message(&frame, &mut step)?;
+        for lost in self.shown_missing.drain(..lost_in_the_way) {
+            self.submissions.remove(&lost);
+        }
         if self.async_input {
             let delivery = if mode == PromptMode::Steer {
                 chat::QueueDelivery::NextStep

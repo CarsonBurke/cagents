@@ -671,16 +671,57 @@ impl Claude {
 
     pub(super) fn idle_result_deadline(&self) -> Option<Instant> {
         match self.idle_result {
-            Some(IdleResult::WaitingForResult(deadline)) => Some(deadline),
-            Some(IdleResult::AwaitingStop) | None => None,
+            Some(
+                IdleResult::WaitingForResult(deadline) | IdleResult::AfterCompaction(deadline),
+            ) => Some(deadline),
+            Some(IdleResult::AwaitingStop | IdleResult::WhileCompacting) | None => None,
         }
     }
 
     pub(super) fn arm_idle_result_grace(&mut self) {
-        if self.idle_result_deadline().is_none() {
+        if !matches!(self.idle_result, Some(IdleResult::WaitingForResult(_))) {
             self.idle_result = Some(IdleResult::WaitingForResult(
                 Instant::now() + IDLE_RESULT_GRACE,
             ));
+        }
+    }
+
+    /// Claude Code went idle before it started what a turn made way for. A
+    /// compaction is the next turn at work, so an idle meanwhile waits for
+    /// its end: Claude Code may never report another.
+    pub(super) fn idle_in_hand_over(&mut self) {
+        if self.activity.is_compacting() && self.interruption != Some(StopProgress::Accepted) {
+            self.idle_result.get_or_insert(IdleResult::WhileCompacting);
+        } else {
+            self.arm_idle_result_grace();
+        }
+    }
+
+    /// Gives Claude Code time to go on after a compaction it reported idle
+    /// during.
+    fn count_idle_after_compaction(&mut self) {
+        if matches!(self.idle_result, Some(IdleResult::WhileCompacting)) {
+            self.idle_result = Some(IdleResult::AfterCompaction(
+                Instant::now() + COMPACTED_IDLE_GRACE,
+            ));
+        }
+    }
+
+    /// Claude Code is at work after the compaction, though not on anything
+    /// that says the turn goes on. The idle no longer counts by itself, but
+    /// an accepted Stop still finds it.
+    pub(super) fn work_after_compaction(&mut self) {
+        if matches!(self.idle_result, Some(IdleResult::AfterCompaction(_))) {
+            self.idle_result = Some(IdleResult::WhileCompacting);
+        }
+    }
+
+    /// A hook that ends leaves Claude Code to go on, for which it has the
+    /// whole time again: a late hook can also be the last it ever reports.
+    pub(super) fn hook_ended_after_compaction(&mut self) {
+        self.work_after_compaction();
+        if !self.activity.is_compacting() {
+            self.count_idle_after_compaction();
         }
     }
 
@@ -765,6 +806,8 @@ impl Claude {
         self.clear_between_turn_interrupts();
         self.advance_attention_generation();
         self.activity.end_turn();
+        // One whose end was never reported is over with its turn.
+        self.activity.set_compacting(false);
         self.ended_interrupted = stopped;
         stopped
     }
@@ -1256,6 +1299,7 @@ impl Claude {
         {
             return;
         }
+        self.work_after_compaction();
         let (Some(attempt), Some(most)) =
             (frame["attempt"].as_u64(), frame["max_retries"].as_u64())
         else {
@@ -1365,6 +1409,7 @@ impl Claude {
         self.activity.set_compacting(false);
         self.trying_again = None;
         self.compaction_failed = failed;
+        self.count_idle_after_compaction();
         step.events.push(self.turn_status());
     }
     pub(super) fn retire(&mut self, id: String, step: &mut Step) {
@@ -1558,6 +1603,12 @@ impl Claude {
                 if self.can_recover_idle_prompt() {
                     self.arm_idle_result_grace();
                 }
+            }
+            if matches!(
+                self.idle_result,
+                Some(IdleResult::WhileCompacting | IdleResult::AfterCompaction(_))
+            ) {
+                self.arm_idle_result_grace();
             }
             // Claude Code has stopped the turn, which still has to end.
             step.events.push(self.turn_status());
