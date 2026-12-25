@@ -2298,6 +2298,7 @@ impl LocalHandle {
             generation: state.turn_generation,
             scheduled: Some(state.scheduled_turn),
             running: !self.is_completed() && !idle,
+            outcome: state.turn_outcome,
         }
     }
 

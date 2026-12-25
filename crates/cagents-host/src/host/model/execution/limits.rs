@@ -87,10 +87,14 @@ pub(in crate::host) enum Cause {
 
 impl Cause {
     fn of(provider: Provider, result: &ResultSummary) -> Option<Self> {
+        Self::of_failure(provider, result.diagnostic.as_deref()?)
+    }
+
+    /// What of these made a provider end a turn with `diagnostic`, if any did.
+    pub(in crate::host) fn of_failure(provider: Provider, diagnostic: &str) -> Option<Self> {
         if !matches!(provider, Provider::Claude | Provider::Codex) {
             return None;
         }
-        let diagnostic = result.diagnostic.as_deref()?;
         match Failure::parse(provider, diagnostic)?.kind {
             FailureKind::AccountLimit => Some(Self::Usage),
             FailureKind::Authentication => Some(Self::SignIn),
@@ -112,6 +116,14 @@ impl Cause {
             Self::Usage | Self::SignIn => None,
             Self::Capacity | Self::Connection => Some(wait_ms(stops)),
         }
+    }
+
+    /// How long after the `stops`th such stop in a row its provider is asked
+    /// again, in milliseconds. `None` once that has been tried through a
+    /// night, or where what is known of the account says when.
+    pub(in crate::host) fn tried_again_after(self, stops: u32) -> Option<u64> {
+        self.asks_again_after(stops)
+            .filter(|_| stops <= self.most_stops())
     }
 
     /// Whether such a stop at `now_ms` is one trouble with the `last` one:
