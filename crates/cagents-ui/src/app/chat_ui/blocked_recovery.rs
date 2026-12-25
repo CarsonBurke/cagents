@@ -22,6 +22,8 @@ pub(super) const RESTART_GUIDANCE: &str = "Leave this tab open and restart this 
 pub(super) const RESTART_FRESH_TRADEOFF: &str = "Starting a new chat keeps the message; closing the tab discards it. Either way, the old chat won't reopen here, though it isn't deleted.";
 pub(super) const RESTART_CLOSE_TRADEOFF: &str =
     "Closing the tab discards the message, and the chat won't reopen, though it isn't deleted.";
+/// [`FRESH_EXPLANATION`]'s choice where trying the old chat again comes first.
+pub(super) const RETRY_OR_FRESH: &str = "Try again, or start a new chat in this tab. Either way, any unsent message is kept. A new chat takes the old one's place here, but the old one isn't deleted.";
 pub(super) const UNNAMED_AGENT_HEADLINE: &str = "This agent's chat can't be reopened";
 pub(super) const UNNAMED_AGENT_BODY: &str =
     "cagents lost track of this chat when its background service stopped. Nothing new was started.";

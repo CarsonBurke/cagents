@@ -10577,7 +10577,7 @@ fn a_busy_daemon_refusing_an_automatic_switch_keeps_the_conversation_on_its_acco
             chat::Recovery::Busy,
             crate::terminal_ipc::DAEMON_BUSY,
             chat::failure::delivery::ACCOUNT_SWITCH_BUSY.to_owned(),
-            "Send again in a moment.",
+            "Send it again in a moment.",
             None,
         ),
         (
@@ -10648,7 +10648,7 @@ fn a_busy_daemon_refusing_an_automatic_switch_keeps_the_conversation_on_its_acco
             .iter()
             .find(|incident| incident.guidance == guidance)
             .expect("the refusal is shown");
-        assert!(notice.summary.starts_with("Your message wasn't sent."));
+        assert!(notice.summary.contains("our message wasn't sent."));
         // A fixed outcome has no details that would only repeat it; the
         // daemon's own reason is kept under Details.
         assert_eq!(notice.explained, detail.is_none(), "{recovery:?}");
@@ -15475,7 +15475,10 @@ fn enter_while_a_pane_changes_says_what_it_waits_for() {
             &connecting,
             "Connecting to this chat. Try sending in a moment; your message is kept.",
         ),
-        (&closing, "This chat is closing, so it can't take messages."),
+        (
+            &closing,
+            "This chat is closing, so it can't take messages. Your message is kept for when you open it again.",
+        ),
     ];
     for (phase, said) in cases {
         for press in ["Enter", "Send"] {
@@ -24544,6 +24547,10 @@ fn stopped_and_disconnected_cards_label_an_action_that_works() {
     runtime.disconnected = false;
     Arc::make_mut(&mut runtime.snapshot).session_id = None;
     let offer = runtime.stopped(false, false);
+    assert!(
+        offer.guidance.ends_with(blocked_recovery::RETRY_OR_FRESH),
+        "{offer:?}"
+    );
     assert_eq!(
         offer.primary,
         Some(("Try again", stopped::Press::Reconnect, true))
