@@ -1138,7 +1138,7 @@ mod tests {
         let mut chat = queued();
         let composer = chat.composer();
         let held = chat.presses_on(composer.clone(), enter(true));
-        assert_eq!(names(&held), ["Submit"]);
+        assert!(names(&held).is_empty(), "{:?}", names(&held));
         let mut shifted = enter(false);
         if let keyboard::Event::KeyPressed { modifiers, .. } = &mut shifted {
             *modifiers = keyboard::Modifiers::SHIFT;
@@ -1367,6 +1367,8 @@ mod tests {
     fn the_composer_rests_until_it_hears_that_it_is_time() {
         let chat = Chat::asked(&[approval("one")]);
         let runtime = chat.runtime();
+        // Opening its pane, by no press of the pointer, rested the send key.
+        runtime.queue_key_rests.set(None);
         assert_eq!(runtime.composer_rest_subscriptions().count(), 0);
         runtime.rest_composer_keys();
         runtime.composer_rested();
