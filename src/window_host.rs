@@ -15,7 +15,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::window_words::{self, AFTER_CRASH, Heard, Listener, Program, Speaker, TRIED, Word};
+use crate::{
+    pinned_process::PinnedProcess,
+    window_words::{self, AFTER_CRASH, Heard, Listener, Program, Speaker, TRIED, Word},
+};
 use swap::{Act, Event, Outcome, Swap};
 
 mod swap;
@@ -24,6 +27,8 @@ mod swap;
 const HANDS: Duration = Duration::from_millis(20);
 /// How long a new program that ends unasked is still taken for a bad one.
 const SETTLE: Duration = Duration::from_secs(10);
+/// How long a program may take to end once it has stopped speaking.
+const ENDS: Duration = Duration::from_secs(1);
 
 /// A window's own host.
 pub struct OwnHost(JoinHandle<()>);
@@ -238,7 +243,7 @@ impl Host {
                         tell(&new.speaker, word);
                     }
                 }
-                Act::EndNew => status = self.end_new(),
+                Act::EndNew => status = self.end_new(ended),
                 Act::Watch => self.watch(),
                 Act::Leave => {
                     tracing::warn!("this window did not let go in time");
@@ -282,12 +287,20 @@ impl Host {
     }
 
     /// Whatever only one of the programs can hold is free after this. Says how
-    /// the new one ended, by itself if it was about to.
-    fn end_new(&mut self) -> Option<ExitStatus> {
+    /// the new one ended if it did so by itself, as one that `ended` its words
+    /// is about to.
+    fn end_new(&mut self, ended: bool) -> Option<ExitStatus> {
         self.attempt += 1;
         let mut new = self.new.take()?;
-        let _ = new.child.kill();
-        new.child.wait().ok()
+        let by_itself = ended
+            && PinnedProcess::open_unreaped(new.child.id())
+                .and_then(|process| process.wait_for_exit(ENDS))
+                .unwrap_or(false);
+        if !by_itself {
+            let _ = new.child.kill();
+        }
+        let status = new.child.wait().ok();
+        status.filter(|_| by_itself)
     }
 
     /// Hands the conversation with the new program to a process that outlives

@@ -262,14 +262,14 @@ mod tests {
         }
 
         /// The window is this program's, and it can write to it.
-        fn is_kept(self) {
+        fn assert_kept(self) {
             assert_eq!(self.leaves.join().unwrap().how, How::Kept);
             assert_eq!(self.held.load(Ordering::SeqCst), 1);
             self.store.save_window_view("later").unwrap();
         }
 
         /// This program holds nothing of it any more.
-        fn is_left(self, how: How) {
+        fn assert_left(self, how: How) {
             assert_eq!(self.leaves.join().unwrap().how, how);
             assert_eq!(self.held.load(Ordering::SeqCst), 0);
             assert!(self.store.save_window_view("later").is_err());
@@ -281,13 +281,13 @@ mod tests {
         let mut window = Window::leaves(false);
         window.saves.send(Err("the disk is full".into())).unwrap();
         assert_eq!(window.word(), Word::Withdraw);
-        window.is_kept();
+        window.assert_kept();
 
         // A setting the person changed is as good as what is in the workspace.
         let mut window = Window::leaves(true);
         window.saves.send(Ok(())).unwrap();
         assert_eq!(window.word(), Word::Withdraw);
-        window.is_kept();
+        window.assert_kept();
     }
 
     /// The host ends a window that takes longer.
@@ -296,7 +296,7 @@ mod tests {
         let mut window = Window::leaves_until(Instant::now(), false);
         let _ = window.saves.send(Ok(()));
         assert_eq!(window.word(), Word::Withdraw);
-        window.is_kept();
+        window.assert_kept();
     }
 
     #[test]
@@ -304,7 +304,7 @@ mod tests {
         let window = Window::leaves(false);
         window.answers.send(Answer::Stay).unwrap();
         window.saves.send(Ok(())).unwrap();
-        window.is_kept();
+        window.assert_kept();
     }
 
     #[test]
@@ -313,19 +313,19 @@ mod tests {
         let next = open(window.directory.path());
         assert!(!next.recovery_report().dirty_shutdown);
         window.answers.send(Answer::End).unwrap();
-        window.is_left(How::Replaced);
+        window.assert_left(How::Replaced);
     }
 
     #[test]
     fn a_window_that_stays_has_everything_as_before() {
         let window = Window::gone();
         window.answers.send(Answer::Stay).unwrap();
-        window.is_kept();
+        window.assert_kept();
 
         // Whoever would answer is gone.
         let mut window = Window::gone();
         (window.answers, _) = mpsc::channel();
-        window.is_kept();
+        window.assert_kept();
     }
 
     #[test]
@@ -333,7 +333,7 @@ mod tests {
         let window = Window::gone();
         window.opened.store(true, Ordering::SeqCst);
         window.answers.send(Answer::Stay).unwrap();
-        window.is_left(How::Taken);
+        window.assert_left(How::Taken);
     }
 
     /// What this program has in memory builds on what is no longer there.
@@ -350,7 +350,7 @@ mod tests {
             )
             .unwrap();
         window.answers.send(Answer::Stay).unwrap();
-        window.is_left(How::Lost { readable: true });
+        window.assert_left(How::Lost { readable: true });
     }
 
     #[test]
@@ -361,6 +361,6 @@ mod tests {
             .pragma_update(None, "user_version", 1_000_000)
             .unwrap();
         window.answers.send(Answer::Stay).unwrap();
-        window.is_left(How::Lost { readable: false });
+        window.assert_left(How::Lost { readable: false });
     }
 }
