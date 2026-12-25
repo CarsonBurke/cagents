@@ -159,26 +159,11 @@ impl ModelChannel {
         channel
     }
 
-    /// Applies the person's name, or with an empty one removes it, which
-    /// shows an agent's name again if one gave the channel a name.
-    pub fn retitle(&mut self, title: String) {
-        match &self.agent_title {
-            Some(agent) if title.is_empty() => {
-                self.title = agent.clone();
-                self.title_source = crate::model::ChannelTitleSource::Agent;
-            }
-            _ => {
-                self.title = title;
-                self.title_source = crate::model::ChannelTitleSource::Manual;
-            }
-        }
-    }
-
     /// Applies the name an agent gave the channel, or with `None` removes
     /// it, as the registry does. A person's name stays shown over it; an
     /// agent's name the channel showed gives way to the conversation's name,
     /// which only the registry knows and sends with the change.
-    pub fn set_agent_title(&mut self, title: Option<String>) {
+    fn set_agent_title(&mut self, title: Option<String>) {
         let shown_by_person =
             self.title_source == crate::model::ChannelTitleSource::Manual && !self.title.is_empty();
         match &title {
@@ -769,159 +754,6 @@ impl WorkspaceModel {
         agent: &'a crate::agent_execution::Agent,
     ) -> Option<&'a views::Scope> {
         views::ManagedDisplayIndex::new(self).scope(agent)
-    }
-
-    /// Folds an observed edge into this cached copy.
-    ///
-    /// A watcher keeps the model rather than re-reading it for every edge, so an
-    /// edge has to be applicable locally. A create's rank is not in the edit -
-    /// the registry assigns it - so it lands as [`PENDING_ORDINAL`] until a read
-    /// supplies the real one. That is the honest placeholder: the channel was
-    /// created a moment ago, so it does outrank everything already ranked.
-    pub fn fold(&mut self, sequence: u64, edit: &ModelEdit) {
-        self.sequence = sequence;
-        match edit {
-            ModelEdit::AgentsChanged
-            | ModelEdit::SeedView { .. }
-            | ModelEdit::ChangeView { .. } => {}
-            ModelEdit::OpenProject {
-                repository,
-                name,
-                kind,
-            }
-            | ModelEdit::ReopenProject {
-                repository,
-                name,
-                kind,
-            } => {
-                self.closed_projects.retain(|closed| closed != repository);
-                match self
-                    .projects
-                    .iter_mut()
-                    .find(|project| project.repository == *repository)
-                {
-                    Some(project) => project.name = name.clone(),
-                    None => self.projects.push(ModelProject {
-                        repository: repository.clone(),
-                        name: name.clone(),
-                        kind: *kind,
-                        ordinal: PENDING_ORDINAL,
-                    }),
-                }
-            }
-            ModelEdit::CloseProject { repository }
-            | ModelEdit::CloseConfirmedProject { repository, .. } => {
-                self.navigation_orders
-                    .retain(|order| order.repository != *repository);
-                self.project_order.retain(|held| held != repository);
-                if !self.closed_projects.contains(repository) {
-                    self.closed_projects.push(repository.clone());
-                }
-                self.projects
-                    .retain(|project| project.repository != *repository);
-                self.channels
-                    .retain(|channel| channel.repository != *repository);
-            }
-            ModelEdit::CreateChannel {
-                id,
-                repository,
-                title,
-                title_source,
-                checkout,
-            } => {
-                if self.channel(*id).is_none() {
-                    self.channels.push(ModelChannel::created(
-                        *id,
-                        repository.clone(),
-                        title.clone(),
-                        *title_source,
-                        checkout.clone(),
-                    ));
-                }
-            }
-            ModelEdit::ResetNavigation { repository } => {
-                self.navigation_orders
-                    .retain(|order| order.repository != *repository);
-            }
-            ModelEdit::ReorderNavigation {
-                repository,
-                source,
-                before,
-                fallback,
-            } => {
-                let index = self
-                    .navigation_orders
-                    .iter()
-                    .position(|order| order.repository == *repository)
-                    .unwrap_or_else(|| {
-                        self.navigation_orders.push(NavigationOrder {
-                            repository: repository.clone(),
-                            items: fallback.clone(),
-                        });
-                        self.navigation_orders.len() - 1
-                    });
-                let items = &mut self.navigation_orders[index].items;
-                merge_navigation_fallback(items, fallback);
-                reorder_navigation(items, source, before.as_ref());
-            }
-            ModelEdit::ReorderProjects { .. } | ModelEdit::SeedProjectOrder { .. } => {
-                if let Some(order) = project_order_after(&self.project_order, edit, |repository| {
-                    self.project(repository).is_some()
-                }) {
-                    self.project_order = order;
-                }
-            }
-            ModelEdit::RetitleChannel { id, title } => {
-                if let Some(channel) = self.channels.iter_mut().find(|channel| channel.id == *id) {
-                    channel.retitle(title.clone());
-                }
-            }
-            ModelEdit::AgentRetitleChannel { id, title } => {
-                if let Some(channel) = self.channels.iter_mut().find(|channel| channel.id == *id) {
-                    channel.set_agent_title((!title.is_empty()).then(|| title.clone()));
-                }
-            }
-            ModelEdit::SuggestChannelTitle { id, title, source } => {
-                if let Some(channel) = self.channels.iter_mut().find(|channel| channel.id == *id)
-                    && channel.title_source.accepts(&channel.title, *source)
-                {
-                    channel.title = title.clone();
-                    channel.title_source = *source;
-                }
-            }
-            ModelEdit::SuggestConversationTitle {
-                id,
-                card,
-                expected_revision,
-                title,
-                source,
-            } => {
-                let current = self.views.iter().any(|view| {
-                    view.scope == views::Scope::Channel(*id)
-                        && view.revision == *expected_revision
-                        && view.may_name_channel(*card)
-                });
-                if current
-                    && !title.is_empty()
-                    && let Some(channel) =
-                        self.channels.iter_mut().find(|channel| channel.id == *id)
-                    && channel
-                        .title_source
-                        .accepts_refresh(&channel.title, *source)
-                {
-                    channel.title = title.clone();
-                    channel.title_source = *source;
-                }
-            }
-            // Retirement requires canonical pane evidence, so an optimistic
-            // client cannot infer whether it was accepted.
-            ModelEdit::RetireEmptyChannel { .. }
-            | ModelEdit::RetireUnnamedChannel { .. }
-            | ModelEdit::RetiredChannelWorkChanged => {}
-            ModelEdit::DeleteChannel { id } => {
-                self.channels.retain(|channel| channel.id != *id);
-            }
-        }
     }
 }
 
@@ -1817,34 +1649,11 @@ mod tests {
             names(&model),
             ["repositories", "AIEvalSuite", "bitlearn", "redact"]
         );
-        model.fold(
-            1,
-            &ModelEdit::SeedProjectOrder {
-                order: vec![
-                    "/home/u/repositories/redact".into(),
-                    "/home/u/repositories".into(),
-                ],
-            },
-        );
+        model.project_order = paths(&["home/u/repositories/redact", "home/u/repositories"]);
         assert_eq!(
             names(&model),
             ["redact", "repositories", "AIEvalSuite", "bitlearn"]
         );
-        // A seed never replaces an arrangement.
-        model.fold(
-            2,
-            &ModelEdit::SeedProjectOrder {
-                order: vec!["/home/u/repositories/bitlearn".into()],
-            },
-        );
-        assert_eq!(names(&model)[0], "redact");
-        model.fold(
-            3,
-            &ModelEdit::CloseProject {
-                repository: "/home/u/repositories/redact".into(),
-            },
-        );
-        assert_eq!(model.project_order, [PathBuf::from("/home/u/repositories")]);
     }
 
     #[test]
@@ -1964,38 +1773,6 @@ mod tests {
             postcard::from_bytes::<delta::EditEffects>(&bytes).unwrap(),
             effects
         );
-    }
-
-    #[test]
-    fn navigation_folding_keeps_missing_channels_above_the_saved_mixed_order() {
-        let repository = PathBuf::from("/repo/.git");
-        let worktree = NavigationItem::Worktree("/repo".into());
-        let old = NavigationItem::Channel(ChannelId::new());
-        let first = NavigationItem::Channel(ChannelId::new());
-        let newest = NavigationItem::Channel(ChannelId::new());
-        let added_worktree = NavigationItem::Worktree("/repo/.worktrees/new".into());
-        let mut model = WorkspaceModel::default();
-        model.navigation_orders.push(NavigationOrder {
-            repository: repository.clone(),
-            items: vec![worktree.clone(), old.clone()],
-        });
-        let visible = vec![
-            newest.clone(),
-            first.clone(),
-            worktree.clone(),
-            old.clone(),
-            added_worktree,
-        ];
-        model.fold(
-            1,
-            &ModelEdit::ReorderNavigation {
-                repository,
-                source: worktree,
-                before: Some(old),
-                fallback: visible.clone(),
-            },
-        );
-        assert_eq!(model.navigation_orders[0].items, visible);
     }
 
     #[test]
@@ -2249,54 +2026,5 @@ mod tests {
         assert!(title.chars().count() <= 80);
         assert!(title.ends_with("navigation…"));
         assert!(channel_title(&"界".repeat(100)).unwrap().chars().count() <= 80);
-    }
-
-    #[test]
-    fn optimistic_title_suggestions_cannot_overwrite_manual_names() {
-        let id = ChannelId::new();
-        let mut model = WorkspaceModel::default();
-        model.fold(
-            1,
-            &ModelEdit::CreateChannel {
-                id,
-                repository: "/repo".into(),
-                title: String::new(),
-                title_source: Default::default(),
-                checkout: None,
-            },
-        );
-        model.fold(
-            2,
-            &ModelEdit::SuggestChannelTitle {
-                id,
-                title: "Prompt fallback".into(),
-                source: ChannelTitleSource::Prompt,
-            },
-        );
-        model.fold(
-            3,
-            &ModelEdit::SuggestChannelTitle {
-                id,
-                title: "Provider name".into(),
-                source: ChannelTitleSource::Provider,
-            },
-        );
-        model.fold(
-            4,
-            &ModelEdit::RetitleChannel {
-                id,
-                title: "Provider name".into(),
-            },
-        );
-        model.fold(
-            5,
-            &ModelEdit::SuggestChannelTitle {
-                id,
-                title: "Stale inferred name".into(),
-                source: ChannelTitleSource::Provider,
-            },
-        );
-        assert_eq!(model.channels[0].title, "Provider name");
-        assert_eq!(model.channels[0].title_source, ChannelTitleSource::Manual);
     }
 }

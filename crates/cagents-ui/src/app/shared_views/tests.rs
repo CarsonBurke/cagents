@@ -3505,7 +3505,7 @@ fn title_update(model: &WorkspaceModel, edit: ModelEdit) -> ModelUpdate {
     };
     let sequence = model.sequence + 1;
     let mut after = model.clone();
-    after.fold(sequence, &edit);
+    test_server::retitle(&mut after, &edit);
     let channel = after.channel(*id).expect("fixture has a canonical channel");
     assert_ne!(
         model.channel(*id),

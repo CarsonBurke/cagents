@@ -1337,10 +1337,6 @@ impl ChannelTitleSource {
         matches!(self, Self::Manual | Self::Agent)
     }
 
-    pub fn accepts(self, title: &str, suggested: Self) -> bool {
-        !suggested.is_given() && (title.is_empty() || suggested > self)
-    }
-
     /// Refreshes from the same conversation only after its shared ownership has
     /// been checked. Legacy unproven suggestions retain the stricter upgrade rule.
     pub fn accepts_refresh(self, title: &str, suggested: Self) -> bool {

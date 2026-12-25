@@ -21,6 +21,7 @@ fn receipt_response(model: WorkspaceModel) -> ServerResponse {
 
 use super::test_server::{
     connected, connected_with_closed, observed, published, publisher_connection, publisher_reply,
+    retitle,
 };
 
 #[test]
@@ -2890,7 +2891,7 @@ fn model_read_publishes_new_managed_chat_before_initialized_view_projection() {
                 | ModelEdit::SuggestChannelTitle { .. }
                 | ModelEdit::SuggestConversationTitle { .. } => {
                     let mut host = model.clone();
-                    host.fold(sequence, edit);
+                    retitle(&mut host, edit);
                     EditEffects {
                         channels: vec![host.channel(target).unwrap().clone()],
                         ..Default::default()
@@ -11362,7 +11363,7 @@ fn a_rename_cleared_in_another_window_first_ends_its_wait_at_the_receipt() {
         .expect("the rename is published");
     model.sequence += 1;
     let renamed = model.sequence;
-    model.fold(renamed, &rename);
+    retitle(&mut model, &rename);
     let held = model.clone();
     // Another window clears the name before the registry sends a model.
     let clear = ModelEdit::RetitleChannel {
@@ -11371,7 +11372,7 @@ fn a_rename_cleared_in_another_window_first_ends_its_wait_at_the_receipt() {
     };
     model.sequence += 1;
     let cleared = model.sequence;
-    model.fold(cleared, &clear);
+    retitle(&mut model, &clear);
 
     a.workspace_model = model.clone().into();
     a.workspace_model.views.push(View::empty(channel));
@@ -11431,7 +11432,7 @@ fn window_with_unnamed_channel() -> (Cagents, ChannelId, WorkspaceModel, TestMod
 fn commit(model: &mut WorkspaceModel, edit: ModelEdit) -> (ModelUpdate, ModelUpdate) {
     model.sequence += 1;
     let sequence = model.sequence;
-    model.fold(sequence, &edit);
+    retitle(model, &edit);
     let effects = EditEffects {
         channels: model.channels.clone(),
         ..Default::default()
