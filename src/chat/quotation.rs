@@ -15,6 +15,8 @@ use std::{borrow::Cow, ops::Range};
 pub const REPORTED: &str = "a reported edit";
 
 const ABOUT: &str = "About ";
+const DISCUSSION: &str = "a discussion on";
+const FAILED_CHECKS: &str = "the failed checks of";
 const RETRY: [&str; 2] = [
     "I authorize retrying this exact ",
     " action with the following input:",
@@ -44,6 +46,53 @@ pub fn about(reference: &str, comparison: &str, language: &str, code: &str) -> S
         .map(|name| reveal_line(name).map_or(Cow::Borrowed(name), Cow::Owned));
     let fence = fence(code);
     format!("{ABOUT}{reference}, in {comparison}:\n\n{fence}{language}\n{code}{fence}\n")
+}
+
+/// What a quotation that [`about`] or [`about_pull_request`] wrote is of, as
+/// its heading says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Quoted {
+    /// Lines of code.
+    Lines,
+    /// A review discussion of a pull request.
+    Discussion,
+    /// Checks of a pull request that didn't pass.
+    Checks,
+}
+
+impl Quoted {
+    /// What a quotation is of whose heading says it is in `comparison`.
+    pub fn of(comparison: &str) -> Self {
+        let Some((what, number)) = comparison.rsplit_once(" pull request #") else {
+            return Self::Lines;
+        };
+        if number.is_empty() || !number.bytes().all(|digit| digit.is_ascii_digit()) {
+            return Self::Lines;
+        }
+        match what {
+            DISCUSSION => Self::Discussion,
+            FAILED_CHECKS => Self::Checks,
+            _ => Self::Lines,
+        }
+    }
+
+    /// What `quote`, the whole of it, is of.
+    pub fn in_quote(quote: &str) -> Self {
+        let line = quote.split('\n').next().unwrap_or_default();
+        Heading::parse(line).map_or(Self::Lines, |heading| Self::of(&line[heading.comparison]))
+    }
+}
+
+/// `text`, a discussion or the failed checks of the pull request `number`, in
+/// the form of [`about`]. `what` is the lines discussed, or how many checks.
+pub fn about_pull_request(what: &str, of: Quoted, number: u64, text: &str) -> String {
+    let within = match of {
+        Quoted::Lines => String::new(),
+        Quoted::Discussion => format!("{DISCUSSION} "),
+        Quoted::Checks => format!("{FAILED_CHECKS} "),
+    };
+    let within = format!("{within}pull request #{number}");
+    about(what, &within, "text", &format!("{text}\n"))
 }
 
 /// The line under [`about`] when it holds only the first of its lines.
@@ -99,8 +148,9 @@ fn fence(code: &str) -> String {
 /// Where in the heading of [`about`] what it says is.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Heading {
+    /// The file, or how many checks there are.
     pub path: Range<usize>,
-    /// Empty when only the file is known.
+    /// Empty when only that is known.
     pub lines: Range<usize>,
     pub old: bool,
     pub comparison: Range<usize>,
@@ -123,7 +173,11 @@ impl Heading {
                 let (first, last) = lines.split_once('-').unwrap_or((lines, lines));
                 number(first) && number(last)
             })
-            .or_else(|| (comparison == REPORTED).then_some((reference, "")))?;
+            .or_else(|| {
+                // A discussion can be of a whole file, and checks are of none.
+                let whole = comparison == REPORTED || Quoted::of(comparison) != Quoted::Lines;
+                whole.then_some((reference, ""))
+            })?;
         if path.is_empty() || comparison.is_empty() {
             return None;
         }
@@ -601,6 +655,29 @@ mod tests {
                 own(&format!("/review {quoted}\n\nDon't push.")),
                 "/review …\nDon't push."
             );
+        }
+    }
+
+    #[test]
+    fn what_others_wrote_on_a_pull_request_is_not_the_persons() {
+        for (what, of) in [
+            ("src/a.rs:3-9", Quoted::Discussion),
+            ("src/a.rs", Quoted::Discussion),
+            ("1 check that didn't pass", Quoted::Checks),
+        ] {
+            for hostile in HOSTILE {
+                let quote = about_pull_request(what, of, 7, hostile);
+                assert_eq!(Quoted::in_quote(&quote), of);
+                assert_eq!(own(&format!("{quote}\nDon't push.")), "…\n\nDon't push.");
+            }
+        }
+        for comparison in [
+            "pull request #7",
+            "pull request #7 since commit 1a2b3c4",
+            "the unstaged changes",
+            "a discussion on pull request #",
+        ] {
+            assert_eq!(Quoted::of(comparison), Quoted::Lines, "{comparison}");
         }
     }
 
