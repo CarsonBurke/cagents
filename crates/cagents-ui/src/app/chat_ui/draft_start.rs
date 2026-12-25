@@ -3023,6 +3023,9 @@ impl Cagents {
     ) -> Task<Message> {
         if self.chat_opens_to_page(target.card) {
             // The start it needs is already on its way.
+            if let Some(runtime) = self.chat_runtime_mut(target) {
+                runtime.connect.ask();
+            }
             self.run_once_started(target, pending, true);
             return Task::none();
         }
@@ -3090,6 +3093,7 @@ impl Cagents {
             self.run_once_started(target, IdleResumeAction::Submit { revision, mode }, true);
             return connecting;
         }
+        runtime.connect.ask();
         runtime.queue_written(true);
         self.persist();
         Task::batch([

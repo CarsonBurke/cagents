@@ -980,7 +980,7 @@ impl Cagents {
                             {
                                 self.reclaim_shared_terminal_draft(pane.id, terminal.id, canonical);
                             } else if let CardKind::Chat(canonical) = &pane.kind
-                                && self.page_awaits_first_start(pane.id)
+                                && self.page_awaits_connection(pane.id)
                             {
                                 self.release_superseded_page(pane.id, canonical);
                             }
