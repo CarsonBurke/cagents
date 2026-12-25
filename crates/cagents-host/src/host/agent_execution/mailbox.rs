@@ -56,7 +56,7 @@ use crate::{
         model::{ClaimOutcome, ConversationClaim, DeliveredFrames, MessageHandoff},
         unfinished::Who,
     },
-    model::{MessageId, RunId, TerminalId},
+    model::{MIN_ID_PREFIX, MessageId, RunId, TerminalId, id_prefix},
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -127,9 +127,6 @@ impl Waits {
 const PERSON_FIRST: Duration = Duration::from_secs(20);
 /// How often the courier forgets messages past their retention.
 const PRUNE_EVERY: Duration = Duration::from_secs(60 * 60);
-/// The shortest ID prefix a session can be named by, so a typo does not reach
-/// a stranger that happens to share one character.
-pub(super) const MIN_HANDLE: usize = 4;
 
 /// Resolve exact predecessors for a resumed conversation. A sibling or a
 /// separately opened transcript does not inherit delivery evidence.
@@ -1271,7 +1268,7 @@ fn leave_as(
                     found.ok_or_else(|| {
                         first.as_deref().and_then(stopped).unwrap_or_else(|| {
                             format!(
-                                "No recipient matches {handle:?}. Use an agent name or at least {MIN_HANDLE} characters of an ID from `cagents sessions --all`"
+                                "No recipient matches {handle:?}. Use an agent name or at least {MIN_ID_PREFIX} characters of an ID from `cagents sessions --all`"
                             )
                         })
                     })?
@@ -1666,19 +1663,10 @@ const MIN_EARLIER: usize = 8;
 /// a script or a message may still hold the one it was given. Look here only
 /// when nothing current has the name.
 pub(super) fn earlier(registry: &super::Registry, handle: &str) -> Result<Option<Lineage>, String> {
-    let handle = handle.trim().to_ascii_lowercase();
-    if handle.len() < MIN_EARLIER || !is_id_prefix(&handle) {
+    let Some(handle) = id_prefix(handle.trim()).filter(|handle| handle.len() >= MIN_EARLIER) else {
         return Ok(None);
-    }
+    };
     registry.lineage_with_id_prefix(&handle)
-}
-
-/// Whether `handle` can be a session's ID or the start of one.
-fn is_id_prefix(handle: &str) -> bool {
-    (MIN_HANDLE..=36).contains(&handle.len())
-        && handle
-            .bytes()
-            .all(|byte| byte.is_ascii_hexdigit() || byte == b'-')
 }
 
 /// A whole ID or prefix can reach a live provider session or an open agent
@@ -1689,12 +1677,12 @@ fn resolve_id(
     lineage_of: &impl Fn(TerminalId) -> Lineage,
     handle: &str,
 ) -> Result<Option<Lineage>, String> {
-    if !is_id_prefix(handle) {
+    let Some(handle) = id_prefix(handle) else {
         return Ok(None);
-    }
-    let matches = |id: &dyn std::fmt::Display| id.to_string().starts_with(handle);
+    };
+    let matches = |id: &dyn std::fmt::Display| id.to_string().starts_with(&handle);
     let mut found: BTreeSet<Lineage> = registry
-        .open_agent_bindings_with_id_prefix(handle)?
+        .open_agent_bindings_with_id_prefix(&handle)?
         .into_iter()
         .map(|(_, lineage)| lineage)
         .collect();

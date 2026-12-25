@@ -1,6 +1,6 @@
 use super::*;
 use cagents::{
-    model::{CardId, CardKind},
+    model::{CardId, CardKind, id_prefix},
     terminal_ipc::named::RemoveAgentName,
     workspace_model::{
         PaneDestination, PaneMove,
@@ -94,10 +94,12 @@ fn requested_agent<'a>(
         named
     } else if !exact.is_empty() {
         exact
-    } else {
+    } else if let Some(prefix) = id_prefix(&target) {
         open.into_iter()
-            .filter(|agent| agent.id.to_string().starts_with(&target))
+            .filter(|agent| agent.id.to_string().starts_with(&prefix))
             .collect()
+    } else {
+        Vec::new()
     };
     if agents.len() > 1 {
         return Err(AppError::new(
@@ -1163,13 +1165,15 @@ mod tests {
                 .1,
             &pane
         );
-        for missing in ["1a2bffff", "0000-4000-8000", "work", " "] {
+        for missing in ["1a2bffff", "0000-4000-8000", "work", " ", "1a2", "1"] {
             assert_eq!(find_pane(&model, missing).unwrap_err().kind, "not_found");
         }
         model.agents[1].name = Some("1a2b".into());
         assert_eq!(find_pane(&model, "1a2b").unwrap().1, &other_pane);
         model.agents[1].closed = true;
         assert_eq!(find_pane(&model, "1a2b").unwrap().1, &pane);
+        // One open agent's ID starts with it, but nothing is named that.
+        assert_eq!(find_pane(&model, "1a2").unwrap_err().kind, "not_found");
     }
 
     #[test]
@@ -1730,26 +1734,28 @@ mod tests {
         assert_eq!(error.kind, "protocol");
         assert_eq!(error.details.unwrap()["retryable"], true);
 
-        // Neither a pane nor the start of a session's ID: only the model is
-        // read, and nothing moves.
-        let (model, _, to) = fixture();
-        let (mut client, server) = serve(
-            move |request| match request {
-                ClientRequest::ReadWorkspaceModel => ServerMessage::Response {
-                    response: ServerResponse::WorkspaceModel {
-                        model: model.clone(),
+        // Neither a pane's name nor enough of an ID: no session is looked for
+        // by it, and nothing moves.
+        for handle in ["absent", "1a2"] {
+            let (model, _, to) = fixture();
+            let (mut client, server) = serve(
+                move |request| match request {
+                    ClientRequest::ReadWorkspaceModel => ServerMessage::Response {
+                        response: ServerResponse::WorkspaceModel {
+                            model: model.clone(),
+                        },
                     },
+                    other => panic!("{handle} is taken for an ID: {other:?}"),
                 },
-                other => panic!("an unknown handle looks up and moves nothing: {other:?}"),
-            },
-            1,
-        );
-        let error = move_pane(&mut client, Some("absent"), PaneDestination::Channel(to))
-            .err()
-            .unwrap();
-        drop(client);
-        server.join().unwrap();
-        assert_eq!(error.kind, "not_found");
+                1,
+            );
+            let error = move_pane(&mut client, Some(handle), PaneDestination::Channel(to))
+                .err()
+                .unwrap();
+            drop(client);
+            server.join().unwrap();
+            assert_eq!(error.kind, "not_found");
+        }
 
         // Nor does a terminal that has gone.
         let (model, _, to) = fixture();
