@@ -11,6 +11,7 @@ use crate::model::{
     ChatDraftDelivery, KeptChatDraft, ProjectChannel, RecoveredChatPrompts, SavedQueue, SentAfter,
     UpdateHeldPrompt,
 };
+use cagents_ui_composer::history::Prompt;
 use chat_ui::{DraftOffsets, UnsentInPane};
 use serde::{Deserializer, de::DeserializeOwned};
 use typed::digest;
@@ -43,6 +44,115 @@ pub(in crate::app) struct Chats {
     /// Whether [`KEPT`] was missed when this process started and has not been
     /// handed over again yet.
     kept_missed: bool,
+    /// Non-expired [`DRAFT_ASIDE`] entries, by card.
+    draft_aside: HashMap<CardId, DraftAside>,
+    /// Non-expired [`KEPT_ASIDE`] entry, if any.
+    kept_aside: Option<KeptAside>,
+    /// Maps a reopened pane to the closed card whose aside draft it carries.
+    reopened_from: HashMap<CardId, CardId>,
+}
+
+struct DraftAside {
+    composer: Composer,
+    /// Cached kept-draft view for closed cards so the resume picker can borrow
+    /// it directly.
+    kept: KeptChatDraft,
+}
+
+impl DraftAside {
+    fn new(gave_way_at_unix_ms: i64, composer: Composer) -> Self {
+        let kept = KeptChatDraft {
+            text: composer.text.clone(),
+            attachments: composer.attachments.clone(),
+            closed_at_unix_ms: gave_way_at_unix_ms,
+            ..KeptChatDraft::default()
+        };
+        Self { composer, kept }
+    }
+
+    fn prompt(&self) -> Option<Prompt> {
+        (!self.composer.text.trim().is_empty() || !self.composer.attachments.is_empty()).then(
+            || Prompt {
+                text: self.composer.text.clone(),
+                attachments: self.composer.attachments.clone(),
+            },
+        )
+    }
+}
+
+struct KeptAside {
+    gave_way_at_unix_ms: i64,
+    drafts: HashMap<CardId, KeptChatDraft>,
+    prompts: Vec<RecoveredChatPrompts>,
+    cards: Vec<CardState>,
+}
+
+impl KeptAside {
+    fn from_found(gave_way_at_unix_ms: i64, mut found: FoundKept) -> Option<Self> {
+        let cards = found.cards();
+        let mut drafts = found.drafts.unwrap_or_default();
+        drafts.retain(|_, draft| !draft.is_empty());
+        for draft in drafts.values_mut() {
+            if draft.closed_at_unix_ms == 0 {
+                draft.closed_at_unix_ms = gave_way_at_unix_ms;
+            }
+        }
+        let mut prompts = found.prompts.unwrap_or_default();
+        prompts.retain(|saved| !saved.prompts.is_empty());
+        let aside = Self {
+            gave_way_at_unix_ms,
+            drafts,
+            prompts,
+            cards,
+        };
+        (!aside.is_empty()).then_some(aside)
+    }
+
+    fn is_empty(&self) -> bool {
+        self.prompts.is_empty() && self.drafts.values().all(KeptChatDraft::is_empty)
+    }
+}
+
+fn same_aside_prompt(one: &Prompt, other: &Prompt) -> bool {
+    one.text.trim_end_matches('\n') == other.text.trim_end_matches('\n')
+        && one.attachments == other.attachments
+}
+
+/// Flattens a kept closed-chat draft into a single prompt entry for composer
+/// history recall.
+pub(in crate::app) fn kept_draft_prompt(draft: &KeptChatDraft) -> Option<Prompt> {
+    let mut parts = Vec::new();
+    let mut attachments = Vec::new();
+    for sent in &draft.unconfirmed {
+        if !sent.text.trim().is_empty() {
+            parts.push(sent.text.as_str());
+        }
+        for attachment in &sent.attachments {
+            if !attachments.contains(attachment) {
+                attachments.push(attachment.clone());
+            }
+        }
+    }
+    for waiting in &draft.waiting {
+        if !waiting.text.trim().is_empty() {
+            parts.push(waiting.text.as_str());
+        }
+        for attachment in &waiting.attachments {
+            if !attachments.contains(attachment) {
+                attachments.push(attachment.clone());
+            }
+        }
+    }
+    if !draft.text.trim().is_empty() {
+        parts.push(draft.text.as_str());
+    }
+    for attachment in &draft.attachments {
+        if !attachments.contains(attachment) {
+            attachments.push(attachment.clone());
+        }
+    }
+    let text = parts.join("\n");
+    (!text.trim().is_empty() || !attachments.is_empty()).then_some(Prompt { text, attachments })
 }
 
 /// Digests of what the window's store had of [`KEPT`] when it was written.
@@ -209,7 +319,7 @@ struct FoundDraft {
 }
 
 /// What was in a composer.
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct Composer {
     text: String,
     attachments: Vec<crate::chat::Attachment>,
@@ -518,13 +628,19 @@ impl State {
         workspace: &mut WorkspaceState,
         unrestored: &HashSet<CardId>,
     ) {
-        self.forget_old_aside(CarriedKey::Window, KEPT_ASIDE);
+        let mut kept_aside = self
+            .take_aside::<FoundKept>(CarriedKey::Window, KEPT_ASIDE)
+            .and_then(|aside| KeptAside::from_found(aside.gave_way_at_unix_ms, aside.text));
+        let mut draft_aside = HashMap::new();
         for card in self.found.cards(DRAFT_ASIDE) {
-            self.forget_old_aside(CarriedKey::Card(card), DRAFT_ASIDE);
+            if let Some(aside) = self.take_aside::<Composer>(CarriedKey::Card(card), DRAFT_ASIDE) {
+                draft_aside.insert(card, DraftAside::new(aside.gave_way_at_unix_ms, aside.text));
+            }
         }
         let mut chats = Chats {
             stored: workspace.cards.iter().map(|card| card.id).collect(),
             kept_stored: SavedKept::of(workspace),
+            draft_aside,
             ..Chats::default()
         };
         let was_saved = self.found.was_saved(CarriedKey::Window, KEPT);
@@ -560,11 +676,29 @@ impl State {
                         cards: Vec::new(),
                     };
                     if !kept.is_empty() {
-                        let cards: Vec<_> = cards
+                        let kept_cards: Vec<_> = cards
                             .iter()
                             .filter(|card| kept.drafts.contains_key(&card.id))
                             .collect();
-                        self.set_aside(CarriedKey::Window, KEPT_ASIDE, &kept.carried(&cards, None));
+                        if let Some(at) = self.set_aside(
+                            CarriedKey::Window,
+                            KEPT_ASIDE,
+                            &kept.carried(&kept_cards, None),
+                        ) {
+                            let owned_cards = kept_cards.into_iter().cloned().collect();
+                            let mut drafts = kept.drafts;
+                            for draft in drafts.values_mut() {
+                                if draft.closed_at_unix_ms == 0 {
+                                    draft.closed_at_unix_ms = at;
+                                }
+                            }
+                            kept_aside = Some(KeptAside {
+                                gave_way_at_unix_ms: at,
+                                drafts,
+                                prompts: kept.prompts,
+                                cards: owned_cards,
+                            });
+                        }
                     }
                 }
             }
@@ -590,15 +724,26 @@ impl State {
                         unsaved.insert(card);
                     }
                 }
-                Restored::GaveWay(composer) => self.set_aside(key, DRAFT_ASIDE, &composer),
+                Restored::GaveWay(composer) => {
+                    if let Some(at) = self.set_aside(key, DRAFT_ASIDE, &composer) {
+                        chats
+                            .draft_aside
+                            .insert(card, DraftAside::new(at, composer));
+                    }
+                }
                 Restored::Over(composer) => {
-                    if let Some(composer) = composer {
-                        self.set_aside(key, DRAFT_ASIDE, &composer);
+                    if let Some(composer) = composer
+                        && let Some(at) = self.set_aside(key, DRAFT_ASIDE, &composer)
+                    {
+                        chats
+                            .draft_aside
+                            .insert(card, DraftAside::new(at, composer));
                     }
                     self.set::<()>(key, DRAFT, None);
                 }
             }
         }
+        chats.kept_aside = kept_aside;
         self.put_back_attachments(workspace, unrestored);
         // The window's store may still have the terminal that a chat replaced
         // when its carried draft is newer than the store. Once the store has
@@ -637,6 +782,299 @@ impl State {
             }
         }
         self.chats = chats;
+    }
+
+    pub(super) fn has_chat_asides(&self) -> bool {
+        !self.chats.draft_aside.is_empty() || self.chats.kept_aside.is_some()
+    }
+
+    /// Older drafts kept aside for chats that are currently open in `cards`.
+    pub(super) fn open_draft_asides(&self, cards: &[CardState]) -> Vec<(CardId, Prompt)> {
+        self.chats
+            .draft_aside
+            .iter()
+            .filter(|(card, _)| {
+                cards
+                    .iter()
+                    .any(|known| known.id == **card && known.existence.is_open())
+            })
+            .filter_map(|(card, aside)| Some((*card, aside.prompt()?)))
+            .collect()
+    }
+
+    /// The closed-chat draft kept aside for `card`, whether from [`KEPT_ASIDE`]
+    /// or from a closed pane's [`DRAFT_ASIDE`].
+    pub(in crate::app) fn aside_kept_draft(&self, card: CardId) -> Option<&KeptChatDraft> {
+        self.chats
+            .kept_aside
+            .as_ref()
+            .and_then(|kept| kept.drafts.get(&card))
+            .or_else(|| self.chats.draft_aside.get(&card).map(|aside| &aside.kept))
+    }
+
+    /// The closed card saved inside [`KEPT_ASIDE`] when the window's store
+    /// never knew it.
+    pub(in crate::app) fn aside_kept_card(&self, card: CardId) -> Option<&CardState> {
+        self.chats
+            .kept_aside
+            .as_ref()
+            .and_then(|kept| kept.cards.iter().find(|known| known.id == card))
+    }
+
+    /// All card IDs that hold a closed-chat aside draft.
+    pub(in crate::app) fn aside_kept_draft_cards(&self) -> Vec<CardId> {
+        let mut cards: Vec<CardId> = self
+            .chats
+            .kept_aside
+            .as_ref()
+            .into_iter()
+            .flat_map(|kept| kept.drafts.keys().copied())
+            .collect();
+        for &card in self.chats.draft_aside.keys() {
+            if !cards.contains(&card) {
+                cards.push(card);
+            }
+        }
+        cards
+    }
+
+    /// Older closed-chat drafts and recovered prompts matching `session` to
+    /// offer in composer history, oldest first.
+    pub(in crate::app) fn aside_prompts_for_session(
+        &self,
+        session: &crate::chat::Session,
+        cards: &[CardState],
+    ) -> Vec<Prompt> {
+        let mut prompts = Vec::new();
+        let mut push = |prompt: Prompt| {
+            if !prompts
+                .iter()
+                .any(|known| same_aside_prompt(known, &prompt))
+            {
+                prompts.push(prompt);
+            }
+        };
+        let matching_closed = |card: CardId| {
+            if session.launch.session_id.is_none() {
+                return false;
+            }
+            let state = cards
+                .iter()
+                .find(|known| known.id == card)
+                .or_else(|| self.aside_kept_card(card));
+            state.is_some_and(|state| {
+                !state.existence.is_open()
+                    && matches!(&state.kind, CardKind::Chat(closed)
+                        if resume_ui::same_conversation(closed, session))
+            })
+        };
+        if let Some(kept) = &self.chats.kept_aside {
+            let mut closed_drafts: Vec<_> = kept
+                .drafts
+                .iter()
+                .filter(|(card, _)| matching_closed(**card))
+                .collect();
+            closed_drafts.sort_unstable_by_key(|(card, draft)| (draft.closed_at_unix_ms, **card));
+            for (_, draft) in closed_drafts {
+                if let Some(prompt) = kept_draft_prompt(draft) {
+                    push(prompt);
+                }
+            }
+            if !session.is_unstarted() {
+                let thread = session.launch.session_id.as_deref();
+                for saved in &kept.prompts {
+                    if saved.owner.belongs_to(session) && thread == Some(saved.owner.thread()) {
+                        for prompt in &saved.prompts {
+                            if !prompt.text.trim().is_empty() || !prompt.attachments.is_empty() {
+                                push(prompt.clone());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let mut closed_open: Vec<_> = self
+            .chats
+            .draft_aside
+            .iter()
+            .filter(|(card, _)| matching_closed(**card))
+            .collect();
+        closed_open.sort_unstable_by_key(|(card, aside)| (aside.kept.closed_at_unix_ms, **card));
+        for (_, aside) in closed_open {
+            if let Some(prompt) = aside.prompt() {
+                push(prompt);
+            }
+        }
+        prompts
+    }
+
+    /// Notes that reopened pane `card` carries an aside prompt originating from
+    /// closed pane `origin`, so consuming it forgets the origin's aside entry.
+    pub(in crate::app) fn note_reopened_aside_origin(&mut self, origin: CardId, card: CardId) {
+        let root = self
+            .chats
+            .reopened_from
+            .get(&origin)
+            .copied()
+            .unwrap_or(origin);
+        if self.aside_kept_draft(root).is_some() {
+            self.chats.reopened_from.insert(card, root);
+        }
+    }
+
+    /// Takes the closed-chat aside draft for `card` (and its saved closed card
+    /// state, if stored inside [`KEPT_ASIDE`]) out of storage when the reader
+    /// explicitly reopens or discards it.
+    pub(in crate::app) fn take_aside_kept_draft(
+        &mut self,
+        card: CardId,
+    ) -> Option<(KeptChatDraft, Option<CardState>)> {
+        let taken = self.chats.kept_aside.as_mut().and_then(|kept| {
+            let draft = kept.drafts.remove(&card)?;
+            let state = kept.cards.iter().find(|known| known.id == card).cloned();
+            Some((draft, state))
+        });
+        if let Some(taken) = taken {
+            self.persist_or_forget_kept_aside();
+            return Some(taken);
+        }
+        if let Some(aside) = self.chats.draft_aside.remove(&card) {
+            self.set::<()>(CarriedKey::Card(card), DRAFT_ASIDE, None);
+            return Some((aside.kept, None));
+        }
+        None
+    }
+
+    /// Forgets the closed-chat aside draft for `card`, if any.
+    pub(in crate::app) fn forget_aside_kept_draft(&mut self, card: CardId) {
+        drop(self.take_aside_kept_draft(card));
+    }
+
+    /// Forgets any chat aside entry matching `prompt` once the reader edits or
+    /// sends it from `card`.
+    pub(super) fn forget_consumed_chat_aside(
+        &mut self,
+        card: CardId,
+        session: &crate::chat::Session,
+        cards: &[CardState],
+        prompt: &Prompt,
+    ) {
+        let origin = self.chats.reopened_from.get(&card).copied();
+        for target in [Some(card), origin].into_iter().flatten() {
+            if self
+                .chats
+                .draft_aside
+                .get(&target)
+                .and_then(DraftAside::prompt)
+                .is_some_and(|aside| same_aside_prompt(&aside, prompt))
+            {
+                self.chats.draft_aside.remove(&target);
+                self.set::<()>(CarriedKey::Card(target), DRAFT_ASIDE, None);
+            }
+        }
+        let closed_matches: Vec<CardId> = if session.launch.session_id.is_some() {
+            self.chats
+                .draft_aside
+                .iter()
+                .filter(|(other, aside)| {
+                    aside
+                        .prompt()
+                        .is_some_and(|held| same_aside_prompt(&held, prompt))
+                        && cards
+                            .iter()
+                            .find(|state| state.id == **other)
+                            .or_else(|| self.aside_kept_card(**other))
+                            .is_some_and(|state| {
+                                !state.existence.is_open()
+                                    && matches!(&state.kind, CardKind::Chat(closed)
+                                        if resume_ui::same_conversation(closed, session))
+                            })
+                })
+                .map(|(other, _)| *other)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        for other in closed_matches {
+            self.chats.draft_aside.remove(&other);
+            self.set::<()>(CarriedKey::Card(other), DRAFT_ASIDE, None);
+        }
+        let mut kept_changed = false;
+        if let Some(kept) = &mut self.chats.kept_aside {
+            let before_drafts = kept.drafts.len();
+            let kept_cards = &kept.cards;
+            kept.drafts.retain(|other, draft| {
+                let matches_prompt =
+                    kept_draft_prompt(draft).is_some_and(|held| same_aside_prompt(&held, prompt));
+                if !matches_prompt {
+                    return true;
+                }
+                let matches_card = *other == card
+                    || origin == Some(*other)
+                    || (session.launch.session_id.is_some()
+                        && cards
+                            .iter()
+                            .find(|state| state.id == *other)
+                            .or_else(|| kept_cards.iter().find(|state| state.id == *other))
+                            .is_some_and(|state| {
+                                !state.existence.is_open()
+                                    && matches!(&state.kind, CardKind::Chat(closed)
+                                        if resume_ui::same_conversation(closed, session))
+                            }));
+                !matches_card
+            });
+            kept_changed |= kept.drafts.len() != before_drafts;
+            if !session.is_unstarted() {
+                let thread = session.launch.session_id.as_deref();
+                for saved in &mut kept.prompts {
+                    if saved.owner.belongs_to(session) && thread == Some(saved.owner.thread()) {
+                        let before = saved.prompts.len();
+                        saved
+                            .prompts
+                            .retain(|held| !same_aside_prompt(held, prompt));
+                        kept_changed |= saved.prompts.len() != before;
+                    }
+                }
+                kept.prompts.retain(|saved| !saved.prompts.is_empty());
+            }
+        }
+        if kept_changed {
+            self.persist_or_forget_kept_aside();
+        }
+    }
+
+    fn persist_or_forget_kept_aside(&mut self) {
+        let clear = self
+            .chats
+            .kept_aside
+            .as_ref()
+            .is_none_or(KeptAside::is_empty);
+        if clear {
+            self.chats.kept_aside = None;
+            self.set::<()>(CarriedKey::Window, KEPT_ASIDE, None);
+            return;
+        }
+        if let Some(aside) = &mut self.chats.kept_aside {
+            aside
+                .cards
+                .retain(|card| aside.drafts.contains_key(&card.id));
+        }
+        if let Some(aside) = &self.chats.kept_aside {
+            let cards: Vec<_> = aside.cards.iter().collect();
+            let kept = KeptChats {
+                draft: true,
+                drafts: &aside.drafts,
+                prompts: &aside.prompts,
+                cards: &cards,
+                saved: None,
+            };
+            self.rewrite_aside(
+                CarriedKey::Window,
+                KEPT_ASIDE,
+                aside.gave_way_at_unix_ms,
+                &kept,
+            );
+        }
     }
 }
 

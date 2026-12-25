@@ -1287,3 +1287,44 @@ fn an_edited_message_goes_when_its_pull_request_is_seen_merged_elsewhere() {
         );
     }
 }
+
+/// An older merge message kept aside in `window.unsent.aside` is offered as an
+/// earlier edit without replacing the newer save.
+#[test]
+fn aside_merge_edit_is_offered_as_earlier_edit_without_clobbering_newer_edit() {
+    let suggested = message("Warm (#1)", "One.");
+    let mut app = crate::app::tests::context_inspector_test_app(true);
+    app.merge_pull_request
+        .restore_unsent_messages(vec![crate::model::UnsentMerge {
+            pull_request: key(),
+            suggested: suggested.clone(),
+            message: message("Newer (#1)", "One."),
+            earlier: Vec::new(),
+        }]);
+    app.merge_pull_request
+        .restore_aside_messages(vec![crate::model::UnsentMerge {
+            pull_request: key(),
+            suggested: suggested.clone(),
+            message: message("Older aside (#1)", "One."),
+            earlier: Vec::new(),
+        }]);
+    // Without touching the dialog, unsent_messages still reports only the newer save.
+    assert_eq!(app.merge_pull_request.unsent_messages().len(), 1);
+    assert_eq!(
+        app.merge_pull_request.unsent_messages()[0].message.title,
+        "Newer (#1)"
+    );
+
+    drop(app.open_merge_question(asking()));
+    answer_with(&mut app, saying("Warm (#1)", "One."));
+    assert_eq!(shows(&mut app), message("Newer (#1)", "One."));
+    assert_eq!(
+        announced(&app),
+        ["Your earlier edit is back. Another one is kept."]
+    );
+
+    send(&mut app, Action::UseEarlier);
+    assert_eq!(shows(&mut app), message("Older aside (#1)", "One."));
+    send(&mut app, Action::UseEarlier);
+    assert_eq!(shows(&mut app), message("Newer (#1)", "One."));
+}

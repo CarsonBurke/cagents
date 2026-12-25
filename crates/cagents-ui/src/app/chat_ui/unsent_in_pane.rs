@@ -132,6 +132,25 @@ impl State {
         self.recovered_draft_selections
             .insert(card, RecoveredDraftSelection::saved(draft, offsets));
     }
+
+    /// Offers an older draft in the prompt history of the chat that opens in
+    /// `card`.
+    pub(in crate::app) fn restore_aside(
+        &mut self,
+        card: CardId,
+        prompt: cagents_ui_composer::history::Prompt,
+    ) {
+        if prompt.text.trim().is_empty() && prompt.attachments.is_empty() {
+            return;
+        }
+        let offered = self.aside_drafts.entry(card).or_default();
+        if !offered.iter().any(|known| {
+            known.text.trim_end_matches('\n') == prompt.text.trim_end_matches('\n')
+                && known.attachments == prompt.attachments
+        }) {
+            offered.push(prompt);
+        }
+    }
 }
 
 impl Cagents {
