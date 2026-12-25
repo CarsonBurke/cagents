@@ -1081,21 +1081,33 @@ Reusing a request ID returns the same definition and receipt; use a new ID for
 changed settings. After a wait ends, `cagents automation proposal UUID --wait`
 resumes reading that chat's request.
 
+An agent on this computer with Full approvals can use every `cagents automation`
+command, in every project. Its approvals are read when it runs the command. Any
+other agent, and one on a linked computer, can propose, and read the automations
+and runs of its own project and its own requests. Anything else is refused with the code
+`permission_denied`, and the error says what it can do instead.
+
+What such an agent does is recorded with the first session ID of its conversation:
+`by_agent` in an audit receipt, `decided_by` in a request it answered, `started_by`
+in a run it started, and `requested_by` in an automation it created. Each is left out
+when it was the person or cagents, except that `requested_by` names the agent that
+asked when a request was approved.
+
 `cagents automation audit` returns one receipt for each committed change:
 
 Each receipt identifies its exact revision, time, cause and actor class; these
-classes describe an admitted user management request or a system operation,
-not a person's identity. Run outcomes remain in **Run history**. Audit reads do
+classes describe an admitted management request or a system operation,
+not a person's identity. `by_agent` names the agent, if one made the change. Run outcomes remain in **Run history**. Audit reads do
 not launch providers or change a schedule. The last 256 receipts per
 automation are retained, including after removal; pages contain at most 100.
 Use the audit page's `next` value as `--before SEQUENCE` for an older page.
 Earlier unrecorded or expired events remain explicitly unavailable: their actor
 and cause cannot be recovered from the current enabled state. Prompt bodies,
 launch environment and provider diagnostics are excluded from these receipts.
-Hosted chats can read only receipts committed in their own project.
+Agents without Full approvals can read only receipts committed in their own project.
 Moving a definition does not move its earlier audit receipts into the new
 project; management inspection retains the complete retained chain. Run history
-follows the same rule: a hosted chat sees only the runs that ran in its
+follows the same rule: such an agent sees only the runs that ran in its
 project.
 
 ### Linear
