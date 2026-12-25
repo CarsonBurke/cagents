@@ -71,8 +71,10 @@ pub(super) fn header_height(places: bool) -> f32 {
 /// as expected; and its last exchange. Kept whatever the chosen row holds, so
 /// the panel's edge stays put while the selection moves.
 const DETAILS_HEIGHT: f32 = 4.0 * design::LINE_CAPTION + 4.0 * space::XXS + space::S;
-/// Lines of a prompt the preview shows in its bubble.
+/// Lines of a prompt the preview shows in its bubble, and characters that fit
+/// in them in the narrowest preview.
 const PROMPT_LINES: usize = 4;
+const PROMPT_IN_VIEW: usize = 140;
 
 pub(super) fn results_id() -> widget::Id {
     widget::Id::new("conversation-resume.results")
@@ -562,7 +564,7 @@ impl Cagents {
         } else if self.resume_ui.missing.contains(&row.directory) {
             Some(("Folder missing", design::warning_text))
         } else if row.held {
-            Some(("Open elsewhere", design::warning_text))
+            Some(("In use", design::warning_text))
         } else {
             None
         }
@@ -794,17 +796,26 @@ impl Cagents {
         shown += usize::from(last.is_some()) + usize::from(reply.is_some());
         // What the search found it by, unless the messages around it show that.
         let passage = Search::of(state).and_then(|search| {
-            let beside = [first, last, reply].map(Option::unwrap_or_default);
+            let prompts = [first, last].map(|prompt| in_view(prompt.unwrap_or_default()));
+            let beside: [&str; 3] = [&prompts[0], &prompts[1], reply.unwrap_or_default()];
             search.said_beside(row, summary, &beside)
         });
-        shown += usize::from(passage.is_some());
+        // It can be from one of those, further on than its bubble shows.
+        let apart = passage.as_ref().is_some_and(|(_, passage)| {
+            let passage = passage.trim_matches('…');
+            ![first, last].into_iter().flatten().any(|prompt| {
+                let words: Vec<_> = prompt.split_whitespace().collect();
+                words.join(" ").contains(passage)
+            })
+        });
+        shown += usize::from(apart);
         let between = (summary.messages() as usize).saturating_sub(shown);
         if let Some((by_reader, passage)) = passage {
-            let passage = crate::ui_controls::fade_text(passage).lines(PROMPT_LINES);
+            let passage = marked(&passage, &state.query);
             parts.push(if by_reader {
                 bubble(passage)
             } else {
-                passage.width(Length::Fill).into()
+                widget::container(passage).width(Length::Fill).into()
             });
         }
         if between > 0 && !parts.is_empty() {
@@ -955,19 +966,54 @@ impl<'a> Search<'a> {
         Some((by_reader[index], passage))
     }
 
+    /// What to look for in `row` to come to what was said in it that it was
+    /// found by: the query where one message has all of it, else the words of
+    /// it that the message with the most of them has.
+    pub(super) fn words_said(&self, row: &Row) -> Option<String> {
+        let said = self.said(row);
+        let (index, _) = self.query.passage_of(&row.keys, &said, &[], ROW_LEAD)?;
+        let words: Vec<_> = self.text.split_whitespace().collect();
+        let has = |message: &str| {
+            let message = message.to_lowercase();
+            let words = words.iter().copied();
+            words
+                .filter(|word| message.contains(&word.to_lowercase()))
+                .collect::<Vec<_>>()
+        };
+        // Of a long message only the lines around its words are told, so
+        // whether it has them all is told beside them.
+        let looked_for = if self.heard.told(row, &self.query).together
+            || said.iter().any(|message| has(message).len() == words.len())
+        {
+            words.clone()
+        } else {
+            has(said[index])
+        };
+        (!looked_for.is_empty()).then(|| looked_for.join(" "))
+    }
+
+    /// The messages known of `row`.
+    fn said<'r>(&self, row: &'r Row) -> Vec<&'r str>
+    where
+        'a: 'r,
+    {
+        // Last, so of lines that say as much a row keeps the one it had once
+        // the daemon answers.
+        let heard = self.heard.passages(row).iter();
+        let summary = row.summary.as_deref();
+        summary
+            .into_iter()
+            .flat_map(said)
+            .chain(heard.map(|passage| passage.text.as_str()))
+            .collect()
+    }
+
     /// What was said in `row`, or else which of its facts, the search found
     /// it by, when its title and place don't say why it is listed.
     pub(super) fn passage(&self, row: &Row) -> Option<String> {
         let passage = |texts: &[&str]| self.query.passage(&row.keys, texts, &[], ROW_LEAD);
         let summary = row.summary.as_deref();
-        let heard = self.heard.passages(row).iter();
-        // Last, so a row's line stays as it is once the daemon answers.
-        let said: Vec<_> = summary
-            .into_iter()
-            .flat_map(said)
-            .chain(heard.map(|passage| passage.text.as_str()))
-            .collect();
-        passage(&said).or_else(|| {
+        passage(&self.said(row)).or_else(|| {
             passage(&[
                 &resume_identity(row).join(" · "),
                 summary
@@ -977,6 +1023,40 @@ impl<'a> Search<'a> {
             ])
         })
     }
+}
+
+/// The start of a `prompt` that its bubble shows however narrow it is.
+fn in_view(prompt: &str) -> String {
+    let lines: Vec<_> = prompt.lines().take(PROMPT_LINES).collect();
+    lines.join("\n").chars().take(PROMPT_IN_VIEW).collect()
+}
+
+/// A short `passage` of a message, all of it, with the words of `query` set as
+/// a row sets them.
+fn marked<'a>(passage: &str, query: &str) -> Element<'a, Message> {
+    type Span = iced::advanced::text::Span<'static, (), iced::Font>;
+    let accent = design::accent_color(&cosmic::theme::active());
+    let bold = iced::Font {
+        weight: iced::font::Weight::Bold,
+        ..cosmic::font::default()
+    };
+    let mut spans: Vec<Span> = Vec::new();
+    let mut end = 0;
+    for range in written_ranges(passage, query.trim()) {
+        spans.push(Span::new(passage[end..range.start].to_owned()));
+        end = range.end;
+        let word = Span::new(passage[range].to_owned());
+        spans.push(word.font(bold).color(accent));
+    }
+    spans.push(Span::new(passage[end..].to_owned()));
+    iced::widget::rich_text(spans)
+        .size(design::TEXT_BODY)
+        .font(cosmic::font::default())
+        .line_height(iced::widget::text::LineHeight::Absolute(
+            design::LINE_BODY.into(),
+        ))
+        .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
+        .into()
 }
 
 /// One of the reader's messages, in the chat pane's bubble on its right.
@@ -989,7 +1069,7 @@ fn prompt_bubble(text: &str) -> Element<'_, Message> {
     )
 }
 
-fn bubble(text: FadeText<'_>) -> Element<'_, Message> {
+fn bubble<'a>(text: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
     widget::container(
         widget::container(text)
             .class(design::surface(
@@ -1021,7 +1101,7 @@ pub(super) fn resume_warning(row: &Row, now: i64, missing: bool) -> Option<Strin
         // activity alone does not.
         return row.held.then(|| {
             format!(
-                "{} has it open in another window or terminal now.",
+                "{} is using this chat now, perhaps in another terminal. Resuming it may not work until that ends.",
                 row.provider.label()
             )
         });

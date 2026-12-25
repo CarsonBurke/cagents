@@ -36,7 +36,12 @@ pub(super) fn execute(
         .ok_or_else(|| AppError::new("account_reset", "The account did not return usage"))?;
     // Refresh can retain a cached reading on failure. A retained count is not
     // sufficient evidence to spend an irreversible credit.
-    if info.stale || info.identity_conflict || info.detail.is_some() {
+    // A running chat can keep its figures current without reading the resets,
+    // so the full reading has to be recent too.
+    let old = info
+        .age_ms
+        .is_none_or(|age| age >= cagents::account::schedule::DISPLAY_STALE_AFTER);
+    if old || info.stale || info.identity_conflict || info.detail.is_some() {
         return Err(AppError::new(
             "account_reset",
             info.detail.as_deref().unwrap_or(
@@ -543,9 +548,9 @@ fn output(
         }
         for window in &snapshot.windows {
             lines.push(format!(
-                "  {}: {:.0}% remaining",
+                "  {}: {}% remaining",
                 window.label,
-                window.left() * 100.0
+                cagents::account::percent_left(window.used)
             ));
         }
         let now_secs = i64::try_from(snapshot.observed_at / 1000).unwrap_or(i64::MAX);

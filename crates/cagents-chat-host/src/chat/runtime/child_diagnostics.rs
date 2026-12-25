@@ -51,9 +51,10 @@ fn diagnostic_text(item: &Item) -> Option<&str> {
     })
 }
 
-pub(super) fn project(item: &mut Item) {
+/// Keeps a preview of a diagnostic, and says whether that cut its text.
+pub(super) fn project(item: &mut Item) -> bool {
     if !marked(item) {
-        return;
+        return false;
     }
     if let ItemContent::Delivery { body, .. } = &mut item.content {
         if let Some((end, _)) = body.char_indices().nth(PREVIEW_CHARS) {
@@ -62,11 +63,14 @@ pub(super) fn project(item: &mut Item) {
             preview.push_str(OMITTED);
             // Truncation alone retains the potentially refused 32-MiB frame
             // allocation. Replace its owner before entering resident state.
+            let cut = *body != preview;
             *body = preview;
+            return cut;
         } else if body.capacity() > PREVIEW_BYTES {
             *body = body.as_str().to_owned();
         }
     }
+    false
 }
 
 impl Backing {
