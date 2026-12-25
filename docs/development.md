@@ -234,7 +234,10 @@ that name nothing above themselves) is the `cagents-os` package in
 the same `host` and `ui` features as the shared library. Editing the shared
 library no longer recompiles that layer. The record and evidence identifiers
 (`WorkspaceId`, `OperationId`, `BootId` and the rest that `model` re-exports)
-are the `cagents-ids` package in `crates/cagents-ids`, beside it. GitHub and
+are the `cagents-ids` package in `crates/cagents-ids`, beside it. The
+installation on disk (its versions, moving to the next one, going back and
+deleting old ones) is the `cagents-install` package in
+`crates/cagents-install`, reached as `crate::install`. GitHub and
 repository state that names nothing in the shared library (`github_identity`,
 `github_status`, `worktree_content` and their helpers) is the
 `cagents-repository` package in `crates/cagents-repository`, also re-exported
@@ -2665,7 +2668,7 @@ command; `--clippy` also lints the lane once they pass
 `os`, `os-host` and `os-ui` run the operating-system layer's (`-p cagents-os`)
 without features, under `host` and under `ui`. `repository` and `repository-host` run the
 GitHub and repository package's (`-p cagents-repository`) without features and
-under `host`.
+under `host`, and `install` the installation's on disk (`-p cagents-install`).
 The `host` lane runs the daemon's tests (`-p cagents-host`), `chat-host` the
 native chat's (`-p cagents-chat-host`), `terminal-host` the terminal worker's
 (`-p cagents-terminal-host`), and

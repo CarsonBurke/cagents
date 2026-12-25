@@ -1,5 +1,5 @@
 [workspace]
-members = [".", "crates/cagents-cli", "crates/cagents-chat-host", "crates/cagents-host", "crates/cagents-terminal-host", "crates/cagents-terminal-client", "crates/cagents-work-client", "crates/cagents-fixture-workspace", "crates/cagents-os", "crates/cagents-ids", "crates/cagents-repository", "crates/cagents-git-watch", "crates/cagents-source-control", "crates/cagents-conversation-history", "crates/cagents-window-store", "crates/cagents-ui", "crates/cagents-ui-accounts", "crates/cagents-ui-composer", "crates/cagents-ui-kit", "crates/cagents-ui-settings", "crates/cagents-ui-transcript", "crates/cagents-ui-terminal", "crates/cagents-dictate", "crates/cagents-browser", "crates/ceditor", "crates/browser-import", "crates/iced-contracts", "crates/cosmic-text-contracts", "crates/mobile-api", "crates/ghostty-vt-sys", "crates/ghostty-vt", "vendor/iced-wgpu"]
+members = [".", "crates/cagents-cli", "crates/cagents-chat-host", "crates/cagents-host", "crates/cagents-terminal-host", "crates/cagents-terminal-client", "crates/cagents-work-client", "crates/cagents-fixture-workspace", "crates/cagents-os", "crates/cagents-ids", "crates/cagents-install", "crates/cagents-repository", "crates/cagents-git-watch", "crates/cagents-source-control", "crates/cagents-conversation-history", "crates/cagents-window-store", "crates/cagents-ui", "crates/cagents-ui-accounts", "crates/cagents-ui-composer", "crates/cagents-ui-kit", "crates/cagents-ui-settings", "crates/cagents-ui-transcript", "crates/cagents-ui-terminal", "crates/cagents-dictate", "crates/cagents-browser", "crates/ceditor", "crates/browser-import", "crates/iced-contracts", "crates/cosmic-text-contracts", "crates/mobile-api", "crates/ghostty-vt-sys", "crates/ghostty-vt", "vendor/iced-wgpu"]
 # A plain Cargo invocation selects the shared library and the CLI.
 default-members = [".", "crates/cagents-cli"]
 resolver = "3"
@@ -114,6 +114,7 @@ full = []
 # package's own dev-dependencies do, so a lane's commands share one library
 # whether or not they include this package's tests.
 test-support = [
+    "cagents-install/test-support",
     "cagents-os/test-support",
     "cagents-repository/test-support",
     "dep:png",
@@ -122,6 +123,7 @@ test-support = [
 ]
 host = [
     "cagents-os/host",
+    "cagents-install/host",
     "cagents-repository/host",
     "dep:blake3",
     "dep:yaml-rust",
@@ -180,6 +182,8 @@ cagents-mobile-api = { path = "crates/mobile-api" }
 cagents-os = { path = "crates/cagents-os" }
 # Record and evidence identifiers, re-exported from `model`.
 cagents-ids = { path = "crates/cagents-ids" }
+# The installation on disk: its versions, and moving between them.
+cagents-install = { path = "crates/cagents-install" }
 # GitHub and repository state, re-exported under their old module paths.
 cagents-repository = { path = "crates/cagents-repository" }
 yaml-rust = { workspace = true, optional = true }
@@ -192,7 +196,7 @@ clap = { workspace = true, features = ["derive", "string"] }
 clap_complete.workspace = true
 crossbeam-channel.workspace = true
 directories.workspace = true
-# Verifies the signature on a release's metadata before an update trusts it.
+# Verifies what a phone signs when it pairs.
 ed25519-dalek.workspace = true
 errno = "0.3"
 # The one-time key a phone pairs with; already in the graph through uuid.
@@ -258,6 +262,7 @@ zstd = { workspace = true, optional = true }
 ksni = { version = "0.3.6", optional = true }
 
 [dev-dependencies]
+cagents-install = { path = "crates/cagents-install", features = ["test-support"] }
 cagents-os = { path = "crates/cagents-os", features = ["test-support"] }
 cagents-repository = { path = "crates/cagents-repository", features = ["test-support"] }
 png.workspace = true
