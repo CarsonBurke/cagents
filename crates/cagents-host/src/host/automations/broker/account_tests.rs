@@ -353,6 +353,24 @@ impl Fixture {
         home.join("refuse-start")
     }
 
+    /// How often a provider was started under `account`.
+    fn starts(&self, account: &Account) -> usize {
+        let home = account.resolved_home().unwrap();
+        std::fs::read_to_string(self.root.join("spawn-accounts"))
+            .unwrap_or_default()
+            .lines()
+            .filter(|started| Some(*started) == home.to_str())
+            .count()
+    }
+
+    /// Waits until a run's move to Work, which doesn't let it start, failed.
+    fn move_failed(&self) {
+        eventually("Work's process failing to start", || {
+            self.starts(&self.accounts.other) == 1
+        });
+        self.looked();
+    }
+
     /// The computer restarts, and the next daemon serves.
     fn reboot(&mut self) {
         self.courier = None;
@@ -1138,11 +1156,7 @@ fn a_run_whose_move_failed_is_moved_again_later() {
     fixture.keeps_history();
     std::fs::write(fixture.refusal(), "").unwrap();
     let firing = fixture.fire();
-    eventually("the other account's process failing to start", || {
-        let spawns = std::fs::read_to_string(fixture.root.join("spawns")).unwrap_or_default();
-        spawns.lines().count() == 2
-    });
-    fixture.looked();
+    fixture.move_failed();
     {
         let registry = fixture.handle.0.registry.lock().unwrap();
         assert_eq!(registry.limit_waits().unwrap().len(), 1, "it still waits");
@@ -1153,6 +1167,59 @@ fn a_run_whose_move_failed_is_moved_again_later() {
     fixture.look();
     let on = fixture.assert_went_on(&firing);
     assert!(on.contains("Continued on Work."), "{on}");
+}
+
+/// What kept one account from running it says nothing of the next, which has
+/// less left and is tried before the first is again.
+#[test]
+fn a_run_goes_on_past_an_account_that_cannot_start_it() {
+    if isolated("host::automations::broker::account_tests::a_run_goes_on_past_an_account_that_cannot_start_it").is_some() {
+        return;
+    }
+    let fixture = Fixture::new("USAGE_LIMIT");
+    fixture.keeps_history();
+    let accounts = &fixture.accounts;
+    let third = accounts.another();
+    accounts.edit(|registry| registry.set_label(&third, Some("Spare".into())));
+    accounts.keep(&third, UsageStatus::Ok, 0.8);
+    std::fs::write(fixture.refusal(), "").unwrap();
+    let firing = fixture.fire();
+    fixture.move_failed();
+    assert_eq!(fixture.starts(&third), 0);
+
+    fixture.look();
+    let on = fixture.assert_went_on(&firing);
+    assert!(on.contains("Continued on Spare."), "{on}");
+    assert_eq!(fixture.starts(&accounts.other), 1);
+    let on = fixture.saved(&firing).account.unwrap();
+    assert_eq!(on.account, third.id());
+}
+
+/// The person learns what kept it from going on, not only that it was stopped.
+#[test]
+fn a_run_that_never_moves_says_why_in_the_end() {
+    if isolated(
+        "host::automations::broker::account_tests::a_run_that_never_moves_says_why_in_the_end",
+    )
+    .is_some()
+    {
+        return;
+    }
+    let fixture = Fixture::new("USAGE_LIMIT");
+    fixture.keeps_history();
+    std::fs::write(fixture.refusal(), "").unwrap();
+    let firing = fixture.fire();
+    fixture.move_failed();
+
+    let mailbox = fixture.host.services().mailbox().unwrap();
+    mailbox.continuations().nearly_closed_for_good();
+    fixture.look();
+    let run = fixture.ended(&firing);
+    assert_eq!(run.state, State::Failed, "{run:?}");
+    let said = run.result.diagnostic.unwrap();
+    assert!(said.contains(". cagents could not carry it on: "), "{said}");
+    assert_eq!(fixture.starts(&fixture.accounts.other), 2);
+    assert_eq!(fixture.prompts().len(), 1);
 }
 
 /// The daemon that sees the reset is not the one the limit stopped it under.
