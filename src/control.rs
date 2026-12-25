@@ -684,7 +684,7 @@ const ACCOUNT_ARCHIVE_DEADLINE: Duration = Duration::from_secs(30 * 60);
 /// disk image needs far more than [`DEVICE_OPERATION_DEADLINE`], and a retry
 /// would start over. A device that is gone still ends the wait sooner: its
 /// connection closes.
-const FILE_DIGEST_DEADLINE: Duration = Duration::from_secs(30 * 60);
+pub(crate) const FILE_DIGEST_DEADLINE: Duration = Duration::from_secs(30 * 60);
 
 /// How long to wait for the device to answer `operation`.
 fn device_operation_patience(operation: &crate::device_service::Operation) -> Duration {

@@ -253,6 +253,14 @@ pub(super) struct Editing {
 }
 
 impl Editing {
+    /// Whether this open editor holds the inline comment a review just sent.
+    fn sent_as(&self, comment: &InlineComment) -> bool {
+        self.file == comment.file
+            && self.line == comment.line
+            && self.commit == comment.commit
+            && self.content.text().trim() == comment.text.as_str()
+    }
+
     /// Puts what the comment says among `drafts`. One cleared of its text
     /// takes its draft with it, whose place is returned.
     fn keep_in(&self, drafts: &mut Vec<Draft>) -> Option<usize> {
@@ -1155,6 +1163,7 @@ impl Page {
                 };
                 match result {
                     Ok(receipt) => {
+                        let had_editor = self.editing.is_some();
                         self.clear_sent(&outgoing.feedback);
                         self.failed = None;
                         self.notice = match &receipt.delivery {
@@ -1170,14 +1179,22 @@ impl Page {
                         // The session it started joins the timeline on the
                         // next read; read now.
                         effects.extend(self.refresh());
+                        if had_editor && self.editing.is_none() {
+                            effects.extend(self.load_tab(local, false));
+                        }
                         effects
                     }
                     Err(error) => {
                         self.failed = Some((outgoing, error));
                         // The page may have read its delivery while the
                         // answer was still to come.
+                        let had_editor = self.editing.is_some();
                         self.settle_arrived();
-                        Vec::new()
+                        if had_editor && self.editing.is_none() {
+                            self.load_tab(local, false)
+                        } else {
+                            Vec::new()
+                        }
                     }
                 }
             }
@@ -1714,6 +1731,22 @@ impl Page {
             .is_some_and(|editing| !editing.content.text().trim().is_empty())
     }
 
+    /// How many inline comments [`Action::SendReview`] would send now: saved
+    /// drafts, counting the open line editor as the draft it would become.
+    fn review_comment_count(&self) -> usize {
+        let count = self.drafts.len();
+        let Some(editing) = &self.editing else {
+            return count;
+        };
+        let has_text = !editing.content.text().trim().is_empty();
+        let replaces = editing.replaces.is_some_and(|index| index < count);
+        match (replaces, has_text) {
+            (false, true) => count + 1,
+            (true, false) => count - 1,
+            (false, false) | (true, true) => count,
+        }
+    }
+
     /// What the person wrote and has not sent, with the page left as it is.
     /// A line comment being written counts as the draft it would become.
     pub(super) fn unsent(&self) -> Option<Unsent> {
@@ -1773,6 +1806,8 @@ impl Page {
                         self.remove_draft(index);
                     }
                 }
+                self.editing
+                    .take_if(|editing| comments.iter().any(|comment| editing.sent_as(comment)));
             }
         }
     }

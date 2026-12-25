@@ -8,7 +8,7 @@ use std::{
 };
 
 /// Longer than any key; what is read beyond it can't be one.
-const MAX_INPUT: u64 = 8 * 1024;
+const MAX_INPUT: usize = 8 * 1024;
 
 pub(super) fn execute(
     command: &KeyCommand,
@@ -116,13 +116,25 @@ fn read_key(named: &str) -> Result<Secret, AppError> {
     } else {
         None
     };
-    let mut line = String::new();
-    let read = stdin.lock().take(MAX_INPUT).read_line(&mut line);
+    let key = read_key_from(stdin.lock());
     if hidden.is_some() {
         drop(hidden);
         eprintln!();
     }
-    read.map_err(|error| AppError::new("linear_input", error))?;
+    key
+}
+
+fn read_key_from(reader: impl BufRead) -> Result<Secret, AppError> {
+    let mut bytes = Vec::new();
+    reader
+        .take(MAX_INPUT as u64 + 1)
+        .read_until(b'\n', &mut bytes)
+        .map_err(|error| AppError::new("linear_input", error))?;
+    if bytes.len() > MAX_INPUT {
+        return Err(self::error("Linear key input exceeds 8 KiB"));
+    }
+    let line = String::from_utf8(bytes)
+        .map_err(|_| self::error("Linear key input must be valid UTF-8"))?;
     let key = Secret(line.trim().to_owned());
     if key.0.is_empty() {
         return Err(self::error("No key was given"));
@@ -158,5 +170,65 @@ impl Drop for Hidden {
     fn drop(&mut self) {
         // SAFETY: restores the attributes read from the same descriptor.
         unsafe { libc::tcsetattr(self.descriptor, libc::TCSAFLUSH, &raw const self.before) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn oversized_piped_key_is_rejected_without_leaking_input() {
+        let marker = "secret-marker-do-not-echo";
+        let mut oversized = marker.as_bytes().to_vec();
+        oversized.resize(MAX_INPUT + 1, b'x');
+        let err = read_key_from(oversized.as_slice()).unwrap_err();
+        assert_eq!(err.kind, "linear_input");
+        assert_eq!(err.message, "Linear key input exceeds 8 KiB");
+        assert!(!err.message.contains(marker));
+        assert!(err.details.is_none());
+
+        let mut with_newline = vec![b'x'; MAX_INPUT];
+        with_newline.push(b'\n');
+        let err = read_key_from(with_newline.as_slice()).unwrap_err();
+        assert_eq!(err.kind, "linear_input");
+        assert_eq!(err.message, "Linear key input exceeds 8 KiB");
+
+        let mut straddling = vec![b'x'; MAX_INPUT - 1];
+        straddling.extend_from_slice("😀".as_bytes());
+        let err = read_key_from(straddling.as_slice()).unwrap_err();
+        assert_eq!(err.kind, "linear_input");
+        assert_eq!(err.message, "Linear key input exceeds 8 KiB");
+    }
+
+    #[test]
+    fn valid_key_up_to_limit_and_trimming_succeed() {
+        let trimmed = read_key_from(b"  lin_api_example_key \r\nsecond-line\n".as_slice()).unwrap();
+        assert_eq!(trimmed.0, "lin_api_example_key");
+
+        let exact = vec![b'k'; MAX_INPUT];
+        let secret = read_key_from(exact.as_slice()).unwrap();
+        assert_eq!(secret.0.len(), MAX_INPUT);
+
+        let mut exact_with_newline = vec![b'k'; MAX_INPUT - 1];
+        exact_with_newline.push(b'\n');
+        let secret = read_key_from(exact_with_newline.as_slice()).unwrap();
+        assert_eq!(secret.0.len(), MAX_INPUT - 1);
+    }
+
+    #[test]
+    fn empty_and_invalid_utf8_key_inputs_are_rejected_without_leaking_input() {
+        for empty in [b"".as_slice(), b"\n".as_slice(), b"   \r\n".as_slice()] {
+            let err = read_key_from(empty).unwrap_err();
+            assert_eq!(err.kind, "linear_input");
+            assert_eq!(err.message, "No key was given");
+        }
+
+        let invalid = b"secret-prefix-\xff\xfe\n";
+        let err = read_key_from(invalid.as_slice()).unwrap_err();
+        assert_eq!(err.kind, "linear_input");
+        assert_eq!(err.message, "Linear key input must be valid UTF-8");
+        assert!(!err.message.contains("secret-prefix-"));
+        assert!(err.details.is_none());
     }
 }

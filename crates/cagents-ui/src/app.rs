@@ -2553,11 +2553,18 @@ impl Application for Cagents {
             })
             .unwrap_or_else(|| iced::widget::Space::new().into());
         // The keyboard stays with the palette, a rename or the box, wherever it
-        // is drawn: a press beneath it gives no control there the focus.
-        let surface = crate::interaction::focus_holding_layer(
+        // is drawn: a press beneath it gives no control there the focus. Once
+        // the box holds the keyboard with nothing above it, traversal and input
+        // stay inside the box and its own popovers instead of reaching controls
+        // behind it.
+        let quick_chat_exclusive = self.quick_chat.holds_keyboard()
+            && !self.window_overlay_open()
+            && !self.inputs_blocked_over_quick_chat();
+        let surface = crate::interaction::focus_holding_covering_layer(
             surface,
             switcher,
             self.window_overlay_open() || self.quick_chat.is_shown(),
+            quick_chat_exclusive,
         );
         drop(bars_part);
         let surface = crate::interaction::drive_animation(
