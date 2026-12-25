@@ -112,6 +112,68 @@ pub fn wait_for_activity(
     }
 }
 
+/// Outcome of waiting for descriptor activity with a stop descriptor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WaitActivity {
+    Ready,
+    Timeout,
+    Stopped,
+}
+
+/// Wait for descriptor activity until `deadline` or until `stop` becomes
+/// readable/closed. Checks `stop` before `descriptor` so a caller that closes
+/// `stop` prevents any further reads from `descriptor`.
+pub fn wait_for_activity_or_stop(
+    descriptor: BorrowedFd<'_>,
+    events: libc::c_short,
+    stop: BorrowedFd<'_>,
+    deadline: Option<Instant>,
+) -> io::Result<WaitActivity> {
+    loop {
+        let timeout = if let Some(deadline) = deadline {
+            let now = Instant::now();
+            if now >= deadline {
+                return Ok(WaitActivity::Timeout);
+            }
+            let milliseconds = (deadline - now).as_nanos().div_ceil(1_000_000);
+            milliseconds.min(libc::c_int::MAX as u128) as libc::c_int
+        } else {
+            -1
+        };
+        let mut watched = [
+            libc::pollfd {
+                fd: descriptor.as_raw_fd(),
+                events,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: stop.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        // SAFETY: both descriptors are borrowed, and poll sees two live pollfds.
+        let ready = unsafe { libc::poll(watched.as_mut_ptr(), 2, timeout) };
+        if ready < 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(error);
+        }
+        if watched[1].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0
+        {
+            return Ok(WaitActivity::Stopped);
+        }
+        if watched[0].revents & libc::POLLNVAL != 0 {
+            return Err(io::Error::from_raw_os_error(libc::EBADF));
+        }
+        if watched[0].revents & (events | libc::POLLHUP | libc::POLLERR) != 0 {
+            return Ok(WaitActivity::Ready);
+        }
+    }
+}
+
 /// `poll` that may return up to `slack` after `timeout` milliseconds, so the
 /// kernel can end the wait together with another of its timers instead of
 /// waking the machine for it alone. Activity still ends it at once.

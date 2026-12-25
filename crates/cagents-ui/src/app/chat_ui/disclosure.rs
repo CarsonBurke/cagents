@@ -758,6 +758,49 @@ fn control_id(toggle: &Action) -> Option<widget::Id> {
     }
 }
 
+/// A short pinned outcome note drawn in a row's trailing column beside its
+/// mark and duration (such as `"exit 101"`), so narrow rows fade the headline
+/// rather than hiding why a step failed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Outcome {
+    pub(super) text: String,
+    pub(super) error: bool,
+}
+
+impl Outcome {
+    fn view(&self) -> Element<'static, Message> {
+        let style: fn(&cosmic::Theme) -> iced::widget::text::Style = if self.error {
+            design::destructive_text
+        } else {
+            design::timeline_text
+        };
+        let label = design::caption(self.text.clone())
+            .class(cosmic::theme::Text::Custom(style))
+            .wrapping(iced::widget::text::Wrapping::None);
+        if self.error {
+            // Subtle pill separates a non-zero exit code cleanly from a
+            // faded truncated command without adding vertical height.
+            widget::container(label)
+                .padding([0.0, space::XS])
+                .class(cosmic::theme::Container::custom(|theme| {
+                    let mut bg = design::destructive_color(theme);
+                    bg.a = 0.14;
+                    widget::container::Style {
+                        background: Some(iced::Background::Color(bg)),
+                        border: iced::Border {
+                            radius: theme.cosmic().corner_radii.radius_xs.into(),
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    }
+                }))
+                .into()
+        } else {
+            label.into()
+        }
+    }
+}
+
 /// One disclosure row. Its accessible name carries what its trailing
 /// column marks, which is drawn in a cell of its own.
 pub(super) fn row(
@@ -765,6 +808,22 @@ pub(super) fn row(
     name: String,
     icon: Icon,
     status: Option<Status>,
+    elapsed: Option<Elapsed>,
+    expanded: Option<bool>,
+    toggle: Option<Action>,
+) -> Element<'static, Message> {
+    row_with_outcome(label, name, icon, status, None, elapsed, expanded, toggle)
+}
+
+/// As [`row`], with a pinned trailing [`Outcome`] that never fades off a long
+/// headline.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn row_with_outcome(
+    label: impl Into<Headline>,
+    name: String,
+    icon: Icon,
+    status: Option<Status>,
+    outcome: Option<Outcome>,
     elapsed: Option<Elapsed>,
     expanded: Option<bool>,
     toggle: Option<Action>,
@@ -777,6 +836,10 @@ pub(super) fn row(
         mark: status.and_then(Mark::of),
         elapsed,
     };
+    let outcome_name = outcome
+        .as_ref()
+        .map(|outcome| format!(" · {}", outcome.text))
+        .unwrap_or_default();
     // A failure is marked by the leading glyph alone, so its words are the
     // accessible name's to carry. A group failing in part says how many of
     // its steps failed in its own words.
@@ -787,8 +850,10 @@ pub(super) fn row(
         }
         _ => "",
     };
-    let name = format!("{name}{failure}{}", trailing.described());
-    row_named(label, name, icon, status, trailing, expanded, toggle)
+    let name = format!("{name}{outcome_name}{failure}{}", trailing.described());
+    row_full(
+        label, name, icon, status, trailing, outcome, expanded, toggle, None,
+    )
 }
 
 /// The still mark of a state, in a dot the size of a caption's lowercase
@@ -842,6 +907,23 @@ pub(super) fn row_beneath(
     toggle: Option<Action>,
     beneath: Option<Element<'static, Message>>,
 ) -> Element<'static, Message> {
+    row_full(
+        label, name, icon, status, trailing, None, expanded, toggle, beneath,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn row_full(
+    label: impl Into<Headline>,
+    name: String,
+    icon: Icon,
+    status: Option<Status>,
+    trailing: Trailing,
+    outcome: Option<Outcome>,
+    expanded: Option<bool>,
+    toggle: Option<Action>,
+    beneath: Option<Element<'static, Message>>,
+) -> Element<'static, Message> {
     let label = label.into();
     let tooltip = label.tooltip().map(str::to_owned);
     let glyph = status_glyph(icon, status);
@@ -858,15 +940,38 @@ pub(super) fn row_beneath(
         crate::ui_controls::passive_icon(glyph, design::LEADING_ICON_SIZE)
     };
     let mut cells = vec![indicator];
-    if trailing.is_empty() {
+    if trailing.is_empty() && outcome.is_none() {
         cells.push(label.view());
     } else if trailing.detail.is_some() || matches!(label, Headline::Line { .. }) {
         // Words about the state, and the time beside a line's start, give
         // way to the headline where both no longer fit: what the row is
-        // about is what a reader needs. Its mark stays, and the words stay
-        // in the row's accessible name and tooltip.
+        // about is what a reader needs. Its mark and pinned outcome stay,
+        // and the words stay in the row's accessible name and tooltip.
         let measure = label.measure();
+        let trailing_empty = trailing.is_empty();
         let (column, compact) = trailing.view();
+        let (column, compact) = match outcome {
+            Some(outcome) => {
+                let compact_outcome = outcome.view();
+                let column = if trailing_empty {
+                    outcome.view()
+                } else {
+                    widget::row::with_children(vec![outcome.view(), column])
+                        .spacing(space::XS)
+                        .align_y(Alignment::Center)
+                        .into()
+                };
+                let compact = Some(match compact {
+                    Some(mark) => widget::row::with_children(vec![compact_outcome, mark])
+                        .spacing(space::XS)
+                        .align_y(Alignment::Center)
+                        .into(),
+                    None => compact_outcome,
+                });
+                (column, compact)
+            }
+            None => (column, compact),
+        };
         cells.push(crate::ui_controls::yielding(
             label.view(),
             measure,
@@ -875,10 +980,15 @@ pub(super) fn row_beneath(
             step::GAP_S,
         ));
     } else {
-        // A mark and a time are short enough to keep their place, beside
-        // words that fade where they run short.
+        // A mark, pinned outcome, and time are short enough to keep their
+        // place, beside words that fade where they run short.
         cells.push(label.view());
-        cells.push(trailing.view().0);
+        if let Some(outcome) = outcome {
+            cells.push(outcome.view());
+        }
+        if !trailing.is_empty() {
+            cells.push(trailing.view().0);
+        }
     }
     if let Some(expanded) = expanded {
         cells.push(crate::ui_controls::passive_icon(

@@ -2087,8 +2087,8 @@ fn publish_authenticated_source_inner(
                 )?;
             }
         }
-        #[cfg(all(test, target_os = "linux"))]
         if !publication.workspace_reopening() {
+            #[cfg(all(test, target_os = "linux"))]
             startup_install_fixture::pause_before_commit(source.id);
             let mut projected = source.clone();
             projected.launch.session_id = handle
