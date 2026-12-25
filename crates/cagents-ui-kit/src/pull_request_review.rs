@@ -2264,11 +2264,10 @@ impl State {
                 crate::ui_controls::return_focus(opener)
             }
             Action::Steward(command) => {
-                self.more_menu = None;
                 self.notice = None;
                 self.steward_asked = Some(command.clone());
                 self.effects.push(Effect::Steward(command));
-                ActionTask::none()
+                self.leave_more_menu()
             }
             Action::SetDescriptionsOpen(open) => {
                 self.set_descriptions_open(open);

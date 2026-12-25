@@ -153,7 +153,11 @@ mod tests {
             items: vec![state.queue_item().unwrap()],
             mode: Mode::Merge,
         });
-        drop(state.update(Action::Steward(mark.clone())));
+        let more = state.question_ids.more.clone();
+        assert!(
+            crate::ui_controls::focuses(state.update(Action::Steward(mark.clone())), &more),
+            "the keyboard goes back to the menu's button"
+        );
         assert!(!state.more_menu_open());
         assert_eq!(state.take_effects(), [Effect::Steward(mark)]);
     }
