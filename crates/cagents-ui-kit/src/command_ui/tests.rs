@@ -272,6 +272,16 @@ fn a_command_starts_from_a_message_written_in_a_chat() {
     );
     assert!(left_out(&state));
 
+    // One left unsaved when the window went waits for its own form.
+    let mut other = State::default();
+    other.start_new();
+    type_name(&mut other, "Mine");
+    let mut state = State::default();
+    state.restore_unsent(other.unsent());
+    state.start_from(written(false));
+    assert_eq!(state.draft.as_ref().unwrap().name, "");
+    assert_eq!(state.unsent(), other.unsent());
+
     // A provider that is turned off isn't chosen for them.
     let mut state = State::default();
     state.set_choices(
