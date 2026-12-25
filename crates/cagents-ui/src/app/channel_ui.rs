@@ -3792,10 +3792,9 @@ impl Cagents {
                 if self
                     .card_state(card)
                     .is_some_and(|state| state.existence.is_open())
+                    && self.keep_unsent_on_close(card)
                 {
-                    if self.keep_unsent_on_close(card) {
-                        kept.push(card);
-                    }
+                    kept.push(card);
                 }
                 self.chat_discard(card);
             }
