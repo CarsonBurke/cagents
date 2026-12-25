@@ -658,6 +658,18 @@ pub(super) fn notice_restore_id(id: u64) -> String {
     format!("chrome.notices.restore.{id}")
 }
 
+pub(super) fn notice_edit_creation_id(id: u64) -> String {
+    format!("chrome.notices.edit-creation.{id}")
+}
+
+pub(super) fn notice_sign_in_id(id: u64) -> String {
+    format!("chrome.notices.sign-in.{id}")
+}
+
+pub(super) fn notice_reopen_id(id: u64) -> String {
+    format!("chrome.notices.reopen.{id}")
+}
+
 pub(super) fn notice_disk_settings_id(id: u64) -> String {
     format!("chrome.notices.disk-settings.{id}")
 }

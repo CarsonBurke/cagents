@@ -2098,6 +2098,188 @@ fn parent_thread_loss_retires_activity_without_settling_an_exact_managed_run() {
     }
 }
 
+/// The frames of a failed turn, in the order Codex 0.177 sends them.
+fn failing_turn(turn: &str, error: &Value) -> Vec<Value> {
+    vec![
+        json!({"method":"turn/started","params":{"threadId":"thread-exact",
+            "turn":{"id":turn,"status":"inProgress","items":[]}}}),
+        json!({"method":"item/completed","params":{"threadId":"thread-exact","turnId":turn,
+            "item":{"id":"ask","type":"userMessage",
+                "content":[{"type":"text","text":"Tidy the notes"}]}}}),
+        json!({"method":"thread/status/changed","params":{
+            "threadId":"thread-exact","status":{"type":"systemError"}}}),
+        json!({"method":"error","params":{"threadId":"thread-exact","turnId":turn,
+            "willRetry":false,"error":error}}),
+        failed_completion(turn, error),
+    ]
+}
+
+fn failed_completion(turn: &str, error: &Value) -> Value {
+    json!({"method":"turn/completed","params":{"threadId":"thread-exact",
+        "turn":{"id":turn,"status":"failed","error":error,"items":[]}}})
+}
+
+/// What the conversation says ended its turns.
+fn turn_failures(snapshot: &chat::Snapshot) -> Vec<&str> {
+    snapshot
+        .items
+        .iter()
+        .filter_map(|item| chat::failure::provider_error_text(Provider::Codex, item))
+        .collect()
+}
+
+#[test]
+fn a_turn_codex_reports_a_system_error_for_still_settles_as_failed() {
+    use crate::chat::failure::{Failure, FailureKind};
+    use crate::notifications::Kind;
+    let other = "Codex could not stop the subagent";
+    for (error, kind) in [
+        (
+            json!({"message":"Selected model is at capacity. Please try a different model.",
+                "codexErrorInfo":"serverOverloaded"}),
+            FailureKind::Capacity,
+        ),
+        (
+            json!({"message":"You've hit your usage limit. Try again later.",
+                "codexErrorInfo":"usageLimitExceeded"}),
+            FailureKind::AccountLimit,
+        ),
+    ] {
+        for replaced in [false, true] {
+            let mut frames = failing_turn("turn", &error);
+            // Said again, it is still the one failure.
+            frames.push(failed_completion("turn", &error));
+            if replaced {
+                frames.push(json!({"method":"error","params":{"threadId":"thread-exact",
+                    "willRetry":false,"error":{"message":other}}}));
+            }
+            let (told, snapshot) = crate::chat::runtime::notification_frames_with_snapshot_for_test(
+                Box::new(adapter()),
+                frames,
+                false,
+            );
+            let told: Vec<_> = told
+                .iter()
+                .map(|(evidence, _)| (evidence.key.as_str(), evidence.kind))
+                .collect();
+            assert_eq!(told, [("codex:thread-exact:turn", Kind::Failed)]);
+            assert!(!snapshot.busy);
+            assert_eq!(snapshot.detail, chat::TURN_FAILED);
+            let failures = turn_failures(&snapshot);
+            let [failure] = failures.as_slice() else {
+                panic!("one failure is said once: {failures:?}")
+            };
+            assert_eq!(
+                Failure::parse(Provider::Codex, failure).map(|failure| failure.kind),
+                Some(kind)
+            );
+            let standing = if replaced { other } else { *failure };
+            assert_eq!(snapshot.error.as_deref(), Some(standing));
+            // It follows the message it failed to answer.
+            assert_eq!(snapshot.items.len(), 2, "{:?}", snapshot.items);
+            assert!(snapshot.items[0].reader_message());
+        }
+    }
+}
+
+#[test]
+fn a_system_error_settles_its_turn_once() {
+    let mut adapter = adapter();
+    let steps: Vec<_> = failing_turn("turn", &json!({"message":"At capacity"}))
+        .into_iter()
+        .map(|frame| adapter.receive(frame).unwrap())
+        .collect();
+    let settled = steps
+        .iter()
+        .flat_map(|step| &step.events)
+        .filter(|event| matches!(event, Event::TurnSettled))
+        .count();
+    assert_eq!(settled, 1);
+    assert!(!steps.last().unwrap().suppress_current_notification);
+    assert!(adapter.turn_boundary.errored().is_none());
+    assert_eq!(adapter.turn_boundary.last_started(), Some("turn"));
+}
+
+#[test]
+fn a_late_failure_of_an_older_turn_leaves_the_newer_one_alone() {
+    use crate::notifications::Kind;
+    let error = json!({"message":"At capacity"});
+    let mut frames = failing_turn("older", &error);
+    let late = frames.pop().unwrap();
+    let turn = |method: &str, status: &str| {
+        json!({"method":method,"params":{"threadId":"thread-exact",
+            "turn":{"id":"newer","status":status,"items":[]}}})
+    };
+    frames.push(turn("turn/started", "inProgress"));
+    frames.push(late);
+    let mut newer = adapter();
+    for frame in frames.clone() {
+        newer.receive(frame).unwrap();
+    }
+    assert_eq!(newer.turn(), Some("newer"));
+
+    frames.push(turn("turn/completed", "completed"));
+    let (told, snapshot) = crate::chat::runtime::notification_frames_with_snapshot_for_test(
+        Box::new(adapter()),
+        frames,
+        false,
+    );
+    let told: Vec<_> = told
+        .iter()
+        .map(|(evidence, _)| (evidence.key.as_str(), evidence.kind))
+        .collect();
+    assert_eq!(told, [("codex:thread-exact:newer", Kind::Succeeded)]);
+    assert_ne!(snapshot.detail, chat::TURN_FAILED);
+    assert!(snapshot.error.is_none());
+    assert!(turn_failures(&snapshot).is_empty());
+}
+
+/// A message sent since, whose turn has no name yet, is newer work too.
+#[test]
+fn a_late_failure_does_not_answer_a_message_sent_since() {
+    let error = json!({"message":"At capacity"});
+    let mut frames = failing_turn("older", &error);
+    let late = frames.pop().unwrap();
+    let mut adapter = adapter();
+    for frame in frames {
+        adapter.receive(frame).unwrap();
+    }
+    adapter
+        .command(Command::Prompt {
+            text: "Next prompt".into(),
+            attachments: vec![],
+            mode: PromptMode::Send,
+        })
+        .unwrap();
+    let late = adapter.receive(late).unwrap();
+    assert!(late.suppress_current_notification);
+    assert!(!late.events.iter().any(|event| matches!(
+        event,
+        Event::TurnFinished { .. } | Event::TurnSettled | Event::Item(_)
+    )));
+    assert!(adapter.activity.is_busy());
+}
+
+#[test]
+fn a_system_error_alone_says_nothing_of_how_the_turn_ended() {
+    use crate::chat::{runtime::history_test::HistoryHarness, turn_outcome::TurnOutcome};
+    let mut frames = failing_turn("turn", &Value::Null);
+    frames.truncate(3);
+    let mut adapter = adapter();
+    let mut live = HistoryHarness::default();
+    for frame in frames {
+        let step = adapter.receive(frame).unwrap();
+        assert!(!step.suppress_current_notification);
+        live.apply_step(step);
+    }
+    assert!(live.completions.is_empty());
+    assert!(!live.busy);
+    assert_eq!(live.detail, "Codex reported a system error");
+    assert_eq!(TurnOutcome::of(&live), TurnOutcome::Finished);
+    assert!(live.error.is_none());
+    assert!(turn_failures(&live).is_empty());
+}
+
 #[test]
 fn a_stale_thread_read_cannot_retire_a_newer_parent_turn() {
     for status in ["systemError", "notLoaded"] {
@@ -3910,7 +4092,7 @@ pub(super) fn adapter() -> Codex {
 
 fn assert_retry_notice(item: &Item, expected: &str, cause: &str) {
     assert_eq!(item.role, Role::System);
-    assert!(item.id.starts_with("codex-retry:"));
+    assert!(chat::is_retry_notice(item));
     assert!(chat::failure::provider_error_text(Provider::Codex, item).is_none());
     let ItemContent::Delivery {
         kind: chat::DeliveryKind::Notice,
@@ -10001,6 +10183,228 @@ fn paired_fork_rollout_preserves_completed_work_and_the_interrupted_turn() {
     );
 }
 
+/// The items of the page a saved conversation opens on, from a rollout of
+/// `records`.
+fn saved_page(thread: &str, records: &[Value]) -> Vec<Item> {
+    let home = tempfile::tempdir().unwrap();
+    let day = home.path().join("sessions/2026/12/18");
+    std::fs::create_dir_all(&day).unwrap();
+    let rollout: String = std::iter::once(&json!({"type":"session_meta","payload":{"id":thread}}))
+        .chain(records)
+        .map(|record| format!("{record}\n"))
+        .collect();
+    std::fs::write(
+        day.join(format!("rollout-2026-12-18T10-00-00-{thread}.jsonl")),
+        rollout,
+    )
+    .unwrap();
+    let mut recipe = crate::model::LaunchRecipe::shell("/tmp".into()).unwrap();
+    for name in ["HOME", "CODEX_HOME"] {
+        recipe
+            .environment
+            .insert(name.into(), home.path().to_str().unwrap().to_owned());
+    }
+    let launch = Launch {
+        provider: Provider::Codex,
+        recipe,
+        session_id: Some(thread.into()),
+        draft_model: None,
+    };
+    let (_, mut reader) = create_history_for_start(&launch, "Saved").unwrap();
+    reader
+        .initialize()
+        .unwrap()
+        .events
+        .into_iter()
+        .find_map(|event| match event {
+            Event::History { items, .. } => Some(items),
+            _ => None,
+        })
+        .unwrap()
+}
+
+#[test]
+fn a_saved_page_names_its_rows_as_the_live_chat_does() {
+    let event = |payload: Value| json!({"type":"event_msg","payload":payload});
+    let started = |turn: &str| event(json!({"type":"task_started","turn_id":turn}));
+    let ended = |turn: &str| event(json!({"type":"task_complete","turn_id":turn}));
+    let item = |turn: &str, item: Value| {
+        event(json!({"type":"item_completed","thread_id":V2_PARENT,"turn_id":turn,"item":item}))
+    };
+    let response = |payload: Value| json!({"type":"response_item","payload":payload});
+    let said = |role: &str, id: Option<&str>, text: &str| {
+        let kind = if role == "user" {
+            "input_text"
+        } else {
+            "output_text"
+        };
+        response(json!({"type":"message","role":role,"id":id,
+            "content":[{"type":kind,"text":text}]}))
+    };
+    let command = |id: Option<&str>, command: &str| {
+        json!({"type":"CommandExecution","id":id,
+            "command":["/bin/sh","-lc",command],"cwd":"/repo","status":"completed",
+            "exit_code":0,"aggregated_output":"ok"})
+    };
+    let live_command = |id: &str, command: &str| {
+        json!({"type":"commandExecution","id":id,"command":command,"cwd":"/repo",
+            "status":"completed","exitCode":0,"aggregatedOutput":"ok"})
+    };
+
+    // The first turn is one a real app-server reported.
+    let history: Value = serde_json::from_str(MULTI_AGENT_V2_HISTORY).unwrap();
+    let reported = history["turnsList"]["data"][0].clone();
+    let prompt = reported["items"][0]["content"][0]["text"].as_str().unwrap();
+    let id = |index: usize| reported["items"][index]["id"].as_str().unwrap();
+    let mut records = vec![
+        started(V2_TURN),
+        said("user", None, prompt),
+        item(
+            V2_TURN,
+            json!({"type":"UserMessage","id":id(0),
+                "content":[{"type":"text","text":prompt,"text_elements":[]}]}),
+        ),
+        response(
+            json!({"type":"function_call","name":"spawn_agent","call_id":id(1),
+            "arguments":"{\"task_name\":\"single_word\"}"}),
+        ),
+        item(
+            V2_TURN,
+            json!({"type":"SubAgentActivity","id":id(1),"kind":"started",
+                "agent_thread_id":V2_CHILD,"agent_path":"/root/single_word"}),
+        ),
+        item(
+            V2_TURN,
+            json!({"type":"SubAgentActivity","id":id(2),"kind":"completed",
+                "agent_thread_id":V2_CHILD,"agent_path":"/root/single_word"}),
+        ),
+        response(
+            json!({"type":"function_call","name":"wait_agent","call_id":id(3),
+            "arguments":"{}"}),
+        ),
+        item(
+            V2_TURN,
+            json!({"type":"CollabAgentToolCall","id":id(3),"tool":"wait","status":"completed"}),
+        ),
+        item(
+            V2_TURN,
+            json!({"type":"AgentMessage","id":id(4),"content":[{"type":"Text","text":"done"}]}),
+        ),
+        said("assistant", Some(id(4)), "done"),
+        ended(V2_TURN),
+    ];
+
+    // Then a turn steered with the words it began with, one that compacted
+    // and was stopped, and one with records that lack an ID.
+    records.extend([
+        started("steered"),
+        said("user", None, "Go on"),
+        item(
+            "steered",
+            json!({"type":"UserMessage","id":"u1","content":[{"type":"text","text":"Go on"}]}),
+        ),
+        response(
+            json!({"type":"function_call","name":"exec_command","call_id":"call-1",
+            "arguments":"{}"}),
+        ),
+        response(json!({"type":"function_call_output","call_id":"call-1","output":"ok"})),
+        item("steered", command(Some("call-1"), "make")),
+        said("user", None, "Go on"),
+        item(
+            "steered",
+            json!({"type":"UserMessage","id":"u2","content":[{"type":"text","text":"Go on"}]}),
+        ),
+        item(
+            "steered",
+            json!({"type":"FileChange","id":"edit-1","status":"completed",
+                "changes":{"/repo/a.rs":{"type":"update","unified_diff":"-a\n+b"}}}),
+        ),
+        said("assistant", Some("msg-response"), "Built it."),
+        item(
+            "steered",
+            json!({"type":"AgentMessage","id":"msg-item",
+                "content":[{"type":"Text","text":"Built it."}]}),
+        ),
+        ended("steered"),
+        started("compacted"),
+        item(
+            "compacted",
+            json!({"type":"ContextCompaction","id":"compaction"}),
+        ),
+        json!({"type":"compacted","payload":{"message":"","replacement_history":[]}}),
+        item("compacted", command(Some("call-1"), "make test")),
+        event(json!({"type":"turn_aborted","turn_id":"compacted","reason":"interrupted"})),
+        started("unnamed"),
+        said("user", None, "Finish"),
+        item("unnamed", command(None, "make install")),
+        said("assistant", None, "Installed."),
+        ended("unnamed"),
+    ]);
+    let unnamed = records.len() - 4;
+
+    let text = |id: &str, text: &str| {
+        json!({"type":"userMessage","id":id,
+            "content":[{"type":"text","text":text}]})
+    };
+    let mut live = v2_parent();
+    let mut step = Step::default();
+    live.page(
+        // Newest first.
+        &json!({"data":[
+            {"id":"unnamed","status":"completed","items":[
+                text("item-1", "Finish"),
+                live_command("item-2", "make install"),
+                {"type":"agentMessage","id":"item-3","text":"Installed."}]},
+            {"id":"compacted","status":"interrupted","items":[
+                {"type":"contextCompaction","id":"compaction"},
+                live_command("call-1", "make test")]},
+            {"id":"steered","status":"completed","items":[
+                text("u1", "Go on"),
+                live_command("call-1", "make"),
+                text("u2", "Go on"),
+                {"type":"fileChange","id":"edit-1","status":"completed","changes":[
+                    {"path":"/repo/a.rs","kind":{"type":"update"},"diff":"-a\n+b"}]},
+                {"type":"agentMessage","id":"msg-item","text":"Built it."}]},
+            reported,
+        ],"nextCursor":null}),
+        &mut step,
+        false,
+    )
+    .unwrap();
+    let live: Vec<_> = step
+        .events
+        .into_iter()
+        .find_map(|event| match event {
+            Event::LatestHistory { items, .. } => Some(items),
+            _ => None,
+        })
+        .unwrap()
+        .into_iter()
+        .map(|item| item.id)
+        // The rollout reader leaves a subagent's report to its own record.
+        .filter(|id| !id.contains("/subagent-completed-"))
+        .collect();
+    let saved: Vec<_> = saved_page(V2_PARENT, &records)
+        .into_iter()
+        .map(|item| item.id)
+        .collect();
+
+    let named = live.len() - 3;
+    assert_eq!(saved[..named], live[..named]);
+    // Codex made up IDs for these, which the rollout doesn't hold. Theirs
+    // still name the turn, and none is another row's.
+    assert_eq!(
+        saved[named..],
+        [
+            format!("unnamed/line-{}/input/0", unnamed + 1),
+            format!("unnamed/line-{}", unnamed + 2),
+            format!("unnamed/line-{}", unnamed + 3),
+        ]
+    );
+    assert_eq!(saved.iter().collect::<HashSet<_>>().len(), saved.len());
+    assert!(saved[named..].iter().all(|id| !live.contains(id)));
+}
+
 #[test]
 fn resumed_step_and_final_history_use_same_turn_scoped_identity() {
     let mut adapter = adapter();
@@ -13178,6 +13582,11 @@ fn tracked_compaction_reports_codex_refusal_or_turn_failure() {
         let failed = adapter.receive(json!({"method":"turn/completed","params":{"threadId":"thread-exact","turn":{
             "id":turn,"status":"failed","items":[],"error":{"message":"Context was too large"}
         }}})).unwrap();
+        assert!(
+            !failed.events.iter().any(|event| matches!(event,
+                Event::Item(item) if chat::failure::provider_error_text(Provider::Codex, item).is_some())),
+            "a compaction answers no message, so it leaves no failed reply"
+        );
         if starts_compacting {
             assert_eq!(
                 failed.compaction,

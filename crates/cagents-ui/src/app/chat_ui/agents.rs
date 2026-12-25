@@ -1039,7 +1039,7 @@ impl Runtime {
                 crate::app::pane_inspector::inspector_ground,
             );
         }
-        let row: Element<'a, Message> = row.into();
+        let row = self.with_keys_resting(row);
         if stoppable {
             crate::ui_controls::hover_reveal::region(row, &region)
         } else {
