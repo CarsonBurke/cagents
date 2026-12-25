@@ -19,10 +19,14 @@ pub use claude::{
     TranscriptError as ClaudeTranscriptError, transcript_for_start as claude_transcript_for_start,
 };
 pub mod codex;
-#[cfg(feature = "host")]
-pub use codex::archived_rollout as codex_archived_rollout;
 #[cfg(any(feature = "ui", feature = "host"))]
 pub use codex::rollout as codex_rollout;
+#[cfg(feature = "host")]
+pub use codex::{
+    HistoryBase as CodexHistoryBase, RolloutHead as CodexRolloutHead,
+    archived_rollout as codex_archived_rollout, base_rollout as codex_base_rollout,
+    rollout_files as codex_rollout_files,
+};
 pub mod antigravity;
 #[cfg(feature = "host")]
 pub use antigravity::MODES as ANTIGRAVITY_MODES;
@@ -744,7 +748,14 @@ impl Provider {
     /// Recognize only known foreground executable/JavaScript entrypoints.
     /// Options and identity still require recovery's separate exact validation.
     pub fn recognize_launch(launch: &LaunchRecipe) -> Option<Self> {
-        let (provider, arguments) = Self::launched(launch)?;
+        let (provider, mut arguments) = Self::launched(launch)?;
+        // cagents puts what a Codex server is told of a project first.
+        while provider == Self::Codex
+            && let [flag, _, rest @ ..] = arguments
+            && flag == "-c"
+        {
+            arguments = rest;
+        }
         if arguments
             .first()
             .is_some_and(|arg| (provider.adapter().background_command)(arg))
@@ -1413,6 +1424,13 @@ mod tests {
                 None
             );
         }
+        // A Codex server is told of a project before its command.
+        let told = ["-c", "projects={}", "app-server"];
+        assert_eq!(Provider::recognize_launch(&launch("codex", &told)), None);
+        assert_eq!(
+            Provider::recognize_launch(&launch("codex", &told[..2])),
+            Some(Provider::Codex)
+        );
         for recipe in [
             launch("sh", &["-c", "omp"]),
             launch("node", &["/tmp/cli.js", "claude"]),

@@ -27,8 +27,8 @@ pub(in crate::host) use reconciliation::{
 #[cfg(all(test, target_os = "linux"))]
 pub(in crate::host) use startup::startup_install_fixture;
 pub(super) use startup::{
-    ClosedStartup, OwnedCodexStartup, killed_startup_owners, local_startup_conflicts,
-    settle_ended_startups,
+    ClosedStartup, OwnedCodexStartup, forget_lost_startups, killed_startup_owners,
+    local_startup_conflicts, settle_ended_startups,
 };
 pub(in crate::host) use startup::{
     Startup, cancel_startups_for_exit, reconcile_startup_cleanup, release_abandoned_startups,
@@ -2225,6 +2225,54 @@ pub(in crate::host) fn finish_interrupted_exit_of_for_start(
     }
 }
 
+/// Finishes a cleanup attachment whose helper retired after the attempt that
+/// attached it gave up, as when the helper outlasted that attempt's wait or its
+/// receipt could not be committed. The helper is gone, so nothing asks it
+/// again: its verified receipt proves the end, and committing that receipt is
+/// what lets the pane resume.
+///
+/// Returns false, changing nothing, unless `id` has such an attachment.
+pub(in crate::host) fn finish_retired_cleanup(
+    host: &SharedHost,
+    id: TerminalId,
+) -> Result<bool, String> {
+    let (source, owner, target, proof) = {
+        let state = host.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(record) = state
+            .chats
+            .get(&id)
+            .filter(|record| record.handle().is_close_only() && record.handle().is_completed())
+        else {
+            return Ok(false);
+        };
+        let Some(identity) = record.handle().actor_identity() else {
+            return Ok(false);
+        };
+        (
+            record.session(),
+            identity.record,
+            super::CloseTarget::from_record(record),
+            state.proof().clone(),
+        )
+    };
+    if !matches!(
+        Handle::inspect_retained_retirement(&owner, &proof)?,
+        RetirementInspection::Verified(_)
+    ) {
+        return Ok(false);
+    }
+    close_with_target(
+        host,
+        &source,
+        Some(owner),
+        Some(&target),
+        None,
+        Ending::Stopped,
+        restart_close_scope(host, id),
+    )?;
+    Ok(true)
+}
+
 /// Ends the exact hosted actor of `source` whose provider exited while this
 /// daemon kept running, as a stop rather than a close: its agent keeps its
 /// pane and channel and its final attention stays, as after a daemon stop.
@@ -3094,33 +3142,7 @@ fn restore_actor_inner(
         // window. Preserve those authorized subscriptions, rebasing their
         // notification fence onto the actual new attachment's generation.
         let previous = state.chats.get(&id).expect("replacement was validated");
-        let (prev_subscribers, prev_epochs): (BTreeMap<_, _>, BTreeMap<_, u64>) = {
-            let prev_stream = previous.stream();
-            (
-                prev_stream.subscribers.clone(),
-                prev_stream
-                    .observations
-                    .iter()
-                    .map(|(&client, obs)| (client, obs.epoch))
-                    .collect(),
-            )
-        };
-        let mut next_stream = record.stream();
-        next_stream.subscribers.extend(prev_subscribers);
-        next_stream.observations = next_stream
-            .subscribers
-            .keys()
-            .map(|&client| {
-                (
-                    client,
-                    Observation {
-                        epoch: prev_epochs.get(&client).copied().unwrap_or(0),
-                        after_generation,
-                        notified: false,
-                    },
-                )
-            })
-            .collect();
+        record.carry_subscribers(previous, after_generation);
     }
     // A retained actor can still carry its previous attachment's visibility.
     // Publish the new level under HostState before a client can change it.

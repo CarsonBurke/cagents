@@ -102,7 +102,7 @@ pub(super) fn remote_command(device: &Device, no_start: bool) -> String {
     format!("/bin/sh -c {} cagents {command}", quote(&script))
 }
 
-#[cfg(all(test, not(any(feature = "host", feature = "ui"))))]
+#[cfg(test)]
 pub(super) fn spawn_link(command: Command) -> io::Result<Link> {
     spawn_shared_link(command, Plan::default())
 }

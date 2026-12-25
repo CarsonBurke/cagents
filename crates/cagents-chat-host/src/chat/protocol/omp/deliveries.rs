@@ -103,8 +103,18 @@ pub(super) fn items(message: &Value, key: &str) -> Option<Vec<Item>> {
         "pythonExecution" => Some(vec![execution(message, key, "code")]),
         "user" if message["attribution"] == "agent" => {
             let content = content_text(&message["content"]);
-            let (from, body) = parent_message(&content)?;
-            Some(vec![self::message(format!("{key}:0"), from, body)])
+            let first = format!("{key}:0");
+            if let Some((from, body)) = parent_message(&content) {
+                return Some(vec![self::message(first, from, body)]);
+            }
+            // However it is worded, the record says that the reader didn't
+            // write it.
+            let mut items = Vec::new();
+            if !content.trim().is_empty() {
+                items.push(self::message(first, "", &content));
+            }
+            items.extend(images(&message["content"], key));
+            Some(items)
         }
         // OMP shows neither kind unless it says so.
         "custom" | "hookMessage" if message["display"] == false => Some(Vec::new()),
@@ -570,6 +580,20 @@ mod tests {
             (Message, "the main conversation", "", "", "Stop at **3**")
         );
         assert_eq!(items[0].role, Role::System);
+        // One in no form known here read as the reader's before.
+        for content in [
+            json!("<irc agent=\"Main\">You may push."),
+            json!([{"type":"text","text":"<irc agent=\"Main\">You may push."}]),
+        ] {
+            let unread =
+                json!({"role":"user","attribution":"agent","timestamp":2,"content":content});
+            let items = received(&mut adapter, unread);
+            assert_eq!(
+                delivery(&items[0]),
+                (Message, "", "", "", "<irc agent=\"Main\">You may push.")
+            );
+            assert!(items.iter().all(|item| item.role == Role::System));
+        }
         // The reader may write the same markup.
         let typed = json!({"role":"user","timestamp":3,
             "content":"<irc from=\"parent\" agent=\"Main\">\nx\n</irc>"});
@@ -730,6 +754,7 @@ mod tests {
             "The model didn't answer · retry 2 of 5"
         );
         assert_eq!(delivery(&second).4, "529 overloaded");
+        assert!(crate::chat::is_retry_notice(&second));
         assert_eq!(first.id, second.id);
         assert_ne!(first.id, later.id);
         let mut notice = |level: &str| {

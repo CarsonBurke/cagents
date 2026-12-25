@@ -1306,6 +1306,32 @@ impl ShownChord {
             ShortcutPlatform::MacOs => keys.concat(),
         }
     }
+
+    /// The chord in words, as a screen reader says it: `Control Shift P` on
+    /// Linux and `Shift Command P` on macOS. A reader passes over the symbols
+    /// and punctuation a key cap prints, so no key here is left as one.
+    pub fn spoken(self, platform: ShortcutPlatform) -> String {
+        let modifiers = match platform {
+            ShortcutPlatform::Linux => [
+                (self.control, "Control"),
+                (self.alt, "Alt"),
+                (self.logo, "Super"),
+                (self.shift, "Shift"),
+            ],
+            ShortcutPlatform::MacOs => [
+                (self.control, "Control"),
+                (self.alt, "Option"),
+                (self.shift, "Shift"),
+                (self.logo, "Command"),
+            ],
+        };
+        modifiers
+            .into_iter()
+            .filter_map(|(held, name)| held.then_some(name))
+            .chain([self.key.spoken(platform)])
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
 }
 
 impl From<ShortcutBinding> for ShownChord {
@@ -1352,6 +1378,29 @@ impl ShownKey {
             Self::Delete => "Delete",
         }
     }
+
+    /// The key in words, by the name `platform` calls it.
+    fn spoken(self, platform: ShortcutPlatform) -> &'static str {
+        let mac = platform == ShortcutPlatform::MacOs;
+        match self {
+            Self::Bound(ShortcutKey::Character(character)) => character_words(character),
+            Self::Bound(ShortcutKey::ArrowLeft) => "Left Arrow",
+            Self::Bound(ShortcutKey::ArrowRight) => "Right Arrow",
+            Self::Bound(ShortcutKey::ArrowUp) => "Up Arrow",
+            Self::Bound(ShortcutKey::ArrowDown) => "Down Arrow",
+            Self::Bound(ShortcutKey::Tab) => "Tab",
+            Self::Bound(ShortcutKey::PageUp) => "Page Up",
+            Self::Bound(ShortcutKey::PageDown) => "Page Down",
+            Self::Bound(ShortcutKey::Space | ShortcutKey::Function(_)) => self.name(platform),
+            Self::Enter if mac => "Return",
+            Self::Enter => "Enter",
+            Self::Escape => "Escape",
+            Self::Backspace if mac => "Delete",
+            Self::Backspace => "Backspace",
+            Self::Delete if mac => "Forward Delete",
+            Self::Delete => "Delete",
+        }
+    }
 }
 
 pub(super) const FUNCTION_KEYS: [&str; 12] = [
@@ -1385,6 +1434,49 @@ pub(super) fn character_name(character: char) -> Option<&'static str> {
     })?;
     let tail = &SHORTCUT_CHARACTERS[index..];
     tail.get(..tail.chars().next()?.len_utf8())
+}
+
+/// A printable key in words: punctuation and signs by name, letters and
+/// digits as their key cap prints them.
+fn character_words(character: char) -> &'static str {
+    match character {
+        '!' => "Exclamation Mark",
+        '"' => "Quotation Mark",
+        '#' => "Number Sign",
+        '$' => "Dollar Sign",
+        '%' => "Percent",
+        '&' => "Ampersand",
+        '\'' => "Apostrophe",
+        '(' => "Left Parenthesis",
+        ')' => "Right Parenthesis",
+        '*' => "Asterisk",
+        '+' => "Plus",
+        ',' => "Comma",
+        '-' => "Minus",
+        '.' => "Period",
+        '/' => "Slash",
+        ':' => "Colon",
+        ';' => "Semicolon",
+        '<' => "Less Than",
+        '=' => "Equals",
+        '>' => "Greater Than",
+        '?' => "Question Mark",
+        '@' => "At Sign",
+        '[' => "Left Bracket",
+        '\\' => "Backslash",
+        ']' => "Right Bracket",
+        '^' => "Caret",
+        '_' => "Underscore",
+        '`' => "Backtick",
+        '{' => "Left Brace",
+        '|' => "Vertical Bar",
+        '}' => "Right Brace",
+        '~' => "Tilde",
+        '§' => "Section Sign",
+        '°' => "Degree Sign",
+        '£' => "Pound Sign",
+        _ => character_name(character).unwrap_or("Unknown key"),
+    }
 }
 
 /// Canonical keys for searching bindings accepted with aliases, whitespace or

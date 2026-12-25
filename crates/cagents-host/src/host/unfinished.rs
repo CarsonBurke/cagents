@@ -60,7 +60,7 @@ use super::state::{HostLock, HostState, SharedHost};
 /// counts for more than what the agent that started the chat's does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Who {
-    /// The agent that started the chat's.
+    /// The agent that started the chat's, or another with Full approvals.
     Owner,
     Person,
 }
@@ -672,24 +672,34 @@ fn booted_at() -> Option<u64> {
     crate::chat::now_ms()?.checked_sub(u64::try_from(up.as_millis()).ok()?)
 }
 
+pub(super) const FILE_NAME: &str = "chats.sqlite3";
+
 impl Handle {
     pub(super) fn open() -> Result<(Self, Writer), String> {
         let dirs = crate::instance::project_dirs().ok_or("The data directory is unavailable")?;
-        Self::at(&dirs.data_dir().join("chats.sqlite3"))
+        Self::at(&dirs.data_dir().join(FILE_NAME))
     }
 
     pub(super) fn at(path: &Path) -> Result<(Self, Writer), String> {
-        let mut store = store::Store::open(path)?;
-        let entries = store.load(now())?;
-        let halted = store
-            .load_halted()?
+        let (store, entries, halted, latest) = super::damaged::open_or_repair(
+            path,
+            |_, _| Ok(()),
+            |path| {
+                let mut store = store::Store::open(path)?;
+                let entries = store.load(now())?;
+                let halted = store.load_halted()?;
+                let latest = store.load_latest(now())?;
+                Ok::<_, String>((store, entries, halted, latest))
+            },
+        )?;
+        let halted = halted
             .into_iter()
             .map(|(id, who)| {
                 let stop = Stops::default();
                 (id, Halt { who, stop })
             })
             .collect();
-        let latest = latest::Exchanges::restored(store.load_latest(now())?);
+        let latest = latest::Exchanges::restored(latest);
         let handle = Self(Arc::new(Shared {
             inner: Mutex::new(Inner {
                 record: Record {

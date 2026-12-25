@@ -10,7 +10,7 @@ use crate::{
     github_identity::GitHubRepoKey,
     host::{
         agent_execution,
-        model::{AuthorityError, Registry, command_runs},
+        model::{AuthorityError, Led, Registry, command_runs},
         state::SharedHost,
     },
     terminal_ipc::ServerMessage,
@@ -259,6 +259,13 @@ pub(super) fn prepare(
         if let Some(outcome) = store.replay_command_run(&origin, request)? {
             return Ok(Preparation::Done(Response::Run(Box::new(outcome))));
         }
+        // An agent gets a command's prompt with no sender, so what a linked
+        // computer's session puts in it would read as the person's.
+        if request.agent.is_some() && super::device_trust::is_peer_capability(authority) {
+            return Err(RunError::PermissionDenied(
+                crate::commands::NOT_ON_A_DEVICES_AGENT.into(),
+            ));
+        }
         let command = store.command(request.command)?;
         if command.revision != request.revision {
             return Err(RunError::CommandChanged {
@@ -477,6 +484,7 @@ pub(super) fn accept(
         agent_execution::caller_ceiling(host, authority).map_err(RunError::PermissionDenied)?;
     let mut existing_ceilings = Vec::new();
     let mut launch = None;
+    let mut led = Led::default();
     let (destination, routing) = if let Some(id) = request.agent {
         let agent = existing(
             &registry
@@ -506,6 +514,8 @@ pub(super) fn accept(
             ..spec.clone()
         };
         launch = Some((spec, reserved));
+        led = agent_execution::sandbox::asked(host, authority, &origin, ceiling.as_ref())
+            .map_err(RunError::Unavailable)?;
         (Destination::New(asked), Some(route))
     };
     let foreground = host
@@ -535,6 +545,7 @@ pub(super) fn accept(
         },
         &run,
         launch,
+        led,
     )?;
     if matches!(
         outcome,
