@@ -119,7 +119,7 @@ fn a_computer_is_told_only_what_it_doesnt_know_yet() {
             (Step::Wait, is::PREPARING, false)
         );
     }
-    let offline = at_it(Preparing::OFFLINE, Some("there is no network"));
+    let offline = at_it(Preparing::OFFLINE, None);
     assert_eq!(
         stands(&offline, &prepare),
         (Step::Wait, is::PREPARING, true)

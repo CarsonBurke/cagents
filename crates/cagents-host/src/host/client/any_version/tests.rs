@@ -11,7 +11,7 @@ use crate::{
     terminal::RenderStreamFixture,
     terminal_ipc::{
         ServerEnvelope, ServerMessage, TerminalDescriptor,
-        any_version::{Ask, PREPARE, UPDATE, ask_on},
+        any_version::{Ask, UPDATE, ask_on},
     },
 };
 
@@ -70,7 +70,7 @@ fn a_client_of_any_version_learns_who_serves_and_what_runs() {
     assert_eq!(session.state, None);
     assert_eq!(session.directory.as_deref(), Some("/repo".as_ref()));
     // A word this service doesn't answer leaves the connection open for others.
-    for word in ["dance", PREPARE] {
+    for word in ["dance", "sing"] {
         let answer = asked(&mut stream, &Ask::new(word));
         assert_eq!(answer.unsupported.as_deref(), Some(word));
     }

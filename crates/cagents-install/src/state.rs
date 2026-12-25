@@ -385,6 +385,11 @@ mod tests {
                 press: Some("a".into()),
             }),
             presses: vec!["a".into()],
+            target: Some(Target {
+                version: "0.2.22".into(),
+                press: Some("a".into()),
+                agent: true,
+            }),
             failed: vec![Failed {
                 tree: "0.2.21-0123456789ab".into(),
                 version: "0.2.21".into(),

@@ -119,7 +119,11 @@ fn what_keeps_a_version_away_is_told_to_those_who_wait_for_it() {
         let mut status = Status::default();
         let seen = Seen {
             wanted: wanted.map(Into::into),
-            preparing: preparing(state, None, Some("There is no network")),
+            preparing: preparing(
+                state,
+                Some("0.2.21"),
+                (state == Preparing::FAILED).then_some("It needs more space"),
+            ),
             ..seen()
         };
         seen.show(News::default(), &mut status);

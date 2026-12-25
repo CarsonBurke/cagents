@@ -414,25 +414,19 @@ struct Seen {
 impl Seen {
     fn show(self, news: News, status: &mut Status) {
         let here = &mut status.here;
-        let why = self.preparing.as_ref().and_then(|it| it.why.clone());
-        let failed = self
-            .preparing
-            .as_ref()
-            .is_some_and(|it| it.state == Preparing::FAILED);
         let wanted = self.wanted.filter(|wanted| later(wanted, &self.running));
+        let offline = self.preparing.as_ref().and_then(why_offline);
+        let why = self.preparing.as_ref().and_then(|it| it.why.clone());
+        let goes_on = why.is_none() && offline.is_none();
         // Without a network it goes on by itself, which only somebody who
         // waits for it needs to know.
-        here.trouble = self
-            .trouble
-            .or_else(|| why.clone().filter(|_| failed || wanted.is_some()));
+        let trouble = why.or(offline.filter(|_| wanted.is_some()));
+        here.trouble = self.trouble.or(trouble);
         here.updating = self
             .coming
             .or_else(|| wanted.filter(|_| here.trouble.is_none()))
             .or_else(|| self.on_trial.then(|| self.running.clone()));
-        here.preparing = self
-            .preparing
-            .and_then(|it| it.version)
-            .filter(|_| why.is_none());
+        here.preparing = self.preparing.and_then(|it| it.version).filter(|_| goes_on);
         here.back = self.back;
         status.offer = self
             .offer
@@ -455,6 +449,11 @@ impl Seen {
         }
         here.running = self.running;
     }
+}
+
+/// Why nothing can be got ready just now, though it goes on by itself.
+fn why_offline(preparing: &Preparing) -> Option<String> {
+    (preparing.state == Preparing::OFFLINE).then(|| "The release server can't be reached".into())
 }
 
 /// `clause` as a sentence of its own.
@@ -527,14 +526,14 @@ fn newest(handle: &Handle) -> Result<Option<String>, String> {
             .changed()
             .generation()
             .ok_or("The background service is stopping")?;
-        match handle.preparing() {
-            None => return Ok(handle.next().map(|next| next.version)),
-            Some(Preparing { why: Some(why), .. }) => return Err(why),
-            Some(Preparing {
-                version: Some(version),
-                ..
-            }) => return Ok(Some(version)),
-            Some(_) => {}
+        let Some(preparing) = handle.preparing() else {
+            return Ok(handle.next().map(|next| next.version));
+        };
+        if let Some(why) = why_offline(&preparing).or(preparing.why) {
+            return Err(why);
+        }
+        if preparing.version.is_some() {
+            return Ok(preparing.version);
         }
         let left = until.saturating_duration_since(Instant::now());
         if left.is_zero() {

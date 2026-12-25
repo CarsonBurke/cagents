@@ -1088,57 +1088,61 @@ fn wait_on_agent_rechecks_a_live_turn_after_its_standing_run_settled() {
 
 #[test]
 fn agent_wait_reports_input_needed_ahead_of_an_unsent_prompt() {
-    let (client_stream, mut server_stream) = UnixStream::pair().unwrap();
-    let (_, response) = running();
-    let ObservedStatus { agent, mut run, .. } = status_reply(response).unwrap();
-    run.state = State::Accepted;
-    let target = WaitTarget::Agent {
-        agent: agent.id,
-        run: run.id,
-    };
-    let run_id = run.id;
-    let server = thread::spawn(move || {
-        answer(&mut server_stream, |_| true, connected());
-        answer(
-            &mut server_stream,
-            |request| matches!(request, ClientRequest::Agent { operation: Operation::Run(id), .. } if *id == run_id),
-            ServerResponse::Agent(Reply::Status {
-                agent: agent.clone(),
-                run,
-            }),
-        );
-        answer(
-            &mut server_stream,
-            |request| {
-                matches!(
-                    request,
-                    ClientRequest::Agent {
-                        operation: Operation::List,
-                        ..
-                    }
-                )
-            },
-            ServerResponse::Agent(Reply::Listed(vec![Summary {
-                agent,
-                run: run_id,
-                state: State::Waiting,
-            }])),
-        );
-    });
-    let mut client = ControlClient::from_stream(client_stream).unwrap();
-    let waited = client
-        .wait_agents(
-            Authority::default(),
-            &[target],
-            false,
-            false,
-            Duration::from_secs(3),
-        )
-        .unwrap();
-    assert_eq!(waited.ended_by(), "runs");
-    assert_eq!(waited.statuses[0].run.state, State::Accepted);
-    assert_eq!(waited.statuses[0].state, State::Waiting);
-    server.join().unwrap();
+    // Whether another prompt was queued behind it since the wait began.
+    for queued_since in [false, true] {
+        let (client_stream, mut server_stream) = UnixStream::pair().unwrap();
+        let (_, response) = running();
+        let ObservedStatus { agent, mut run, .. } = status_reply(response).unwrap();
+        run.state = State::Accepted;
+        let target = WaitTarget::Agent {
+            agent: agent.id,
+            run: run.id,
+        };
+        let run_id = run.id;
+        let newest = if queued_since { RunId::new() } else { run_id };
+        let server = thread::spawn(move || {
+            answer(&mut server_stream, |_| true, connected());
+            answer(
+                &mut server_stream,
+                |request| matches!(request, ClientRequest::Agent { operation: Operation::Run(id), .. } if *id == run_id),
+                ServerResponse::Agent(Reply::Status {
+                    agent: agent.clone(),
+                    run,
+                }),
+            );
+            answer(
+                &mut server_stream,
+                |request| {
+                    matches!(
+                        request,
+                        ClientRequest::Agent {
+                            operation: Operation::List,
+                            ..
+                        }
+                    )
+                },
+                ServerResponse::Agent(Reply::Listed(vec![Summary {
+                    agent,
+                    run: newest,
+                    state: State::Waiting,
+                }])),
+            );
+        });
+        let mut client = ControlClient::from_stream(client_stream).unwrap();
+        let waited = client
+            .wait_agents(
+                Authority::default(),
+                &[target],
+                false,
+                false,
+                Duration::from_secs(3),
+            )
+            .unwrap();
+        assert_eq!(waited.ended_by(), "runs");
+        assert_eq!(waited.statuses[0].run.state, State::Accepted);
+        assert_eq!(waited.statuses[0].state, State::Waiting);
+        server.join().unwrap();
+    }
 }
 
 #[test]

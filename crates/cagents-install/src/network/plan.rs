@@ -63,7 +63,10 @@ pub fn stands(status: &Status, target: &Target) -> (Step, &'static str, Option<S
     let failed = status.failed.iter().find(|it| it.version == version);
     let failed = failed.map(|it| it.reason.clone());
     let preparing = status.preparing.as_ref();
-    let why = preparing.and_then(|it| it.why.clone());
+    let offline = preparing.is_some_and(|it| it.state == Preparing::OFFLINE);
+    let why = preparing
+        .and_then(|it| it.why.clone())
+        .or_else(|| offline.then(|| "It can't reach the release server".to_owned()));
     let stuck = preparing.is_none_or(|it| it.state == Preparing::FAILED);
     let Some(press) = &target.press else {
         return if ready || has(&status.running) {
