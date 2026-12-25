@@ -894,7 +894,7 @@ impl State {
             .filter(|job| job.phase == UpdatePhase::Failed)
     }
 
-    fn updating(&self) -> bool {
+    pub(super) fn updating(&self) -> bool {
         self.applying || self.active_job().is_some()
     }
 
@@ -2126,6 +2126,9 @@ impl Cagents {
                 if self.update_ui.updating() || self.window_update_blocker().is_some() {
                     return Task::none();
                 }
+                if let Some(asking) = self.ask_before_losing_changes(Leaving::Update) {
+                    return asking;
+                }
                 self.apply_update_action(Action::StartApply)
             }
             Action::ChoosePolicy(policy) => {
@@ -2583,6 +2586,9 @@ impl Cagents {
                     || self.window_update_blocker().is_some()
                 {
                     return Task::none();
+                }
+                if let Some(asking) = self.ask_before_losing_changes(Leaving::Reopen) {
+                    return asking;
                 }
                 self.update_ui.restarting = true;
                 cosmic::task::future(async move {

@@ -26,6 +26,8 @@ pub(super) struct Dialogs {
     /// Why the window that [`Self::transient_work_close`] asks about couldn't
     /// be saved, once that alone keeps it open.
     pub(super) close_save_error: Option<String>,
+    /// What `transient_work_close` asks about.
+    pub(super) leaving: Leaving,
     pub(super) automation_close_generation: u64,
 }
 
@@ -753,6 +755,9 @@ impl Cagents {
         if let Some(error) = &self.dialogs.close_save_error {
             return Some(close_without_saving_dialog(window, error));
         }
+        if self.dialogs.leaving != Leaving::Close {
+            return Some(self.unsent_changes_dialog_view(&self.dialogs.leaving));
+        }
         let mut controls: Vec<Element<'_, Message>> = vec![
             crate::ui_controls::button::secondary("Cancel close")
                 .id(widget::Id::new(TRANSIENT_CLOSE_CANCEL))
@@ -825,7 +830,7 @@ impl Cagents {
             controls.push(
                 crate::ui_controls::button::destructive("Close anyway")
                     .id(widget::Id::new(TRANSIENT_CLOSE_DISCARD))
-                    .on_press(Message::DiscardUnsentChangesAndClose(
+                    .on_press(Message::DiscardUnsentChangesAndLeave(
                         self.dialogs.automation_close_generation,
                     ))
                     .into(),
@@ -853,6 +858,49 @@ impl Cagents {
             Some(Message::CancelTransientWorkClose),
             1.0,
         ))
+    }
+
+    /// Asks about changes that switching device or updating would lose.
+    fn unsent_changes_dialog_view(&self, leaving: &Leaving) -> Element<'_, Message> {
+        let leave = match leaving {
+            Leaving::Close => "Close",
+            Leaving::Switch(_) | Leaving::FinishSwitch => "Switch",
+            Leaving::Update => "Update",
+            Leaving::Reopen => "Reopen",
+        };
+        let go = Message::DiscardUnsentChangesAndLeave(self.dialogs.automation_close_generation);
+        let (detail, go_ahead) = match self.unsent_changes_lost_by(leaving) {
+            Some(lost) => (
+                Cow::Owned(lost),
+                crate::ui_controls::button::destructive(format!("{leave} anyway")),
+            ),
+            // The background service took them while the question was open.
+            None => (
+                Cow::Borrowed("Your changes have been saved."),
+                crate::ui_controls::button::primary(leave),
+            ),
+        };
+        dialog_ui::overlay(
+            dialog_ui::confirmation_surface(
+                dialog_ui::Question::CloseWithUnsavedWork,
+                widget::column::with_children(vec![
+                    design::title(format!("{leave} before your changes are saved?")).into(),
+                    notice_detail(detail),
+                ])
+                .spacing(space::M),
+                dialog_ui::confirmation_actions(
+                    crate::ui_controls::button::secondary("Cancel")
+                        .id(widget::Id::new(TRANSIENT_CLOSE_CANCEL))
+                        .on_press(Message::CancelTransientWorkClose),
+                    go_ahead
+                        .id(widget::Id::new(TRANSIENT_CLOSE_DISCARD))
+                        .on_press(go),
+                ),
+                480.0,
+            ),
+            Some(Message::CancelTransientWorkClose),
+            1.0,
+        )
     }
 
     fn settings_reset_dialog_view(&self) -> Option<Element<'_, Message>> {
