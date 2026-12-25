@@ -9297,6 +9297,32 @@ fn save_as_asks_again_about_a_file_that_changed_since() {
     }
 }
 
+/// Nothing is made where a link leads to no file, and the notice says so
+/// rather than that something changed.
+#[test]
+fn save_as_onto_a_link_that_leads_nowhere_says_so() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = configured(&directory);
+    drop(app.update(Message::NewTab));
+    let id = app.active.unwrap();
+    load_selected(&mut app, id);
+    paste(&mut app, id, "mine\n");
+    let destination = directory.path().join("link.md");
+    std::os::unix::fs::symlink("gone.md", &destination).unwrap();
+    drop(app.save_as(id));
+    let agreed = file_version(&destination);
+    // The chooser it opens again isn't answered.
+    drop(app.update(Message::SavedAs(id, Ok(Some(destination.clone())), agreed)));
+    assert!(destination.is_symlink() && !destination.exists());
+    assert_eq!(app.untitled_text(id), "mine\n");
+    let said = app.notices_text().unwrap();
+    assert!(
+        said.contains("is a link to a file that doesn't exist"),
+        "{said}"
+    );
+    assert!(!said.contains("changed after"), "{said}");
+}
+
 #[test]
 fn saving_an_untitled_tab_requests_a_destination() {
     let directory = tempfile::tempdir().unwrap();
