@@ -2772,6 +2772,80 @@ fn refused_key_before_completion_keeps_the_actual_app_surface_and_exit_status() 
 }
 
 #[test]
+fn typing_waits_for_a_terminal_that_is_attached_again() {
+    let (mut app, card, mut peer) = fixture();
+    // Or no terminal takes keys.
+    app.refresh_ui.focused = true;
+    assert_eq!(app.workspace.focused(), Some(card));
+    assert!(app.pane_takes_keys(card, true));
+    apply(
+        &mut app,
+        card,
+        &mut peer,
+        Some(WireTerminalEvent::Error {
+            operation: "connect to cagents daemon".into(),
+            message: "daemon connection was lost".into(),
+        }),
+    );
+    assert!(matches!(app.cards.get(&card), Some(CardRuntime::Loading)));
+    let told = |app: &Cagents| {
+        app.notices
+            .recent()
+            .filter(|entry| {
+                entry
+                    .notice
+                    .message
+                    .contains("some of what you typed or pasted may not have arrived")
+            })
+            .count()
+    };
+    assert_eq!(told(&app), 0, "nothing was typed yet");
+
+    // However long it takes, what is typed meanwhile has nowhere to go.
+    let paused = app.pause_typing();
+    drop(app.update(paused));
+    assert!(app.landed_on(card));
+    drop(app.update(super::tests::KeyPress::character("r").message(false)));
+    assert_eq!(told(&app), 1);
+
+    app.cards
+        .insert(card, CardRuntime::Terminal(peer.handle.clone().into()));
+    assert!(
+        !app.pane_takes_keys(card, true),
+        "the rest of a command must not run without its beginning"
+    );
+    let paused = app.pause_typing();
+    drop(app.update(paused));
+    assert!(app.pane_takes_keys(card, true), "a new command can");
+}
+
+#[test]
+fn a_paste_on_its_way_to_a_lost_terminal_is_told_as_not_sent() {
+    let (mut app, card, mut peer) = fixture();
+    drop(app.reserve_terminal_paste(card));
+    assert!(app.has_terminal_transfer(card));
+    apply(
+        &mut app,
+        card,
+        &mut peer,
+        Some(WireTerminalEvent::Error {
+            operation: "connect to cagents daemon".into(),
+            message: "daemon connection was lost".into(),
+        }),
+    );
+    assert!(
+        !app.has_terminal_transfer(card),
+        "it goes with its terminal"
+    );
+    assert!(app.notices.recent().any(|entry| {
+        entry
+            .notice
+            .message
+            .contains("your paste or dropped file wasn't sent")
+    }));
+}
+
+#[test]
 fn worker_closed_wording_in_a_real_wire_error_remains_fatal() {
     let (mut app, card, mut peer) = fixture();
     apply(

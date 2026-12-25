@@ -2817,6 +2817,9 @@ fn serve_connection(
         // however long connecting took.
         *last = Instant::now();
     }
+    // Whoever paused as asked while the connection was down typed anew, and
+    // hears only now that it was held back too.
+    let mut held_untold = typing_held.is_some();
     let mut provisional_frames = VecDeque::new();
     let mut provisional_bytes = 0_usize;
     loop {
@@ -2930,6 +2933,8 @@ fn serve_connection(
                     published.typing_settled(1);
                     if matches!(command, ClientCommand::Paste(..)) {
                         published.hold_paste();
+                    } else if std::mem::take(&mut held_untold) {
+                        published.lose_typing();
                     }
                     continue;
                 }

@@ -1048,6 +1048,13 @@ impl Cagents {
                         terminal_notices::failure_notice(card, &pane, operation, &message);
                     let message = format!("terminal {operation}: {message}");
                     if operation == "connect to cagents daemon"
+                        && self.has_terminal_transfer(card)
+                    {
+                        // It goes with this connection.
+                        self.notices
+                            .record(terminal_notices::paste_held_notice(card, &pane));
+                    }
+                    if operation == "connect to cagents daemon"
                         && let Some(proof) = terminal_continuity(self.card_state(card))
                             .and_then(TerminalContinuity::live_proof)
                     {
@@ -1139,10 +1146,12 @@ impl Cagents {
                 Instant::now(),
             );
             self.cards.insert(card, CardRuntime::Loading);
+            let typing_waits = self.wait_for_terminal(card);
             return (
                 Task::batch([
                     title_save,
                     rejoin_look,
+                    typing_waits,
                     self.start_terminal(card, session, visible, TerminalStartIntent::Background),
                 ]),
                 Projection::Full,
