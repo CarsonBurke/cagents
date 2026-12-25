@@ -1015,9 +1015,12 @@ impl Cagents {
     }
 
     /// Whether [`Self::tidy_ended_terminal`] would leave `card` for now, as
-    /// another pane is closing.
+    /// another pane is closing or an update is taking the window, which a
+    /// close started now would stop.
     pub(super) fn tidying_waits(&self, card: CardId) -> bool {
-        self.chat_close_dialog_visible() || self.another_close_under_way(card)
+        self.window_exit.update_prepared
+            || self.chat_close_dialog_visible()
+            || self.another_close_under_way(card)
     }
 
     /// Settles [`Self::tidy_ended_terminal`] with the daemon's answer.
