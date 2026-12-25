@@ -3146,7 +3146,10 @@ class TortureRun:
 
     def run_now(self, run_id):
         """What the service says of a run, for a failure to name."""
-        _, out, _, err = self.cli("agent", "wait", run_id, "--timeout", "1", check=False, timeout=20.0)
+        try:
+            _, out, _, err = self.cli("agent", "wait", run_id, "--timeout", "1", check=False, timeout=20.0)
+        except subprocess.TimeoutExpired:
+            return "no answer within 20 s"
         return json.dumps(out)[:900] if out else err.strip()[-300:]
 
     def settle_and_verify_end(self):
