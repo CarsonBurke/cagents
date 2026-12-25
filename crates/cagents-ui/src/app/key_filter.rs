@@ -153,7 +153,8 @@ fn typing_key(key: &keyboard::Key) -> bool {
     }
 }
 
-fn modifier_key(key: &keyboard::Key) -> bool {
+/// A key that changes what others do and types nothing itself.
+pub(super) fn modifier_key(key: &keyboard::Key) -> bool {
     use keyboard::key::Named;
     matches!(
         key,

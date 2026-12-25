@@ -1478,33 +1478,119 @@ fn offers_undo(state: &State) -> bool {
 #[test]
 fn a_comment_being_sent_does_not_hold_the_reader() {
     let mut state = ready();
-    let path = Path::new("file.rs");
     drop(state.update_discussion(Action::Begin(anchor())));
-    assert_eq!(state.written_on(Some(path)), None, "nothing is written");
+    assert!(state.written().is_none(), "nothing is written");
     write_draft(&mut state, "Rename this");
-    assert_eq!(state.written_on(Some(path)), Some("file.rs"));
-    assert_eq!(state.written_on(Some(Path::new("other.rs"))), None);
+    assert!(state.written().is_some());
 
     state.discussion.busy = true;
-    assert_eq!(
-        state.written_on(Some(path)),
-        Some("file.rs"),
-        "something else is being sent"
-    );
+    assert!(state.written().is_some(), "something else is being sent");
     state.discussion.sent = Some(cache::Sent::Composer);
-    assert_eq!(state.written_on(Some(path)), None);
+    assert!(state.written().is_none());
     state.discussion.busy = false;
     state.discussion.unknown = Some("The connection was lost.".into());
-    assert_eq!(state.written_on(Some(path)), None);
+    assert!(state.written().is_none());
     state.close_unwritten_comment();
     assert_eq!(state.draft_path(), Some("file.rs"));
 
     state.discussion.unknown = None;
-    assert_eq!(
-        state.written_on(Some(path)),
-        Some("file.rs"),
-        "GitHub refused it"
-    );
+    assert!(state.written().is_some(), "GitHub refused it");
+}
+
+/// A comment whose place moved shows above every file until it is put on the
+/// latest changes, and then only on its own, which opens.
+#[test]
+fn putting_a_moved_comment_on_the_latest_changes_goes_to_it() {
+    let push = |state: &mut State, head: &str, names: &[&str]| {
+        let entries = names.iter().map(|name| entry(name, ChangeKind::Modified));
+        let mut next = loaded(entries.collect(), vec![]);
+        next.context.head_oid = head.repeat(40);
+        next.pull_request.head_ref_oid = head.repeat(40);
+        next.range.head = Oid::parse(head.repeat(40)).unwrap();
+        state.adopt(&next);
+        state.selected = Some(RepoPath::parse("other.rs").unwrap());
+        drop(state.take_effects());
+    };
+    let went_to = |state: &mut State| match &state.take_effects()[..] {
+        [Effect::OpenFile { path, .. }, reveal] => {
+            assert_eq!(path.display(), "file.rs");
+            reveal.clone()
+        }
+        effects => panic!("its file opens and then shows it: {effects:?}"),
+    };
+    let both = ["file.rs", "other.rs"];
+
+    let mut state = ready();
+    drop(state.update_discussion(Action::BeginFile("file.rs".into())));
+    write_draft(&mut state, "Rename this");
+    push(&mut state, "d", &both);
+    drop(state.update_discussion(Action::Reanchor));
+    assert_eq!(went_to(&mut state), Effect::RevealFileDiscussion);
+    assert_eq!(state.selected.as_ref().unwrap().display(), "file.rs");
+
+    // Its file can be gone. The comment then stays where it can be read.
+    push(&mut state, "e", &["other.rs"]);
+    drop(state.update_discussion(Action::Reanchor));
+    assert!(state.take_effects().is_empty());
+    assert!(state.composer_stale(state.discussion.composer.as_ref().unwrap()));
+    assert!(state.notice.as_ref().unwrap().contains("file.rs"));
+
+    let mut state = ready();
+    drop(state.update_discussion(Action::Begin(anchor())));
+    write_draft(&mut state, "Rename this");
+    push(&mut state, "d", &both);
+    state.discussion.composer.as_mut().unwrap().preview = true;
+    let answered = state.update_discussion(Action::Reanchored {
+        generation: state.generation,
+        composer_revision: state.discussion.composer_revision,
+        context: state.context.clone().unwrap(),
+        result: Ok(anchor()),
+    });
+    assert_eq!(went_to(&mut state), reveals_line_7());
+    // The person may be typing elsewhere: it gets the keyboard only if that
+    // is free once its changes are read.
+    assert_eq!(answered.units(), 0);
+    assert!(state.discussion.focus_waits);
+    assert!(!state.discussion.composer.as_ref().unwrap().preview);
+
+    // A file that waits to be compared opens before anything scrolls in it.
+    state.opening_waits = true;
+    drop(state.update_discussion(Action::ShowComposer));
+    assert!(!state.opening_waits);
+    let effects = state.take_effects();
+    let opens = |effect: &Effect| matches!(effect, Effect::OpenFile { .. });
+    let opened = effects.iter().position(opens);
+    let scrolled = effects.iter().position(|it| *it == reveals_line_7());
+    assert!(opened.is_some() && opened < scrolled, "{effects:?}");
+
+    // Its lines can be found in a file the pull request changes no more, and
+    // that can come out while they are looked for.
+    push(&mut state, "e", &["other.rs"]);
+    let answer = Action::Reanchored {
+        generation: state.generation,
+        composer_revision: state.discussion.composer_revision,
+        context: state.context.clone().unwrap(),
+        result: Ok(anchor()),
+    };
+    for action in [answer, Action::Reanchor] {
+        state.notice = None;
+        drop(state.update_discussion(action));
+        assert!(state.take_effects().is_empty());
+        assert!(state.composer_stale(state.discussion.composer.as_ref().unwrap()));
+        assert!(state.notice.as_ref().unwrap().contains("file.rs"));
+    }
+    assert!(!state.left_draft(CommentRoom::Shown), "every file shows it");
+    state.selected = None;
+    assert!(state.left_draft(CommentRoom::Shown));
+    drop(state.update_discussion(Action::ShowComposer));
+    assert_eq!(state.selected.as_ref().unwrap().display(), "other.rs");
+}
+
+fn reveals_line_7() -> Effect {
+    Effect::RevealLineDiscussion {
+        side: crate::github::ReviewDiffSide::Right,
+        line: 7,
+    }
 }
 
 #[test]
@@ -1640,8 +1726,113 @@ fn a_cancelled_reply_to_a_thread_that_is_gone_comes_back_on_its_line() {
             } else {
                 assert_eq!(destination, open.0);
             }
-            assert_eq!(state.take_effects(), [Effect::RevealLineDiscussion(7)]);
+            assert_eq!(state.take_effects(), [reveals_line_7()]);
         }
+    }
+}
+
+/// What was half written on a discussion stays in reach when that is deleted,
+/// or its file leaves the changes: above every file, and where the open one
+/// can't show it, through the list of files.
+#[test]
+fn a_reply_whose_discussion_is_gone_shows_above_every_file() {
+    let above = |state: &State| {
+        state
+            .has_leading_annotation("other.rs", [9, 9])
+            .then(|| state.leading_annotation("other.rs", [9, 9]))
+            .map(crate::pull_request_review::tests::element_texts)
+    };
+    let row = |state: &State, room| {
+        state
+            .left_draft_notice(false, room)
+            .map(crate::pull_request_review::tests::element_texts)
+    };
+    let other = || RepoPath::parse("other.rs").unwrap();
+    let deleted = PullRequestConversation::default();
+    for (action, names, conversation, said) in [
+        (
+            Action::Reply("thread".into()),
+            &["file.rs", "other.rs"][..],
+            deleted.clone(),
+            "Your reply isn’t sent yet.",
+        ),
+        (
+            Action::Edit("comment".into()),
+            &["file.rs", "other.rs"][..],
+            deleted.clone(),
+            "Your edited comment isn’t sent yet.",
+        ),
+        (
+            Action::Reply("thread".into()),
+            &["other.rs"][..],
+            pending_comment(),
+            "Your reply on file.rs isn’t sent yet.",
+        ),
+    ] {
+        let mut state = ready();
+        read_discussion(&mut state, pending_comment());
+        drop(state.update_discussion(action));
+        write_draft(&mut state, "Agreed");
+        let text = draft(&state).unwrap().1;
+        let entries = names.iter().map(|name| entry(name, ChangeKind::Modified));
+        let mut next = loaded(entries.collect(), vec![]);
+        if names.len() == 1 {
+            next.context.head_oid = "d".repeat(40);
+            next.pull_request.head_ref_oid = "d".repeat(40);
+            next.range.head = Oid::parse("d".repeat(40)).unwrap();
+        }
+        state.adopt(&next);
+        state.selected = Some(other());
+
+        // What GitHub didn't list isn't gone.
+        if names.len() == 2 {
+            let mut partial = pending_comment();
+            partial.threads[0].id = "another".into();
+            partial.threads[0].comments.clear();
+            partial.threads[0].truncated = true;
+            let cut = PullRequestConversation {
+                threads_truncated: true,
+                ..Default::default()
+            };
+            for partial in [partial, cut] {
+                read_discussion(&mut state, partial);
+                assert_eq!(above(&state), None, "{said}");
+                assert!(!state.discussed_files().everywhere, "{said}");
+            }
+        }
+
+        read_discussion(&mut state, conversation);
+        let texts = above(&state).expect(said);
+        for control in ["Copy", "Cancel"] {
+            assert!(texts.iter().any(|text| text == control), "{texts:?}");
+        }
+        assert!(state.discussed_files().everywhere, "{said}");
+        assert_eq!(row(&state, CommentRoom::Shown), None, "{said}");
+
+        // A preview gives way to the changes, and changes that can't be read
+        // to those of the next file, if there is one.
+        for room in [CommentRoom::Covered, CommentRoom::Failed] {
+            let texts = row(&state, room).expect(said);
+            assert_eq!(texts[0], said);
+            let goes = room == CommentRoom::Covered || names.len() == 2;
+            assert_eq!(texts.iter().any(|text| text == "Go to it"), goes);
+            assert_eq!(texts.iter().any(|text| text == "Cancel"), !goes);
+        }
+        drop(state.take_effects());
+        drop(state.update_discussion(Action::ShowComposer));
+        assert_eq!(state.take_effects(), [Effect::RevealFileDiscussion]);
+        if let Some(way) = state.way_to_draft(CommentRoom::Failed) {
+            drop(state.update_discussion(way));
+            assert_eq!(state.selected.as_ref().unwrap().display(), "file.rs");
+        }
+        state.selected = None;
+        assert!(row(&state, CommentRoom::Shown).is_some(), "{said}");
+        drop(state.update_discussion(Action::ShowComposer));
+        assert!(state.selected.is_some());
+
+        assert_eq!(draft(&state).unwrap().1, text);
+        drop(state.update_discussion(Action::Cancel));
+        assert_eq!(draft(&state), None, "{said}");
     }
 }
 
@@ -2186,6 +2377,36 @@ fn submitting_during_a_rate_limit_says_until_when() {
         let said = state.discussion.submit_error.as_deref().unwrap();
         assert!(!said.contains("Retrying at"), "the limit is over: {said}");
         assert!(said.contains("submit again"), "{said}");
+    }
+}
+
+/// The time a rate limit named is over by the time the read after it fails.
+#[test]
+fn a_refused_submission_names_no_time_that_is_over() {
+    for discussion in [false, true] {
+        let mut state = ready();
+        state.target.as_mut().unwrap().repository =
+            GitHubRepoKey::new("submit-after-the-limit.invalid", None, "o", "r").unwrap();
+        state.discussion.submit_error = Some(format!("{UNREAD} Retrying at 9:00."));
+        let (generation, load) = (state.generation, state.load_generation);
+        let lost = "The connection was lost.";
+        drop(if discussion {
+            state.update_discussion(Action::Loaded {
+                generation,
+                load,
+                result: Err(lost.into()),
+            })
+        } else {
+            state.update_inner(super::super::Action::Loaded {
+                generation,
+                load,
+                result: Err(lost.into()),
+            })
+        });
+        assert_eq!(
+            state.discussion.submit_error,
+            Some(format!("{UNREAD} {lost}"))
+        );
     }
 }
 

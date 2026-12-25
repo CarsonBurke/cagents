@@ -35,9 +35,11 @@ impl Cagents {
             runs: self.palette.unsent_runs(),
             commits: self.sidebar_state.unsent_commits(),
             device_commits: self.device_ui.unsent_commits(),
-            merge_messages: self.merge_pull_request.unsent.clone(),
             pull_requests: self.dialogs.unsent_pull_requests.clone(),
+            merges: self.merge_pull_request.unsent_messages(),
             answers: self.unsent_answers(),
+            automations: self.automation_ui.unsent(),
+            commands: self.commands.pane.unsent(),
             chat,
             chat_picture,
         }
@@ -50,9 +52,12 @@ impl Cagents {
         self.palette.restore_unsent_runs(unsent.runs);
         self.sidebar_state.restore_unsent_commits(unsent.commits);
         self.device_ui.restore_unsent_commits(unsent.device_commits);
-        self.merge_pull_request.unsent = unsent.merge_messages;
         self.dialogs.unsent_pull_requests = unsent.pull_requests;
+        self.merge_pull_request
+            .restore_unsent_messages(unsent.merges);
         self.chat_ui.unsent_answers = unsent.answers;
+        self.automation_ui.restore_unsent(unsent.automations);
+        self.commands.pane.restore_unsent(unsent.commands);
     }
 
     /// Saves what was typed outside the chats, when it changed.
@@ -61,6 +66,14 @@ impl Cagents {
             Task::none()
         } else {
             self.save_snapshot_soon()
+        }
+    }
+
+    /// As [`Self::save_unsent_text_soon`], but at once: as what was typed is
+    /// sent, and once it is answered, so that it doesn't come back.
+    pub(super) fn save_unsent_text(&mut self) {
+        if self.unsent_text() != self.durable.unsent_text {
+            self.persist();
         }
     }
 
