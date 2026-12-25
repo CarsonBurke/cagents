@@ -4379,11 +4379,11 @@ scripts/smoke-package-upgrades
 ```
 
 The second command requires Bubblewrap and `dpkg`. It uses an unprivileged,
-networkless root filesystem with fixture executable processes, including an
-unlinked old executable. It installs, upgrades, and removes fixture Debian
-packages using the generated maintainer-script contract, checks
-mixed-generation interruption, and preserves unrelated files and fixture user
-data. It does not signal the host daemon or install anything on the host.
+networkless root filesystem with fixture executable processes. It installs,
+upgrades, and removes fixture Debian packages with the generated maintainer
+scripts, checks that an upgrade leaves a running service alone and a removal
+waits for it, and preserves unrelated files and fixture user data. It does not
+signal the host daemon or install anything on the host.
 
 ## Installing your checkout
 
@@ -5028,6 +5028,6 @@ included. It runs the libraries' tests, moves
 files to the Trash, detaches and reattaches a volume, and opens the window. The
 account can run five macOS jobs at once and releases need them, so don't start
 it for every pull request. The same script runs on any Mac:
-`scripts/test-macos system`, `daemon`, `ui` or `app`. A runner can't restart, sleep or be
+`scripts/test-macos system`, `daemon`, `service`, `ui` or `app`. A runner can't restart, sleep or be
 scrolled with a trackpad, so those still need a person at a Mac.
 

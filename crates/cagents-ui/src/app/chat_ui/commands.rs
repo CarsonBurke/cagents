@@ -496,6 +496,18 @@ impl Outgoing {
         outgoing
     }
 
+    /// All of [`Self::to_save`] that can change, and whether it is saved.
+    fn standing(&self) -> impl std::hash::Hash + use<> {
+        (
+            self.delivery,
+            self.service.is_some(),
+            self.arrived,
+            self.again.len(),
+            self.lost,
+            self.distinct,
+        )
+    }
+
     /// This message as a window saves it once its outcome is in doubt.
     fn to_save(&self) -> UnconfirmedMessage {
         // A copy that has yet to go cannot have arrived: only what it is a
@@ -1043,6 +1055,27 @@ impl Commands {
         }
         if let Some(after) = &mut self.turn_after {
             after.went = after.went.checked_sub(by).unwrap();
+        }
+    }
+
+    /// Tells `mark` where each message stands that
+    /// [`Self::unconfirmed_to_save`] or [`Self::unsent_to_save`] may save.
+    pub(super) fn mark_unsent(&self, mark: &mut impl std::hash::Hasher) {
+        use std::hash::Hash;
+        for pending in self.iter() {
+            (pending.id, &pending.followups, pending.request.is_some()).hash(mark);
+            pending.queued.is_some().hash(mark);
+            for outgoing in [&pending.outgoing, &pending.carried] {
+                outgoing.as_ref().map(Outgoing::standing).hash(mark);
+            }
+        }
+        self.in_flight.as_ref().map(|pending| pending.id).hash(mark);
+        for outgoing in self.accepted() {
+            outgoing.standing().hash(mark);
+        }
+        self.unconfirmed.len().hash(mark);
+        for unconfirmed in &self.unconfirmed {
+            unconfirmed.outgoing.standing().hash(mark);
         }
     }
 

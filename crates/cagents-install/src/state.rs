@@ -40,8 +40,9 @@ pub struct State {
     pub withdrawn: Vec<Withdrawn>,
     /// The version that is offered only to those who want it early.
     pub candidate: Option<String>,
-    /// The highest number of a signed status seen, so that an old one
-    /// cannot be passed off as new.
+    /// The turn and the number of the newest signed status seen, so that an
+    /// old one cannot be passed off as new.
+    pub status_turn: u64,
     pub status_number: u64,
     /// The last look at the feed.
     pub checked: Option<Checked>,
@@ -202,6 +203,7 @@ impl State {
             failed: take_each(&mut fields, "failed"),
             withdrawn: take_each(&mut fields, "withdrawn"),
             candidate: take(&mut fields, "candidate"),
+            status_turn: take(&mut fields, "status_turn").unwrap_or_default(),
             status_number: take(&mut fields, "status_number").unwrap_or_default(),
             checked: take(&mut fields, "checked"),
             other: fields,
@@ -225,6 +227,7 @@ impl State {
         put("failed", json(&self.failed[old..]));
         put("withdrawn", json(&self.withdrawn));
         put("candidate", json(&self.candidate));
+        put("status_turn", json(&self.status_turn));
         put("status_number", json(&self.status_number));
         put("checked", json(&self.checked));
         let mut bytes = serde_json::to_vec_pretty(&fields).expect("JSON values are JSON");
@@ -442,6 +445,7 @@ mod tests {
                 go_back: true,
             }],
             candidate: Some("0.2.23".into()),
+            status_turn: 2,
             status_number: 7,
             checked: Some(Checked {
                 at: 8,

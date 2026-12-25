@@ -1,6 +1,8 @@
 //! Named requests are decoded and authorized one operation at a time.
 
 use super::*;
+use crate::daemon::holder_registry::Kind;
+use crate::terminal::typing::Typing;
 use crate::terminal_ipc::named::{
     AccountCheck, AccountCheckReply, AccountChecked, AccountModels, AccountReport,
     AccountReportReply, AccountsHistory, AgentSchedule, AgentSettings, AgentStanding,
@@ -22,8 +24,9 @@ use crate::terminal_ipc::named::{
     ShowDeviceNotices, ShowDeviceNoticesReply, StartAgent, StartAgentReply, StartAttached,
     StartAttachedReply, StartUpdate, StartUpdateReply, StewardQueue, StewardQueueReply,
     TerminalHookActivity, UpdateInterruptionImpact, UpdateStatus, UpdateStatusReply, UsageReport,
-    UsageReportReply, WatchFiles, WorkHolders, WorkHoldersReply, WorkSentBack, WorkSentBackReply,
-    WorkShow, WorkShowReply, WorkspaceSequence, WorkspaceSequenceReply, WorktreeCreation,
+    UsageReportReply, WatchFiles, WorkFetch, WorkHolders, WorkHoldersReply, WorkSentBack,
+    WorkSentBackReply, WorkShow, WorkShowReply, WorkspaceSequence, WorkspaceSequenceReply,
+    WorktreeCreation,
 };
 
 mod accounts;
@@ -85,6 +88,12 @@ pub(super) fn serve(
             ),
         )
         .is_ok();
+    }
+    let taking_up = host.lifecycle().taking_up();
+    if !taking_up.has_everything()
+        && let Err(error) = taking_up.wait_for(host, needs(&frame, capability))
+    {
+        return push_error(delivery, host, frame.request_id, error).is_ok();
     }
     let replay =
         (capability == Some(AttachCheckedTerminal::CAPABILITY)).then(|| delivery.replay_hold());
@@ -275,9 +284,7 @@ fn dispatch(
         Some(AttachCheckedTerminal::CAPABILITY) => {
             terminals::attach_checked(host, client_id, stream, frame, proof)
         }
-        Some(crate::terminal::typing::Typing::CAPABILITY) => {
-            terminals::typing(host, client_id, stream, frame, proof)
-        }
+        Some(Typing::CAPABILITY) => terminals::typing(host, client_id, stream, frame, proof),
         Some(ReopenObservedProject::CAPABILITY) => {
             workspace::reopen_project(host, client_id, stream, frame, proof)
         }
@@ -312,6 +319,7 @@ fn dispatch(
         Some(crate::work::PlanClearing::CAPABILITY) => {
             worktrees::plan_clearing(host, client_id, frame, proof)
         }
+        Some(WorkFetch::CAPABILITY) => worktrees::fetch(host, client_id, frame, proof),
         Some(device_service::file_upload::TerminalFilePart::CAPABILITY) => {
             device::receive_terminal_file(host, client_id, frame, proof)
         }
@@ -576,6 +584,21 @@ fn reopen_observed_project(
     )?;
     crate::daemon::wake();
     Ok(receipt)
+}
+
+/// What has to be there before `frame` can be answered, as for a baseline
+/// request.
+fn needs(frame: &NamedEnvelope, capability: Option<Capability>) -> Needs {
+    match capability {
+        Some(AttachCheckedTerminal::CAPABILITY) => payload::<AttachCheckedTerminal>(frame)
+            .map_or(Needs::Nothing, |attach| {
+                Needs::Session(Kind::Terminal, attach.terminal_id)
+            }),
+        Some(Typing::CAPABILITY) => payload::<Typing>(frame).map_or(Needs::Nothing, |typing| {
+            Needs::Session(Kind::Terminal, typing.terminal)
+        }),
+        _ => Needs::Everything,
+    }
 }
 
 fn payload<R: Operation>(frame: &NamedEnvelope) -> Result<R, ProtocolError> {
@@ -859,4 +882,33 @@ fn answer_pending(
         answer.answers.into_iter().map(Into::into).collect(),
         answer.expires_at_ms,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn typing_waits_only_for_its_own_terminal() {
+        let terminal = TerminalId::new();
+        let typing = Typing {
+            terminal,
+            writer: uuid::Uuid::new_v4(),
+            first: 1,
+            input: None,
+        };
+        let proof = HostSessionProof {
+            host_session_id: crate::model::HostSessionId::new("session"),
+            boot_id: crate::model::BootId::new("boot"),
+            host_incarnation: crate::model::HostIncarnation::new("incarnation"),
+        };
+        let capability = Typing::CAPABILITY;
+        let frame = NamedEnvelope::new(PROTOCOL_VERSION, 1, proof, capability, typing).unwrap();
+        assert_eq!(
+            needs(&frame, Some(capability)),
+            Needs::Session(Kind::Terminal, terminal)
+        );
+        // One that wasn't agreed on is answered like any that isn't known.
+        assert_eq!(needs(&frame, None), Needs::Everything);
+    }
 }

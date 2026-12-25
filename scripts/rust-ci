@@ -138,9 +138,13 @@ HOST_HELPER = "CAGENTS_TEST_RETAINED_ACTOR_HELPER"
 # The test program that takes the most of a lane's time. It runs beside the
 # lane's others, as together they leave cores idle.
 LONGEST = {"ui": "cagents_ui", "host": "cagents_host"}
-# How many of its tests run at once where that is more than there are cores,
-# since most of their time goes to waiting for processes.
-LONGEST_THREADS = {"cagents_host": 8}
+# What it runs with. More of the daemon's tests at once than there are cores,
+# since most of their time goes to waiting for processes. The UI's tests change
+# and draw the whole window, which the application does on its main thread, so
+# each gets that thread's stack in place of the 2 MiB of any other: one that
+# overflows ends the program, and the tests after it never run.
+LONGEST_SETTINGS = {"cagents_host": {"RUST_TEST_THREADS": "8"},
+                    "cagents_ui": {"RUST_MIN_STACK": str(lane_manifest.WINDOW_STACK)}}
 # What makes Cargo start a test program through another.
 RUNNER = "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER"
 # What stands in a part's log for a test program the other part runs.
@@ -466,8 +470,8 @@ def run_in_two(command, out, environment, longest):
     and for the others. Each has its own log and exit status, and the job's
     output has the others' once both have ended."""
     def part(name):
-        threads = {"RUST_TEST_THREADS": str(LONGEST_THREADS[longest])} if name == "longest" and longest in LONGEST_THREADS else {}
-        return {**environment, **threads, RUNNER: f"{sys.executable} -I -B {ROOT / 'scripts/rust-ci'} program {name} {longest}"}
+        settings = LONGEST_SETTINGS.get(longest, {}) if name == "longest" else {}
+        return {**environment, **settings, RUNNER: f"{sys.executable} -I -B {ROOT / 'scripts/rust-ci'} program {name} {longest}"}
 
     log = out / "test-others.log"
     with open(log, "wb") as copy, subprocess.Popen(
