@@ -492,6 +492,7 @@ fn agent_popup(
             pane,
             url,
             background,
+            gesture,
             opened: None,
         };
         host::send(popup, Vec::new());
@@ -543,8 +544,8 @@ wrap_life_span_handler! {
                 };
                 let is_window = popup_features.is_some_and(|features| features.is_popup != 0);
                 let background = target_disposition == WindowOpenDisposition::NEW_BACKGROUND_TAB;
-                let placed = (is_window, background);
-                *client = host::popup_opening(self.pane.0, popup_id, url, placed, window, settings);
+                let asked = host::Asked { url, window: is_window, background, gesture: user_gesture != 0 };
+                *client = host::popup_opening(self.pane.0, popup_id, asked, window, settings);
                 return i32::from(client.is_none());
             }
             // An agent's page opens no window it couldn't navigate to. A
@@ -797,7 +798,7 @@ wrap_request_handler! {
                 let opener = frame.map(|frame| CefString::from(&frame.url()).to_string());
                 agent_popup(pane, url, background, opener.as_deref(), true);
             } else {
-                let popup = Event::Popup { pane, url, background, opened: None };
+                let popup = Event::Popup { pane, url, background, gesture: true, opened: None };
                 host::send(popup, Vec::new());
             }
             1

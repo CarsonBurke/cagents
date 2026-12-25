@@ -2239,18 +2239,30 @@ impl Cagents {
                 opener,
                 url,
                 background,
+                gesture,
+                asked,
                 window,
             } => {
-                let Some(super::pane_startup::Carried { url, late, task }) =
-                    self.carry_device_port(url, crate::device::loopback::open_shown)
-                else {
+                if !self.browser_pane_admitted(Some(opener)) {
+                    return Task::none();
+                }
+                // A page opens none of the device's ports here by itself.
+                let carried = if gesture {
+                    let open = crate::device::loopback::open_shown;
+                    self.carry_device_port(url, open)
+                } else {
+                    Some(super::pane_startup::Carried::as_given(url))
+                };
+                let Some(carried) = carried else {
                     return Task::none();
                 };
+                let again = carried.missed_by(asked);
+                let super::pane_startup::Carried { url, task, .. } = carried;
                 let page = super::pane_startup::OpenedByPage {
                     opener,
                     background,
                     window,
-                    again: late,
+                    again,
                 };
                 Task::batch([task, self.add_browser_pane(url, Some(page))])
             }
@@ -2453,13 +2465,14 @@ impl Cagents {
                 if self.browser_input_waits_for_workspace(card) && self.refuse_workspace_write() {
                     return Task::none();
                 }
-                let url = match self.cards.get_mut(&card) {
+                let (url, typed) = match self.cards.get_mut(&card) {
                     Some(CardRuntime::Browser(browser)) => {
+                        let typed = browser.address.clone();
                         let result = browser
                             .address
                             .submit_with_search(&self.settings.browser_search_url);
                         browser.address_error = result.is_err();
-                        result
+                        (result, typed)
                     }
                     _ => return Task::none(),
                 };
@@ -2468,6 +2481,11 @@ impl Cagents {
                         let Some(super::pane_startup::Carried { url, task, .. }) =
                             self.carry_device_port(url, crate::device::loopback::open_shown)
                         else {
+                            // The page stays, so what was typed isn't its
+                            // address, and can be tried again.
+                            if let Some(CardRuntime::Browser(browser)) = self.cards.get_mut(&card) {
+                                browser.address = typed;
+                            }
                             return Task::none();
                         };
                         let fresh = url.clone();

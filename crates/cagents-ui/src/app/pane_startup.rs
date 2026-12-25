@@ -19,9 +19,12 @@ pub(super) struct OpenedByPage {
 /// An address made to lead to the computer it means.
 pub(super) struct Carried {
     pub(super) url: Url,
-    /// Whether the address as it was given didn't lead there until now.
+    /// The address as it was given doesn't lead there.
     #[cfg(target_os = "linux")]
-    pub(super) late: bool,
+    pub(super) moved: bool,
+    /// When the port here began to lead to the device's, if it does.
+    #[cfg(target_os = "linux")]
+    pub(super) since: Option<Instant>,
     /// Carries the device's port, where it has one, while the window is open.
     pub(super) task: Task<Message>,
 }
@@ -34,6 +37,27 @@ pub(super) fn saved_address(url: Url) -> Url {
     match crate::device::selected() {
         Some(device) => crate::device::loopback::written(device, &url),
         None => url,
+    }
+}
+
+impl Carried {
+    /// `url`, to be opened as it was given.
+    pub(super) fn as_given(url: Url) -> Self {
+        Self {
+            url,
+            #[cfg(target_os = "linux")]
+            moved: false,
+            #[cfg(target_os = "linux")]
+            since: None,
+            task: Task::none(),
+        }
+    }
+
+    /// Whether a window that was loading the address by `asked` went
+    /// somewhere else.
+    #[cfg(target_os = "linux")]
+    pub(super) fn missed_by(&self, asked: Instant) -> bool {
+        self.moved || self.since.is_some_and(|since| since > asked)
     }
 }
 
@@ -1576,6 +1600,11 @@ impl Cagents {
         if url.scheme() == "file" {
             return self.open_document_link(self.placement_anchor(), url.as_str());
         }
+        if destination == LinkOpenDestination::IntegratedBrowser
+            && !self.browser_pane_admitted(None)
+        {
+            return Task::none();
+        }
         let Some(Carried { url, task, .. }) =
             self.carry_device_port(url, crate::device::loopback::open)
         else {
@@ -1597,6 +1626,11 @@ impl Cagents {
         url: Url,
         destination: LinkOpenDestination,
     ) -> Task<Message> {
+        if destination == LinkOpenDestination::IntegratedBrowser
+            && !self.browser_pane_admitted(None)
+        {
+            return Task::none();
+        }
         let Some(Carried { url, task, .. }) =
             self.carry_device_port(url, crate::device::loopback::open_shown)
         else {
@@ -1625,12 +1659,7 @@ impl Cagents {
         use crate::device::loopback;
 
         let Some(device) = crate::device::selected().filter(|_| loopback::is_loopback(&url)) else {
-            return Some(Carried {
-                url,
-                #[cfg(target_os = "linux")]
-                late: false,
-                task: Task::none(),
-            });
+            return Some(Carried::as_given(url));
         };
         let opened = match open(device, &url) {
             Ok(opened) => opened,
@@ -1654,7 +1683,9 @@ impl Cagents {
         }
         Some(Carried {
             #[cfg(target_os = "linux")]
-            late: opened.carry.is_some() || opened.url != url,
+            moved: !opened.led,
+            #[cfg(target_os = "linux")]
+            since: Some(opened.since),
             url: opened.url,
             task: opened.carry.map_or_else(Task::none, |carry| {
                 cosmic::iced::Task::future(carry).discard()
@@ -1801,6 +1832,30 @@ impl Cagents {
             })
     }
 
+    /// Whether a web page can open now, in a pane of its own or, without the
+    /// integrated browser, in the system's: asked before anything is opened
+    /// here for it. `opener` is the pane whose page asked.
+    #[cfg(target_os = "linux")]
+    pub(super) fn browser_pane_admitted(&mut self, opener: Option<CardId>) -> bool {
+        self.browser_unavailable_reason().is_some() || self.takes_browser_pane(opener)
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn browser_pane_admitted(&mut self, _opener: Option<CardId>) -> bool {
+        true
+    }
+
+    /// Whether the workspace takes a new browser pane, or else says why it
+    /// can't yet. One whose page's pane closed meanwhile goes with it.
+    #[cfg(target_os = "linux")]
+    fn takes_browser_pane(&mut self, opener: Option<CardId>) -> bool {
+        !self.refuse_workspace_write()
+            && opener.is_none_or(|opener| {
+                self.card_state(opener)
+                    .is_some_and(|state| state.existence.is_open())
+            })
+    }
+
     #[cfg(target_os = "linux")]
     pub(super) fn add_browser(&mut self, url: Url) -> Task<Message> {
         self.add_browser_pane(url, None)
@@ -1853,18 +1908,11 @@ impl Cagents {
                 self.recheck_browser(),
             ]);
         }
-        if self.refuse_workspace_write() {
-            return Task::none();
-        }
         let (opener, background, window, again) = page.map_or((None, false, None, false), |page| {
             let again = page.again && page.window.is_some();
             (Some(page.opener), page.background, page.window, again)
         });
-        // The page's pane closed meanwhile, and its window goes with it.
-        if opener.is_some_and(|opener| {
-            self.card_state(opener)
-                .is_none_or(|state| !state.existence.is_open())
-        }) {
+        if !self.takes_browser_pane(opener) {
             return Task::none();
         }
         let shown = opener.is_none_or(|opener| self.workspace.card(opener).is_some());

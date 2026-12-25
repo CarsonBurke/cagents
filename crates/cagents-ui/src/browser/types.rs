@@ -333,6 +333,10 @@ pub enum DelegateRequest {
         url: Option<Url>,
         /// The person asked for it behind the page they are on.
         background: bool,
+        /// A press or key of theirs led to it, rather than the page alone.
+        gesture: bool,
+        /// When it was heard of. `window` began loading before then.
+        asked: std::time::Instant,
         window: Option<super::PageWindow>,
     },
 }
