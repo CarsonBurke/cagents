@@ -380,7 +380,7 @@ modifiers, joined by `+`. Names are case-insensitive.
   width, **Alt+I** to toggle the inspector, **Alt+Shift+I** to show or hide every
   pane's inspector at once, **Alt+A** to show only projects
   needing attention, **Alt+Shift+A** and **Alt+Shift+Z** to go to the next and
-  previous agent waiting, failed or unread, and **Ctrl+T** to create a native
+  previous agent waiting, failed, out of usage, unknown outcome or unread, and **Ctrl+T** to create a native
   thread tab.
 - `find_in_pane` (**Ctrl+F**) finds in the focused editor, chat transcript or
   terminal scrollback, and searches projects from a pane without Find.
