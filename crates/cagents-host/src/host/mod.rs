@@ -2422,14 +2422,9 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
             }
         }
     };
+    let mut candidate_startup = CandidateStartupRetry::new(!recovery_only);
     if !recovery_only {
-        match candidates::Handle::open() {
-            Ok(candidates) => host.services().set_candidates(Some(candidates)),
-            Err(error) => tracing::warn!(%error, "candidates are unavailable"),
-        }
-    }
-    if !recovery_only && !workspace_reopening(&host) {
-        candidates::repair_pending_feedback(&host);
+        candidate_startup.attempt(&host, Instant::now(), !workspace_reopening(&host));
     }
     let mut prompt_answering = if recovery_only || workspace_reopening(&host) {
         None
@@ -2676,6 +2671,7 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
             drop(account_refresh.take());
             drop(next_version.take());
             drop(deferred_maintenance.take());
+            candidate_startup.cancel();
         }
         #[cfg(target_os = "linux")]
         if start_reopened_services && !workspace_reopening(&host) && !exit_requested {
@@ -2687,7 +2683,7 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
                     .startup_recovery()
                     .is_none()
             {
-                candidates::repair_pending_feedback(&host);
+                candidate_startup.attempt(&host, Instant::now(), true);
                 automation_broker = automations::start(&host)
                     .inspect_err(
                         |error| tracing::warn!(%error, "scheduled automations are unavailable"),
@@ -2723,6 +2719,20 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
                         agent_execution::continuation::without_courier(&host);
                     })
                     .ok();
+            } else {
+                candidate_startup.cancel();
+            }
+        }
+        if !exit_requested && candidate_startup.is_due(Instant::now()) {
+            if host
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .startup_recovery()
+                .is_some()
+            {
+                candidate_startup.cancel();
+            } else {
+                candidate_startup.attempt(&host, Instant::now(), !workspace_reopening(&host));
             }
         }
         if let Some(drain) = &ordinary_exit_drain {
@@ -2843,6 +2853,7 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
         let deadline = lifecycle_deadline
             .into_iter()
             .chain(cleanup_retries.retry_at)
+            .chain(candidate_startup.retry_at())
             .min();
         if !exit_requested && host.is_shutting_down() {
             #[cfg(all(test, target_os = "linux"))]
@@ -3031,6 +3042,136 @@ impl OwnerCleanupRetries {
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .fail_ordinary_exit_cleanup(self.failed_attempts);
             tracing::error!(name: "shutdown_cleanup_blocked", %error, failed_attempts = self.failed_attempts, "Ordinary owner cleanup failed; retaining daemon and lease and switching to slow retries");
+        }
+    }
+}
+
+#[derive(Debug)]
+struct CandidateStartupRetry {
+    need_open: bool,
+    need_repair: bool,
+    attempts: u8,
+    backoff: service::Backoff,
+    retry_at: Option<Instant>,
+}
+
+impl CandidateStartupRetry {
+    const FIRST_DELAY: Duration = Duration::from_millis(250);
+    const MAX_DELAY: Duration = Duration::from_secs(5);
+    const MAX_ATTEMPTS: u8 = 12;
+
+    fn new(enabled: bool) -> Self {
+        Self {
+            need_open: enabled,
+            need_repair: enabled,
+            attempts: 0,
+            backoff: service::Backoff::new(Self::FIRST_DELAY),
+            retry_at: None,
+        }
+    }
+
+    fn retry_at(&self) -> Option<Instant> {
+        self.retry_at
+    }
+
+    fn is_due(&self, now: Instant) -> bool {
+        self.retry_at.is_some_and(|at| now >= at)
+    }
+
+    fn cancel(&mut self) {
+        self.need_open = false;
+        self.need_repair = false;
+        self.retry_at = None;
+    }
+
+    fn attempt(&mut self, host: &SharedHost, now: Instant, workspace_ready: bool) {
+        self.step_with(
+            now,
+            workspace_ready,
+            || {
+                candidates::Handle::open_for_startup().map(|handle| {
+                    host.services().set_candidates(Some(handle));
+                })
+            },
+            || candidates::repair_pending_feedback(host),
+        );
+    }
+
+    fn step_with(
+        &mut self,
+        now: Instant,
+        workspace_ready: bool,
+        open: impl FnOnce() -> Result<(), candidates::OpenError>,
+        repair: impl FnOnce() -> Result<bool, String>,
+    ) {
+        self.retry_at = None;
+        if self.need_open {
+            match open() {
+                Ok(()) => {
+                    self.need_open = false;
+                    self.attempts = 0;
+                    self.backoff.succeed();
+                }
+                Err(error) if !error.retryable => {
+                    tracing::warn!(error = %error.message, "candidates are unavailable");
+                    self.cancel();
+                    return;
+                }
+                Err(error) => {
+                    self.schedule_retry(now, "candidates are unavailable", Some(&error.message));
+                    return;
+                }
+            }
+        }
+        if !self.need_repair || !workspace_ready {
+            return;
+        }
+        match repair() {
+            Ok(false) => {
+                self.need_repair = false;
+                self.attempts = 0;
+                self.backoff.succeed();
+            }
+            Ok(true) => {
+                self.schedule_retry(
+                    now,
+                    "interrupted candidate feedback is busy and waiting to settle",
+                    None,
+                );
+            }
+            Err(error) => {
+                self.schedule_retry(
+                    now,
+                    "could not inspect interrupted candidate feedback",
+                    Some(&error),
+                );
+            }
+        }
+    }
+
+    fn schedule_retry(&mut self, now: Instant, context: &'static str, error: Option<&str>) {
+        if self.attempts >= Self::MAX_ATTEMPTS {
+            match error {
+                Some(error) => {
+                    tracing::warn!(%error, attempts = self.attempts, "{context}; giving up");
+                }
+                None => tracing::warn!(attempts = self.attempts, "{context}; giving up"),
+            }
+            self.cancel();
+            return;
+        }
+        self.attempts += 1;
+        let delay = self.backoff.fail().min(Self::MAX_DELAY);
+        self.retry_at = Some(now + delay);
+        let retry_ms = delay.as_millis() as u64;
+        match error {
+            Some(error) => tracing::warn!(
+                %error,
+                attempt = self.attempts,
+                retry_ms,
+                "{context}; retrying"
+            ),
+            None => tracing::debug!(attempt = self.attempts, retry_ms, "{context}; retrying"),
         }
     }
 }
@@ -3450,5 +3591,144 @@ mod tests {
             Err(std::sync::mpsc::TryRecvError::Disconnected),
             "collection ran an extra pass during cancellation"
         );
+    }
+
+    #[test]
+    fn candidate_startup_retry_handles_permanent_refusal_transient_open_and_busy_repair() {
+        let t0 = Instant::now();
+
+        // Permanent open refusals (such as a newer schema) never retry.
+        let mut permanent = CandidateStartupRetry::new(true);
+        let mut repair_calls = 0;
+        permanent.step_with(
+            t0,
+            true,
+            || {
+                Err(candidates::OpenError {
+                    message: "newer version".into(),
+                    retryable: false,
+                })
+            },
+            || {
+                repair_calls += 1;
+                Ok(false)
+            },
+        );
+        assert_eq!(permanent.retry_at(), None);
+        assert_eq!(repair_calls, 0);
+
+        // Transient open errors back off, defer repair until workspace is ready,
+        // and reschedule repair while StoreBusy or transient errors remain.
+        let mut retry = CandidateStartupRetry::new(true);
+        let mut open_calls = 0;
+        let mut repair_calls = 0;
+        retry.step_with(
+            t0,
+            false,
+            || {
+                open_calls += 1;
+                Err(candidates::OpenError {
+                    message: "database is locked".into(),
+                    retryable: true,
+                })
+            },
+            || {
+                repair_calls += 1;
+                Ok(false)
+            },
+        );
+        let first = CandidateStartupRetry::FIRST_DELAY;
+        let t1 = retry
+            .retry_at()
+            .expect("transient open should schedule retry");
+        assert_eq!(t1.duration_since(t0), first);
+        assert_eq!(open_calls, 1);
+        assert_eq!(repair_calls, 0);
+
+        // Open succeeds while workspace is still reopening: no spin deadline yet.
+        retry.step_with(
+            t1,
+            false,
+            || {
+                open_calls += 1;
+                Ok(())
+            },
+            || {
+                repair_calls += 1;
+                Ok(false)
+            },
+        );
+        assert_eq!(retry.retry_at(), None);
+        assert_eq!(open_calls, 2);
+        assert_eq!(repair_calls, 0);
+
+        // Workspace finishes reopening; repair hits StoreBusy (Ok(true)), then
+        // a transient error, then settles (Ok(false)).
+        let t2 = t1 + Duration::from_secs(1);
+        retry.step_with(
+            t2,
+            true,
+            || panic!("open must not run again once succeeded"),
+            || {
+                repair_calls += 1;
+                Ok(true)
+            },
+        );
+        let t3 = retry
+            .retry_at()
+            .expect("busy repair should schedule a retry");
+        assert_eq!(t3.duration_since(t2), first);
+        assert_eq!(repair_calls, 1);
+
+        retry.step_with(
+            t3,
+            true,
+            || panic!("open must not run again once succeeded"),
+            || {
+                repair_calls += 1;
+                Err("transient error".into())
+            },
+        );
+        let t4 = retry
+            .retry_at()
+            .expect("transient repair error should schedule retry");
+        assert_eq!(t4.duration_since(t3), first * 2);
+        assert_eq!(repair_calls, 2);
+
+        retry.step_with(
+            t4,
+            true,
+            || panic!("open must not run again once succeeded"),
+            || {
+                repair_calls += 1;
+                Ok(false)
+            },
+        );
+        assert_eq!(retry.retry_at(), None);
+        assert_eq!(repair_calls, 3);
+
+        // Retries are strictly bounded by MAX_ATTEMPTS.
+        let mut bounded = CandidateStartupRetry::new(true);
+        let mut now = t0;
+        let mut attempts = 0;
+        let open_ok = || Ok(());
+        bounded.step_with(now, true, open_ok, || {
+            attempts += 1;
+            Ok(true)
+        });
+        while let Some(next) = bounded.retry_at() {
+            now = next;
+            bounded.step_with(
+                now,
+                true,
+                || panic!("open must not run again"),
+                || {
+                    attempts += 1;
+                    Ok(true)
+                },
+            );
+        }
+        let max = usize::from(CandidateStartupRetry::MAX_ATTEMPTS);
+        assert_eq!(attempts, max + 1);
     }
 }
