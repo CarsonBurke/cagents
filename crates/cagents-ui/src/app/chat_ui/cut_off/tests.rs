@@ -1,4 +1,4 @@
-use super::super::test_support::announced;
+use super::super::test_support::{announced, bring_in_sight};
 use super::super::tests::{
     chat_runtime, chat_runtime_mut, history_app_for, item, presentation_text, publish, text,
     visible_text,
@@ -241,6 +241,7 @@ fn a_crashed_chat_with_a_schedule_keeps_it_in_view() {
 fn a_cut_off_is_said_to_a_reader_who_was_there() {
     for watched in [false, true] {
         let (mut app, card, target, handle) = answered();
+        bring_in_sight(&mut app, target);
         let said = |app: &Cagents| {
             announced(app, card)
                 .iter()

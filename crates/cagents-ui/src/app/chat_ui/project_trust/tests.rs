@@ -320,6 +320,8 @@ fn a_project_the_sidebar_does_not_list_is_heard_by_its_folder() {
     let live = heard(&fixture);
     let folder = fixture.checkout.main.file_name().unwrap().to_string_lossy();
     assert!(live.starts_with(&format!("Trust {folder}? ")), "{live}");
+    let path = fixture.checkout.main.to_string_lossy();
+    assert!(!live.contains(path.as_ref()), "{live}");
 }
 
 /// A chat whose start waits for the answer.

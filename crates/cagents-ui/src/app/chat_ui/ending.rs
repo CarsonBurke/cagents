@@ -300,6 +300,16 @@ impl Runtime {
         if let Some(cut_off) = self.cut_off() {
             return Some((Cause::CutOff, Some(self.cut_off_heading(&cut_off))));
         }
+        // What the daemon says of a message that may have arrived decides
+        // whether one of the cards above tells how it ended.
+        if self
+            .commands
+            .unconfirmed()
+            .iter()
+            .any(|message| self.standing(message) == commands::Standing::Checking)
+        {
+            return None;
+        }
         // A message that follows by itself goes on with the work, and the line
         // above the composer says why a usage limit stopped it.
         let words = (self.closing().is_some()
@@ -323,6 +333,14 @@ impl Runtime {
                 && !self.steered(index)
         };
         let asked = (0..items.len()).rev().find(|index| asks(*index))?;
+        // Something already followed that message, so the turn that ended can
+        // be its own, and the one that runs began by itself.
+        if items[asked + 1..]
+            .iter()
+            .any(|item| turn::renders(&item.content))
+        {
+            return None;
+        }
         let last = (0..asked)
             .rev()
             .find(|index| !asks(*index) && turn::renders(&items[*index].content))?;
@@ -539,6 +557,82 @@ mod tests {
             }
             assert!(said(&app), "held by the provider: {provider_holds_it}");
         }
+    }
+
+    /// The second turn is never drawn at rest: a background task's notice
+    /// begins the third right after it.
+    #[test]
+    fn an_older_failure_is_not_said_of_a_turn_that_went_well() {
+        let (mut app, card, target, handle) = chat_in_sight();
+        let said = |app: &Cagents| says(app, card, "temporarily at capacity");
+        starts(&mut app, target, &handle);
+        assert!(!said(&app));
+        fail(&mut app, target, &handle, chat::now_ms());
+        assert!(said(&app));
+
+        publish(&mut app, target, &handle, |snapshot| {
+            snapshot
+                .items
+                .push(item("next:0", chat::Role::User, text("And the drafts")));
+            snapshot.detail = String::new();
+            snapshot.turn_generation += 1;
+            snapshot.busy = true;
+        });
+        assert!(!said(&app));
+        publish(&mut app, target, &handle, |snapshot| {
+            snapshot
+                .items
+                .push(presentation_text("done", "I sorted the drafts."));
+            snapshot.turn_generation += 1;
+        });
+        assert!(!said(&app));
+    }
+
+    /// The daemon may say that the message went down with the turn, whose own
+    /// card then comes.
+    #[test]
+    fn a_failure_waits_for_what_became_of_a_message_sent_into_it() {
+        let (mut app, card, target, handle) = chat_in_sight();
+        app.refresh_ui.focused = true;
+        starts(&mut app, target, &handle);
+        assert!(!says(&app, card, "Failed"));
+        publish(&mut app, target, &handle, |snapshot| {
+            snapshot.has_earlier = false;
+            snapshot.items = vec![
+                item("ask:0", chat::Role::User, text("Tidy the notes")),
+                presentation_text("work", "I renamed the file."),
+            ];
+            snapshot.busy = false;
+            snapshot.detail = chat::TURN_FAILED.into();
+            snapshot.finished_at = chat::now_ms();
+        });
+        let key = chat::DeliveryKey::new_v4();
+        let commands = &mut app.chat_runtime_mut(target).unwrap().commands;
+        commands.restore_unconfirmed(vec![crate::model::UnconfirmedMessage {
+            text: "And sort them".into(),
+            attachments: Vec::new(),
+            mode: PromptMode::Steer,
+            distinct: true,
+            sending: crate::model::MessageSending {
+                key,
+                service: Some(crate::model::HostSessionProof {
+                    host_session_id: "first-host".into(),
+                    boot_id: "first".into(),
+                    host_incarnation: "first-incarnation".into(),
+                }),
+                lost: false,
+            },
+            earlier: Vec::new(),
+        }]);
+        let stopped = "Claude Code stopped without saying why";
+        assert!(!says(&app, card, "Failed") && !says(&app, card, stopped));
+
+        let commands = &mut app.chat_runtime_mut(target).unwrap().commands;
+        let restarted = "second".into();
+        let returned = commands.became(key, chat::sent::Became::Unknown, Some(&restarted));
+        assert!(returned.is_none() && commands.unconfirmed()[0].outgoing.lost);
+        assert!(says(&app, card, stopped));
+        assert!(!says(&app, card, "Failed"));
     }
 
     /// Someone with the chat in front of them gets no alert unless they ask
