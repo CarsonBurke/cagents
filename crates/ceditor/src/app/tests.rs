@@ -3264,6 +3264,8 @@ fn references_support_explicit_position_and_line_previews() {
     .unwrap();
     let binary_path = directory.path().join("blob.bin");
     std::fs::write(&binary_path, b"\x00\x01binary\nline two\n").unwrap();
+    let marked_path = directory.path().join("marked.rs");
+    std::fs::write(&marked_path, "\u{feff}  use a::b;\n").unwrap();
     let generation = app.lsp.generation();
 
     // Context-menu Find references passes an explicit position distinct from the caret.
@@ -3296,6 +3298,7 @@ fn references_support_explicit_position_and_line_previews() {
             range: LspRange::new(LspPosition::new(0, 0), LspPosition::new(0, 4)),
             coordinates: LspCoordinates::Utf16,
         },
+        location_at(&marked_path, 0, 3),
     ];
     let task = app.update(Message::Lsp(
         generation,
@@ -3334,6 +3337,11 @@ fn references_support_explicit_position_and_line_previews() {
     assert_eq!(
         list.items[2].preview, None,
         "binary files do not produce bogus line previews"
+    );
+    assert_eq!(
+        list.items[3].preview.as_deref(),
+        Some("use a::b;"),
+        "the byte order mark is no part of the first line"
     );
 
     // Format helper trims whitespace, strips controls, and bounds huge lines.
