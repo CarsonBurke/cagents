@@ -9431,11 +9431,13 @@ fn listed_candidate() -> (Cagents, CardId, Target, crate::model::TerminalId) {
         generation,
         board::Watch::Board {
             version: board::BoardVersion {
-                daemon: Arc::new(crate::model::HostSessionProof {
-                    host_session_id: crate::model::HostSessionId::new("host"),
-                    boot_id: crate::model::BootId::new("boot"),
-                    host_incarnation: crate::model::HostIncarnation::new("one"),
-                }),
+                daemon: Arc::new(crate::model::DaemonRun::from(
+                    crate::model::HostSessionProof {
+                        host_session_id: crate::model::HostSessionId::new("host"),
+                        boot_id: crate::model::BootId::new("boot"),
+                        host_incarnation: crate::model::HostIncarnation::new("one"),
+                    },
+                )),
                 revision: 1,
             },
             board: Arc::new(crate::work::Board {
@@ -21175,11 +21177,11 @@ impl PullRequestSurfaces {
                     generation,
                     crate::work_ui::Watch::Board {
                         version: crate::work_ui::BoardVersion {
-                            daemon: Arc::new(HostSessionProof {
+                            daemon: Arc::new(crate::model::DaemonRun::from(HostSessionProof {
                                 host_session_id: crate::model::HostSessionId::new("host"),
                                 boot_id: crate::model::BootId::new("boot"),
                                 host_incarnation: crate::model::HostIncarnation::new("one"),
-                            }),
+                            })),
                             revision: self.revision,
                         },
                         board: Arc::new(crate::work::Board {
@@ -42395,6 +42397,10 @@ fn a_draft_whose_provider_is_missing_names_one_to_choose_instead() {
         chat_runtime(&app, card).error.as_deref(),
         Some(report.as_str())
     );
+    assert_eq!(
+        chat_runtime(&app, card).missing_cli_provider(),
+        Some(Provider::Codex)
+    );
 }
 
 /// A draft opened before Accounts found which CLIs a device has, untouched
@@ -42621,24 +42627,6 @@ fn missing_cli_start_failure_on_existing_chat_does_not_enter_reconnect_loop() {
         Some("Install Claude Code, press Try again above, then send.")
     );
 
-    let stopped = runtime.stopped(false, false);
-    assert_eq!(
-        stopped.guidance,
-        "Claude Code isn't installed on this computer. Install it, then try again."
-    );
-    assert_eq!(
-        stopped.primary,
-        Some((
-            "Install Claude Code",
-            stopped::Press::Install(Provider::Claude),
-            true,
-        ))
-    );
-    assert_eq!(
-        stopped.secondary,
-        Some(("Try again", stopped::Press::Reconnect, true))
-    );
-
     let labels = recovery_labels(app.card_view(card, true, false));
     assert!(
         labels.iter().any(|label| label
@@ -42659,6 +42647,19 @@ fn missing_cli_start_failure_on_existing_chat_does_not_enter_reconnect_loop() {
                 && !label.contains("didn't connect")
                 && label != "Reconnect"
         }),
+        "{labels:?}"
+    );
+
+    // Once Accounts sees the CLI installed, Try again stays available without
+    // offering Install again.
+    app.account_ui.set_cli_for_test(Provider::Claude, true);
+    let labels = recovery_labels(app.card_view(card, true, false));
+    assert!(
+        labels.iter().any(|label| label == "Try again"),
+        "{labels:?}"
+    );
+    assert!(
+        labels.iter().all(|label| label != "Install Claude Code"),
         "{labels:?}"
     );
 

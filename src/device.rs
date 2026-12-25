@@ -1018,6 +1018,15 @@ impl std::fmt::Display for DaemonNotRunning {
     }
 }
 impl std::error::Error for DaemonNotRunning {}
+/// The command this bridge was started as leads to another version by now.
+#[derive(Debug)]
+struct BridgeReplaced;
+impl std::fmt::Display for BridgeReplaced {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("cagents was replaced on this device; connect again")
+    }
+}
+impl std::error::Error for BridgeReplaced {}
 pub fn daemon_absent(error: &io::Error) -> bool {
     error
         .get_ref()
@@ -3117,17 +3126,36 @@ fn bridge_preflight() -> io::Result<()> {
 /// daemon unless `--no-start` says not to.
 fn bridge_daemon_socket() -> io::Result<PathBuf> {
     if crate::control::daemon_autostart_disabled() {
-        crate::terminal::ipc::daemon_socket_path()
-    } else {
-        crate::terminal::ensure_daemon_ready().map_err(io::Error::other)
+        return crate::terminal::ipc::daemon_socket_path();
     }
+    let refused = match crate::terminal::ensure_daemon_ready() {
+        Ok(socket) => return Ok(socket),
+        Err(refused) => refused,
+    };
+    // While an update waits for the windows of the version before it, no other
+    // daemon may start, and looking for theirs brings it back. It can't start
+    // while a second look is under way, and streams that a daemon's end closed
+    // all open again at once.
+    static LOOKING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one = LOOKING.lock().unwrap_or_else(|p| p.into_inner());
+    let owner = crate::install_guard::staged_owner_bin(
+        &crate::process::current_executable()?,
+        true,
+        #[cfg(target_os = "macos")]
+        None,
+    )?;
+    if owner.is_none() {
+        return Err(io::Error::other(refused));
+    }
+    crate::terminal::ipc::daemon_socket_path()
 }
 
 /// Runs on the selected host through SSH. stdout contains only framed protocol
 /// bytes; diagnostics stay on stderr. EOF detaches the UI, leaving jobs alive.
 pub fn serve_stdio() -> io::Result<()> {
     bridge_preflight()?;
-    let stream = connect_bridged_daemon()?;
+    // It lasts as long as its one connection, so it was started just now.
+    let stream = connect_bridged_daemon(|| false)?;
     // A single reader owns stdin. Use an unbuffered handle so a readiness
     // check cannot block while stdio still has bytes buffered in userspace.
     let stdin = fs::File::from(io::stdin().as_fd().try_clone_to_owned()?);
@@ -3135,24 +3163,34 @@ pub fn serve_stdio() -> io::Result<()> {
 }
 
 /// Every daemon connection the computer that started this makes, over this
-/// one SSH session: `cagents daemon bridge --multiplex`.
-pub fn serve_multiplexed() -> io::Result<()> {
-    multiplex::serve_stdio()
+/// one SSH session: `cagents daemon bridge --multiplex`. `carried` is the
+/// descriptor of a session that another version hands on to this one.
+pub fn serve_multiplexed(carried: Option<std::os::fd::RawFd>) -> io::Result<()> {
+    multiplex::serve_stdio(carried)
 }
 
 /// Connects one bridged connection to the device's daemon. A daemon that is
 /// absent or between owners is a typed error the bridge reports as such.
-fn connect_bridged_daemon() -> io::Result<UnixStream> {
-    let path = bridge_daemon_socket()?;
-    let stream = match crate::control::connect_control_socket(&path, Duration::from_secs(5)) {
+///
+/// Whoever listens is the daemon, of whatever version, and what it can do for
+/// the computer at the other end is between those two. Only where nobody does
+/// is one started, by the version this bridge belongs to; so not by one that
+/// was `replaced`, which would bring back the version before an update.
+fn connect_bridged_daemon(replaced: impl Fn() -> bool) -> io::Result<UnixStream> {
+    let connect =
+        |path: &Path| crate::control::connect_control_socket(path, Duration::from_secs(5));
+    let path = crate::terminal::ipc::daemon_socket_path()?;
+    let stream = match connect(&path) {
         Ok(stream) => stream,
         Err(error)
-            if crate::control::daemon_autostart_disabled()
-                && matches!(
-                    error.kind(),
-                    io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
-                ) =>
+            if !matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+            ) =>
         {
+            return Err(error);
+        }
+        Err(_) if crate::control::daemon_autostart_disabled() => {
             if crate::daemon::HostLease::is_held_at(&path).map_err(io::Error::other)? {
                 // Only a definitive answer can refine the legacy receipt.
                 // A daemon starting up may not have published its PID yet.
@@ -3169,7 +3207,8 @@ fn connect_bridged_daemon() -> io::Result<UnixStream> {
                 DaemonNotRunning,
             ));
         }
-        Err(error) => return Err(error),
+        Err(_) if replaced() => return Err(io::Error::other(BridgeReplaced)),
+        Err(_) => connect(&bridge_daemon_socket()?)?,
     };
     Ok(stream)
 }
