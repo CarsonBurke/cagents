@@ -257,8 +257,7 @@ impl Reservation<'_> {
             version_root: self.plan.target.clone(),
         };
         if job.id != self.job
-            || Path::new(&job.version).file_name() != Some(std::ffi::OsStr::new(&job.version))
-            || self.prefix.join("versions").join(&job.version) != self.plan.target
+            || version_named(&self.prefix, &self.plan.target) != Some(job.version.as_str())
             || !self.plan.ready.names_job(&state, &job.id)
         {
             return Err(invalid(

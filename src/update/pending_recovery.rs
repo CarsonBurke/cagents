@@ -516,6 +516,7 @@ fn select_target(layout: &InstallLayout) -> Result<(), UpdateError> {
     {
         return Ok(());
     }
+    let _lock = crate::install_guard::leave_current(&layout.prefix)?;
     let relative = layout
         .version_root
         .strip_prefix(&layout.prefix)
