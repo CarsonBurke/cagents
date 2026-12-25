@@ -510,6 +510,12 @@ fn names(arguments: &[String], options: &[&str]) -> bool {
         .any(|name| options.contains(&name))
 }
 
+/// Whether `arguments` name settings of their own for Claude Code, or leave some
+/// out. Those can say otherwise than the person's.
+pub(in crate::host) fn names_settings(arguments: &[String]) -> bool {
+    names(arguments, &["--settings", "--setting-sources"])
+}
+
 /// Starts the Claude Code chat of `launch`, with `arguments`, without what
 /// `place` brings. `asked` says whether somebody asked for a mode they name.
 fn claude_off(
@@ -526,7 +532,7 @@ fn claude_off(
     let unasked = (!chosen).then(|| own_mode.as_deref().unwrap_or("default"));
     // One the launch names stands, and so does what its settings leave to
     // Claude Code.
-    let leaves_mode = named || names(arguments, &["--settings", "--setting-sources"]);
+    let leaves_mode = named || names_settings(arguments);
     project_trust::start_claude_off(
         arguments,
         &launch.recipe,

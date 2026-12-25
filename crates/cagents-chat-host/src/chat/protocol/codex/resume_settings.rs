@@ -187,6 +187,7 @@ use super::{
 };
 use crate::account::handoff::{codex_histories, codex_history};
 use crate::agent::Provider;
+use crate::chat::protocol::RecordedMode;
 use crate::project_trust::CodexTrust;
 
 /// Why the mode of a chat isn't confirmed. [`Codex::ask_for_mode`] adds what
@@ -250,16 +251,6 @@ struct Recorded {
     /// Whether they are the only ones of its own that a rollout has, and no turn
     /// began since.
     alone: bool,
-}
-
-/// The settings Codex recorded last of a thread, to compare with a mode chosen
-/// in cagents.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RecordedMode {
-    /// `None` where no mode stands for them, as where a path is denied.
-    pub mode: Option<String>,
-    /// When, in Unix milliseconds, rounded up, where the record says so.
-    pub at: Option<u64>,
 }
 
 /// What thread `id` of the account at `home` was last given. `None` where
