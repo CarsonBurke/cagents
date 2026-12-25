@@ -36,6 +36,14 @@ const MAX_FOLLOW_UPS: usize = 64;
 const UNCONFIRMED_SLASH_COMMAND: &str = "Oh My Pi went idle without reporting this slash command's result, so its reply and usage weren't recorded. The command may still be running. This agent takes no more work from other agents until the result shows in its chat; start a new Oh My Pi agent to go on meanwhile.";
 const HISTORY_PROBE_INTERVAL: Duration = Duration::from_secs(1);
 const HISTORY_RECOVERY_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long a stopped prompt that never started keeps the conversation.
+/// 18.2.9 answers an abort without proving that the prompt is gone, and
+/// reports nothing further of one it dropped.
+const STOPPED_PROMPT_GRACE: Duration = Duration::from_secs(5);
+/// The same for a prompt that OMP prepares first. 18.2.9 describes images for
+/// a model that can't see them, and runs a slash command, without noticing an
+/// abort; it then starts the loop as though nobody had stopped it.
+const STOPPED_PREPARATION_GRACE: Duration = Duration::from_secs(30);
 
 pub fn create(launch: &Launch) -> Result<(ProcessSpec, Box<dyn Adapter>), String> {
     create_reading(launch, true)
@@ -332,6 +340,30 @@ struct DirectPrompt {
     start: DirectStart,
     abort_request: Option<String>,
     reader_aborts: VecDeque<String>,
+    /// OMP works on the prompt before its loop can start.
+    prepared: bool,
+    /// Set once OMP has answered an abort of this accepted prompt.
+    stopped: Option<StoppedPrompt>,
+    /// Requests of messages sent after the latest Stop.
+    later: Vec<String>,
+    /// OMP accepted one of them, so a loop that starts now answers it.
+    followed: bool,
+}
+
+impl DirectPrompt {
+    /// Whether a loop that starts now is one the Stop was for.
+    fn stopping(&self) -> bool {
+        self.stopped.is_some() && !self.followed
+    }
+}
+
+/// A stopped prompt whose loop can still start. It keeps the conversation
+/// until OMP reports its end, or nothing has started by the deadline. A loop
+/// that does start is stopped as well, unless a later message was accepted.
+struct StoppedPrompt {
+    deadline: Instant,
+    /// The person pressed Stop in the conversation.
+    reader: bool,
 }
 
 struct InteractivePrompt {
@@ -740,14 +772,21 @@ impl Execution {
         &mut self,
         turn_error: &mut TurnError,
         outcome: Option<crate::notifications::Kind>,
+        stop_requested: bool,
         step: &mut Step,
     ) {
         match &mut self.phase {
             ExecutionPhase::Observing { start, result } => {
                 let captured =
                     self.slash_receipt_pending || matches!(start, ObservedStart::Acknowledged);
-                // A late ACK can support the legacy outcome without giving
-                // the run custody of output from before its acceptance.
+                // A loop already running at the ACK can be another's, such as
+                // an extension's. Its end lets the run finish, though how it
+                // ended says nothing of this prompt, except that a Stop
+                // reaches both.
+                let outcome = outcome.filter(|outcome| {
+                    captured
+                        || (stop_requested && *outcome == crate::notifications::Kind::Cancelled)
+                });
                 let legacy = ((self.slash_receipt_pending
                     || !matches!(start, ObservedStart::Unacknowledged))
                     && result.is_none())
@@ -937,6 +976,113 @@ impl Omp {
         resolved
     }
 
+    /// OMP answered an abort of the direct prompt. Where that prompt was
+    /// accepted and its loop hasn't started, it can still start.
+    fn stop_direct_prompt(&mut self, reader: bool, step: &mut Step) {
+        let Some(prompt) = self.direct_prompt.as_mut().filter(|prompt| {
+            matches!(
+                prompt.start,
+                DirectStart::Accepted | DirectStart::AwaitingLegacyIdle
+            )
+        }) else {
+            return;
+        };
+        let grace = if prompt.prepared {
+            STOPPED_PREPARATION_GRACE
+        } else {
+            STOPPED_PROMPT_GRACE
+        };
+        // Another press doesn't prolong the wait.
+        prompt
+            .stopped
+            .get_or_insert_with(|| StoppedPrompt {
+                deadline: Instant::now() + grace,
+                reader: false,
+            })
+            .reader |= reader;
+        if prompt.followed {
+            self.cancel_stopped_execution(step);
+        }
+    }
+
+    /// Notes a message sent while a Stop of the direct prompt is settling.
+    fn send_after_stop(&mut self, request: &Value) {
+        if let Some(prompt) = &mut self.direct_prompt
+            && (prompt.abort_request.is_some() || prompt.stopped.is_some())
+        {
+            prompt.later.push(text(request, "id").into());
+        }
+    }
+
+    /// OMP accepted a message. One sent after the Stop is work the person
+    /// wants, so the stopped run ends here and the next loop goes on.
+    fn follow_stopped_prompt(&mut self, id: &str, step: &mut Step) {
+        let Some(prompt) = self
+            .direct_prompt
+            .as_mut()
+            .filter(|prompt| prompt.later.iter().any(|later| later == id))
+        else {
+            return;
+        };
+        prompt.followed = true;
+        if prompt.stopped.is_some() {
+            self.cancel_stopped_execution(step);
+            step.events.push(self.activity_status());
+        }
+    }
+
+    /// Ends a stopped prompt that never started, and frees the conversation.
+    fn end_stopped_prompt(&mut self) -> Step {
+        let mut step = Step::default();
+        self.cancel_stopped_execution(&mut step);
+        self.release_direct_prompt();
+        step.events.push(self.activity_status());
+        step
+    }
+
+    /// Stops the loop that a stopped prompt started all the same.
+    fn stop_late_loop(&mut self, stopped: &StoppedPrompt, step: &mut Step) {
+        // It leaves what was sent since the Stop in OMP's queue, to be read.
+        let abort = self.request("abort");
+        self.overtake_unsettled();
+        let id = text(&abort, "id").to_owned();
+        self.stop_requested = true;
+        if stopped.reader {
+            self.reader_aborts.push_back(id.clone());
+        }
+        self.parent_abort = Some(ParentAbort::Requested(id));
+        step.writes.push(abort);
+    }
+
+    /// Ends the run of a stopped prompt that never started.
+    fn cancel_stopped_execution(&mut self, step: &mut Step) {
+        let Some(prompt) = self
+            .direct_prompt
+            .as_ref()
+            .filter(|prompt| prompt.stopped.is_some())
+        else {
+            return;
+        };
+        if let Some(execution) = self
+            .execution
+            .take_if(|execution| execution.request == prompt.id)
+        {
+            step.execution_without_usage = Some(execution.run);
+            if execution.slash_receipt_pending {
+                // Stop doesn't prove the slash command's handler ended. Keep
+                // an unrelated loop's reply out of this run and hold managed
+                // sends for its receipt.
+                execution.discard_capture(None, step);
+                self.unresolved_legacy_slash = Some(execution.request.clone());
+            }
+            execution.finish(
+                crate::notifications::Kind::Cancelled,
+                false,
+                &mut step.events,
+            );
+        }
+    }
+
     fn release_direct_prompt(&mut self) {
         self.direct_prompt = None;
         self.activity.set_reserved(false);
@@ -1116,6 +1262,20 @@ impl Omp {
                 read -= usize::from(gone);
                 !gone
             });
+        }
+    }
+
+    /// Notes the Stop just requested on each message that OMP may drop for it
+    /// unread and unsaid.
+    fn overtake_unsettled(&mut self) {
+        let sequence = self.sequence;
+        for message in self.steers.iter_mut().chain(&mut self.follow_ups) {
+            if message.unsettled() {
+                message.stop = Some(OvertakingStop {
+                    sequence,
+                    answered: None,
+                });
+            }
         }
     }
 
@@ -1525,7 +1685,7 @@ impl Omp {
             TurnBoundary::Finished { key: None, outcome }.publish(&mut step.events);
         }
         if let Some(execution) = &mut self.execution {
-            execution.observe_end(&mut self.turn_error, outcome, step);
+            execution.observe_end(&mut self.turn_error, outcome, stop_requested, step);
         }
         if let Some(outcome) = exact_outcome
             && let Some(execution) = self.execution.take()
@@ -1749,13 +1909,14 @@ impl Omp {
                 legacy:
                     Some(LegacyOutcome {
                         outcome: Some(outcome),
-                        ..
+                        awaiting_idle: true,
                     }),
                 ..
             } = &execution.phase
         {
-            // The probe's stamp fences new activity. Switching conversations
-            // does not change the outcome already observed in the old one.
+            // Switching conversations does not change the outcome already
+            // observed in the old one. A loop that has started there since
+            // may still be this prompt's, which leaves its outcome unknown.
             let outcome = *outcome;
             execution.finish(outcome, false, &mut step.events);
             return;
@@ -1841,10 +2002,17 @@ impl Omp {
         let busy = self.activity.is_busy();
         let detail = if self.activity.is_compacting() {
             "Compacting"
-        } else if busy {
-            "Working"
-        } else {
+        } else if !busy {
             "Ready"
+        } else if self.parent_abort.is_some()
+            || self
+                .direct_prompt
+                .as_ref()
+                .is_some_and(DirectPrompt::stopping)
+        {
+            chat::TURN_STOPPING
+        } else {
+            "Working"
         };
         self.activity.status(detail)
     }
