@@ -1451,6 +1451,19 @@ pub fn rename_within(directory: &Root, from: &OsStr, to: &OsStr) -> Result<(), R
     rename_between(directory, from, directory, to)
 }
 
+/// [`rename_within`], for a caller that has to tell by the system's own error
+/// whether the rename may have happened all the same.
+///
+/// # Errors
+///
+/// Returns the underlying [`io::Error`] when the rename fails, and another
+/// when either name is not a single component.
+pub fn rename_within_or_errno(directory: &Root, from: &OsStr, to: &OsStr) -> io::Result<()> {
+    let source = c_component(from, &directory.path).map_err(io::Error::other)?;
+    let destination = c_component(to, &directory.path).map_err(io::Error::other)?;
+    rename_components(directory, &source, directory, &destination)
+}
+
 /// Renames like [`rename_within`] between two directories, replacing whatever
 /// is at `to`.
 fn rename_between(
@@ -1461,6 +1474,21 @@ fn rename_between(
 ) -> Result<(), ResolveError> {
     let source = c_component(from, &source_directory.path)?;
     let destination = c_component(to, &destination_directory.path)?;
+    rename_components(
+        source_directory,
+        &source,
+        destination_directory,
+        &destination,
+    )
+    .map_err(|error| ResolveError::io(&destination_directory.path.join(to), &error))
+}
+
+fn rename_components(
+    source_directory: &Root,
+    source: &CStr,
+    destination_directory: &Root,
+    destination: &CStr,
+) -> io::Result<()> {
     // SAFETY: both names outlive the call and each descriptor is owned by its
     // directory.
     let status = unsafe {
@@ -1472,10 +1500,7 @@ fn rename_between(
         )
     };
     if status < 0 {
-        return Err(ResolveError::io(
-            &destination_directory.path.join(to),
-            &io::Error::last_os_error(),
-        ));
+        return Err(io::Error::last_os_error());
     }
     Ok(())
 }

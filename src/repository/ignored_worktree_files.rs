@@ -88,10 +88,21 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         worktree: &Path,
         cancellation: &CancellationToken,
     ) -> Result<Vec<String>, RepositoryError> {
+        Ok(self
+            .configured_disposable_directories(worktree, cancellation)?
+            .unwrap_or_else(default_disposable_ignored_directories))
+    }
+
+    /// The disposable directories somebody chose for this clone, if they did.
+    pub fn configured_disposable_directories(
+        &self,
+        worktree: &Path,
+        cancellation: &CancellationToken,
+    ) -> Result<Option<Vec<String>>, RepositoryError> {
         let command = self.git_read(worktree, ["config", "--local", "--get", DISPOSABLE_CONFIG]);
         let output = self.run(&command, cancellation)?;
         if output.exit_code == Some(1) {
-            return Ok(default_disposable_ignored_directories());
+            return Ok(None);
         }
         if !output.success {
             return Err(git_failure(&command, output).into());
@@ -102,7 +113,7 @@ impl<E: ProcessExecutor> RepositoryService<E> {
             ))
         })?;
         validate_disposable_directories(&names)?;
-        Ok(names)
+        Ok(Some(names))
     }
 
     /// Enumerate ignored files, never collapsed directories: matching a known
