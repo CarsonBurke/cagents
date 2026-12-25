@@ -936,6 +936,14 @@ struct Waiting {
     retried: bool,
 }
 
+/// Since when the carrier has said to wait for another session's dial, and
+/// whether that wait began for an unattended attempt.
+#[derive(Clone, Copy)]
+struct AdmissionWait {
+    since: std::time::SystemTime,
+    unattended: bool,
+}
+
 struct Connected {
     relay: Relay,
     status: Arc<StreamStatus>,
@@ -1516,7 +1524,7 @@ fn run_noticing(
     let mut failures: u32 = 0;
     let mut start_after: Option<Instant> = None;
     // Since when the carrier has said to wait for another session's dial.
-    let mut admitting_since: Option<std::time::SystemTime> = None;
+    let mut admitting: Option<AdmissionWait> = None;
     let mut queued: VecDeque<Waiting> = VecDeque::new();
     // When the device may next be tried for the sake of connections on a
     // session that stopped answering.
@@ -1617,7 +1625,7 @@ fn run_noticing(
             && sessions.iter().any(|session| session.strands(now));
         let mut replace = stranded && replace_after.is_none();
         if queued.is_empty() && !replace {
-            admitting_since = None;
+            admitting = None;
         }
         // Connections waiting for a session go to the newest that takes
         // them, starting one if none does.
@@ -1636,47 +1644,57 @@ fn run_noticing(
                 // A probe for a silent session when nothing new is waiting is
                 // unattended even on a bridge that may start the daemon.
                 let unattended = transport.no_start || queued.is_empty();
-                let plan =
-                    match transport
-                        .carrier
-                        .admit(&transport.device, unattended, admitting_since)
-                    {
-                        Admission::Start(plan) => {
-                            admitting_since = None;
-                            plan
+                // An explicit connection joining a probe that was already
+                // waiting must not inherit the probe's earlier start time and
+                // be told down by a dial that began before it asked.
+                if !unattended && admitting.is_some_and(|wait| wait.unattended) {
+                    admitting = None;
+                }
+                let plan = match transport.carrier.admit(
+                    &transport.device,
+                    unattended,
+                    admitting.map(|wait| wait.since),
+                ) {
+                    Admission::Start(plan) => {
+                        admitting = None;
+                        plan
+                    }
+                    Admission::Wait => {
+                        admitting.get_or_insert_with(|| AdmissionWait {
+                            since: std::time::SystemTime::now(),
+                            unattended,
+                        });
+                        start_after = Some(now + DIAL_POLL);
+                        break;
+                    }
+                    Admission::Down(reason, retry_after) => {
+                        // Found down by a recent dial, here or in another
+                        // process: say so at once rather than dial again.
+                        admitting = None;
+                        replace = false;
+                        replace_after = Some(now + REPLACE_RETRY);
+                        let failure = StreamFailure {
+                            unreachable: Some(reason),
+                            down_until: Some(retry_after),
+                            ..StreamFailure::default()
+                        };
+                        let carrier = transport.carrier.diagnostics();
+                        for waiting in queued.drain(..) {
+                            let _ = waiting.status.dial_failure_carrier.set(carrier);
+                            *waiting
+                                .status
+                                .failure
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner()) = failure.clone();
+                            waiting
+                                .status
+                                .awaiting
+                                .store(false, std::sync::atomic::Ordering::Release);
+                            let _ = waiting.socket.shutdown(std::net::Shutdown::Both);
                         }
-                        Admission::Wait => {
-                            admitting_since.get_or_insert_with(std::time::SystemTime::now);
-                            start_after = Some(now + DIAL_POLL);
-                            break;
-                        }
-                        Admission::Down(reason) => {
-                            // Found down by a recent dial, here or in another
-                            // process: say so at once rather than dial again.
-                            admitting_since = None;
-                            replace = false;
-                            replace_after = Some(now + REPLACE_RETRY);
-                            let failure = StreamFailure {
-                                unreachable: Some(reason),
-                                ..StreamFailure::default()
-                            };
-                            let carrier = transport.carrier.diagnostics();
-                            for waiting in queued.drain(..) {
-                                let _ = waiting.status.dial_failure_carrier.set(carrier);
-                                *waiting
-                                    .status
-                                    .failure
-                                    .lock()
-                                    .unwrap_or_else(|p| p.into_inner()) = failure.clone();
-                                waiting
-                                    .status
-                                    .awaiting
-                                    .store(false, std::sync::atomic::Ordering::Release);
-                                let _ = waiting.socket.shutdown(std::net::Shutdown::Both);
-                            }
-                            break;
-                        }
-                    };
+                        break;
+                    }
+                };
                 replace = false;
                 let retry = if woken.take().is_some() {
                     WAKE_RETRY

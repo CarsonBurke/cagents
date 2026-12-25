@@ -10,7 +10,7 @@ use crate::{
         state::{ClientId, HostState},
         work::removal::discards,
         workspace,
-        worktree_removal::Reservation,
+        worktree_removal::{RemovalCaller, Reservation},
     },
     model::{ProjectKind, TerminalContinuity},
     persistence::add_saved_owners,
@@ -88,7 +88,9 @@ pub(super) fn remove_worktree(
         })?;
         reservation.await_automations(host).map_err(refusal)?;
     }
-    reservation.ensure_unoccupied(host).map_err(refusal)?;
+    reservation
+        .ensure_unoccupied_for(host, RemovalCaller::of_client(host, client_id))
+        .map_err(refusal)?;
     let checkout = removal.checkout().path().to_owned();
     removal
         .remove(deadline, || {
