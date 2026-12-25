@@ -352,7 +352,18 @@ fn a_server_that_refuses_with_an_empty_page_asks() {
     let base = serve();
     let host = Host::start("sign-in-bare");
     host.open(format!("{base}/private/bare"), None);
-    sign_in(&host, &asked(&host), "engine");
+    // Answered while Chromium's page for it still loads, that page's end may
+    // take the answer with it.
+    let (mut question, mut loading) = (None, true);
+    let question = host.until(|event| {
+        match event {
+            Event::Dialog { dialog, .. } => question.clone_from(dialog),
+            Event::Loading { loading: now, .. } => loading = *now,
+            _ => {}
+        }
+        question.clone().filter(|_| !loading)
+    });
+    sign_in(&host, &question, "engine");
     opened(&host, "inside 200");
 }
 
