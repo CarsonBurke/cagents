@@ -23,37 +23,56 @@ pub fn kill_for_good(
 ) -> io::Result<bool> {
     let deadline = Instant::now() + patience;
     let lease = fs::metadata(&paths.lock)?;
-    let mut ending = supervisors(&lease, daemon.pid())?;
     // The supervisor goes first, or it starts another daemon. A daemon that
     // loses it starts another supervisor, but only after a moment.
-    kill(&ending)?;
+    let ending = kill_supervisors(&lease, Some(daemon.pid()))?;
     daemon.signal(libc::SIGKILL)?;
-    if !daemon.wait_for_exit_until(deadline)? {
-        return Ok(false);
+    for process in std::iter::once(daemon).chain(&ending) {
+        if !process.wait_for_exit_until(deadline)? {
+            return Ok(false);
+        }
     }
-    while !ending.is_empty() {
+    end_supervisors_until(&lease, deadline)
+}
+
+/// Kills whatever keeps the lease for a daemon that is gone, and says whether
+/// it ended within `patience`. A supervisor that the daemon had only just
+/// started gets the lease a moment later, so whoever waits for the lease calls
+/// this until it is free. The caller holds the launch fence.
+///
+/// # Errors
+///
+/// Returns the underlying error when the processes can't be read or signalled.
+pub fn end_supervisors(paths: &RuntimePaths, patience: Duration) -> io::Result<bool> {
+    let deadline = Instant::now() + patience;
+    end_supervisors_until(&fs::metadata(&paths.lock)?, deadline)
+}
+
+fn end_supervisors_until(lease: &Metadata, deadline: Instant) -> io::Result<bool> {
+    loop {
+        let ending = kill_supervisors(lease, None)?;
+        if ending.is_empty() {
+            return Ok(true);
+        }
         for supervisor in &ending {
             if !supervisor.wait_for_exit_until(deadline)? {
                 return Ok(false);
             }
         }
-        // One that the daemon had only just started.
-        ending = supervisors(&lease, daemon.pid())?;
-        kill(&ending)?;
     }
-    Ok(true)
 }
 
-fn kill(processes: &[PinnedProcess]) -> io::Result<()> {
-    for process in processes {
-        process.signal(libc::SIGKILL)?;
+/// Kills the supervisors that keep `lease` for the next daemon, or were
+/// started by `daemon` and are about to.
+fn kill_supervisors(lease: &Metadata, daemon: Option<u32>) -> io::Result<Vec<PinnedProcess>> {
+    let found = supervisors(lease, daemon)?;
+    for supervisor in &found {
+        supervisor.signal(libc::SIGKILL)?;
     }
-    Ok(())
+    Ok(found)
 }
 
-/// The supervisors that keep `lease` for the next daemon, or were started by
-/// `daemon` and are about to.
-fn supervisors(lease: &Metadata, daemon: u32) -> io::Result<Vec<PinnedProcess>> {
+fn supervisors(lease: &Metadata, daemon: Option<u32>) -> io::Result<Vec<PinnedProcess>> {
     let mut found = Vec::new();
     for entry in fs::read_dir("/proc")? {
         let entry = entry?;
@@ -78,13 +97,17 @@ fn supervisor(
     process: &Path,
     pid: u32,
     lease: &Metadata,
-    daemon: u32,
+    daemon: Option<u32>,
 ) -> io::Result<Option<PinnedProcess>> {
-    let name = fs::read(process.join("comm"))?;
-    if name.trim_ascii_end() != SUPERVISOR_NAME.to_bytes() {
+    // It gives itself its name only after a moment, but has this from the start.
+    let arguments = fs::read(process.join("cmdline"))?;
+    if !arguments.starts_with(SUPERVISOR_NAME.to_bytes_with_nul()) {
         return Ok(None);
     }
     let pinned = PinnedProcess::open(pid)?;
-    let started_by_it = crate::process::stat::parent_of(process)? == daemon;
+    let started_by_it = match daemon {
+        Some(daemon) => crate::process::stat::parent_of(process)? == daemon,
+        None => false,
+    };
     Ok((started_by_it || pinned.holds_open(lease)?).then_some(pinned))
 }
