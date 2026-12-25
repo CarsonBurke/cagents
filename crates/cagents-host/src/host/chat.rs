@@ -4069,10 +4069,12 @@ pub(super) fn settle_fresh_automation(
             worker.shutdown().map_err(|error| error.to_string())?;
         }
     }
-    // A retained reducer can answer reads from its captured final snapshot
-    // after its proved retirement releases the helper and provider.
-    retained_actor::finish_close(host, handle, &target.source)?;
-    if agent.spec.surface == crate::agent_execution::Surface::Chat
+    // A retained reducer commits its bounded automation transcript strictly
+    // before proved retirement releases the helper and provider. Local handles
+    // have no helper to retire and save their stopped transcript right below.
+    retained_actor::finish_close_for_automation(host, handle, &target.source, run)?;
+    if handle.actor_identity().is_none()
+        && agent.spec.surface == crate::agent_execution::Surface::Chat
         && !source.launch.provider.keeps_history_by_session_id()
     {
         let snapshot =
