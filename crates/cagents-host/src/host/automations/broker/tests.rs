@@ -99,6 +99,75 @@ fn staging_census_waits_for_publication_to_release_workers() {
     assert!(receipt.is_file());
 }
 
+/// The scheduler can look at a merge's run while the thread that heard of the
+/// merge is still starting its first command.
+#[test]
+fn a_tick_leaves_a_merges_first_command_to_the_thread_starting_it() {
+    let (_directory, host, handle, automation) = manual_precheck_fixture();
+    let mut definition = automation.definition.clone();
+    definition.when = crate::automations::When::PullRequestMerged {
+        scope: crate::automations::PromptScope::Project,
+    };
+    let automation = {
+        let mut registry = handle.0.registry.lock().unwrap();
+        let created = registry
+            .create_automation(definition, 100, automation.target_identity)
+            .unwrap();
+        registry
+            .set_event_automation_enabled(created.id, created.revision, true, true, 100)
+            .unwrap()
+    };
+    let merge = crate::automations::merges::Merge {
+        project: "/fixture".into(),
+        repository: "owner/code".into(),
+        number: 42,
+        title: "Fixture".into(),
+        url: "https://github.com/owner/code/pull/42".into(),
+        merged_at: "2026-12-01T10:00:00Z".into(),
+        merged_ms: 1,
+        worktree: "/fixture".into(),
+        branch: "fixture".into(),
+        uncommitted: Some(false),
+    };
+    let (claim, launching) = handle
+        .claim_on_event(
+            automation.id,
+            automation.execution_revision,
+            merge.trigger(Uuid::new_v4()),
+            &merge.input(),
+            &AccountRoute::Saved,
+        )
+        .unwrap();
+    assert_eq!(claim.firing.state, FiringState::Prechecking);
+    assert!(handle.observe_precheck(&host, &claim.firing, 300).unwrap());
+    assert!(!handle.0.root.join(claim.firing.id.to_string()).exists());
+    assert!(handle.0.workers.lock().unwrap().is_empty());
+
+    drop(launching);
+    assert!(handle.0.launching.lock().unwrap().is_empty());
+}
+
+/// Has the owner of `firing` in `directory` record that it started in `boot`.
+fn save_started(directory: &std::path::Path, firing: &Firing, boot: crate::model::BootId) {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(directory.join("started"))
+        .unwrap();
+    let started = serde_json::json!({
+        "firing": firing.id,
+        "revision": firing.revision,
+        "boot": boot,
+        "pid": 1,
+        "start": 1,
+    });
+    serde_json::to_writer(file, &started).unwrap();
+}
+
 fn overdue_daily_schedule(
     definition: &mut crate::automations::Definition,
     now: u64,
@@ -262,6 +331,11 @@ fn manual_precheck_claim_defers_only_its_own_recovery_until_worker_publication()
     );
     // Once ownership really disappears without a receipt, normal recovery
     // must still record uncertainty rather than inventing success.
+    save_started(
+        &owner_directory,
+        &claim.firing,
+        crate::daemon::read_boot_id().unwrap(),
+    );
     drop(lease);
     assert!(!handle.observe_precheck(&host, &claim.firing, 500).unwrap());
     assert_eq!(
@@ -725,6 +799,96 @@ fn failed_or_panicked_manual_launch_does_not_hide_missing_cleanup_forever() {
                 .is_some()
         );
         assert!(interrupted.run.is_none());
+        assert_eq!(registry.automation_update_blockers().unwrap().len(), 1);
+        drop(registry);
+
+        // Nothing changes until the computer restarts, which clears it.
+        assert!(!handle.observe_precheck(&host, &interrupted, 400).unwrap());
+        let blocked = |handle: &Handle| {
+            let registry = handle.0.registry.lock().unwrap();
+            let automation = registry.automation(automation.id).unwrap();
+            assert_eq!(
+                automation.blocked.is_some(),
+                automation.active_firing.is_some()
+            );
+            automation.blocked.is_some()
+        };
+        assert!(blocked(&handle));
+        let directory = handle.0.root.join(interrupted.id.to_string());
+        save_started(
+            &directory,
+            &interrupted,
+            crate::model::BootId::new("previous"),
+        );
+        handle.0.workers.lock().unwrap().clear();
+        assert!(!handle.observe_precheck(&host, &interrupted, 500).unwrap());
+        assert!(!blocked(&handle));
+        let registry = handle.0.registry.lock().unwrap();
+        assert_eq!(
+            registry.automation_update_blockers().unwrap(),
+            Vec::<String>::new()
+        );
+        let settled = registry.automation_firing(interrupted.id).unwrap();
+        assert_eq!(settled.state, FiringState::Interrupted);
+        assert!(settled.run.is_none());
+    }
+}
+
+/// As when its helper could not begin: the automation carries on, and nothing
+/// stays in the way of an update.
+#[test]
+fn a_first_command_that_never_started_fails_without_blocking_its_automation() {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    // An older daemon may have blocked the automation over it already.
+    for blocked in [false, true] {
+        let (_directory, host, handle, automation) = manual_precheck_fixture();
+        let (claim, launching) = handle
+            .claim_manual(
+                automation.id,
+                1,
+                Uuid::new_v4(),
+                None,
+                true,
+                &AccountRoute::Saved,
+                200,
+            )
+            .unwrap();
+        drop(launching);
+        let directory = handle.0.root.join(claim.firing.id.to_string());
+        crate::secure_file::prepare_private_directory(&directory).unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(directory.join("lease"))
+            .unwrap();
+        let firing = {
+            let mut registry = handle.0.registry.lock().unwrap();
+            if blocked {
+                registry
+                    .interrupt_automation_precheck(claim.firing.id, "uncertain".into(), 250)
+                    .unwrap();
+            }
+            registry.automation_firing(claim.firing.id).unwrap()
+        };
+        assert!(!handle.observe_precheck(&host, &firing, 300).unwrap());
+        let registry = handle.0.registry.lock().unwrap();
+        let saved = registry.automation(automation.id).unwrap();
+        assert_eq!((saved.active_firing, saved.blocked), (None, None));
+        assert_eq!(
+            registry.automation_update_blockers().unwrap(),
+            Vec::<String>::new()
+        );
+        let settled = registry.automation_firing(firing.id).unwrap();
+        assert!(settled.run.is_none());
+        if !blocked {
+            assert_eq!(settled.state, FiringState::Failed);
+            assert_eq!(
+                settled.diagnostic.as_deref(),
+                Some("The first command could not be started")
+            );
+        }
     }
 }
 

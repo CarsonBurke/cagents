@@ -877,7 +877,9 @@ pub enum Outcome {
     /// edit is written over it: only its revision changed, or it holds an
     /// earlier save of this copy whose answer was lost. Send again from it.
     Resend(Base),
-    /// The device file is still the base: the save didn't happen.
+    /// The device file is still the base: the save didn't happen, even one of
+    /// the base's own content, which would have given it a new revision. An
+    /// earlier save that went unanswered may still.
     Unsaved,
     /// Something else changed the device file.
     Conflict(Base),
@@ -892,15 +894,11 @@ pub fn reconcile(
     submitted: impl Fn(&Content) -> bool,
     observed: Base,
 ) -> Outcome {
-    if observed.content == *sent {
+    if observed == *base {
+        Outcome::Unsaved
+    } else if observed.content == *sent {
         Outcome::Saved(observed)
-    } else if observed.content == base.content {
-        if observed.revision == base.revision {
-            Outcome::Unsaved
-        } else {
-            Outcome::Resend(observed)
-        }
-    } else if submitted(&observed.content) {
+    } else if observed.content == base.content || submitted(&observed.content) {
         Outcome::Resend(observed)
     } else {
         Outcome::Conflict(observed)
@@ -1435,6 +1433,19 @@ mod tests {
         );
         assert_eq!(refused, Sent::Failed("refused".into()));
         assert_eq!(read_record(folder).unwrap(), unanswered);
+
+        // So it may while the device's file is still the version the edit
+        // was sent over, though that holds the original.
+        let refused = send(
+            &copy,
+            &unanswered,
+            &"original".into(),
+            |_| Err(SaveFailure::Failed("refused".into())),
+            |_, _| Ok(loaded("original", Some(at))),
+            |_| None,
+        );
+        assert_eq!(refused, Sent::Failed("refused".into()));
+        assert_eq!(read_record(folder).unwrap(), unanswered);
         drop(hold);
     }
 
@@ -1516,6 +1527,16 @@ mod tests {
             reconcile(&base, &"edit".into(), never, observed("base", later)),
             Outcome::Resend(observed("base", later)),
             "a change to its revision alone loses nothing"
+        );
+        let edit = |content: &Content| *content == "edit".into();
+        assert_eq!(
+            reconcile(&base, &"base".into(), edit, observed("base", at)),
+            Outcome::Unsaved,
+            "the edit it takes back can still be published over this version"
+        );
+        assert_eq!(
+            reconcile(&base, &"base".into(), edit, observed("base", later)),
+            Outcome::Saved(observed("base", later))
         );
         assert_eq!(
             reconcile(

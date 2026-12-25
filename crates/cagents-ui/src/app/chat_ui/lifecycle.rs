@@ -616,15 +616,19 @@ impl Cagents {
                     && !runtime.session.launch.has_explicit_muse_approval_mode())
     }
 
-    /// A draft with nothing to send yet. A model or effort pick alone is a
-    /// click to redo, so it does not stop the pane giving way to another.
+    /// A draft with nothing to send yet, and nothing on its way into it: no
+    /// file still loading, and nothing being dictated. A model or effort pick
+    /// alone is a click to redo, so it does not stop the pane giving way to
+    /// another.
     pub(in crate::app) fn chat_draft_is_empty(&self, card: CardId) -> bool {
         matches!(self.cards.get(&card), Some(CardRuntime::Chat(runtime))
             if runtime.session.is_unstarted()
                 && runtime.choosing()
                 && runtime.composer.is_empty()
                 && runtime.attachments.is_empty()
+                && runtime.attachment_inserts.count() == 0
                 && !runtime.attachment_inserts.owes_device()
+                && !runtime.dictation.as_ref().is_some_and(dictation::Pane::is_session)
                 && runtime.commands.is_idle())
             && !self.chat_start_pending(card)
     }
@@ -2413,6 +2417,11 @@ impl Cagents {
             _ => {}
         }
         self.chat_forget(card);
+        // A pane that stays goes on holding these where the reader can retry
+        // or discard them. A copy here would outlast that.
+        if matches!(self.cards.get(&card), Some(CardRuntime::Chat(_))) {
+            self.chat_ui.unsent_attachments.remove(&card);
+        }
         self.chat_ui.resuming_on_attach.remove(&card);
     }
     pub(in crate::app) fn chat_capacity_guidance(&self, card: CardId) -> Option<&'static str> {
