@@ -1,7 +1,9 @@
 //! Real Unix framing at the hosted adapter boundary; no daemon/provider starts.
 use super::*;
 use cagents::terminal::ipc::WireTerminalEvent;
-use cagents::terminal::{KeyAction, KeyModifiers, MouseAction, MouseButton, TerminalKey};
+use cagents::terminal::{
+    KeyAction, KeyModifiers, MouseAction, MouseButton, SearchMatch, TerminalKey,
+};
 
 struct MockHost {
     _directory: tempfile::TempDir,
@@ -245,6 +247,70 @@ fn wait_for_rejection(mock: &MockHost) {
         );
         thread::sleep(Duration::from_millis(1));
     }
+}
+
+/// Text the daemon hasn't sent when the connection drops never comes, whether
+/// or not it had accepted the copy.
+#[test]
+fn a_copy_the_connection_drops_on_is_reported_lost_once() {
+    let mut mock = MockHost::begin(false);
+    mock.attach();
+    let selection = SearchMatch {
+        start_row: 0,
+        start_column: 0,
+        end_row: 0,
+        end_column: 3,
+    };
+    for accepted in [false, true] {
+        let request = uuid::Uuid::new_v4();
+        mock.handle.copy_selection(request, selection).unwrap();
+        let asked = mock.request();
+        assert!(matches!(
+            asked.request,
+            ClientRequest::CopyTerminalSelection { .. }
+        ));
+        if accepted {
+            mock.response(asked.request_id, ServerResponse::Accepted);
+        }
+        mock.drop_connection();
+        let event = mock
+            .handle
+            .events()
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap();
+        assert!(
+            matches!(&event, TerminalEvent::ClipboardText { request: lost, result: Err(_) } if *lost == request),
+            "{event:?}"
+        );
+        mock.resume();
+        mock.attach();
+    }
+
+    // Text that came is not lost with a later connection.
+    let request = uuid::Uuid::new_v4();
+    mock.handle.copy_selection(request, selection).unwrap();
+    let asked = mock.request();
+    mock.response(asked.request_id, ServerResponse::Accepted);
+    mock.event(
+        1,
+        WireTerminalEvent::ClipboardText {
+            request,
+            text: "text".into(),
+        },
+    );
+    assert_eq!(
+        mock.handle
+            .events()
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap(),
+        TerminalEvent::ClipboardText {
+            request,
+            result: Ok("text".into()),
+        }
+    );
+    mock.drop_connection();
+    mock.resume();
+    mock.attach();
 }
 
 #[test]

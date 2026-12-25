@@ -293,6 +293,9 @@ struct HostedPublishedState {
     /// Why the daemon turned the latest connection away, if it did and said
     /// to try again. It is the reason to give once trying ends.
     refusal: Mutex<Option<String>>,
+    /// Copies asked of the daemon whose text has not come. It accepts a copy
+    /// before it sends the text, and doesn't send that again.
+    copies_unanswered: Mutex<Vec<uuid::Uuid>>,
     wake: Arc<WakeCallback>,
 }
 
@@ -346,6 +349,7 @@ impl HostedPublishedState {
             attachment: Mutex::new(AttachmentState::default()),
             attachment_changed: Condvar::new(),
             refusal: Mutex::new(None),
+            copies_unanswered: Mutex::new(Vec::new()),
             wake,
         }
     }
@@ -678,6 +682,34 @@ impl HostedPublishedState {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .take()
+    }
+
+    fn copy_answered(&self, request: uuid::Uuid) {
+        self.copies_unanswered
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .retain(|unanswered| *unanswered != request);
+    }
+
+    /// Says that copies the connection ended on will not come. They are not
+    /// asked for again: by then the clipboard may hold something newer.
+    fn lose_copies(&self, events: &Sender<TerminalEvent>) {
+        let lost = std::mem::take(
+            &mut *self
+                .copies_unanswered
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()),
+        );
+        for request in lost {
+            publish_event(
+                events,
+                self,
+                TerminalEvent::ClipboardText {
+                    request,
+                    result: Err("the connection to the background service was lost".into()),
+                },
+            );
+        }
     }
 
     /// This handle can't reach the terminal again, so nothing typed that still
@@ -1991,6 +2023,7 @@ fn client_loop(
         match end {
             ConnectionEnd::Stop => break,
             ConnectionEnd::Retry => {
+                published.lose_copies(&events);
                 if typing_unanswered > 0 {
                     published.typing_settled(typing_unanswered);
                     published.lose_typing();
@@ -2938,6 +2971,11 @@ fn serve_connection(
                 | ClientCommand::Mouse(_) => PendingRequest::Input(operation),
                 ClientCommand::ClearScrollback => PendingRequest::ClearScrollback(operation),
                 ClientCommand::CopySelection { request, .. } => {
+                    published
+                        .copies_unanswered
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .push(*request);
                     PendingRequest::CopySelection(*request)
                 }
                 ClientCommand::AcknowledgeConversation(_) => PendingRequest::ConversationRead,
@@ -3209,6 +3247,7 @@ fn serve_connection(
                         let _ = completed.try_send(());
                     }
                     (PendingRequest::CopySelection(request), unexpected) => {
+                        published.copy_answered(request);
                         publish_event(
                             events,
                             published,
@@ -3388,6 +3427,7 @@ fn serve_connection(
                     published.refused(&error.message);
                 }
                 if let Some(request) = copy_request {
+                    published.copy_answered(request);
                     publish_event(
                         events,
                         published,
@@ -3585,7 +3625,14 @@ fn accept_server_event(
             ) {
                 published.observe_agent_activity(events, None)?;
             }
+            let copied = match &event {
+                TerminalEvent::ClipboardText { request, .. } => Some(*request),
+                _ => None,
+            };
             events.try_send(event)?;
+            if let Some(request) = copied {
+                published.copy_answered(request);
+            }
         }
     }
     published.event_sequence.store(sequence, Ordering::Release);
