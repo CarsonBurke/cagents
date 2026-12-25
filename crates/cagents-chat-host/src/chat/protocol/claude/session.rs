@@ -647,6 +647,13 @@ impl Claude {
             }
         }
     }
+    /// Whether Claude Code may still act on a Send now, as it may on one it
+    /// was slow to answer.
+    pub(super) fn send_now_may_act(&self) -> bool {
+        self.send_now
+            .map_or(self.send_now_request.is_some(), chat::SendNow::in_flight)
+    }
+
     /// When a Send now Claude Code hasn't answered can be asked for again.
     pub(super) fn send_now_deadline(&self) -> Option<Instant> {
         self.send_now_ask_again
