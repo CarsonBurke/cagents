@@ -309,7 +309,7 @@ By default, `install.sh` verifies the staged CLI against the running daemon
 before switching the `current` symlink. Compatible upgrades keep the daemon PID,
 session proof, and PTYs. An incompatible default upgrade stages the new matched
 set and keeps the running daemon and its matching UI alive. Finish the update
-from the application's update notice or with `cagents update`. The
+with the button in the app or with `cagents update`. The
 coordinator retains the running daemon's own CLI, including across successive
 staged installs, so a protocol change does not require manually composing shell
 commands. Unknown ownership refuses the switch. If publishing launchers fails, the installer
@@ -502,10 +502,11 @@ encoding, not meaning, and not JSON carried as text inside a message.
 
 A full upgrade replaces the daemon without ending its terminals: each one is
 carried across, processes, screen and scrollback intact. Native chats, and
-terminals a chat owns, are resumed in new processes. The in-app **Update** action coordinates saving and closing windows
-automatically, and `cagents update` does the same from the command line
-(see [Updating](installation.md#updating)). The verified installer's
-`--restart-daemon` replaces the daemon at once, without that review.
+terminals a chat owns, are resumed in new processes. `cagents daemon upgrade` works this
+way, and saves and closes the windows first. The verified installer's `--restart-daemon`
+does it at once, without a review. The app's button and `cagents update` don't: they
+start the new version beside the daemon that runs, which then lets it take over
+(see [Updating](installation.md#updating)).
 
 Given that option, the installer first checks, before switching any executable,
 that the old installed CLI advertises `daemon prepare-upgrade`, calls it with
