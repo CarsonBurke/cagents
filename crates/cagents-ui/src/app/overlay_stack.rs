@@ -23,7 +23,20 @@ pub(super) struct Dialogs {
     pub(super) dirty_repository_close: Option<DirtyRepositoryClose>,
     pub(super) chat_close_confirm: Option<chat_close::ChatCloseConfirm>,
     pub(super) transient_work_close: Option<window::Id>,
+    /// What that question waits for, when the close was asked for here.
+    pub(super) awaited_close: Option<AwaitedClose>,
     pub(super) automation_close_generation: u64,
+}
+
+/// What a window close that was asked for waits for. The window closes by
+/// itself, and says so, only while nothing but chats held it.
+pub(super) struct AwaitedClose {
+    pub(super) asked: Instant,
+    /// The chats that held it, whether or not they still do.
+    pub(super) chats: HashSet<CardId>,
+    /// Something else held it, such as a comment being posted, whose end the
+    /// person reads before the window goes.
+    pub(super) other: bool,
 }
 
 #[cfg(test)]
@@ -784,7 +797,12 @@ impl Cagents {
                     .unwrap_or("The pending work is complete."),
             ),
         ];
-        if controls.len() == 1 && self.chat_ui.holds_window_close() {
+        if self
+            .dialogs
+            .awaited_close
+            .as_ref()
+            .is_some_and(|awaited| !awaited.other && !awaited.chats.is_empty())
+        {
             body.push(notice_detail("The window closes by itself after that."));
         }
         Some(dialog_ui::overlay(

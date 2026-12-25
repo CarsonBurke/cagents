@@ -1626,27 +1626,37 @@ impl State {
     /// that only reconnects to what its card already names is safe to leave:
     /// the next window reconnects to it the same way.
     pub(super) fn holds_window_close(&self) -> bool {
-        !self.abandoned.is_empty()
-            || !self.retiring.is_empty()
-            || !self.rebinding.is_empty()
-            || self.phases.values().any(|phase| match phase {
-                Phase::Starting(attempt) => {
-                    !matches!(
-                        attempt.intent,
-                        chat::Intent::Restore
-                            | chat::Intent::RestoreExisting
-                            | chat::Intent::OpenHistory
-                    ) || attempt.recovery.is_some()
-                        || attempt.shared_attachment.is_some()
-                        || attempt.upgrade_committed
-                        || attempt.upgrade_unsaved
-                        || attempt.resume_committed
-                }
-                Phase::SavingDraft { .. }
-                | Phase::SavingHistoryResume(_)
-                | Phase::Returning { .. }
-                | Phase::Closing { .. } => true,
-            })
+        self.close_holds().next().is_some()
+    }
+
+    /// The chats that hold the window; see [`Self::holds_window_close`].
+    pub(super) fn close_holds(&self) -> impl Iterator<Item = CardId> + '_ {
+        self.abandoned
+            .keys()
+            .chain(&self.retiring)
+            .chain(&self.rebinding)
+            .map(|target| target.card)
+            .chain(self.phases.iter().filter_map(|(card, phase)| {
+                let holds = match phase {
+                    Phase::Starting(attempt) => {
+                        !matches!(
+                            attempt.intent,
+                            chat::Intent::Restore
+                                | chat::Intent::RestoreExisting
+                                | chat::Intent::OpenHistory
+                        ) || attempt.recovery.is_some()
+                            || attempt.shared_attachment.is_some()
+                            || attempt.upgrade_committed
+                            || attempt.upgrade_unsaved
+                            || attempt.resume_committed
+                    }
+                    Phase::SavingDraft { .. }
+                    | Phase::SavingHistoryResume(_)
+                    | Phase::Returning { .. }
+                    | Phase::Closing { .. } => true,
+                };
+                holds.then_some(*card)
+            }))
     }
 
     /// Whether a closed chat's conversation is still being stopped. Its pane

@@ -813,6 +813,11 @@ impl Cagents {
             self.dialogs.automation_close_generation =
                 self.dialogs.automation_close_generation.wrapping_add(1);
             self.dialogs.transient_work_close = Some(window);
+            self.dialogs.awaited_close = Some(overlay_stack::AwaitedClose {
+                asked: Instant::now(),
+                chats: HashSet::new(),
+                other: false,
+            });
             return dialog_ui::Question::CloseWithUnsavedWork.focus(
                 widget::Id::new(TRANSIENT_CLOSE_CANCEL),
                 widget::Id::new(TRANSIENT_CLOSE_DISCARD),
@@ -823,13 +828,41 @@ impl Cagents {
         self.begin_dirty_close(DirtyCloseIntent::Application(window), dirty)
     }
 
-    /// Closes the window once what its open question waited for is over. The
-    /// person asked for the close and hasn't taken it back.
+    /// Closes the window once the chats its open question waited for have
+    /// settled: the person asked for the close and hasn't taken it back. If
+    /// one of them failed, or anything else did meanwhile, the question goes
+    /// and the window stays, with the failure in sight.
     pub(super) fn finish_awaited_window_close(&mut self) -> Option<Task<Message>> {
         let window = self.dialogs.transient_work_close?;
-        (self.core.main_window_id() == Some(window)
-            && self.window_close_transient_blocker().is_none())
-        .then(|| self.request_window_close(window))
+        let mut awaited = self.dialogs.awaited_close.take()?;
+        awaited.chats.extend(self.chat_ui.close_holds());
+        awaited.other |= self.unsaved_close_blocker().is_some()
+            || self.pane_close_blocker(&awaited.chats).is_some();
+        if awaited.other
+            || awaited.chats.is_empty()
+            || self.window_close_transient_blocker().is_some()
+            || self.core.main_window_id() != Some(window)
+        {
+            self.dialogs.awaited_close = Some(awaited);
+            return None;
+        }
+        self.dialogs.transient_work_close = None;
+        let failed = awaited
+            .chats
+            .iter()
+            .any(|card| self.chat_settled_badly(*card))
+            || self
+                .status
+                .as_ref()
+                .is_some_and(|notice| notice.severity == NoticeSeverity::Error)
+            || self.notices.recent().any(|entry| {
+                entry.notice.severity == NoticeSeverity::Error && entry.raised_at >= awaited.asked
+            });
+        Some(if failed {
+            self.focus_after_dialog()
+        } else {
+            self.request_window_close(window)
+        })
     }
 
     pub(super) fn dirty_window_editors(&self) -> impl Iterator<Item = CardId> + '_ {
@@ -1191,6 +1224,17 @@ impl Cagents {
     }
 
     pub(super) fn window_close_transient_blocker(&self) -> Option<&'static str> {
+        self.unsaved_close_blocker()
+            .or_else(|| {
+                self.chat_ui
+                    .holds_window_close()
+                    .then_some("Wait for the chat to finish starting or changing views.")
+            })
+            .or_else(|| self.pane_close_blocker(&HashSet::new()))
+    }
+
+    /// What outside the panes a close would lose or cut short.
+    fn unsaved_close_blocker(&self) -> Option<&'static str> {
         if self.operation_recovery_pending() {
             return Some(
                 "A file change didn't finish. Wait for it, or choose Retry file recovery.",
@@ -1211,12 +1255,19 @@ impl Cagents {
         if self.device_ui.busy() {
             return Some("Wait for the device operation to finish.");
         }
-        if self.chat_ui.holds_window_close() {
-            return Some("Wait for the chat to finish starting or changing views.");
-        }
+        None
+    }
+
+    /// What in a pane a close would lose or cut short, but for a message on
+    /// its way from one of the `awaited` chats, which settles by itself.
+    fn pane_close_blocker(&self, awaited: &HashSet<CardId>) -> Option<&'static str> {
         self.cards
-            .values()
-            .find_map(CardRuntime::restart_blocker)
+            .iter()
+            .filter(|(card, runtime)| {
+                !(awaited.contains(*card)
+                    && matches!(runtime, CardRuntime::Chat(chat) if chat.message_on_its_way()))
+            })
+            .find_map(|(_, runtime)| runtime.restart_blocker())
             .or_else(|| self.parked_chat_restart_blocker())
     }
 

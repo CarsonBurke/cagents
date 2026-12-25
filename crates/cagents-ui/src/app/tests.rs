@@ -1685,6 +1685,40 @@ fn pending_pull_request_checkout_fences_actual_window_close_and_update_dispatch(
     assert!(app.window_update_blocker().is_none());
 }
 
+/// Its question promises no such close, and the refusal is for the person to
+/// read.
+#[test]
+fn a_window_held_by_a_pull_request_stays_when_that_is_refused() {
+    let mut app = context_inspector_test_app(false);
+    let storage = tempfile::tempdir().unwrap();
+    window_close::attach_writer(&mut app, storage.path());
+    let (card, task) = app.add_pull_requests_card("/fixture".into());
+    drop(task);
+    let Some(CardRuntime::PullRequests(pane)) = app.cards.get_mut(&card) else {
+        panic!("review card")
+    };
+    let ticket = pane.review.fixture_existing_checkout_pending();
+    let generation = pane.review.selection_generation();
+    let window = window::Id::unique();
+    app.core.set_main_window_id(Some(window));
+    drop(app.update(Message::WindowCloseRequested(window)));
+    assert_eq!(app.dialogs.transient_work_close, Some(window));
+
+    drop(app.update(Message::PullRequestReview {
+        card,
+        action: pull_request_review::Action::ExistingCheckout(
+            pull_request_review::checkout_ui::Action::Finished {
+                generation,
+                ticket,
+                result: Err("Reconciliation refused; checkout preserved.".into()),
+            },
+        ),
+    }));
+    assert!(app.window_close_transient_blocker().is_none());
+    assert!(app.window_exit.window_close_save.is_none());
+    assert!(app.window_exit.exit.is_none());
+}
+
 #[test]
 fn automation_draft_reopen_keeps_editor_responsive_without_foreground_refresh() {
     let mut app = context_inspector_test_app(false);

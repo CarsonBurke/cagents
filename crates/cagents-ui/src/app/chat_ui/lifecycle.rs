@@ -3183,6 +3183,15 @@ impl Cagents {
     pub(in crate::app) fn chat_has_parked_runtime(&self, card: CardId) -> bool {
         self.chat_ui.parked.contains_key(&card)
     }
+    /// Whether the chat in `card`, which has finished starting or changing
+    /// views, ended up without its conversation or with an error to read.
+    pub(in crate::app) fn chat_settled_badly(&self, card: CardId) -> bool {
+        match self.cards.get(&card) {
+            Some(CardRuntime::Failed(_)) => true,
+            Some(CardRuntime::Chat(runtime)) => !runtime.connected() || runtime.error.is_some(),
+            _ => false,
+        }
+    }
     pub(in crate::app) fn parked_chat_restart_blocker(&self) -> Option<&'static str> {
         self.chat_ui
             .parked

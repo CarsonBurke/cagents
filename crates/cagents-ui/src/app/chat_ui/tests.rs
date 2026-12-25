@@ -24945,6 +24945,36 @@ fn the_window_closes_by_itself_once_a_start_is_settled() {
     }
 }
 
+/// Closing over a first message that wasn't taken would hide that it wasn't.
+#[test]
+fn the_window_stays_when_the_start_it_waited_for_fails() {
+    let (mut app, card, target) = starting_app();
+    let (window, _directory) = closable_window(&mut app);
+    drop(app.update(Message::WindowCloseRequested(window)));
+    assert_eq!(app.dialogs.transient_work_close, Some(window));
+    let question = texts(
+        cosmic::Application::dialog(&app).unwrap(),
+        iced::Size::new(1200.0, 900.0),
+    );
+    assert!(
+        question
+            .iter()
+            .any(|text| text.contains("closes by itself")),
+        "{question:?}"
+    );
+
+    fail_start(
+        &mut app,
+        target,
+        "fixture: executable unavailable",
+        chat::Recovery::Retry,
+    );
+    assert!(app.window_close_transient_blocker().is_none());
+    assert!(app.dialogs.transient_work_close.is_none());
+    assert!(app.window_exit.window_close_save.is_none());
+    assert!(app.cards.contains_key(&card));
+}
+
 /// The failed card's own Close button did nothing.
 #[test]
 fn a_chat_whose_start_failed_closes() {
