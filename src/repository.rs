@@ -113,7 +113,7 @@ pub use request::{
     Discarded, GitHubRead, RepositoryReply, RepositoryRequest, SavedDiscard, Stash,
     UNREADABLE_REQUEST, predates_request,
 };
-pub use review::{PullRequestGit, ReviewAnswer, ReviewFailure, ReviewOperation};
+pub use review::{PictureBytes, PullRequestGit, ReviewAnswer, ReviewFailure, ReviewOperation};
 mod pr_checkout;
 mod pr_creation;
 #[cfg(any(test, feature = "test-support"))]

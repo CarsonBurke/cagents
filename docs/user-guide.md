@@ -634,7 +634,9 @@ again** for the same requests.
 Large reviews mount only visible file rows and their folder ancestors. Viewed
 marks load in pages as you scroll or navigate; unfetched marks stay visibly
 unknown and cannot be toggled. **Load more viewed states** also fetches a page
-on demand. A failed page can be retried without losing the open diff.
+on demand. A failed page can be retried without losing the open diff. A file
+GitHub doesn't list can't be marked viewed; the list says how many there are,
+and **Next unviewed file** passes them over.
 
 Previously opened reviews retain their file list, viewed marks, and selected
 file locally. If GitHub is unavailable, enter `#123` in the browser and choose
@@ -2670,7 +2672,8 @@ Choosing a managed or linked Claude/Codex account uses that home's stored login.
 Cagents removes inherited credential overrides from its account probes, sign-in
 commands, new chats and terminals, and preserves those removals on resume and
 daemon upgrade. The provider's own login (shown as, for example, **Codex's own
-login**) keeps the environment behavior of the provider CLI. Only variable names are saved; cagents does not inspect credential values.
+login**) keeps the environment behavior of the provider CLI. Only variable names
+are saved. cagents never keeps or shows a credential's value.
 Older saved recipes that name a managed home inside this installation's account
 directory receive the same protection when a child is restarted. Older recipes
 for linked directories need an explicit account selection to record the policy;
@@ -2686,6 +2689,13 @@ credentials ahead of a stored `/login` according to Claude's
 [authentication precedence](https://code.claude.com/docs/en/iam#authentication-precedence)
 and [environment reference](https://code.claude.com/docs/en/env-vars).
 The refresh-token pair also bypasses browser account selection during sign-in.
+
+Claude reads the same variables, and `apiKeyHelper`, from an account's
+`settings.json`. A Claude account you add starts with a copy of your settings
+without them, and without a gateway address, its headers or a required sign-in method
+other than a plan's, so its work goes to the sign-in you choose. A Codex account you
+add leaves out another model provider, address or required key sign-in in your
+`config.toml` the same way.
 
 For Codex, the removed variables are `OPENAI_API_KEY`, `CODEX_API_KEY`,
 `CODEX_ACCESS_TOKEN`, `OPENAI_FEDERATION_RULE_ID`, `OPENAI_IDENTITY_TOKEN_FILE`,

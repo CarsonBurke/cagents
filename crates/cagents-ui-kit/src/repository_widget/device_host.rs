@@ -27,7 +27,7 @@ use crate::{
     fs_safety::FileRevision,
     repository::{
         CommitSummary, DiffBasis, DiffContent, FileInventoryDigest, HeadState, HistoryRequest,
-        HistoryRevision, RepoPath, RepositoryReply, RepositoryRequest, SnapshotOptions,
+        HistoryRevision, Oid, RepoPath, RepositoryReply, RepositoryRequest, SnapshotOptions,
         SnapshotRead, ValidatedRefName,
         editor_file::{
             FileReadReply, FileReadRequest, FileWriteOutcome, FileWriteRequest, SaveExpectation,
@@ -454,6 +454,25 @@ pub(super) fn history(
         }),
     )
     .and_then(RepositoryReply::into_history)
+}
+
+/// [`super::has_commit`], asked of the device's Git.
+pub(super) fn has_commit(
+    session: &mut dyn DeviceSession,
+    worktree: &Path,
+    oid: &Oid,
+) -> Result<bool, String> {
+    let commit = HistoryRevision::Object { oid: oid.clone() };
+    ask(
+        session,
+        RepositoryRequest::WorkRange {
+            worktree: worktree.to_owned(),
+            base: commit.clone(),
+            head: commit,
+        },
+    )
+    .and_then(RepositoryReply::into_work_range)
+    .map(|range| range.is_some())
 }
 
 /// [`super::resolved_branch_basis`], asked of the device's Git.
