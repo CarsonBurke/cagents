@@ -466,6 +466,8 @@ impl Editor {
                 let id = dialog.id;
                 return cosmic::task::future(async move {
                     let result = tokio::task::spawn_blocking(move || {
+                        // The checkout may run a hook or a filter such as Git LFS.
+                        cagents::account::probe::ask_shell();
                         cagents_ui_kit::pull_request_review::checkout::create(
                             journal.0.as_ref(),
                             &request,

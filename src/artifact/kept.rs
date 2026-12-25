@@ -2,12 +2,15 @@
 //! the store that wrote them, and the application, which opens a page and
 //! draws its snapshot from the same files.
 //!
-//! A copy is read only through its private, owned store directory, beneath
-//! which nothing may be linked, and only as the singly linked private file
-//! the store wrote. Its bytes must be the ones its record names, by length
-//! and SHA-256, so a copy changed or swapped since it was kept is refused.
+//! A copy's bytes must be the ones its record names, by length and SHA-256,
+//! so a copy changed or swapped since it was kept is refused. [`page`] reads
+//! it only through its private, owned store directory, beneath which nothing
+//! may be linked, and only as the singly linked private file the store wrote.
+//! [`shown_page`], which a person opens a card with, asks only that the
+//! directory and files are this account's, so pages restored from a backup or
+//! reached through a data directory that moved still open.
 
-use super::{Kind, MAX_PAGE_BYTES, Record, page_name};
+use super::{Kind, MAX_PAGE_BYTES, Record, Shown, page_name};
 use crate::digest::sha256_hex;
 use crate::fs_safety::{self, Root};
 use std::{os::unix::fs::MetadataExt, path::Path};
@@ -23,14 +26,22 @@ pub struct Kept {
 /// The page kept for `id` in the store at `directory`, with its record, when
 /// its bytes are the ones the record names.
 pub fn page(directory: &Path, id: Uuid) -> Result<Kept, String> {
-    let store = open_existing(directory)?;
-    let record = read_record(&store, id)?;
+    read_page(&open_existing(directory)?, id, validate_private)
+}
+
+/// Reads and checks the page kept for `id`, from files `admit` accepts.
+fn read_page(
+    store: &Root,
+    id: Uuid,
+    admit: fn(&std::fs::File) -> Result<(), String>,
+) -> Result<Kept, String> {
+    let record = read_record(store, id, admit)?;
     if record.id != id || record.kind != Kind::Html {
         return Err("The page's record doesn't describe it.".into());
     }
     let mut file =
-        fs_safety::open_beneath(&store, Path::new(&page_name(id))).map_err(storage_error)?;
-    validate_private(&file)?;
+        fs_safety::open_beneath(store, Path::new(&page_name(id))).map_err(storage_error)?;
+    admit(&file)?;
     let bytes = fs_safety::read_bounded(&mut file, MAX_PAGE_BYTES).map_err(storage_error)?;
     if bytes.len() as u64 != record.bytes || sha256_hex(&bytes) != record.sha256 {
         return Err("The page's saved copy changed after it was shown.".into());
@@ -38,14 +49,47 @@ pub fn page(directory: &Path, id: Uuid) -> Result<Kept, String> {
     Ok(Kept { record, bytes })
 }
 
+/// Why a card's page can't be shown from its copy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NotKept {
+    /// No copy is kept under the card's ID any more.
+    Gone,
+    /// The copy kept under the card's ID is of another page.
+    Another,
+    /// The copy or its record can't be read, or changed since it was kept.
+    Unreadable(String),
+}
+
+/// The page a card shows, as [`page`] reads it, when the copy kept under its
+/// ID has the card's title and size. A card is read from what a command
+/// printed, which can name any page's ID.
+pub fn shown_page(directory: &Path, shown: &Shown) -> Result<Kept, NotKept> {
+    if !directory.join(page_name(shown.id)).is_file() {
+        return Err(NotKept::Gone);
+    }
+    let kept = open_owned(directory)
+        .and_then(|store| read_page(&store, shown.id, validate_owned))
+        .map_err(NotKept::Unreadable)?;
+    if kept.record.describes(shown) {
+        Ok(kept)
+    } else {
+        Err(NotKept::Another)
+    }
+}
+
 pub(super) fn record_name(id: Uuid) -> String {
     format!("{}.json", id.as_hyphenated())
 }
 
-pub(super) fn read_record(store: &Root, id: Uuid) -> Result<Record, String> {
+/// The record kept for `id`, from a file `admit` accepts.
+pub(super) fn read_record(
+    store: &Root,
+    id: Uuid,
+    admit: fn(&std::fs::File) -> Result<(), String>,
+) -> Result<Record, String> {
     let mut file =
         fs_safety::open_beneath(store, Path::new(&record_name(id))).map_err(storage_error)?;
-    validate_private(&file)?;
+    admit(&file)?;
     let bytes = fs_safety::read_bounded(&mut file, 64 * 1024).map_err(storage_error)?;
     serde_json::from_slice(&bytes).map_err(|_| "The page's record is damaged.".into())
 }
@@ -59,6 +103,36 @@ pub(super) fn open_existing(directory: &Path) -> Result<Root, String> {
         return Err("Artifact storage must be private to this account.".into());
     }
     Ok(root)
+}
+
+/// The store for opening a page: any directory of this account's, even one
+/// reached through a link or readable by others. One that others can write to
+/// is refused: they could replace a page after it was checked.
+fn open_owned(directory: &Path) -> Result<Root, String> {
+    let directory = std::fs::canonicalize(directory).map_err(storage_error)?;
+    let root = Root::open_local(&directory).map_err(storage_error)?;
+    let metadata = root.metadata().map_err(storage_error)?;
+    if metadata.uid() != effective_uid() || writable_by_others(&metadata) {
+        return Err(
+            "Artifact storage must belong to this account, and others can't write to it.".into(),
+        );
+    }
+    Ok(root)
+}
+
+fn validate_owned(file: &std::fs::File) -> Result<(), String> {
+    let metadata = file.metadata().map_err(storage_error)?;
+    if !metadata.is_file() || metadata.uid() != effective_uid() || writable_by_others(&metadata) {
+        return Err(
+            "Artifact storage requires regular files of this account that others can't write to."
+                .into(),
+        );
+    }
+    Ok(())
+}
+
+fn writable_by_others(metadata: &std::fs::Metadata) -> bool {
+    metadata.mode() & 0o002 != 0
 }
 
 pub(super) fn validate_private(file: &std::fs::File) -> Result<(), String> {

@@ -258,7 +258,9 @@ and the rates learned for each account. Use `--json` for the full report.
 
 A model chosen for a draft stays chosen when the draft moves to an account that
 doesn't list it, and the composer says so; a model only remembered from an
-earlier chat gives way to that account's default. When the chat's
+earlier chat gives way to that account's default. If the started chat turns out
+not to offer the model you chose, or doesn't switch to it, your message isn't
+sent on another one: it goes back to the composer with the reason. When the chat's
 account is out and every account with usage left lacks the model, the message
 isn't sent, and the composer says to choose another model.
 
@@ -441,7 +443,7 @@ silently creating an account with different tool configuration.
 New Codex homes share `config.toml` by default. This includes model and MCP
 configuration, but also `forced_login_method` and `cli_auth_credentials_store`.
 Editing a shared file affects every account linked to it. In **Add account**, select
-**Give new Codex accounts their own config copy** before starting either Codex
+**Keep a separate Codex configuration** before starting either Codex
 sign-in flow to create an independent copy instead. This does not alter existing
 accounts. A copied file initially retains the same login settings; it can then be
 edited independently.

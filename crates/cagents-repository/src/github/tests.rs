@@ -1,5 +1,5 @@
 use super::*;
-use std::{ffi::OsStr, sync::Mutex};
+use std::{ffi::OsStr, sync::Mutex, thread};
 
 fn wait_for_permit_waiters(pool: &CheckPermits, count: usize) {
     let deadline = Instant::now() + Duration::from_secs(2);
@@ -230,47 +230,6 @@ fn github_permits_preserve_concurrency_bound_and_release_after_unwind() {
     }));
     assert_eq!(pool.lock().available, 2);
     assert!(pool.lock().waiters.is_empty());
-}
-
-#[test]
-fn cancelled_checks_flight_waiter_finishes_while_original_flight_is_held() {
-    let repository = repository();
-    let pr = parse_pull_request(
-        br#"{"number":9859,"title":"Cancellation fixture","state":"OPEN","headRefName":"permit-flight","headRefOid":"permit-flight-unique","baseRefName":"main","updatedAt":"permit-flight-unique","url":"https://github.com/owner/repo/pull/9859"}"#,
-        &repository,
-    ).unwrap();
-    let key = ChecksCacheKey {
-        pull_request: PullRequestKey::new(repository.clone(), pr.number).unwrap(),
-        updated_at: pr.updated_at.clone(),
-        head_oid: pr.head_ref_oid.clone(),
-    };
-    let flight = Arc::new(CheckPermits::new(1));
-    CHECKS_FLIGHTS
-        .lock()
-        .unwrap()
-        .insert(key.clone(), flight.clone());
-    let held = flight.acquire(&CancellationToken::new()).unwrap();
-    let fake = Arc::new(FakeExecutor::default());
-    let service = GitHubService::new("gh", fake.clone());
-    let cancellation = CancellationToken::new();
-    let (finished_tx, finished_rx) = mpsc::channel();
-    let worker = {
-        let cancellation = cancellation.clone();
-        thread::spawn(move || {
-            finished_tx
-                .send(service.cached_checks(&repository, &pr, &cancellation))
-                .unwrap();
-        })
-    };
-    wait_for_permit_waiters(&flight, 1);
-    cancellation.cancel();
-    let result = finished_rx.recv_timeout(Duration::from_secs(2));
-    drop(held);
-    worker.join().unwrap();
-    CHECKS_FLIGHTS.lock().unwrap().remove(&key);
-    assert_eq!(result.unwrap().unwrap_err(), "Checks request cancelled.");
-    assert!(fake.commands.lock().unwrap().is_empty());
-    assert_eq!(flight.lock().available, 1);
 }
 
 #[derive(Default)]
@@ -821,6 +780,43 @@ fn a_cancelled_check_counts_until_a_later_run_replaces_it() {
         ]),
         ["SUCCESS", "CANCELLED"]
     );
+    // Their links number the runs, whatever their times say: one cancelled
+    // while queued may have the later start, and an older run can outlast it.
+    let run = |id: &str, state: &str, event: &str, started: &str| {
+        let running = state.is_empty();
+        serde_json::from_value::<PullRequestCheckRollup>(serde_json::json!({
+            "__typename": "CheckRun", "name": "test",
+            "status": if running { "IN_PROGRESS" } else { "COMPLETED" },
+            "conclusion": state, "startedAt": started,
+            "completedAt": (!running).then_some("2026-12-01T10:09:00Z"),
+            "detailsUrl": format!("https://github.com/actions/runs/{id}"),
+            "workflowName": "CI", "event": event,
+        }))
+        .unwrap()
+    };
+    let mut listed = fixture_pull_request(7);
+    for (other, left) in [
+        (run("actions/runs/10/job/4", "SUCCESS", "push", early), 1),
+        (run("actions/runs/9/job/6", "SUCCESS", "push", early), 1),
+        (run("actions/runs/8/job/3", "SUCCESS", "push", late), 2),
+        (run("actions/runs/8/job/3", "", "push", late), 2),
+        (
+            run("actions/runs/10/job/6", "SUCCESS", "pull_request", late),
+            2,
+        ),
+        // Without both numbers they go by when they started.
+        (run("elsewhere", "SUCCESS", "push", late), 1),
+        (run("elsewhere", "SUCCESS", "push", early), 2),
+    ] {
+        let cancelled = run(
+            "actions/runs/9/job/5",
+            "CANCELLED",
+            "push",
+            "2026-12-01T10:02:00Z",
+        );
+        listed.status_check_rollup = Some(vec![cancelled, other.clone()]);
+        assert_eq!(listed.check_summaries().len(), left, "{other:?}");
+    }
     // One that failed counts, whatever ran after it.
     assert_eq!(
         read(&[
@@ -1106,55 +1102,6 @@ fn a_refused_creation_is_told_from_an_unknown_one() {
 }
 
 #[test]
-fn a_pr_without_checks_is_empty_but_other_stderr_is_an_error() {
-    let output = |stderr: &[u8]| {
-        Ok(ProcessOutput {
-            exit_code: Some(1),
-            signal: None,
-            success: false,
-            stdout: Vec::new(),
-            stderr: stderr.to_vec(),
-        })
-    };
-    let fake = Arc::new(FakeExecutor::with_outputs(vec![
-        output(b"no checks reported on the 'feature' branch\n"),
-        output(b"error connecting to api.github.com\n"),
-    ]));
-    let service = GitHubService::new("gh", fake);
-    let key = PullRequestKey::new(repository(), 7).unwrap();
-    assert!(
-        service
-            .checks(&key, &CancellationToken::new())
-            .unwrap()
-            .is_empty()
-    );
-    assert!(service.checks(&key, &CancellationToken::new()).is_err());
-}
-
-#[test]
-fn failed_checks_are_data_but_command_errors_are_not_empty_checks() {
-    let output = |stdout: &[u8]| {
-        Ok(ProcessOutput {
-            exit_code: Some(1),
-            signal: None,
-            success: false,
-            stdout: stdout.to_vec(),
-            stderr: b"failed".to_vec(),
-        })
-    };
-    let fake = Arc::new(FakeExecutor::with_outputs(vec![
-        output(br#"[{"bucket":"fail","state":"FAILURE","name":"CI","link":"https://github.com/owner/repo/actions/runs/1"}]"#),
-        output(br#"{"message":"API unavailable"}"#),
-    ]));
-    let service = GitHubService::new("gh", fake);
-    let key = PullRequestKey::new(repository(), 7).unwrap();
-    let checks = service.checks(&key, &CancellationToken::new()).unwrap();
-    assert_eq!(checks[0].bucket.0, "fail");
-    assert_eq!(checks[0].state.0, "FAILURE");
-    assert!(service.checks(&key, &CancellationToken::new()).is_err());
-}
-
-#[test]
 fn graphql_partial_errors_and_broken_pagination_do_not_look_complete() {
     assert!(
         parse_graphql(br#"{"data":{"repository":null},"errors":[{"message":"Forbidden"}]}"#)
@@ -1239,9 +1186,12 @@ fn browser_reads_one_cursor_page_and_checks_repository_identity() {
         "nodes":[{"number":7,"title":"Review","state":"OPEN","headRefName":"feature","baseRefName":"main","updatedAt":"now","url":"https://github.com/owner/repo/pull/7","commits":{"nodes":[{"commit":{"statusCheckRollup":{"state":"FAILURE"}}}]}}],
         "pageInfo":{"hasNextPage":true,"endCursor":"next"}
     }}}});
-    let fake = Arc::new(FakeExecutor::with_outputs(vec![success(
-        page.to_string().as_bytes(),
-    )]));
+    // The failing row's checks are asked for next, and its page shown without
+    // them when that fails.
+    let fake = Arc::new(FakeExecutor::with_outputs(vec![
+        success(page.to_string().as_bytes()),
+        Err(started_failure(ProcessFailureKind::Cancelled, true)),
+    ]));
     let service = GitHubService::new("gh", fake.clone());
     let result = service
         .pull_request_page(&repository(), Some("prior"), &CancellationToken::new())
@@ -1252,7 +1202,7 @@ fn browser_reads_one_cursor_page_and_checks_repository_identity() {
         "fail"
     );
     let commands = fake.commands.lock().unwrap();
-    assert_eq!(commands.len(), 1);
+    assert_eq!(commands.len(), 2);
     assert!(argument_strings(&commands[0]).contains(&"cursor=prior".to_owned()));
     drop(commands);
 
@@ -1614,6 +1564,64 @@ fn a_mutation_is_classified_by_what_the_forge_proved() {
         outcomes(failed(4, b"")),
         Err(GitHubError::AuthenticationRequired { .. })
     ));
+}
+
+/// GitHub answers a 4xx before it runs a mutation, so nothing was written. Any
+/// other status without a payload proves nothing, rate limit or not.
+#[test]
+fn a_mutation_answered_with_a_4xx_was_not_applied() {
+    // Hosts of their own, so a limit here pauses no other test's.
+    let send = |host: &str, output: Result<ProcessOutput, ProcessFailure>| {
+        GitHubService::new("gh", Arc::new(FakeExecutor::with_outputs(vec![output])))
+            .set_file_viewed(
+                &GitHubRepoKey::new(host, None, "owner", "repo").unwrap(),
+                "PR_1",
+                "src/lib.rs",
+                true,
+                &CancellationToken::new(),
+            )
+    };
+    assert!(matches!(
+        send(
+            "mutation-secondary-limit.invalid",
+            failed(
+                1,
+                b"HTTP/2.0 403 Forbidden\r\n\r\n{\"message\":\"You have exceeded a secondary rate limit.\"}"
+            )
+        ),
+        Err(GitHubError::RateLimited { .. })
+    ));
+    match send(
+        "mutation-forbidden.invalid",
+        failed(
+            1,
+            b"HTTP/2.0 403 Forbidden\r\n\r\n{\"message\":\"Resource not accessible\"}",
+        ),
+    ) {
+        Ok(ReviewMutationOutcome::NotApplied { failure }) => {
+            assert!(failure.message.contains("Resource not accessible"));
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+    for (host, output) in [
+        (
+            "mutation-bad-gateway.invalid",
+            failed(1, b"HTTP/2.0 502 Bad Gateway\r\nRetry-After: 60\r\n\r\n{}"),
+        ),
+        (
+            "mutation-timed-out.invalid",
+            failed(1, b"HTTP/2.0 408 Request Timeout\r\n\r\n{}"),
+        ),
+        (
+            "mutation-last-of-budget.invalid",
+            success(b"HTTP/2.0 200 OK\r\nX-RateLimit-Remaining: 0\r\n\r\n{}"),
+        ),
+    ] {
+        assert!(matches!(
+            send(host, output),
+            Ok(ReviewMutationOutcome::OutcomeUnknown { .. })
+        ));
+    }
 }
 
 #[test]

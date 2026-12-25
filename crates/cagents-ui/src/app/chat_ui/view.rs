@@ -21,7 +21,6 @@ use model_picker::*;
 pub(super) use model_picker::{
     MODEL_LIST, advertised_default, default_display_parts, effort_label, model_choice_label,
 };
-pub(super) use request_plan::pinned_plan;
 use request_plan::*;
 pub(super) use request_view::{RequestCard, RequestSurface, highlighted_answer};
 pub(super) use schedule::{ScheduleStop, stop_prompt};
@@ -1099,6 +1098,7 @@ struct MainTranscriptKey {
     history_pivot: Option<scroll::Pivot>,
     history_unloaded: (u32, u32),
     history_landing: Option<String>,
+    history_answer: Option<String>,
     history_earlier_failure: Option<crate::chat::HistoryExtent>,
     history_window_layout: Option<HistoryLayout>,
     history_awaiting_navigation: bool,
@@ -1141,25 +1141,29 @@ impl MainTranscriptShell {
         .center_x(Length::Fill);
         crate::ui_memory::gate(crate::context_tree::keep(
             (self.target, None::<String>),
-            selection::transcript_virtualized(
-                scroll::transcript_observed_with_aliases(
-                    transcript,
+            selection::with_menu(
+                selection::transcript_virtualized(
+                    scroll::transcript_observed_with_aliases(
+                        transcript,
+                        self.target,
+                        None,
+                        Vec::new(),
+                        self.follow_end,
+                        self.aliases.clone(),
+                        self.observed_scroll.clone(),
+                        self.scroll_memory.clone(),
+                        self.restoration_pending,
+                        self.preparing.clone(),
+                        self.find_intent.clone(),
+                        self.history.clone(),
+                    ),
                     self.target,
                     None,
-                    Vec::new(),
-                    self.follow_end,
-                    self.aliases.clone(),
-                    self.observed_scroll.clone(),
-                    self.scroll_memory.clone(),
-                    self.restoration_pending,
-                    self.preparing.clone(),
-                    self.find_intent.clone(),
-                    self.history.clone(),
+                    self.catalog.clone(),
+                    self.request_context,
+                    self.bookmark.clone(),
                 ),
                 self.target,
-                None,
-                self.catalog.clone(),
-                self.request_context,
                 self.bookmark.clone(),
             ),
         ))
@@ -2501,28 +2505,6 @@ fn submit_chord(
     }
 }
 
-/// The editing binding for a word-wise delete chord, or `None` for any other
-/// press.
-///
-/// The default bindings map Ctrl+Backspace (Option+Backspace on macOS) to
-/// deleting one character, so the chord every other text field on the
-/// desktop uses to remove a word silently did the same thing as Backspace
-/// alone. Selecting the word first and then deleting the selection is how the
-/// editor already removes a range, so this needs no new editing primitive.
-/// Delete is included because the two directions are one habit, and on macOS
-/// Command deletes to the line's edge, as it does in every Mac text field.
-fn word_delete(press: &text_editor::KeyPress) -> Option<text_editor::Binding<Message>> {
-    if !matches!(press.status, text_editor::Status::Focused { .. }) {
-        return None;
-    }
-    let motion =
-        crate::repository_widget::text_editor::deletion_motion(press.modifiers, &press.key)?;
-    Some(text_editor::Binding::Sequence(vec![
-        text_editor::Binding::Select(motion),
-        text_editor::Binding::Backspace,
-    ]))
-}
-
 /// `binding`, noting first what it copies or cuts from the composer, with the
 /// images its references name, so a paste into another draft brings them along.
 fn noting_copy(
@@ -2959,6 +2941,34 @@ pub(super) enum Unseen {
 /// loads it, is there whenever any is.
 pub(super) fn later_history(snapshot: &chat::Snapshot) -> u64 {
     snapshot.history.after.max(u64::from(snapshot.has_later))
+}
+
+/// Whether the conversation went on after the agent's `message`: with more
+/// work, or a message to the agent. What it says next is still that message
+/// until it works on. `None` where the window doesn't hold it.
+pub(super) fn went_on_since(snapshot: &chat::Snapshot, message: &str) -> Option<bool> {
+    let at = snapshot.items.iter().rposition(|item| item.id == message)?;
+    Some(snapshot.items[at + 1..].iter().any(|item| match item.role {
+        chat::Role::System => false,
+        chat::Role::Assistant => !matches!(
+            item.content,
+            ItemContent::Text {
+                thinking: false,
+                ..
+            }
+        ),
+        chat::Role::User => true,
+    }))
+}
+
+/// Whether anything was said or done in the conversation since `seen`.
+pub(super) fn arrived_since(snapshot: &chat::Snapshot, seen: &scroll::Seen) -> bool {
+    let Some(at) = snapshot.items.iter().rposition(|item| item.id == seen.last) else {
+        return true;
+    };
+    later_history(snapshot) > seen.later
+        || ChangeToken::of(&snapshot.items[at].content) != seen.token
+        || (snapshot.items[at + 1..].iter()).any(|item| item.role != chat::Role::System)
 }
 
 impl Scroll {
@@ -3464,7 +3474,6 @@ impl Cagents {
     }
 
     /// Whether `card`'s composer is drawn read-only now.
-    #[cfg(test)]
     pub(in crate::app) fn chat_composer_read_only(&self, card: CardId) -> bool {
         let transitioning = !matches!(self.chat_pane_transition(card), ViewTransition::Idle);
         matches!(
@@ -3708,6 +3717,7 @@ impl Cagents {
                 runtime
                     .continuing
                     .set(self.chat_ui.continuing_on.contains_key(&card));
+                runtime.has_keyboard.set(self.card_holds_keyboard(card));
                 runtime.left_unfinished(self.left_unfinished(&runtime.session));
                 let reset_controls = self.chat_reset_controls(
                     runtime.session.launch.provider,

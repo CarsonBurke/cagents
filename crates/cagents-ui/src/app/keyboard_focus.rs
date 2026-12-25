@@ -425,6 +425,21 @@ impl Cagents {
         self.hand_over_to_pane(card, focus)
     }
 
+    /// The keyboard after a step between panes that led back to `previous`,
+    /// the pane it left: a control in the pane keeps what is being typed into
+    /// it, and the pane takes the keyboard from anything outside it.
+    pub(super) fn stayed_on_pane(&mut self, previous: Option<CardId>) -> Task<Message> {
+        let Some(card) = previous.filter(|card| self.workspace.focused() == Some(*card)) else {
+            return Task::none();
+        };
+        self.input_focus.keyboard_owed = self.owes_chat_input(card).then_some(card);
+        workspace_widget::focus_card_if_outside(
+            workspace_widget::card_widget_id(card),
+            self.card_keyboard_focus(card),
+        )
+        .map(cosmic::Action::App)
+    }
+
     /// The keyboard after the window is activated: the focused pane's own
     /// control, unless some control kept focus while the window was away.
     pub(super) fn focus_pane_keyboard_on_activation(&mut self) -> Task<Message> {
@@ -935,17 +950,17 @@ impl Cagents {
                     .iter()
                     .any(|card| card.id == id && card.existence.is_open())
             });
-            if let Some(id) = self
-                .tab_history
-                .step(&available, self.workspace.focused(), backwards)
-                && let Ok(update) = self.workspace.focus(id)
+            let previous = self.workspace.focused();
+            if let Some(id) = self.tab_history.step(&available, previous, backwards)
+                && let Ok(update) = self.workspace.step_to(id)
             {
+                let task = self.apply_viewport(update, true, DurableChange::None);
                 return (
-                    self.apply_viewport(update, true, DurableChange::None),
+                    Task::batch([task, self.stayed_on_pane(previous)]),
                     Projection::Full,
                 );
             }
-            // No other pane to step to: only the history's cycle changed.
+            // No pane to step to: only the history's cycle changed.
             return (Task::none(), Projection::Unchanged);
         }
         if let Some(answer) = self.chrome_key_event(&event) {
@@ -1179,7 +1194,20 @@ impl Cagents {
         {
             return (self.dispatch(message), Projection::Full);
         }
-        if !captured && let Some(task) = self.chat_scroll_key(&event) {
+        // A pane's one-line fields, such as Find's, capture every key they are
+        // given, those they do nothing with too.
+        let in_field_of_pane = || {
+            chat_ui::own_message_key(&event).is_some()
+                && !self.input_focus.input_trace.keyboard(&event).in_field()
+                && !workspace_widget::is_global_shortcut_press(
+                    &event,
+                    &self.settings.keyboard_shortcuts,
+                    self.pressed_pane(&event),
+                )
+        };
+        if (!captured || in_field_of_pane())
+            && let Some(task) = self.chat_scroll_key(&event)
+        {
             return (task, Projection::Full);
         }
         // The arrows walk the candidates, Space selects one and Enter opens

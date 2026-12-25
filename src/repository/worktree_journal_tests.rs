@@ -1677,6 +1677,51 @@ fn active_duplicate_and_stale_payload_cannot_mutate() {
     );
 }
 
+/// Git takes the folder of a checkout that fails away again, and leaves the
+/// branch it made for it.
+#[test]
+fn a_failed_checkout_says_why_and_which_branch_it_left() {
+    let fixture = Fixture::new();
+    let repository = &fixture.request.repository;
+    fs::write(
+        repository.join(".gitattributes"),
+        "tracked.txt filter=need\n",
+    )
+    .unwrap();
+    fixture.git(&["add", ".gitattributes"]);
+    fixture.git(&["commit", "-m", "filter"]);
+    fixture.git(&["config", "filter.need.required", "true"]);
+    fixture.git(&[
+        "config",
+        "filter.need.smudge",
+        "cagents-fixture-missing-tool",
+    ]);
+
+    let report = fixture.run(&CancellationToken::new());
+    assert_eq!(
+        report.state,
+        WorktreeOperationState::OutcomeUnknown,
+        "{report:?}"
+    );
+    assert!(!fixture.request.destination.exists());
+    assert!(
+        report
+            .detail
+            .starts_with("The branch feature was left without a worktree. "),
+        "{report:?}"
+    );
+    assert!(
+        report.detail.contains("cagents-fixture-missing-tool"),
+        "{report:?}"
+    );
+    let settled_again = fixture
+        .service
+        .rehydrate_worktree_operations(&fixture.store)
+        .unwrap()
+        .remove(0);
+    assert_eq!(settled_again.detail, report.detail);
+}
+
 #[test]
 fn live_lease_and_orphaned_child_prevent_false_not_created() {
     let fixture = Fixture::new();

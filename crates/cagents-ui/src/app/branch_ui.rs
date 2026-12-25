@@ -1352,6 +1352,7 @@ impl Cagents {
                 _ => Some(DiffBasisRefusal::NoComparisons),
             };
             let Some(refusal) = refusal else {
+                self.note_comparison_opener(card, path.as_path(), &basis, opener);
                 let show = Message::Repository(RepositoryAction::ApplyDiffBasis { card, basis });
                 return (
                     Task::batch([focus, cosmic::task::message(show)]),
@@ -1378,8 +1379,59 @@ impl Cagents {
                     opener,
                 ),
             };
+        self.note_comparison_opener(card, path.as_path(), &basis, opener);
         let open = cosmic::task::message(Message::Repository(open(card)));
         (Task::batch([prepare, open]), Some(card))
+    }
+
+    /// Records in `card` which chat the comparison of `path` it is about to
+    /// show was opened from, for questions about its lines. A file opened
+    /// from `card` itself, as stepping through a review does, is still that
+    /// review, so the chat stays, unless it is of another commit: that is the
+    /// person looking through the history.
+    fn note_comparison_opener(
+        &mut self,
+        card: CardId,
+        path: &Path,
+        basis: &DiffBasis,
+        opener: Option<CardId>,
+    ) {
+        let from_chat =
+            opener.filter(|opener| matches!(self.cards.get(opener), Some(CardRuntime::Chat(_))));
+        let Some(CardRuntime::Repository(runtime)) = self.cards.get_mut(&card) else {
+            return;
+        };
+        runtime.opened_from = if opener == Some(card) {
+            let same_commit = commit_of(runtime.reviewed_basis()) == commit_of(basis);
+            // The pane may not show yet what the press before opened.
+            let shown = runtime.selected_path();
+            runtime
+                .opened_from
+                .as_ref()
+                .filter(|from| {
+                    same_commit && (from.file == path || shown == Some(from.file.as_path()))
+                })
+                .map(|from| repository_widget::OpenedFrom {
+                    file: path.to_owned(),
+                    // The chat reported that one file, not those beside it.
+                    reported: from.reported && from.file == path,
+                    ..from.clone()
+                })
+        } else {
+            from_chat.map(|chat| repository_widget::OpenedFrom {
+                file: path.to_owned(),
+                chat,
+                reported: false,
+            })
+        };
+    }
+}
+
+/// The commit whose own changes `basis` compares, if it is of one.
+fn commit_of(basis: &DiffBasis) -> Option<&Oid> {
+    match basis {
+        DiffBasis::CommitToParent { oid, .. } => Some(oid),
+        _ => None,
     }
 }
 

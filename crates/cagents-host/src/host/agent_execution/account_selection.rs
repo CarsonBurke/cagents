@@ -854,17 +854,15 @@ impl AccountSelection {
                 .is_some_and(|reading| routing::fresh(reading.snapshot(), self.now))
     }
 
-    /// The models `account` last listed, or its provider's latest where it
-    /// has listed none.
+    /// The models `account` itself lists now. An older list, or another
+    /// account's, says nothing of what this one offers, so it can't take a
+    /// model away.
     pub(in crate::host) fn catalog(&self, account: &Account) -> Option<CatalogObservation> {
-        let cache = self.cache.as_ref()?;
-        let own = account
-            .cache_key()
-            .and_then(|key| cache.account_catalogs(self.now).remove(&key));
-        let latest = cache
-            .catalog_observations(self.now)
-            .remove(&account.provider);
-        CatalogObservation::for_account(own.as_ref(), latest.as_ref()).cloned()
+        self.cache
+            .as_ref()?
+            .account_catalogs(self.now)
+            .remove(&account.cache_key()?)
+            .filter(|catalog| catalog.is_current(self.now))
     }
 
     /// What each account's history says about its work, read only once
@@ -1727,6 +1725,35 @@ pub(in crate::host) mod tests {
             Store::installation().unwrap().update(change).unwrap();
         }
 
+        /// A probe of `account` listed `models` at `at`.
+        fn lists(account: &Account, models: &[&str], at: u64) {
+            let catalog = crate::account::cache::Catalog {
+                models: models
+                    .iter()
+                    .map(|id| crate::chat::Model {
+                        id: (*id).into(),
+                        label: (*id).into(),
+                        reasoning: Vec::new(),
+                    })
+                    .collect(),
+                observed_at: at,
+                default_model: None,
+                reasoning_defaults: Default::default(),
+            };
+            Cache::installation()
+                .unwrap()
+                .store_account_catalog(
+                    &account.cache_key().unwrap(),
+                    account.provider,
+                    None,
+                    crate::account::cache::CatalogObservation {
+                        probed: true,
+                        ..catalog.into()
+                    },
+                )
+                .unwrap();
+        }
+
         /// `account` reported `status` at `at`, a day before its allowance is
         /// back, with `used` of it spent and `spark` of what that model has.
         pub(in crate::host) fn reported(
@@ -1778,35 +1805,6 @@ pub(in crate::host) mod tests {
 
         pub(in crate::host) fn keep(&self, account: &Account, status: UsageStatus, used: f32) {
             self.reported(account, status, used, 0.0, self.now);
-        }
-
-        /// `account` offers `models`, as its provider said just now.
-        fn lists(&self, account: &Account, models: &[&str]) {
-            let catalog = crate::account::cache::Catalog {
-                models: models
-                    .iter()
-                    .map(|id| crate::chat::Model {
-                        id: (*id).into(),
-                        label: (*id).into(),
-                        reasoning: Vec::new(),
-                    })
-                    .collect(),
-                observed_at: self.now,
-                default_model: None,
-                reasoning_defaults: Default::default(),
-            };
-            Cache::installation()
-                .unwrap()
-                .store_account_catalog(
-                    &account.cache_key().unwrap(),
-                    account.provider,
-                    None,
-                    CatalogObservation {
-                        probed: true,
-                        ..catalog.into()
-                    },
-                )
-                .unwrap();
         }
 
         fn spec(request: Submit) -> Spec {
@@ -2046,6 +2044,30 @@ pub(in crate::host) mod tests {
         assert!(selection.refuses(&system, Some("gpt-5.5"), None));
     }
 
+    /// Only what an account's own probe listed within the day can take a
+    /// person's default model away from an agent that starts on it.
+    #[test]
+    fn only_an_accounts_own_recent_list_says_what_it_offers() {
+        if isolated("only_an_accounts_own_recent_list_says_what_it_offers").is_none() {
+            return;
+        }
+        const HOUR: u64 = 60 * 60 * 1_000;
+        let accounts = Accounts::new();
+        let Accounts { default, other, .. } = &accounts;
+        let listed = |account: &Account| {
+            AccountSelection::installation()
+                .unwrap()
+                .catalog(account)
+                .map(|catalog| catalog.models[0].id.clone())
+        };
+        Accounts::lists(other, &["theirs"], accounts.now);
+        assert_eq!(listed(default), None, "another account's says nothing");
+        Accounts::lists(default, &["old"], accounts.now - 25 * HOUR);
+        assert_eq!(listed(default), None, "nor does one a day old");
+        Accounts::lists(default, &["own"], accounts.now);
+        assert_eq!(listed(default).as_deref(), Some("own"));
+    }
+
     /// Work stays on the reader's default although it doesn't list the model
     /// asked for. Once that is out, an account that lists the model is
     /// preferred, and a chat whose other accounts lack it says so.
@@ -2058,6 +2080,8 @@ pub(in crate::host) mod tests {
         let spec = Accounts::spec(request);
         let accounts = Accounts::new();
         let Accounts { default, other, .. } = &accounts;
+        let lists =
+            |account: &Account, models: &[&str]| Accounts::lists(account, models, accounts.now);
         let started = || {
             let spec = Spec {
                 model: Some("new".into()),
@@ -2082,8 +2106,8 @@ pub(in crate::host) mod tests {
         };
         accounts.keep(other, UsageStatus::Ok, 0.0);
         accounts.keep(default, UsageStatus::Ok, 0.9);
-        accounts.lists(default, &["old"]);
-        accounts.lists(other, &["old", "new"]);
+        lists(default, &["old"]);
+        lists(other, &["old", "new"]);
         let (agent, chat) = started();
         assert_eq!((agent, chat.unwrap()), (default.id(), default.id()));
 
@@ -2091,8 +2115,8 @@ pub(in crate::host) mod tests {
         let (agent, chat) = started();
         assert_eq!((agent, chat.unwrap()), (other.id(), other.id()));
 
-        accounts.lists(default, &["old", "new"]);
-        accounts.lists(other, &["old"]);
+        lists(default, &["old", "new"]);
+        lists(other, &["old"]);
         let refused = started().1.unwrap_err();
         assert_eq!(refused.message, routing::NO_ALTERNATE_LISTS_MODEL);
     }
@@ -2113,8 +2137,8 @@ pub(in crate::host) mod tests {
             accounts.keep(account, UsageStatus::Limited, 1.0);
         }
         accounts.keep(&signed_out, UsageStatus::NeedsLogin, 0.0);
-        accounts.lists(default, &["new"]);
-        accounts.lists(&lacking, &["old"]);
+        Accounts::lists(default, &["new"], accounts.now);
+        Accounts::lists(&lacking, &["old"], accounts.now);
         let could_take = |model| {
             let selection = AccountSelection::current(&host).unwrap();
             let could = selection.could_take(&others, Some(default), model, None);
