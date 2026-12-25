@@ -626,7 +626,7 @@ fn remove(
     let Response::RemovalPlan(plan) = daemon.send(request, timeout)? else {
         return Err(AppError::new("work", "Unexpected Work board response"));
     };
-    // The removal, which may take minutes, asks on a connection of its own.
+    // The removal, which reads the worktree again, asks on a connection of its own.
     drop(daemon);
     let described = plan_human(&plan);
     if arguments.dry_run {

@@ -44,8 +44,28 @@ mod persistence {
             })
     }
 
-    pub fn load() -> io::Result<u32> {
+    fn load() -> io::Result<u32> {
         load_from(&directory()?)
+    }
+
+    /// The saved limit, or the default when its file cannot be used. The
+    /// daemon starts with this: one unreadable preference must not keep every
+    /// terminal and conversation from opening. The file stays as it is until
+    /// a limit is set again.
+    #[must_use]
+    pub fn load_or_default() -> u32 {
+        or_default(load())
+    }
+
+    fn or_default(loaded: io::Result<u32>) -> u32 {
+        loaded.unwrap_or_else(|error| {
+            tracing::warn!(
+                %error,
+                limit = DEFAULT_LIMIT,
+                "the saved chat capacity in {FILE_NAME} cannot be used; the default applies"
+            );
+            DEFAULT_LIMIT
+        })
     }
 
     pub fn save(limit: u32) -> io::Result<SaveOutcome> {
@@ -171,7 +191,24 @@ mod persistence {
                 assert!(load_from(temp.path()).is_err());
             }
         }
+        #[test]
+        fn a_damaged_capacity_file_leaves_the_default_until_a_limit_is_set() {
+            let temp = tempfile::tempdir().unwrap();
+            let path = temp.path().join(FILE_NAME);
+            for damaged in [
+                &b""[..],
+                &b"\0\0\0\0"[..],
+                &b"limit = "[..],
+                &b"\xff\xfe"[..],
+            ] {
+                std::fs::write(&path, damaged).unwrap();
+                assert_eq!(or_default(load_from(temp.path())), DEFAULT_LIMIT);
+                assert_eq!(std::fs::read(&path).unwrap(), damaged);
+            }
+            save_to(temp.path(), 17).unwrap();
+            assert_eq!(or_default(load_from(temp.path())), 17);
+        }
     }
 }
 #[cfg(feature = "host")]
-pub use persistence::{load, save};
+pub use persistence::{load_or_default, save};

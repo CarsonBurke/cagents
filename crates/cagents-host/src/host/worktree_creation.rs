@@ -17,7 +17,7 @@ use crate::{
     repository::{
         CreateWorktreeRequest, PrWorktreeCreationConsent, RepositoryService,
         WorktreeOperationReport, WorktreeOperationState, WorktreeProgress, WorktreeProgressEvent,
-        WorktreeProgressStage, release_vanished_worktree_creations,
+        WorktreeProgressStage,
     },
     worktree_creation::{self, Issue, MAX_OPERATIONS, MAX_OPERATIONS_BYTES, Operation, Progress},
 };
@@ -212,9 +212,6 @@ impl Creations {
                 ));
             }
         }
-        // A worktree deleted here since leaves its name and folder free.
-        release_vanished_worktree_creations(store.as_ref(), &request.destination)
-            .map_err(|error| error.to_string())?;
         let token = CancellationToken::new();
         {
             let mut creations = lock(&self.creations);

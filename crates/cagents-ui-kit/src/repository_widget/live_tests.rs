@@ -3420,6 +3420,63 @@ async fn a_change_that_is_gone_is_not_shown_as_current() {
     }
 }
 
+/// Undo brings back a change reverted in its diff, also once the file was
+/// saved without it and Git lists no change any more.
+#[tokio::test]
+async fn undo_brings_back_a_change_reverted_in_its_diff() {
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path();
+    let (card, mut runtime) = reading_change(root, false).await;
+    assert!(
+        runtime.configure_save_recovery(Default::default(), vec![root.canonicalize().unwrap()])
+    );
+    runtime.set_auto_save(false);
+    let changed = runtime.editor_text().unwrap();
+    let task = runtime.working_diff_task(card);
+    settle(&mut runtime, task).await;
+
+    let task = runtime.diff_text_command(card, DiffTextCommand::SelectAll);
+    settle(&mut runtime, task).await;
+    let delete = keyboard::Key::Named(keyboard::key::Named::Delete);
+    let revert = runtime.diff_text_key(card, &delete).unwrap();
+    let task = runtime.update(revert);
+    settle(&mut runtime, task).await;
+    assert_ne!(runtime.editor_text().unwrap(), changed);
+    let save = || RepositoryAction::Save {
+        card,
+        overwrite: false,
+    };
+    let task = runtime.update(save());
+    settle(&mut runtime, task).await;
+    assert_eq!(runtime.save_error(), None);
+    refresh(&mut runtime, card).await;
+    assert_eq!(runtime.diff_basis, DiffBasis::IndexToWorktree);
+    assert!(runtime.shows_diff());
+    assert!(runtime.lost_change());
+    assert!(runtime.displayed_diff_state().is_none());
+
+    assert!(runtime.steps_history_in_diff(false));
+    let task = runtime.update(RepositoryAction::Undo { card });
+    settle(&mut runtime, task).await;
+    assert_eq!(runtime.editor_text().unwrap(), changed);
+    for saved in [false, true] {
+        if saved {
+            let task = runtime.update(save());
+            settle(&mut runtime, task).await;
+            assert_eq!(runtime.save_error(), None);
+            refresh(&mut runtime, card).await;
+            assert_eq!(
+                std::fs::read_to_string(root.join("notes.md")).unwrap(),
+                changed
+            );
+        }
+        assert!(runtime.shows_diff() && !runtime.lost_change());
+        assert_eq!(runtime.diff_basis, DiffBasis::IndexToWorktree);
+        assert_eq!(runtime.diff_model().unwrap().hunks.len(), 3);
+        assert!(runtime.steps_history_in_diff(true));
+    }
+}
+
 /// What is staged of a file with other changes too goes into a commit, or
 /// back to the worktree.
 #[tokio::test]
