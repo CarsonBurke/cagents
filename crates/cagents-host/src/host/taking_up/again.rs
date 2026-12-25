@@ -7,13 +7,13 @@
 //! helper has answered.
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     sync::{Arc, PoisonError},
     thread,
     time::Duration,
 };
 
-use super::{Kind, Left, TerminalId, with_helper};
+use super::{Kind, Left, TerminalId, is_held, is_here, with_helper};
 use crate::{
     agent_execution::{HostedSession, Run},
     chat::Session,
@@ -32,7 +32,8 @@ const SOON: Duration = Duration::from_secs(1);
 /// The longest interval.
 const AT_LEAST_EVERY: Duration = Duration::from_secs(5 * 60);
 
-/// Asks beside everything else until no session is left to come back.
+/// Asks beside everything else until no session is left to come back. Call it
+/// before the daemon takes up work, which any chat that comes back may get.
 pub(in crate::host) fn start(host: &SharedHost) {
     let taking_up = host.lifecycle().taking_up();
     if taking_up.is_interrupted()
@@ -42,6 +43,7 @@ pub(in crate::host) fn start(host: &SharedHost) {
     {
         return;
     }
+    let left = LeftAlone::of(host);
     let (lifecycle, host) = (host.lifecycle().clone(), Arc::downgrade(host));
     let mut intervals = Backoff::new(SOON);
     let asking = service::spawn("cagentsd-take-up-again", SOON, move || {
@@ -49,7 +51,7 @@ pub(in crate::host) fn start(host: &SharedHost) {
         let interval = intervals.fail().min(AT_LEAST_EVERY);
         lifecycle.taking_up().wait_until_wanted(interval);
         match host.upgrade() {
-            Some(host) if !stopping(&host) => ask(&host),
+            Some(host) if !stopping(&host) => left.ask(&host),
             _ => Next::Stop,
         }
     });
@@ -64,76 +66,94 @@ fn stopping(host: &SharedHost) -> bool {
         || crate::daemon::termination_requested()
 }
 
-/// Asks each helper once more.
-pub(in crate::host) fn ask(host: &SharedHost) -> Next {
-    let taking_up = host.lifecycle().taking_up();
-    let returning: Vec<_> = taking_up.returning().into_iter().collect();
-    let back = state::side_by_side::each(&returning, |&(kind, id)| {
-        ask_one(host, kind, id).unwrap_or_else(|error| {
-            tracing::warn!(session = %id, %error, "a session that was left with its helper could not be taken up");
-            false
-        })
-    });
-    if back.contains(&true) {
-        settle_in(host);
-    }
-    if taking_up.returning().is_empty() {
-        Next::Stop
-    } else {
-        Next::Continue
-    }
-}
+/// What the agents in the chats that a start left had been sent, which it left
+/// alone. A run that is sent later has an answer of its own.
+pub(in crate::host) struct LeftAlone(BTreeMap<TerminalId, Agent>);
 
-/// Returns whether the session came back.
-fn ask_one(host: &SharedHost, kind: Kind, id: TerminalId) -> Result<bool, String> {
-    let taking_up = host.lifecycle().taking_up();
-    let agent = Agent::of(host, kind, id)?;
-    let left = if taking_up.returns(host, kind, id) {
-        take_up(host, kind, id)?
-    } else {
-        None
-    };
-    if left == Some(Left::Returning) {
-        return Ok(false);
+impl LeftAlone {
+    pub(in crate::host) fn of(host: &SharedHost) -> Self {
+        let returning = host.lifecycle().taking_up().returning();
+        let chats = returning
+            .into_iter()
+            .filter(|(kind, _)| *kind == Kind::Native);
+        let agents = chats.filter_map(|(_, id)| {
+            let agent = Agent::of(host, id).unwrap_or_else(|error| {
+                tracing::warn!(session = %id, %error, "what a chat had been sent stays open until the next start");
+                None
+            });
+            Some((id, agent?))
+        });
+        Self(agents.collect())
     }
-    let here = super::is_here(
-        &host.lock().unwrap_or_else(PoisonError::into_inner),
-        kind,
-        id,
-    );
-    taking_up.became(kind, id, left);
-    if here {
-        tracing::info!(session = %id, ?kind, "took up a session whose helper had not answered the start");
-    } else {
-        tracing::warn!(session = %id, ?kind, "a session that was left with its helper does not come back");
-    }
-    if let Some(agent) = agent {
-        agent.settle(host, here, left)?;
-    }
-    if !here && kind == Kind::Native {
-        let state = host.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(unfinished) = host.services().unfinished()
-            && unfinished.ended(id, false, None)
-        {
-            state.watchers_state.notifications_changed();
+
+    /// Asks each helper once more.
+    pub(in crate::host) fn ask(&self, host: &SharedHost) -> Next {
+        let taking_up = host.lifecycle().taking_up();
+        let returning: Vec<_> = taking_up.returning().into_iter().collect();
+        let back = state::side_by_side::each(&returning, |&(kind, id)| {
+            self.ask_one(host, kind, id).unwrap_or_else(|error| {
+                tracing::warn!(session = %id, %error, "a session that was left with its helper could not be taken up");
+                false
+            })
+        });
+        if back.contains(&true) {
+            settle_in(host);
+        }
+        if taking_up.returning().is_empty() {
+            Next::Stop
+        } else {
+            Next::Continue
         }
     }
-    Ok(here)
+
+    /// Returns whether the session came back. If it didn't, or settling what it
+    /// was doing failed, it is asked again.
+    fn ask_one(&self, host: &SharedHost, kind: Kind, id: TerminalId) -> Result<bool, String> {
+        let taking_up = host.lifecycle().taking_up();
+        let left = if taking_up.returns(host, kind, id) {
+            take_up(host, kind, id)?
+        } else {
+            None
+        };
+        let (here, held) = {
+            let state = host.lock().unwrap_or_else(PoisonError::into_inner);
+            (is_here(&state, kind, id), is_held(&state, kind, id))
+        };
+        let left = if held { Some(Left::Refused) } else { left };
+        if left == Some(Left::Returning) {
+            return Ok(false);
+        }
+        taking_up.became(kind, id, left);
+        if let Some(agent) = self.0.get(&id)
+            && let Err(error) = agent.settle(host, here, left)
+        {
+            taking_up.became(kind, id, Some(Left::Returning));
+            return Err(error);
+        }
+        if here {
+            tracing::info!(session = %id, ?kind, "took up a session whose helper had not answered the start");
+        } else {
+            tracing::warn!(session = %id, ?kind, "a session that was left with its helper does not come back");
+        }
+        if !here && !held && kind == Kind::Native {
+            let state = host.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(unfinished) = host.services().unfinished()
+                && unfinished.ended(id, false, None)
+            {
+                state.watchers_state.notifications_changed();
+            }
+        }
+        Ok(here)
+    }
 }
 
-/// The agent in a chat that was left, and what it had been sent before its
-/// helper answered. The start left that alone. A run that is sent later has an
-/// answer of its own.
 struct Agent {
     session: Session,
     sent: Vec<Run>,
 }
 
 impl Agent {
-    fn of(host: &SharedHost, kind: Kind, id: TerminalId) -> Result<Option<Self>, String> {
-        if kind != Kind::Native {
-            return Ok(None);
-        }
+    fn of(host: &SharedHost, id: TerminalId) -> Result<Option<Self>, String> {
         // Without the shared model there is nothing to settle either.
         let Ok(registry) = agent_execution::registry(host) else {
             return Ok(None);
@@ -150,7 +170,7 @@ impl Agent {
     }
 
     /// Settles what the start would have, had it known what is known now.
-    fn settle(self, host: &SharedHost, here: bool, left: Option<Left>) -> Result<(), String> {
+    fn settle(&self, host: &SharedHost, here: bool, left: Option<Left>) -> Result<(), String> {
         if !here && left.is_none() {
             return agent_execution::lost(host, &self.session);
         }

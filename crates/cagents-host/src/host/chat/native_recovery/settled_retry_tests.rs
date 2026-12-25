@@ -517,19 +517,22 @@ fn a_chat_left_with_its_helper_keeps_its_run_and_comes_back() {
     assert_eq!(refused.code, ProtocolErrorCode::TerminalUnavailable);
     assert!(refused.retryable);
     // Asked again too early, it is only left once more.
-    use crate::host::{service::Next, taking_up::again};
-    assert_eq!(again::ask(fixture.host()), Next::Continue);
+    use crate::host::{service::Next, taking_up::again::LeftAlone};
+    let left = LeftAlone::of(fixture.host());
+    assert_eq!(left.ask(fixture.host()), Next::Continue);
     assert!(!settle(&fixture).is_terminal());
 
     assert!(silent.signal(libc::SIGCONT).unwrap());
-    assert_eq!(again::ask(fixture.host()), Next::Stop);
+    assert_eq!(left.ask(fixture.host()), Next::Stop);
     taking_up.admit(fixture.host(), &attach).unwrap();
     let state = fixture.host().lock().unwrap();
     let handle = state.chats[&source.id].handle();
     assert_eq!(handle.actor_identity().as_ref(), Some(&fixture.owners[0]));
     drop(state);
     // Its helper answers for its runs now, and doesn't know this one.
-    assert!(settle(&fixture).is_terminal());
+    let registry = crate::host::agent_execution::registry(fixture.host()).unwrap();
+    let settled = registry.lock().unwrap().agent_run(run).unwrap();
+    assert!(settled.state.is_terminal());
 }
 
 /// The time that other helpers' silence took isn't taken from one that only
