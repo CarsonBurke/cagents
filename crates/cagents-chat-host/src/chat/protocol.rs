@@ -1006,6 +1006,11 @@ pub trait Adapter: Send {
     fn control_pending(&self) -> bool {
         false
     }
+    /// A permission mode was asked for that the provider hasn't answered, so
+    /// the one shown isn't the last one chosen.
+    fn mode_pending(&self) -> bool {
+        false
+    }
     /// The first pending outcome that can settle without another frame.
     fn outcome_deadline(&self) -> Option<Instant> {
         None

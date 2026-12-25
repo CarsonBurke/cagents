@@ -67,6 +67,18 @@ fn a_discussion_that_was_not_read_is_read_with_the_next_refresh() {
     assert!(refresh(&mut state), "it is owed");
     read_discussion(&mut state, pending_comment());
     assert!(!refresh(&mut state));
+
+    // The account changed between the pull request's read and this one.
+    read_discussion(
+        &mut state,
+        PullRequestConversation {
+            viewer: Some("another".into()),
+            ..pending_comment()
+        },
+    );
+    assert!(refresh(&mut state), "it is another account's");
+    read_discussion(&mut state, pending_comment());
+    assert!(!refresh(&mut state));
 }
 
 /// A comment just added isn't among the pending ones until they are read
@@ -2197,6 +2209,16 @@ fn a_draft_whose_comment_is_not_returned_says_why() {
     assert_eq!(draft(&state), edited, "it stays an edit");
     read_discussion(&mut state, PullRequestConversation::default());
     assert_eq!(lost(&state), Some(Lost::Gone));
+
+    // The same when only the discussion was read as the other account.
+    read_discussion(
+        &mut state,
+        PullRequestConversation {
+            viewer: Some("another".into()),
+            ..Default::default()
+        },
+    );
+    assert_eq!(lost(&state), Some(Lost::Unread));
 }
 
 /// A box says why it can't be sent before it is tried, on every kind of
@@ -3055,6 +3077,189 @@ fn a_kept_comment_goes_on_from_its_end() {
     restored.restore_drafts(state.local_drafts(), None);
     write_comment(&mut restored, ", please");
     assert_eq!(restored.answer_text().trim_end(), "Rename this, please");
+}
+
+fn write_summary(state: &mut State, text: &str) {
+    drop(
+        state.update_discussion(Action::Summary(text_editor::Action::Edit(
+            text_editor::Edit::Paste(Arc::new(text.to_owned())),
+        ))),
+    );
+}
+
+/// Reads the pull request again with `viewer` signed in.
+fn sign_in(state: &mut State, viewer: &str) {
+    let mut next = loaded(vec![entry("file.rs", ChangeKind::Modified)], vec![]);
+    next.context.viewer = viewer.into();
+    state.adopt(&next);
+}
+
+/// Whether the comment, and the review, can be sent as they are.
+fn can_send(state: &State) -> [bool; 2] {
+    let submits = crate::pull_request_review::tests::press_named(
+        || state.review_popup_for_test(),
+        "Submit review",
+    )
+    .expect("the review is open")
+    .iter()
+    .any(|pressed| {
+        matches!(
+            pressed,
+            super::super::Action::Discussion(Action::Fenced { action, .. })
+                if matches!(**action, Action::PrepareSubmit)
+        )
+    });
+    [press_in_box(state, "Comment on GitHub").is_some(), submits]
+}
+
+/// Text goes out as the account it was written as or not at all, also once
+/// another pull request was looked at or the app was started again.
+#[test]
+fn what_was_written_as_another_account_waits_for_it() {
+    for kept in ["here", "parked", "saved"] {
+        let (mut state, api) = commented("Reads well.");
+        write_summary(&mut state, "Needs work");
+        let wrote = state.context.as_ref().unwrap().viewer.clone();
+        match kept {
+            "parked" => {
+                state.discussion = std::mem::take(&mut state.discussion).into_draft_state();
+            }
+            "saved" => {
+                let drafts = serde_json::to_string(&state.local_drafts()).unwrap();
+                state = ready_unselected();
+                state.api = api.clone();
+                state.restore_drafts(serde_json::from_str(&drafts).unwrap(), None);
+            }
+            _ => {}
+        }
+        drop(state.update_discussion(Action::ToggleReview));
+        assert_eq!(can_send(&state), [true; 2], "{kept}");
+
+        sign_in(&mut state, "another");
+        assert_eq!(can_send(&state), [false; 2], "{kept}");
+        let says = format!(
+            "You wrote this as {wrote}. Switch back to that account to send it, or cut the text and paste it back to send it as another."
+        );
+        for shown in [
+            state.comment_box(widget::Id::unique()).unwrap(),
+            state.review_popup_for_test(),
+        ] {
+            let texts = crate::pull_request_review::tests::element_texts(shown);
+            assert!(texts.contains(&says), "{kept}: {texts:?}");
+        }
+        assert!(press_in_box(&state, "Ask an agent").is_some());
+        // Nor by a press that was on its way.
+        drop(state.update_discussion(Action::PostComment));
+        drop(state.update_discussion(Action::PrepareSubmit));
+        assert!(!state.discussion.busy);
+        assert!(state.discussion.confirmation.is_none());
+        // Going on with it doesn't make it the other account's.
+        write_comment(&mut state, " And more.");
+        write_summary(&mut state, " And more.");
+        assert_eq!(can_send(&state), [false; 2], "{kept}");
+
+        sign_in(&mut state, &wrote);
+        assert_eq!(can_send(&state), [true; 2], "{kept}");
+
+        // Cut and pasted back, it is the other account's.
+        sign_in(&mut state, "another");
+        for action in [
+            text_editor::Action::SelectAll,
+            text_editor::Action::Edit(text_editor::Edit::Delete),
+        ] {
+            drop(state.update_discussion(Action::CommentBox(action.clone())));
+            drop(state.update_discussion(Action::Summary(action)));
+        }
+        write_comment(&mut state, "Reads well.");
+        write_summary(&mut state, "Needs work");
+        assert_eq!(can_send(&state), [true; 2], "{kept}");
+        sign_in(&mut state, &wrote);
+        assert_eq!(can_send(&state), [false; 2], "{kept}");
+        assert!(api.comments.lock().unwrap().is_empty());
+    }
+}
+
+/// Text saved before its account was kept is the next account's to read the
+/// pull request, and from then on only that one's.
+#[test]
+fn an_older_draft_belongs_to_who_reads_the_pull_request_next() {
+    let (mut state, _) = commented("Reads well.");
+    write_summary(&mut state, "Needs work");
+    let mut drafts = serde_json::to_value(state.local_drafts()).unwrap();
+    for account in ["summary_by", "comment_by"] {
+        assert!(drafts.as_object_mut().unwrap().remove(account).is_some());
+    }
+
+    let mut restored = ready_unselected();
+    restored.context = None;
+    restored.restore_drafts(serde_json::from_value(drafts).unwrap(), None);
+    drop(restored.update_discussion(Action::ToggleReview));
+    sign_in(&mut restored, "next");
+    assert_eq!(restored.discussion.comment.text().trim_end(), "Reads well.");
+    assert_eq!(restored.discussion.summary.text().trim_end(), "Needs work");
+    assert_eq!(can_send(&restored), [true; 2]);
+    let saved = restored.local_drafts().unwrap();
+    assert_eq!(saved.summary_by.as_deref(), Some("next"));
+    assert_eq!(saved.comment_by.as_deref(), Some("next"));
+    sign_in(&mut restored, "another");
+    assert_eq!(can_send(&restored), [false; 2]);
+}
+
+/// The same saved with a review is that review's account's, whoever reads the
+/// pull request next, and stays so after another restart.
+#[tokio::test]
+async fn an_older_draft_belongs_to_the_account_it_was_saved_with() {
+    use reanchor_receipt_tests::outputs;
+
+    async fn save(state: &mut State) {
+        let task = state.persist_cache();
+        for saved in outputs(task).await {
+            drop(state.update_inner(saved));
+        }
+        assert!(!state.drafts_need_save());
+    }
+
+    let directory = tempfile::tempdir().unwrap();
+    let store: Arc<dyn cache::Store> =
+        Arc::new(cache::JsonStore::new(directory.path().join("cache")));
+    let (mut state, _) = commented("Reads well.");
+    write_summary(&mut state, "Needs work");
+    let wrote = state.context.as_ref().unwrap().viewer.clone();
+    let key = state.snapshot().unwrap().key;
+    state.discussion.summary_by = None;
+    state.discussion.comment_by = None;
+    state.cache = Some(store.clone());
+    save(&mut state).await;
+    let restart = || {
+        let mut state = ready_unselected();
+        state.context = None;
+        state.range = None;
+        state.cache = Some(store.clone());
+        state.adopt_cache(store.load(&key).unwrap().unwrap());
+        state
+    };
+    let written_as = || {
+        let saved = store.load(&key).unwrap().unwrap().drafts.unwrap();
+        [saved.summary_by, saved.comment_by]
+    };
+    assert_eq!(written_as(), [None, None]);
+
+    // The other account is the first to read the pull request.
+    let mut second = restart();
+    sign_in(&mut second, "another");
+    drop(second.update_discussion(Action::ToggleReview));
+    assert_eq!(can_send(&second), [false; 2]);
+    save(&mut second).await;
+    assert_eq!(written_as(), [Some(wrote.clone()), Some(wrote.clone())]);
+    assert_eq!(store.load(&key).unwrap().unwrap().viewer, "another");
+
+    let mut third = restart();
+    assert!(!third.discussion.drafts_claimed, "it is known by now");
+    sign_in(&mut third, "another");
+    drop(third.update_discussion(Action::ToggleReview));
+    assert_eq!(can_send(&third), [false; 2]);
+    sign_in(&mut third, &wrote);
+    assert_eq!(can_send(&third), [true; 2]);
 }
 
 /// What pressing `name` in the comment box asks for, unfenced, if it can be pressed.
