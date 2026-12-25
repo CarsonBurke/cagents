@@ -80,12 +80,6 @@ pub enum Residency {
     },
 }
 
-impl Residency {
-    pub fn is_renderable(&self) -> bool {
-        matches!(self, Self::Hot)
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CardState {
     pub id: CardId,
