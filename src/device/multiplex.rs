@@ -44,6 +44,17 @@ const REPLACED_GRACE: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 
 /// How long after one attempt to reach the device around a silent session
 /// the next may follow, until SSH itself gives the silent one up.
 const REPLACE_RETRY: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 5 });
+/// How long the device goes without a byte from a window that has streams
+/// before it takes the window for gone.
+///
+/// Longer than any silence a window comes back from. The last ping before a
+/// link stalls can be [`PING_INTERVAL`] old. SSH at the window rides out a
+/// stall of up to [`SSH_GIVES_UP`], and TCP, which doubles its wait after each
+/// try, can take as long again to send what the stall held up. The rest is
+/// for timers that run late.
+const WINDOW_GONE: Duration = PING_INTERVAL
+    .saturating_add(SSH_GIVES_UP.saturating_mul(2))
+    .saturating_add(Duration::from_secs(20));
 
 /// How long this computer has to have slept for its links to be asked at
 /// once whether they still carry anything, and how often a loop with
@@ -353,6 +364,13 @@ impl Relay {
         Ok(())
     }
 
+    /// Whether the other side still counts this stream among its own. Once
+    /// both ends are done it may not, though some of what it sent is yet to be
+    /// written here.
+    fn shared(&self) -> bool {
+        !(self.read_done && self.peer_done)
+    }
+
     /// Moves what is ready between the socket and the session.
     fn pump(&mut self, stream: u32, revents: libc::c_short, outbound: &mut Outbound) -> Pumped {
         match self.pump_io(stream, revents, outbound) {
@@ -575,14 +593,53 @@ fn check_hello(frame: &Frame) -> io::Result<()> {
 // ---------------------------------------------------------------------------
 // The device side: `cagents daemon bridge --multiplex`.
 
+/// When the device last heard from the window, by which it tells one that is
+/// gone from one with nothing to say. A computer that goes to sleep or loses
+/// its network ends nothing, and sshd may keep its session for hours, during
+/// which the daemon would take the person to be there still.
+struct Heard {
+    last: Instant,
+    /// Whether the window pings. One that never has may rightly be silent.
+    pings: bool,
+}
+
+impl Heard {
+    /// Takes in what one read of the session found. Any bytes count, even
+    /// part of a frame: a long upload over a slow link can hold a ping up.
+    fn note(&mut self, received: bool, now: Instant) {
+        if received {
+            self.last = now;
+        }
+    }
+
+    /// When the window is to be taken for gone if nothing more comes from it.
+    /// It pings only while it has `streams`, so without them its silence says
+    /// nothing.
+    fn gone_at(&self, streams: bool) -> Option<Instant> {
+        (self.pings && streams).then(|| self.last + WINDOW_GONE)
+    }
+}
+
 /// Serves one session on stdin and stdout until this computer's side ends
-/// it. `open` connects one stream to the daemon, and may wait for it to
-/// start; `stale` says whether the installed cagents is no longer this one.
+/// it, or is gone without having done so. `open` connects one stream to the
+/// daemon, and may wait for it to start; `stale` says whether the installed
+/// cagents is no longer this one.
 pub(super) fn serve(
+    input: File,
+    output: File,
+    open: Arc<dyn Fn() -> Result<UnixStream, Refusal> + Send + Sync>,
+    stale: impl Fn() -> bool,
+) -> io::Result<()> {
+    serve_by(input, output, open, stale, Instant::now)
+}
+
+/// [`serve`], by the time `clock` tells.
+fn serve_by(
     mut input: File,
     mut output: File,
     open: Arc<dyn Fn() -> Result<UnixStream, Refusal> + Send + Sync>,
     stale: impl Fn() -> bool,
+    clock: impl Fn() -> Instant,
 ) -> io::Result<()> {
     nonblocking(&input)?;
     nonblocking(&output)?;
@@ -599,6 +656,10 @@ pub(super) fn serve(
     let mut abandoned: HashSet<u32> = HashSet::new();
     let mut gone_away = false;
     let mut input_done = false;
+    let mut heard = Heard {
+        last: clock(),
+        pings: false,
+    };
     loop {
         outbound.flush(&mut output)?;
         if input_done && outbound.bytes.is_empty() {
@@ -621,7 +682,11 @@ pub(super) fn serve(
             pollfd(wake_reader.as_raw_fd(), libc::POLLIN),
         ];
         descriptors.extend(ids.iter().map(|id| relays[id].pollfd(&outbound)));
-        poll(&mut descriptors, None)?;
+        let gone_at = heard.gone_at(relays.values().any(Relay::shared));
+        poll(
+            &mut descriptors,
+            gone_at.map(|at| at.saturating_duration_since(clock())),
+        )?;
         if descriptors[1].revents & (libc::POLLERR | libc::POLLHUP) != 0
             && outbound.bytes.is_empty()
         {
@@ -629,7 +694,9 @@ pub(super) fn serve(
             return Ok(());
         }
         if descriptors[0].revents != 0 {
-            input_done = fill(&mut input, &mut decoder)?.ended;
+            let filled = fill(&mut input, &mut decoder)?;
+            input_done = filled.ended;
+            heard.note(filled.received, clock());
             while let Some(frame) = decoder.next()? {
                 if !greeted {
                     match check_hello(&frame) {
@@ -681,7 +748,10 @@ pub(super) fn serve(
                             );
                         }
                     }
-                    Kind::Ping => outbound.push(Kind::Pong, 0, &frame.payload),
+                    Kind::Ping => {
+                        heard.pings = true;
+                        outbound.push(Kind::Pong, 0, &frame.payload);
+                    }
                     Kind::Data | Kind::Credit | Kind::Eof | Kind::Close => {
                         if let Some(relay) = relays.get_mut(&frame.stream) {
                             if relay.apply(&frame, frame.stream, &mut outbound)? {
@@ -699,6 +769,15 @@ pub(super) fn serve(
                 relays.clear();
                 continue;
             }
+        }
+        // Only after reading, so that what arrived while this was held up
+        // counts. The streams end as when the window ends the session, but
+        // what is left to send waits for nobody.
+        if heard
+            .gone_at(relays.values().any(Relay::shared))
+            .is_some_and(|at| clock() >= at)
+        {
+            return Ok(());
         }
         if descriptors[2].revents != 0 {
             let mut drained = [0u8; 64];
