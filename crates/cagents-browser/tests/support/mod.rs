@@ -2,7 +2,7 @@
 //! does.
 
 use std::{
-    io::{BufRead, BufReader, Write},
+    io::{BufRead, BufReader, Read, Write},
     net::TcpListener,
     os::{fd::AsRawFd, unix::process::CommandExt},
     path::PathBuf,
@@ -24,26 +24,58 @@ pub fn serve(page: impl Fn(&str) -> String + Send + Sync + 'static) -> String {
     let base = format!("http://{}/", listener.local_addr().unwrap());
     let page = Arc::new(page);
     std::thread::spawn(move || {
-        for mut stream in listener.incoming().flatten() {
+        for stream in listener.incoming().flatten() {
             let page = page.clone();
-            std::thread::spawn(move || {
-                let mut reader = BufReader::new(stream.try_clone().unwrap());
-                let mut asked = String::new();
-                let _ = reader.read_line(&mut asked);
-                let mut line = String::new();
-                while reader.read_line(&mut line).unwrap_or(0) > 0 && !line.trim().is_empty() {
-                    line.clear();
-                }
-                let page = page(asked.split_whitespace().nth(1).unwrap_or("/"));
-                let _ = write!(
-                    stream,
-                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{page}",
-                    page.len()
-                );
-            });
+            std::thread::spawn(move || answer(stream, &*page));
         }
     });
     base
+}
+
+/// Reads one request from `stream` and answers it with its page.
+pub fn answer(stream: impl Read + Write, page: &dyn Fn(&str) -> String) {
+    respond(&mut BufReader::new(stream), page, None);
+}
+
+/// Answers each request that comes over `stream`, until one comes once it is
+/// no longer to `stay` open.
+pub fn answer_each(
+    stream: impl Read + Write,
+    page: &dyn Fn(&str) -> String,
+    stay: &dyn Fn() -> bool,
+) {
+    let mut reader = BufReader::new(stream);
+    while respond(&mut reader, page, Some(stay)) {}
+}
+
+fn respond(
+    reader: &mut BufReader<impl Read + Write>,
+    page: &dyn Fn(&str) -> String,
+    stay: Option<&dyn Fn() -> bool>,
+) -> bool {
+    let mut asked = String::new();
+    let read = reader.read_line(&mut asked).unwrap_or(0);
+    // Whoever asks on a connection that ends unanswered asks again on a new one.
+    if stay.is_some_and(|stay| read == 0 || !stay()) {
+        return false;
+    }
+    let mut line = String::new();
+    while reader.read_line(&mut line).unwrap_or(0) > 0 && !line.trim().is_empty() {
+        line.clear();
+    }
+    let page = page(asked.split_whitespace().nth(1).unwrap_or("/"));
+    let stream = reader.get_mut();
+    let _ = write!(
+        stream,
+        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {}\r\nConnection: {}\r\n\r\n{page}",
+        page.len(),
+        if stay.is_some() {
+            "keep-alive"
+        } else {
+            "close"
+        }
+    );
+    stream.flush().is_ok() && stay.is_some()
 }
 
 pub struct Host {
@@ -62,6 +94,18 @@ impl Host {
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&profile);
+        Self::launch(profile)
+    }
+
+    /// Ends the host and starts it again on the same profile.
+    pub fn restart(&mut self) {
+        self.end();
+        // The old one's profile is the new one's now.
+        let profile = std::mem::take(&mut self.profile);
+        *self = Self::launch(profile);
+    }
+
+    fn launch(profile: PathBuf) -> Self {
         let (ours, theirs) = Channel::pair().unwrap();
         let theirs = transport::above_stdio(theirs.into()).unwrap();
         let number = theirs.as_raw_fd();
@@ -134,9 +178,16 @@ impl Host {
     }
 
     /// The first event from now that `wanted` picks something from.
-    pub fn until<T>(&self, wanted: impl FnMut(&Event) -> Option<T>) -> T {
-        self.within(Duration::from_secs(30), wanted)
-            .expect("the pane host didn't say it")
+    pub fn until<T>(&self, mut wanted: impl FnMut(&Event) -> Option<T>) -> T {
+        let mut others = Vec::new();
+        self.within(Duration::from_secs(30), |event| {
+            let found = wanted(event);
+            if found.is_none() && !matches!(event, Event::Frame { .. }) {
+                others.push(event.clone());
+            }
+            found
+        })
+        .unwrap_or_else(|| panic!("the pane host didn't say it, but {others:#?}"))
     }
 
     /// As [`Host::until`], or nothing once `time` has passed.
@@ -166,8 +217,51 @@ impl Host {
     }
 }
 
-impl Drop for Host {
-    fn drop(&mut self) {
+impl Host {
+    /// Ends the host with no warning, as a crash does.
+    pub fn kill(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+
+    /// Ends the processes that show the host's pages, as a crash of one does.
+    /// Chromium forks them from its sandboxed zygote, whose command line they
+    /// keep: they are the ones that started nothing themselves.
+    pub fn kill_pages(&self) {
+        let parent = |pid: u32| -> Option<u32> {
+            let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+            let line = status.lines().find_map(|line| line.strip_prefix("PPid:"))?;
+            line.trim().parse().ok()
+        };
+        let forks: Vec<u32> = std::fs::read_dir("/proc")
+            .unwrap()
+            .flatten()
+            .filter_map(|entry| entry.file_name().to_str()?.parse().ok())
+            .filter(|pid| {
+                std::fs::read(format!("/proc/{pid}/cmdline")).is_ok_and(|line| {
+                    let line = String::from_utf8_lossy(&line);
+                    line.contains("--type=renderer")
+                        || line.contains("--type=zygote") && !line.contains("--no-zygote-sandbox")
+                })
+            })
+            .filter(|&pid| {
+                std::iter::successors(Some(pid), |&pid| parent(pid))
+                    .any(|pid| pid == self.child.id())
+            })
+            .collect();
+        let parents: Vec<u32> = forks.iter().filter_map(|&pid| parent(pid)).collect();
+        let pages: Vec<u32> = forks
+            .into_iter()
+            .filter(|pid| !parents.contains(pid))
+            .collect();
+        assert!(!pages.is_empty(), "no process shows a page");
+        for pid in pages {
+            let pid = rustix::process::Pid::from_raw(pid.cast_signed()).unwrap();
+            let _ = rustix::process::kill_process(pid, rustix::process::Signal::KILL);
+        }
+    }
+
+    fn end(&mut self) {
         let _ = self.channel.shutdown();
         let deadline = Instant::now() + Duration::from_secs(5);
         while Instant::now() < deadline && !matches!(self.child.try_wait(), Ok(Some(_))) {
@@ -175,6 +269,14 @@ impl Drop for Host {
         }
         let _ = self.child.kill();
         let _ = self.child.wait();
-        let _ = std::fs::remove_dir_all(&self.profile);
+    }
+}
+
+impl Drop for Host {
+    fn drop(&mut self) {
+        self.end();
+        if !self.profile.as_os_str().is_empty() {
+            let _ = std::fs::remove_dir_all(&self.profile);
+        }
     }
 }

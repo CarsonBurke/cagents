@@ -1107,7 +1107,7 @@ impl Cagents {
             };
         }
         self.persist();
-        self.report_kept_chat_work(kept);
+        self.report_kept_chat_work(&[(card, kept)]);
         Task::batch([emptied, self.sync_chrome()])
     }
 
@@ -1744,7 +1744,7 @@ impl Cagents {
         // keeps after all comes back as one that hasn't been closed, so
         // Close works on it again and it shows its ended shell (#3266).
         self.chat_discard(id);
-        self.report_kept_chat_work(kept);
+        self.report_kept_chat_work(&[(id, kept)]);
         // A draft still waiting out its debounce is the last thing
         // typed into the pane; closing it is not discarding it.
         let settings = if matches!(self.cards.get(&id), Some(CardRuntime::Settings)) {

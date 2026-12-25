@@ -24,8 +24,8 @@ const EARLIER_PAUSE: Duration = Duration::from_millis(250);
 #[derive(Debug)]
 pub(super) struct Going {
     side: Side,
-    /// The reader's intent it was asked for with.
-    intent: u64,
+    /// The reader's [`find_navigation::State::trip`] to it.
+    trip: u64,
     /// The item the loaded window ended with then, on that side. It is looked
     /// for from there: what is loaded meanwhile may hold it.
     known: String,
@@ -124,8 +124,8 @@ impl Runtime {
     /// Whether the reader is still on the way to a message of their own: they
     /// have gone nowhere else since.
     pub(super) fn goes_to_own_message(&self) -> bool {
-        let intent = self.find_navigation.intent_epoch();
-        (self.own_message.as_ref()).is_some_and(|going| going.intent == intent)
+        let trip = self.find_navigation.trip();
+        (self.own_message.as_ref()).is_some_and(|going| going.trip == trip)
     }
 
     /// Whether earlier messages are being loaded to find it in.
@@ -214,7 +214,7 @@ impl Cagents {
         };
         runtime.own_message = Some(Going {
             side,
-            intent: runtime.find_navigation.intent_epoch(),
+            trip: runtime.find_navigation.trip(),
             known,
             item: None,
             at: At::Waiting,
@@ -288,7 +288,7 @@ impl Cagents {
             runtime.own_message_not_found(side);
             return Task::none();
         };
-        let intent = runtime.find_navigation.intent_epoch();
+        let trip = runtime.find_navigation.trip();
         // What failed to load before is asked for once more by those who come
         // for it now, not each time they look whether it came.
         let retry = !runtime.loads_for_own_message();
@@ -316,14 +316,14 @@ impl Cagents {
                 .await
                 .unwrap_or_else(|error| Err(error.to_string()))
                 .map(|found| found.map(Box::new));
-            action(Action::OwnMessage(target, intent, side, found))
+            action(Action::OwnMessage(target, trip, side, found))
         })
     }
 
     pub(super) fn own_message_found(
         &mut self,
         target: Target,
-        intent: u64,
+        trip: u64,
         side: Side,
         found: Result<Option<Box<Found>>, String>,
     ) -> Task<Message> {
@@ -331,7 +331,7 @@ impl Cagents {
             return Task::none();
         };
         // The reader has gone somewhere else since.
-        if !runtime.goes_to_own_message() || runtime.find_navigation.intent_epoch() != intent {
+        if !runtime.goes_to_own_message() || runtime.find_navigation.trip() != trip {
             return Task::none();
         }
         let Some(going) = &mut runtime.own_message else {
@@ -434,10 +434,10 @@ mod tests {
     fn asked_before_the_window(app: &mut Cagents, target: Target) -> Task<Message> {
         let runtime = app.chat_runtime_mut(target).unwrap();
         runtime.find_navigation.cancel();
-        let intent = runtime.find_navigation.intent_epoch();
+        let trip = runtime.find_navigation.trip();
         runtime.own_message = Some(Going {
             side: Side::Earlier,
-            intent,
+            trip,
             known: "step-0".into(),
             item: None,
             at: At::Asked,
@@ -458,7 +458,7 @@ mod tests {
             earlier: Earlier::None,
             words: false,
         };
-        app.own_message_found(target, intent, Side::Earlier, Ok(Some(Box::new(found))))
+        app.own_message_found(target, trip, Side::Earlier, Ok(Some(Box::new(found))))
     }
 
     fn earlier_window(snapshot: &mut Snapshot) {
@@ -528,7 +528,7 @@ mod tests {
     /// The daemon's answer that the provider still hands over what is before.
     fn still_loading(app: &mut Cagents, target: Target) {
         let runtime = app.chat_runtime_mut(target).unwrap();
-        let intent = runtime.find_navigation.intent_epoch();
+        let trip = runtime.find_navigation.trip();
         let found = Found {
             matches: Vec::new(),
             start: 0,
@@ -541,7 +541,7 @@ mod tests {
             earlier: Earlier::Loading,
             words: false,
         };
-        drop(app.own_message_found(target, intent, Side::Earlier, Ok(Some(Box::new(found)))));
+        drop(app.own_message_found(target, trip, Side::Earlier, Ok(Some(Box::new(found)))));
     }
 
     #[test]
@@ -552,7 +552,7 @@ mod tests {
         runtime.find_navigation.cancel();
         runtime.own_message = Some(Going {
             side: Side::Earlier,
-            intent: runtime.find_navigation.intent_epoch(),
+            trip: runtime.find_navigation.trip(),
             known: "step-0".into(),
             item: None,
             at: At::Loading,
@@ -573,6 +573,31 @@ mod tests {
         let runtime = chat_runtime(&app, card);
         assert_eq!(runtime.composer_note(), None);
         assert!(!runtime.goes_to_own_message());
+    }
+
+    #[test]
+    fn a_resize_leaves_the_reader_on_the_way_and_the_wheel_does_not() {
+        let (mut app, card, target, handle) = history_app_for(Provider::Codex);
+        publish(&mut app, target, &handle, live_window);
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        runtime.find_navigation.cancel();
+        runtime.own_message = Some(Going {
+            side: Side::Earlier,
+            trip: runtime.find_navigation.trip(),
+            known: "step-0".into(),
+            item: None,
+            at: At::Loading,
+        });
+        runtime.note_while(Cause::FindingOwnMessage, "Loading");
+        let drawn = runtime.find_navigation.guard();
+        drawn.outdate();
+        let runtime = chat_runtime(&app, card);
+        assert!(runtime.loads_for_own_message());
+        assert_eq!(runtime.composer_note(), Some("Loading"));
+        // The wheel turns before the pane is drawn at its new size.
+        drawn.cancel();
+        assert!(!runtime.goes_to_own_message());
+        assert_eq!(runtime.composer_note(), None);
     }
 
     #[test]

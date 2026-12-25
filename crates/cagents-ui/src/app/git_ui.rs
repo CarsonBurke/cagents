@@ -2132,8 +2132,8 @@ impl Cagents {
             .is_none_or(|repository| crate::github::polling::ready(&repository.authority(), false))
     }
 
-    /// Shows a pull request this window created, as its creation read it, and
-    /// reads GitHub again only for what that can't say.
+    /// Shows a pull request this window created or found there already, as
+    /// that read it, and reads GitHub again only for what that can't say.
     pub(super) fn show_created_pull_request(
         &mut self,
         project: ProjectId,
