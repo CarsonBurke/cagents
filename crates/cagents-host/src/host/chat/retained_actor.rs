@@ -3818,14 +3818,16 @@ fn close_with_target_inner(
                 failed_handoff = true;
                 continue;
             }
-            HostedSession::Terminal(_) if pending_ownership => {
+            HostedSession::Terminal(_)
+                if pending_ownership && matches!(authority, CloseAuthority::Shutdown(..)) =>
+            {
                 unadopted_pending = true;
                 continue;
             }
             _ => return Err("Retained execution ownership changed to another surface".into()),
         };
         if issued != *current && !lineage.contains(current) {
-            if pending_ownership {
+            if pending_ownership && matches!(authority, CloseAuthority::Shutdown(..)) {
                 // Promotion and agent adoption commit in one transaction, so a
                 // still-pending helper never acquired this older agent binding.
                 // Retire the helper without touching the unadopted agent.
@@ -3855,7 +3857,7 @@ fn close_with_target_inner(
     let mut unpaired = None;
     if let Some((terminal, worker)) = &paired {
         close_paired_worker(host, terminal, worker, &proof)?;
-    } else if ending == Ending::Closed {
+    } else if ending == Ending::Closed && !unadopted_pending {
         // A console its helper was never paired with has no other owner.
         unpaired = super::console_relaunch::close_attached(host, source.id, &proof)?;
     }

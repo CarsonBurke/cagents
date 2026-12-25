@@ -205,7 +205,16 @@ pub(in crate::host::chat) fn cleanup_refused_start(
         }
         Ok(chat::protocol::LaunchOutcome::TeardownProved) => {
             match clear_uninstalled_startup(host, context) {
-                Ok(_) => forget_startup(host, source, context),
+                Ok(true) => forget_startup(host, source, context),
+                Ok(false) if context.startup_census_source().is_none() => {
+                    forget_startup(host, source, context);
+                }
+                Ok(false) => {
+                    tracing::warn!(
+                        chat = %source.id,
+                        "Refused retained start proved teardown, but its pending row stayed on disk"
+                    );
+                }
                 Err(error) => {
                     tracing::warn!(
                         chat = %source.id,
