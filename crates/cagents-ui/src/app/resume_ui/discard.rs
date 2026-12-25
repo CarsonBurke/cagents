@@ -107,7 +107,8 @@ impl Cagents {
     /// Lists the rows anew, choosing `card`, or the one that takes its place
     /// where it is no longer listed.
     fn relist_around(&mut self, card: CardId) -> Task<Message> {
-        let was = self.resume_ui.selected_index();
+        let was = self.resume_ui.selected_index().unwrap_or_default();
+        self.resume_ui.returning = None;
         self.resume_rows_changed(None);
         let state = &mut self.resume_ui;
         let mut listed = state.visible.iter().map(|&index| &state.rows[index]);

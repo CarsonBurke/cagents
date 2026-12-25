@@ -1254,7 +1254,8 @@ pub(super) fn admit(
     };
     // A member that was exiting when the walk read it ignores the stop, and
     // the holder reaps an orphan as soon as it has exited.
-    let Some(target) = FrozenFamily::stop(process.clone(), pidfd, deadline)? else {
+    let Some(target) = FrozenFamily::stop(&mut family.journal, process.clone(), pidfd, deadline)?
+    else {
         return Ok(Member::Vanished);
     };
     // An exited orphan, which the holder is about to reap, has nothing left
@@ -2437,7 +2438,7 @@ mod tests {
             LinuxProcfs { holder: &reaper }.supported(),
             "this kernel lacks /proc children or scheduler statistics"
         );
-        let root = RootIdentity::capture(root_pid, None, Some(&reaper)).unwrap();
+        let root = RootIdentity::capture(root_pid, None, Some(&reaper), None).unwrap();
         let deadline = Instant::now() + Duration::from_secs(10);
         let mut family = super::capture(&root, &reaper, deadline)
             .unwrap()

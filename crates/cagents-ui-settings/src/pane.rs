@@ -62,6 +62,10 @@ pub enum Action {
     ReviewUpdate,
     CheckForUpdates,
     OpenUpdateLog,
+    /// Go on to this version.
+    UpdateTo(String),
+    /// Go back to this one.
+    GoBack(String),
     #[cfg(target_os = "linux")]
     ImportBrowserLogins,
     CancelDictationDownload,
@@ -114,6 +118,21 @@ pub struct UpdateSummary {
     /// Why this window would refuse to apply `available` right now.
     pub apply_blocker: Option<Cow<'static, str>>,
     pub detail: String,
+    /// What the background service says, which takes the place of all this.
+    pub face: Option<UpdateFace>,
+}
+
+/// An update that the background service carries out by itself.
+pub struct UpdateFace {
+    pub stands: String,
+    /// The version to go on to.
+    pub offer: Option<String>,
+    /// The version to go back to.
+    pub back: Option<String>,
+    /// The address of its release notes.
+    pub notes: Option<String>,
+    /// The linked computers there is something to say about, a line each.
+    pub computers: Vec<String>,
 }
 
 const CONTENT_MAX_WIDTH: f32 = 640.0;
@@ -1096,10 +1115,16 @@ fn settings_category_controls<'a>(
             } else {
                 version().to_owned()
             };
-            let status = design::body(updates.status.clone())
+            let stands = match &updates.face {
+                Some(face) => &face.stands,
+                None => &updates.status,
+            };
+            let failed = updates.failed && updates.face.is_none();
+            let noticed = updates.noticed && updates.face.is_none();
+            let status = design::body(stands.clone())
                 .wrapping(iced::widget::text::Wrapping::Word)
                 .width(Length::Fill);
-            let status: Element<'a, Action> = if updates.failed {
+            let status: Element<'a, Action> = if failed {
                 status
                     .class(cosmic::theme::Text::Custom(design::destructive_text))
                     .into()
@@ -1110,14 +1135,28 @@ fn settings_category_controls<'a>(
             // for updates, unless a notice says it.
             let said = interaction::said(
                 widget::Id::new("settings.updates.status"),
-                (!updates.noticed).then(|| updates.status.clone()),
+                (!noticed).then(|| stands.clone()),
             );
             let mut update_row: Vec<Element<'a, Action>> = vec![
                 widget::row::with_children(vec![status, said])
                     .width(Length::Fill)
                     .into(),
             ];
-            if let Some((url, _)) = &updates.installer {
+            let installer = updates
+                .installer
+                .as_ref()
+                .filter(|_| updates.face.is_none());
+            if let Some(face) = &updates.face {
+                update_row.extend(face.notes.as_deref().map(release_notes_button));
+                if let Some(version) = &face.offer {
+                    update_row.push(
+                        ui_controls::button::primary(format!("Update to {version}"))
+                            .id(widget::Id::new("settings.updates.update"))
+                            .on_press(Action::UpdateTo(version.clone()))
+                            .into(),
+                    );
+                }
+            } else if let Some((url, _)) = installer {
                 update_row.push(release_notes_button(url));
                 update_row.push(
                     ui_controls::button::primary("Copy installer command")
@@ -1159,9 +1198,23 @@ fn settings_category_controls<'a>(
                     );
                 }
             }
+            let version = design::body(version);
+            let version: Element<'a, Action> = match updates.face.as_ref().and_then(|face| face.back.as_ref()) {
+                Some(back) => widget::row::with_children(vec![
+                    version.width(Length::Fill).into(),
+                    ui_controls::button::secondary(format!("Back to {back}"))
+                        .id(widget::Id::new("settings.updates.back"))
+                        .on_press(Action::GoBack(back.clone()))
+                        .into(),
+                ])
+                .align_y(Alignment::Center)
+                .spacing(space::S)
+                .width(Length::Fill)
+                .into(),
+                None => version.into(),
+            };
             let mut fields = vec![
-                setting_field("Version", "", design::body(version).into())
-                    .keywords("window version build"),
+                setting_field("Version", "", version).keywords("window version build"),
             ];
             if let Some(browser_frames) = &context.browser_frames {
                 fields.push(
@@ -1179,9 +1232,10 @@ fn settings_category_controls<'a>(
             }
             fields.push(setting_field(
                 "Updates",
-                match &updates.apply_blocker {
-                    Some(reason) => format!("{} {reason}", updates.detail),
-                    None => updates.detail.clone(),
+                match (&updates.face, &updates.apply_blocker) {
+                    (Some(face), _) => face.computers.join("\n"),
+                    (None, Some(reason)) => format!("{} {reason}", updates.detail),
+                    (None, None) => updates.detail.clone(),
                 },
                 {
                     let row = widget::row::with_children(update_row)
@@ -1191,7 +1245,7 @@ fn settings_category_controls<'a>(
                     // The command is shown, across the whole field,
                     // as well as copied: the person sees what they
                     // will run.
-                    match &updates.installer {
+                    match installer {
                         Some((_, command)) => widget::column::with_children(vec![
                             row.into(),
                             design::body(command.clone())
@@ -2204,21 +2258,20 @@ fn settings_layout<'a>(
         5.0 * design::GRID_UNIT
     };
 
-    let mut search = ui_controls::field::search("Search settings", query)
-        .id(settings_widgets::search_id())
-        .on_input(Action::SettingsSearchChanged)
-        .width(Length::Fill);
-    if !query.is_empty() {
-        search = search.trailing_icon(ui_controls::field::clear(Action::SettingsSearchChanged(
-            String::new(),
-        )));
-    }
+    let search = ui_controls::field::clearable(
+        ui_controls::field::search("Search settings", query)
+            .id(settings_widgets::search_id())
+            .on_input(Action::SettingsSearchChanged)
+            .width(Length::Fill),
+        query,
+        Some(Action::SettingsSearchChanged(String::new())),
+    );
     // Whether the page was saved is reported beside whatever names the page:
     // its title, or in a narrow pane the category picker, so the report never
     // adds a row that pushes the settings down under the pointer.
     let mut status = save_status(feedback, invalid.len());
     let navigation: Element<'a, Action> = if narrow {
-        let mut rows: Vec<Element<'a, Action>> = vec![search.into()];
+        let mut rows: Vec<Element<'a, Action>> = vec![search];
         // Search results span every category, so the picker gives its room
         // to them while a query is active.
         if !searching {
@@ -3712,6 +3765,7 @@ mod keyboard_table_tests {
                 installer: None,
                 apply_blocker: None,
                 detail: String::new(),
+                face: None,
             },
             browser_frames: None,
             testing_notification: false,
@@ -5856,10 +5910,16 @@ mod keyboard_table_tests {
                     )
                     .expect("combobox menu opens on chevron click");
                 let menu_node = overlay.as_overlay_mut().layout(&renderer, viewport.size());
+                // The rows around the field pass its menu on in groups as large
+                // as the window.
+                let mut menu = &menu_node;
+                while let [inner] = menu.children() {
+                    menu = inner;
+                }
                 // Option 0 is unset, 1 is DejaVu Sans Mono, 2 is Fira Code.
                 let row2_center = Point::new(
-                    menu_node.bounds().center_x(),
-                    menu_node.bounds().y
+                    menu.bounds().center_x(),
+                    menu.bounds().y
                         + design::POPOVER_INSET
                         + 2.0 * (design::DENSE_ROW_HEIGHT + design::POPOVER_ROW_GAP)
                         + design::DENSE_ROW_HEIGHT / 2.0,
@@ -6067,6 +6127,119 @@ mod keyboard_table_tests {
                     .any(|control| control.name.contains(field.label())),
                 "{query:?} no longer finds {:?}: {found:#?}",
                 field.label()
+            );
+        }
+    }
+
+    #[test]
+    fn escape_clears_settings_search_when_non_empty_and_propagates_when_empty() {
+        use iced::advanced::{
+            clipboard,
+            widget::{Id, Operation, operation},
+        };
+        use iced::runtime::{UserInterface, user_interface::Cache};
+        use iced::{Event, Rectangle, Size, mouse};
+
+        #[derive(Debug, Clone)]
+        enum Out {
+            Setting(Action),
+            Outer,
+        }
+
+        #[derive(Default)]
+        struct Focused(Option<Id>);
+        impl Operation for Focused {
+            fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+                operate(self);
+            }
+            fn focusable(
+                &mut self,
+                id: Option<&Id>,
+                _: Rectangle,
+                state: &mut dyn operation::Focusable,
+            ) {
+                if state.is_focused() {
+                    self.0 = id.cloned();
+                }
+            }
+        }
+
+        let escape = Event::Keyboard(keyboard::Event::KeyPressed {
+            key: keyboard::Key::Named(keyboard::key::Named::Escape),
+            modified_key: keyboard::Key::Named(keyboard::key::Named::Escape),
+            physical_key: keyboard::key::Physical::Unidentified(
+                keyboard::key::NativeCode::Unidentified,
+            ),
+            location: keyboard::Location::Standard,
+            modifiers: keyboard::Modifiers::empty(),
+            text: None,
+            repeat: false,
+        });
+        let draft = SettingsDraft::from_settings(&AppSettings::default());
+        let invalid = HashMap::new();
+        let context = test_context(&invalid, DictationSettings::default());
+        let mut renderer = ui_controls::accessibility_probe::headless_renderer();
+
+        for width in [400.0, 900.0] {
+            let size = Size::new(width, 800.0);
+            let build = |query: &'static str| {
+                interaction::focused_unclaimed_key(
+                    settings_layout(SettingsCategory::Appearance, &draft, query, &context, width)
+                        .map(Out::Setting),
+                    |event| {
+                        matches!(
+                            event,
+                            keyboard::Event::KeyPressed {
+                                key: keyboard::Key::Named(keyboard::key::Named::Escape),
+                                ..
+                            }
+                        )
+                        .then_some(Out::Outer)
+                    },
+                )
+            };
+
+            let mut ui = UserInterface::build(build("theme"), size, Cache::new(), &mut renderer);
+            ui.operate(
+                &renderer,
+                &mut operation::focusable::focus::<()>(settings_widgets::search_id()),
+            );
+            let mut messages = Vec::new();
+            let _ = ui.update(
+                std::slice::from_ref(&escape),
+                mouse::Cursor::Unavailable,
+                &mut renderer,
+                &mut clipboard::Null,
+                &mut messages,
+            );
+            assert!(
+                matches!(
+                    messages.as_slice(),
+                    [Out::Setting(Action::SettingsSearchChanged(value))] if value.is_empty()
+                ),
+                "width {width}: {messages:?}"
+            );
+            let mut focused = Focused::default();
+            ui.operate(&renderer, &mut focused);
+            assert_eq!(
+                focused.0,
+                Some(settings_widgets::search_id()),
+                "width {width}: focus stays in Search settings after clearing"
+            );
+
+            let cache = ui.into_cache();
+            let mut ui = UserInterface::build(build(""), size, cache, &mut renderer);
+            messages.clear();
+            let _ = ui.update(
+                std::slice::from_ref(&escape),
+                mouse::Cursor::Unavailable,
+                &mut renderer,
+                &mut clipboard::Null,
+                &mut messages,
+            );
+            assert!(
+                matches!(messages.as_slice(), [Out::Outer]),
+                "width {width}: empty Escape should propagate: {messages:?}"
             );
         }
     }

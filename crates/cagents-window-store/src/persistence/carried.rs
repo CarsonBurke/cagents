@@ -18,6 +18,8 @@
 //!   doesn't.
 //! - A new kind of key comes with facets of its own too, by which an older
 //!   version tells that it doesn't know the value.
+//! - What is too large for a value is a [file](super::CarriedFiles) that the
+//!   value names.
 //! - A value that says `"unsent": true` holds something a person typed and
 //!   hasn't sent, and a closed window that has one is not cleaned up. One that
 //!   says `"draft": true` is kept as long as the draft of a closed chat is.
@@ -50,6 +52,9 @@ use super::{
 };
 use crate::model::{CardId, WorkspaceId};
 
+/// The versions that can be gone back to refuse a higher number, and with it the
+/// update: raise it only once all of them read what it stands for. Until then
+/// what is new goes into tables of its own.
 const SCHEMA: u32 = 1;
 const FILE: &str = "carried.sqlite3";
 
@@ -184,17 +189,11 @@ impl CarriedState {
     /// What `database`'s window carries, read beside a window that has it
     /// open. Changes nothing.
     pub fn read(database: &Path) -> Result<Self> {
-        let path = carried_path(database);
+        let path = Carried::path_beside(database);
         if !path.try_exists()? {
             return Ok(Self::default());
         }
-        let connection = Connection::open_with_flags(
-            crate::secure_file::sqlite_path(&path),
-            OpenFlags::SQLITE_OPEN_READ_ONLY
-                | OpenFlags::SQLITE_OPEN_NO_MUTEX
-                | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-        )?;
-        connection.busy_timeout(DEFAULT_BUSY_TIMEOUT)?;
+        let connection = connect(&path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         let mut state = Self::default();
         state.load(&connection, &[], None)?;
         Ok(state)
@@ -383,11 +382,41 @@ impl std::fmt::Debug for Carried {
     }
 }
 
-fn carried_path(database: &Path) -> PathBuf {
-    database.with_file_name(FILE)
-}
-
 impl Carried {
+    /// Where the window whose store is `database` keeps what it carries.
+    pub fn path_beside(database: &Path) -> PathBuf {
+        database.with_file_name(FILE)
+    }
+
+    /// Opens a copy of such a file, which nothing else has open, as a window
+    /// does, and reads all of it.
+    pub fn try_out(path: &Path) -> Result<()> {
+        CarriedState::default().load(&open(path)?, &[], None)?;
+        Ok(())
+    }
+
+    /// Writes to a copy of such a file what a window writes.
+    pub fn try_writing(path: &Path) -> Result<()> {
+        let mut connection = open(path)?;
+        let saved = Saved {
+            generation: 0,
+            mark: None,
+        };
+        let mut found = CarriedState::default();
+        let (mut change, _) = take_over(&mut connection, &[], &saved, &mut found)?;
+        let names = [CarriedKey::Window, CarriedKey::Card(CardId::new())].map(|key| (key, FILE));
+        for json in [Some("0"), Some("1"), None] {
+            change += 1;
+            let json: Option<Arc<str>> = json.map(Into::into);
+            let changes = names.map(|name| {
+                let json = json.clone();
+                (name, Value { json, change })
+            });
+            write(&mut connection, &changes, change)?;
+        }
+        Ok(())
+    }
+
     /// Opens what the window that saves `workspace` in `store` carries, which
     /// only that window may do. `facets` are all that this version keeps up
     /// to date.
@@ -410,7 +439,7 @@ impl Carried {
         facets: &[&'static str],
         found: &mut CarriedState,
     ) -> Result<Self> {
-        let path = carried_path(&store.path);
+        let path = Self::path_beside(&store.path);
         let (generation, mark) = store.carried_mark(workspace)?;
         let saved = Saved { generation, mark };
         let mut connection = match open_or_replace(&path) {
@@ -619,6 +648,19 @@ impl CarriedBarrier {
         }
         true
     }
+
+    /// Has all of it written once more, because another program had the file
+    /// for a while: one of another version marks what it doesn't know.
+    pub fn write_again(&self) {
+        let (lock, changed) = &*self.0;
+        if let Ok(mut waiting) = lock.lock() {
+            waiting.all_again();
+            waiting.written = 0;
+            waiting.since.get_or_insert_with(Instant::now);
+            waiting.flushing = true;
+            changed.notify_all();
+        }
+    }
 }
 
 impl Drop for Carried {
@@ -644,7 +686,7 @@ fn end((lock, changed): &(Mutex<Waiting>, Condvar)) {
     changed.notify_all();
 }
 
-fn check_schema(connection: &Connection) -> Result<u32> {
+pub(super) fn check_schema(connection: &Connection) -> Result<u32> {
     let found: u32 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
     if found > SCHEMA {
         return Err(StoreError::UnsupportedSchema {
@@ -680,12 +722,10 @@ fn replace(path: &Path) -> Result<Connection> {
     open(path)
 }
 
-fn connect(path: &Path) -> Result<Connection> {
+pub(super) fn connect(path: &Path, access: OpenFlags) -> Result<Connection> {
     let connection = Connection::open_with_flags(
         crate::secure_file::sqlite_path(path),
-        OpenFlags::SQLITE_OPEN_READ_WRITE
-            | OpenFlags::SQLITE_OPEN_NO_MUTEX
-            | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        access | OpenFlags::SQLITE_OPEN_NO_MUTEX | OpenFlags::SQLITE_OPEN_NOFOLLOW,
     )?;
     connection.busy_timeout(DEFAULT_BUSY_TIMEOUT)?;
     Ok(connection)
@@ -696,7 +736,7 @@ fn connect(path: &Path) -> Result<Connection> {
 /// [`sync_changes`] does all that on a thread of its own.
 fn open(path: &Path) -> Result<Connection> {
     prepare_private_database(path)?;
-    let connection = connect(path)?;
+    let connection = connect(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
     let found = check_schema(&connection)?;
     connection.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
     connection.execute_batch(
@@ -872,6 +912,7 @@ fn write_changes(
             }
             // The new file has none of what was written before.
             Err(_) if emptied => {
+                waiting.written = 0;
                 waiting.all_again();
                 waiting.since = Some(now);
                 waiting.flushing = true;
@@ -951,7 +992,11 @@ fn sync(path: &Path) -> Result<()> {
     if log.metadata()?.len() > FOLD_LOG_AT {
         // Keeps nobody from writing meanwhile. The writer starts the log over
         // once all of it is in the database.
-        connect(path)?.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |_| Ok(()))?;
+        connect(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?.query_row(
+            "PRAGMA wal_checkpoint(PASSIVE)",
+            [],
+            |_| Ok(()),
+        )?;
     }
     Ok(())
 }
@@ -1028,7 +1073,7 @@ mod tests {
         }
 
         fn path(&self) -> PathBuf {
-            carried_path(&self.store.path)
+            Carried::path_beside(&self.store.path)
         }
 
         /// Saves the window as one that carried `changes` does, or as one that
@@ -1092,6 +1137,27 @@ mod tests {
 
     fn text(text: &str, missed: bool) -> Option<(String, bool)> {
         Some((text.to_owned(), missed))
+    }
+
+    /// The next program of a window can fail after it took over.
+    #[test]
+    fn what_another_version_passed_over_counts_again_for_the_one_that_goes_on() {
+        let window = Window::new();
+        let (carried, _) = window.open();
+        carried.keep(CarriedKey::Window, "draft", &"typed");
+        assert!(written(&carried));
+        drop(window.open_with(&["reading"]));
+        let missed = || {
+            let (_, missed) = (window.read())
+                .take::<String>(CarriedKey::Window, "draft")
+                .unwrap();
+            missed
+        };
+        assert!(missed());
+
+        carried.barrier().write_again();
+        assert!(carried.barrier().flush(Duration::from_secs(5)));
+        assert!(!missed());
     }
 
     #[test]

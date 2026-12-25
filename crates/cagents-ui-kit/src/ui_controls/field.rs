@@ -80,6 +80,54 @@ pub fn clear<'a, Message: Clone + 'a>(on_clear: Message) -> Element<'a, Message>
     crate::interaction::tooltip(control, "Clear")
 }
 
+/// `field`, holding `query`, with the [`clear`] control while it holds text,
+/// and Escape in it doing what that control does.
+///
+/// The control sits inside the field, so Tab passes over it with the field:
+/// Escape is its keyboard path, as in every filter that folds into a button.
+/// With nothing to clear, or `on_clear` absent while the field stands down,
+/// Escape is left to the field and the view around it.
+pub fn clearable<'a, Message: Clone + 'static>(
+    field: TextInput<'a, Message>,
+    query: &str,
+    on_clear: Option<Message>,
+) -> Element<'a, Message> {
+    clearable_with_keys(field, query, on_clear, |_| None)
+}
+
+/// A [`clearable`] field that also answers other keys with `on_key`, such as
+/// a list it drives, before the field takes them.
+pub fn clearable_with_keys<'a, Message: Clone + 'static>(
+    field: TextInput<'a, Message>,
+    query: &str,
+    on_clear: Option<Message>,
+    on_key: impl Fn(&iced::keyboard::Event) -> Option<Message> + 'a,
+) -> Element<'a, Message> {
+    let on_clear = on_clear.filter(|_| !query.is_empty());
+    let field = match &on_clear {
+        Some(message) => field.trailing_icon(clear(message.clone())),
+        None => field,
+    };
+    // Always wrapped, so the first keystroke keeps the field's state and
+    // focus rather than rebuilding it inside a new parent.
+    crate::interaction::focused_key(field, move |event| match &on_clear {
+        Some(message) if is_clear_escape(event) => Some(message.clone()),
+        _ => on_key(event),
+    })
+}
+
+fn is_clear_escape(event: &iced::keyboard::Event) -> bool {
+    matches!(
+        event,
+        iced::keyboard::Event::KeyPressed {
+            key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape),
+            modifiers,
+            repeat: false,
+            ..
+        } if modifiers.difference(iced::keyboard::Modifiers::CAPS_LOCK).is_empty()
+    )
+}
+
 /// A choice among a few named options, in the shell's own shape.
 pub fn select<'a, S, Message>(
     options: impl Into<Cow<'a, [S]>>,
@@ -350,5 +398,272 @@ mod tests {
             design::list::INSET + design::list::ICON / 2.0
         );
         assert_eq!(text.x, design::list::label_offset());
+    }
+
+    #[test]
+    fn clearable_escape_clears_only_when_focused_and_non_empty_and_keeps_focus() {
+        use cosmic::iced::advanced::{
+            clipboard,
+            widget::{Id, Operation, operation},
+        };
+        use cosmic::iced::runtime::{UserInterface, user_interface::Cache};
+        use cosmic::iced::{Event, Rectangle, Size, keyboard, mouse};
+
+        #[derive(Debug, Clone, PartialEq, Eq)]
+        enum Msg {
+            Input,
+            Clear,
+            Step,
+            Outer,
+        }
+
+        #[derive(Default)]
+        struct Focused(Option<Id>);
+        impl Operation for Focused {
+            fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+                operate(self);
+            }
+            fn focusable(
+                &mut self,
+                id: Option<&Id>,
+                _: Rectangle,
+                state: &mut dyn operation::Focusable,
+            ) {
+                if state.is_focused() {
+                    self.0 = id.cloned();
+                }
+            }
+        }
+
+        let key_with =
+            |named: keyboard::key::Named, modifiers: keyboard::Modifiers, repeat: bool| {
+                Event::Keyboard(keyboard::Event::KeyPressed {
+                    key: keyboard::Key::Named(named),
+                    modified_key: keyboard::Key::Named(named),
+                    physical_key: keyboard::key::Physical::Unidentified(
+                        keyboard::key::NativeCode::Unidentified,
+                    ),
+                    location: keyboard::Location::Standard,
+                    modifiers,
+                    text: None,
+                    repeat,
+                })
+            };
+        let escape = key_with(
+            keyboard::key::Named::Escape,
+            keyboard::Modifiers::empty(),
+            false,
+        );
+        let down = key_with(
+            keyboard::key::Named::ArrowDown,
+            keyboard::Modifiers::empty(),
+            false,
+        );
+        let id = Id::from("clearable.search");
+        let build = |query: &'static str, enabled: bool| -> Element<'static, Msg> {
+            let field = search("Search", query)
+                .id(id.clone())
+                .on_input(|_| Msg::Input)
+                .width(Length::Fill);
+            let element = clearable_with_keys(field, query, enabled.then_some(Msg::Clear), |ev| {
+                matches!(
+                    ev,
+                    keyboard::Event::KeyPressed {
+                        key: keyboard::Key::Named(keyboard::key::Named::ArrowDown),
+                        ..
+                    }
+                )
+                .then_some(Msg::Step)
+            });
+            crate::interaction::focused_unclaimed_key(element, |ev| {
+                crate::ui_controls::is_escape(ev).then_some(Msg::Outer)
+            })
+        };
+        let focused_id = |ui: &mut UserInterface<'_, Msg, cosmic::Theme, cosmic::Renderer>,
+                          renderer: &cosmic::Renderer| {
+            let mut probe = Focused::default();
+            ui.operate(renderer, &mut probe);
+            probe.0
+        };
+
+        let mut renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+        let size = Size::new(280.0, 80.0);
+
+        // Unfocused non-empty field does not steal Escape.
+        {
+            let mut ui =
+                UserInterface::build(build("needle", true), size, Cache::new(), &mut renderer);
+            let mut messages = Vec::new();
+            let (_, statuses) = ui.update(
+                std::slice::from_ref(&escape),
+                mouse::Cursor::Unavailable,
+                &mut renderer,
+                &mut clipboard::Null,
+                &mut messages,
+            );
+            assert!(messages.is_empty(), "{messages:?}");
+            assert_eq!(statuses, [iced::event::Status::Ignored]);
+        }
+
+        // Focus persists across empty -> non-empty transition, ArrowDown still
+        // reaches `on_key`, Escape clears and keeps focus, and a second Escape
+        // on the now-empty field propagates to the surrounding wrapper.
+        let mut cache = Cache::new();
+        {
+            let mut ui = UserInterface::build(build("", true), size, cache, &mut renderer);
+            ui.operate(
+                &renderer,
+                &mut operation::focusable::focus::<()>(id.clone()),
+            );
+            assert_eq!(focused_id(&mut ui, &renderer), Some(id.clone()));
+            cache = ui.into_cache();
+        }
+        {
+            let mut ui = UserInterface::build(build("needle", true), size, cache, &mut renderer);
+            assert_eq!(
+                focused_id(&mut ui, &renderer),
+                Some(id.clone()),
+                "typing keeps the field's state and focus"
+            );
+            let mut messages = Vec::new();
+            let (_, statuses) = ui.update(
+                std::slice::from_ref(&down),
+                mouse::Cursor::Unavailable,
+                &mut renderer,
+                &mut clipboard::Null,
+                &mut messages,
+            );
+            assert_eq!(messages, [Msg::Step]);
+            assert_eq!(statuses, [iced::event::Status::Captured]);
+
+            messages.clear();
+            let (_, statuses) = ui.update(
+                std::slice::from_ref(&escape),
+                mouse::Cursor::Unavailable,
+                &mut renderer,
+                &mut clipboard::Null,
+                &mut messages,
+            );
+            assert_eq!(messages, [Msg::Clear]);
+            assert_eq!(statuses, [iced::event::Status::Captured]);
+            assert_eq!(
+                focused_id(&mut ui, &renderer),
+                Some(id.clone()),
+                "clearing by Escape keeps focus in the field"
+            );
+            cache = ui.into_cache();
+        }
+        {
+            let mut ui = UserInterface::build(build("", true), size, cache, &mut renderer);
+            let mut messages = Vec::new();
+            let (_, statuses) = ui.update(
+                std::slice::from_ref(&escape),
+                mouse::Cursor::Unavailable,
+                &mut renderer,
+                &mut clipboard::Null,
+                &mut messages,
+            );
+            assert_eq!(
+                messages,
+                [Msg::Outer],
+                "Escape in an empty field propagates to the surrounding view"
+            );
+            assert_eq!(statuses, [iced::event::Status::Captured]);
+        }
+
+        // Standing down (`on_clear: None`, e.g. under a modal) leaves Escape alone.
+        {
+            let mut ui =
+                UserInterface::build(build("needle", false), size, Cache::new(), &mut renderer);
+            ui.operate(
+                &renderer,
+                &mut operation::focusable::focus::<()>(id.clone()),
+            );
+            let mut messages = Vec::new();
+            let _ = ui.update(
+                std::slice::from_ref(&escape),
+                mouse::Cursor::Unavailable,
+                &mut renderer,
+                &mut clipboard::Null,
+                &mut messages,
+            );
+            assert_eq!(messages, [Msg::Outer]);
+        }
+
+        // Modified Escape does not clear, while Caps Lock alone does not block
+        // plain Escape.
+        for modifiers in [keyboard::Modifiers::SHIFT, keyboard::Modifiers::CTRL] {
+            let event = key_with(keyboard::key::Named::Escape, modifiers, false);
+            let mut ui =
+                UserInterface::build(build("needle", true), size, Cache::new(), &mut renderer);
+            ui.operate(
+                &renderer,
+                &mut operation::focusable::focus::<()>(id.clone()),
+            );
+            let mut messages = Vec::new();
+            let _ = ui.update(
+                std::slice::from_ref(&event),
+                mouse::Cursor::Unavailable,
+                &mut renderer,
+                &mut clipboard::Null,
+                &mut messages,
+            );
+            assert_eq!(
+                messages,
+                [Msg::Outer],
+                "modifiers={modifiers:?} must not clear"
+            );
+        }
+
+        // The press that clears never reaches the field, which takes the
+        // repeats of a key it didn't see go down without answering them. So an
+        // Escape held down clears once, and doesn't go on to the view around.
+        for query in ["needle", ""] {
+            let held = key_with(
+                keyboard::key::Named::Escape,
+                keyboard::Modifiers::empty(),
+                true,
+            );
+            let mut ui =
+                UserInterface::build(build(query, true), size, Cache::new(), &mut renderer);
+            ui.operate(
+                &renderer,
+                &mut operation::focusable::focus::<()>(id.clone()),
+            );
+            let mut messages = Vec::new();
+            let (_, statuses) = ui.update(
+                std::slice::from_ref(&held),
+                mouse::Cursor::Unavailable,
+                &mut renderer,
+                &mut clipboard::Null,
+                &mut messages,
+            );
+            assert!(messages.is_empty(), "query={query:?}: {messages:?}");
+            assert_eq!(statuses, [iced::event::Status::Captured]);
+            assert_eq!(focused_id(&mut ui, &renderer), Some(id.clone()));
+        }
+        {
+            let caps_escape = key_with(
+                keyboard::key::Named::Escape,
+                keyboard::Modifiers::CAPS_LOCK,
+                false,
+            );
+            let mut ui =
+                UserInterface::build(build("needle", true), size, Cache::new(), &mut renderer);
+            ui.operate(
+                &renderer,
+                &mut operation::focusable::focus::<()>(id.clone()),
+            );
+            let mut messages = Vec::new();
+            let _ = ui.update(
+                std::slice::from_ref(&caps_escape),
+                mouse::Cursor::Unavailable,
+                &mut renderer,
+                &mut clipboard::Null,
+                &mut messages,
+            );
+            assert_eq!(messages, [Msg::Clear]);
+            assert_eq!(focused_id(&mut ui, &renderer), Some(id));
+        }
     }
 }

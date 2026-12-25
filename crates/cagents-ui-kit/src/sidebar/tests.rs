@@ -1715,6 +1715,24 @@ fn navigation_cache_tracks_active_worktree_open_panes_editors_and_project_change
     assert_ne!(previous, sidebar_props(&model, &state));
 }
 
+/// A browser pane whose page asks something is marked until the page is
+/// answered or the pane is gone.
+#[test]
+fn a_page_dialog_marks_its_pane_until_either_goes() {
+    let (first, second) = (CardId::new(), CardId::new());
+    let mut state = SidebarState::default();
+    let marks = |state: &SidebarState| [first, second].map(|id| state.card_attention(id).state());
+    let asks = Some(AttentionState::Question);
+    assert!(state.set_page_dialogs(BTreeSet::from([first, second])));
+    assert!(!state.set_page_dialogs(BTreeSet::from([first, second])));
+    assert_eq!(marks(&state), [asks, asks]);
+    assert!(state.set_page_dialogs(BTreeSet::from([second])));
+    assert_eq!(marks(&state), [None, asks]);
+    state.forget_card_attention(second);
+    assert_eq!(marks(&state), [None, None]);
+    assert!(!state.set_page_dialogs(BTreeSet::new()));
+}
+
 /// Verifies `SidebarProjectsProps` invalidation precision:
 /// 1. Unowned card-level attention updates (e.g. `set_approval_requests` on an
 ///    unowned card) do not COW-clone `nav` or rebuild the list, while an owned
@@ -8906,6 +8924,36 @@ fn a_message_read_to_amend_never_reaches_another_commit() {
     merging.operation = Some(merge_in_progress(Some("Merge branch 'feature'")));
     state.adopt_operation_message(&merging);
     assert_eq!(state.commit_message(), "Merge branch 'feature'");
+}
+
+#[test]
+fn parked_amend_draft_receives_read_when_no_worktree_is_active() {
+    let key = main_key();
+    let model = panel_model();
+    let mut source = SourceControlModel::ready(key.clone(), &snapshot());
+    let head = "1111111111111111111111111111111111111111";
+    source.head_oid = Some(head.into());
+
+    let mut state = panel_state(&model);
+    state.apply(&SidebarAction::AmendChanged {
+        key: key.clone(),
+        amend: true,
+    });
+    assert_eq!(state.wants_amended_message(&source).as_deref(), Some(head));
+
+    // Unbind the active worktree (parking main's amend draft) before the
+    // commit message read completes.
+    assert!(state.sync_active_worktree(&model, &SidebarFocus::Removed));
+    assert_eq!(state.active_worktree(), None);
+
+    state.apply(&SidebarAction::AmendedMessageRead {
+        key: key.clone(),
+        head: head.into(),
+        message: Some("Parked amend message".into()),
+    });
+
+    assert!(state.sync_active_worktree(&model, &focus_on(&key)));
+    assert_eq!(state.commit_message(), "Parked amend message");
 }
 
 #[test]
@@ -23646,6 +23694,8 @@ fn change_branch_and_commit_rows_show_full_path_tooltips_without_repeating_descr
     use std::time::{Duration, Instant};
 
     let deep_dir = "some/deeply/nested/dir";
+    // Its row shows only what `some` above it leaves out, and is named in full.
+    let deep_folder = format!("Folder {deep_dir}");
     let deep_file = "some/deeply/nested/dir/very_long_distinguishing_name.rs";
     let sibling_file = "some/sibling.rs";
     let rename_old = "old/deep/before.rs";
@@ -23815,7 +23865,7 @@ fn change_branch_and_commit_rows_show_full_path_tooltips_without_repeating_descr
 
     // Changes tab — tree mode (nested compact folder + all four groups + rename).
     for (button_name, expected) in [
-        ("Folder deeply/nested/dir".to_owned(), deep_dir.to_owned()),
+        (deep_folder.clone(), deep_dir.to_owned()),
         (format!("M {deep_file}"), deep_file.to_owned()),
         (format!("R {rename_label}"), rename_label.clone()),
         (
@@ -23848,7 +23898,7 @@ fn change_branch_and_commit_rows_show_full_path_tooltips_without_repeating_descr
             .map(|(_, description)| description.as_str())
             .unwrap_or_else(|| panic!("missing a11y node {name:?}"))
     };
-    assert_eq!(description_of("Folder deeply/nested/dir"), "");
+    assert_eq!(description_of(&deep_folder), "");
     assert_eq!(
         description_of(&format!("M {deep_file}")),
         "Space stages it, Delete discards its changes"
@@ -23873,7 +23923,7 @@ fn change_branch_and_commit_rows_show_full_path_tooltips_without_repeating_descr
     });
     state.changes_tab = ChangesTab::Branch;
     for (button_name, expected) in [
-        ("Folder deeply/nested/dir".to_owned(), deep_dir.to_owned()),
+        (deep_folder.clone(), deep_dir.to_owned()),
         (deep_file.to_owned(), deep_file.to_owned()),
         (rename_label.clone(), rename_label.clone()),
     ] {
@@ -23883,7 +23933,7 @@ fn change_branch_and_commit_rows_show_full_path_tooltips_without_repeating_descr
     }
     let branch_descriptions =
         accessible_descriptions(&renderer, git_panel(&model, &state, 380.0, false));
-    for name in ["Folder deeply/nested/dir".to_owned(), deep_file.to_owned()] {
+    for name in [deep_folder, deep_file.to_owned()] {
         let (_, desc) = branch_descriptions
             .iter()
             .find(|(label, _)| label == &name)
@@ -24024,4 +24074,147 @@ fn a_change_row_shows_only_one_tooltip_between_its_path_and_hover_actions() {
         "on Discard action"
     );
     assert_eq!(rest(on_row), (Some(path.to_owned()), 1), "back on the row");
+}
+
+#[test]
+fn escape_clears_files_filter_when_non_empty_and_propagates_when_empty() {
+    use cosmic::iced::advanced::{
+        clipboard,
+        widget::{Operation, operation},
+    };
+    use cosmic::iced::runtime::{UserInterface, user_interface::Cache};
+    use cosmic::iced::{Event, Rectangle, Size, keyboard, mouse};
+
+    #[derive(Debug, Clone)]
+    enum Out {
+        Sidebar(SidebarAction),
+        Outer,
+    }
+
+    #[derive(Default)]
+    struct Focused(Option<widget::Id>);
+    impl Operation for Focused {
+        fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
+            visit(self);
+        }
+        fn focusable(
+            &mut self,
+            id: Option<&widget::Id>,
+            _: Rectangle,
+            state: &mut dyn operation::Focusable,
+        ) {
+            if state.is_focused() {
+                self.0 = id.cloned();
+            }
+        }
+    }
+
+    let escape = Event::Keyboard(keyboard::Event::KeyPressed {
+        key: keyboard::Key::Named(keyboard::key::Named::Escape),
+        modified_key: keyboard::Key::Named(keyboard::key::Named::Escape),
+        physical_key: keyboard::key::Physical::Unidentified(
+            keyboard::key::NativeCode::Unidentified,
+        ),
+        location: keyboard::Location::Standard,
+        modifiers: keyboard::Modifiers::empty(),
+        text: None,
+        repeat: false,
+    });
+    let previous = RepoPath::parse(Path::new("other.txt")).unwrap();
+    let source = SourceControlModel::directory(main_key(), &[previous]);
+    let model = panel_model().with_source_control(Some(source));
+    let mut state = panel_state(&model);
+    state.files_filter_open = true;
+    state.files_query = "note".into();
+    let id = files_filter_focus_id(&main_key());
+    fn wrap<'a>(
+        model: &'a SidebarModel,
+        state: &'a SidebarState,
+        modal_open: bool,
+    ) -> Element<'a, Out> {
+        crate::interaction::focused_unclaimed_key(
+            worktree_sidebar(model, state, 380.0, modal_open, WorktreePanel::Files, false)
+                .map(Out::Sidebar),
+            |event| crate::ui_controls::is_escape(event).then_some(Out::Outer),
+        )
+    }
+    let size = Size::new(380.0, 600.0);
+    let mut renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+
+    let cache = {
+        let mut ui = UserInterface::build(
+            wrap(&model, &state, false),
+            size,
+            Cache::new(),
+            &mut renderer,
+        );
+        ui.operate(
+            &renderer,
+            &mut operation::focusable::focus::<()>(id.clone()),
+        );
+        let mut messages = Vec::new();
+        let _ = ui.update(
+            std::slice::from_ref(&escape),
+            mouse::Cursor::Unavailable,
+            &mut renderer,
+            &mut clipboard::Null,
+            &mut messages,
+        );
+        assert!(
+            matches!(
+                messages.as_slice(),
+                [Out::Sidebar(SidebarAction::FilesQueryChanged { key, query })]
+                    if *key == main_key() && query.is_empty()
+            ),
+            "{messages:?}"
+        );
+        let mut focused = Focused::default();
+        ui.operate(&renderer, &mut focused);
+        assert_eq!(focused.0, Some(id.clone()));
+        ui.into_cache()
+    };
+
+    state.apply(&SidebarAction::FilesQueryChanged {
+        key: main_key(),
+        query: String::new(),
+    });
+    {
+        let mut ui = UserInterface::build(wrap(&model, &state, false), size, cache, &mut renderer);
+        let mut messages = Vec::new();
+        let _ = ui.update(
+            std::slice::from_ref(&escape),
+            mouse::Cursor::Unavailable,
+            &mut renderer,
+            &mut clipboard::Null,
+            &mut messages,
+        );
+        assert!(
+            matches!(messages.as_slice(), [Out::Outer]),
+            "empty Escape should propagate: {messages:?}"
+        );
+    }
+
+    // While a modal is open, Escape must not clear the filter beneath it.
+    state.files_query = "note".into();
+    {
+        let mut ui = UserInterface::build(
+            wrap(&model, &state, true),
+            size,
+            Cache::new(),
+            &mut renderer,
+        );
+        ui.operate(&renderer, &mut operation::focusable::focus::<()>(id));
+        let mut messages = Vec::new();
+        let _ = ui.update(
+            std::slice::from_ref(&escape),
+            mouse::Cursor::Unavailable,
+            &mut renderer,
+            &mut clipboard::Null,
+            &mut messages,
+        );
+        assert!(
+            matches!(messages.as_slice(), [Out::Outer]),
+            "modal_open Escape should propagate: {messages:?}"
+        );
+    }
 }

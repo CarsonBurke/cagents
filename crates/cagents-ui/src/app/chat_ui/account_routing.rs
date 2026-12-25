@@ -2599,6 +2599,7 @@ impl Cagents {
         // pending, so what happened to it during the wait is read from the
         // connection itself.
         let mut pending_before_disconnect = None;
+        let mut restored_waiting = false;
         if let Some(handle) = runtime.handle().cloned() {
             runtime.refresh();
             if !handle.is_connected() {
@@ -2607,7 +2608,7 @@ impl Cagents {
                         runtime,
                         card_activity,
                     );
-                runtime.set_disconnected(true);
+                restored_waiting = runtime.set_disconnected(true);
             }
         }
         let disconnected = runtime.disconnected;
@@ -2640,6 +2641,9 @@ impl Cagents {
                 .note_disconnected(session.id, pending_before_disconnect);
         }
         self.commit_chat_session(card, session);
+        if restored_waiting {
+            self.persist();
+        }
         if disconnected {
             self.observe_agent_activity_for_card(card, None);
         } else {
@@ -2760,7 +2764,7 @@ impl Cagents {
         let opening = || {
             if self.chat_awaiting_admission(target.card) {
                 Some(SendRefusal::AwaitingAdmission)
-            } else if self.chat_start_pending(target.card) {
+            } else if self.chat_start_refuses_sending(target.card) {
                 Some(SendRefusal::Starting)
             } else {
                 None
@@ -2860,7 +2864,7 @@ impl Cagents {
         let runtime = self.chat_runtime(target)?;
         let opening = self.chat_closed_elsewhere(target.card)
             || self.chat_awaiting_admission(target.card)
-            || self.chat_start_pending(target.card);
+            || self.chat_start_refuses_sending(target.card);
         if !opening && runtime.choosing_attachments() {
             return Some(CHOOSING_REFUSAL.into());
         }

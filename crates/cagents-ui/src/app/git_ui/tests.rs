@@ -3318,6 +3318,110 @@ fn failed_remote_refresh_keeps_open_archive_until_local_reset() {
     assert!(!app.sidebar_model.projects[0].github_ready);
 }
 
+/// An app whose checkout has a commit its open pull request doesn't, whose
+/// lookup found checks running before the listing saw them fail. GitHub then
+/// can't be read.
+fn failed_refresh_after_listing(root: &Path) -> (Cagents, ProjectState) {
+    use crate::{sidebar::CheckStatus, work::Read};
+    let (snapshot, key, mut archived) = archived_fixture(root);
+    git(root, &["commit", "--allow-empty", "-m", "not pushed"]);
+    let (snapshot, _) = read_local(
+        ProjectId::new(),
+        snapshot,
+        git_watch::Change {
+            topology: true,
+            ..Default::default()
+        },
+        CancellationToken::default(),
+    )
+    .unwrap();
+    archived.validated_head = snapshot.worktrees[0].0.head_oid.clone().unwrap();
+    assert_ne!(archived.validated_head, archived.pull_request.head_ref_oid);
+    let with_checks = |state: &str| {
+        let mut pr = archived.pull_request.clone();
+        pr.state.0 = "OPEN".into();
+        pr.status_check_rollup = Some(
+            serde_json::from_value(serde_json::json!([
+                {"__typename": "StatusContext", "context": "All checks", "state": state},
+            ]))
+            .unwrap(),
+        );
+        pr
+    };
+    let listed = with_checks("FAILURE");
+    let association = ArchivedWorktreePr {
+        pull_request: with_checks("PENDING"),
+        read: Some(Read::new("me", 1_000)),
+        ..archived.clone()
+    };
+    let (mut app, project) = catalog_app(&snapshot);
+    apply_local(&mut app.sidebar_model.projects[0], &snapshot, None);
+    for result in [
+        Ok(RemoteRead {
+            availability: GitHubAvailability::Ready {
+                repository_key: key,
+                pull_requests: vec![(listed, Vec::new())],
+                read: Some(Read::new("me", 2_000)),
+            },
+            archived: ArchivedPrRefresh {
+                associations: vec![association],
+                ..Default::default()
+            },
+            binding: None,
+        }),
+        Err("fixture remote unavailable".into()),
+    ] {
+        drop(app.update_git(Action::Remote {
+            project: project.id,
+            generation: 1,
+            result,
+        }));
+        assert_eq!(
+            attached_checks(&app),
+            Some((CheckStatus::Failing, Some(2_000)))
+        );
+    }
+    (app, project)
+}
+
+fn attached_checks(app: &Cagents) -> Option<(crate::sidebar::CheckStatus, Option<u64>)> {
+    app.sidebar_model.projects[0].worktrees[0]
+        .pull_request()
+        .map(|pr| (pr.checks, pr.read_at))
+}
+
+#[test]
+fn a_local_read_keeps_the_listings_checks_after_a_failed_refresh() {
+    let directory = tempfile::tempdir().unwrap();
+    let (mut app, project) = failed_refresh_after_listing(directory.path());
+    fs::write(directory.path().join("tracked.txt"), "ordinary edit\n").unwrap();
+    let read = read_worktree(&app, project.id);
+    drop(app.update_git(Action::Read {
+        project: project.id,
+        generation: 1,
+        result: Ok(Box::new(read.into())),
+    }));
+    assert!(!app.sidebar_model.projects[0].github_ready);
+    assert_eq!(
+        attached_checks(&app),
+        Some((crate::sidebar::CheckStatus::Failing, Some(2_000)))
+    );
+}
+
+#[test]
+fn a_reset_after_a_failed_refresh_drops_a_listed_pull_request() {
+    let directory = tempfile::tempdir().unwrap();
+    let (mut app, project) = failed_refresh_after_listing(directory.path());
+    git(directory.path(), &["reset", "--hard", "main"]);
+    let read = read_worktree(&app, project.id);
+    drop(app.update_git(Action::Read {
+        project: project.id,
+        generation: 1,
+        result: Ok(Box::new(read.into())),
+    }));
+    assert_eq!(attached_checks(&app), None);
+}
+
 fn catalog_plan(project: ProjectId, snapshot: &Snapshot) -> git_watch::Project {
     git_watch::Project::read_changed(
         project,
@@ -4184,9 +4288,9 @@ fn source_control_untracked_status_survives_membership_read_after_leaving_panel(
     );
 
     // Leaving Source Control (e.g. switching to the Worktrees pane) triggers a
-    // membership-only local read while `workspace_shown()` is false.
-    app.context_sections
-        .set_open(context_sections::Section::Workspace, false);
+    // membership-only local read while `workspace_shown()` is false. A terminal
+    // pane folds its workspace section per-pane rather than via the window fold.
+    app.pane_inspectors.set_workspace_folded(card, true);
     drop(app.project_workspace(false));
     assert!(app.workspace_view_shown().is_none());
 
@@ -4232,4 +4336,96 @@ fn source_control_untracked_status_survives_membership_read_after_leaving_panel(
     })));
     assert_eq!(sidebar::worktree_indicators(row(&app)).dirty_count, None);
     assert_eq!(sidebar::worktree_indicators(row(&app)).dirty, None);
+}
+
+#[test]
+fn apply_local_with_panels_preserves_secondary_inspector_untracked_counts() {
+    let directory = tempfile::tempdir().unwrap();
+    let root_a = directory.path().join("repo");
+    let _ = fixture(&root_a);
+    let root_b = directory.path().join("wt-b");
+    git(
+        &root_a,
+        &["worktree", "add", "-b", "feature", root_b.to_str().unwrap()],
+    );
+
+    let service = RepositoryService::system("git");
+    let cancellation = CancellationToken::default();
+    let repository = service.discover(&root_a, &cancellation).unwrap();
+    let worktrees: Vec<(WorktreeRecord, Option<StatusSnapshot>)> = service
+        .list_worktrees(&repository.common_dir, &cancellation)
+        .unwrap()
+        .into_iter()
+        .map(|record| {
+            let status = service
+                .status_with_untracked(&record.path, false, &cancellation)
+                .unwrap();
+            (record, Some(status))
+        })
+        .collect();
+    assert_eq!(worktrees.len(), 2);
+
+    let project_id = ProjectId::new();
+    let mut project = SidebarProject::new(
+        project_id,
+        repository.id,
+        "Checkout".into(),
+        repository.common_dir.clone(),
+        worktrees
+            .iter()
+            .map(|(record, status)| SidebarWorktree::from_repository(record, status.as_ref()))
+            .collect(),
+        Vec::new(),
+    );
+    let snapshot = Snapshot {
+        repository,
+        primary: None,
+        default_remote: None,
+        worktrees: worktrees.clone(),
+        unavailable_checkouts: BTreeSet::new(),
+        status_reads: HashMap::new(),
+        heads: HashMap::new(),
+        tracks: HashMap::new(),
+        pushed: None,
+        archived: Arc::new(ArchivedPrs::default()),
+    };
+
+    let make_panel = |record: &WorktreeRecord, untracked: u32| {
+        let key = ActiveWorktreeKey {
+            project_id,
+            worktree_id: record.id,
+            canonical_path: record.path.clone(),
+        };
+        let repo_snapshot = Arc::new(crate::repository::RepositorySnapshot {
+            status: StatusSnapshot {
+                dirty: crate::repository::DirtyState {
+                    untracked,
+                    ..Default::default()
+                },
+                ..StatusSnapshot::default()
+            },
+            files: crate::repository::WorkingFiles::default(),
+            remotes: Vec::new(),
+            local_refs: Vec::new(),
+            remote_refs: Vec::new(),
+            remote_heads: Vec::new(),
+            operation: None,
+            upstream_replaced: 0,
+            upstream_others: None,
+            created_base: None,
+        });
+        SourceControlModel::ready(key, &repo_snapshot).built_from(repo_snapshot, None)
+    };
+    let panel_a = make_panel(&worktrees[0].0, 2);
+    let panel_b = make_panel(&worktrees[1].0, 3);
+
+    apply_local_with_panels(&mut project, &snapshot, &[&panel_a, &panel_b]);
+    assert_eq!(
+        sidebar::worktree_indicators(&project.worktrees[0]).dirty_count,
+        Some(2)
+    );
+    assert_eq!(
+        sidebar::worktree_indicators(&project.worktrees[1]).dirty_count,
+        Some(3)
+    );
 }

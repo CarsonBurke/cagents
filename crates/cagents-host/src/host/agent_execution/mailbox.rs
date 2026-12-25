@@ -54,9 +54,10 @@ use crate::{
     host::{
         chat::Availability,
         model::{ClaimOutcome, ConversationClaim, DeliveredFrames, MessageHandoff},
-        torture_fault,
+        parting, torture_fault,
         unfinished::Who,
     },
+    instance::UpdateFenceRelease,
     model::{MIN_ID_PREFIX, MessageId, RunId, TerminalId, id_prefix},
 };
 use std::{
@@ -313,7 +314,13 @@ pub(in crate::host) fn defers_for_update(host: &SharedHost) -> bool {
     // A daemon can serve requests after recovery without a background courier.
     // Synchronous admission still has to honor the launch fence and drain.
     courier.as_ref().map_or_else(
-        crate::instance::update_holds_new_work,
+        || {
+            if parting::holds_launch_fence() {
+                crate::instance::update_drains()
+            } else {
+                crate::instance::update_holds_new_work()
+            }
+        },
         Handle::defers_for_update,
     )
 }
@@ -322,6 +329,9 @@ pub(in crate::host) fn defers_for_update(host: &SharedHost) -> bool {
 /// installing, when the daemon accepts no new work at all. Until then, work
 /// it holds is accepted and waits for the update.
 pub(in crate::host) fn refuses_for_update(host: &SharedHost) -> bool {
+    if parting::holds_launch_fence() {
+        return false;
+    }
     let courier = host.services().mailbox();
     match courier
         .as_ref()
@@ -800,7 +810,7 @@ fn to_agent(
     {
         return Ok(AgentDelivery::Managed(None));
     }
-    let (request, ahead) = {
+    let (request, ahead, waits_for_inbox) = {
         let store = registry.lock().unwrap_or_else(|p| p.into_inner());
         // The same judgement that orders a follow-up behind this message.
         if !store.takes_messages_as_runs(&agent)? {
@@ -824,7 +834,17 @@ fn to_agent(
             .unfinished_agent_runs(agent.id)?
             .first()
             .map(|run| run.id);
-        (request, ahead)
+        let waits_for_inbox = !ahead_of_prompt
+            && ahead.is_some()
+            && (message.wait_until_ms.is_some()
+                || message
+                    .from
+                    .lineage
+                    .map(|sender| store.agent_of_lineage(sender))
+                    .transpose()?
+                    .flatten()
+                    .is_some_and(|child| child.origin == Origin::Child { parent: lineage }));
+        (request, ahead, waits_for_inbox)
     };
     let Some(crate::agent_execution::HostedSession::Chat(session)) = &agent.session else {
         return Ok(AgentDelivery::Conversation(None));
@@ -851,6 +871,17 @@ fn to_agent(
         return Ok(AgentDelivery::Conversation(Some(Handoff::Held {
             agent: agent.id,
             reason: "A usage limit stops its conversation; it receives the message once the limit resets".into(),
+        })));
+    }
+    // Leave an awaited question, or any message from a child, pending while
+    // the recipient has an active run so it can wake `cagents agent wait` or
+    // `cagents inbox` and answer in-turn. If the turn finishes without
+    // reading it, the courier hands it over as the agent's next run once its
+    // current work ends.
+    if waits_for_inbox {
+        return Ok(AgentDelivery::Managed(Some(Handoff::Waiting {
+            agent: agent.id,
+            behind: ahead,
         })));
     }
     // A busy agent takes it too, as a run that waits behind its current work:
@@ -1899,7 +1930,12 @@ impl Handle {
         if state.update == UpdateWait::Held {
             return true;
         }
-        let release = match crate::instance::UpdateFenceRelease::observe(runtime) {
+        let observed = if parting::holds_launch_fence() {
+            UpdateFenceRelease::observe_drain(runtime)
+        } else {
+            UpdateFenceRelease::observe(runtime)
+        };
+        let release = match observed {
             // Only the courier consumes Retry. It may already have skipped
             // a delivery in this pass, even though this request can proceed.
             Ok(None) => return false,

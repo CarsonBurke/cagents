@@ -121,6 +121,11 @@ impl Shared {
         self.problem = problem;
     }
 
+    /// Whether anything that was said may still become text.
+    pub(in crate::app) fn listening(&self) -> bool {
+        !self.sessions.is_empty()
+    }
+
     /// The key that started the session, while it is held: its release
     /// ends push-to-talk, whatever has the keyboard then.
     pub(in crate::app) fn held_key(&self) -> Option<keyboard::key::Physical> {

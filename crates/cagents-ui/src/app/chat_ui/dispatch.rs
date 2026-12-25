@@ -676,7 +676,9 @@ impl Cagents {
         }
         if let Some(target) = action.mutation_target()
             && (self.chat_awaiting_admission(target.card)
-                || self.chat_start_pending(target.card)
+                || (self.chat_start_pending(target.card)
+                    && !(action.only_writes() && self.chat_rejoins_quietly(target.card)))
+                || self.waits_for_chat_return(target.card)
                 || self
                     .card_state(target.card)
                     .is_none_or(|state| !state.existence.is_open()))
@@ -3042,13 +3044,27 @@ impl Cagents {
                 let Some(runtime) = self.chat_runtime_mut(target) else {
                     return Task::none();
                 };
-                let changed = answers
-                    .iter()
-                    .any(|(_, became)| *became != chat::sent::Became::Pending);
-                let boot = runtime.session.proof.as_ref().map(|proof| &proof.boot_id);
+                let live = runtime.is_connected_live();
+                let current = if live {
+                    runtime.current_daemon_run()
+                } else {
+                    None
+                };
+                let retains_provider = runtime.session.native_continuity.retains_provider();
+                let mut changed = false;
                 let returned: Vec<_> = answers
                     .into_iter()
-                    .filter_map(|(key, became)| runtime.commands.became(key, became, boot))
+                    .filter_map(|(key, became)| {
+                        if live {
+                            changed |= became != chat::sent::Became::Pending;
+                            runtime
+                                .commands
+                                .became(key, became, current.as_ref(), retains_provider)
+                        } else {
+                            changed |= became == chat::sent::Became::NotSent;
+                            runtime.commands.defer_unconfirmed(key, became)
+                        }
+                    })
                     .collect();
                 let came_back = !returned.is_empty();
                 if came_back {
@@ -3067,7 +3083,7 @@ impl Cagents {
                     runtime.take_back_lined_up(returned);
                 }
                 runtime.prepare_local_prompt();
-                let again = runtime.commands.schedule_delivering();
+                let again = live && runtime.commands.schedule_delivering();
                 if changed {
                     self.persist();
                 }
@@ -4298,6 +4314,9 @@ impl Cagents {
                 let calendar = crate::ui_controls::Calendar::now();
                 if let Some(source) = self.sidebar_model.source_control.as_mut() {
                     source.relabel_history(&calendar);
+                }
+                for entry in self.inspector_sources.entries.values_mut() {
+                    entry.model.relabel_history(&calendar);
                 }
                 for card in self.cards.values_mut() {
                     if let CardRuntime::Chat(runtime) = card

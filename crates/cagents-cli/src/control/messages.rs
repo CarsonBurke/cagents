@@ -30,9 +30,10 @@ fn read(message: MessageArgs) -> Result<String, AppError> {
 /// Why a send failed. One whose answer was lost may have arrived, which the
 /// caller must know before it sends the same thing again.
 fn unsent(error: ControlError, answer_lost: bool) -> AppError {
+    let why = error.told();
     let mut refusal = protocol_error(error);
     if answer_lost {
-        refusal.message = perhaps_sent(&refusal.message);
+        refusal.message = perhaps_sent(&why);
     }
     refusal
 }
@@ -655,7 +656,7 @@ impl Mailbox {
                 client.agent_before(
                     self.authority.clone(),
                     Operation::Inbox(query.clone()),
-                    Some(deadline),
+                    Some(super::patience::poll_deadline(deadline)),
                 )
             });
             let reply = match asked {

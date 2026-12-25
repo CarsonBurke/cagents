@@ -34,38 +34,44 @@ fn v4_uuid(suffix: &str) -> bool {
     suffix.len() == 36 && Uuid::parse_str(suffix).is_ok_and(|id| id.get_version_num() == 4)
 }
 
-fn abandoned_name(name: &OsStr, namespace: u64) -> bool {
-    let Some(suffix) = name
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Abandoned {
+    /// Staged by a process in this PID namespace that is provably gone.
+    DeadOwner,
+    /// Staged by an older daemon without owner identity; protected by age.
+    Legacy,
+}
+
+fn abandoned_stage(name: &OsStr, namespace: u64) -> Option<Abandoned> {
+    let suffix = name
         .to_str()
-        .and_then(|name| name.strip_prefix(STAGED_PREFIX))
-    else {
-        return false;
-    };
+        .and_then(|name| name.strip_prefix(STAGED_PREFIX))?;
     // Older daemons named copies with a bare UUID. Only the age check below
     // can protect an outstanding copy from an old daemon.
     if v4_uuid(suffix) {
-        return true;
+        return Some(Abandoned::Legacy);
     }
     let mut fields = suffix.splitn(4, '-');
     let (Some(owner_ns), Some(pid), Some(start), Some(uuid)) =
         (fields.next(), fields.next(), fields.next(), fields.next())
     else {
-        return false;
+        return None;
     };
     if u64::from_str_radix(owner_ns, 16) != Ok(namespace) || !v4_uuid(uuid) {
-        return false;
+        return None;
     }
     let (Ok(pid), Ok(start)) = (i32::from_str_radix(pid, 16), u64::from_str_radix(start, 16))
     else {
-        return false;
+        return None;
     };
     if pid <= 0 {
-        return false;
+        return None;
     }
-    match Process::read(pid).map_err(exited_as_absent) {
+    let dead = match Process::read(pid).map_err(exited_as_absent) {
         Ok(current) => current.start != start,
         Err(error) => error.kind() == io::ErrorKind::NotFound,
-    }
+    };
+    dead.then_some(Abandoned::DeadOwner)
 }
 
 fn owned(metadata: &fs::Metadata) -> bool {
@@ -176,12 +182,15 @@ fn collect(directory: &fs_safety::Root, depth: usize, namespace: u64) -> io::Res
             && owned(&metadata)
             && metadata.nlink() == 1
             && metadata.mode() & 0o077 == 0
-            && metadata
-                .modified()
-                .ok()
-                .and_then(|modified| modified.elapsed().ok())
-                .is_some_and(|age| age >= ABANDONED)
-            && abandoned_name(&name, namespace)
+            && let Some(abandoned) = abandoned_stage(&name, namespace)
+            && match abandoned {
+                Abandoned::DeadOwner => true,
+                Abandoned::Legacy => metadata
+                    .modified()
+                    .ok()
+                    .and_then(|modified| modified.elapsed().ok())
+                    .is_some_and(|age| age >= ABANDONED),
+            }
             && still_named(directory, &name, identity(&metadata))
         {
             let _ = fs_safety::unlink_within(directory, &name);
@@ -280,6 +289,121 @@ mod tests {
         assert!(kept.exists());
         for path in copies {
             assert!(!path.exists(), "old copy survived at {}", path.display());
+        }
+    }
+
+    #[test]
+    fn sweeps_dead_owner_stages_immediately_while_keeping_fresh_legacy_and_other_namespaces() {
+        use std::{
+            process::{Command, Stdio},
+            time::Duration,
+        };
+
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path();
+        let day = home.join("sessions/2026/11/01");
+        fs::create_dir_all(&day).unwrap();
+        let write = |path: &Path, age| {
+            fs::File::options()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(path)
+                .unwrap()
+                .set_modified(SystemTime::now() - age)
+                .unwrap();
+        };
+
+        let ns = namespace().unwrap();
+        let owner = Process::read(std::process::id() as i32).unwrap();
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", "read _ || true"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let exited = Process::read(child.id() as i32).unwrap();
+        drop(child.stdin.take());
+        assert!(child.wait().unwrap().success());
+
+        let recycled_name = format!(
+            "{STAGED_PREFIX}{ns:x}-{:x}-{:x}-{}",
+            owner.pid,
+            owner.start.wrapping_add(1),
+            Uuid::new_v4()
+        );
+        let exited_name = format!(
+            "{STAGED_PREFIX}{ns:x}-{:x}-{:x}-{}",
+            exited.pid,
+            exited.start,
+            Uuid::new_v4()
+        );
+        let fresh_legacy_name = format!("{STAGED_PREFIX}{}", Uuid::new_v4());
+        let old_legacy_name = format!("{STAGED_PREFIX}{}", Uuid::new_v4());
+        let live_name = stage_name().unwrap();
+        let other_ns_name = format!(
+            "{STAGED_PREFIX}{:x}-{:x}-{:x}-{}",
+            ns.wrapping_add(1),
+            owner.pid,
+            owner.start.wrapping_add(1),
+            Uuid::new_v4()
+        );
+        let unparseable_name = format!("{STAGED_PREFIX}not-a-stage");
+
+        assert_eq!(
+            abandoned_stage(OsStr::new(&recycled_name), ns),
+            Some(Abandoned::DeadOwner)
+        );
+        assert_eq!(
+            abandoned_stage(OsStr::new(&exited_name), ns),
+            Some(Abandoned::DeadOwner)
+        );
+        assert_eq!(
+            abandoned_stage(OsStr::new(&fresh_legacy_name), ns),
+            Some(Abandoned::Legacy)
+        );
+        assert_eq!(abandoned_stage(OsStr::new(&live_name), ns), None);
+        assert_eq!(abandoned_stage(OsStr::new(&other_ns_name), ns), None);
+        assert_eq!(abandoned_stage(OsStr::new(&unparseable_name), ns), None);
+
+        let recycled = day.join(&recycled_name);
+        let dead_child = day.join(&exited_name);
+        let old_legacy = day.join(&old_legacy_name);
+        let fresh_legacy = day.join(&fresh_legacy_name);
+        let live = day.join(&live_name);
+        let other_ns_fresh = day.join(&other_ns_name);
+        let other_ns_old = day.join(format!(
+            "{STAGED_PREFIX}{:x}-{:x}-{:x}-{}",
+            ns.wrapping_add(1),
+            exited.pid,
+            exited.start,
+            Uuid::new_v4()
+        ));
+        let unparseable = day.join(&unparseable_name);
+
+        write(&recycled, Duration::ZERO);
+        write(&dead_child, Duration::ZERO);
+        write(&old_legacy, ABANDONED);
+        write(&fresh_legacy, Duration::ZERO);
+        write(&live, Duration::ZERO);
+        write(&other_ns_fresh, Duration::ZERO);
+        write(&other_ns_old, ABANDONED);
+        write(&unparseable, ABANDONED);
+
+        home_history(Provider::Codex, home).unwrap();
+
+        for swept in [&recycled, &dead_child, &old_legacy] {
+            assert!(!swept.exists(), "stage survived at {}", swept.display());
+        }
+        for path in [
+            &fresh_legacy,
+            &live,
+            &other_ns_fresh,
+            &other_ns_old,
+            &unparseable,
+        ] {
+            assert!(path.exists(), "unexpectedly removed {}", path.display());
         }
     }
 }
