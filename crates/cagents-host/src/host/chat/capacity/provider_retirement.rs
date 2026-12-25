@@ -960,7 +960,7 @@ exec /usr/bin/python3 -I "{}" "$@" 2>>"$CAGENTS_TOOL_ROWS_FIXTURE_ROOT/codex.std
         let permissions = home.join("fixture-permissions.json");
         std::fs::write(
             &permissions,
-            r#"{"approvalPolicy":"never","sandbox":{"type":"dangerFullAccess"}}"#,
+            r#"{"approvalPolicy":"never","sandbox":{"type":"dangerFullAccess"},"ignoresResume":true}"#,
         )
         .unwrap();
         assert!(resume().is_err());
@@ -993,26 +993,36 @@ exec /usr/bin/python3 -I "{}" "$@" 2>>"$CAGENTS_TOOL_ROWS_FIXTURE_ROOT/codex.std
         drop(host_lease);
     }
 
-    /// Codex saves its queue, and its next server runs that as soon as the
-    /// thread resumes, though the stopped chat still holds it for the person.
+    /// Kills the server of `source`'s chat, and waits until the chat can be
+    /// resumed as `then` says.
     #[cfg(target_os = "linux")]
-    #[test]
-    fn a_crashed_codex_does_not_run_what_it_had_queued() {
+    fn crash_codex(
+        host: &SharedHost,
+        source: &chat::Session,
+        handle: &Handle,
+        then: &crate::host::chat::CrashResume,
+    ) {
         use crate::daemon::holder_registry::{self as registry, Kind};
-        use crate::host::chat::{CrashResume, crash_resume};
 
-        if agent_execution::tests::isolated("host::chat::capacity::provider_retirement::tests::a_crashed_codex_does_not_run_what_it_had_queued").is_some() {
-            return;
-        }
-        let (host, request, path) = fixture();
-        let host_lease = lease(&host);
-        let broker = notifications(&host);
-        let root = path.parent().unwrap();
-        let home = root.join("home/.codex");
-        let queue = home.join("fixture-queue.json");
-        std::fs::write(&queue, "[]").unwrap();
-        let (agent, source, handle) = codex_agent(&host, request, root);
-        let current = || host.lock().unwrap().chats[&source.id].current_session();
+        let owner = registry::recovery_candidate(
+            &registry::socket(&registry::directory(Kind::Native).unwrap(), source.id),
+            Kind::Native,
+        )
+        .unwrap()
+        .unwrap();
+        unsafe { libc::kill(owner.root.pid, libc::SIGKILL) };
+        agent_execution::tests::eventually(
+            || {
+                handle.settle_lost_native_owner();
+                let current = host.lock().unwrap().chats[&source.id].current_session();
+                crate::host::chat::crash_resume(host, &current).as_ref() == Some(then)
+            },
+            "the crashed chat never became ready to reopen",
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    fn queue_message(handle: &Handle) {
         handle
             .command(chat::Command::Prompt {
                 text: "Then update the docs".into(),
@@ -1028,20 +1038,118 @@ exec /usr/bin/python3 -I "{}" "$@" 2>>"$CAGENTS_TOOL_ROWS_FIXTURE_ROOT/codex.std
             },
             "the message was not queued",
         );
-        let owner = registry::recovery_candidate(
-            &registry::socket(&registry::directory(Kind::Native).unwrap(), source.id),
-            Kind::Native,
-        )
-        .unwrap()
-        .unwrap();
-        unsafe { libc::kill(owner.root.pid, libc::SIGKILL) };
-        agent_execution::tests::eventually(
-            || {
-                handle.settle_lost_native_owner();
-                crash_resume(&host, &current()) == Some(CrashResume::Queued)
-            },
-            "the crashed chat never became ready to reopen",
+    }
+
+    /// Its history would run what is queued, so the way there says so.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_crashed_codex_that_cannot_reopen_says_that_its_queue_will_run() {
+        use crate::host::chat::CrashResume;
+
+        if agent_execution::tests::isolated("host::chat::capacity::provider_retirement::tests::a_crashed_codex_that_cannot_reopen_says_that_its_queue_will_run").is_some() {
+            return;
+        }
+        let (host, request, path) = fixture();
+        let host_lease = lease(&host);
+        let broker = notifications(&host);
+        let root = path.parent().unwrap();
+        std::fs::write(root.join("home/.codex/fixture-queue.json"), "[]").unwrap();
+        let (_, source, handle) = codex_agent(&host, request, root);
+        queue_message(&handle);
+        // An account move still owes the conversation another mode.
+        {
+            let registry = agent_execution::registry(&host).unwrap();
+            let mut registry = registry.lock().unwrap();
+            registry
+                .save_owed_modes(&[(CODEX_THREAD.to_owned(), "yolo".to_owned())].into())
+                .unwrap();
+            host.services().owed_modes().load(&registry).unwrap();
+        }
+        crash_codex(
+            &host,
+            &source,
+            &handle,
+            &CrashResume::Refused("Codex stopped, and this chat can't start it again. Close the chat, then reopen it with Resume chat in the new tab (+) menu; Codex then runs the messages still queued in it".into()),
         );
+        crate::host::finish_chat_shutdown(&host).unwrap();
+        drop(broker);
+        drop(host_lease);
+    }
+
+    /// The next server knows nothing of a mode chosen in the chat, and the
+    /// account's config allows more in it than the chat had.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_crashed_codex_reopens_in_the_mode_chosen_in_the_chat() {
+        use crate::host::chat::CrashResume;
+
+        if agent_execution::tests::isolated("host::chat::capacity::provider_retirement::tests::a_crashed_codex_reopens_in_the_mode_chosen_in_the_chat").is_some() {
+            return;
+        }
+        let (host, request, path) = fixture();
+        let host_lease = lease(&host);
+        let broker = notifications(&host);
+        let root = path.parent().unwrap();
+        std::fs::write(
+            root.join("home/.codex/fixture-permissions.json"),
+            r#"{"approvalPolicy":"on-request","sandbox":{"type":"readOnly"},
+                "sandbox_workspace_write":{"network_access":true,"writable_roots":["/srv/shared"]}}"#,
+        )
+        .unwrap();
+        let (_, source, handle) = codex_agent(&host, request, root);
+        at_rest(&host, source.id);
+        assert_eq!(handle.permission_mode().as_deref(), Some("readOnly"));
+        handle
+            .command(chat::Command::SetPermissionMode {
+                mode: "workspaceWrite".into(),
+            })
+            .unwrap();
+        agent_execution::tests::eventually(
+            || handle.permission_mode().as_deref() == Some("workspaceWrite"),
+            "Codex did not take the chosen mode",
+        );
+        crash_codex(&host, &source, &handle, &CrashResume::Ready);
+
+        let current = host.lock().unwrap().chats[&source.id].current_session();
+        let ServerResponse::ChatAttached { snapshot, .. } = crate::host::chat::process(
+            &host,
+            17,
+            ClientRequest::ChatResumeDirect {
+                source: current,
+                execution_environment: Default::default(),
+            },
+        )
+        .unwrap() else {
+            panic!("the crashed Codex chat did not reopen");
+        };
+        assert!(!snapshot.exited);
+        assert_eq!(snapshot.permission_mode.as_deref(), Some("workspaceWrite"));
+        crate::host::finish_chat_shutdown(&host).unwrap();
+        drop(broker);
+        drop(host_lease);
+    }
+
+    /// Codex saves its queue, and its next server runs that as soon as the
+    /// thread resumes, though the stopped chat still holds it for the person.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_crashed_codex_does_not_run_what_it_had_queued() {
+        use crate::host::chat::CrashResume;
+
+        if agent_execution::tests::isolated("host::chat::capacity::provider_retirement::tests::a_crashed_codex_does_not_run_what_it_had_queued").is_some() {
+            return;
+        }
+        let (host, request, path) = fixture();
+        let host_lease = lease(&host);
+        let broker = notifications(&host);
+        let root = path.parent().unwrap();
+        let home = root.join("home/.codex");
+        let queue = home.join("fixture-queue.json");
+        std::fs::write(&queue, "[]").unwrap();
+        let (agent, source, handle) = codex_agent(&host, request, root);
+        let current = || host.lock().unwrap().chats[&source.id].current_session();
+        queue_message(&handle);
+        crash_codex(&host, &source, &handle, &CrashResume::Queued);
 
         // A message to the agent gives the queued one to nobody.
         let prompt = agent_execution::submit(

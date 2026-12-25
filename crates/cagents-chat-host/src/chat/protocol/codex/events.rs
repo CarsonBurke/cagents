@@ -400,6 +400,12 @@ impl Codex {
                         .map(str::to_owned)
                         .unwrap_or_else(|| error.to_string())
                 );
+                let message = if matches!(pending, Pending::Attach { .. }) && self.restore.is_some()
+                {
+                    confirmed::resume_refused(&message)
+                } else {
+                    message
+                };
                 if let Some(request) = prompt {
                     step.prompt_acknowledgement = Some(PromptAcknowledgement::Settled {
                         request,
