@@ -61,7 +61,8 @@ impl State {
             Some((found, true)) if found.saved == stored => {
                 workspace.unsent_text = found.text;
             }
-            Some((found, true)) if found.text.is_empty() => {}
+            // The store had it, or there is nothing to keep.
+            Some((found, true)) if found.text.is_empty() || found.saved == digest(&found.text) => {}
             Some((found, true)) => {
                 self.set_aside(CarriedKey::Window, UNSENT_ASIDE, &found.text);
             }
@@ -272,8 +273,74 @@ mod tests {
                 assert_eq!(message(&workspace), later);
                 kill(carried);
             }
+            // Handed over again as the store has it, it still is the store's.
+            let (mut carried, workspace) = window.open();
+            carried.carry_unsent(&workspace.unsent_text, &workspace);
+            kill(carried);
+            older(&mut window, "newest");
+            let (carried, workspace) = window.open();
+            assert_eq!(message(&workspace), "newest");
+            kill(carried);
             assert_eq!(aside(&window), None);
         }
+    }
+
+    /// The window is saved, and ended, before the file has what gave way.
+    #[test]
+    fn text_that_gave_way_is_put_aside_again_until_it_is_on_disk() {
+        for room in [true, false] {
+            let mut window = Window::new();
+            typed(&mut window, "old", "old, and more");
+            older(&mut window, "newer");
+            // SQLite can't make its index of the log here.
+            let shared = window.directory.path().join("carried.sqlite3-shm");
+            if !room {
+                let _ = std::fs::remove_file(&shared);
+                std::fs::create_dir(&shared).unwrap();
+            }
+            let (mut carried, workspace) = window.open();
+            assert_eq!(carried.store.is_some(), room);
+            if let Some(store) = &carried.store {
+                store.hold();
+            }
+            let mut snapshot = Arc::new(workspace);
+            carried.mark(&mut snapshot);
+            assert_eq!(snapshot.carried, None);
+            window.save(&snapshot);
+            std::mem::forget(carried);
+            if !room {
+                std::fs::remove_dir(&shared).unwrap();
+            }
+            let (mut carried, workspace) = window.open();
+            assert_eq!(message(&workspace), "newer");
+            assert!(carried.flush());
+            let mut snapshot = Arc::new(workspace);
+            carried.mark(&mut snapshot);
+            assert!(snapshot.carried.is_some());
+            kill(carried);
+            let aside = aside(&window).unwrap();
+            assert_eq!(aside.commits[Path::new("/repo")].message, "old, and more");
+        }
+    }
+
+    /// The window is the same as when it was saved last.
+    #[test]
+    fn a_save_says_that_text_came_and_went() {
+        let window = Window::new();
+        let (mut carried, mut workspace) = window.open();
+        let mut snapshot = Arc::new(workspace.clone());
+        carried.mark(&mut snapshot);
+        let said = snapshot.carried;
+        // Nothing that is saved with the window.
+        carried.set(CarriedKey::Window, "reading", Some(&1));
+        carried.mark(&mut snapshot);
+        assert_eq!(snapshot.carried, said);
+        for text in ["sent", ""] {
+            write(&mut workspace, "/repo", text);
+            carried.carry_unsent(&workspace.unsent_text, &snapshot);
+        }
+        carried.mark(&mut snapshot);
+        assert_eq!(snapshot.carried, Some(carried.store.unwrap().changes()));
     }
 
     #[test]
@@ -344,7 +411,7 @@ mod tests {
         };
         let mut text = WorkspaceState::default();
         write(&mut text, "/repo", "typed");
-        let (carried, _) = window.open();
+        let (mut carried, _) = window.open();
         carried.set_aside(key, UNSENT_ASIDE, &text.unsent_text);
         write(&mut text, "/repo", &"a".repeat(ASIDE_BYTES));
         carried.set_aside(key, UNSENT_ASIDE, &text.unsent_text);

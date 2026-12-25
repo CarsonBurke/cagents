@@ -16,6 +16,8 @@
 //! - What must not be lost gets a facet of its own. A version leaves a facet it
 //!   doesn't know as it is, but writes one it knows without the fields it
 //!   doesn't.
+//! - A new kind of key comes with facets of its own too, by which an older
+//!   version tells that it doesn't know the value.
 //! - A value that says `"unsent": true` holds something a person typed and
 //!   hasn't sent, and a closed window that has one is not cleaned up. One that
 //!   says `"draft": true` is kept as long as the draft of a closed chat is.
@@ -145,6 +147,9 @@ impl CarriedState {
     /// Whether the window's store has held what this value says of the same
     /// thing. If it now holds something else, that replaced this knowingly. A
     /// missed value that it never held is nowhere else.
+    ///
+    /// This goes by whole saves of the window, so it says nothing of what is
+    /// saved with a card, which a save can refuse by itself.
     pub fn was_saved(&self, key: CarriedKey, facet: &'static str) -> bool {
         self.values
             .get(&(key, facet.to_owned()))
@@ -166,6 +171,7 @@ impl CarriedState {
     /// What a snapshot of the window [says](crate::model::WorkspaceState::carried)
     /// if [`Carried::open`] found this but nothing more can be carried: that it
     /// was saved by a process that had all of it, and later than the file.
+    /// Nothing, if the file has something only another version knows.
     pub fn later(&self) -> Option<u64> {
         self.changes.map(|changes| changes + 1)
     }
@@ -191,7 +197,7 @@ impl CarriedState {
 
     /// What the file at `path`, which nothing has open, holds, read without
     /// making a file beside it: that takes room that a full disk doesn't have.
-    fn read_alone(&mut self, path: &Path, saved: &Saved) -> Result<()> {
+    fn read_alone(&mut self, path: &Path, facets: &[&str], saved: &Saved) -> Result<()> {
         let logged = fs::metadata(sqlite_sidecar_path(path, "-wal")).is_ok_and(|log| log.len() > 0);
         let connection = if logged {
             // An exclusive reader keeps the index of the log in memory.
@@ -216,7 +222,12 @@ impl CarriedState {
                     | OpenFlags::SQLITE_OPEN_NOFOLLOW,
             )?
         };
-        self.load(&connection, Some(saved))?;
+        let written = self.load(&connection, Some(saved))?;
+        if self.values.iter().any(|((_, facet), value)| {
+            !facets.contains(&facet.as_str()) && !value.saved && value.change <= written
+        }) {
+            self.changes = None;
+        }
         Ok(())
     }
 
@@ -397,7 +408,7 @@ impl Carried {
         let mut connection = match open_or_replace(&path) {
             Ok(connection) => connection,
             Err(error) => {
-                if let Err(error) = found.read_alone(&path, &saved) {
+                if let Err(error) = found.read_alone(&path, facets, &saved) {
                     tracing::error!(%error, "could not read carried state");
                 }
                 return Err(error);
@@ -426,7 +437,8 @@ impl Carried {
                 let facet = facets.iter().find(|known| *known == facet)?;
                 let value = Value {
                     json: Some(Arc::clone(&value.json)),
-                    change: value.change,
+                    // A new file counts from what the store had.
+                    change: value.change.min(written),
                 };
                 Some(((*key, *facet), value))
             })
@@ -451,6 +463,8 @@ impl Carried {
         if replaced {
             waiting.all_again();
             waiting.since = Some(Instant::now());
+            waiting.written = 0;
+            waiting.flushing = true;
         }
         let waiting: Shared = Arc::new((Mutex::new(waiting), Condvar::new()));
         let mut carried = Self {
@@ -511,6 +525,23 @@ impl Carried {
             .0
             .lock()
             .map_or(0, |waiting| waiting.handed_over)
+    }
+
+    /// Which of them was the last to change a value under one of `facets`.
+    pub fn last_change(&self, facets: &[&'static str]) -> u64 {
+        let Ok(waiting) = self.waiting.0.lock() else {
+            return 0;
+        };
+        (waiting.values.iter())
+            .filter(|((_, facet), _)| facets.contains(facet))
+            .map(|(_, value)| value.change)
+            .max()
+            .unwrap_or_default()
+    }
+
+    /// Whether the first `changes` are where a kill leaves them.
+    pub fn has_written(&self, changes: u64) -> bool {
+        (self.waiting.0.lock()).is_ok_and(|waiting| waiting.written >= changes)
     }
 
     /// Keeps what is handed over from here on unwritten until [`Self::release`],
@@ -1021,6 +1052,17 @@ mod tests {
         carried.flush(Duration::from_secs(5))
     }
 
+    /// Opens the window where SQLite can't make its index of the file's log.
+    fn open_without_room(window: &Window) -> CarriedState {
+        let shared = sqlite_sidecar_path(&window.path(), "-shm");
+        let _ = fs::remove_file(&shared);
+        fs::create_dir(&shared).unwrap();
+        let (carried, state) = Carried::open(&window.store, window.saved.id, FACETS);
+        assert!(carried.is_err());
+        fs::remove_dir(&shared).unwrap();
+        state
+    }
+
     fn draft(state: &mut CarriedState, card: CardId) -> Option<(String, bool)> {
         state.take(CarriedKey::Card(card), "draft")
     }
@@ -1239,8 +1281,6 @@ mod tests {
             carried.keep(CarriedKey::Card(card), "draft", &"typed");
             assert!(written(&carried));
             drop(carried);
-            let shared = sqlite_sidecar_path(&window.path(), "-shm");
-            fs::remove_file(&shared).unwrap();
             if !killed {
                 // Folded into the database, as after its log grew long.
                 Connection::open(window.path())
@@ -1248,10 +1288,7 @@ mod tests {
                     .query_row("SELECT changes FROM progress", [], |_| Ok(()))
                     .unwrap();
             }
-            // SQLite can't make its index of the log here.
-            fs::create_dir(&shared).unwrap();
-            let (carried, mut state) = Carried::open(&window.store, window.saved.id, FACETS);
-            assert!(carried.is_err());
+            let mut state = open_without_room(&window);
             assert_eq!(draft(&mut state, card), text("typed", false));
         }
     }
@@ -1264,19 +1301,33 @@ mod tests {
         let (carried, _) = window.open();
         carried.keep(CarriedKey::Card(card), "draft", &"typed");
         drop(carried);
-        let shared = sqlite_sidecar_path(&window.path(), "-shm");
-        fs::remove_file(&shared).unwrap();
-        fs::create_dir(&shared).unwrap();
-        let (carried, mut state) = Carried::open(&window.store, window.saved.id, FACETS);
-        assert!(carried.is_err());
+        let mut state = open_without_room(&window);
         assert_eq!(draft(&mut state, card), text("typed", false));
+        assert!(state.later().is_some());
         window.save(state.later());
-        fs::remove_dir(&shared).unwrap();
         for _ in 0..2 {
             let (_carried, mut state) = window.open();
             assert!(state.was_saved(CarriedKey::Card(card), "draft"));
             assert_eq!(draft(&mut state, card), text("typed", true));
         }
+    }
+
+    #[test]
+    fn a_process_that_could_only_read_does_not_answer_for_facets_it_does_not_know() {
+        let mut window = Window::new();
+        let later = &["draft", "later"];
+        let (newer, _) = window.open_with(later);
+        newer.keep(CarriedKey::Window, "later", &1);
+        drop(newer);
+        let state = open_without_room(&window);
+        assert_eq!(state.later(), None);
+        window.save(state.later());
+        let (_newer, mut state) = window.open_with(later);
+        assert!(!state.was_saved(CarriedKey::Window, "later"));
+        assert_eq!(
+            state.take::<u32>(CarriedKey::Window, "later"),
+            Some((1, true))
+        );
     }
 
     #[test]
@@ -1311,6 +1362,47 @@ mod tests {
             assert_eq!(found, expected);
             carried.keep(CarriedKey::Window, "draft", &"after");
         }
+    }
+
+    /// What could still be read counts in the new file as it did in the old.
+    #[test]
+    fn what_is_left_of_a_damaged_file_is_saved_once_the_window_is() {
+        let mut window = Window::new();
+        let card = CardId::new();
+        let (carried, _) = window.open();
+        carried.keep(CarriedKey::Window, "draft", &"x".repeat(1 << 16));
+        carried.keep(CarriedKey::Card(card), "draft", &"typed");
+        drop(carried);
+        let database = Connection::open(window.path()).unwrap();
+        let (last_table, size): (u32, u32) = database
+            .query_row(
+                "SELECT max(rootpage), page_size FROM sqlite_schema, pragma_page_size",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        drop(database);
+        // The rest of the long text, which comes after the other one.
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .open(window.path())
+            .unwrap();
+        let from = u64::from(last_table) * u64::from(size);
+        let rest = file.metadata().unwrap().len() - from;
+        file.write_all_at(&vec![0xff; usize::try_from(rest).unwrap()], from)
+            .unwrap();
+
+        let (carried, mut state) = window.open();
+        assert_eq!(draft(&mut state, card), text("typed", false));
+        assert_eq!(state.take::<String>(CarriedKey::Window, "draft"), None);
+        assert!(written(&carried));
+        let changes = carried.changes();
+        std::mem::forget(carried);
+        assert_eq!(draft(&mut window.read(), card), text("typed", false));
+        window.save(Some(changes));
+        window.save(None);
+        let (_carried, state) = window.open();
+        assert!(state.was_saved(CarriedKey::Card(card), "draft"));
     }
 
     #[test]

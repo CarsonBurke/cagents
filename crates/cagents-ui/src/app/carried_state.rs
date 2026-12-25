@@ -21,6 +21,9 @@ mod typed;
 /// marked as missed when this version opens the window.
 const FACETS: &[&str] = &[typed::UNSENT, typed::UNSENT_ASIDE];
 
+/// Those of them that hold what a person typed and hasn't sent.
+const UNSENT: &[&str] = &[typed::UNSENT];
+
 /// How much of a text that gave way is kept.
 const ASIDE_BYTES: usize = 1 << 20;
 
@@ -45,6 +48,10 @@ pub(super) struct State {
     later: Option<u64>,
     /// What the process before this one left, until its owner takes it.
     found: CarriedState,
+    /// Which change put something [aside](Aside) last, or one that never comes
+    /// where it can't be kept. A snapshot saved before that is on disk says
+    /// nothing of what it has, so that the next process puts it aside again.
+    aside: u64,
     /// The last snapshot of the window that says which changes it has.
     marked: Weak<WorkspaceState>,
     typed: typed::Typed,
@@ -77,17 +84,19 @@ impl State {
 
     /// Keeps `text` under `facet` in place of what gave way there before. The
     /// log gets to know that it did, but not what it says.
-    fn set_aside<T: Serialize>(&self, key: CarriedKey, facet: &'static str, text: &T) {
+    fn set_aside<T: Serialize>(&mut self, key: CarriedKey, facet: &'static str, text: &T) {
         let aside = Aside {
             draft: true,
             gave_way_at_unix_ms: unix_millis(),
             text,
         };
         let bytes = serde_json::to_vec(&aside).map_or(0, |json| json.len());
-        let kept = bytes <= ASIDE_BYTES && self.store.is_some();
+        let short = bytes <= ASIDE_BYTES;
+        let kept = short && self.store.is_some();
         tracing::warn!(facet, bytes, kept, "unsent text gave way to later text");
-        if kept {
+        if short {
             self.set(key, facet, Some(&aside));
+            self.aside = (self.store.as_ref()).map_or(u64::MAX, |store| store.changes());
         }
     }
 
@@ -103,13 +112,21 @@ impl State {
 
     /// Has `snapshot`, about to be saved, say which changes it has: all that
     /// were handed over. One that nothing changed keeps what it said, as
-    /// saying more would only copy it.
+    /// saying more would only copy it, unless something was typed and is gone
+    /// again since.
     pub(super) fn mark(&mut self, snapshot: &mut Arc<WorkspaceState>) {
-        let changes = (self.store.as_ref())
-            .map(|store| store.changes())
-            .or(self.later);
+        let (changes, typed, kept_aside) = match &self.store {
+            Some(store) => (
+                Some(store.changes()),
+                store.last_change(UNSENT),
+                store.has_written(self.aside),
+            ),
+            None => (self.later, 0, self.aside == 0),
+        };
         if let Some(changes) = changes
-            && !self.marked.ptr_eq(&Arc::downgrade(snapshot))
+            && kept_aside
+            && (!self.marked.ptr_eq(&Arc::downgrade(snapshot))
+                || snapshot.carried.is_none_or(|had| had < typed))
         {
             Arc::make_mut(snapshot).carried = Some(changes);
             self.marked = Arc::downgrade(snapshot);
