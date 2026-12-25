@@ -12150,6 +12150,65 @@ mod repository_clone_navigation {
         assert!(app.source_control_is_bound(&key));
     }
 
+    /// A branch's files stay listed beside its diff when an agent commits
+    /// while the panel shows another worktree, but not beside another branch.
+    #[tokio::test]
+    async fn a_file_of_the_branch_keeps_its_list_while_the_panel_shows_another() {
+        let fixture = Fixture::new().await;
+        for arguments in [
+            &["remote", "add", "origin", "/nowhere"][..],
+            &["update-ref", "refs/remotes/origin/main", "HEAD"],
+            &[
+                "symbolic-ref",
+                "refs/remotes/origin/HEAD",
+                "refs/remotes/origin/main",
+            ],
+            &["checkout", "-q", "--no-track", "-b", "topic", "origin/main"],
+        ] {
+            git(&fixture, arguments);
+        }
+        for name in ["current.txt", "other.txt"] {
+            std::fs::write(fixture.root.join(name), "changed\n").unwrap();
+        }
+        git(&fixture, &["commit", "-qam", "topic"]);
+        let (mut app, first) = fixture.app(false, false).await;
+        app.workspace.resize_viewport(2400.0);
+        let key = bind_sidebar(&mut app, &fixture, first);
+        read_again(&mut app, &fixture, &key, first).await;
+        let task = app.open_first_review_file(first);
+        settle(&mut app, task).await;
+        let card = app.workspace.focused().unwrap();
+        assert_eq!(position(&app, card), "1 of 2 on branch");
+
+        let elsewhere = PathBuf::from("/fixture/elsewhere");
+        app.sidebar_model.projects[0]
+            .worktrees
+            .push(SidebarWorktree::from_durable(
+                WorktreeId::new(),
+                elsewhere.clone(),
+                None,
+            ));
+        app.active_workspace = Some(elsewhere);
+        drop(app.rebind_source_control());
+        assert!(!app.source_control_is_bound(&key));
+        let read = |app: &mut Cagents| {
+            let source = SourceControlModel::ready(key.clone(), &snapshot(&fixture));
+            drop(app.secondary_source_snapshot_task(key.clone()));
+            let request = app.inspector_sources.entries[&key].generation;
+            let read = SourceControlRead::Changed(Box::new(source));
+            drop(app.secondary_source_control_loaded(key.clone(), request, Ok(read)));
+        };
+        std::fs::write(fixture.root.join("current.txt"), "changed again\n").unwrap();
+        git(&fixture, &["commit", "-qam", "an agent's"]);
+        read(&mut app);
+        assert_eq!(position(&app, card), "1 of 2 on branch");
+
+        git(&fixture, &["checkout", "-q", "-b", "sideline"]);
+        git(&fixture, &["commit", "-q", "--allow-empty", "-m", "more"]);
+        read(&mut app);
+        assert!(app.review_position(card).is_none());
+    }
+
     /// A change the panel had yet to read as it went to another worktree is
     /// read for the diff that stays on screen.
     #[tokio::test]
