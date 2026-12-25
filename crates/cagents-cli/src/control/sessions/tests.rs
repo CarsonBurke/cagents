@@ -638,6 +638,9 @@ fn a_listing_names_what_the_daemon_knows_an_agent_is_doing() {
             Some(Standing::Failed(Failure::CutOff)),
             "cut off",
         ),
+        // It asked to save a command, which its provider knows nothing of.
+        (ActivityState::Idle, Some(Standing::Approval), "waiting"),
+        (ActivityState::Working, Some(Standing::Approval), "waiting"),
         (ActivityState::Idle, Some(Standing::Starting), "starting"),
         (ActivityState::Working, Some(Standing::Stopping), "stopping"),
         (ActivityState::Idle, Some(Standing::NotConnected), "unknown"),

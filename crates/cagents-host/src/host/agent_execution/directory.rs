@@ -821,6 +821,7 @@ pub(super) fn standings(host: &SharedHost) -> Vec<(TerminalId, Standing)> {
         .map(|unfinished| unfinished.known());
     // Read only once a provider reports a limit.
     let accounts = std::cell::OnceCell::new();
+    let requests = undecided_requests(host);
     live.iter()
         .filter_map(|entry| {
             let provider = entry.provider?;
@@ -857,9 +858,32 @@ pub(super) fn standings(host: &SharedHost) -> Vec<(TerminalId, Standing)> {
                     ..Evidence::default()
                 },
             };
+            // What it asked to save or schedule waits on, whatever its
+            // provider went on to do, for as long as it can hear the answer.
+            let ended = entry.exited || evidence.ended;
+            let evidence = Evidence {
+                requesting: !ended && requests.contains_key(&entry.id),
+                ..evidence
+            };
             Some((entry.id, evidence.standing()))
         })
         .collect()
+}
+
+/// What the conversation of each session asked to save or schedule that nobody
+/// has decided. A listing stands without it.
+pub(super) fn undecided_requests(host: &SharedHost) -> HashMap<TerminalId, String> {
+    registry(host)
+        .and_then(|registry| {
+            registry
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .undecided_requests()
+        })
+        .unwrap_or_else(|error| {
+            tracing::debug!(%error, "cannot read what agents asked to save");
+            HashMap::new()
+        })
 }
 
 fn chat_evidence(

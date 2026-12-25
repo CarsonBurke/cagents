@@ -1,5 +1,7 @@
 //! Immutable consent requests. Activation and the exact approval receipt are
 //! committed together; no pending record participates in scheduler claims.
+use std::collections::HashMap;
+
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use uuid::Uuid;
 
@@ -54,6 +56,18 @@ fn read(db: &Connection, id: Uuid, owner: Option<&Origin>) -> Result<Option<Prop
         .transpose()
 }
 
+fn asks_to_schedule(proposal: &ProposalSummary) -> String {
+    format!("Run “{}” on a schedule", proposal.name)
+}
+
+fn asks_to_save(proposal: &crate::commands::ProposalSummary) -> String {
+    let does = match proposal.change {
+        crate::commands::Change::Create => "Save",
+        crate::commands::Change::Edit { .. } => "Change",
+    };
+    format!("{does} the command “{}”", proposal.name)
+}
+
 impl Registry {
     pub(crate) fn automation_proposal(
         &self,
@@ -87,32 +101,65 @@ impl Registry {
             .map_err(|error| error.to_string())?
             .map(|(created, summary)| {
                 serde_json::from_str::<ProposalSummary>(&summary)
-                    .map(|asks| {
-                        (
-                            created,
-                            asks.id,
-                            format!("Run “{}” on a schedule", asks.name),
-                        )
-                    })
+                    .map(|proposal| (created, proposal.id, asks_to_schedule(&proposal)))
                     .map_err(|error| error.to_string())
             })
             .transpose()?;
-        let command = self.undecided_command(asker)?.map(|(created, asks)| {
-            let does = match asks.change {
-                crate::commands::Change::Create => "Save",
-                crate::commands::Change::Edit { .. } => "Change",
-            };
-            (
-                created,
-                asks.id,
-                format!("{does} the command “{}”", asks.name),
-            )
-        });
+        let command = self
+            .undecided_command(asker)?
+            .map(|(created, proposal)| (created, proposal.id, asks_to_save(&proposal)));
         Ok(scheduled
             .into_iter()
             .chain(command)
             .max_by_key(|(created, ..)| *created)
             .map(|(_, id, asks)| (id, asks)))
+    }
+
+    /// What [`Self::undecided_request`] says of every session whose
+    /// conversation has such a request, read at once: listings ask this often,
+    /// and mostly there is none.
+    pub(in crate::host) fn undecided_requests(
+        &self,
+    ) -> Result<HashMap<TerminalId, String>, String> {
+        let scheduled = self
+            .db
+            .prepare_cached(
+                "SELECT json_extract(record,'$.created_ms'), owner, summary
+                FROM automation_proposals WHERE pending=1 ORDER BY 1, id",
+            )
+            .and_then(|mut query| {
+                query
+                    .query_map([], |row| {
+                        Ok((
+                            row.get::<_, i64>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, String>(2)?,
+                        ))
+                    })?
+                    .collect::<Result<Vec<_>, _>>()
+            })
+            .map_err(|error| error.to_string())?;
+        let mut requests = Vec::new();
+        for (created, owner, summary) in scheduled {
+            let owner: Origin = serde_json::from_str(&owner).map_err(|error| error.to_string())?;
+            if let Origin::Child { parent } = owner {
+                let proposal: ProposalSummary =
+                    serde_json::from_str(&summary).map_err(|error| error.to_string())?;
+                requests.push((created, parent, asks_to_schedule(&proposal)));
+            }
+        }
+        for (created, proposal) in self.undecided_commands()? {
+            requests.push((created, proposal.owner, asks_to_save(&proposal)));
+        }
+        // The latest of a conversation's requests is the last one told here.
+        requests.sort_by_key(|(created, ..)| *created);
+        let mut asked = HashMap::new();
+        for (_, asker, asks) in requests {
+            for session in self.lineage_succession(asker)? {
+                asked.insert(session, asks.clone());
+            }
+        }
+        Ok(asked)
     }
 
     /// Oldest first, a page at a time: `after` is the last proposal of the
@@ -506,6 +553,11 @@ mod tests {
             format!("Run “{}” on a schedule", scheduled.definition.name),
         );
         assert_eq!(asked(&registry), Some(schedule.clone()));
+        let everyone = |registry: &Registry| registry.undecided_requests().unwrap();
+        assert_eq!(
+            everyone(&registry),
+            HashMap::from([(parent.0, schedule.1.clone())])
+        );
         assert_eq!(registry.undecided_request(TerminalId::new()), Ok(None));
 
         let command = Uuid::new_v4();
@@ -533,15 +585,29 @@ mod tests {
             asked(&registry),
             Some((command, "Save the command “Release notes”".into()))
         );
+        // The session the conversation went on in asks the same.
+        let successor = TerminalId::new();
+        drop(
+            registry
+                .succeed(successor, parent.0, None, |_| false)
+                .unwrap(),
+        );
+        let save = "Save the command “Release notes”".to_owned();
+        assert_eq!(
+            everyone(&registry),
+            HashMap::from([(parent.0, save.clone()), (successor, save)])
+        );
         registry
             .db
             .execute("UPDATE command_proposals SET pending=0", [])
             .unwrap();
-        assert_eq!(asked(&registry), Some(schedule));
+        assert_eq!(asked(&registry), Some(schedule.clone()));
+        assert_eq!(everyone(&registry).get(&successor), Some(&schedule.1));
         registry
             .resolve_automation_proposal(&scheduled, None, 200)
             .unwrap();
         assert_eq!(asked(&registry), None);
+        assert_eq!(everyone(&registry), HashMap::new());
     }
 
     #[test]

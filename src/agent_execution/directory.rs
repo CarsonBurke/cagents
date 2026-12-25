@@ -296,6 +296,11 @@ impl Shown {
     /// to speak for itself.
     pub fn correcting(reported: ActivityState, known: Standing) -> Option<Self> {
         let nothing_reported = matches!(reported, ActivityState::Idle | ActivityState::Unknown);
+        if known == Standing::Approval {
+            // It may ask for more than its provider knows of, such as to save
+            // a command, and go on or finish while nobody has decided.
+            return Some(Self::Reported(ActivityState::Approval));
+        }
         match known {
             Standing::Limited => Some(Self::Limited),
             Standing::Failed(failure) if nothing_reported => Some(Self::Failed(failure)),
@@ -330,6 +335,12 @@ impl Member {
                 .observed(self.session.provider)
                 .map(Shown::Reported)
         }
+    }
+
+    /// Whether it waits for the person: its provider says so, or it asked for
+    /// something its provider knows nothing of.
+    pub fn waits_on_user(&self) -> bool {
+        self.session.state.waits_on_user() || self.standing == Some(Standing::Approval)
     }
 
     /// The word for [`Self::shown`].
