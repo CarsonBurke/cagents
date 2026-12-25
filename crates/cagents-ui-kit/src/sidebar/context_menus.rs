@@ -550,7 +550,8 @@ impl<'a> FileMenus<'a> {
 /// chrome. Directories are copyable for the same reason, and renamed and
 /// deleted like files; only Duplicate has nothing to do on one. A device's
 /// file shows in its own folder in cagents' device browser, since this
-/// computer's file manager can't reach it.
+/// computer's file manager can't reach it, and opens in this computer's app
+/// from here, since no file manager is there to do that.
 pub(super) fn file_commands(
     directory: bool,
     menus: FileMenus<'_>,
@@ -577,12 +578,18 @@ pub(super) fn file_commands(
             FileCommand::CopyRelativePath,
         ),
         (reveal, Icon::OpenFolder, FileCommand::RevealInFileManager),
+        (
+            "Open in this computer's app".to_owned(),
+            Icon::PopOut,
+            FileCommand::OpenInSystemApp,
+        ),
         ("Delete…".to_owned(), Icon::Delete, FileCommand::Delete),
     ]
     .into_iter()
     .filter(move |(_, _, command)| match command {
         FileCommand::Rename | FileCommand::Delete => menus.file_management,
         FileCommand::CopyFile => menus.file_management && !directory,
+        FileCommand::OpenInSystemApp => menus.device.is_some() && !directory,
         FileCommand::CopyPath
         | FileCommand::CopyRelativePath
         | FileCommand::RevealInFileManager => true,
@@ -662,7 +669,7 @@ pub(super) fn file_context_controls<'a>(
         let group = match command {
             FileCommand::Rename | FileCommand::CopyFile => 1,
             FileCommand::CopyPath | FileCommand::CopyRelativePath => 2,
-            FileCommand::RevealInFileManager => 3,
+            FileCommand::RevealInFileManager | FileCommand::OpenInSystemApp => 3,
             // Last, apart, after the editors: the one command that
             // removes what the row names.
             FileCommand::Delete => {

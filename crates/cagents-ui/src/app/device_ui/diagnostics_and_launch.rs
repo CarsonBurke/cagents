@@ -235,6 +235,12 @@ impl State {
         !self.path.is_empty() && (!self.busy || self.directory_read.is_some())
     }
 
+    /// Whether Directory holds another path than the listed folder's: one
+    /// being typed, or one that couldn't be opened.
+    pub(super) fn path_differs(&self) -> bool {
+        self.path != self.directory.display().to_string()
+    }
+
     /// What the chooser says while the folder it was asked to open opens.
     pub(super) fn opening_caption(&self) -> Option<String> {
         let Some(Operation::Discover { path }) = self.pending.as_ref() else {

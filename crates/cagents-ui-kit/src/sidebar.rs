@@ -4362,6 +4362,8 @@ pub enum FileCommand {
     CopyPath,
     CopyRelativePath,
     RevealInFileManager,
+    /// Opens a device's file in this computer's app, once it is copied here.
+    OpenInSystemApp,
     /// Removes a file or a folder, to the trash where the desktop has one,
     /// once the host has asked.
     Delete,

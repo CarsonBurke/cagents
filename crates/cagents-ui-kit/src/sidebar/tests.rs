@@ -9123,8 +9123,13 @@ fn a_device_file_menu_offers_its_own_browser_rather_than_this_computers_file_man
             ("Copy path", FileCommand::CopyPath),
             ("Copy relative path", FileCommand::CopyRelativePath),
             ("Browse folder on amd", FileCommand::RevealInFileManager),
+            ("Open in this computer's app", FileCommand::OpenInSystemApp),
         ],
         "a device's files are neither renamed here nor revealed in this computer's file manager"
+    );
+    assert!(
+        file_commands(true, menus).all(|(_, _, command)| command != FileCommand::OpenInSystemApp),
+        "a folder has no app here to open in"
     );
     model.device = None;
     let local = FileMenus::of(&model);
@@ -9132,6 +9137,10 @@ fn a_device_file_menu_offers_its_own_browser_rather_than_this_computers_file_man
     assert!(
         file_commands(false, local).any(|(label, _, command)| label == "Show in file manager"
             && command == FileCommand::RevealInFileManager)
+    );
+    assert!(
+        file_commands(false, local).all(|(_, _, command)| command != FileCommand::OpenInSystemApp),
+        "this computer's file manager opens its own files"
     );
 }
 

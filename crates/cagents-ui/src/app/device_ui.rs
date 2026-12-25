@@ -813,15 +813,72 @@ impl Default for State {
         }
     }
 }
-/// A listed file's menu entry, which opens it in this computer's app.
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct ListedFileMenu<'a>(&'a str);
+/// What the menu of the listed entry of this name does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ListedMenu<'a> {
+    CopyPath(&'a str),
+    OpenInSystemApp(&'a str),
+}
 
-impl widget::menu::Action for ListedFileMenu<'_> {
+impl widget::menu::Action for ListedMenu<'_> {
     type Message = Message;
 
     fn message(&self) -> Message {
-        Message::Device(Action::OpenListedInSystemApp(self.0.into()))
+        Message::Device(match self {
+            Self::CopyPath(name) => Action::CopyListedPath(name.into()),
+            Self::OpenInSystemApp(name) => Action::OpenListedInSystemApp(name.into()),
+        })
+    }
+}
+
+/// The menu of a listed entry, in the words of the menu in Files. Any file,
+/// text or not, opens in this computer's app without loading it here first;
+/// a linked one stays unopened, as it can't be chosen.
+fn listed_menu(entry: &crate::device_service::Entry) -> Vec<(&'static str, Icon, ListedMenu<'_>)> {
+    let mut menu = vec![(
+        "Copy path",
+        Icon::CopyPath,
+        ListedMenu::CopyPath(&entry.name),
+    )];
+    if !entry.directory && !entry.symlink {
+        menu.push((
+            "Open in this computer's app",
+            Icon::PopOut,
+            ListedMenu::OpenInSystemApp(&entry.name),
+        ));
+    }
+    menu
+}
+
+/// How soon a letter has to follow another to go on with the same name.
+const TYPED_TOGETHER: Duration = Duration::from_secs(1);
+
+/// What a key that no control of the dialog took does to the listed folder.
+/// While `searching` a name by typing it, Space is the next letter of the
+/// name; otherwise it stays the key that presses the row.
+fn listed_key(event: &iced::keyboard::Event, searching: bool) -> Option<Action> {
+    use iced::keyboard::{Event, Key, Modifiers, key::Named};
+    let up = if cfg!(target_os = "macos") {
+        Modifiers::LOGO
+    } else {
+        Modifiers::ALT
+    };
+    match event {
+        Event::KeyPressed {
+            key: Key::Named(Named::ArrowUp),
+            modifiers,
+            ..
+        } if *modifiers == up => Some(Action::Parent),
+        Event::KeyPressed {
+            text: Some(text),
+            modifiers,
+            ..
+        } if searching && text == " " && !crate::interaction::is_chord(*modifiers) => {
+            Some(Action::FindListed(text.to_string()))
+        }
+        event => {
+            crate::interaction::typed_text(event).map(|text| Action::FindListed(text.to_owned()))
+        }
     }
 }
 
@@ -2604,6 +2661,7 @@ impl Cagents {
                     | Action::CancelCommit
                     | Action::WorktreeName(_)
                     | Action::WorktreeBranch(_)
+                    | Action::CopyListedPath(_)
                     | Action::DeviceOpened { .. }
                     | Action::SwitchDestinationChecked { .. }
                     | Action::ConfigSaved(_)
@@ -3170,6 +3228,30 @@ impl Cagents {
                 Some(Operation::List { path })
             }
             Action::Visit(path) => Some(Operation::List { path }),
+            Action::Parent => {
+                let left = &self.device_ui.directory;
+                let Some(parent) = left.parent().map(Path::to_path_buf) else {
+                    return Task::none();
+                };
+                self.device_ui.shown_file = left
+                    .file_name()
+                    .map(|name| (parent.clone(), name.to_string_lossy().into_owned()));
+                Some(Operation::List { path: parent })
+            }
+            Action::FindListed(text) => return self.find_listed(&text),
+            Action::CopyListedPath(name) => {
+                let state = &self.device_ui;
+                if !state
+                    .entries
+                    .iter()
+                    .any(|entry| Path::new(&entry.name) == name)
+                {
+                    return Task::none();
+                }
+                let path = state.directory.join(name).display().to_string();
+                chat_ui::invalidate_copy_intent();
+                return iced::clipboard::write(path).map(cosmic::Action::App);
+            }
             Action::Read(name) => {
                 let path = self.device_ui.directory.join(&name);
                 if self.refuse_in_deleting_worktree(&path) {
@@ -3786,6 +3868,35 @@ impl Cagents {
         )
     }
 
+    /// Puts the keyboard on the next listed entry whose name starts with
+    /// `text`, or with what was typed just before and `text`.
+    fn find_listed(&mut self, text: &str) -> Task<Message> {
+        let now = Instant::now();
+        let state = &mut self.device_ui;
+        let begun = state
+            .file_list
+            .typed
+            .take()
+            .filter(|(_, at)| now.duration_since(*at) < TYPED_TOGETHER);
+        // More of a name can still be the entry it is on already.
+        let past = usize::from(begun.is_none());
+        let typed = begun.map_or_else(String::new, |(typed, _)| typed) + &text.to_lowercase();
+        let from = state
+            .file_list
+            .focused
+            .get()
+            .map_or(0, |index| index + past);
+        let count = state.entries.len();
+        let found = (0..count)
+            .map(|step| &state.entries[(from + step) % count])
+            .find(|entry| can_open_entry(entry) && entry.name.to_lowercase().starts_with(&typed))
+            .map(|entry| entry.name.clone());
+        state.file_list.typed = Some((typed, now));
+        found
+            .and_then(|name| self.focus_listed_file(&name))
+            .unwrap_or_else(Task::none)
+    }
+
     /// Reads the device image at `path`, chosen from the listed file `entry`,
     /// to show over the window.
     fn open_device_image(&mut self, path: PathBuf, entry: PathBuf) -> Task<Message> {
@@ -4339,13 +4450,7 @@ impl Cagents {
                 icon(
                     Icon::ChevronUp,
                     "Parent directory",
-                    Action::Visit(
-                        state
-                            .directory
-                            .parent()
-                            .unwrap_or(&state.directory)
-                            .to_owned(),
-                    ),
+                    Action::Parent,
                     state.directory.parent().is_some(),
                 ),
                 crate::ui_controls::field::text("Directory", &state.path)
@@ -4373,9 +4478,7 @@ impl Cagents {
             .spacing(space::XS)
             .into(),
         ];
-        if state.path != state.directory.display().to_string()
-            && !state.directory.as_os_str().is_empty()
-        {
+        if state.path_differs() && !state.directory.as_os_str().is_empty() {
             rows.push(crate::interaction::tooltip(
                 widget::row::with_children(vec![
                     design::caption("Current:").into(),
@@ -4551,12 +4654,21 @@ impl Cagents {
         // Status rows belong to the header so a reload does not replace the
         // body's scrollable or the focused row when a status appears.
         let header = widget::column::with_children(rows).spacing(space::M);
-        dialog_ui::surface(
+        let dialog = dialog_ui::surface(
             widget::column::with_children([header.into(), body])
                 .spacing(space::M)
                 .height((size.height.min(FILE_DIALOG_MAX_HEIGHT) - 2.0 * space::L).max(240.0)),
             1100.0,
-        )
+        );
+        // Wherever the keyboard is: entering a folder takes its row away.
+        let files = state.panel == Panel::Files;
+        crate::interaction::unclaimed_key(dialog, move |event| {
+            listed_key(event, state.file_list.searching())
+                // Another folder would replace a path still being written.
+                .filter(|action| !matches!(action, Action::Parent) || !state.path_differs())
+                .filter(|_| files)
+                .map(Message::Device)
+        })
     }
 
     /// The device folder's entries, a folder or file a press away.
@@ -4651,27 +4763,25 @@ impl Cagents {
                     entry.name
                 ),
             )
-        } else if entry.directory {
-            crate::interaction::tooltip(row, entry.name.as_str())
         } else {
-            // Any file, text or not, opens in this computer's app
-            // from its menu, without loading it here first.
-            let name = entry.name.as_str();
-            let busy = state.busy;
-            crate::interaction::context_menu_lazy(
-                crate::interaction::tooltip(row, name),
-                move || {
-                    let label = "Open in this computer's app";
-                    let action = ListedFileMenu(name);
-                    let item = if busy {
-                        widget::menu::Item::ButtonDisabled(label, None, action)
-                    } else {
-                        widget::menu::Item::Button(label, None, action)
-                    };
-                    widget::menu::items(&std::collections::HashMap::new(), vec![item])
-                },
-            )
+            crate::interaction::tooltip(row, entry.name.as_str())
         };
+        let busy = state.busy;
+        let row = crate::interaction::context_menu_lazy(row, move || {
+            let items = listed_menu(entry)
+                .into_iter()
+                .map(|(label, icon, action)| {
+                    let icon = Some(icon.handle());
+                    // A path can be copied while the device is read.
+                    if busy && !matches!(action, ListedMenu::CopyPath(_)) {
+                        widget::menu::Item::ButtonDisabled(label, icon, action)
+                    } else {
+                        widget::menu::Item::Button(label, icon, action)
+                    }
+                })
+                .collect();
+            widget::menu::items(&std::collections::HashMap::new(), items)
+        });
         widget::container(row)
             .id(entry_row_id(&entry.name))
             .width(Length::Fill)

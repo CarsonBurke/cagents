@@ -1081,9 +1081,15 @@ fn a_device_windows_files_lists_the_checkout_and_opens_rows_in_device_panes() {
 
     // This computer's file manager can't reach it; the device's browser
     // shows the file's folder, or the folder itself.
-    for (row, folder) in [("src/main.rs", "src"), ("src", "src"), ("README.md", "")] {
+    // A file there has the keyboard once the folder is listed.
+    for (row, folder, marked) in [
+        ("src/main.rs", "src", Some("main.rs")),
+        ("src", "src", None),
+        ("README.md", "", Some("README.md")),
+    ] {
         settle(&mut app);
         app.device_ui.path.clear();
+        app.device_ui.shown_file = None;
         drop(app.update(Message::Sidebar(SidebarAction::FileCommand {
             key: key.clone(),
             path: path(row),
@@ -1096,8 +1102,29 @@ fn a_device_windows_files_lists_the_checkout_and_opens_rows_in_device_panes() {
             key.canonical_path.join(folder),
             "{row}"
         );
+        assert_eq!(
+            app.device_ui.shown_file,
+            marked.map(|name| (key.canonical_path.join(folder), name.to_owned())),
+            "{row}"
+        );
     }
     settle(&mut app);
+
+    // This computer's app opens the file from the same menu, and the window
+    // rather than the dialog says how far it has come.
+    drop(app.update(Message::Sidebar(SidebarAction::FileCommand {
+        key: key.clone(),
+        path: path("src/main.rs"),
+        command: sidebar::FileCommand::OpenInSystemApp,
+    })));
+    let opens: Vec<_> = app
+        .external_opens
+        .device_file_opens
+        .values()
+        .map(|open| (open.source.path().to_owned(), open.in_dialog))
+        .collect();
+    assert_eq!(opens, [(key.canonical_path.join("src/main.rs"), false)]);
+    app.external_opens.device_file_opens.clear();
 
     // No editor here reaches the device.
     drop(
@@ -4912,6 +4939,281 @@ fn a_listed_files_menu_opens_it_in_this_computers_app() {
         app.external_opens.device_file_opens.is_empty(),
         "only the open dialog asks"
     );
+}
+
+/// Every listed entry's menu copies its path on the device, a folder's and a
+/// linked file's too. Only a file that can be chosen opens here.
+#[test]
+fn a_listed_entrys_menu_copies_its_path_on_the_device() {
+    use iced::futures::StreamExt as _;
+    use iced::runtime::{Action as Effect, clipboard};
+    let mut app = listed_files();
+    let offered: Vec<Vec<_>> = app
+        .device_ui
+        .entries
+        .iter()
+        .map(|entry| {
+            listed_menu(entry)
+                .into_iter()
+                .map(|(label, _, _)| label)
+                .collect()
+        })
+        .collect();
+    let (copy, open) = ("Copy path", "Open in this computer's app");
+    assert_eq!(
+        offered,
+        [vec![copy], vec![copy], vec![copy, open], vec![copy, open]]
+    );
+
+    for name in ["docs", "linked.pdf", "notes.txt", "elsewhere.pdf"] {
+        let task = app.update_device(Action::CopyListedPath(name.into()));
+        let written: Vec<_> = iced::runtime::task::into_stream(task)
+            .map(|effects| iced::futures::executor::block_on(effects.collect::<Vec<_>>()))
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|effect| match effect {
+                Effect::Clipboard(clipboard::Action::Write { contents, .. }) => Some(contents),
+                _ => None,
+            })
+            .collect();
+        let listed = name != "elsewhere.pdf";
+        assert_eq!(
+            written,
+            Vec::from_iter(listed.then(|| format!("/remote/project/{name}")))
+        );
+    }
+    assert!(app.device_ui.open && !app.device_ui.busy);
+}
+
+/// Alt+Up lists the folder this one is in, with the keyboard on the folder
+/// left. The top folder has none.
+#[test]
+fn a_key_lists_the_parent_folder_and_marks_the_one_left() {
+    use iced::keyboard::{Modifiers, key::Named};
+    let up = |modifiers| {
+        listed_key(
+            &super::super::tests::KeyPress::named(Named::ArrowUp)
+                .modifiers(modifiers)
+                .event(),
+            false,
+        )
+    };
+    let held = if cfg!(target_os = "macos") {
+        Modifiers::LOGO
+    } else {
+        Modifiers::ALT
+    };
+    assert!(matches!(up(held), Some(Action::Parent)));
+    assert!(up(Modifiers::empty()).is_none(), "it moves along the list");
+
+    let mut app = listed_files();
+    drop(app.update_device(Action::Parent));
+    let marked = app.device_ui.shown_file.clone();
+    assert!(app.device_ui.busy && marked.is_some());
+    app.device_ui.directory = "/remote/project/docs".into();
+    drop(app.update_device(Action::Parent));
+    assert_eq!(app.device_ui.shown_file, marked, "one folder at a time");
+    app.device_ui.directory = "/remote/project".into();
+    drop(
+        app.update_device(Action::Loaded {
+            generation: app.device_ui.generation,
+            result: Ok(Reply::Directory {
+                path: "/remote".into(),
+                entries: ["other", "project"]
+                    .map(|name| crate::device_service::Entry {
+                        name: name.into(),
+                        directory: true,
+                        symlink: false,
+                    })
+                    .into(),
+            }),
+        }),
+    );
+    assert_eq!(app.device_ui.directory, Path::new("/remote"));
+    assert_eq!(app.device_ui.file_list.focused.get(), Some(1));
+
+    app.device_ui.directory = "/".into();
+    drop(app.update_device(Action::Parent));
+    assert!(!app.device_ui.busy && app.device_ui.pending.is_none());
+}
+
+/// Typing goes to the next entry that starts so, and past the last one back
+/// to the first. Letters typed together are one name. A linked file, which
+/// can't be chosen, is passed over.
+#[test]
+fn typing_finds_a_listed_entry_by_the_start_of_its_name() {
+    let mut app = listed_files();
+    let mut entries = app.device_ui.entries.clone();
+    entries.push(crate::device_service::Entry {
+        name: "Readme".into(),
+        directory: false,
+        symlink: false,
+    });
+    app.device_ui
+        .replace_file_entries("/remote/project".into(), entries);
+    let mut find = |text: &str, together: bool| {
+        if !together {
+            app.device_ui.file_list.typed = None;
+        }
+        drop(app.update_device(Action::FindListed(text.into())));
+        app.device_ui
+            .file_list
+            .focused
+            .get()
+            .map(|index| app.device_ui.entries[index].name.clone())
+    };
+    let named = |name: &str| Some(name.to_owned());
+    assert_eq!(find("l", false), None, "a linked file");
+    assert_eq!(find("r", false), named("report.pdf"));
+    assert_eq!(find("r", false), named("Readme"));
+    assert_eq!(find("r", false), named("report.pdf"));
+    assert_eq!(find("e", true), named("report.pdf"));
+    assert_eq!(find("a", true), named("Readme"));
+    assert_eq!(find("z", true), named("Readme"), "nothing starts so");
+    assert_eq!(find("n", false), named("notes.txt"));
+}
+
+/// What the open dialog in its window answers to `event` with the keyboard on
+/// `focus`.
+fn dialog_key(app: &Cagents, focus: widget::Id, event: iced::keyboard::Event) -> Vec<Message> {
+    let window = crate::interaction::window_input(app.device_dialog(), true);
+    super::super::dialog_ui::tests::key_control(window, focus, event).0
+}
+
+/// A name with a space in it can be typed: Space goes on with the name rather
+/// than opening the entry found so far, also when nothing starts so. Once the
+/// typing is over it presses the entry again.
+#[test]
+fn space_goes_on_with_a_name_being_typed_and_otherwise_presses_the_row() {
+    use super::super::dialog_ui::tests::space;
+    use iced::keyboard::{Event, Key};
+    let mut app = listed_files();
+    let entries = ["my file", "my notes.txt"].map(|name| crate::device_service::Entry {
+        name: name.into(),
+        directory: false,
+        symlink: false,
+    });
+    app.device_ui
+        .replace_file_entries("/remote/project".into(), entries.into());
+    let on = |app: &Cagents| {
+        let index = app.device_ui.file_list.focused.get().unwrap_or(0);
+        app.device_ui.entries[index].name.clone()
+    };
+    let letter = |typed: &str| {
+        let mut event = space();
+        if let Event::KeyPressed {
+            key,
+            modified_key,
+            text,
+            ..
+        } = &mut event
+        {
+            *key = Key::Character(typed.into());
+            *modified_key = key.clone();
+            *text = Some(typed.into());
+        }
+        event
+    };
+    let type_name = |app: &mut Cagents, name: &str| {
+        app.device_ui.file_list.typed = None;
+        for typed in name.split_inclusive(|_| true) {
+            // However long a frame takes here, the letters are one name.
+            if let Some((_, last)) = &mut app.device_ui.file_list.typed {
+                *last = Instant::now() + Duration::from_secs(600);
+            }
+            let mut answers = dialog_key(app, entry_id(&on(app)), letter(typed));
+            let answer = answers.pop();
+            assert!(answers.is_empty(), "{typed:?}: {answers:?}");
+            let Some(Message::Device(Action::FindListed(text))) = answer else {
+                panic!("{typed:?} of {name:?} goes on with the name: {answer:?}");
+            };
+            assert_eq!(text, typed);
+            drop(app.update_device(Action::FindListed(text)));
+        }
+        on(app)
+    };
+    assert_eq!(type_name(&mut app, "my "), "my file");
+    assert_eq!(type_name(&mut app, "my n"), "my notes.txt");
+    // A new name starts from the entry after this one.
+    assert_eq!(type_name(&mut app, "mz "), "my file", "nothing does");
+    assert!(app.device_ui.open && !app.device_ui.busy);
+
+    if let Some((_, last)) = &mut app.device_ui.file_list.typed {
+        *last = Instant::now() - TYPED_TOGETHER;
+    }
+    let pressed = dialog_key(&app, entry_id("my notes.txt"), space());
+    assert!(
+        matches!(&pressed[..], [Message::Device(Action::Read(name))]
+            if name == Path::new("my notes.txt")),
+        "{pressed:?}"
+    );
+}
+
+/// The key for the folder above leaves a path being written in Directory
+/// alone; on macOS it moves the caret there, as in any field. The button,
+/// which nobody presses while typing, still goes up from the listed folder.
+#[test]
+fn the_parent_folders_key_leaves_a_path_being_written() {
+    use iced::keyboard::{Modifiers, key::Named};
+    let mut app = listed_files();
+    let macos = cfg!(target_os = "macos");
+    let up = |app: &Cagents| {
+        let event = super::super::tests::KeyPress::named(Named::ArrowUp)
+            .modifiers(if macos {
+                Modifiers::LOGO
+            } else {
+                Modifiers::ALT
+            })
+            .event();
+        dialog_key(app, widget::Id::new(DIRECTORY_ID), event)
+            .iter()
+            .any(|message| matches!(message, Message::Device(Action::Parent)))
+    };
+    let button = |app: &Cagents| {
+        use iced::advanced::{Layout, layout, widget::Tree};
+        let renderer = super::super::tests::headless_renderer();
+        let mut dialog = app.device_dialog();
+        let mut tree = Tree::new(dialog.as_widget());
+        let node = dialog.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(iced::Size::ZERO, iced::Size::new(900.0, 700.0)),
+        );
+        let nodes = dialog.as_widget().a11y_nodes(
+            Layout::new(&node),
+            &tree,
+            iced::mouse::Cursor::Unavailable,
+        );
+        super::super::chat_ui::test_support::a11y_nodes(&nodes)
+            .find(|node| node.node().label() == Some("Parent directory"))
+            .map(|node| !node.node().is_disabled())
+    };
+    assert_eq!(up(&app), !macos);
+    assert_eq!(button(&app), Some(true));
+    drop(app.update_device(Action::Path("/remote/pro".into())));
+    assert!(!up(&app));
+    assert_eq!(button(&app), Some(true));
+    assert_eq!(app.device_ui.path, "/remote/pro");
+}
+
+/// A listed path can be copied while the device is being read.
+#[test]
+fn a_listed_path_is_copied_while_the_device_is_read() {
+    use iced::futures::StreamExt as _;
+    use iced::runtime::{Action as Effect, clipboard};
+    let mut app = listed_files();
+    drop(app.update_device(Action::Visit("/remote/project/docs".into())));
+    assert!(app.device_ui.busy);
+    let task = app.update_device(Action::CopyListedPath("notes.txt".into()));
+    let copied = iced::runtime::task::into_stream(task)
+        .map(|effects| iced::futures::executor::block_on(effects.collect::<Vec<_>>()))
+        .unwrap_or_default()
+        .into_iter()
+        .any(|effect| {
+            matches!(effect, Effect::Clipboard(clipboard::Action::Write { contents, .. })
+                if contents == "/remote/project/notes.txt")
+        });
+    assert!(copied);
 }
 
 /// A copy whose progress went to the window while the dialog was closed
