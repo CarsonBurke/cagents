@@ -23,11 +23,13 @@ import json, os, subprocess, sys
 # As ssh does with what it inherits.
 os.closerange(3, 256)
 args = sys.argv[1:]
+options = []
 while args and args[0] == "-o":
+    options.append(args[1])
     args = args[2:]
 host, command = args[0], args[1:]
 with open(os.environ["FAKE_RECORD"], "a") as out:
-    out.write(json.dumps({{"tool": "ssh", "host": host, "command": command}}) + "\\n")
+    out.write(json.dumps({{"tool": "ssh", "host": host, "command": command, "options": options}}) + "\\n")
 if hold := os.environ.get("FAKE_SSH_HOLD"):
     open(hold).read()
 home = os.environ["FAKE_HOME"]
@@ -217,6 +219,12 @@ class GradleRemoteTest(unittest.TestCase):
                          "another run could change the sources that connection still uses")
         release.close()
         subprocess.run(["flock", "--timeout", str(HANG_GUARD / 4), mobile, "true"], check=True)
+
+    def test_a_host_that_vanishes_ends_the_connection(self):
+        self.assertEqual(self.run_script(":a").returncode, 0)
+        for call in map(json.loads, self.record.read_text().splitlines()):
+            if call["tool"] == "ssh":
+                self.assertLessEqual({"ServerAliveInterval=15", "ServerAliveCountMax=4"}, set(call["options"]))
 
     def test_copies_only_the_debug_keystore_supplied_by_the_fixture(self):
         keystore = self.temp / "fixture-debug.keystore"

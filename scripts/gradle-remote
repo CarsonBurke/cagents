@@ -79,12 +79,12 @@ quoted() { printf '%q ' "$@"; }
 # for the answer any more: `ending_with_caller COMMAND` there then ends the
 # command, with everything it started. The shell around ssh keeps this checkout's
 # lock until the connection ends, also when this script is killed: ssh itself
-# closes the descriptors it inherits. What Gradle still does on the host after
+# closes the descriptors it inherits. A host that vanishes ends it in a minute. What Gradle still does on the host after
 # that is protected by .lock there, which the build holds and the next run
 # waits for.
 on_host() {
     local connection status=0
-    exec 8> >(ssh -o BatchMode=yes "$remote" bash -s; exit)
+    exec 8> >(ssh -o BatchMode=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=4 "$remote" bash -s; exit)
     connection=$!
     # A connection that fails at once is told by its status.
     trap '' PIPE
