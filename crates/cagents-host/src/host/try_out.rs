@@ -518,15 +518,20 @@ fn try_back_in(data: &Path, directory: &Path) -> Tried {
         }
         let original = |asked: &BTreeSet<Row>| read_original(store, data, &directory, asked);
         if marker.unopened.contains(&store.name) {
-            // What neither version opens isn't lost by the update.
-            if original(&BTreeSet::new())?.is_none() {
+            let here = original(&BTreeSet::new())?.is_some();
+            // What neither version opens isn't lost by the update. The projects
+            // are what every version has to open.
+            if !here && !store.is_workspace() {
                 continue;
             }
+            let but_here = if here {
+                format!(", which cagents {} can", crate::version())
+            } else {
+                String::new()
+            };
             return Err(Refusal::lasting(format!(
-                "cagents {} can't open {}, which cagents {} can.",
-                marker.version,
-                store.holds,
-                crate::version()
+                "cagents {} can't open {}{but_here}.",
+                marker.version, store.holds
             )));
         }
         let blamed =

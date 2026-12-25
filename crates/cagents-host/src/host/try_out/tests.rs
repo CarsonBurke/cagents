@@ -229,6 +229,17 @@ fn nothing_excuses_a_version_that_can_not_open_the_projects() {
         change(&registry, "PRAGMA user_version = 9999");
     }
     assert!(!try_back_in(&data, &copies).unwrap_err().passing);
+
+    // Nor does a version that says so itself.
+    mark(&copies, |marker| {
+        marker.unopened.insert(model::FILE_NAME.into());
+    });
+    let refused = try_back_in(&data, &copies).unwrap_err();
+    assert_eq!(
+        refused.reason,
+        format!("cagents {NEWER} can't open your projects and agents.")
+    );
+    assert!(!refused.passing);
 }
 
 #[test]
