@@ -700,7 +700,8 @@ resolution controls remain reachable.
 lines, in the message box of an open chat that works on the pull request. With
 none, it goes to a chat in the same folder that already quotes the pull request,
 to the one that last took a discussion or the failed checks of it from that
-page, or to a new one, and a notice says which. It is quoted as
+page or was begun for its lines, or to a new one, and a notice says which. It is
+quoted as
 [lines you ask about](#images-and-diffs-in-the-editor) are, for you to send. Of
 a long discussion, the first comment and the newest of the first 100 are quoted.
 HTML comments and invisible characters are left out; open the quote to read

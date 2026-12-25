@@ -249,7 +249,7 @@ impl Cagents {
             }
             let (chat, opened) = self.draft_new_chat_at(directory, &quote);
             if let Some(chat) = chat {
-                self.remember_asked_in(card, chat, &quote);
+                self.remember_asked_in(card, chat);
                 self.say_where_quoted(chat, &quote, "a new chat".to_owned());
             }
             return opened;

@@ -124,8 +124,9 @@ impl Cagents {
             ));
             return Task::none();
         }
-        if let Some(chat) = to {
-            self.remember_asked_in(card, chat, &quote);
+        // The chat beside the page takes lines whatever it is about.
+        if let Some(chat) = to.filter(|_| !lines) {
+            self.remember_asked_in(card, chat);
         }
         if let Some(chat) = to.filter(|_| read_on) {
             return self.quote_out_of_the_way(chat, quote);
@@ -141,8 +142,8 @@ impl Cagents {
     }
 
     /// The chat that last took a discussion or the failed checks of the pull
-    /// request from the page `card`, whether or not they were sent since, if
-    /// it is still open in the same project.
+    /// request from the page `card`, or was begun for its lines, whether or not
+    /// they were sent since, if it is still open in the same project.
     fn asked_in(&self, card: CardId, target: &ReviewTarget) -> Option<(CardId, chat::Session)> {
         let Some(CardRuntime::PullRequests(pane)) = self.cards.get(&card) else {
             return None;
@@ -160,13 +161,10 @@ impl Cagents {
         same.then_some((chat, session))
     }
 
-    /// Notes, for [`Self::asked_in`], that `chat` took `quote` from `card`, if
-    /// that is a pull request's page. Lines go to whichever chat is beside it,
-    /// which can be about anything, so they don't count.
-    pub(super) fn remember_asked_in(&mut self, card: CardId, chat: CardId, quote: &str) {
-        if Quoted::in_quote(quote) == Quoted::Lines {
-            return;
-        }
+    /// Notes, for [`Self::asked_in`], that `chat` took a discussion or the
+    /// failed checks from `card`, or was begun for lines of it, if that is a
+    /// pull request's page.
+    pub(super) fn remember_asked_in(&mut self, card: CardId, chat: CardId) {
         let cards = &self.durable.cards;
         if let Some(CardRuntime::PullRequests(pane)) = self.cards.get_mut(&card)
             && let Some(shown) = pane.review.target()
@@ -767,6 +765,31 @@ mod tests {
         drop(app.put_lines_in_agents_chat(card, Some(card), THREAD.into(), elsewhere, &[]));
         assert!(chat_runtime(&app, opened).composer.quotes().is_empty());
         assert_eq!(chats(&app), 3);
+    }
+
+    #[test]
+    fn a_discussion_joins_the_chat_begun_for_lines_of_its_pull_request() {
+        const LINES: &str = "About src/a.rs:6, in pull request #7:\n\n```rs\nlet a;\n```\n\n";
+        let (mut app, card, ask) = asking("");
+        let folder = tempfile::tempdir().unwrap();
+        let target = ReviewTarget {
+            worktree: folder.path().to_owned(),
+            ..ask.target
+        };
+        app.workspace.focus(card).unwrap();
+        drop(app.put_lines_in_agents_chat(card, Some(card), LINES.into(), target.clone(), &[]));
+        assert_eq!(chats(&app), 1);
+        let begun = app.workspace.focused().expect("the new chat is shown");
+        // A sent message leaves the box empty.
+        let runtime = chat_runtime_mut(&mut app, begun);
+        assert!(runtime.change_quotes(|composer| composer.remove_quote(0)));
+        assert!(runtime.composer.quotes().is_empty());
+
+        app.workspace.focus(card).unwrap();
+        drop(app.put_lines_in_agents_chat(card, Some(card), THREAD.into(), target, &[]));
+        let quotes = chat_runtime(&app, begun).composer.quotes();
+        assert!(matches!(quotes, [quote] if quote.subject() == Quoted::Discussion));
+        assert_eq!(chats(&app), 1);
     }
 
     #[test]

@@ -409,7 +409,7 @@ pub(super) struct PullRequestPane {
     /// Lines of it on their way to the chat of whoever made it.
     pub(super) asking_about: Vec<AskedLines>,
     /// By the number of a pull request, the chat that last took a discussion
-    /// or the failed checks of it from here.
+    /// or the failed checks of it from here, or was begun for its lines.
     pub(super) asked_in: HashMap<u64, CardId>,
 }
 
