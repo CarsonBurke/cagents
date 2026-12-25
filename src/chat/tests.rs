@@ -367,6 +367,12 @@ fn a_message_answered_by_its_own_reply_is_unknown_without_one() {
         assert!(!awaits(Provider::Claude, mode), "{mode:?}");
     }
     assert!(!Command::Interrupt.awaits_prompt_receipt(Provider::Codex));
+    // Codex answers a `/goal`; Claude has a command once it is written.
+    let goal = Command::Slash {
+        command: "/goal Fix the build".into(),
+    };
+    assert!(goal.awaits_prompt_receipt(Provider::Codex));
+    assert!(!goal.awaits_prompt_receipt(Provider::Claude));
 }
 
 #[test]

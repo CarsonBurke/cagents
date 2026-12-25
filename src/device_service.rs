@@ -5,6 +5,8 @@ use crate::{
     worktree_cleanup::WORKTREE_CHANGED,
     worktree_snapshot::{self, KeptCommits, MissingWorktree},
 };
+#[cfg(feature = "host")]
+use cagents_os::credentials::lines_without_credentials;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -1130,7 +1132,9 @@ fn git(root: PathBuf, operation: GitOperation) -> Result<Reply, String> {
         .execute(&command, &CancellationToken::new())
         .map_err(|error| error.to_string())?;
     if !output.success {
-        return Err(String::from_utf8_lossy(&output.stderr).into_owned());
+        return Err(lines_without_credentials(&String::from_utf8_lossy(
+            &output.stderr,
+        )));
     }
     if let Some(path) = created {
         return Ok(Reply::WorktreeCreated { path });
@@ -1294,7 +1298,7 @@ fn recreate_worktree_command(
             .execute(&remove, &CancellationToken::new())
             .map_err(|error| kept.after_failure(error.to_string()))?;
         if !output.success {
-            let error = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+            let error = lines_without_credentials(String::from_utf8_lossy(&output.stderr).trim());
             return Err(kept.after_failure(error));
         }
         kept.after_removal(path);
@@ -2043,7 +2047,9 @@ fn unstage_command(
         .args(["--literal-pathspecs", "ls-files", "--cached", "-z", "--"])
         .args(paths))?;
     if !indexed.success {
-        return Err(String::from_utf8_lossy(&indexed.stderr).into_owned());
+        return Err(lines_without_credentials(&String::from_utf8_lossy(
+            &indexed.stderr,
+        )));
     }
     if !indexed.stdout.is_empty() && !indexed.stdout.ends_with(b"\0") {
         return Err(

@@ -102,6 +102,11 @@ as a new server reopens one whose only turn started 100 children, all long
 settled: its history names each, and thread/list reports them as notLoaded,
 newest first in pages of 32. Reading one finds it idle; Task 4's turn was cut
 off, so its history has it interrupted.
+With CODEX_HOME/fixture-goals present, the thread takes a goal through
+thread/goal/set, get and clear, as Codex does; without it those calls are
+unknown, as to an older Codex. A thread idle with an active goal starts its
+next turn by itself, after an interrupt too, and GOAL_TURNS finished turns
+complete the goal. Resuming the thread reports the goal, or that there is none.
 """
 
 import sys
@@ -138,6 +143,11 @@ transport = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(transport)
 
 PAUSE = float(os.environ.get("CAGENTS_TOOL_ROWS_PAUSE", "6"))
+# The turns a goal takes, few enough that no scene is left running.
+GOAL_TURNS = 2
+# Codex refuses a method it doesn't know by naming each one it does, some
+# kilobytes of them.
+KNOWN_METHODS = ", ".join(f"`fixture/method/{index}`" for index in range(200))
 SIGNED_OUT = ("Your access token could not be refreshed because your refresh token was revoked. "
               "Please log out and sign in again.")
 
@@ -473,6 +483,11 @@ class Scenario:
         self.interrupting = set()
         # The elicitation a turn waits on: its request ID and turn.
         self.asking = None
+        # The main thread's goal, as thread/goal/get gives it, the turns it
+        # has finished and the one it began last.
+        self.goal = None
+        self.goal_turns = 0
+        self.goal_turn = None
         self._generation = 0
         self._generations = {}
         self._published = set()
@@ -493,6 +508,7 @@ class Scenario:
                                   "latest": self.latest, "child_latest": self.child_latest,
                                   "child_turns": self.child_turns, "earlier": self.earlier,
                                   "model": self.model, "reasoning": self.reasoning,
+                                  "goal": self.goal, "goal_turns": self.goal_turns,
                                   "interrupting": sorted(self.interrupting)})
 
     def restore(self, state):
@@ -511,6 +527,8 @@ class Scenario:
         self.earlier = copy.deepcopy(state.get("earlier", []))
         self.model = state.get("model", "fixture-mini")
         self.reasoning = state.get("reasoning")
+        self.goal = copy.deepcopy(state.get("goal"))
+        self.goal_turns, self.goal_turn = state.get("goal_turns", 0), None
         self.interrupting = set(map(tuple, state.get("interrupting", ())))
         self._generations.clear()
         for thread in self._threads():
@@ -1056,6 +1074,15 @@ class Scenario:
                     audit.write(thread + "\n")
             if method == "thread/start" and (Path(codex_home) / "fixture-rollouts").is_file():
                 write_rollout(codex_home, self.thread, params.get("cwd"))
+            if method == "thread/resume" and thread == self.thread \
+                    and (Path(codex_home) / "fixture-goals").is_file():
+                after.append(self._goal_report())
+        elif method in ("thread/goal/set", "thread/goal/get", "thread/goal/clear") \
+                and (Path(codex_home) / "fixture-goals").is_file():
+            return self._goal(identifier, method, params)
+        elif method == "thread/settings/update" and params.keys() == {"threadId", "model", "effort"}:
+            self.model, self.reasoning = params["model"], params["effort"]
+            result = {}
         elif method == "thread/goal/get" and idle_goal.is_file():
             if params.get("threadId") != self.thread:
                 return [{"id": identifier, "error": {"code": -32602, "message": "Unknown fixture thread"}}]
@@ -1189,7 +1216,7 @@ class Scenario:
                     self._advance(child)
                 return [{"id": identifier, "result": result},
                         *self.v2_notifications(turn, pause=pause,
-                                               user=params.get("input", []) if echoes(codex_home) else None)]
+                                               user=params.get("input") if echoes(codex_home) else None)]
             form = elicitation(codex_home)
             if form is not None:
                 self.asking = (f"{turn}-elicitation", turn)
@@ -1212,7 +1239,7 @@ class Scenario:
             after = self.notifications(turn, starts_child, pause=pause, web_rows=web_rows,
                                        diagnostics=diagnostics, plan=plan,
                                        unnamed_child=(Path(codex_home) / "fixture-unnamed-child").is_file(),
-                                       user=params.get("input", []) if echoes(codex_home) else None,
+                                       user=params.get("input") if echoes(codex_home) else None,
                                        script=script)
             if script and "tokenUsage" in script:
                 after.insert(1, {"method": "thread/tokenUsage/updated", "params": {
@@ -1275,8 +1302,72 @@ class Scenario:
         elif method == "thread/unsubscribe":
             result = {}
         else:
-            return [{"id": identifier, "error": {"code": -32601, "message": "Unsupported offline fixture method"}}]
+            return [{"id": identifier, "error": {"code": -32600, "message": (
+                f"Invalid request: unknown variant `{method}`, expected one of {KNOWN_METHODS}")}}]
         return [{"id": identifier, "result": result}, *after]
+
+    def _goal_report(self):
+        """The main thread's goal as a notification tells it."""
+        params = {"threadId": self.thread}
+        if self.goal is None:
+            return {"method": "thread/goal/cleared", "params": params}
+        return {"method": "thread/goal/updated",
+                "params": {**params, "turnId": None, "goal": copy.deepcopy(self.goal)}}
+
+    def _goal(self, identifier, method, params):
+        """A goal call, answered before the notifications of what it changed."""
+        def refused(message):
+            return [{"id": identifier, "error": {"code": -32600, "message": message}}]
+        if params.get("threadId") != self.thread:
+            return refused("Unknown fixture thread")
+        before = self.goal
+        if method == "thread/goal/get":
+            return [{"id": identifier, "result": {"goal": copy.deepcopy(before)}}]
+        if method == "thread/goal/clear":
+            self.goal = None
+            return [{"id": identifier, "result": {"cleared": before is not None}},
+                    *([self._goal_report()] if before else [])]
+        objective, status = params.get("objective"), params.get("status")
+        if objective is not None and not 1 <= len(objective.strip()) <= 4000:
+            return refused("goal objective must be 1 to 4000 characters")
+        if objective is None and before is None:
+            return refused(f"cannot update goal for thread {self.thread}: no goal exists")
+        # The usage of the goal so far goes out first, its status still the old one.
+        usage = [self._goal_report()] if before else []
+        now = int(time.time())
+        self.goal = {
+            **(before or {"threadId": self.thread, "tokenBudget": None, "tokensUsed": 0,
+                          "timeUsedSeconds": 0, "createdAt": now}),
+            "updatedAt": now, "status": status or (before or {}).get("status", "active"),
+        }
+        if objective is not None:
+            self.goal["objective"] = objective.strip()
+            self.goal_turns = 0
+        if "tokenBudget" in params:
+            self.goal["tokenBudget"] = params["tokenBudget"]
+        return [{"id": identifier, "result": {"goal": copy.deepcopy(self.goal)}},
+                *usage, self._goal_report()]
+
+    def carry_on(self, codex_home):
+        """The turn an active goal starts once its thread is idle, as Codex
+        starts one whatever ended the turn before it."""
+        with self._changed:
+            active = self.goal is not None and self.goal["status"] == "active"
+            if not active or self.latest and self.latest["status"] == "inProgress":
+                return []
+            if self.goal_turn is not None and self.latest["id"] == self.goal_turn:
+                ended = self.latest["status"]
+                self.goal_turn = None
+                self.goal_turns += ended == "completed"
+                if ended == "failed" or self.goal_turns >= GOAL_TURNS:
+                    self.goal["status"] = "blocked" if ended == "failed" else "complete"
+                    return [self._goal_report()]
+            started = self._request({"id": "goal", "method": "turn/start",
+                                     "params": {"threadId": self.thread}}, codex_home)
+            if "error" in started[0]:
+                return []
+            self.goal_turn = self.latest["id"]
+            return [frame for frame in started if frame.get("id") != "goal"]
 
     def _replied(self, identifier, frame):
         """Finish the turn that asked, saying what the client replied."""
@@ -1360,9 +1451,7 @@ def serve(connection, codex_home, scenario, request_lock, notifications=None):
                 begun = next((index for index, frame in enumerate(responses) if "_sleep" in frame), len(responses))
                 scenario.play(responses[:begun], send_response, request_lock, generations)
                 crash(json.loads(ending.read_text()))
-            # A turn's later frames follow its pause on their own thread, so the
-            # client's requests in the meantime are still answered.
-            def play(responses=responses, generations=generations):
+            def play(responses, generations):
                 def publish(response):
                     if notifications is not None and "method" in response and "id" not in response:
                         notifications.publish(response)
@@ -1376,11 +1465,21 @@ def serve(connection, codex_home, scenario, request_lock, notifications=None):
                 try:
                     scenario.play(responses, publish, request_lock, generations)
                 except (EOFError, ConnectionError):
-                    pass
-            if any("_sleep" in response for response in responses):
-                threading.Thread(target=play, daemon=True).start()
-            else:
-                play()
+                    return
+                with request_lock:
+                    responses = scenario.carry_on(codex_home)
+                    generations = scenario.playback(responses)
+                if responses:
+                    start(responses, generations)
+
+            # A turn's later frames follow its pause on their own thread, so the
+            # client's requests in the meantime are still answered.
+            def start(responses, generations):
+                if any("_sleep" in response for response in responses):
+                    threading.Thread(target=play, args=(responses, generations), daemon=True).start()
+                else:
+                    play(responses, generations)
+            start(responses, generations)
     finally:
         if notifications is not None:
             notifications.unsubscribe(send_response)
