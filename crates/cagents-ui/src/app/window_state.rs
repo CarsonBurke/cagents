@@ -106,6 +106,9 @@ pub(crate) struct Bootstrap {
     pub(super) restore_warnings: Vec<cagents_window_store::RestoreWarning>,
     /// How many other devices' saved layouts could not be restored. Advisory.
     pub(super) unread_device_layouts: usize,
+    /// Where this window's database is kept that was damaged, if this start
+    /// replaced it.
+    pub(super) damaged_copy: Option<PathBuf>,
     /// Settings the file holds that this build could not use. Advisory.
     pub(super) settings_problem: Option<settings::FileProblem>,
 }

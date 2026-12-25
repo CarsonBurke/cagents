@@ -460,6 +460,42 @@ Drafts are written through the daemon (`EditDraft { pane, revision, text,
 attachments }`), debounced in the window per pane and applied with a revision
 check, so a stale window cannot overwrite a newer draft from another window.
 
+### A damaged window database is replaced
+
+SQLite refuses a database with a damaged page, and a window that can't open its
+own could neither show its panes nor save. When such a window is opened,
+its rows are copied to a new database, those on damaged pages left out, and the
+window says so. The damaged file stays beside it as `sessions.sqlite3.damaged`
+(`.damaged-2` and so on for later ones, eight at most); nothing deletes it, and
+while it is there no transcript is removed as orphaned, since only that file may
+name its terminal. A window that is open when a save meets a damaged page
+notes it, and is repaired when it is next opened. A failure that may pass, such
+as a full disk, leaves everything as it was. So does a start that may only open
+a window saved already (`ExistingOnly`), as while an update is undone.
+
+### A damaged daemon registry is replaced
+
+The daemon does the same with `workspace-model.sqlite3`. It looks when the
+registry can't be opened, and at the start after a check found damage; that
+check reads the whole file once, a minute after each start. A start that belongs
+to an update or its way back leaves the file as it is.
+
+What only an index lacks costs nothing. When rows are lost, the registry gets a
+new identity, so each window offers what it has open instead of closing what
+the registry no longer names. Rows that refer to a lost one go, except that a
+channel's lost project comes back under its folder's name. Nothing may run
+twice:
+
+- if rows about agents, runs or messages are lost, every unfinished run ends as
+  interrupted. If they are runs, messages that waited for an agent aren't sent
+  any more, since it may have them;
+- if rows about automations are lost, they are also turned off, since what
+  they already did can't be told.
+
+The daemon leaves `workspace-model.sqlite3.repaired` with what was lost and
+where the damaged file is kept. The first window on this computer to join takes
+it and tells the person.
+
 ## Conversation history retention
 
 Claude and Codex own their transcript and rollout files. Cagents resolves them
@@ -675,9 +711,8 @@ needed for an update, rollback, startup retry, or reconnect.
 
 Migration runs once in the daemon on the first start of the version that ships
 stage 5, when the update flow has closed every window (the existing full
-upgrade path requires this), and inside one transaction. A backup copy of
-every input store is written with `VACUUM INTO` under
-`backups/persistence-<timestamp>/` first.
+upgrade path requires this), and inside one transaction. No backup copy is made
+of the input stores; they are left as they were.
 
 Inputs: the daemon's views and tombstones, `channels`, `projects`,
 `closed_projects`, and the window stores of this device returned by
@@ -768,7 +803,8 @@ stores, so an old copy can never feed a later upgrade or seed.
   without its files.
 - Schema 69 marks runs that were cut off with their process
   (`agent_run_limits.cut`) and those someone asked to stop
-  (`agent_runs.stop_asked`), and keeps the permission mode an agent had when
+  (`agent_runs.stop_asked`: 1 where someone did, 2 for a run under way at the
+  upgrade, of which that isn't known), and keeps the permission mode an agent had when
   last at work, or that a person chose for it since. An older daemon would carry such a run on as one a usage limit stopped,
   so the 69 → 68 step ends each still waiting as interrupted.
 - Schema 70 adds `automation_sign_in_waits`, the automation runs that wait for

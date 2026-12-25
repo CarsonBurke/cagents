@@ -80,8 +80,13 @@ impl Fixture {
     }
 }
 
+/// Prints what happened instead, for the assertion that fails on it.
 fn applied(outcome: &MutationOutcome) -> bool {
-    matches!(outcome, MutationOutcome::Applied { .. })
+    let applied = matches!(outcome, MutationOutcome::Applied { .. });
+    if !applied {
+        eprintln!("not applied: {outcome:?}");
+    }
+    applied
 }
 
 fn refused(outcome: MutationOutcome) -> String {
@@ -488,6 +493,51 @@ fn a_submodule_where_the_stash_has_a_file_is_never_lost() {
         assert!(aside.join(".git").is_dir());
         assert!(fixture.list().is_empty());
     }
+}
+
+#[test]
+fn a_file_written_again_with_the_same_text_is_no_change() {
+    let fixture = Fixture::new();
+    fixture.write("tracked", "two\n");
+    assert!(applied(&fixture.push("file")));
+
+    let tracked = fs::File::options()
+        .write(true)
+        .open(fixture.work.join("tracked"))
+        .unwrap();
+    tracked.set_modified(std::time::UNIX_EPOCH).unwrap();
+    let stash = fixture.list().remove(0);
+    assert!(applied(&fixture.restore(&stash)));
+    assert_eq!(fixture.read("tracked").as_deref(), Some("two\n"));
+    assert!(fixture.list().is_empty());
+}
+
+/// Git itself refuses only while nothing of the file is staged in the stash.
+#[test]
+fn what_a_filter_keeps_out_of_git_is_never_overwritten() {
+    let fixture = Fixture::new();
+    git(
+        &fixture.work,
+        &["config", "filter.strip.clean", "sed /^out/d"],
+    );
+    fixture.write(".gitattributes", "*.nb filter=strip\n");
+    fixture.write("book.nb", "code 1\n");
+    git(&fixture.work, &["add", "."]);
+    git(&fixture.work, &["commit", "-m", "book"]);
+    fixture.write("book.nb", "code 2\n");
+    git(&fixture.work, &["add", "book.nb"]);
+    assert!(applied(&fixture.push("code")));
+
+    let output = "code 1\nout mine\n";
+    fixture.write("book.nb", output);
+    let stash = fixture.list().remove(0);
+    let refusal = refused(fixture.restore(&stash));
+    assert!(
+        refusal.starts_with("You have changes to book.nb"),
+        "{refusal}"
+    );
+    assert_eq!(fixture.read("book.nb").as_deref(), Some(output));
+    assert_eq!(fixture.list().len(), 1);
 }
 
 #[test]

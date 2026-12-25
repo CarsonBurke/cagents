@@ -114,6 +114,14 @@ impl PrWorktreeCreationConsent {
     }
 }
 
+fn branch_holds_other_commits(branch: &ValidatedBranchName) -> RepositoryError {
+    ValidationError::InvalidBranch(format!(
+        "The existing local branch {} has commits that this pull request doesn't, so it was left as it is. Check out the pull request again to get it on a separate local branch",
+        branch.as_str()
+    ))
+    .into()
+}
+
 impl WorktreeJournal {
     pub(super) fn valid_pr_checkout_evidence(&self) -> bool {
         self.pr_checkout.as_ref().is_none_or(|consent| {
@@ -155,14 +163,13 @@ impl<E: ProcessExecutor> RepositoryService<E> {
                 &request.branch.full_ref(),
                 cancellation,
             )?;
-            if let Some(existing) = existing {
-                if existing != consent.expected_head {
-                    return Err(ValidationError::InvalidBranch("The existing local branch differs from the reviewed PR commit; explicitly open local work or choose another branch".into()).into());
-                }
-                request.base = BaseRevision::LocalBranch(request.branch.clone());
+            request.base = if existing.as_ref() == Some(&consent.expected_head) {
+                BaseRevision::LocalBranch(request.branch.clone())
             } else {
-                request.base = BaseRevision::object_id(consent.expected_head.as_str())?;
-            }
+                // A branch that is behind this commit is moved forward to it
+                // once it has been fetched, and any other is refused then.
+                BaseRevision::object_id(consent.expected_head.as_str())?
+            };
         }
         consent.validate_request(&request)?;
         Ok(request)
@@ -325,6 +332,9 @@ impl<E: ProcessExecutor> RepositoryService<E> {
                     "--no-tags".into(),
                     "--no-recurse-submodules".into(),
                     "--no-write-fetch-head".into(),
+                    // It could remove the unfinished record of the worktree
+                    // that is made next.
+                    "--no-auto-maintenance".into(),
                     "--refmap=".into(),
                     "--end-of-options".into(),
                     alias.clone().into(),
@@ -369,6 +379,58 @@ impl<E: ProcessExecutor> RepositoryService<E> {
             return Err(ValidationError::InvalidBase(
                 "The fetched PR branch differs from the reviewed commit; wait for the review to update and try again. No worktree was created".into(),
             ).into());
+        }
+        Ok(())
+    }
+
+    /// Refuses a local branch, at `existing`, that holds the reviewed commit
+    /// and more, which can be seen before anything is fetched.
+    pub(super) fn refuse_branch_past_reviewed_head(
+        &self,
+        request: &CreateWorktreeRequest,
+        consent: &PrWorktreeCreationConsent,
+        existing: &str,
+        cancellation: &CancellationToken,
+    ) -> Result<(), RepositoryError> {
+        let head = consent.expected_head.as_str();
+        if existing == head {
+            return Ok(());
+        }
+        let past = self.git_read(
+            &request.repository,
+            ["merge-base", "--is-ancestor", head, existing],
+        );
+        // Git also fails when the reviewed commit isn't here yet.
+        if self.run(&past, cancellation)?.success {
+            return Err(branch_holds_other_commits(&request.branch));
+        }
+        Ok(())
+    }
+
+    /// Refuses a local branch, at `existing`, that the reviewed commit, which
+    /// has been fetched, isn't ahead of.
+    pub(super) fn refuse_branch_not_behind_reviewed_head(
+        &self,
+        request: &CreateWorktreeRequest,
+        consent: &PrWorktreeCreationConsent,
+        existing: &str,
+        cancellation: &CancellationToken,
+    ) -> Result<(), RepositoryError> {
+        let behind = self.git_read(
+            &request.repository,
+            [
+                "merge-base",
+                "--is-ancestor",
+                existing,
+                consent.expected_head.as_str(),
+            ],
+        );
+        let output = self.run(&behind, cancellation)?;
+        if output.exit_code == Some(1) {
+            return Err(branch_holds_other_commits(&request.branch));
+        }
+        if !output.success {
+            return Err(git_failure(&behind, output).into());
         }
         Ok(())
     }

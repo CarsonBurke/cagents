@@ -9,8 +9,6 @@
 //! renderer publishes a fresh baseline after each interval of output, so the
 //! ring only has to hold the output since the last one.
 
-mod boundary;
-
 use std::{
     fs::File,
     io::{self, Read},
@@ -26,7 +24,6 @@ use ghostty_vt::{Terminal, screen::Screen};
 use portable_pty::PtySize;
 
 use super::{PtyMessage, TerminalSize, carry};
-use boundary::Boundary;
 
 /// PTY output since the current baseline.
 const RING: usize = 1 << 20;
@@ -452,7 +449,6 @@ impl History {
     fn replay(
         &self,
         terminal: &mut Terminal<'_>,
-        boundary: &mut Boundary,
     ) -> Result<(usize, TerminalSize, Vec<u8>), String> {
         let written = self.available().ok_or("terminal history is unavailable")?;
         let parsed = self.header().parsed.load(Ordering::Acquire);
@@ -495,11 +491,9 @@ impl History {
         };
         resize(terminal, size)?;
         terminal.vt_write(screen);
-        *boundary = Boundary::default();
-        let mut write = |terminal: &mut Terminal<'_>, from, to| {
+        let write = |terminal: &mut Terminal<'_>, from, to| {
             for bytes in self.ring_slices(from, to) {
                 terminal.vt_write(bytes);
-                boundary.advance(bytes);
             }
         };
         let mut from = origin;
@@ -533,12 +527,10 @@ fn size_seals() -> libc::c_int {
     libc::F_SEAL_GROW | libc::F_SEAL_SHRINK | libc::F_SEAL_SEAL
 }
 
-/// The renderer's side of a history: what it has parsed, and when the parser
-/// next reaches a point a checkpoint can start from.
+/// The renderer's side of a history: what it has parsed.
 pub(super) struct Recorder {
     history: Arc<History>,
     offset: usize,
-    boundary: Boundary,
     /// A failed checkpoint waits for this offset before formatting again.
     retry_at: usize,
 }
@@ -549,7 +541,6 @@ impl Recorder {
         Self {
             history,
             offset,
-            boundary: Boundary::default(),
             retry_at: 0,
         }
     }
@@ -559,13 +550,11 @@ impl Recorder {
         history: Arc<History>,
         terminal: &mut Terminal<'_>,
     ) -> Result<(Self, TerminalSize, Vec<u8>), String> {
-        let mut boundary = Boundary::default();
-        let (offset, size, unread) = history.replay(terminal, &mut boundary)?;
+        let (offset, size, unread) = history.replay(terminal)?;
         Ok((
             Self {
                 history,
                 offset,
-                boundary,
                 retry_at: 0,
             },
             size,
@@ -580,7 +569,6 @@ impl Recorder {
     /// Note that the parser has consumed `bytes`.
     pub(super) fn parsed(&mut self, bytes: &[u8]) {
         self.offset += bytes.len();
-        self.boundary.advance(bytes);
         self.history
             .header()
             .parsed
@@ -610,15 +598,15 @@ impl Recorder {
     /// Publish a new baseline once enough output has passed since the last
     /// one, or once something invalidated it. Waits for the parser to be
     /// idle on the primary screen: formatting the alternate screen would
-    /// leave it, and no format can resume a sequence midway. The format
-    /// places the cursor, which would drop a wrap pending at the last column.
+    /// leave it, and one between sequences needs nothing kept to resume it.
+    /// A cursor in the last column, where a wrap can be pending, waits too.
     pub(super) fn checkpoint(&mut self, terminal: &mut Terminal<'_>, size: TerminalSize) {
         let history = &*self.history;
         let invalid = history.header().invalid.load(Ordering::Acquire);
         if self.offset < self.retry_at
             || (!invalid && self.offset.saturating_sub(history.origin()) < CHECKPOINT_INTERVAL)
             || history.written().saturating_sub(self.offset) > CHECKPOINT_MAX_LAG
-            || !self.boundary.idle()
+            || !matches!(terminal.at_ground(), Ok(true))
             || !matches!(terminal.active_screen(), Ok(Screen::Primary))
             || terminal.has_failed_resize()
             || terminal.cols().ok() != Some(size.columns)
