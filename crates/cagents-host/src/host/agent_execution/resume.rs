@@ -475,8 +475,8 @@ pub(super) fn successors(
     Ok(latest.into_iter().chain([lineage.0]).collect())
 }
 
-/// Reopens the stopped conversation `handle` names, a session, lineage or
-/// agent ID or a prefix of one, and says what runs it now.
+/// Reopens the stopped conversation `handle` names, an agent's name or a
+/// session, lineage or agent ID or a prefix of one, and says what runs it now.
 pub(super) fn resume(
     host: &SharedHost,
     authority: &Authority,
@@ -501,10 +501,14 @@ pub(super) fn resume(
         }
         resumed
     };
-    let agents = registry
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .agents(None)?;
+    let (agents, called) = {
+        let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+        (
+            registry.agents(None)?,
+            mailbox::agent_called(&registry, &origin, handle)?,
+        )
+    };
+    let handle = called.as_deref().unwrap_or(handle);
     let find = |handle: &str| {
         resolve(
             listing.members(),
@@ -1657,7 +1661,7 @@ pub(super) fn resolve<'a>(
     let handle = handle.trim().to_ascii_lowercase();
     if handle.len() < mailbox::MIN_HANDLE {
         return Err(format!(
-            "Name the session by at least {} characters of its ID",
+            "Name an agent, or a session by at least {} characters of its ID",
             mailbox::MIN_HANDLE
         ));
     }

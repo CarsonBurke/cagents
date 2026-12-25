@@ -96,6 +96,8 @@ mod complete_inventory;
 mod created_base;
 mod default_branch;
 pub use default_branch::{KEEPING_REFS, is_ref_of_branch};
+pub mod conflict;
+pub use conflict::{Conflict, ConflictSide, IndexVersion, ResolveConflictRequest, ShownConflict};
 mod discard_checkout;
 pub use discard_checkout::DiscardCheckout;
 #[cfg(feature = "host")]
@@ -1799,6 +1801,10 @@ pub enum DiffContent {
         ours: DiffSide,
         theirs: DiffSide,
         worktree: DiffSide,
+        /// What choosing a side takes, read before the sides. `None` when it
+        /// couldn't be read, or from a device that predates it.
+        #[serde(default)]
+        conflict: Option<Box<Conflict>>,
     },
 }
 

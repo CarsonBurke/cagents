@@ -1497,34 +1497,11 @@ fn resolve(
 ) -> Result<Option<Lineage>, String> {
     let handle = handle.trim().to_ascii_lowercase();
     let id_match = resolve_id(registry, live, lineage_of, &handle)?;
-    // Agent names cannot be whole UUIDs.
-    if handle.len() == 36 && uuid::Uuid::parse_str(&handle).is_ok() {
+    let Some(agent) = named(registry, origin, &handle)? else {
         return Ok(id_match);
-    }
-
-    let named = registry.agents_named(&handle)?;
-    let agent = match named.as_slice() {
-        [] => return Ok(id_match),
-        [agent] => agent,
-        _ => match named.iter().find(|agent| &agent.origin == origin) {
-            Some(owned) => owned,
-            None => {
-                let ids = named
-                    .iter()
-                    .map(|agent| agent.id.to_string())
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                return Err(format!(
-                    "Agent name {handle:?} is ambiguous. Use an agent ID from {ids}"
-                ));
-            }
-        },
     };
     let Some(session) = &agent.session else {
-        return Err(format!(
-            "Agent {handle:?} ({}) has no session to receive messages yet",
-            agent.id
-        ));
+        return Err(no_session(&agent));
     };
     let id = session.id();
     let lineage = registry.session_lineage(id)?.unwrap_or(Lineage(id));
@@ -1537,6 +1514,57 @@ fn resolve(
         ));
     }
     Ok(Some(lineage))
+}
+
+/// The open agent called `handle`: `origin`'s own when several share the name.
+fn named(
+    registry: &super::Registry,
+    origin: &Origin,
+    handle: &str,
+) -> Result<Option<crate::agent_execution::Agent>, String> {
+    let handle = handle.trim().to_ascii_lowercase();
+    // Agent names cannot be whole UUIDs.
+    if handle.len() == 36 && uuid::Uuid::parse_str(&handle).is_ok() {
+        return Ok(None);
+    }
+    let mut named = registry.agents_named(&handle)?;
+    if named.len() > 1 {
+        let Some(owned) = named.iter().position(|agent| &agent.origin == origin) else {
+            let ids = named
+                .iter()
+                .map(|agent| agent.id.to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err(format!(
+                "Agent name {handle:?} is ambiguous. Use an agent ID from {ids}"
+            ));
+        };
+        return Ok(Some(named.swap_remove(owned)));
+    }
+    Ok(named.pop())
+}
+
+/// Why nothing can reach the conversation of an agent that has none.
+fn no_session(agent: &crate::agent_execution::Agent) -> String {
+    let id = agent.id;
+    let name = agent.name.as_deref().unwrap_or_default();
+    format!(
+        "Agent {name:?} ({id}) has not started, so it has no conversation yet. Give it a task with `cagents agent send {id}`, or try again once it has started"
+    )
+}
+
+/// The ID of the open agent called `handle`, for a command that finds a
+/// conversation by ID. An exact name goes before the start of an ID, as in
+/// the `agent` commands.
+pub(super) fn agent_called(
+    registry: &super::Registry,
+    origin: &Origin,
+    handle: &str,
+) -> Result<Option<String>, String> {
+    match named(registry, origin, handle)? {
+        Some(agent) if agent.session.is_none() => Err(no_session(&agent)),
+        agent => Ok(agent.map(|agent| agent.id.to_string())),
+    }
 }
 
 /// The shortest start of an earlier session's ID that is looked for. The

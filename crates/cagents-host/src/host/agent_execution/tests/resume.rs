@@ -24,7 +24,16 @@ fn stopped_agent(boot: BootId) -> (SharedHost, Accepted, String) {
 /// The same, with the conversation saved in a pane when `shown`, or else in
 /// the agent's own record, as for an agent no window ever showed.
 fn run_and_stop(boot: BootId, shown: bool) -> (SharedHost, Accepted, String) {
-    let (host, request, path) = fixture();
+    run_named_and_stop(boot, shown, None)
+}
+
+fn run_named_and_stop(
+    boot: BootId,
+    shown: bool,
+    name: Option<&str>,
+) -> (SharedHost, Accepted, String) {
+    let (host, mut request, path) = fixture();
+    request.name = name.map(Into::into);
     let accepted = submit(&host, &Authority::default(), request).unwrap();
     assert_eq!(settled(&host, accepted.run.id).state, State::Succeeded);
     let conversation = if shown {
@@ -435,6 +444,20 @@ fn resume_refuses_what_it_cannot_name_exactly() {
     assert!(error.contains("No session or agent matches"), "{error}");
     let error = resume(&host, "ab".into()).unwrap_err();
     assert!(error.contains("at least 4 characters"), "{error}");
+}
+
+/// An agent's name reopens its conversation, as it reaches it with
+/// `cagents send`, however short the name is.
+#[test]
+fn resume_finds_a_stopped_agent_by_its_name() {
+    if in_child("resume_finds_a_stopped_agent_by_its_name") {
+        return;
+    }
+    let boot = crate::daemon::read_boot_id().unwrap();
+    let (host, accepted, _) = run_named_and_stop(boot, true, Some("qa"));
+    let current = session_of(&host, accepted.agent.id).id;
+    let resumed = resume(&host, "QA".into()).unwrap();
+    assert_eq!(resumed.stopped, current, "{resumed:?}");
 }
 
 /// An ID that was given out for a session since replaced, and that nothing

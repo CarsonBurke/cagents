@@ -2195,9 +2195,9 @@ Without a window, as on a headless machine after a reboot, resume them from the
 CLI. `cagents resume` on its own lists the stopped chats that can be
 resumed, with the reason each one stopped, such as an agent whose sign-in
 needs attention, and how many more only their panes in the app can reopen. It
-resumes nothing. Then resume chats by session, lineage or agent ID, or a
-prefix of at least four characters, as `cagents send` takes them, or every
-stopped chat in a scope:
+resumes nothing. Then resume chats by an open agent's name, or by session,
+lineage or agent ID or a prefix of at least four characters, as `cagents send`
+takes them, or every stopped chat in a scope:
 
 ```sh
 cagents resume                      # list what can be resumed
@@ -2420,8 +2420,9 @@ chats can do.
 
 Speak messages directly into a native chat composer without sending audio off
 your machine. Speech recognition runs locally in the companion `cagents-dictate`
-helper, which starts when you dictate. The microphone stops when you do. The
-helper stays ready for two minutes, using about 900 MB of memory, and then exits.
+helper, which starts when you dictate. The microphone closes a quarter of a second
+after you stop, so that your last word isn't cut off; **Discard** closes it at once.
+The helper stays ready for two minutes, using about 900 MB of memory, and then exits.
 
 - **Start and stop:** click the microphone button beside the chat composer,
   press `Ctrl+Shift+Space` (`Cmd+Shift+Space` on macOS), or run **Dictate** from

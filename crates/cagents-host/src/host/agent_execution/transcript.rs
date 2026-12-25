@@ -38,12 +38,29 @@ const MIN_HANDLE: usize = 4;
 /// Provider history pages read for one reply before it stops with a cursor.
 const MAX_PAGES: usize = 4_096;
 
-pub(super) fn read(host: &SharedHost, authority: &Authority, query: Query) -> Result<Page, String> {
+pub(super) fn read(
+    host: &SharedHost,
+    authority: &Authority,
+    mut query: Query,
+) -> Result<Page, String> {
+    let registry = super::registry(host)?;
+    // A capability whose session has ended names nothing by an agent's name.
+    if query.session != "parent"
+        && let Ok(origin) = super::origin(host, authority)
+    {
+        let called = super::mailbox::agent_called(
+            &registry.lock().unwrap_or_else(|p| p.into_inner()),
+            &origin,
+            &query.session,
+        )?;
+        if let Some(agent) = called {
+            query.session = agent;
+        }
+    }
     let refused = match read_current(host, authority, &query) {
         Err(refused) if refused.starts_with(NO_SESSION) => refused,
         read => return read,
     };
-    let registry = super::registry(host)?;
     for id in super::resume::successors(&registry, &query.session)? {
         let query = Query {
             session: id.to_string(),
@@ -419,7 +436,7 @@ fn resolve(
     let handle = handle.to_ascii_lowercase();
     if handle.len() < MIN_HANDLE {
         return Err(format!(
-            "Name the session by at least {MIN_HANDLE} characters of its ID"
+            "Name an agent, or a session by at least {MIN_HANDLE} characters of its ID"
         ));
     }
     let matches = |id: &dyn std::fmt::Display| id.to_string().starts_with(&handle);
