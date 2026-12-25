@@ -1048,7 +1048,8 @@ this shape (the repository must already be open):
 out: `target` is the folder they run in, or the one of `repository` and
 `directory` that is named; `surface` is `"Chat"` and `session_mode` is
 `"fresh"`. Their `--help` shows the shortest definition. With `--device`, name
-the target. `automation edit` replaces every field, so it fills in nothing.
+the target. `automation edit` replaces the saved definition, so it fills in nothing. A field
+automations don't have is refused, as in a saved command.
 
 With `"session_mode": "reuse"`, `"reuse_minutes": 30` starts a new
 chat once the last run finished 30 minutes ago, from 1 minute to 30

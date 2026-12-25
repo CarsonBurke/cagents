@@ -19,8 +19,8 @@ macro_rules! definition_help {
   }
 }
 
-Its agent works in the current folder, in a new chat for each run, unless you say otherwise:
-- "agent" also takes "account", "model", "permission_mode", "reasoning_effort", "surface" ("chat" or "terminal") and "target" ({"repository": PATH, "directory": PATH}).
+Its agent works in the current folder, in a new chat for each run, unless you say otherwise. Name a "target" with --device, or if this folder is a worktree that won't last.
+- "agent" also takes "account", "model", "permission_mode", "reasoning_effort", "surface" ("chat" or "terminal") and "target" ({"repository": ABSOLUTE_PATH, "directory": ABSOLUTE_PATH}).
 - "session_mode" is "fresh" or "reuse", which keeps to one chat.
 - "pattern" is also {"hourly": {"minute": 0}}, {"weekdays": {"hour": 9, "minute": 0}}, {"weekly": {"weekday": 1, "hour": 9, "minute": 0}} or {"cron": {"expression": "0 9 * * 1-5"}}."#
     };
@@ -83,7 +83,7 @@ pub enum AutomationCommand {
     },
     /// Replace a definition at the exact revision shown by `show`, or save it unchanged.
     #[command(
-        after_help = "Without --definition, saves the automation as it is with the folder now at its path, which confirms that folder. If the folder is not the one saved before, the automation is paused until you enable it.\n\nA definition replaces every field: start from the one `show` prints with --json."
+        after_help = "Without --definition, saves the automation as it is with the folder now at its path, which confirms that folder. If the folder is not the one saved before, the automation is paused until you enable it.\n\nA definition replaces the saved one: start from the one `show` prints with --json."
     )]
     Edit {
         #[arg(help = "The stable resource ID.")]

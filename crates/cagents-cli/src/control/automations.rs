@@ -793,6 +793,8 @@ fn fill_in(definition: &mut Value, here: Option<&str>) {
     }
 }
 
+/// The automation definition in the file at `path`, with what `complete` fills
+/// in, refusing a field automations don't have.
 fn read_definition(path: &Path, complete: impl FnOnce(&mut Value)) -> Result<Definition, AppError> {
     #[derive(serde::Deserialize)]
     struct DefinitionInput {
@@ -800,11 +802,28 @@ fn read_definition(path: &Path, complete: impl FnOnce(&mut Value)) -> Result<Def
         #[serde(flatten)]
         definition: Definition,
     }
+    let invalid =
+        |error: serde_json::Error| invalid_definition("automation_definition", "automation", error);
+    let bytes = definition_bytes(path, "automation_definition", "automation")?;
     let DefinitionInput {
         visibility,
         mut definition,
-    } = read_json_definition(path, "automation_definition", "automation", complete)?;
+    } = parse_definition(&bytes, complete).map_err(invalid)?;
     definition.visibility = visibility;
+    let mut known = serde_json::to_value(&definition).map_err(invalid)?;
+    // Left out where they say nothing, and `channel` is `placement` by its
+    // earlier name.
+    for field in ["reuse_minutes", "account_chosen", "visibility", "builtin"] {
+        if known.get(field).is_none() {
+            known[field] = Value::Null;
+        }
+    }
+    known["agent"]["target"]["channel"] = Value::Null;
+    refuse_unknown_field(
+        "automation_definition",
+        &serde_json::from_slice(&bytes).map_err(invalid)?,
+        &known,
+    )?;
     definition
         .validate()
         .map_err(|e| AppError::new("automation_definition", e))?;
@@ -1529,6 +1548,45 @@ mod tests {
             folders(&read(&written)),
             ("/there".into(), "/there/tree".into())
         );
+    }
+
+    #[test]
+    fn a_misspelled_or_misplaced_field_is_refused_rather_than_filled_in() {
+        let written: Value =
+            serde_json::from_str(&definition_in_help(&["automation", "create"])).unwrap();
+        let read = |written: &Value| {
+            let file = tempfile::NamedTempFile::new().unwrap();
+            serde_json::to_writer(&file, written).unwrap();
+            read_new_definition(file.path())
+        };
+        let mut session = written.clone();
+        session["session-mode"] = json!("reuse");
+        let mut folder = written.clone();
+        folder["agent"]["directory"] = json!("/there");
+        let mut target = written.clone();
+        target["agent"]["target"] = json!({"repo": "/there"});
+        for (definition, refusal) in [
+            (session, "Unknown field \"session-mode\". It takes "),
+            (folder, "Unknown field \"directory\" in agent. It takes "),
+            (target, "Unknown field \"repo\" in agent.target. It takes "),
+        ] {
+            let error = read(&definition).unwrap_err();
+            assert!(error.message.starts_with(refusal), "{}", error.message);
+        }
+
+        let mut whole = written;
+        whole["agent"]["target"] =
+            json!({"repository": "/there", "directory": "/there", "channel": null});
+        whole["agent"]["account"] = Value::Null;
+        whole["session_mode"] = json!("reuse");
+        whole["reuse_minutes"] = json!(30);
+        whole["account_chosen"] = json!(false);
+        whole["visibility"] = json!("headless");
+        whole["builtin"] = Value::Null;
+        whole["precheck"] = Value::Null;
+        let read = read(&whole).unwrap();
+        assert_eq!(read.reuse_minutes, Some(30));
+        assert_eq!(read.visibility, Some(Visibility::Headless));
     }
 
     #[test]
