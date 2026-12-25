@@ -45,6 +45,11 @@ otherwise retain its last frame. Missing representations remain empty results.
 A failed transfer also emits a clipboard failure event for the application's
 notice surface.
 
+The shell also discarded whether a write succeeded. `write_if_result` and
+`write_data_if_result` in iced_runtime report it to the task that wrote: a
+Wayland client without keyboard focus may not set the clipboard, and
+window_clipboard takes only text on X11 and macOS.
+
 The pinned shell kept an already-elapsed `WaitUntil` deadline whenever a later
 one was requested, because it always preferred the earlier deadline. A redraw
 scheduled with `RedrawRequest::At` while an older deadline was still the event
@@ -103,7 +108,8 @@ observer can read how long presenting the frame took and which part of it
 waited. The shell timestamps non-synthetic, non-repeating key presses when
 winit delivers them. The frame observer receives those timestamps only after
 the corresponding input batch is dispatched, so a redraw before dispatch
-cannot complete the measurement. Cagents logs arrival-to-presentation as
+cannot complete the measurement; that frame reports how many keys it missed
+instead. Cagents logs arrival-to-presentation as
 `ui-trace latency key press queued MS` and retains `ui-trace latency key press MS`
 for widget-handling start to presentation. Keys delivered directly to Wayland
 popups through SCTK can still have the widget timing. The key arrival hook skips
@@ -367,6 +373,20 @@ conversion passed it on as typed text, so a chord no shortcut claimed typed its
 letter into a focused `TextEditor`. `conversion::types_text` drops the text of
 a key pressed with Command there. Text composed with Option is kept. Remove
 this when the pinned dependency does the same.
+
+## Option in a terminal on macOS
+
+`option_key` decides whether Option is Alt in a terminal, by Ghostty's default
+and one more layout: on U.S., U.S. International and ABC, which Ghostty leaves
+out and other projects' key maps treat as U.S., it is; on every other layout it
+types the layout's further characters, such as `{` on a German one. The shell
+reads the layout as Option goes down and as a window gains the keyboard. While a
+widget with the `Terminal` input purpose has the keyboard and Option is Alt, the
+window's winit `OptionAsAlt` is `Both`, so that a key reports the text it types
+without Option and Option+E or Option+N starts no accent. Other text fields keep
+macOS's own behavior. The `option_key` contract in `cagents-iced-contracts`
+covers the layouts. Remove this when the pinned dependency offers the same
+choice per widget.
 
 ## A lost graphics device closes no window
 

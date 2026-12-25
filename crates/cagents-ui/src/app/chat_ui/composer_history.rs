@@ -13,6 +13,18 @@ pub(super) struct EditorDraft {
     plan: Option<u64>,
 }
 
+/// The lines `offer` has besides those of `placed`, which it holds around
+/// them; `None` when it doesn't hold them all.
+pub(super) fn offer_beyond(placed: &str, offer: &str) -> Option<String> {
+    let placed = placed.split('\n').collect::<Vec<_>>();
+    let offer = offer.split('\n').collect::<Vec<_>>();
+    let same = |pair: &(&&str, &&str)| pair.0 == pair.1;
+    let before = placed.iter().zip(&offer).take_while(same).count();
+    let after = placed.len() - before;
+    let end = offer.len().checked_sub(after)?;
+    (before <= end && placed[before..] == offer[end..]).then(|| offer[before..end].join("\n"))
+}
+
 impl Runtime {
     pub(super) fn remember_with_attachments(&mut self, text: String, attachments: Vec<Attachment>) {
         self.history.remember(text, attachments);
@@ -144,6 +156,27 @@ impl Runtime {
         self.replace_draft(composer);
     }
 
+    /// What of the provider's suggested draft `offer` to put below the draft
+    /// `text`: all of it but what this window put there and is there still.
+    pub(super) fn offer_beyond_draft(&self, offer: &str, text: &str) -> String {
+        self.placed_offer
+            .as_deref()
+            .filter(|placed| text.contains(placed))
+            .and_then(|placed| offer_beyond(placed, offer))
+            .unwrap_or_else(|| offer.to_owned())
+    }
+
+    /// Forgets the suggested draft this window put in the composer once the
+    /// provider offers something else, also while the chat is hidden: the same
+    /// text offered again after that is another offer.
+    pub(super) fn follow_placed_offer(&mut self, snapshot: &Snapshot) {
+        let offer = (self.revealed_draft.as_deref())
+            .or(snapshot.composer.as_deref())
+            .unwrap_or_default();
+        self.placed_offer =
+            (self.placed_offer.take()).filter(|placed| offer_beyond(placed, offer).is_some());
+    }
+
     /// Replaces the unsent draft, including any draft set aside during recall.
     pub(super) fn replace_edited_draft(&mut self, composer: impl Into<quotes::Composer>) {
         self.replace_draft(composer);
@@ -151,6 +184,7 @@ impl Runtime {
     }
 
     pub(super) fn finish_history_walk_after_send(&mut self, sent: &[Attachment]) {
+        self.placed_offer = None;
         let parked = self.history.finish_send(sent);
         // An empty draft doesn't hold back one that waits.
         if let Some(draft) = parked.filter(|draft| {
@@ -171,15 +205,14 @@ impl Runtime {
 
     /// Moves to the next sent prompt, or restores the unsent draft after the newest.
     ///
-    /// What a device is still being sent, or didn't receive, has no place in
-    /// a sent prompt, and would be lost with the draft it was going into.
+    /// What a device is still being sent, or didn't receive, files being chosen
+    /// or loading, and words still being heard have no place in a sent prompt,
+    /// and would be lost to the draft they were going into.
     pub(super) fn recall(&mut self, older: bool) {
         let (can_go_older, can_go_newer) = self.history_navigation();
-        if self.attachment_inserts.owes_device() && if older { can_go_older } else { can_go_newer }
-        {
-            self.note_attempt(
-                "Finish sending this draft's attachments, or discard them, to recall earlier messages.",
-            );
+        let moves = if older { can_go_older } else { can_go_newer };
+        if moves && let Some(refusal) = self.recall_refusal() {
+            self.note_attempt(refusal);
             return;
         }
         self.keep_recalled_submission();
@@ -199,6 +232,28 @@ impl Runtime {
                 self.replace_draft(composer);
             }
             Step::Restore(draft) => self.restore_history_draft(draft),
+        }
+    }
+
+    /// What is still on its way into the draft, which another message can't
+    /// take the place of until it lands.
+    fn recall_refusal(&self) -> Option<&'static str> {
+        if self.attachment_inserts.owes_device() {
+            Some(
+                "Finish sending this draft's attachments, or discard them, to recall earlier messages.",
+            )
+        } else if self
+            .dictation
+            .as_ref()
+            .is_some_and(dictation::Pane::is_session)
+        {
+            Some("Finish dictating, or discard it, to recall earlier messages.")
+        } else if self.choosing_attachments() {
+            Some("Finish or cancel the file chooser to recall earlier messages.")
+        } else if self.attachment_inserts.count() > 0 {
+            Some("Wait for the attachments to finish loading to recall earlier messages.")
+        } else {
+            None
         }
     }
 

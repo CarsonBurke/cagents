@@ -556,6 +556,7 @@ impl Cagents {
                 // commands, which could otherwise mask a permanent failure
                 // as a closed visibility channel.
                 self.cards.insert(card, CardRuntime::Terminal(handle));
+                tasks.push(self.terminal_returned(card, requested && started.spawned));
                 tasks.push(self.drain_terminal(card, 0));
                 if self.ended_terminal(card).is_some() {
                     if let Some(CardRuntime::Terminal(handle)) = self.cards.get(&card) {
@@ -844,7 +845,9 @@ impl Cagents {
         {
             return Task::none();
         }
-        let scope = self.new_pane_view(&key.canonical_path);
+        let Some(scope) = self.new_pane_view(&key.canonical_path) else {
+            return Task::none();
+        };
         let (card, open) = self.add_repository_card(
             key.project_id,
             key.canonical_path.clone(),
@@ -910,7 +913,9 @@ impl Cagents {
         {
             return Task::none();
         }
-        let scope = self.new_pane_view(&launch.working_directory);
+        let Some(scope) = self.new_pane_view(&launch.working_directory) else {
+            return Task::none();
+        };
         let id = self.new_terminal_id();
         Task::batch([
             scope,
@@ -1008,6 +1013,28 @@ impl Cagents {
         ])
     }
 
+    /// Opens a terminal titled `title` that runs what `recipe` makes of the
+    /// person's shell, in the home folder of the computer this window works
+    /// on: any other could belong to a project, which would take the pane.
+    pub(super) fn open_script_terminal(
+        &mut self,
+        title: String,
+        recipe: impl FnOnce(LaunchRecipe) -> LaunchRecipe,
+    ) -> Result<Task<Message>, String> {
+        let home = if crate::device::is_remote() {
+            crate::device::home().cloned()
+        } else {
+            std::env::var_os("HOME").map(PathBuf::from)
+        }
+        .ok_or("The home folder isn't known")?;
+        let mut shell = LaunchRecipe::shell(home).map_err(|error| error.to_string())?;
+        if let Some(program) = crate::device::shell() {
+            shell.program = program.to_owned();
+        }
+        let session = fresh_terminal_session(recipe(shell));
+        Ok(self.insert_filed_terminal_card(session, None, None, Some(title)))
+    }
+
     pub(super) fn clone_focused_pane(&mut self) -> Task<Message> {
         if self.workspace_inputs_blocked() || self.focused_repository_is_saving() {
             return Task::none();
@@ -1033,12 +1060,12 @@ impl Cagents {
 
     pub(super) fn duplicate_pane(&mut self, source: CardState) -> Task<Message> {
         if let CardKind::Terminal(session) = &source.kind
-            && crate::account::install::installs(&session.launch).is_some()
+            && runs_errand(&session.launch)
         {
-            // It would download and run the installer's script once more.
+            // It would run the installer once more, or clone over the first.
             self.status = Some(TransientNotice::warning(
                 Raised::Asked,
-                "An install can't be duplicated. Try again from its own tab.",
+                "An install or a clone can't be duplicated. Try again from its own tab.",
             ));
             return Task::none();
         }
@@ -1099,7 +1126,8 @@ impl Cagents {
         let save_title = user_title.is_some();
         let mut card = source;
         card.id = CardId::new();
-        // A split starts with its inspector as the pane it came from had it.
+        // A split starts with its inspector as the user left it in the pane
+        // it came from.
         self.pane_inspectors.inherit(source_id, card.id);
         card.existence = Existence::Open;
         card.generation = self.durable.generation;
@@ -1716,14 +1744,17 @@ impl Cagents {
             && opener.is_none_or(|opener| {
                 self.workspace.focused() == Some(opener) && !self.workspace_inputs_blocked()
             });
-        let scope = self
-            .active_workspace
-            .clone()
-            // A worktree's own strip takes no new pane, not even the window
-            // of a page in it, which then opens in the channel.
-            .filter(|_| shown)
-            .and_then(|active| self.open_checkout_channel_for_new_pane(&active))
-            .unwrap_or_else(Task::none);
+        // A worktree's own strip takes no new pane, not even the window of a
+        // page in it, which then opens in the channel.
+        let place = match self.active_workspace.clone().filter(|_| shown) {
+            Some(active) => self.open_checkout_channel_for_new_pane(&active),
+            None => channel_ui::NewPanePlace::Shown,
+        };
+        let scope = match place {
+            channel_ui::NewPanePlace::Shown => Task::none(),
+            channel_ui::NewPanePlace::Channel(scope) => scope,
+            channel_ui::NewPanePlace::Refused => return Task::none(),
+        };
         let card_id = CardId::new();
         let browser_id = BrowserId::new();
         let session = BrowserSession {

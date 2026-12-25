@@ -618,7 +618,7 @@ impl RequestRaceFixture {
     fn resolve_request(&self, action: &str) {
         self.handle
             .command(Command::Answer {
-                request_id: REQUEST.into(),
+                request_id: self.handle.requests()[0].id.clone(),
                 action: action.into(),
                 answers: Vec::new(),
             })
@@ -768,7 +768,7 @@ fn courier_prompt_rechecks_request_published_after_idle_observation() {
     assert_eq!(fixture.prompt_count(), 0);
     assert!(fixture.prompt_texts().is_empty());
     assert_eq!(fixture.provider_write_count(), 0);
-    assert_eq!(fixture.handle.requests()[0].id, REQUEST);
+    assert_eq!(fixture.handle.requests().len(), 1);
     fixture.close();
 }
 
@@ -857,9 +857,23 @@ fn an_unconfirmed_stop_holds_the_courier_and_a_run_until_it_is_answered() {
     );
     assert!(run.unwrap_err().run_busy());
     assert_eq!(fixture.prompt_count(), 0);
+    // Nor does an account switch or an update close it yet.
+    assert_eq!(
+        fixture.handle.check_update_readiness().unwrap(),
+        UpdateReadiness::Unready
+    );
+    let generation = fixture.handle.snapshot(None).unwrap().generation;
+    assert_eq!(
+        fixture.handle.try_close_if_idle(generation).unwrap(),
+        IdleCloseOutcome::Unready
+    );
 
     let announced = fixture.prompt_available_count();
     fixture.set_state("stopped");
+    assert_eq!(
+        fixture.handle.check_update_readiness().unwrap(),
+        UpdateReadiness::Idle
+    );
     assert!(fixture.handle.takes_courier());
     assert_eq!(fixture.prompt_available_count(), announced + 1);
 
@@ -868,6 +882,11 @@ fn an_unconfirmed_stop_holds_the_courier_and_a_run_until_it_is_answered() {
     assert_eq!(fixture.handle.courier_entry(), Some(CourierEntry::Steer));
     fixture.set_state("stopping");
     assert_eq!(fixture.handle.courier_entry(), None);
+    // A turn that never ends can still be updated past, like any other.
+    assert_eq!(
+        fixture.handle.check_update_readiness().unwrap(),
+        UpdateReadiness::Busy
+    );
     fixture.close();
 }
 
@@ -919,7 +938,7 @@ fn ordinary_human_prompt_keeps_adapter_admission_while_request_is_pending() {
         .unwrap();
     fixture.wait_for_provider_writes(1);
     assert_eq!(fixture.prompt_texts(), ["human follow-up"]);
-    assert_eq!(fixture.handle.requests()[0].id, REQUEST);
+    assert_eq!(fixture.handle.requests().len(), 1);
     fixture.close();
 }
 

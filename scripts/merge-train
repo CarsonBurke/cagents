@@ -45,7 +45,6 @@ import script_loader
 
 land = script_loader.load_sibling(__file__, "land_pr", "land-pr", register=False)
 git, Stop = land.git, land.Stop
-MAIN = f"refs/remotes/origin/{land.BASE}"
 LEFT_OUT, FAILED = 3, 6
 # A full lane can queue for longer than the gate's own two hours.
 BUILD_SECONDS = "21600"
@@ -59,10 +58,6 @@ def say(message):
     print(f"merge-train: {message}", flush=True)
 
 
-def fetch(root, refspec):
-    git(root, "fetch", "--quiet", "--no-tags", "origin", refspec, timeout=FETCHING)
-
-
 class Busy(Stop):
     """Another train holds the lock."""
 
@@ -70,10 +65,11 @@ class Busy(Stop):
 class Change:
     """One pull request or local branch, at the head to be tested."""
 
-    def __init__(self, root, name):
+    def __init__(self, root, name, main):
         self.name = f"#{name}" if name.isdigit() else name
         if name.isdigit():
-            fetch(root, f"+refs/pull/{name}/head:refs/merge-train/{name}")
+            git(root, "fetch", "--quiet", "--no-tags", "origin",
+                f"+refs/pull/{name}/head:refs/merge-train/{name}", timeout=FETCHING)
             reference = f"refs/merge-train/{name}"
         else:
             reference = f"refs/heads/{name}"
@@ -81,7 +77,7 @@ class Change:
         if found.returncode:
             raise Stop(2, f"{name} is neither a pull request number nor a local branch")
         self.head = found.stdout.strip()
-        base = git(root, "merge-base", MAIN, self.head, check=False)
+        base = git(root, "merge-base", main, self.head, check=False)
         if base.returncode:
             raise Stop(2, f"{name} shares no history with {land.BASE}")
         self.files, self.lanes = set(), set()
@@ -152,12 +148,11 @@ def only_train(directory):
         yield
 
 
-def repair(root, worktree):
+def repair(worktree):
     """Makes the worktree whole after a train ended while it was changing it."""
     if not ((worktree / ".git").is_file()
             and git(worktree, "rev-parse", "--verify", "--quiet", "HEAD^{commit}", check=False).returncode == 0):
         shutil.rmtree(worktree, ignore_errors=True)
-        git(root, "worktree", "prune")
         return
     for name in ("index.lock", "HEAD.lock"):
         lock = Path(git(worktree, "rev-parse", "--path-format=absolute", "--git-path", name).stdout.strip())
@@ -176,7 +171,7 @@ def check_out(root, directory, union):
     changing = directory / "changing-worktree"
     interrupted = changing.exists()
     if interrupted:
-        repair(root, worktree)
+        repair(worktree)
     fresh = not worktree.exists()
     if not fresh:
         if not (worktree / ".git").is_file():
@@ -312,9 +307,8 @@ def report(root, base, union, aboard, left_out, statuses, logs):
 
 def train(root, names, chosen, evidence, merge_only):
     directory = train_directory(root)
-    fetch(root, f"+refs/heads/{land.BASE}:{MAIN}")
-    base = git(root, "rev-parse", f"{MAIN}^{{commit}}").stdout.strip()
-    union, aboard, left_out = merge(root, base, [Change(root, name) for name in names])
+    base = land.fetch_main(root, timeout=FETCHING)
+    union, aboard, left_out = merge(root, base, [Change(root, name, base) for name in names])
     lanes = sorted(chosen if chosen is not None else set().union(*(change.lanes for change in aboard)))
     logs = directory / union[:12]
     commands = {}
