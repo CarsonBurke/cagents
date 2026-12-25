@@ -13,7 +13,7 @@ use super::*;
 pub const BRANCH_HEAD_BATCH: usize = 50;
 
 /// A pull request's identity and what a row shows of it.
-pub(super) const ROW_FIELDS: &str = "id number title state isDraft headRefName headRefOid baseRefName baseRefOid author{login} createdAt updatedAt mergedAt closedAt url reviewDecision mergeable additions deletions changedFiles headRepository{name owner{login}}";
+pub(super) const ROW_FIELDS: &str = "id number title state isDraft headRefName headRefOid baseRefName baseRefOid author{login} createdAt updatedAt mergedAt closedAt url reviewDecision mergeable additions deletions changedFiles headRepository{name owner{login}} baseRepository{isFork defaultBranchRef{name}}";
 /// Its aggregate check state, through the head branch, an object rather than
 /// a connection, so it costs nothing; a pull request whose branch is gone or
 /// has moved on shows its checks as unknown.
@@ -519,6 +519,7 @@ mod tests {
         assert_eq!(queries.len(), 3);
         for query in queries.iter() {
             assert!(query.starts_with("query CagentsBranchPullRequests("));
+            assert!(query.contains("baseRepository{isFork defaultBranchRef{name}}"));
             // A nested connection would multiply the cost by the rows above
             // it, and branch names travel only as variables.
             for nested in ["labels", "commits", "contexts", "branch-"] {

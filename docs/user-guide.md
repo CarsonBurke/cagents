@@ -1424,6 +1424,9 @@ It never discards unsaved work. A worktree stays if:
 - a terminal, chat or process is in it, or a run is about to start there
 - its work landed in a branch other than the default one, such as that of
   another pull request
+- its clone has remotes for more than one repository, such as a project and your
+  fork of it, and its pull request merged into a fork, or it isn't known yet
+  whether it did. With one repository this isn't asked
 - changes are stashed on its branch. Git keeps a stash when a worktree goes,
   but its place to come back to would be gone
 - it was worked in within the last 3 hours, since an agent may still be using
@@ -1444,7 +1447,8 @@ It is off until you turn it on, and applies to every project on that computer.
 A worktree goes only if all of this holds:
 
 - its branch counts as **Landed** on the Work board, everything in it is in the
-  default branch, and you haven't pinned its card
+  project's default branch, not only in that of a fork, and you haven't pinned
+  its card
 - for a day, nothing was committed or staged, its pull request didn't change,
   and no file or folder anywhere in it did, not even in an ignored folder such
   as `node_modules`. A tool that updates Git's index there, as `git status` can,

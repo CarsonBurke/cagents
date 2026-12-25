@@ -46,7 +46,9 @@ impl Handle {
         let default = repository
             .default_branch_ref(path, cancellation)
             .map_err(|error| error.to_string())?;
-        let stays = loses(&plan, default.as_deref())
+        let stays = self
+            .landing_ref(subject, &plan.inspection, default, cancellation)
+            .map_or_else(Some, |landing| loses(&plan, landing.as_deref()))
             .map(Stays::Lasting)
             .or_else(|| {
                 let inspection = &plan.inspection;
