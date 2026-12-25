@@ -3278,7 +3278,7 @@ impl Cagents {
         // does what the agent is up to there, which a wider tab shows after
         // its title: only a failure beside something it asks for keeps a
         // mark there, since neither hides the other. The tab's tip says it.
-        let mut trailing_attention = sidebar::attention_indicator(marked);
+        let mut trailing_attention = sidebar::pane_attention_indicator(marked);
         let mark: Element<'_, Message> = match status_mark(status.as_ref(), marked, compact) {
             Some(TabMark::Spinner) => crate::ui_controls::activity_spinner(
                 design::TAB_STATUS_ICON_SIZE as f32,
@@ -3338,7 +3338,7 @@ impl Cagents {
         .id(focus_id.clone())
         // No mark has a name of its own.
         .name(if marked.state().is_some() {
-            Cow::Owned(format!("{name}, {}", marked.description()))
+            Cow::Owned(format!("{name}, {}", marked.pane_description()))
         } else {
             name
         })
@@ -3371,14 +3371,14 @@ impl Cagents {
             tip.push_str(line);
         };
         if attention != sidebar::AttentionSummary::default() {
-            add(&attention.description());
+            add(&attention.pane_description());
             // The one mark a tab leaves out, for being in sight elsewhere.
             if attention.limited != marked.limited {
                 let limited = sidebar::AttentionSummary {
                     limited: attention.limited,
                     ..Default::default()
                 };
-                unsaid.push(Cow::Owned(limited.description()));
+                unsaid.push(Cow::Owned(limited.pane_description()));
             }
             if attention.unread != 0
                 && self.settings.notifications.message_previews

@@ -210,11 +210,23 @@ impl State {
                 continue;
             }
             let key = CarriedKey::Card(card);
-            let Some((mut found, missed)) = self.found.take::<Found>(key, ATTACHMENTS) else {
+            let Some((mut raw, missed)) = self.found.take::<serde_json::Value>(key, ATTACHMENTS)
+            else {
+                continue;
+            };
+            let Ok(mut found) = serde_json::from_value::<Found>(raw.clone()) else {
                 continue;
             };
             let (things, all) = found.things();
-            let closed_at = found.closed_at_unix_ms.flatten().unwrap_or(now);
+            let recorded_closed_at = found.closed_at_unix_ms.flatten();
+            let closed_at = recorded_closed_at
+                .or_else(|| {
+                    workspace
+                        .kept_chat_drafts
+                        .get(&card)
+                        .map(|draft| draft.closed_at_unix_ms)
+                })
+                .unwrap_or(now);
             // The person may also have changed the message where this was
             // missed.
             let unsent = found.unsent(things, all && !missed, &files);
@@ -222,6 +234,7 @@ impl State {
             let open = known.is_some_and(|known| known.existence.is_open());
             let has_place = known.is_some() || workspace.kept_chat_drafts.contains_key(&card);
             let over = now.saturating_sub(closed_at) > KeptChatDraft::RETENTION_MS;
+            let has_unsent = unsent.is_some();
             match unsent {
                 Some(unsent) if open => {
                     self.attachments.open.insert(card, unsent);
@@ -235,7 +248,18 @@ impl State {
                     draft.unsent_attachments = true;
                     self.attachments.closed.insert(card, unsent);
                 }
-                _ if (!all || !has_place) && !over => {}
+                _ if (!all || (has_unsent && !has_place)) && !over => {
+                    if !open
+                        && recorded_closed_at.is_none()
+                        && let Some(object) = raw.as_object_mut()
+                    {
+                        object.insert("closed_at_unix_ms".into(), serde_json::json!(closed_at));
+                        if missed {
+                            object.remove("send");
+                        }
+                        self.set(key, ATTACHMENTS, Some(&raw));
+                    }
+                }
                 _ => self.set::<()>(key, ATTACHMENTS, None),
             }
         }

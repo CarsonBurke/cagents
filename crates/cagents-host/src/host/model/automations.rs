@@ -445,6 +445,14 @@ fn settle_item(tx: &Transaction<'_>, firing: &Firing) -> Result<(), String> {
 }
 
 impl Registry {
+    /// The account an automation's `run` went to last, and why.
+    pub(in crate::host) fn automation_run_account(
+        &self,
+        run: crate::model::RunId,
+    ) -> Result<Option<RunAccount>, String> {
+        Ok(unsent::firing_of(&self.db, run)?.and_then(|firing| firing.account))
+    }
+
     /// Has the firing of `run` say that the run went on under another
     /// account.
     pub(in crate::host) fn automation_run_went_on(
@@ -1848,7 +1856,9 @@ impl Registry {
             }
             run.result.diagnostic = Some(diagnostic.into());
             tx.execute(
-                "UPDATE agent_runs SET state='cancelled',revision=?2,record=?3 WHERE id=?1",
+                "UPDATE agent_runs SET state='cancelled',revision=?2,record=?3,
+                     request=CASE WHEN json_valid(request) THEN json_remove(request,'$.pre_launch_claim') ELSE request END
+                 WHERE id=?1",
                 params![run.id.to_string(), run.revision, run_over_stored(tx, &run)?],
             )
             .map_err(|error| error.to_string())?;
@@ -3990,6 +4000,10 @@ pub(crate) enum AccountRoute {
     Saved,
     /// One that can take the work, and why this one.
     On(RunAccount),
+    /// The run is for the agent the automation keeps, which is on this
+    /// account; and whether each use of that may be billed, by what is known
+    /// now.
+    Kept(crate::account::AccountId, Option<bool>),
     /// None can take the work now. The firing waits, or fails saying
     /// `refusal` where its work is of no use later.
     Wait { wait: AccountWait, refusal: String },
@@ -4261,6 +4275,10 @@ fn accept_firing(
                     .account
                     .clone()
                     .map(|account| RunAccount {
+                        billed: match route {
+                            AccountRoute::Kept(on, billed) if *on == account => *billed,
+                            _ => None,
+                        },
                         account,
                         reason: AccountReason::SameAgent,
                         instead_of: None,
@@ -4409,7 +4427,9 @@ fn fail_unsent_run(
     }
     run.result.diagnostic = Some(diagnostic.to_owned());
     tx.execute(
-        "UPDATE agent_runs SET state='failed',revision=?2,record=?3 WHERE id=?1",
+        "UPDATE agent_runs SET state='failed',revision=?2,record=?3,
+             request=CASE WHEN json_valid(request) THEN json_remove(request,'$.pre_launch_claim') ELSE request END
+         WHERE id=?1",
         params![run_id.to_string(), run.revision, run_over_stored(tx, &run)?],
     )
     .map_err(|e| e.to_string())?;

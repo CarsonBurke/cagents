@@ -337,6 +337,11 @@ pub struct Resident {
     /// helper that predates it reports false, so it is never asked to.
     #[serde(default)]
     pub steers_courier: bool,
+    /// See [`Handle::takes_courier_steers`](super::super::Handle::takes_courier_steers).
+    /// A helper that predates it reports false, and gives a message no way
+    /// into a turn that answers a run either.
+    #[serde(default)]
+    pub takes_courier_steers: bool,
     /// Absent on helpers without the idle-checked compaction command.
     #[serde(default)]
     pub compact: Option<bool>,
@@ -1101,6 +1106,7 @@ impl RemoteActor {
             idle: true,
             queued_input: false,
             steers_courier: false,
+            takes_courier_steers: false,
             compact: Some(false),
             failure: None,
             finished_at: None,

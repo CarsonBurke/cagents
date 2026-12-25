@@ -579,11 +579,11 @@ impl HostLease {
         let turn = next_turn(&lock, &proof.boot_id);
         let record = lock_owner_bytes(std::process::id(), proof, turn)?;
         before_write(&lock, &record)?;
-        #[cfg(all(feature = "host", any(test, target_os = "macos")))]
+        #[cfg(feature = "host")]
         if giver.is_none()
             && let Some(runtime) = previous_boot_runtime(paths, &lock, &proof.boot_id)
         {
-            holder_registry::retire_previous_boot(&runtime);
+            holder_registry::retire_previous_boot(&runtime, &proof.boot_id);
         }
         let pending_boot = if lock_created {
             None
@@ -1069,7 +1069,7 @@ fn recorded_owner_exited(mut lock: &File) -> bool {
 /// in this runtime directory. With the exclusive lease held, a previous boot
 /// UUID proves there has been no serving daemon here in this boot. Missing or
 /// damaged metadata grants no cleanup authority.
-#[cfg(all(feature = "host", any(test, target_os = "macos")))]
+#[cfg(feature = "host")]
 fn previous_boot_runtime(
     paths: &RuntimePaths,
     lock: &File,

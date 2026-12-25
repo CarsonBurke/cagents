@@ -362,8 +362,11 @@ impl Cagents {
         let task = (|| {
         let task = match message {
             Message::TerminalFailure(action) => {
-                if matches!(action, terminal_failure::Action::NewTerminal(_))
-                    && self.refuse_workspace_write()
+                if matches!(
+                    action,
+                    terminal_failure::Action::NewTerminal(_)
+                        | terminal_failure::Action::ReopenProject(_)
+                ) && self.refuse_workspace_write()
                 {
                     return Task::none();
                 }
@@ -1391,6 +1394,8 @@ impl Cagents {
                 }
                 Task::none()
             }
+            #[cfg(target_os = "macos")]
+            Message::MacOsQuitRequested => self.handle_macos_quit_request(),
             Message::VerifyStartupPanes => self.verify_startup_gate(),
             Message::StartupStateInspected(state) => self.startup_state_inspected(state),
             Message::LateStartupStateInspected(state) => self.late_restore_inspected(*state),
@@ -2272,15 +2277,25 @@ impl Cagents {
                     geometry.observe_position(position, ui_scale);
                 })
             }
+            Message::WindowStateChanged(window) => {
+                projection = Projection::Unchanged;
+                if self.core.main_window_id() != Some(window) {
+                    return Task::none();
+                }
+                self.query_window_filled()
+            }
             Message::WindowFilled {
                 window,
                 fill,
                 asked_at,
+                generation,
             } => {
                 if self.core.main_window_id() != Some(window) {
                     return Task::none();
                 }
-                self.window_observed(|geometry, _| geometry.observe_queried_fill(fill, asked_at))
+                self.window_observed(|geometry, _| {
+                    geometry.observe_queried_fill(fill, asked_at, generation);
+                })
             }
             Message::WindowResized { window, size } => {
                 // A popup is sized to its menu: taken for the window, it
@@ -2314,7 +2329,7 @@ impl Cagents {
                         filled,
                         measured(),
                         macos_window::after_transition(Task::batch([
-                            self.query_window_filled(),
+                            Task::done(cosmic::Action::App(Message::WindowStateChanged(window))),
                             measured(),
                         ])),
                     ])
@@ -3093,6 +3108,7 @@ impl Cagents {
             Message::SelectSettingsCategory(category) => {
                 self.forget_project_trust_answers();
                 self.palette.clear_pressed_key_filter();
+                self.settings_ui.font_picker.close();
                 self.settings_ui.search.clear();
                 self.settings_ui.shortcut_conflict_layout = cagents_ui_settings::ConflictLayout::Active;
                 self.settings_ui.category = category;
@@ -3101,12 +3117,14 @@ impl Cagents {
             }
             Message::SettingsSearchChanged(query) => {
                 self.palette.clear_pressed_key_filter();
+                self.settings_ui.font_picker.close();
                 self.settings_ui.shortcut_conflict_layout = cagents_ui_settings::ConflictLayout::Active;
                 self.settings_ui.search = query;
                 crate::settings_widgets::reveal_content_start()
             }
             Message::SelectConflictLayout(layout) => {
                 self.palette.clear_pressed_key_filter();
+                self.settings_ui.font_picker.close();
                 self.settings_ui.category = SettingsCategory::Keyboard;
                 self.settings_ui.shortcut_conflict_layout = layout;
                 self.settings_ui.search = "conflicts".into();
@@ -3116,7 +3134,19 @@ impl Cagents {
             Message::TrustProject { project, trusted } => self.trust_project(project, trusted),
             Message::DeviceProjectTrust(action) => self.update_device_project_trust(action),
             Message::SettingsDraftChanged { field, value } => {
+                self.settings_ui.font_picker.on_draft_changed(field, &value);
                 self.queue_setting_input(field, value)
+            }
+            Message::SettingsFontPicker(action) => {
+                let effect = self
+                    .settings_ui
+                    .font_picker
+                    .update(action, &self.settings_ui.draft);
+                let mut tasks = vec![effect.task()];
+                if let Some((field, value)) = effect.commit {
+                    tasks.push(self.apply_setting_input(field, value));
+                }
+                Task::batch(tasks)
             }
             Message::SettingsAutosave { field, generation } => {
                 self.autosave_setting(field, generation)
@@ -3150,16 +3180,20 @@ impl Cagents {
             Message::PullRequestReview { card, action } => {
                 self.handle_pull_request_review(card, action)
             }
-            Message::AgentAsked { card, ask, workers } => {
-                self.put_in_agents_chat(card, *ask, &workers)
-            }
+            Message::AgentAsked {
+                card,
+                ask,
+                workers,
+                worktree,
+            } => self.put_in_agents_chat(card, *ask, &workers, worktree),
             Message::LinesAsked {
                 card,
                 focused,
                 quote,
                 target,
                 workers,
-            } => self.put_lines_in_agents_chat(card, focused, quote, *target, &workers),
+                worktree,
+            } => self.put_lines_in_agents_chat(card, focused, quote, *target, &workers, worktree),
             Message::DiffLinesAsked {
                 card,
                 focused,
@@ -3415,6 +3449,7 @@ impl Cagents {
                     exit.closing = None;
                 }
             }),
+            Message::FinishApplicationExit => self.finish_application_exit(),
             Message::SessionSaveHealthChanged(event) => {
                 let chat_close_acks_waiting_for_save = !self.chat_close_acknowledgement_save_ready();
                 if let Some(health) = &mut self.save_health {
@@ -4046,6 +4081,8 @@ impl Cagents {
         let activation = self.retry_notification_activation();
         let visibility = projection_stage!("visible_attention", self.sync_visible_attention());
         projection_stage!("notification_presence", self.sync_notification_presence());
+        // Ahead of the keyboard, which a page's message box can take.
+        let restoring = projection_stage!("chat_restoring_pages", self.show_restoring_pages());
         let keyboard = Task::batch([
             self.settle_owed_keyboard(),
             self.settle_opened_file(),
@@ -4083,6 +4120,7 @@ impl Cagents {
             task,
             activation,
             visibility,
+            restoring,
             keyboard,
             preview,
             limit_usage,

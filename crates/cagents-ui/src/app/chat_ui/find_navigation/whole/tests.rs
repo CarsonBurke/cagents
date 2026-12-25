@@ -900,3 +900,76 @@ fn listed_authors_tracks_only_authors_in_the_current_listing() {
     whole.clear();
     assert!(authors(&whole).is_empty());
 }
+
+#[test]
+fn listed_timed_tracks_whether_any_listed_match_has_a_recorded_time() {
+    let at_time = |index: u64, author, at| Match {
+        author,
+        at,
+        ..found(index)
+    };
+    const STAMP: u64 = 1_760_000_000_000;
+
+    let mut whole = Whole::default();
+    assert!(!whole.listed_timed());
+
+    whole.begin();
+    whole.list_steps(false);
+    whole.set_origin(Some((95, 99)));
+    show(&mut whole, 80..100, 100, &[]);
+
+    // Untimed matches (`None` and zero) do not reserve the time column.
+    let mut part = answer(100, 60, &[], false);
+    part.matches = vec![
+        at_time(90, Some(Author::Person), None),
+        at_time(85, Some(Author::Agent), Some(0)),
+    ];
+    reply(&mut whole, part);
+    assert!(!whole.listed_timed());
+
+    // A timed match hidden inside steps does not count while `said_only` is on,
+    // and reveals when steps are listed.
+    let mut part = answer(60, 30, &[], false);
+    part.matches = vec![at_time(50, Some(Author::Output), Some(STAMP))];
+    reply(&mut whole, part);
+    assert!(!whole.listed_timed());
+    whole.list_steps(true);
+    assert!(whole.listed_timed());
+    whole.list_steps(false);
+    assert!(!whole.listed_timed());
+
+    // An older timed message sets `listed_timed`, survives `shift`, and clears
+    // on `restart` over an untimed current match, `begin`, and `clear`.
+    let mut rest = answer(30, 0, &[], true);
+    rest.matches = vec![at_time(10, Some(Author::Agent), Some(STAMP))];
+    reply(&mut whole, rest);
+    assert!(whole.listed_timed());
+    whole.shift(5);
+    assert!(whole.listed_timed());
+
+    // Current match is 95 (shifted from 90, untimed), so restarting drops the
+    // older timed match and clears `listed_timed`.
+    assert_eq!(whole.go(), Some(95));
+    whole.restart();
+    assert!(!whole.listed_timed());
+
+    let timed_row = Arc::new(Row {
+        author: Some(Author::Agent),
+        at: Some(STAMP),
+        ..Row::default()
+    });
+    whole.window(
+        Window {
+            items: 80..100,
+            newest: true,
+            oldest: false,
+        },
+        (80..100).map(|at| (name(at), at)).collect(),
+        vec![(97, name(97), timed_row)],
+    );
+    assert!(whole.listed_timed());
+    show(&mut whole, 80..100, 100, &[]);
+    assert!(!whole.listed_timed());
+    whole.clear();
+    assert!(!whole.listed_timed());
+}

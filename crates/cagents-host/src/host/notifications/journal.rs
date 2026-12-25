@@ -43,8 +43,33 @@ pub(super) fn is_news(id: Uuid) -> bool {
 
 mod rollback;
 
-/// A journal connection, with the notices it last decoded.
-pub(super) struct Journal(Connection, Option<Listed>);
+/// A journal connection, with the notices it last decoded and the durable
+/// lineage identifier of the file it opened, if initialized.
+pub(super) struct Journal(Connection, Option<Listed>, Option<String>);
+
+/// Whether a journal's `current` lineage disagrees with a previously observed
+/// or persisted `known` lineage. Adopting a lineage from `None` (legacy DB or
+/// pre-lineage persisted state) does not indicate a replacement.
+pub(super) fn lineage_changed(known: Option<&str>, current: Option<&str>) -> bool {
+    known.is_some_and(|known| current != Some(known))
+}
+
+fn read_lineage(db: &Connection) -> rusqlite::Result<Option<String>> {
+    let has_table: bool = db.query_row(
+        "SELECT EXISTS (SELECT 1 FROM main.sqlite_schema WHERE name = 'attention_lineage')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !has_table {
+        return Ok(None);
+    }
+    db.query_row(
+        "SELECT id FROM attention_lineage WHERE singleton = 1",
+        [],
+        |row| row.get(0),
+    )
+    .optional()
+}
 
 #[derive(Debug, thiserror::Error)]
 pub(super) enum OpenError {
@@ -111,7 +136,7 @@ impl From<String> for OpenError {
 impl Journal {
     /// As [`Self::open`] for the broker, which alone writes to it. Who keeps it
     /// open to read does so with a [`Reader`], which finds the repaired file.
-    fn open_or_repair(path: &Path) -> Result<Self, OpenError> {
+    pub(super) fn open_or_repair(path: &Path) -> Result<Self, OpenError> {
         crate::host::damaged::open_or_repair(path, |db, _| rollback::count_on(db), Self::open)
     }
 
@@ -179,13 +204,22 @@ impl Journal {
             CREATE TABLE IF NOT EXISTS retained_attention_turns (
                 session TEXT PRIMARY KEY, actor TEXT NOT NULL, generation INTEGER NOT NULL,
                 outcome_through INTEGER NOT NULL);
+            CREATE TABLE IF NOT EXISTS attention_lineage (
+                singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+                id TEXT NOT NULL);
             PRAGMA user_version=3;",
         )
         .map_err(OpenError::retryable)?;
+        tx.execute(
+            "INSERT OR IGNORE INTO attention_lineage (singleton, id) VALUES (1, ?1)",
+            [Uuid::new_v4().to_string()],
+        )
+        .map_err(OpenError::retryable)?;
+        let lineage = read_lineage(&tx).map_err(OpenError::retryable)?;
         rollback::install(&tx).map_err(OpenError::retryable)?;
         prune_acknowledged(&tx, 0).map_err(OpenError::retryable)?;
         tx.commit().map_err(OpenError::retryable)?;
-        Ok(Self(connection, None))
+        Ok(Self(connection, None, lineage))
     }
 
     /// The broker remains the sole writer. A reader can observe committed
@@ -213,7 +247,8 @@ impl Journal {
         connection
             .execute_batch("PRAGMA query_only=ON; PRAGMA busy_timeout=100;")
             .map_err(|error| error.to_string())?;
-        Ok(Self(connection, None))
+        let lineage = read_lineage(&connection).map_err(|error| error.to_string())?;
+        Ok(Self(connection, None, lineage))
     }
 
     pub(super) fn unread_predecessor_ids(
@@ -375,12 +410,49 @@ impl Journal {
         Self::open_reader(path)?.list()
     }
 
+    /// The durable lineage identifier of this journal file, if initialized.
+    /// Once assigned on a file, the lineage does not change; if opened on a
+    /// legacy file before the broker created `attention_lineage`, later reads
+    /// pick it up once present.
+    pub(super) fn lineage(&mut self) -> rusqlite::Result<Option<String>> {
+        if self.2.is_none() {
+            self.2 = read_lineage(&self.0)?;
+        }
+        Ok(self.2.clone())
+    }
+
+    fn cached_lineage(&self) -> Option<&str> {
+        self.2.as_deref()
+    }
+
     pub(super) fn latest_ordinal(&mut self) -> rusqlite::Result<i64> {
         self.0
             .query_row("SELECT max(ordinal) FROM attention_notices", [], |row| {
                 row.get::<_, Option<i64>>(0)
             })
             .map(Option::unwrap_or_default)
+    }
+
+    /// The highest ordinal ever allocated by this journal, or the highest
+    /// remaining notice ordinal if higher. Unlike [`Self::latest_ordinal`],
+    /// retiring the newest notice does not lower this watermark.
+    pub(super) fn sequence_watermark(&mut self) -> rusqlite::Result<i64> {
+        let has_sequence: bool = self.0.query_row(
+            "SELECT EXISTS (SELECT 1 FROM main.sqlite_schema WHERE name = 'sqlite_sequence')",
+            [],
+            |row| row.get(0),
+        )?;
+        let seq: i64 = if has_sequence {
+            self.0.query_row(
+                "SELECT coalesce(max(seq), 0) FROM sqlite_sequence WHERE name = 'seen'",
+                [],
+                |row| row.get(0),
+            )?
+        } else {
+            0
+        };
+        let latest = self.latest_ordinal()?;
+        Ok(seq.max(latest))
     }
 
     pub(super) fn unread_events_since(
@@ -1308,24 +1380,110 @@ impl Journal {
     }
 }
 
+/// Maximum attempts to pair an opened reader connection with a stable
+/// `(dev, ino)` identity when `path` is renamed concurrently mid-open.
+const MAX_OPEN_RETRIES: usize = 4;
+
+/// An open read-only journal returned by [`Reader::at`].
+pub(super) struct Opened<'a> {
+    pub(super) journal: &'a mut Journal,
+    /// Whether a different file took the place of the one this reader last
+    /// opened, or the opened file's lineage changed.
+    pub(super) replaced: bool,
+    /// Whether the opened journal has a different lineage than the one this
+    /// reader previously opened.
+    pub(super) lineage_changed: bool,
+}
+
 /// The journal, kept open only to read it. A repair puts another file in its
 /// place, which is read from then on.
 #[derive(Default)]
-pub(super) struct Reader(Option<((u64, u64), Journal)>);
+pub(super) struct Reader {
+    /// The `(dev, ino)` identity of the file last opened, retained across
+    /// transient read errors so a replacement while closed is still noticed.
+    last_identity: Option<(u64, u64)>,
+    /// The durable lineage of the file last opened, retained across transient
+    /// read errors so a lineage change is noticed even across inode recycling.
+    last_lineage: Option<String>,
+    /// The open read-only connection for `last_identity`, if any.
+    journal: Option<Journal>,
+}
 
 impl Reader {
+    /// Drops the open connection so the next [`Self::at`] reopens it, while
+    /// keeping the last opened `(dev, ino)` identity and lineage.
+    pub(super) fn reset(&mut self) {
+        self.journal = None;
+    }
+
     /// The journal at `path` as it is now.
-    pub(super) fn at(&mut self, path: &Path) -> Result<&mut Journal, String> {
-        // Looked at before the file is opened, so that one put there in
-        // between is opened again the next time.
-        let file = std::fs::metadata(path).map_err(|error| error.to_string())?;
-        let file = (file.dev(), file.ino());
-        // Closed before the next is opened: SQLite names its logs by the path.
-        let open = match self.0.take().filter(|(open, _)| *open == file) {
-            Some(open) => open,
-            None => (file, Journal::open_reader(path)?),
+    pub(super) fn at(&mut self, path: &Path) -> Result<Opened<'_>, String> {
+        let stat = || {
+            std::fs::symlink_metadata(path)
+                .map(|file| (file.dev(), file.ino()))
+                .map_err(|error| error.to_string())
         };
-        Ok(&mut self.0.insert(open).1)
+        let mut file = match stat() {
+            Ok(file) => file,
+            Err(error) => {
+                self.journal = None;
+                return Err(error);
+            }
+        };
+        // Closed before the next is opened: SQLite names its logs by the path.
+        let current = if self.last_identity == Some(file) {
+            self.journal.take()
+        } else {
+            self.journal = None;
+            None
+        };
+        let (opened, replaced, lineage_changed) = match current {
+            Some(journal) => {
+                if self.last_lineage.is_none()
+                    && let Some(lineage) = journal.cached_lineage()
+                {
+                    self.last_lineage = Some(lineage.to_owned());
+                }
+                (journal, false, false)
+            }
+            None => {
+                let mut opened = None;
+                for _ in 0..MAX_OPEN_RETRIES {
+                    let candidate = Journal::open_reader(path)?;
+                    // Re-check the path after opening so a rename between
+                    // `symlink_metadata` and `open_reader` cannot pair the old
+                    // identity with the replacement file.
+                    let after = stat()?;
+                    if after == file {
+                        opened = Some(candidate);
+                        break;
+                    }
+                    // Close before opening the replacement at the same path.
+                    drop(candidate);
+                    file = after;
+                }
+                let Some(opened) = opened else {
+                    return Err("Notification journal kept changing while opening".into());
+                };
+                let identity_changed = self
+                    .last_identity
+                    .replace(file)
+                    .is_some_and(|previous| previous != file);
+                let changed =
+                    lineage_changed(self.last_lineage.as_deref(), opened.cached_lineage());
+                if let Some(lineage) = opened.cached_lineage() {
+                    self.last_lineage = Some(lineage.to_owned());
+                } else if identity_changed || changed {
+                    self.last_lineage = None;
+                }
+                (opened, identity_changed || changed, changed)
+            }
+        };
+        Ok(Opened {
+            journal: self.journal.insert(opened),
+            replaced,
+            lineage_changed,
+        })
     }
 }
 

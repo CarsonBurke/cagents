@@ -37,6 +37,7 @@
 //! SQLite is the writer thread's alone.
 
 mod latest;
+mod picked;
 mod store;
 
 use std::{
@@ -66,6 +67,7 @@ use super::{
     model::CutRun,
     state::{HostLock, HostState, SharedHost},
 };
+pub(super) use picked::Pick;
 
 /// Who told a chat to stop, or gave it something to do. What the person says
 /// counts for more than what the agent that started the chat's does.
@@ -659,6 +661,7 @@ struct Shared {
 struct Inner {
     record: Record,
     latest: latest::Exchanges,
+    modes: picked::Modes,
     /// Something changed since the writer last looked.
     pending: bool,
     /// How many batches of changes the writer took, and how many of them it
@@ -734,6 +737,7 @@ pub(super) fn try_out(path: &Path) -> Result<(), String> {
     store.load(now())?;
     store.load_halted()?;
     store.load_latest(now())?;
+    store.load_picks()?;
     Ok(())
 }
 
@@ -759,18 +763,22 @@ pub(super) fn try_writing(path: &Path) -> Result<(), String> {
             finished_at: (!working).then_some(now),
             ..Default::default()
         };
+        let pick = Pick::saved(Some("plan".into()), working.then(|| "default".into()));
         store.write(
             &sessions.map(|session| (session, Some(entry.clone()))),
             &sessions.map(|session| (session, Some(who))),
             &sessions.map(|session| (session, Some(latest.clone()))),
+            &sessions.map(|session| (session.to_string(), Some(pick.clone()))),
             now,
         )?;
         let (entries, halted) = (store.load(now)?, store.load_halted()?);
         let latests: BTreeMap<_, _> = store.load_latest(now)?.into_iter().collect();
+        let picks = store.load_picks()?;
         if sessions.iter().any(|session| {
             entries.get(session) != Some(&entry)
                 || halted.get(session) != Some(&who)
                 || latests.get(session) != Some(&latest)
+                || picks.get(&session.to_string()).map(Pick::to_save) != Some(pick.to_save())
         }) {
             return Err("a chat isn't kept as it was saved".into());
         }
@@ -779,6 +787,7 @@ pub(super) fn try_writing(path: &Path) -> Result<(), String> {
         &sessions.map(|session| (session, None)),
         &sessions.map(|session| (session, None)),
         &sessions.map(|session| (session, None)),
+        &sessions.map(|session| (session.to_string(), None)),
         now,
     )
 }
@@ -790,7 +799,7 @@ impl Handle {
     }
 
     pub(super) fn at(path: &Path) -> Result<(Self, Writer), String> {
-        let (store, entries, halted, latest) = super::damaged::open_or_repair(
+        let (store, entries, halted, latest, picks) = super::damaged::open_or_repair(
             path,
             |_, _| Ok(()),
             |path| {
@@ -798,7 +807,8 @@ impl Handle {
                 let entries = store.load(now())?;
                 let halted = store.load_halted()?;
                 let latest = store.load_latest(now())?;
-                Ok::<_, String>((store, entries, halted, latest))
+                let picks = store.load_picks()?;
+                Ok::<_, String>((store, entries, halted, latest, picks))
             },
         )?;
         let halted = halted
@@ -809,6 +819,7 @@ impl Handle {
             })
             .collect();
         let latest = latest::Exchanges::restored(latest);
+        let modes = picked::Modes::restored(picks);
         let handle = Self(Arc::new(Shared {
             inner: Mutex::new(Inner {
                 record: Record {
@@ -818,6 +829,7 @@ impl Handle {
                     ..Record::default()
                 },
                 latest,
+                modes,
                 ..Inner::default()
             }),
             changed: Condvar::new(),
@@ -865,7 +877,7 @@ impl Handle {
         // The last write failed, and what it held is still to be written.
         let mut failing = false;
         loop {
-            let (changes, halts, latest, closed) = {
+            let (changes, halts, latest, picks, closed) = {
                 let idle = |inner: &mut Inner| !inner.pending && !inner.closed;
                 let changed = &self.0.changed;
                 let mut inner = if failing {
@@ -890,12 +902,17 @@ impl Handle {
                     .map(|id| (id, record.halted.get(&id).map(|halt| halt.who)))
                     .collect();
                 let latest = inner.latest.take_unwritten();
-                (changes, halts, latest, inner.closed)
+                let picks = inner.modes.take_unwritten();
+                (changes, halts, latest, picks, inner.closed)
             };
-            let written = if changes.is_empty() && halts.is_empty() && latest.is_empty() {
+            let written = if changes.is_empty()
+                && halts.is_empty()
+                && latest.is_empty()
+                && picks.is_empty()
+            {
                 Ok(())
             } else {
-                store.write(&changes, &halts, &latest, now())
+                store.write(&changes, &halts, &latest, &picks, now())
             };
             let failed_before = std::mem::replace(&mut failing, written.is_err());
             let mut inner = self.lock();
@@ -916,6 +933,8 @@ impl Handle {
                 inner
                     .latest
                     .write_again(latest.into_iter().map(|(id, _)| id));
+                let picks = picks.into_iter().map(|(conversation, _)| conversation);
+                inner.modes.write_again(picks);
             }
             drop(inner);
             self.0.written.notify_all();
