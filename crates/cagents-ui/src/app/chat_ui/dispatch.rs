@@ -1633,7 +1633,7 @@ impl Cagents {
                 let stop = if action.is_edit()
                     && let Some(id) = self.dictation_listening(target)
                 {
-                    self.dictation_stop(target, id, None);
+                    self.dictation_stop(id, None);
                     dictation::focus_composer(target)
                 } else {
                     Task::none()
@@ -1700,12 +1700,17 @@ impl Cagents {
                     && let Some(provided) = &runtime.snapshot.composer
                 {
                     let mut text = runtime.composer.text();
+                    let end = text.len();
                     if !text.trim().is_empty() {
                         text.push('\n');
                     }
                     text.push_str(provided);
-                    runtime.replace_draft(text_editor::Content::with_text(&text));
                     runtime.adopt_recalled_prompt();
+                    runtime.insert_in_draft(
+                        text_editor::Content::with_text(&text),
+                        end,
+                        attachment_draft::Side::Before,
+                    );
                 }
             }
             Action::SubmitControl(target, mode) => {
