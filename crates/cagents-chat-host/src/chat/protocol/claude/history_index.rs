@@ -441,6 +441,10 @@ pub(super) struct HistoryNode {
     pub(super) asks: Option<bool>,
     pub(super) tool_result_carrier: bool,
     pub(super) range: (u64, u64, usize),
+    /// Where the first record of the same provider message is. Claude Code
+    /// writes each block of one in a record of its own, and a block written
+    /// after an earlier one's result need not lead back to all of them.
+    pub(super) message_start: u64,
     pub(super) order: usize,
     pub(super) tool_refs: Vec<(String, usize, bool)>,
     pub(super) agents: Vec<history_branches::AgentCall>,
