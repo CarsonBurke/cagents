@@ -271,7 +271,7 @@ fn preparing(doing: &Doing) -> Option<Preparing> {
         },
         Event::Verifying { version } => on(Preparing::VERIFYING, version),
         Event::Trying { version } => on(Preparing::TRYING, version),
-        Event::Offline { reason } => not(Preparing::OFFLINE, reason),
+        Event::Offline { reason, .. } => not(Preparing::OFFLINE, reason),
         Event::Failed { reason, .. } => not(Preparing::FAILED, reason),
         // It goes on by itself once the other one is done.
         Event::Busy => Preparing {
@@ -413,7 +413,9 @@ fn look(shared: &Shared, program: &Path) -> Looked {
         Err(error) => {
             tracing::warn!(%error, "could not look for a new version");
             shared.say(Event::Offline {
-                reason: format!("could not look for a new version: {error}"),
+                reason: "could not look for a new version".into(),
+                detail: error.to_string(),
+                pause: None,
             });
             return Looked::Offline;
         }
@@ -470,6 +472,8 @@ fn look(shared: &Shared, program: &Path) -> Looked {
             tracing::warn!(?ended, "looking for a new version was cut short");
             shared.say(Event::Offline {
                 reason: "getting the new version ready was cut short".into(),
+                detail: String::new(),
+                pause: None,
             });
             Looked::Offline
         }
