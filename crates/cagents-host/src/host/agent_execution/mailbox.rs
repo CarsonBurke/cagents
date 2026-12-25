@@ -45,8 +45,8 @@ use crate::{
         AcceptanceError, Accepted, Authority, Lineage, Origin,
         directory::{Member, Scope, UsageLimit},
         mailbox::{
-            Delivery, FramedPrompt, Handed, Handoff, Inbox, Message, Outgoing, Party, Reach,
-            Receipt, Recognizer, Seal, Sent, State, Taken, To,
+            Delivery, FramedPrompt, HELD_AT_LIMIT, Handed, Handoff, Inbox, Message, Outgoing,
+            Party, Reach, Receipt, Recognizer, Seal, Sent, State, Taken, To,
         },
     },
     chat::{self, runtime::Rejection},
@@ -720,7 +720,7 @@ fn to_agent(
         // that can take it. The limited one itself is ineligible.
         return Ok(AgentDelivery::Conversation(Some(Handoff::Held {
             agent: agent.id,
-            reason: "A usage limit stops its conversation; it receives the message once the limit resets".into(),
+            reason: HELD_AT_LIMIT.into(),
         })));
     }
     // A busy agent takes it too, as a run that waits behind its current work:
