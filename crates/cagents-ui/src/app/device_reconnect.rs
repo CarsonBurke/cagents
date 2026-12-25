@@ -24,7 +24,7 @@ const LOOK_AGAIN: std::time::Duration = std::time::Duration::from_secs(30);
 /// can't take the window yet.
 const WAKING_TRIES: u8 = 3;
 
-const MIN_SIZE: iced::Size = iced::Size::new(480.0, 300.0);
+const MIN_SIZE: iced::Size = iced::Size::new(480.0, 330.0);
 
 /// What a look found.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1064,16 +1064,24 @@ mod tests {
         }
         let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
         let size = MIN_SIZE;
-        for programs in [
-            Programs::Unknown,
-            Programs::Stopped,
-            Programs::Refused("Not allowed. Run `sudo loginctl enable-linger me`".into()),
-        ] {
+        let programs = || {
+            [
+                Programs::Unknown,
+                Programs::Stopped,
+                Programs::Refused("Not allowed. Run `sudo loginctl enable-linger me`".into()),
+            ]
+        };
+        // A longer name takes the question to another line.
+        let named = ["build-host", "build-host-north"]
+            .into_iter()
+            .flat_map(|name| programs().map(|programs| (name, programs)));
+        for (name, programs) in named {
             let mut screen = screen(Phase::Needs {
                 need: Need::Update(Some(1)),
                 blocked: None,
                 status: None,
             });
+            screen.request.device = name.into();
             let offered = programs != Programs::Unknown;
             screen.programs = programs;
             let mut view = cosmic::Application::view(&screen);

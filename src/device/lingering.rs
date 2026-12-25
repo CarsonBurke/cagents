@@ -156,10 +156,10 @@ fn refusal(name: &str, host: &str, exit: Option<i32>, stderr: &[u8]) -> String {
     // address can say which is: nothing the device prints goes in a command.
     match account(host) {
         Some(account) => format!(
-            "{name} couldn't turn it on. Ask an administrator of {name} to run this there: `sudo {COMMAND} {account}`"
+            "{name} couldn't do that. Ask an administrator of {name} to run this there: `sudo {COMMAND} {account}`"
         ),
         None => format!(
-            "{name} couldn't turn it on. Ask an administrator of {name} to run this there, with the name of your account in place of ACCOUNT: `sudo {COMMAND} ACCOUNT`"
+            "{name} couldn't do that. Ask an administrator of {name} to run this there, with the name of your account in place of ACCOUNT: `sudo {COMMAND} ACCOUNT`"
         ),
     }
 }
@@ -245,10 +245,7 @@ mod tests {
             Some(1),
             b"Could not enable linger: Access denied\n",
         );
-        assert!(
-            refused.starts_with("studio couldn't turn it on."),
-            "{refused}"
-        );
+        assert!(refused.starts_with("studio couldn't do that."), "{refused}");
         assert!(
             refused.ends_with("`sudo loginctl enable-linger me`"),
             "{refused}"
