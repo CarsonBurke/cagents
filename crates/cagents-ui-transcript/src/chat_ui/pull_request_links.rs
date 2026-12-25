@@ -60,6 +60,7 @@
 
 use crate::github_identity::{GitHubRepoKey, PullRequestKey};
 use crate::model::ProjectId;
+use crate::project_location::lexically_normal;
 use crate::pull_request_signals::scope::{
     QUALIFIER_BYTES, Qualifier, qualifier, qualifier_floor, references_within,
 };
@@ -80,6 +81,7 @@ use std::{
     cell::Cell,
     collections::{HashMap, HashSet, VecDeque},
     ops::Range,
+    path::{Path, PathBuf},
     sync::{Arc, Weak},
 };
 
@@ -316,8 +318,10 @@ pub struct Tooled {
     /// What of `numbered` the calls worked on rather than only mentioned.
     worked: Numbered,
     /// Numbers the calls worked on without naming a repository, as `gh pr
-    /// merge 20` does, which the daemon takes for the chat's own.
-    worked_own: HashSet<u64>,
+    /// merge 20` does, and the directory each did so in, where it is known.
+    worked_in: HashSet<(u64, Option<PathBuf>)>,
+    /// The projects those directories are in, as last [located](Self::locate).
+    projects: HashMap<PathBuf, ProjectId>,
     /// Counts the changes to what the calls name.
     revision: u64,
 }
@@ -337,7 +341,7 @@ impl Tooled {
         let fresh = self.conversation != Some(conversation);
         let mut changed = false;
         if fresh {
-            changed = !self.numbered.0.is_empty() || !self.worked_own.is_empty();
+            changed = !self.numbered.0.is_empty() || !self.worked_in.is_empty();
             *self = Self {
                 conversation: Some(conversation),
                 revision: self.revision,
@@ -412,7 +416,10 @@ impl Tooled {
                         key.number,
                     ),
                     Reference::Number(number) => {
-                        changed |= worked && self.worked_own.insert(number);
+                        let directory = signal
+                            .directory
+                            .map(|directory| lexically_normal(Path::new(&directory)));
+                        changed |= worked && self.worked_in.insert((number, directory));
                         continue;
                     }
                     Reference::Branch { .. }
@@ -450,11 +457,48 @@ impl Tooled {
         TOOLED_REVISION.with(Cell::get)
     }
 
-    /// What the calls name for a chat of `own` repository. A pull request
-    /// of its own the calls only mentioned says nothing of what `#N` means,
-    /// which is the chat's own by default, as one the inspector lists only
-    /// as mentioned does not; one they worked on by number alone is its own.
-    fn numbered(&self, own: Option<&Repository>) -> Arc<Numbered> {
+    /// Finds which project each directory the calls used a number in is in,
+    /// by `project_of`.
+    pub fn locate(&mut self, project_of: impl Fn(&Path) -> Option<ProjectId>) {
+        self.projects = self
+            .worked_in
+            .iter()
+            .filter_map(|(_, directory)| directory.as_ref())
+            .filter_map(|directory| Some((directory.clone(), project_of(directory)?)))
+            .collect();
+    }
+
+    /// The numbers the calls worked on without naming a repository, each in
+    /// the one it was used in: `own` where that is `project`'s, and none
+    /// where nothing says which it is.
+    fn used(
+        &self,
+        project: Option<ProjectId>,
+        own: Option<&Repository>,
+        repository_of: impl Fn(ProjectId) -> Option<Repository>,
+    ) -> Vec<(u64, Repository)> {
+        self.worked_in
+            .iter()
+            .filter_map(|(number, directory)| {
+                let used_in = match directory {
+                    None => project,
+                    Some(directory) => Some(*self.projects.get(directory)?),
+                };
+                let repository = if used_in == project {
+                    own.cloned()
+                } else {
+                    used_in.and_then(&repository_of)
+                };
+                Some((*number, repository?))
+            })
+            .collect()
+    }
+
+    /// What the calls name for a chat of `own` repository, with the numbers
+    /// they `used`. A pull request of its own the calls only mentioned says
+    /// nothing of what `#N` means, which is the chat's own by default, as one
+    /// the inspector lists only as mentioned does not.
+    fn numbered(&self, own: Option<&Repository>, used: &[(u64, Repository)]) -> Arc<Numbered> {
         let Some(own) = own else {
             return self.numbered.clone();
         };
@@ -465,10 +509,9 @@ impl Tooled {
             repositories
                 .iter()
                 .all(|repository| kept(*number, repository))
-        }) && self
-            .worked_own
+        }) && used
             .iter()
-            .all(|number| self.numbered.get(*number).contains(own));
+            .all(|(number, repository)| self.numbered.get(*number).contains(repository));
         if as_is {
             return self.numbered.clone();
         }
@@ -486,8 +529,8 @@ impl Tooled {
                 })
                 .collect(),
         );
-        for number in &self.worked_own {
-            numbered.name(own.clone(), *number);
+        for (number, repository) in used {
+            numbered.name(repository.clone(), *number);
         }
         Arc::new(numbered)
     }
@@ -984,16 +1027,24 @@ impl Board {
         tooled: &Tooled,
         watched: bool,
     ) -> Labels {
+        let repository_of = |project: ProjectId| {
+            self.repositories
+                .iter()
+                .find(|(listed, _)| *listed == project)
+                .and_then(|(_, repository)| repository.clone())
+        };
         let repository = project
-            .and_then(|project| {
-                self.repositories
-                    .iter()
-                    .find(|(listed, _)| *listed == project)
-            })
-            .and_then(|(_, repository)| repository.clone())
+            .and_then(repository_of)
             .or_else(|| inspected.repository.clone());
+        let mut used = tooled.used(project, repository.as_ref(), repository_of);
+        // The window goes by the directory a call reports, which a provider
+        // may leave at its session's when an earlier call went elsewhere.
+        // The daemon reads where it ran, so a list kept current overrules it.
+        if watched {
+            used.retain(|(number, _)| inspected.numbered.get(*number).is_empty());
+        }
         Labels {
-            tooled: tooled.numbered(repository.as_ref()),
+            tooled: tooled.numbered(repository.as_ref(), &used),
             repository,
             board: self.facts.clone(),
             newest: self.newest.clone(),

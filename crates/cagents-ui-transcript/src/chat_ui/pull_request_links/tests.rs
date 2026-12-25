@@ -1577,8 +1577,9 @@ fn conversation(n: u128) -> crate::model::TerminalId {
 /// [`on_the_board`]'s labels, with what `tooled`'s calls named.
 fn tooled_on_the_board(tooled: &Tooled) -> Labels {
     let labels = on_the_board();
+    let own = labels.repository.as_ref();
     Labels {
-        tooled: tooled.numbered(labels.repository.as_ref()),
+        tooled: tooled.numbered(own, &tooled.used(None, own, |_| None)),
         ..labels
     }
 }
@@ -1666,6 +1667,101 @@ fn a_tool_call_only_mentioning_the_chats_own_pull_request_leaves_a_bare_number_e
         assert!(worked.observe(conversation(1), &snapshot(&[]), &snapshot(&items)));
         assert_eq!(shown_20(&worked), "As #20 says.", "{work}");
     }
+}
+
+/// `gh` reads a number in the repository it runs in, which needn't be the
+/// chat's.
+#[test]
+fn a_number_a_tool_call_used_in_another_checkout_is_not_the_chats_own() {
+    let (widgets, stats) = (ProjectId::new(), ProjectId::new());
+    let projects = [("widgets", widgets), ("stats", stats)].map(|(name, project)| {
+        SidebarProject::new(
+            project,
+            crate::repository::RepositoryId(project.as_uuid()),
+            name.into(),
+            format!("/w/{name}").into(),
+            Vec::new(),
+            listing(name, project, &[(20, WorktreePullRequestState::Open)]),
+        )
+    });
+    let keys = [
+        (widgets, repository("acme", "widgets")),
+        (stats, repository("acme", "stats")),
+    ];
+    let mut board = Board::default();
+    let key_of = |project: ProjectId| {
+        keys.iter()
+            .find(|(listed, _)| *listed == project)
+            .map(|(_, key)| key)
+    };
+    assert!(board.refresh(&projects, key_of, just_polled, 0));
+    // The repository `#20` is in, in a chat of widgets that ran `commands`,
+    // each in its directory.
+    let meant = |commands: &[(&str, &str)], inspected: &Inspected, watched: bool| {
+        let items = commands
+            .iter()
+            .enumerate()
+            .map(|(index, &(directory, command))| {
+                let mut item = succeeded(&index.to_string(), command);
+                if let crate::chat::ItemContent::Command {
+                    working_directory, ..
+                } = &mut Arc::make_mut(&mut item).content
+                {
+                    *working_directory = directory.into();
+                }
+                item
+            })
+            .collect::<Vec<_>>();
+        let mut tooled = Tooled::default();
+        assert!(tooled.observe(conversation(1), &snapshot(&[]), &snapshot(&items)));
+        tooled.locate(|directory| {
+            [("/w/widgets", widgets), ("/w/stats", stats)]
+                .into_iter()
+                .find(|(root, _)| directory.starts_with(root))
+                .map(|(_, project)| project)
+        });
+        let reference = Reference {
+            repository: None,
+            number: 20,
+        };
+        board
+            .labels(Some(widgets), inspected, &tooled, watched)
+            .resolve(&reference, &Scope::default())
+            .map(|(key, _)| key.repository.name)
+    };
+    let unlisted = Inspected::default();
+    let named = ("/w/widgets", "gh pr view 20 -R acme/stats");
+    let merge = "gh pr merge 20 --squash";
+    let went = ("/w/widgets", "cd ../stats && gh pr merge 20 --squash");
+    let stats_20 = Some("stats".to_owned());
+    // It ran there, wherever the call says so, and whether or not another
+    // call named that repository.
+    for calls in [
+        [named, went].as_slice(),
+        &[named, ("/w/stats", merge)],
+        &[went],
+    ] {
+        assert_eq!(meant(calls, &unlisted, false), stats_20, "{calls:?}");
+    }
+    // In a checkout of no project it says nothing.
+    let unknown = [named, ("/w/clone", merge)];
+    assert_eq!(meant(&unknown, &unlisted, false), stats_20);
+    // In the chat's own project it makes that one as likely meant, until the
+    // daemon, which knows where the command ran, lists only the other.
+    let own = [named, ("/w/widgets/src", merge)];
+    assert_eq!(meant(&own, &unlisted, false), None);
+    let mut list = fixture_list();
+    list.pull_requests = vec![row(
+        "acme",
+        "stats",
+        20,
+        Some(("Change 20", PullRequestState::Open, false)),
+    )];
+    let mut listed = Inspected::default();
+    listed.accept(CONVERSATION, &Arc::new(list), 0);
+    assert_eq!(meant(&own, &listed, true), stats_20);
+    // A list nothing keeps current may be from before the call.
+    assert_eq!(meant(&own, &listed, false), None);
 }
 
 #[test]
