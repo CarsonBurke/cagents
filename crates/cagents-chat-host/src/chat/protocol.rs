@@ -1069,7 +1069,11 @@ pub enum StoppedContinuity {
     None,
     Claude(claude::ResumeSettings),
     Antigravity(acp::antigravity::StartupPermissionPolicy),
-    Codex(codex::ThreadPolicy),
+    Codex {
+        policy: Option<codex::ThreadPolicy>,
+        /// The objective of a Codex goal that was neither done nor cleared.
+        unfinished_goal: Option<String>,
+    },
 }
 
 impl StoppedContinuity {
@@ -1086,10 +1090,18 @@ impl StoppedContinuity {
             _ => None,
         }
     }
-
     pub fn codex_policy(&self) -> Option<codex::ThreadPolicy> {
         match self {
-            Self::Codex(policy) => Some(policy.clone()),
+            Self::Codex { policy, .. } => policy.clone(),
+            _ => None,
+        }
+    }
+
+    pub fn unfinished_goal(&self) -> Option<String> {
+        match self {
+            Self::Codex {
+                unfinished_goal, ..
+            } => unfinished_goal.clone(),
             _ => None,
         }
     }
@@ -1141,6 +1153,12 @@ pub trait Adapter: Send {
         StoppedContinuity::None
     }
 
+    /// The conversation came from another account with `goal` unfinished,
+    /// which the provider keeps for each account apart.
+    fn goal_stayed_behind(&mut self, _goal: String) -> Step {
+        Step::default()
+    }
+
     /// Whether the mode the provider last reported is the one the person last
     /// chose. False while a choice waits or is unanswered: a provider that
     /// stops then must not be started again in the mode it had before.
@@ -1159,7 +1177,6 @@ pub trait Adapter: Send {
     fn may_begin_by_itself(&self) -> bool {
         false
     }
-
     /// Maintain the saved receipt for a turn whose outcome the provider
     /// could not confirm. An idle unknown outcome supplies its finish time.
     fn maintain_turn_outcome(&mut self, _unknown: Option<super::UnknownTurnOutcome>) {}

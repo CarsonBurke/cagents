@@ -952,7 +952,7 @@ impl LocalHandle {
                 if matches!(
                     continuity,
                     super::super::protocol::StoppedContinuity::Antigravity(_)
-                        | super::super::protocol::StoppedContinuity::Codex(_)
+                        | super::super::protocol::StoppedContinuity::Codex { .. }
                 ) {
                     *stopped_continuity.lock().unwrap_or_else(|p| p.into_inner()) = continuity;
                 }
