@@ -1363,7 +1363,14 @@ mod tests {
     /// join the one here, as for anyone who multiplexes nothing.
     #[test]
     fn sessions_ride_the_users_own_master_only_while_it_listens() {
-        use std::{os::unix::net::UnixListener, sync::OnceLock};
+        use std::{
+            net::Shutdown,
+            os::{
+                fd::OwnedFd,
+                unix::net::{UnixListener, UnixStream},
+            },
+            sync::OnceLock,
+        };
         static THEIRS: OnceLock<String> = OnceLock::new();
         fn theirs(_: &str) -> bool {
             Multiplexing::At(THEIRS.get().unwrap().clone()).carries()
@@ -1386,8 +1393,9 @@ mod tests {
         assert_eq!(destination.listening(), None);
         assert_eq!(next(), (Route::Alone, false));
         // Theirs closes, and leaves its socket behind as one that is killed
-        // does.
-        drop(open);
+        // does. Shut down first: a process that another test is starting may
+        // still hold a copy of the listener, which would go on listening.
+        let _ = UnixStream::from(OwnedFd::from(open)).shutdown(Shutdown::Both);
         assert!(Path::new(path).exists());
         assert_eq!(destination.listening(), Some(master.clone()));
         assert_eq!(next(), (Route::Join(master), false));
