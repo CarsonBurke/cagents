@@ -581,7 +581,7 @@ pub(super) fn unexpected(message: String) -> api::Error {
 }
 
 /// The item of `board` that the phone knows as `id`.
-fn listed<'a>(board: &'a Board, id: &str) -> Result<&'a Item, api::Error> {
+pub(super) fn listed<'a>(board: &'a Board, id: &str) -> Result<&'a Item, api::Error> {
     board
         .items
         .iter()

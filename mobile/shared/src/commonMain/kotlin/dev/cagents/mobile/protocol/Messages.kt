@@ -103,6 +103,9 @@ enum class Feature(override val wire: String) : WireEnum {
     /** [MergeOffer]: merging a pull request, with all that stands against it shown first. */
     Merge("merge"),
 
+    /** [Stewarding]: queueing work for an automation on the computer, and taking it off. */
+    Steward("steward"),
+
     /** Finding a conversation the computer's providers keep, and going on with it; see [SavedConversation]. */
     History("history"),
 
@@ -817,6 +820,33 @@ data class MergeWords(val title: String, val body: String = "")
 /** What a step came to, in words for the person, and the [url] of a new pull request. */
 @Serializable
 data class WorkDone(val text: String = "", val url: String? = null)
+
+/** How an item stands in the computer's steward queue; see docs/mobile-api.md#stewarding. */
+@Serializable
+data class Stewarding(
+    /** Null for one that isn't in it. */
+    val state: StewardState? = null,
+    /** The same in the computer's words, with whether it is to be merged as well. */
+    val text: String = "",
+    /** Which automation takes it, that none does, or why it can't go on. */
+    val notes: List<String> = emptyList(),
+    /** Whether [Call.StewardWork] would queue it. */
+    @SerialName("can_mark") val canMark: Boolean = false,
+    /** Whether [Call.UnstewardWork] would take it off. */
+    @SerialName("can_remove") val canRemove: Boolean = false,
+)
+
+@Serializable(with = StewardState.Serializer::class)
+enum class StewardState(override val wire: String) : WireEnum {
+    Queued("queued"),
+    Running("running"),
+    NeedsYou("needs_you"),
+    Finished("finished"),
+    Failed("failed"),
+    Unknown("");
+
+    object Serializer : WireEnumSerializer<StewardState>("StewardState", entries, Unknown)
+}
 
 // ---------------------------------------------------------------------------
 // Conversations

@@ -36,6 +36,7 @@ mod presence;
 mod publish;
 mod push;
 mod sent;
+mod steward;
 mod terminal;
 mod terminal_history;
 mod translate;
@@ -66,7 +67,7 @@ use cagents::{
         introductions,
     },
     model::{HostSessionProof, TerminalId},
-    terminal::ipc::capabilities::Capability::PullRequestMerge,
+    terminal::ipc::capabilities::Capability::{PullRequestMerge, StewardQueue},
 };
 
 /// How many reads of what can start one phone may have under way at once.
@@ -507,6 +508,8 @@ struct Daemon {
     starts_attached: bool,
     /// It merges pull requests.
     merges: bool,
+    /// It keeps the queue that stewarding automations work through.
+    stewards: bool,
 }
 
 impl Daemon {
@@ -519,6 +522,7 @@ impl Daemon {
             tells_what_was_sent: control.tells_what_was_sent(),
             starts_attached: control.starts_attached(),
             merges: control.supports(PullRequestMerge),
+            stewards: control.supports(StewardQueue),
         }
     }
 }
@@ -528,8 +532,8 @@ impl Daemon {
 /// and [`api::Feature::AnswerUnwatched`], [`api::Feature::History`],
 /// [`api::Feature::LimitWaits`], [`api::Feature::AttachFiles`],
 /// [`api::Feature::ResumeUploads`], [`api::Feature::MessageKeys`],
-/// [`api::Feature::StartAttachments`] and [`api::Feature::Merge`] only when
-/// the daemon serves them. What `scope` doesn't allow is withheld, unless the
+/// [`api::Feature::StartAttachments`], [`api::Feature::Merge`] and
+/// [`api::Feature::Steward`] only when the daemon serves them. What `scope` doesn't allow is withheld, unless the
 /// daemon couldn't do it anyway.
 fn welcome(
     api_version: u32,
@@ -563,6 +567,9 @@ fn welcome(
     }
     if daemon.starts_attached && daemon.stages_files && scope.start_work {
         features.push(api::Feature::StartAttachments);
+    }
+    if daemon.stewards && scope.start_work {
+        features.push(api::Feature::Steward);
     }
     if push.is_some() {
         features.push(api::Feature::PushWake);
@@ -889,6 +896,9 @@ struct Bridge {
     /// Held by a commit, a push or a new pull request: one at a time, so that
     /// none is judged against what another is changing.
     publish_slot: Arc<()>,
+    /// One clone per request of the steward queue, which a page asks beside
+    /// its board reads.
+    steward_slots: Arc<()>,
     /// Held by each read of accounts, or of how a conversation goes on.
     usage_slots: Arc<()>,
     /// Held while a conversation is told how to go on.
@@ -967,6 +977,7 @@ impl Bridge {
             fresh_slots: Arc::new(()),
             board_slots: Arc::new(()),
             publish_slot: Arc::new(()),
+            steward_slots: Arc::new(()),
             usage_slots: Arc::new(()),
             limit_slot: Arc::new(()),
             outcome_slots: Arc::new(()),
@@ -1155,6 +1166,19 @@ impl Bridge {
                     )
                 }?;
                 self.apart(id, "mobile-merge", slot, move |control, _| {
+                    request.run(control)
+                })
+            }
+            call @ (api::Call::ReadStewarding { .. }
+            | api::Call::StewardWork { .. }
+            | api::Call::UnstewardWork { .. }) => {
+                let request = steward::Request::of(call).expect("a queue request");
+                let slot = Slot::take(
+                    &self.steward_slots,
+                    MAX_BOARD_READS,
+                    "The computer is still reading other work; try again shortly.",
+                )?;
+                self.apart(id, "mobile-steward", slot, move |control, _| {
                     request.run(control)
                 })
             }

@@ -47,6 +47,8 @@ import dev.cagents.mobile.protocol.ServerLine
 import dev.cagents.mobile.protocol.SessionLimit
 import dev.cagents.mobile.protocol.StartAccount
 import dev.cagents.mobile.protocol.StepTally
+import dev.cagents.mobile.protocol.StewardState
+import dev.cagents.mobile.protocol.Stewarding
 import dev.cagents.mobile.protocol.StepTitle
 import dev.cagents.mobile.protocol.Surface
 import dev.cagents.mobile.protocol.TerminalHistory
@@ -799,6 +801,16 @@ class RecordedMessagesTest {
     }
 
     @Test
+    fun howWorkStandsInTheStewardQueue() {
+        assertTrue(assertIs<ServerLine.WelcomeLine>(server("welcome steward")).welcome.supports(Feature.Steward))
+        assertEquals(
+            Stewarding(StewardState.Queued, "Steward: Queued 2", listOf("“Nightly” takes it when its turn comes"), canRemove = true),
+            assertIs<ServerLine.Ok>(server("ok work stewarding")).stewarding,
+        )
+        assertEquals(Stewarding(canMark = true), assertIs<ServerLine.Ok>(server("ok work stewarding of one not in the queue")).stewarding)
+    }
+
+    @Test
     fun clientMessagesEncodeAsRecorded() {
         val session = "8d4f2a8e-3c55-4b8e-9d2a-1f0c6b7e5a10"
         val shop = "/home/person/shop/.git"
@@ -821,6 +833,9 @@ class RecordedMessagesTest {
                 item, "9d2a1f0c6b7e5a10", MergeWords("Total invoices by currency (#12)", "Adding them as one was wrong."), anyway = true,
             ),
             "work.merge without a commit of its own" to Call.MergePullRequest(item, "9d2a1f0c6b7e5a10"),
+            "work.stewarding" to Call.ReadStewarding(item),
+            "work.steward" to Call.StewardWork(item),
+            "work.unsteward" to Call.UnstewardWork(item),
             "conversation.watch" to Call.WatchConversation(session),
             "conversation.unwatch" to Call.UnwatchConversation(session),
             "terminal.watch" to Call.WatchTerminal(session),

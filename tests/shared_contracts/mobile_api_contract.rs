@@ -3146,6 +3146,82 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
             }),
         ),
         (
+            "welcome steward",
+            server(ServerLine::Welcome(Welcome {
+                computers: Vec::new(),
+                api: 1,
+                server_version: "0.3.5".into(),
+                host: Some("desktop".into()),
+                conversation_details: true,
+                service: None,
+                now: None,
+                features: vec![
+                    Feature::ConversationDetails,
+                    Feature::StartWork,
+                    Feature::Work,
+                    Feature::Steward,
+                ],
+                push: None,
+                withheld: Vec::new(),
+            })),
+        ),
+        (
+            "work.stewarding",
+            request(
+                87,
+                Call::ReadStewarding {
+                    item: "5f0c6b7e5a108d4f2a8e3c554b8e9d2a".into(),
+                },
+            ),
+        ),
+        (
+            "work.steward",
+            request(
+                87,
+                Call::StewardWork {
+                    item: "5f0c6b7e5a108d4f2a8e3c554b8e9d2a".into(),
+                },
+            ),
+        ),
+        (
+            "work.unsteward",
+            request(
+                87,
+                Call::UnstewardWork {
+                    item: "5f0c6b7e5a108d4f2a8e3c554b8e9d2a".into(),
+                },
+            ),
+        ),
+        (
+            "ok work stewarding",
+            server(ServerLine::Ok {
+                id: 87,
+                reply: Reply {
+                    stewarding: Some(Box::new(Stewarding {
+                        state: Some(StewardState::Queued),
+                        text: "Steward: Queued 2".into(),
+                        notes: vec!["“Nightly” takes it when its turn comes".into()],
+                        can_mark: false,
+                        can_remove: true,
+                    })),
+                    ..Default::default()
+                },
+            }),
+        ),
+        (
+            "ok work stewarding of one not in the queue",
+            server(ServerLine::Ok {
+                id: 87,
+                reply: Reply {
+                    stewarding: Some(Box::new(Stewarding {
+                        can_mark: true,
+                        ..Default::default()
+                    })),
+                    ..Default::default()
+                },
+            }),
+        ),
+        (
             "welcome history",
             server(ServerLine::Welcome(Welcome {
                 computers: Vec::new(),

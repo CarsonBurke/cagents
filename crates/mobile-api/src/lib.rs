@@ -42,8 +42,8 @@ pub use accounts::{
 pub use work::{
     Check, CheckCounts, CheckState, CommitOffer, FirstStaged, MergeOffer, MergeWords, NextStep,
     NextStepGroup, PullRequestOffer, PullRequestPage, PullRequestState, PushOffer, ReviewState,
-    SentBack, Work, WorkChanges, WorkCommit, WorkDone, WorkItem, WorkNext, WorkProject,
-    WorkPullRequest, WorkSize,
+    SentBack, StewardState, Stewarding, Work, WorkChanges, WorkCommit, WorkDone, WorkItem,
+    WorkNext, WorkProject, WorkPullRequest, WorkSize,
 };
 
 /// The newest API version this build speaks.
@@ -620,6 +620,22 @@ pub enum Call {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         anyway: bool,
     },
+    /// Read whether the listed item is in the steward queue: the branches and
+    /// pull requests the person marked for an automation of theirs to work
+    /// through. Answered with the reply's `stewarding`. Under
+    /// [`Feature::Steward`], like the two ops below.
+    #[serde(rename = "work.stewarding")]
+    ReadStewarding { item: String },
+    /// Put the listed item at the end of the steward queue, leaving its merge
+    /// to the person. One that is in it already, unfinished, stays as it is.
+    /// Answered with the `stewarding` it then has.
+    #[serde(rename = "work.steward")]
+    StewardWork { item: String },
+    /// Take the listed item off the steward queue, which leaves its branch
+    /// and pull request as they are. Refused while an agent works on it.
+    /// Answered with the `stewarding` it then has.
+    #[serde(rename = "work.unsteward")]
+    UnstewardWork { item: String },
     /// Find conversations the computer's providers keep, among those that ran
     /// in its open projects or in `project`, by [`Project::id`]. Every word
     /// of `query` must be in the title, the place or what was said; without
@@ -749,6 +765,9 @@ impl Call {
         "work.open_pull_request",
         "work.merge_question",
         "work.merge",
+        "work.stewarding",
+        "work.steward",
+        "work.unsteward",
         "history.search",
         "history.reopen",
         "history.resume",
@@ -816,6 +835,10 @@ impl Call {
             | Self::StartAttached(_)
             | Self::ReopenConversation { .. }
             | Self::ResumeConversation { .. }
+            // What is in the queue, an automation starts an agent for.
+            | Self::ReadStewarding { .. }
+            | Self::StewardWork { .. }
+            | Self::UnstewardWork { .. }
             // Whose accounts the computer has is shown only to a phone that
             // may choose among them.
             | Self::ReadAccounts {}
@@ -1031,6 +1054,9 @@ pub struct Reply {
     /// `work.merge` did.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub done: Option<Box<WorkDone>>,
+    /// The `work.stewarding`, `work.steward` or `work.unsteward` result.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stewarding: Option<Box<Stewarding>>,
     /// The `history.search` result.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub saved: Option<Box<SavedConversations>>,
@@ -1209,6 +1235,11 @@ pub enum Feature {
     /// request, with all that stands against it shown first. Only for a phone
     /// allowed to, and otherwise in [`Welcome::withheld`].
     Merge,
+    /// The `work.stewarding`, `work.steward` and `work.unsteward` ops: whether
+    /// a listed item is in the queue an automation of the person's works
+    /// through, putting it there and taking it off. Only for a phone paired to
+    /// allow [`Feature::StartWork`].
+    Steward,
     /// The `history.search`, `history.reopen` and `history.resume` ops:
     /// finding a conversation the computer's providers keep and going on with
     /// it. The last two are for a phone paired to allow

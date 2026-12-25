@@ -4,7 +4,10 @@
 //! [`When::StewardQueue`](crate::automations::When::StewardQueue) once for
 //! each item, in that item's worktree, with a prompt they wrote.
 
-use std::path::{Path, PathBuf};
+use std::{
+    borrow::Cow,
+    path::{Path, PathBuf},
+};
 
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -13,7 +16,7 @@ use super::items::ItemRef;
 use crate::{
     github_identity::PullRequestKey,
     model::AgentId,
-    work::{ItemKey, branch_display, branch_name},
+    work::{Item, ItemKey, PullRequestState, branch_display, branch_name},
 };
 
 /// How many items one request can name.
@@ -271,6 +274,92 @@ pub fn name(item: &ItemRef) -> String {
             || path.display().to_string(),
             |name| name.to_string_lossy().into_owned(),
         ),
+    }
+}
+
+/// Whether the pull request that has all of `item`'s work has merged, where
+/// one is known.
+pub fn merged(item: &Item) -> Option<bool> {
+    let whole = ItemRef::of(item).pull_request.is_some();
+    let shown = item.pull_request.as_ref().filter(|_| whole)?;
+    Some(shown.state == PullRequestState::Merged)
+}
+
+/// Whether `entry`'s run ended and it was to be merged.
+pub fn was_to_merge(entry: &Entry) -> bool {
+    entry.state == State::Done && entry.mode == Mode::Merge
+}
+
+/// An entry's state in a few words, with its place while it waits and whether
+/// something besides its turn keeps it waiting. One that was to be merged says
+/// whether it is, as far as `merged` tells; see [`merged`].
+pub fn words(queue: &Queue, entry: &Entry, merged: Option<bool>) -> Cow<'static, str> {
+    let label = entry.state.label();
+    if let Some(merged) = merged.filter(|_| was_to_merge(entry)) {
+        return if merged {
+            "Merged".into()
+        } else {
+            format!("{label} · not merged").into()
+        };
+    }
+    if entry.state != State::Queued {
+        // Its run has something to say only while it can't go on.
+        return if entry.state == State::Running && entry.note.is_some() {
+            format!("{label} · held up").into()
+        } else {
+            label.into()
+        };
+    }
+    let held_up = if entry.automation.is_none() {
+        " · no automation on"
+    } else if entry.note.is_some() {
+        " · held up"
+    } else {
+        ""
+    };
+    queue
+        .entries
+        .iter()
+        .filter(|other| other.state == State::Queued)
+        .position(|other| other.id == entry.id)
+        .map_or(label.into(), |ahead| {
+            format!("{label} {}{held_up}", ahead + 1).into()
+        })
+}
+
+/// The same with what it is about, for where nothing beside it says that.
+pub fn line(queue: &Queue, entry: &Entry, merged: Option<bool>) -> String {
+    format!("{}: {}", entry.mode.label(), words(queue, entry, merged))
+}
+
+/// Which automation takes, has or had the item, in a sentence, which its state
+/// doesn't say.
+pub fn taken(entry: &Entry, merged: Option<bool>) -> Option<String> {
+    let automation = entry.automation.as_ref().map(|it| it.name.as_str());
+    match (entry.state, automation) {
+        // The note says what else it waits for.
+        (State::Queued, Some(name)) if entry.note.is_some() => {
+            Some(format!("“{name}” takes it once it can"))
+        }
+        (State::Queued, Some(name)) => Some(format!("“{name}” takes it when its turn comes")),
+        (State::Queued, None) => Some("No automation that is on takes the queue".to_owned()),
+        (State::Running, Some(name)) if entry.agent.is_none() => Some(format!(
+            "“{name}” has taken it. Its agent hasn’t started yet"
+        )),
+        (State::Running, Some(name)) if entry.note.is_some() => {
+            Some(format!("“{name}” has taken it and can’t go on yet"))
+        }
+        (State::Running, Some(name)) => Some(format!("“{name}” is working on it")),
+        (State::NeedsMe, Some(name)) if entry.is_held() => {
+            Some(format!("“{name}” is working on it and waits for you"))
+        }
+        (State::Done, Some(name)) if was_to_merge(entry) && merged == Some(false) => Some(format!(
+            "“{name}” worked on it, and its pull request hasn’t merged. Its chat says how far it came"
+        )),
+        (State::NeedsMe | State::Done | State::Failed, Some(name)) => {
+            Some(format!("“{name}” worked on it"))
+        }
+        (_, None) => None,
     }
 }
 

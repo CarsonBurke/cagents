@@ -190,6 +190,8 @@ data class Link(
     val merge: Boolean,
     /** Whether the computer could but doesn't allow this phone to. */
     val mergeWithheld: Boolean,
+    /** Whether the person can queue work here for an automation to steward. */
+    val steward: Boolean,
     /** Whether the computer finds the conversations its providers keep. */
     val history: Boolean,
     /** Whether the computer tells what its accounts have left, to a phone that may start work. */
@@ -214,6 +216,7 @@ data class Link(
         remote.withholds(Feature.Publish),
         remote.supports(Feature.Merge),
         remote.withholds(Feature.Merge),
+        remote.supports(Feature.Steward),
         remote.supports(Feature.History) && remote.projects != null,
         remote.supports(Feature.Usage),
         remote.supports(Feature.AccountDefault) && remote.supports(Feature.StartWork),
