@@ -589,29 +589,21 @@ impl Registry {
             .transpose()
     }
 
-    /// Every request that nobody has decided, and when it was made, oldest
-    /// first.
+    /// Every request that nobody has decided, and when it was made. One that
+    /// can't be read is left out.
     pub(super) fn undecided_commands(&self) -> Result<Vec<(i64, ProposalSummary)>, String> {
-        self.db
-            .prepare_cached(
-                "SELECT json_extract(record,'$.proposal.created_ms'), summary
-                FROM command_proposals WHERE pending=1 ORDER BY 1, id",
-            )
-            .and_then(|mut query| {
-                query
-                    .query_map([], |row| {
-                        Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
-                    })?
-                    .collect::<Result<Vec<_>, _>>()
-            })
-            .map_err(|error| error.to_string())?
-            .into_iter()
-            .map(|(created, summary)| {
-                serde_json::from_str(&summary)
-                    .map(|summary| (created, summary))
-                    .map_err(|error| error.to_string())
-            })
-            .collect()
+        super::automation_proposals::readable(
+            &self.db,
+            "SELECT id, json_extract(CASE WHEN json_valid(record) THEN record END,
+                '$.proposal.created_ms'), summary
+            FROM command_proposals WHERE pending=1 ORDER BY id",
+            |row| {
+                let created = row.get(1).map_err(|error| error.to_string())?;
+                let summary: String = row.get(2).map_err(|error| error.to_string())?;
+                let summary = serde_json::from_str(&summary).map_err(|error| error.to_string())?;
+                Ok((created, summary))
+            },
+        )
     }
 
     pub(in crate::host) fn pending_command_proposals(
