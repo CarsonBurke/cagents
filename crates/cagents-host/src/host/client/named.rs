@@ -89,10 +89,9 @@ pub(super) fn serve(
         )
         .is_ok();
     }
-    if let Err(error) = host
-        .lifecycle()
-        .taking_up()
-        .wait_for(host, needs(&frame, capability))
+    let taking_up = host.lifecycle().taking_up();
+    if !taking_up.has_everything()
+        && let Err(error) = taking_up.wait_for(host, needs(&frame, capability))
     {
         return push_error(delivery, host, frame.request_id, error).is_ok();
     }
