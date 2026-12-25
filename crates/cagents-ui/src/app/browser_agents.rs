@@ -1163,7 +1163,7 @@ impl Cagents {
         Some(request(
             Request::Popup {
                 opener,
-                url,
+                url: super::pane_startup::saved_address(url),
                 operation: uuid::Uuid::new_v4(),
             },
             move |result| Action::PopupOpened { opener, result },

@@ -26,6 +26,17 @@ pub(super) struct Carried {
     pub(super) task: Task<Message>,
 }
 
+/// `url`, which a browser pane shows, as the pane saves it. In a device's
+/// window a port here may stand for one of the device's, and only until the
+/// window closes, so what is saved is the device's own address.
+#[cfg(target_os = "linux")]
+pub(super) fn saved_address(url: Url) -> Url {
+    match crate::device::selected() {
+        Some(device) => crate::device::loopback::written(device, &url),
+        None => url,
+    }
+}
+
 impl Cagents {
     /// Plan where to start and which shared source the daemon must replace.
     /// If the source no longer matches, report the terminal the pane still names.
@@ -1084,17 +1095,21 @@ impl Cagents {
     ) -> Task<Message> {
         #[cfg(not(target_os = "linux"))]
         if let CardKind::Browser(session) = &source.kind {
-            return self.open_external_url(session.current_url.clone());
+            return self.open_saved_page(session.current_url.clone());
         }
         #[cfg(target_os = "linux")]
         if let CardKind::Browser(session) = &source.kind
             && let Some(reason) = self.browser_unavailable_reason()
             && matches!(session.current_url.scheme(), "http" | "https" | "file")
         {
-            let opened = self
-                .system_url_opener
-                .open_item(session.current_url.clone());
+            let Some(Carried { url, task, .. }) =
+                self.carry_device_port(session.current_url.clone(), crate::device::loopback::open)
+            else {
+                return Task::none();
+            };
+            let opened = self.system_url_opener.open_item(url);
             return Task::batch([
+                task,
                 cosmic::task::future(async move {
                     Message::BrowserFallbackOpened {
                         result: opened.await,
@@ -1647,6 +1662,99 @@ impl Cagents {
         })
     }
 
+    /// Makes the page `session`, a browser pane's saved one, starts on reach
+    /// the device if it is its `localhost`, before the pane starts. Its other
+    /// pages wait until the pane goes to one: see
+    /// [`Self::carry_history_step`].
+    ///
+    /// The task carries the port, whether or not the pane starts, and must
+    /// run. A pane that gets an error must not start: the address leads to
+    /// this computer's own server, if anything.
+    #[cfg(target_os = "linux")]
+    pub(super) fn carry_saved_page(
+        session: &mut BrowserSession,
+    ) -> (Task<Message>, Result<(), String>) {
+        use crate::device::loopback;
+
+        let Some(device) = crate::device::selected() else {
+            return (Task::none(), Ok(()));
+        };
+        // The browser opens on the entry; the address is the same page's.
+        let index = session
+            .history_index
+            .min(session.history.len().saturating_sub(1));
+        let entry = session.history.get_mut(index);
+        let mut carried = Vec::new();
+        for url in std::iter::once(&mut session.current_url).chain(entry) {
+            if !loopback::is_loopback(url) {
+                continue;
+            }
+            match loopback::open(device, url) {
+                Ok(opened) => {
+                    *url = opened.url;
+                    carried.extend(
+                        opened
+                            .carry
+                            .map(|carry| cosmic::iced::Task::future(carry).discard()),
+                    );
+                }
+                Err(error) => {
+                    let failed = format!("{}'s port can't open here: {error}", device.name);
+                    return (Task::batch(carried), Err(failed));
+                }
+            }
+        }
+        (Task::batch(carried), Ok(()))
+    }
+
+    /// Carries the port of the page `delta` entries from the one browser
+    /// pane `card` shows, before it goes there, if that is the device's
+    /// `localhost`. The browser loads an entry it doesn't hold afresh, and
+    /// only once its port is carried. `None` once it has said why that can't
+    /// be.
+    #[cfg(target_os = "linux")]
+    pub(super) fn carry_history_step(
+        &mut self,
+        card: CardId,
+        delta: isize,
+    ) -> Option<Task<Message>> {
+        use crate::device::loopback;
+
+        let saved = match self.card_state(card).map(|state| &state.kind) {
+            Some(CardKind::Browser(session)) => Some(session),
+            _ => None,
+        };
+        let target = self
+            .browser_stand_in(card)
+            .or(saved)
+            .and_then(|session| {
+                let index = session.history_index.checked_add_signed(delta)?;
+                session.history.get(index)
+            })
+            .filter(|url| {
+                crate::device::selected()
+                    .is_some_and(|device| loopback::carried(device, url).is_none())
+            })
+            .cloned();
+        match target {
+            Some(url) => self
+                .carry_device_port(url, loopback::open_shown)
+                .map(|carried| carried.task),
+            None => Some(Task::none()),
+        }
+    }
+
+    /// Opens `url`, a browser pane's saved page, in the system browser.
+    #[cfg(not(target_os = "linux"))]
+    pub(super) fn open_saved_page(&mut self, url: Url) -> Task<Message> {
+        let Some(Carried { url, task, .. }) =
+            self.carry_device_port(url, crate::device::loopback::open)
+        else {
+            return Task::none();
+        };
+        Task::batch([task, self.open_external_url(url)])
+    }
+
     pub(super) fn open_clicked_link(&mut self, url: Url) -> Task<Message> {
         self.open_clicked_link_from(None, url)
     }
@@ -1777,7 +1885,7 @@ impl Cagents {
             .unwrap_or_else(Task::none);
         let card_id = CardId::new();
         let browser_id = BrowserId::new();
-        let session = BrowserSession {
+        let mut session = BrowserSession {
             id: browser_id,
             current_url: url.clone(),
             history: vec![url.clone()],
@@ -1821,6 +1929,8 @@ impl Cagents {
         } else {
             self.cards.insert(card_id, CardRuntime::Loading);
         }
+        session.current_url = saved_address(url.clone());
+        session.history = vec![session.current_url.clone()];
         let width_fraction = self.new_pane_fraction(self.settings.default_column_fraction);
         let (index, durable_index) = opener.map_or_else(
             || self.pane_insertion_indices(),
