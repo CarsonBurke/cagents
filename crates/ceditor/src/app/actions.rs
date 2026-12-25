@@ -641,16 +641,13 @@ impl Editor {
         if self.modal_open() {
             return Task::none();
         }
+        self.typed_since_asking = false;
         let Some(directory) = self.untitled_root() else {
-            self.push_notice("ceditor configuration directory is unavailable".into());
-            return Task::none();
+            return self.push_answer("ceditor configuration directory is unavailable".into());
         };
         let path = match allocate_untitled_path(&directory) {
             Ok(path) => path,
-            Err(error) => {
-                self.push_notice(error);
-                return Task::none();
-            }
+            Err(error) => return self.push_answer(error),
         };
         let file = path
             .file_name()
@@ -836,20 +833,18 @@ impl Editor {
             return Task::none();
         };
         self.set_notice(NoticeSource::SaveAs, None);
+        // Closing the chooser is what the person did last.
+        self.typed_since_asking = false;
         let path = match result {
             Ok(Some(path)) => path,
             Ok(None) => return Task::none(),
-            Err(error) => {
-                self.push_notice(error);
-                return Task::none();
-            }
+            Err(error) => return self.push_answer(error),
         };
         if self.untitled_root().is_some_and(|directory| {
             path.parent()
                 .is_some_and(|parent| paths_equal(parent, &directory))
         }) {
-            self.push_notice("Choose a location outside Untitled notes.".into());
-            return Task::none();
+            return self.push_answer("Choose a location outside Untitled notes.".into());
         }
         // Edits made while the chooser was open belong to the saved note: its
         // tab is about to close, so anything left out of the file would be lost.
@@ -924,8 +919,7 @@ impl Editor {
             }
             Err(ReplaceRefusal::Failed(error)) => {
                 let file = path.canonicalize().unwrap_or(path);
-                self.push_notice(format!("Couldn’t save {}: {error}.", file.display()));
-                return Task::none();
+                return self.push_answer(format!("Couldn’t save {}: {error}.", file.display()));
             }
         };
         let mut stayed = Task::none();
@@ -1032,11 +1026,10 @@ impl Editor {
         let opened = match result {
             Ok(opened) => opened,
             Err(error) => {
-                self.push_notice(format!(
+                return self.push_answer(format!(
                     "Saved {}, but couldn\u{2019}t open it: {error}. Your edits are still in {first} too.",
                     note.path.display()
                 ));
-                return Task::none();
             }
         };
         let shown = self.still_shows(note.card, original);
@@ -1047,6 +1040,7 @@ impl Editor {
             .filter(|tab| shown && tab.runtime.is_dirty())
             .and_then(|tab| tab.runtime.written_text())
             .filter(|text| *text != note.text);
+        let mut refused = None;
         if let Some(text) = since {
             match note.write_since(&text) {
                 Ok(None) => {}
@@ -1060,7 +1054,7 @@ impl Editor {
                             format!("Couldn\u{2019}t save it: {error}.")
                         }
                     };
-                    self.push_notice(format!(
+                    refused = Some(format!(
                         "{}: {reason} What you typed since is still in {first}.",
                         note.path.display()
                     ));
@@ -1091,6 +1085,10 @@ impl Editor {
                 .is_some_and(|tab| tab.runtime.abandon_unsaved_changes())
         {
             tasks.push(self.drain(note.card));
+        }
+        // Last, since the open list would keep the copy in the background.
+        if let Some(refused) = refused {
+            tasks.push(self.push_answer(refused));
         }
         Task::batch(tasks)
     }
@@ -1145,10 +1143,7 @@ impl Editor {
             }
             let opened = match result {
                 Ok(opened) => opened,
-                Err(error) => {
-                    self.push_notice(error);
-                    return Task::none();
-                }
+                Err(error) => return self.push_answer(error),
             };
             // The tab moved on to another note while the file opened. The
             // saved note's scratch file goes unless it changed since.
@@ -1176,11 +1171,10 @@ impl Editor {
                         }
                         ReplaceRefusal::Failed(error) => format!("Couldn’t save it: {error}."),
                     };
-                    self.push_notice(format!(
+                    return self.push_answer(format!(
                         "{}: {reason} What you typed since is still in the note.",
                         note.path.display()
                     ));
-                    return Task::none();
                 }
             }
         }
@@ -1196,10 +1190,7 @@ impl Editor {
         }
         let opened = match result {
             Ok(opened) => opened,
-            Err(error) => {
-                self.push_notice(error);
-                return Task::none();
-            }
+            Err(error) => return self.push_answer(error),
         };
         self.remove_tab(note.card);
         let fallback = self.active;
@@ -1307,6 +1298,7 @@ impl Editor {
         )>,
     ) -> Task<Message> {
         self.selection_epoch = self.selection_epoch.wrapping_add(1);
+        self.typed_since_asking = false;
         let Some(tab) = self.tab_mut(id) else {
             return Task::none();
         };
@@ -1524,7 +1516,9 @@ impl Editor {
     }
 
     pub(super) fn resume_pending_files(&mut self) -> Task<Message> {
-        if self.modal_open() || self.exiting {
+        // The notices list opens by itself, as over the files of a launch that
+        // named a missing one, and those files go on opening behind it.
+        if (self.modal_open() && !self.notices_open) || self.exiting {
             return Task::none();
         }
         let mut leaving = Vec::new();
@@ -2068,6 +2062,17 @@ impl Editor {
         Task::batch(tasks)
     }
 
+    /// Opens the notices list with the keyboard on its close button, unless
+    /// a dialog or the list itself is open.
+    pub(super) fn open_notices(&mut self) -> Task<Message> {
+        if self.modal_open() {
+            return Task::none();
+        }
+        self.notices_open = true;
+        self.notices_answer = false;
+        iced::widget::operation::focus(widget::Id::new(NOTICES_CLOSE_ID)).map(cosmic::Action::App)
+    }
+
     pub(super) fn close_notices(&mut self) -> Task<Message> {
         if !self.notices_open {
             return Task::none();
@@ -2077,15 +2082,17 @@ impl Editor {
     }
 
     /// Closes the notices as Escape and their Close control do: back on the
-    /// control that opened them.
+    /// control that opened them, or in the text when an answer did.
     pub(super) fn dismiss_notices(&mut self, opener: widget::Id) -> Task<Message> {
         if !self.notices_open {
             return Task::none();
         }
-        Task::batch([
-            self.close_notices(),
-            cagents_ui_kit::ui_controls::return_focus(opener).map(cosmic::Action::App),
-        ])
+        let back = if self.notices_answer {
+            self.focus_active_editor()
+        } else {
+            cagents_ui_kit::ui_controls::return_focus(opener).map(cosmic::Action::App)
+        };
+        Task::batch([self.close_notices(), back])
     }
 
     /// Whether there is a notice to show and dismiss.
@@ -2123,7 +2130,7 @@ impl Editor {
                 Icon::Info
             },
             if has_notices {
-                "Notices — errors need attention"
+                "Notices: something needs attention"
             } else {
                 "Notices"
             },

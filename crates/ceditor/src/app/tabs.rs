@@ -101,6 +101,7 @@ impl Editor {
             return Task::none();
         };
         self.selection_epoch = self.selection_epoch.wrapping_add(1);
+        self.typed_since_asking = false;
         let epoch = self.selection_epoch;
         let placement = Placement {
             after: None,
@@ -279,6 +280,7 @@ impl Editor {
             self.tabs[index].title
         ));
         self.selection_epoch = self.selection_epoch.wrapping_add(1);
+        self.typed_since_asking = false;
         let epoch = self.selection_epoch;
         let placement = Placement {
             after: Some(id),
@@ -311,6 +313,7 @@ impl Editor {
             return Task::none();
         };
         self.selection_epoch = self.selection_epoch.wrapping_add(1);
+        self.typed_since_asking = false;
         let epoch = self.selection_epoch;
         let placement = Placement {
             after: Some(id),
@@ -473,6 +476,45 @@ impl Editor {
 
     pub(super) fn push_notice(&mut self, notice: String) {
         add_notice(&mut self.notice, notice);
+    }
+
+    /// [`Self::push_notice`] for the answer to something the person just did
+    /// here: it also opens the list, since a warning icon in the corner reads
+    /// as nothing having happened. Behind a dialog, or while the person has
+    /// gone on typing, it waits under that icon like any other notice.
+    pub(super) fn push_answer(&mut self, answer: String) -> Task<Message> {
+        self.push_notice(answer);
+        if self.typed_since_asking || self.exiting {
+            return Task::none();
+        }
+        let was_open = self.notices_open;
+        let open = self.open_notices();
+        if !was_open {
+            self.notices_answer = self.notices_open;
+        }
+        open
+    }
+
+    /// Notices typing, in the text or in any field. A chord is a command, and
+    /// Enter or Space on a control asks for something rather than types it.
+    pub(super) fn note_typing(&mut self, message: &Message) {
+        let typed = match message {
+            Message::Key(
+                keyboard::Event::KeyPressed {
+                    key: keyboard::Key::Character(_),
+                    modifiers,
+                    ..
+                },
+                _,
+            ) => !modifiers.control() && !modifiers.alt() && !modifiers.logo(),
+            // Text an input method composes arrives without a key.
+            Message::Repository(RepositoryAction::EditorAction {
+                action: cagents_ui_kit::repository_widget::EditorAction::Edit(_),
+                ..
+            }) => true,
+            _ => false,
+        };
+        self.typed_since_asking |= typed;
     }
 
     /// Shows what `source` has to say now in place of its last notice, or

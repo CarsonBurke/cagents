@@ -1488,6 +1488,8 @@ fn editor() -> Editor {
         clipboard_read_failed: false,
         clipboard_copy: 0,
         notices_open: false,
+        notices_answer: false,
+        typed_since_asking: false,
         file_dialog: None,
         checkout_dialog: None,
         checkout_journal: None,
@@ -4616,6 +4618,109 @@ fn dismissing_the_notices_returns_to_their_control() {
     assert!(!app.notices_open);
 }
 
+/// An answer to what the reader just did is shown to them; anything that
+/// happens on its own waits under the icon.
+#[test]
+fn an_answer_opens_the_notices_and_a_background_notice_does_not() {
+    let close = widget::Id::new(NOTICES_CLOSE_ID);
+    let refused = || Err::<Opened, _>("notes.txt: Permission denied".to_owned());
+
+    let mut app = editor();
+    app.push_notice("The review list is out of date".into());
+    assert!(!app.notices_open);
+    let task = app.update(Message::Opened(0, refused()));
+    assert!(app.notices_open);
+    assert!(focuses(task, &close));
+    assert!(app.notices_text().unwrap().contains("Permission denied"));
+
+    let mut app = editor();
+    drop(app.update(Message::Chosen(0, Err("no chooser".into()))));
+    assert!(app.notices_open);
+
+    let mut app = editor();
+    drop(app.report_unopened(vec!["/gone: missing".into()]));
+    assert!(app.notices_open);
+}
+
+/// Behind a dialog, while closing, or once the reader types on, the answer
+/// waits under the icon and nothing takes the keyboard.
+#[test]
+fn an_answer_never_takes_the_keyboard_from_typing_or_a_dialog() {
+    let close = widget::Id::new(NOTICES_CLOSE_ID);
+    let refuse = |app: &mut Editor| app.update(Message::Opened(0, Err("refused".into())));
+    let press = |modifiers| {
+        let mut event = character_key("a", keyboard::key::Code::KeyA);
+        if let keyboard::Event::KeyPressed {
+            modifiers: held, ..
+        } = &mut event
+        {
+            *held = modifiers;
+        }
+        Message::Key(event, true)
+    };
+
+    let mut typing = editor();
+    drop(typing.update(press(keyboard::Modifiers::empty())));
+    let mut dialog = editor();
+    dialog.settings_open = true;
+    let mut closing = editor();
+    closing.exiting = true;
+    for mut app in [typing, dialog, closing] {
+        assert!(!focuses(refuse(&mut app), &close));
+        assert!(!app.notices_open);
+        assert_eq!(app.notices_text().as_deref(), Some("refused"));
+    }
+
+    // A chord is a command, and asking for something else starts over.
+    let mut app = editor();
+    drop(app.update(press(keyboard::Modifiers::CTRL)));
+    assert!(focuses(refuse(&mut app), &close));
+    let mut app = editor();
+    drop(app.update(press(keyboard::Modifiers::SHIFT)));
+    drop(app.update(Message::Chosen(0, Err("no chooser".into()))));
+    assert!(app.notices_open);
+}
+
+/// Closing a list that opened by itself goes back to the text, not to an
+/// icon the reader never pressed.
+#[test]
+fn closing_an_answer_returns_to_the_text() {
+    let control = widget::Id::new(NOTICES_CONTROL_ID);
+    let (_parent, _root, mut app, _id) = dirty_tab(false);
+    drop(app.update(Message::Chosen(
+        app.selection_epoch,
+        Err("no chooser".into()),
+    )));
+    assert!(app.notices_open);
+    let task = app.update(Message::DismissNotices(control.clone()));
+    assert!(!app.notices_open);
+    assert!(!focuses(task, &control));
+
+    // Opened by hand afterwards, it goes back to its control as ever.
+    drop(app.update(Message::Notices));
+    assert!(focuses(
+        app.update(Message::DismissNotices(control.clone())),
+        &control
+    ));
+}
+
+/// A launch that names a missing file opens the list over the others, which
+/// go on opening behind it.
+#[test]
+fn files_go_on_opening_behind_the_notices() {
+    let (_directory, root) = plain_folder();
+    let mut app = editor();
+    let task = app.add(Editor::resolve_open(root.join("a.txt")).unwrap(), true);
+    let id = app.active.unwrap();
+    drop(app.report_unopened(vec!["/gone: missing".into()]));
+    assert!(app.notices_open);
+    run_tasks(&mut app, task);
+    assert_eq!(
+        app.tab(id).unwrap().runtime.editor_text().as_deref(),
+        Some("saved\n")
+    );
+}
+
 /// When the last notice clears on its own while the popover is open,
 /// "Dismiss notices" goes, and the keyboard that was on it lands on the
 /// popover's close button rather than nowhere. Focus already elsewhere
@@ -6229,6 +6334,9 @@ fn a_later_launch_brings_forward_what_is_open_and_adds_what_is_not() {
         "{notice}"
     );
 
+    assert!(app.notices_open, "the reader sees what didn't open");
+    drop(app.update(Message::CloseNotices));
+
     // A tab chosen while the launch was opening stays in front.
     drop(app.update(Message::Select(b)));
     assert_ne!(app.selection_epoch, stale);
@@ -7133,6 +7241,7 @@ fn a_message_joins_the_unread_ones_and_is_not_repeated_beside_them() {
     for _ in 0..2 {
         drop(app.update(Message::Opened(0, Err("No such file".into()))));
     }
+    drop(app.update(Message::CloseNotices));
     drop(
         app.update(Message::Checkout(checkout::Action::JournalLoaded(Err(
             "locked".into(),

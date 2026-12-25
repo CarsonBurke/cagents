@@ -1267,6 +1267,12 @@ pub struct Editor {
     /// doesn't replace what was copied after it.
     clipboard_copy: u64,
     notices_open: bool,
+    /// Whether the notices list opened by itself to show an answer, so that
+    /// closing it goes back to the text rather than to a control nobody pressed.
+    notices_answer: bool,
+    /// Whether the person has typed since they last asked for something that
+    /// can fail, so that its answer doesn't take the keyboard from them.
+    typed_since_asking: bool,
     file_dialog: Option<FileOperationDialog>,
     checkout_dialog: Option<checkout::Dialog>,
     checkout_journal: Option<checkout::Journal>,

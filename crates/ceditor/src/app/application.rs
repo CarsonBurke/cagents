@@ -165,6 +165,8 @@ impl Application for Editor {
             clipboard_read_failed: false,
             clipboard_copy: 0,
             notices_open: false,
+            notices_answer: false,
+            typed_since_asking: false,
             file_dialog: None,
             checkout_dialog: None,
             checkout_journal: None,
@@ -310,6 +312,7 @@ impl Application for Editor {
             &message,
             Message::Repository(_) | Message::WindowState(..) | Message::Key(..)
         );
+        self.note_typing(&message);
         let task = (|| {
             if self.settings_open
                 && let Message::Key(keyboard::Event::KeyPressed { key, modifiers, .. }, _) =
@@ -570,15 +573,15 @@ impl Application for Editor {
                         Message::Chosen(selection_epoch, chosen_path(response))
                     })
                 }
-                Message::Chosen(epoch, Ok(Some(path))) => Self::open(path, epoch),
+                Message::Chosen(epoch, Ok(Some(path))) => {
+                    self.typed_since_asking = false;
+                    Self::open(path, epoch)
+                }
                 Message::DocumentOpened(epoch, fragment, result) => {
                     let opened = match result {
                         Ok(opened) if !self.exiting => opened,
                         Ok(_) => return Task::none(),
-                        Err(error) => {
-                            self.push_notice(error);
-                            return Task::none();
-                        }
+                        Err(error) => return self.push_answer(error),
                     };
                     let path = opened.file.as_ref().map(|file| opened.root.join(file));
                     let from = self.here();
@@ -623,10 +626,11 @@ impl Application for Editor {
                     Task::none()
                 }
                 Message::Chosen(_, Ok(None)) => Task::none(),
-                Message::Chosen(_, Err(error)) | Message::Opened(_, Err(error)) => {
-                    self.push_notice(error);
-                    Task::none()
+                Message::Chosen(_, Err(error)) => {
+                    self.typed_since_asking = false;
+                    self.push_answer(error)
                 }
+                Message::Opened(_, Err(error)) => self.push_answer(error),
                 Message::SessionOpened(epoch, opened, launched) => {
                     if self.exiting {
                         // The saved tabs are still saved; external launches
@@ -636,8 +640,7 @@ impl Application for Editor {
                         self.decline_pending_launches();
                         let mut failures = Vec::new();
                         self.defer_launched(launched, &mut failures);
-                        self.report_unopened(failures);
-                        return Task::none();
+                        return self.report_unopened(failures);
                     }
                     let mut tasks = Vec::new();
                     let mut failures = Vec::new();
@@ -654,8 +657,8 @@ impl Application for Editor {
                     self.restoring_session = false;
                     let current = epoch == self.selection_epoch;
                     tasks.push(self.place_launched(current, launched, &mut failures));
-                    self.report_unopened(failures);
                     tasks.push(self.open_deferred_launches());
+                    tasks.push(self.report_unopened(failures));
                     Task::batch(tasks)
                 }
                 Message::LaunchRequested(request) => self.launch_requested(request),
@@ -663,10 +666,7 @@ impl Application for Editor {
                 Message::OpenedAt(epoch, placement, Ok(opened)) => {
                     self.add_placed(epoch, placement, opened)
                 }
-                Message::OpenedAt(_, _, Err(error)) => {
-                    self.push_notice(error);
-                    Task::none()
-                }
+                Message::OpenedAt(_, _, Err(error)) => self.push_answer(error),
                 Message::ReopenClosedTab => self.reopen_closed_tab(),
                 Message::StepTab(backwards) => {
                     if self.modal_open() {
@@ -710,6 +710,7 @@ impl Application for Editor {
                         tab.clear_pending_view();
                         return Task::none();
                     }
+                    let mut answer = Task::none();
                     match result {
                         Ok(resolved) => {
                             pending.canonical = Some(resolved.canonical);
@@ -719,12 +720,15 @@ impl Application for Editor {
                             tab.pending_file = None;
                             tab.clear_pending_view();
                             if let OpenOrigin::History(direction, _) = origin {
+                                // Going back again goes past it.
                                 self.history.discard(direction);
+                                self.push_notice(error);
+                            } else {
+                                answer = self.push_answer(error);
                             }
-                            self.push_notice(error);
                         }
                     }
-                    self.resume_pending_files()
+                    Task::batch([answer, self.resume_pending_files()])
                 }
                 Message::Navigate(direction) => {
                     self.clear_pending_sidebar_focus();
@@ -1094,6 +1098,7 @@ impl Application for Editor {
                             Ok(cagents::document_link::DocumentLink::External(url)) => url,
                             Ok(cagents::document_link::DocumentLink::Local { path, fragment }) => {
                                 self.selection_epoch = self.selection_epoch.wrapping_add(1);
+                                self.typed_since_asking = false;
                                 let epoch = self.selection_epoch;
                                 // Markdown-to-Markdown navigation stays in the preview, including
                                 // fragmentless links. New tabs preserve the source's unsaved edits.
@@ -1119,8 +1124,8 @@ impl Application for Editor {
                                 });
                             }
                             Err(error) => {
-                                self.push_notice(error);
-                                return Task::none();
+                                self.typed_since_asking = false;
+                                return self.push_answer(error);
                             }
                         };
                         return self.open_external_link(url);
@@ -2362,12 +2367,7 @@ impl Application for Editor {
                     if self.notices_open {
                         return self.dismiss_notices(widget::Id::new(NOTICES_CONTROL_ID));
                     }
-                    if !self.modal_open() {
-                        self.notices_open = true;
-                        return iced::widget::operation::focus(widget::Id::new(NOTICES_CLOSE_ID))
-                            .map(cosmic::Action::App);
-                    }
-                    Task::none()
+                    self.open_notices()
                 }
                 Message::CloseNotices => self.close_notices(),
                 Message::DismissNotices(opener) => self.dismiss_notices(opener),

@@ -202,7 +202,12 @@ impl Editor {
                 }
             }
         }
-        self.report_unopened(failures);
+        // A launch from elsewhere is an answer to look at here only for
+        // someone who isn't in the middle of typing here.
+        if !self.window_focused {
+            self.typed_since_asking = false;
+        }
+        tasks.push(self.report_unopened(failures));
         Task::batch(tasks)
     }
 
@@ -331,12 +336,12 @@ impl Editor {
     }
 
     /// Lists every file or folder that couldn't be opened, with its reason.
-    pub(super) fn report_unopened(&mut self, failures: Vec<String>) {
+    pub(super) fn report_unopened(&mut self, failures: Vec<String>) -> Task<Message> {
         if failures.is_empty() {
-            return;
+            return Task::none();
         }
         let count = failures.len();
-        self.push_notice(format!(
+        self.push_answer(format!(
             "{count} {} couldn't be opened:\n{}",
             if count == 1 {
                 "file or folder"
@@ -344,6 +349,6 @@ impl Editor {
                 "files or folders"
             },
             failures.join("\n")
-        ));
+        ))
     }
 }
