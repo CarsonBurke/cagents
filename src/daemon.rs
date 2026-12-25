@@ -60,7 +60,11 @@ use std::{
 };
 
 use serde::Deserialize;
-#[cfg(any(feature = "host", target_os = "macos", feature = "test-support"))]
+#[cfg(any(
+    feature = "host",
+    feature = "test-support",
+    all(test, target_os = "macos")
+))]
 use serde::Serialize;
 use thiserror::Error;
 
@@ -634,6 +638,7 @@ impl HostLease {
                 socket_path: paths.socket.clone(),
                 lock,
                 shared_handoff: true,
+                turn: None,
                 _store_maintenance: Some(maintenance),
             });
         }
@@ -872,7 +877,11 @@ impl Drop for HostLease {
     }
 }
 
-#[cfg(any(feature = "host", target_os = "macos", feature = "test-support"))]
+#[cfg(any(
+    feature = "host",
+    feature = "test-support",
+    all(test, target_os = "macos")
+))]
 #[derive(Serialize)]
 struct LockMetadata<'a> {
     pid: u32,
@@ -880,7 +889,11 @@ struct LockMetadata<'a> {
     turn: DaemonTurn,
 }
 
-#[cfg(any(feature = "host", target_os = "macos", feature = "test-support"))]
+#[cfg(any(
+    feature = "host",
+    feature = "test-support",
+    all(test, target_os = "macos")
+))]
 pub(crate) fn lock_owner_bytes(
     pid: u32,
     proof: &HostSessionProof,

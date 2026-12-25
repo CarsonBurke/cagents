@@ -135,9 +135,9 @@ fn locally_read_session_stays_read_after_stale_snapshot_without_acknowledging_au
         notices: vec![local.clone(), automation.clone()],
         diagnostic: None,
     };
-    drop(app.update(Message::NotificationUi(Action::HostBound(proof(
-        "attention-local-ack",
-    )))));
+    drop(app.update(Message::NotificationUi(Action::HostBound(
+        proof("attention-local-ack").into(),
+    ))));
     drop(app.update(Message::NotificationUi(Action::Snapshot(stale.clone()))));
     let AttentionUpdates { unread, .. } =
         app.notification_attention_updates(&app.notification_ui.snapshot);

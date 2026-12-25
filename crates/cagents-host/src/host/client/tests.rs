@@ -5018,7 +5018,15 @@ fn a_later_turn_of_the_same_daemon_does_not_deny_a_message() {
     let mut client = ControlClient::from_stream(stream).unwrap();
     let current = client.run().clone();
     assert_eq!(current.turn, Some(DaemonTurn::FIRST.next()));
-    for (service, became) in [(earlier, Became::Unknown), (current, Became::NotSent)] {
+    let unnumbered = DaemonRun {
+        turn: None,
+        ..current.clone()
+    };
+    for (service, became) in [
+        (earlier, Became::Unknown),
+        (unnumbered, Became::Unknown),
+        (current, Became::NotSent),
+    ] {
         let question = Question {
             key: DeliveryKey::new_v4(),
             service,
