@@ -321,14 +321,21 @@ cagents joins two projects only when both of these are so:
 The same folder or name isn't enough, nor is a fork. Projects stay apart when a
 computer has a second clone of the repository among its projects, open or closed,
 when a clone is shallow, and when the address or the history can't be read for
-certain, such as over an SSH jump host. A project there that shares a first commit
-counts as a second clone if it has no `origin`, an address on no listed forge, or
-another name from the same owner, which can be the one from before a rename. A
-submodule is never joined. Each computer reads its own repositories, asks no server,
-and tells this window only which repository each project is, with the first commits
-where they decide something. It leaves out passwords and addresses elsewhere. A
-computer whose cagents is older doesn't tell, so nothing is joined with its projects
-unless you do it.
+certain, such as over an SSH jump host. A submodule is never joined.
+
+A project there that has no `origin`, or an address on no listed forge, counts as
+a second clone if it shares a first commit, and also if that can't be told. If such
+a project is a shallow clone, or its history can't be read, nothing on that
+computer is joined by itself, even once you close the project. Fetch its whole
+history (`git fetch --unshallow`), or join projects yourself. A project that shares
+a first commit also counts as a second clone if its address is another name from
+the same owner, which can be the one from before a rename.
+
+Each computer reads its own repositories, asks no server, and tells this window
+only which repository each project is, with the first commits where they decide
+something. It leaves out passwords and addresses elsewhere. A computer whose
+cagents is older doesn't tell, so nothing is joined with its projects unless you do
+it.
 
 To join projects that cagents doesn't, right-click another computer's header,
 open **Show with a project here** and choose the project. A joined project can be
