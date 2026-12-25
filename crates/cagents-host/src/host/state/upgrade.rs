@@ -484,6 +484,13 @@ pub(super) fn prepare_upgrade_with_carry_policy(
             paired_codex,
         )
     };
+    // The agent in each carried terminal, for the conversations this update
+    // restarts. A terminal refuses the question once its input is cut.
+    let restarts = !terminals.is_empty()
+        || chats
+            .iter()
+            .any(|chat| !chat.source.native_continuity.retains_provider());
+    let mut agents = Vec::with_capacity(carried.len());
     // Exclusive control fences raw client input; it does not stop the PTY
     // parser generating reply frames from later child output. Stop each
     // carried reader losslessly before ACK, then retain the exact reversible
@@ -500,6 +507,7 @@ pub(super) fn prepare_upgrade_with_carry_policy(
             }
             state.terminals[&terminal.source.id].handle.clone()
         };
+        agents.push(restarts.then(|| handle.observe_agent_process()).flatten());
         // Input still reaching a terminal's program, or a reply to a query it
         // just made, settles in moments or once it reads. The terminal resumed
         // and every earlier cut rolls back as `prepared_input` drops, so busy
@@ -592,7 +600,7 @@ pub(super) fn prepare_upgrade_with_carry_policy(
     }
     let mut checkpoint = Checkpoint::new(proof, saved, carried, chats);
     checkpoint.preserve_carried = require_continuity;
-    refuse_agents_launched_into_restarted_conversations(&checkpoint, &prepared_input)?;
+    refuse_agents_launched_into_restarted_conversations(&checkpoint, &agents)?;
     let counts = (
         (checkpoint.terminals.len() + checkpoint.carried.len()) as u64,
         checkpoint.chats.len() as u64,
@@ -658,7 +666,7 @@ pub(super) fn prepare_upgrade_with_carry_policy(
 /// An agent typed into a shell pane keeps naming the conversation it was
 /// launched into after leaving it, and only its process shows that: the pane's
 /// launch is the shell. The restore can't tell it from a second writer, and
-/// would stop once this daemon is gone. `carried` holds the handles of
+/// would stop once this daemon is gone. `agents` holds the one seen in each of
 /// `checkpoint.carried`, in its order.
 ///
 /// A standalone Codex conversation counts on macOS too. Its restore skips
@@ -667,14 +675,14 @@ pub(super) fn prepare_upgrade_with_carry_policy(
 /// writer.
 fn refuse_agents_launched_into_restarted_conversations(
     checkpoint: &crate::upgrade::handoff::Checkpoint,
-    carried: &[PreparedTerminalInput],
+    agents: &[Option<crate::model::agent_recovery::AgentProcess>],
 ) -> Result<(), ProtocolError> {
     let restarted = checkpoint.restarted_conversations();
     if restarted.is_empty() {
         return Ok(());
     }
-    for (terminal, input) in checkpoint.carried.iter().zip(carried) {
-        let Some(agent) = input.handle.observe_agent_process() else {
+    for (terminal, agent) in checkpoint.carried.iter().zip(agents) {
+        let Some(agent) = agent else {
             continue;
         };
         if restarted.iter().any(|&(pane, provider, conversation)| {
