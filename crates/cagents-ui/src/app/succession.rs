@@ -421,6 +421,8 @@ fn tell(speaker: &Speaker, word: Word) {
 fn closes(message: &Message, main: Option<window::Id>) -> bool {
     match message {
         Message::TerminationRequested => true,
+        #[cfg(target_os = "macos")]
+        Message::MacOsQuitRequested => true,
         Message::WindowCloseRequested(window) => main == Some(*window),
         _ => false,
     }

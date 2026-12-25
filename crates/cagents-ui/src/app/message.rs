@@ -369,6 +369,9 @@ pub enum Message {
     /// The traffic lights' extent in points, or `None` if AppKit drew none.
     #[cfg(target_os = "macos")]
     WindowControlsMeasured(Option<sidebar::WindowControls>),
+    /// AppKit asked the application to terminate and routed the request here.
+    #[cfg(target_os = "macos")]
+    MacOsQuitRequested,
     StartupReported(Result<(), String>),
     VerifyStartupPanes,
     StartupStateInspected(startup_gate::Inspection),
@@ -985,6 +988,8 @@ pub enum Message {
     LanguageServersReaped,
     /// The exit stopped waiting for outstanding daemon replies.
     ExitDaemonRequestsTimedOut,
+    /// Exit cleanup and the post-close flush grace period have finished.
+    FinishApplicationExit,
     RetrySessionSave,
     RetrySharedViewSeeds,
     SessionRecovery(session_recovery::Action),

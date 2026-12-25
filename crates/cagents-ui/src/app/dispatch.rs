@@ -1391,6 +1391,8 @@ impl Cagents {
                 }
                 Task::none()
             }
+            #[cfg(target_os = "macos")]
+            Message::MacOsQuitRequested => self.handle_macos_quit_request(),
             Message::VerifyStartupPanes => self.verify_startup_gate(),
             Message::StartupStateInspected(state) => self.startup_state_inspected(state),
             Message::LateStartupStateInspected(state) => self.late_restore_inspected(*state),
@@ -3425,6 +3427,7 @@ impl Cagents {
                     exit.closing = None;
                 }
             }),
+            Message::FinishApplicationExit => self.finish_application_exit(),
             Message::SessionSaveHealthChanged(event) => {
                 let chat_close_acks_waiting_for_save = !self.chat_close_acknowledgement_save_ready();
                 if let Some(health) = &mut self.save_health {
