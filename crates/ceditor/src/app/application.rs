@@ -2171,8 +2171,7 @@ impl Application for Editor {
                 message @ (Message::QuickOpen
                 | Message::GoToLine
                 | Message::QuickOpenQueryChanged(_)
-                | Message::QuickOpenNext
-                | Message::QuickOpenPrevious
+                | Message::QuickOpenStep(_)
                 | Message::QuickOpenActivate
                 | Message::QuickOpenPick(_)
                 | Message::QuickOpenListed { .. }

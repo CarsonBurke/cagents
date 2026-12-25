@@ -5,6 +5,7 @@ use crate::account::{
 };
 use crate::agent::Provider;
 use crate::chat;
+use crate::interaction::{Ends, ListStep};
 use crate::model::{ConfirmedQueueSource, ExitedQueueKey};
 use crate::persistence::SavedConversation;
 use cagents_conversation_history::{
@@ -21,8 +22,6 @@ mod view;
 /// appear at once, and between later listings.
 const FIRST_BATCH: usize = 64;
 const BATCH: usize = 512;
-/// Rows Page Up and Page Down move the selection by.
-const PAGE_STEP: usize = 8;
 /// A conversation written to this recently may still be running elsewhere.
 /// Not said of a conversation an agent lists: whether something holds it is
 /// known instead.
@@ -1129,23 +1128,15 @@ impl Cagents {
         if *key == Named::Tab && !modifiers.control() && !modifiers.alt() && !modifiers.logo() {
             return Some(self.step_resume_reach(modifiers.shift()));
         }
-        if !modifiers.is_empty() {
-            return None;
-        }
         let state = &mut self.resume_ui;
-        let selected = state.selected_index();
-        let target = match key {
-            Named::ArrowDown => selected + 1,
-            Named::ArrowUp => selected.saturating_sub(1),
-            Named::PageDown => selected + PAGE_STEP,
-            Named::PageUp => selected.saturating_sub(PAGE_STEP),
-            _ => return None,
-        };
-        state.selected = state
-            .visible
-            .len()
-            .checked_sub(1)
-            .map(|last| target.min(last));
+        let step = ListStep::pressed_in_field(event, state.query.is_empty())?;
+        state.selected = view::ROWS.step(
+            step,
+            Some(state.selected_index()),
+            state.visible.len(),
+            state.results.view_or(view::FIRST_VIEW),
+            Ends::Stop,
+        );
         Some(self.reveal_resume_selection())
     }
 

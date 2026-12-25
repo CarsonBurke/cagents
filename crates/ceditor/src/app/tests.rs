@@ -1,6 +1,7 @@
 use super::*;
 use cagents::repository::ChangeArea;
 use cagents_ui_kit::{
+    interaction::ListStep,
     lsp::{LspDiagnostic, LspRequestId, LspStatus},
     repository_widget::{AsyncIdentity, EditorAction},
     sidebar::{ChangeGesture, ChangeGroupCommand},
@@ -2210,16 +2211,45 @@ fn quick_open_keyboard_selection_stays_visible_and_queries_reset_scroll() {
     let mut tree = Tree::new(app.dialog().unwrap().as_widget());
     let id = widget::Id::new("ceditor.quick-open.results");
     // Up wraps from the first to the last result, far beyond the viewport.
-    let previous = app.update(Message::QuickOpenPrevious);
+    let previous = app.update(Message::QuickOpenStep(ListStep::Previous));
     assert!(dialog_scroll_step(&app, &mut tree, id.clone(), previous) > 1000.0);
-    let next = app.update(Message::QuickOpenNext);
+    let next = app.update(Message::QuickOpenStep(ListStep::Next));
     assert_eq!(dialog_scroll_step(&app, &mut tree, id.clone(), next), 0.0);
-    let previous = app.update(Message::QuickOpenPrevious);
+    let previous = app.update(Message::QuickOpenStep(ListStep::Previous));
     assert!(dialog_scroll_step(&app, &mut tree, id.clone(), previous) > 1000.0);
     // Every row still matches, so shorter content can't clamp the scroll
     // and disguise a missing reveal operation.
     let query = app.update(Message::QuickOpenQueryChanged("file".into()));
     assert_eq!(dialog_scroll_step(&app, &mut tree, id, query), 0.0);
+}
+
+#[test]
+fn quick_open_pages_without_wrapping_and_leaves_typed_text_its_home_and_end() {
+    use keyboard::{Modifiers, key::Named};
+    let mut app = editor();
+    let directory = tempfile::tempdir().unwrap();
+    add(&mut app, directory.path().to_str().unwrap(), None);
+    drop(app.update(Message::QuickOpen));
+    app.quick_open.as_mut().unwrap().list(
+        (0..40)
+            .map(|index| PathBuf::from(format!("file-{index}.rs")))
+            .collect(),
+    );
+    let press = |app: &mut Editor, key, modifiers| {
+        drop(app.update(Message::Key(named_key(key, modifiers), true)));
+        app.quick_open.as_ref().unwrap().selection()
+    };
+    let none = Modifiers::empty();
+    // Twelve rows show, and one stays in view.
+    assert_eq!(press(&mut app, Named::PageDown, none), 11);
+    assert_eq!(press(&mut app, Named::PageDown, none), 22);
+    assert_eq!(press(&mut app, Named::PageUp, none), 11);
+    assert_eq!(press(&mut app, Named::End, none), 39);
+    assert_eq!(press(&mut app, Named::PageDown, none), 39);
+    drop(app.update(Message::QuickOpenQueryChanged("file".into())));
+    assert_eq!(press(&mut app, Named::End, none), 0, "the caret's");
+    assert_eq!(press(&mut app, Named::End, Modifiers::COMMAND), 39);
+    assert_eq!(press(&mut app, Named::Home, Modifiers::COMMAND), 0);
 }
 
 /// Ctrl+F finds a setting on a layout of another script as well.
@@ -2312,6 +2342,17 @@ fn quick_open_is_driveable_from_the_keyboard() {
         false,
     )));
     assert_eq!(selection(&app), 1);
+    // Home and End are the list's while nothing is typed.
+    for (key, reached) in [
+        (keyboard::key::Named::Home, 0),
+        (keyboard::key::Named::End, 1),
+    ] {
+        drop(app.update(Message::Key(
+            named_key(key, keyboard::Modifiers::empty()),
+            false,
+        )));
+        assert_eq!(selection(&app), reached);
+    }
     let selected = results[1].clone();
     drop(app.update(Message::Key(
         named_key(keyboard::key::Named::Enter, keyboard::Modifiers::empty()),
@@ -2414,7 +2455,7 @@ fn a_finished_walk_keeps_the_chosen_file_and_ignores_an_earlier_palette() {
     let palette = app.quick_open.as_mut().unwrap();
     palette.list(paths(&["b.rs", "d.rs"]));
     let stale = palette.listed(paths(&["stale.rs"]));
-    drop(app.update(Message::QuickOpenNext));
+    drop(app.update(Message::QuickOpenStep(ListStep::Next)));
     let palette = app.quick_open.as_ref().unwrap();
     let chosen = palette.path(palette.selection()).unwrap().to_path_buf();
     // The full listing puts other files around the one the reader moved

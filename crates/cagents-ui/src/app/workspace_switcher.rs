@@ -11,9 +11,12 @@
 //! on it, in room the preview keeps whatever it shows.
 
 use super::*;
-use crate::sidebar::{
-    AttentionSummary,
-    navigation::{Activation, Current},
+use crate::{
+    interaction::{Ends, ListStep},
+    sidebar::{
+        AttentionSummary,
+        navigation::{Activation, Current},
+    },
 };
 use cosmic::Theme;
 
@@ -383,13 +386,6 @@ impl Cagents {
                 },
                 self.workspace_cycle_modifiers,
             ),
-            keyboard::Key::Named(Named::Home) => self.select_workspace_preview(0),
-            keyboard::Key::Named(Named::End) => self.select_workspace_preview(
-                self.chrome_ui
-                    .workspace_switcher_rows
-                    .len()
-                    .saturating_sub(1),
-            ),
             keyboard::Key::Named(Named::ArrowDown | Named::ArrowRight) => self.cycle_workspace(
                 crate::workspace::FocusDirection::Right,
                 self.workspace_cycle_modifiers,
@@ -398,16 +394,33 @@ impl Cagents {
                 crate::workspace::FocusDirection::Left,
                 self.workspace_cycle_modifiers,
             ),
-            _ => match workspace_widget::global_shortcut(
-                event,
-                &self.settings.keyboard_shortcuts,
-                self.focused_pane(),
-            ) {
-                Some(workspace_widget::GlobalShortcut::CycleWorkspace(direction)) => {
-                    self.cycle_workspace(direction, *modifiers)
+            _ => {
+                // Ctrl+Alt+Page Down cycles workspaces, and goes on doing so
+                // while its modifiers hold the switcher open.
+                if let Some(workspace_widget::GlobalShortcut::CycleWorkspace(direction)) =
+                    workspace_widget::global_shortcut(
+                        event,
+                        &self.settings.keyboard_shortcuts,
+                        self.focused_pane(),
+                    )
+                {
+                    return self.cycle_workspace(direction, *modifiers);
                 }
-                _ => Task::none(),
-            },
+                let keyboard::Key::Named(key) = key else {
+                    return Task::none();
+                };
+                ListStep::named(*key)
+                    .and_then(|step| {
+                        ROWS.step(
+                            step,
+                            self.workspace_history.cycle_index(),
+                            self.chrome_ui.workspace_switcher_rows.len(),
+                            self.workspace_switcher_geometry().list_height + 2.0 * LIST_PADDING,
+                            Ends::Wrap,
+                        )
+                    })
+                    .map_or_else(Task::none, |index| self.select_workspace_preview(index))
+            }
         }
     }
 
@@ -1435,6 +1448,35 @@ mod tests {
 
         assert_eq!(app.durable.active_channel, Some(ids[2]));
         assert!(app.chrome_ui.workspace_preview.is_none());
+    }
+
+    /// A page goes by the rows in view and stops at an end; the shortcut that
+    /// holds the switcher open, itself a page key, still steps by one.
+    #[test]
+    fn page_keys_step_a_page_unless_they_are_the_held_shortcut() {
+        let mut app = super::super::tests::workspace_switcher_test_app(40);
+        drop(app.cycle_workspace(
+            crate::workspace::FocusDirection::Right,
+            keyboard::Modifiers::ALT,
+        ));
+        let press = |app: &mut Cagents, key, modifiers| {
+            let event = super::super::tests::KeyPress::named(key)
+                .modifiers(modifiers)
+                .event();
+            drop(app.workspace_switcher_key(&event));
+            app.workspace_history.cycle_index().unwrap()
+        };
+        use keyboard::key::Named;
+        let alt = keyboard::Modifiers::ALT;
+        assert_eq!(press(&mut app, Named::Home, alt), 0);
+        let page = ROWS.page(app.workspace_switcher_geometry().list_height + 2.0 * LIST_PADDING);
+        assert!((2..20).contains(&page), "{page} rows a page");
+        assert_eq!(press(&mut app, Named::PageDown, alt), page);
+        assert!(app.workspace_switcher_shows_row(page));
+        assert_eq!(press(&mut app, Named::PageUp, alt), 0);
+        assert_eq!(press(&mut app, Named::PageUp, alt), 0, "it doesn't wrap");
+        let shortcut = keyboard::Modifiers::COMMAND | alt;
+        assert_eq!(press(&mut app, Named::PageDown, shortcut), 1);
     }
 
     #[test]

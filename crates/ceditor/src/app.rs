@@ -677,8 +677,7 @@ pub enum Message {
     QuickOpen,
     GoToLine,
     QuickOpenQueryChanged(String),
-    QuickOpenNext,
-    QuickOpenPrevious,
+    QuickOpenStep(cagents_ui_kit::interaction::ListStep),
     QuickOpenActivate,
     /// A row of the palette was chosen: the file it names, or the line
     /// typed when it names none.

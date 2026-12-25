@@ -1,5 +1,6 @@
 //! Reveal keyboard selection in a uniformly sized native result list, and
 //! build only the rows of such a list that are in and near view.
+use super::{Ends, ListStep};
 use crate::design;
 use cosmic::{
     Element,
@@ -56,6 +57,41 @@ impl UniformRows {
     /// Where row `index` starts in the scrolled content.
     pub fn top(self, index: usize) -> f32 {
         self.padding + index as f32 * self.pitch()
+    }
+
+    /// How many rows Page Up and Page Down go by in a view `view` tall: those
+    /// that fit, less the one kept in view from the page before.
+    pub fn page(self, view: f32) -> usize {
+        let fit = ((view + self.gap) / self.pitch()) as usize;
+        fit.saturating_sub(1).max(1)
+    }
+
+    /// The row `step` reaches from `current` among `count`, in a view `view`
+    /// tall, where the keyboard stops on every row: see [`ListStep::target`].
+    pub fn step(
+        self,
+        step: ListStep,
+        current: Option<usize>,
+        count: usize,
+        view: f32,
+        ends: Ends,
+    ) -> Option<usize> {
+        self.step_over(step, current, count, view, ends, |_| true)
+    }
+
+    /// As [`Self::step`], in a list where the keyboard stops only on the rows
+    /// `stops` names, such as one with headings among them.
+    pub fn step_over(
+        self,
+        step: ListStep,
+        current: Option<usize>,
+        count: usize,
+        view: f32,
+        ends: Ends,
+        stops: impl Fn(usize) -> bool,
+    ) -> Option<usize> {
+        let page = self.page(view);
+        step.target(current, count, ends, stops, |from, to| to - from <= page)
     }
 
     /// The rows worth building for a list of `count` scrolled to `scroll` in
@@ -288,6 +324,15 @@ impl ListScroll {
     /// How tall the view was last reported, or zero before it was.
     pub fn view(&self) -> f32 {
         self.built.1
+    }
+
+    /// How tall the view is, taken to be `first` before it was reported.
+    pub fn view_or(&self, first: f32) -> f32 {
+        if self.view() > 0.0 {
+            self.view()
+        } else {
+            first
+        }
     }
 
     /// Where the list is scrolled, as last drawn.
@@ -713,6 +758,19 @@ mod tests {
         assert_eq!(spaced, ROWS.span(200));
         assert_eq!(ROWS.span(0), 0.0);
         assert_eq!(ROWS.content(1), 52.0 + 16.0);
+    }
+
+    #[test]
+    fn a_page_is_a_view_of_rows_less_one() {
+        // Four rows of 52 and the three gaps between them are 220 tall.
+        assert_eq!(ROWS.page(220.0), 3);
+        assert_eq!(ROWS.page(219.0), 2);
+        assert_eq!(ROWS.page(10.0), 1);
+        let step = |step, from| ROWS.step(step, Some(from), 20, 220.0, Ends::Wrap);
+        assert_eq!(step(ListStep::PageDown, 5), Some(8));
+        assert_eq!(step(ListStep::PageUp, 5), Some(2));
+        assert_eq!(step(ListStep::PageDown, 19), Some(19));
+        assert_eq!(step(ListStep::Next, 19), Some(0));
     }
 
     #[test]

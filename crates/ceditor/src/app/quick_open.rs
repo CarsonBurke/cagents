@@ -11,6 +11,7 @@
 //! the same in the folded and original text, so highlights need no mapping
 //! back; other letters match as typed.
 use super::*;
+use cagents_ui_kit::interaction::{Ends, UniformRows};
 use std::{cmp::Ordering, ops::Range};
 
 /// The most rows the palette shows at once.
@@ -502,9 +503,13 @@ fn thousands(count: usize) -> String {
     out
 }
 
-/// The height of one result row, which keyboard selection scrolls by.
-pub(super) const ROW_HEIGHT: f32 = 40.0;
-pub(super) const ROW_SPACING: f32 = 2.0;
+/// The result rows, which the keyboard steps and scrolls by.
+const ROWS: UniformRows = UniformRows {
+    height: 40.0,
+    gap: 2.0,
+    padding: 0.0,
+    rail_in_padding: false,
+};
 /// How many rows the list shows before it scrolls.
 const VISIBLE_ROWS: usize = 12;
 const QUERY_ID: &str = "ceditor.quick-open.query";
@@ -640,8 +645,8 @@ impl Palette {
         cagents_ui_kit::interaction::reveal_list_selection(
             widget::Id::new(RESULTS_ID),
             self.selection(),
-            ROW_HEIGHT,
-            ROW_SPACING,
+            ROWS.height,
+            ROWS.gap,
         )
     }
 }
@@ -801,18 +806,18 @@ impl Editor {
                 palette.set_query(query);
                 palette.reveal()
             }
-            Message::QuickOpenNext | Message::QuickOpenPrevious => {
+            Message::QuickOpenStep(step) => {
                 let Some(palette) = &mut self.quick_open else {
                     return Task::none();
                 };
-                let total = palette.entries();
-                if total > 0 {
-                    let selected = palette.selection();
-                    palette.index = if matches!(message, Message::QuickOpenNext) {
-                        (selected + 1) % total
-                    } else {
-                        selected.checked_sub(1).unwrap_or(total - 1)
-                    };
+                if let Some(index) = ROWS.step(
+                    step,
+                    Some(palette.selection()),
+                    palette.entries(),
+                    ROWS.span(VISIBLE_ROWS),
+                    Ends::Wrap,
+                ) {
+                    palette.index = index;
                 }
                 palette.reveal()
             }
@@ -953,7 +958,7 @@ impl Editor {
                     .height(Length::Fill)
                     .align_y(iced::Alignment::Center),
             )
-            .height(ROW_HEIGHT)
+            .height(ROWS.height)
             .width(Length::Fill)
             // The command palette's tint rather than an accent fill, which
             // would hide the accent of the letters the query matched.
@@ -1107,12 +1112,11 @@ impl Editor {
         if !rows.is_empty() {
             // A list sized to its rows, up to a screenful, so the caption
             // beneath it stays inside the dialog.
-            let shown = rows.len().min(VISIBLE_ROWS) as f32;
-            let list_height = shown * ROW_HEIGHT + (shown - 1.0) * ROW_SPACING;
+            let list_height = ROWS.span(rows.len().min(VISIBLE_ROWS));
             content.push(
                 widget::scrollable(
                     widget::column::with_children(rows)
-                        .spacing(ROW_SPACING)
+                        .spacing(ROWS.gap)
                         // Every result button fills the row, so the thumb
                         // would sit on top of its background.
                         .padding(design::with_vertical_rail(iced::Padding::ZERO)),
