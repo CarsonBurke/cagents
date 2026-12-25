@@ -150,7 +150,7 @@ pub enum Own {
     /// Get that version ready.
     Prepare(String),
     /// Go on as this one, which may be later than the one that is wanted.
-    Update(Tree),
+    Update(Box<Tree>),
 }
 
 /// What the service `running` has to do now. This is also how a computer that
@@ -166,5 +166,7 @@ pub fn own(install: &Install, running: &Tree) -> Result<Own> {
     let next = install.next()?;
     let next = next
         .filter(|next| next.name() != running.name() && reaches(next.version(), &wanted.version));
-    Ok(next.map_or(Own::Prepare(wanted.version), Own::Update))
+    Ok(next.map_or(Own::Prepare(wanted.version), |next| {
+        Own::Update(Box::new(next))
+    }))
 }
