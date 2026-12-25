@@ -2068,6 +2068,77 @@ fn a_window_that_isnt_ready_is_asked_again_and_one_that_closes_is_left_out() {
     assert_eq!(asked[1], ["update-prepare"]);
 }
 
+/// Asked again close to the deadline, a window may have no time left to
+/// answer. What it said before is still why the update can't go on; an answer
+/// that went wrong in another way isn't.
+#[test]
+fn a_window_that_runs_out_of_time_after_refusing_still_says_why() {
+    for hangs_up in [false, true] {
+        let runtime = tempdir().unwrap();
+        let path = runtime.path();
+        let lease = owned_lock(&path.join(slot_lock_name(PRIMARY_WINDOW)), libc::LOCK_EX).unwrap();
+        let listener =
+            crate::descriptor::bind(path.join(slot_socket_name(PRIMARY_WINDOW))).unwrap();
+        let window = std::thread::spawn(move || {
+            let _lease = lease;
+            let (refused, _) = crate::descriptor::accept(&listener).unwrap();
+            read_capped_line(&refused).unwrap();
+            writeln!(&refused, "error: Close the dialog.").unwrap();
+            let (unanswered, _) = crate::descriptor::accept(&listener).unwrap();
+            read_capped_line(&unanswered).unwrap();
+            let unanswered = (!hangs_up).then_some(unanswered);
+            let (cancelled, _) = crate::descriptor::accept(&listener).unwrap();
+            assert_eq!(read_capped_line(&cancelled).unwrap(), "update-cancel");
+            writeln!(&cancelled, "ok").unwrap();
+            drop(unanswered);
+        });
+        let mut guard = guard_in(path);
+        let error = guard
+            .prepare_windows_waiting(Duration::from_secs(1), |_| Ok::<_, io::Error>(()))
+            .unwrap_err();
+        let refusal = error
+            .get_ref()
+            .and_then(|error| error.downcast_ref::<WindowRefusal>())
+            .map(|refusal| refusal.reason.as_str());
+        assert_eq!(
+            refusal,
+            (!hangs_up).then_some("Close the dialog."),
+            "{error}"
+        );
+        drop(guard);
+        window.join().unwrap();
+    }
+}
+
+/// The windows before it can use up nearly all of the wait.
+#[test]
+fn a_window_first_asked_near_the_deadline_has_time_to_answer() {
+    let runtime = tempdir().unwrap();
+    let path = runtime.path();
+    let windows = [(PRIMARY_WINDOW, 150), ("window-2", 250)].map(|(slot, saves_for)| {
+        let lease = owned_lock(&path.join(slot_lock_name(slot)), libc::LOCK_EX).unwrap();
+        let listener = crate::descriptor::bind(path.join(slot_socket_name(slot))).unwrap();
+        std::thread::spawn(move || {
+            let _lease = lease;
+            for (action, takes) in [("update-prepare", saves_for), ("update-cancel", 0)] {
+                let (stream, _) = crate::descriptor::accept(&listener).unwrap();
+                assert_eq!(read_capped_line(&stream).unwrap(), action);
+                std::thread::sleep(Duration::from_millis(takes));
+                writeln!(&stream, "ok").unwrap();
+            }
+        })
+    });
+    let mut guard = guard_in(path);
+    let slots = guard
+        .prepare_windows_waiting(Duration::from_millis(200), |_| Ok::<_, io::Error>(()))
+        .unwrap();
+    assert_eq!(slots, [PRIMARY_WINDOW, "window-2"]);
+    drop(guard);
+    for window in windows {
+        window.join().unwrap();
+    }
+}
+
 #[test]
 fn source_inspection_veto_cancels_all_prepared_windows_before_commit() {
     let runtime = tempdir().unwrap();
