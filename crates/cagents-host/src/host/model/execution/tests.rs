@@ -5,7 +5,7 @@ use crate::{
     account::Account,
     agent::Provider,
     agent_execution::{
-        AcceptanceError, Destination, MAX_CHILDREN, Spec, Surface, Target,
+        AcceptanceError, Destination, Spec, Surface, Target,
         concurrency::{self, Holder, LimitReached},
     },
     model::ProjectKind,
@@ -6038,45 +6038,21 @@ fn user_retains_100_completed_conversations_with_names_ownership_and_retries() {
     assert_eq!(registry.agents(Some(&origin)).unwrap().len(), 100);
 }
 
+/// Slots bound what runs at once. Agents whose work is done stay open for
+/// their owner to go back to, however many there are.
 #[test]
-fn child_keeps_64_open_conversation_limit_after_completion() {
+fn finished_agents_left_open_never_stop_their_starter_from_starting_another() {
     let (mut registry, _directory, mut request) = fixture();
     let origin = capacity_child_origin(&mut registry);
-    let mut last = None;
-    for index in 0..MAX_CHILDREN {
+    for index in 0..70 {
         request.idempotency_key = format!("delegated-{index}");
         let accepted = registry.submit_agent(&origin, &request, 10).unwrap();
+        assert!(accepted.created);
         finish_capacity_run(&mut registry, &accepted);
-        last = Some(accepted.agent.id);
     }
-    let retry = registry.submit_agent(&origin, &request, 40).unwrap();
-    assert!(!retry.created);
-    assert_eq!(Some(retry.agent.id), last);
-    let before = registry.model().unwrap();
-    request.idempotency_key = "delegated-over-limit".into();
-    assert!(
-        registry
-            .submit_agent(&origin, &request, 41)
-            .unwrap_err()
-            .to_string()
-            .contains("child limit")
-    );
-    assert_eq!(registry.agents(Some(&origin)).unwrap().len(), MAX_CHILDREN);
-    assert_eq!(registry.model().unwrap(), before);
-    assert!(
-        registry
-            .agents(Some(&origin))
-            .unwrap()
-            .iter()
-            .all(|agent| !agent.closed)
-    );
-    // A full delegated scope does not consume the user's open quota.
-    assert!(
-        registry
-            .submit_agent(&Origin::User, &request, 42)
-            .unwrap()
-            .created
-    );
+    let agents = registry.agents(Some(&origin)).unwrap();
+    assert_eq!(agents.len(), 70);
+    assert!(agents.iter().all(|agent| !agent.closed));
 }
 
 #[test]
@@ -7382,61 +7358,43 @@ fn a_configured_limit_replaces_the_default_in_every_connection() {
 }
 
 #[test]
-fn competing_transactions_preserve_child_and_user_run_boundaries() {
-    for child_limit in [true, false] {
-        let (mut registry, _directory, mut request) = fixture();
-        let origin = if child_limit {
-            capacity_child_origin(&mut registry)
-        } else {
-            Origin::User
-        };
-        let count = if child_limit {
-            MAX_CHILDREN - 1
-        } else {
-            concurrency::DEFAULT_TOTAL - 1
-        };
-        for index in 0..count {
-            request.idempotency_key = format!("before-race-{index}");
-            let accepted = registry.submit_agent(&origin, &request, 10).unwrap();
-            if child_limit {
-                finish_capacity_run(&mut registry, &accepted);
-            }
-        }
-        let before = registry.model().unwrap();
-        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
-        let mut workers = Vec::new();
-        for index in 0..2 {
-            let mut connection = registry.execution_connection().unwrap();
-            let mut request = request.clone();
-            request.idempotency_key = format!("race-{index}");
-            let origin = origin.clone();
-            let barrier = barrier.clone();
-            workers.push(std::thread::spawn(move || {
-                barrier.wait();
-                connection.submit_agent(&origin, &request, 40)
-            }));
-        }
-        let results = workers
-            .into_iter()
-            .map(|worker| worker.join())
-            .collect::<Vec<_>>();
-        let results = results.into_iter().map(Result::unwrap).collect::<Vec<_>>();
-        assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 1);
-        let rejected = results
-            .iter()
-            .find_map(|result| result.as_ref().err())
-            .unwrap();
-        assert!(rejected.to_string().contains(if child_limit {
-            "child limit"
-        } else {
-            "concurrency limit"
-        }));
-        assert_eq!(registry.agents(Some(&origin)).unwrap().len(), count + 1);
-        assert_eq!(
-            registry.model().unwrap().channels.len(),
-            before.channels.len() + 1
-        );
+fn competing_transactions_take_the_last_slot_once() {
+    let (mut registry, _directory, mut request) = fixture();
+    let origin = Origin::User;
+    let count = concurrency::DEFAULT_TOTAL - 1;
+    for index in 0..count {
+        request.idempotency_key = format!("before-race-{index}");
+        registry.submit_agent(&origin, &request, 10).unwrap();
     }
+    let before = registry.model().unwrap();
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+    let mut workers = Vec::new();
+    for index in 0..2 {
+        let mut connection = registry.execution_connection().unwrap();
+        let mut request = request.clone();
+        request.idempotency_key = format!("race-{index}");
+        let origin = origin.clone();
+        let barrier = barrier.clone();
+        workers.push(std::thread::spawn(move || {
+            barrier.wait();
+            connection.submit_agent(&origin, &request, 40)
+        }));
+    }
+    let results = workers
+        .into_iter()
+        .map(|worker| worker.join().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 1);
+    let rejected = results
+        .iter()
+        .find_map(|result| result.as_ref().err())
+        .unwrap();
+    assert!(rejected.to_string().contains("concurrency limit"));
+    assert_eq!(registry.agents(Some(&origin)).unwrap().len(), count + 1);
+    assert_eq!(
+        registry.model().unwrap().channels.len(),
+        before.channels.len() + 1
+    );
 }
 
 #[test]

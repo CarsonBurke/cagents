@@ -4516,8 +4516,8 @@ first. `scale-seed.json` records the counts and seeding time.
 Use `--queue-behind N` to rehearse work waiting behind a running turn. Once
 the seed is verified, it sends `chat-alpha`, whose first turn is still running,
 N prompts with `agent send` and, after the first of them, one message with
-`send`. Each holds a unique token. The daemon holds at most eight prompts and
-messages behind a run, so N is at most 7, or 6 with `--send-while-draining`. `--send-while-draining` also sends
+`send`. Each holds a unique token. The daemon holds at most 64 prompts and
+messages behind a run, so N is at most 63, or 62 with `--send-while-draining`. `--send-while-draining` also sends
 one prompt the first time the confirmed update waits for turns to finish,
 which the update must hold for NEW. The update waits only for conversations it
 replaces, not for the carried Claude chat, so give it one to wait for, such as

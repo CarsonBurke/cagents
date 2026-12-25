@@ -1444,8 +1444,8 @@ class QueuedWork(unittest.TestCase):
         import rehearse_update_run as scenario
         base = ['script', '/var/tmp/unused', str(SCRIPT), 'run', '--old-dir', 'old', '--old-version', 'old', '--old-installer', 'old/install.sh',
                 '--new-dir', 'new', '--new-version', 'new', '--new-installer', 'new/install.sh', '--turn-seconds', '30']
-        for flags, message in ((['--queue-behind', '8'], 'at most 7'),
-                               (['--queue-behind', '7', '--send-while-draining'], 'at most 6'),
+        for flags, message in ((['--queue-behind', '64'], 'at most 63'),
+                               (['--queue-behind', '63', '--send-while-draining'], 'at most 62'),
                                (['--queue-behind', '3', '--fail-new-daemon'], 'cannot be combined'),
                                (['--queue-behind', '3', '--expect-refusal', 'interrupt'], 'cannot be combined')):
             with self.subTest(flags=flags), patch.object(sys, 'argv', base + flags), \
