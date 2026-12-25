@@ -935,7 +935,7 @@ struct Submission {
     hold: Option<Hold>,
     /// Claude Code answered that this message isn't in its queue, without
     /// having said that it started. It may have run, so it never goes again
-    /// and is never handed back as unsent.
+    /// by itself.
     missing: bool,
 }
 
@@ -960,16 +960,15 @@ struct Held {
 struct HandOver {
     /// The turn's notification key.
     key: String,
-    /// Claude Code went idle, or lost a message, without starting one: the
-    /// work was cut short and nothing carried it on.
-    stalled: bool,
+    /// How the work ends should nothing carry it on.
+    outcome: crate::notifications::Kind,
 }
 
 impl HandOver {
     fn new(key: String) -> Self {
         Self {
             key,
-            stalled: false,
+            outcome: crate::notifications::Kind::Succeeded,
         }
     }
 }
@@ -1387,6 +1386,10 @@ struct Claude {
     /// should none start, this one settles then.
     hand_over: Option<HandOver>,
     submissions: HashMap<String, Submission>,
+    /// The `missing` submissions the conversation shows as ones that may not
+    /// have gone, oldest first. An ended chat gives them back for the reader
+    /// to decide on.
+    shown_missing: Vec<String>,
     queued: Vec<chat::QueuedMessage>,
     /// What a Stop took out of `queued`, in the order it waited.
     held: Vec<Held>,
@@ -3324,8 +3327,11 @@ impl Claude {
                 if state == "idle" && self.hand_over.is_some() {
                     // It can trail the turn that made way, whichever command
                     // it names. Should nothing follow, Claude Code is asked
-                    // what it still holds.
-                    self.arm_idle_result_grace();
+                    // what it still holds. A compaction is the next turn at
+                    // work, whatever trails in meanwhile.
+                    if !self.activity.is_compacting() {
+                        self.arm_idle_result_grace();
+                    }
                     return Ok(());
                 }
                 if !self.matches_turn_command(frame) {

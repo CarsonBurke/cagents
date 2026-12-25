@@ -555,17 +555,12 @@ impl Claude {
     pub(super) fn finish_hand_over(&mut self, step: &mut Step) {
         use crate::notifications::Kind;
 
-        let Some(HandOver { key, stalled }) = self.hand_over.take() else {
+        let Some(HandOver { key, outcome }) = self.hand_over.take() else {
             return;
-        };
-        let outcome = if stalled {
-            Kind::Interrupted
-        } else {
-            Kind::Succeeded
         };
         let execution = self.execution.take();
         if let Some(run) = execution
-            && !stalled
+            && outcome != Kind::Interrupted
         {
             RunActivity::Settled.publish(run, &mut step.events);
         }
@@ -586,6 +581,8 @@ impl Claude {
                 "Claude turn ended; decisions remain"
             } else if busy {
                 "Claude is starting a message from another session"
+            } else if outcome == Kind::Cancelled {
+                chat::TURN_INTERRUPTED
             } else {
                 "Claude turn complete"
             },
@@ -689,15 +686,18 @@ impl Claude {
 
     /// Notes that Claude Code doesn't have the queued message `id`, though
     /// it has yet to say that it started one the last turn made way for. Its
-    /// start can still be on the way, so it has the grace to show.
+    /// start can still be on the way, so it has the grace to show, or, once
+    /// the next turn is at work, until that ends.
     pub(super) fn lost_in_hand_over(&mut self, id: &str) {
         if self.hand_over.is_none() || !self.queued.iter().any(|queued| queued.id == id) {
             return;
         }
         if let Some(submission) = self.submissions.get_mut(id) {
             submission.missing = true;
-            self.idle_result = None;
-            self.arm_idle_result_grace();
+            if !self.turn_start.is_started() {
+                self.idle_result = None;
+                self.arm_idle_result_grace();
+            }
         }
     }
 
@@ -707,10 +707,71 @@ impl Claude {
     /// reader, and what it doesn't have may have run and is only shown.
     /// Nothing is sent again.
     pub(super) fn expire_hand_over(&mut self) -> Option<Step> {
-        let hand_over = self.hand_over.as_mut()?;
-        hand_over.stalled = true;
+        use crate::notifications::Kind;
+
+        self.hand_over.as_ref()?;
         let mut step = Step::default();
         let held = self.holds_for_reader();
+        let ran = self.turn_start.is_started();
+        let stopped = ran && self.end_unreported_turn(&mut step);
+        if let Some(hand_over) = &mut self.hand_over
+            && hand_over.outcome == Kind::Succeeded
+        {
+            // The work was cut short, and nothing carried it to an end.
+            hand_over.outcome = if stopped {
+                Kind::Cancelled
+            } else {
+                Kind::Interrupted
+            };
+        }
+        let missing = self.show_missing_messages(&mut step);
+        if self.queued.is_empty() {
+            self.clear_between_turn_interrupts();
+            self.finish_hand_over(&mut step);
+            self.advance_attention_generation();
+        } else {
+            if ran {
+                self.status(true, "Claude is starting the queued messages", &mut step);
+            }
+            match self.hold_queue() {
+                Ok(writes) => step.writes.extend(writes),
+                Err(error) => {
+                    tracing::warn!(%error, "Cannot ask Claude for its queue back yet");
+                    self.arm_idle_result_grace();
+                }
+            }
+        }
+        if missing || ran {
+            self.settle_send_now(&mut step);
+        }
+        self.publish_hold_change(held, &mut step);
+        Some(step)
+    }
+
+    /// Ends the turn that followed one that made way, which Claude Code left
+    /// for idle without a result or a word on the messages it was for. Says
+    /// whether a Stop ended it.
+    fn end_unreported_turn(&mut self, step: &mut Step) -> bool {
+        let native_stop = std::mem::take(&mut self.stop_marked);
+        let stopped = native_stop || self.interruption == Some(StopProgress::Accepted);
+        self.settle_stop_drawn(false, step);
+        self.end_stream("", step);
+        let carriers = std::mem::take(&mut self.turn_carriers);
+        if stopped {
+            let stop = carriers.finish(format!("{}:stopped", uuid::Uuid::new_v4()), None);
+            self.settle_stopped_turn(native_stop, &stop, step);
+        }
+        TurnBoundary::Settled.publish(&mut step.events);
+        self.clear_between_turn_interrupts();
+        self.advance_attention_generation();
+        self.activity.end_turn();
+        self.ended_interrupted = stopped;
+        stopped
+    }
+
+    /// Shows each queued message Claude Code lost, once nothing can start it
+    /// any more. Says whether there was one.
+    pub(super) fn show_missing_messages(&mut self, step: &mut Step) -> bool {
         let missing: Vec<String> = self
             .queued
             .iter()
@@ -723,27 +784,12 @@ impl Claude {
             .cloned()
             .collect();
         for id in &missing {
-            self.show_missing(id, &mut step);
-        }
-        if self.queued.is_empty() {
-            self.clear_between_turn_interrupts();
-            self.finish_hand_over(&mut step);
-            self.advance_attention_generation();
-        } else {
-            match self.hold_queue() {
-                Ok(writes) => step.writes.extend(writes),
-                Err(error) => {
-                    tracing::warn!(%error, "Cannot ask Claude for its queue back yet");
-                    self.arm_idle_result_grace();
-                }
-            }
+            self.show_missing(id, step);
         }
         if !missing.is_empty() {
             step.events.push(self.queue_listing());
-            self.settle_send_now(&mut step);
         }
-        self.publish_hold_change(held, &mut step);
-        Some(step)
+        !missing.is_empty()
     }
 
     /// Moves a message Claude Code lost from the queue to the conversation,
@@ -752,13 +798,13 @@ impl Claude {
         self.queued.retain(|queued| queued.id != id);
         if let Some(submission) = self.submissions.get_mut(id) {
             submission.hold = None;
-            submission.deferred_bytes = 0;
             if let Some(items) = submission.deferred.take() {
                 step.events.extend(items.into_iter().map(Event::Item));
             }
         }
+        self.shown_missing.push(id.to_owned());
         step.events.push(Event::Item(notice_item(
-            may_not_have_gone_id(id),
+            chat::may_not_have_gone_id(id),
             MAY_NOT_HAVE_GONE,
             "Claude Code no longer has it waiting and didn't say that it started. Check the conversation before you copy it and send it again.".into(),
         )));

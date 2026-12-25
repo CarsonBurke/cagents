@@ -41188,6 +41188,53 @@ And summarize"
     assert_eq!(runtime.restored_waiting.map(|notice| notice.count), Some(2));
 }
 
+/// A message the conversation shows as one that may not have gone still comes
+/// back to the draft as the chat ends, as one the agent may have received.
+/// One shown without that notice ran.
+#[test]
+fn an_ended_chat_returns_a_message_that_may_not_have_gone() {
+    for doubted in [true, false] {
+        let (mut app, _, target) = live_app_for(Provider::Claude, Some(KNOWN_THREAD));
+        let mut items = vec![item("lost", chat::Role::User, text("Check the figures"))];
+        if doubted {
+            items.push(item(
+                chat::may_not_have_gone_id("lost"),
+                chat::Role::System,
+                text("This message may not have gone"),
+            ));
+        }
+        let snapshot = Snapshot {
+            ready: true,
+            exited: true,
+            items,
+            ..Snapshot::default()
+        };
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        let queue = [provider_message("lost", "Check the figures")];
+        runtime.restore_confirmed_queue(
+            &snapshot,
+            &queue,
+            RecoveredDelivery::for_provider_exit(Provider::Claude),
+        );
+        if doubted {
+            assert_eq!(runtime.composer.text().trim(), "Check the figures");
+            assert_eq!(
+                runtime.restored_waiting.map(|notice| notice.delivery),
+                Some(RecoveredDelivery::Uncertain)
+            );
+            // Once is enough.
+            assert!(!runtime.restore_confirmed_queue(
+                &snapshot,
+                &queue,
+                RecoveredDelivery::Uncertain,
+            ));
+        } else {
+            assert!(runtime.composer.text().trim().is_empty());
+            assert!(runtime.restored_waiting.is_none());
+        }
+    }
+}
+
 #[test]
 fn retained_exit_queue_replay_restores_only_unseen_messages_after_reopen() {
     for residency in [Residency::Cold, Residency::Hot, Residency::Hibernated] {

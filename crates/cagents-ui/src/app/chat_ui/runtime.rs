@@ -961,7 +961,13 @@ impl Runtime {
             self.restored_queue = None;
         }
         for message in queue {
-            if !self.queue_taken_back(&message.id) && !queue_message_in_history(snapshot, message) {
+            // The conversation also shows a message that may not have gone,
+            // which it can't keep: the draft can.
+            let doubted = chat::may_not_have_gone_id(&message.id);
+            if !self.queue_taken_back(&message.id)
+                && (!queue_message_in_history(snapshot, message)
+                    || snapshot.items.iter().any(|item| item.id == doubted))
+            {
                 restored.push(message.clone());
             }
             if !message.editable {

@@ -2592,7 +2592,8 @@ If Claude Code cuts a reply short and then never starts the message, cagents ask
 for the message back. It then waits in the queue until you send it. If Claude
 Code no longer has it, it moves into the conversation with **This message may not
 have gone**. It isn't sent again: check the conversation, then copy it if you
-still need it.
+still need it. If you end the chat first, the message comes back to your draft,
+with a note that the agent may already have received it.
 
 Revising a waiting message means taking it back. The message leaves the queue
 and returns to the composer with its attachments, ahead of anything typed

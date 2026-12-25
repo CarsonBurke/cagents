@@ -357,6 +357,7 @@ impl Claude {
                 usage,
                 context_usage_stale,
                 submissions,
+                shown_missing,
                 queued,
                 attached_files,
                 awaiting_courier,
@@ -463,10 +464,10 @@ impl Claude {
         for (id, submission) in std::mem::take(&mut self.submissions) {
             if submission.courier {
                 self.drop_courier_steer(submission.admitted, submission.released, "cleared", step);
-            } else if submission.hold.is_some() {
+            } else if submission.hold.is_some() && !submission.missing {
                 let place = self.queued.iter().position(|queued| queued.id == id);
                 stopped.push((place.unwrap_or(usize::MAX), submission));
-            } else if submission.deferred.is_some() {
+            } else if submission.deferred.is_some() || submission.missing {
                 // Claude Code's queue outlives the conversation, and what
                 // the person wrote behind `/clear` starts the next one.
                 self.submissions.insert(id, submission);
@@ -500,6 +501,7 @@ impl Claude {
         step.events.push(Event::Reset {
             reason: "Claude reset the conversation".into(),
         });
+        self.show_missing_messages(step);
         if !self.held.is_empty() || !self.queued.is_empty() {
             self.publish_held(step);
         }
@@ -1285,6 +1287,8 @@ impl Claude {
                 }
                 self.turn_visible_content = false;
                 self.retire_turn_submission(&mut step);
+                // What Claude Code lost while this turn ran won't start now.
+                self.show_missing_messages(&mut step);
                 // The turn made way for messages the person asked to send now.
                 // How it ended is that request's doing, not a failure or a
                 // stop of theirs, and the turn it made way for carries on
@@ -1585,8 +1589,9 @@ impl Claude {
                         {
                             // It went after all.
                             step.events.push(Event::ItemsRemoved {
-                                ids: vec![may_not_have_gone_id(id)],
+                                ids: vec![chat::may_not_have_gone_id(id)],
                             });
+                            self.shown_missing.retain(|shown| shown != id);
                         }
                         if matches!(state, "started" | "completed")
                             && self.submissions.contains_key(id)
@@ -1631,7 +1636,9 @@ impl Claude {
                             self.status(true, WORKING, &mut step);
                         }
                         self.queued.retain(|message| message.id != id);
-                        if self.queued.is_empty() {
+                        // A turn that is running, as one that compacts first,
+                        // settles with its own ending.
+                        if self.queued.is_empty() && !self.turn_start.is_started() {
                             self.finish_hand_over(&mut step);
                         }
                         if dropped && self.turn_start.is_submitted(id) {
@@ -1680,6 +1687,9 @@ impl Claude {
                                 }));
                             }
                         }
+                    }
+                    if self.hand_over.is_none() {
+                        self.show_missing_messages(&mut step);
                     }
                     step.events.push(self.queue_listing());
                     self.settle_send_now(&mut step);

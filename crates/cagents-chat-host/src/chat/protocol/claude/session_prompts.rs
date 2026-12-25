@@ -266,6 +266,18 @@ impl Claude {
             .sum()
     }
 
+    /// Forgets the oldest messages kept only for the chat's end where they
+    /// would keep one of `bytes` from being sent beside `held` others.
+    fn make_room(&mut self, held: usize, bytes: usize) {
+        while !self.shown_missing.is_empty()
+            && (self.submissions.len() + held >= chat::QueuedMessage::LIMIT
+                || bytes > MAX_PAYLOAD.saturating_sub(self.retained_bytes()))
+        {
+            let oldest = self.shown_missing.remove(0);
+            self.submissions.remove(&oldest);
+        }
+    }
+
     /// Writes a prompt; `courier` marks one the courier steered in, and `id`
     /// is the ID to give it in place of a new random one.
     pub(super) fn submit_prompt(
@@ -292,6 +304,7 @@ impl Claude {
         } else {
             self.held.len()
         };
+        self.make_room(held, 0);
         if self.submissions.len() + held >= chat::QueuedMessage::LIMIT {
             return Err("Too many pending Claude messages".into());
         }
@@ -392,6 +405,7 @@ impl Claude {
         }
         let deferred_bytes = if mode != PromptMode::Send {
             let bytes = encoded_len(&frame)?;
+            self.make_room(held, bytes);
             if bytes > MAX_PAYLOAD.saturating_sub(self.retained_bytes()) {
                 return Err("Claude queued messages exceed the 30 MiB retained input limit; wait for delivery or remove a queued message".into());
             }
@@ -425,6 +439,22 @@ impl Claude {
                 chat::QueueDelivery::NextTurn
             };
             let input = QueuedInput::new(id.clone(), text, attachments, delivery);
+            if !courier && !self.shown_missing.is_empty() {
+                // The reader sends a lost message again: this one stands for
+                // it, and the chat's end must not give it back too.
+                let sent = input.recovery();
+                self.shown_missing.retain(|lost| {
+                    let Some(submission) = self.submissions.get_mut(lost) else {
+                        return false;
+                    };
+                    let lost = submission.input.recovery();
+                    let again = lost.text == sent.text && lost.attachments == sent.attachments;
+                    if again {
+                        submission.deferred_bytes = 0;
+                    }
+                    !again
+                });
+            }
             let deferred = if mode != PromptMode::Send {
                 let mut items = Vec::new();
                 for event in std::mem::take(&mut step.events) {

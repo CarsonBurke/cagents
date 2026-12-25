@@ -704,11 +704,6 @@ pub(super) fn publish_turn_outcome(
     }
 }
 
-/// The ID of the notice that the message `id` may not have gone.
-pub(super) fn may_not_have_gone_id(id: &str) -> String {
-    format!("{id}:may-not-have-gone")
-}
-
 /// Whether a result says its turn failed. Claude Code can name an error, such
 /// as `error_max_turns`, without marking the result as one.
 pub(super) fn reports_failure(frame: &Value) -> bool {

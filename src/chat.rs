@@ -3414,6 +3414,12 @@ pub fn recognize_internal_prompt(item: &mut Item) -> bool {
     }
 }
 
+/// The ID of the notice that the message `id`, shown in the conversation, may
+/// not have gone. An ended chat still gives that message back.
+pub fn may_not_have_gone_id(id: &str) -> String {
+    format!("{id}:may-not-have-gone")
+}
+
 /// Whether `content` is the marker [`stopped_notice`] makes, whoever it says
 /// stopped the turn.
 pub fn is_stopped_notice(content: &ItemContent) -> bool {
