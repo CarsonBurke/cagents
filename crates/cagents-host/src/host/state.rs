@@ -2959,7 +2959,7 @@ impl HostState {
             if let Some(environment) = &record.execution_environment {
                 return Some(TerminalConversationOrigin::Exact(environment.clone()));
             }
-            found.get_or_insert_with(|| TerminalConversationOrigin::Daemon {
+            found.get_or_insert(TerminalConversationOrigin::Daemon {
                 environment: terminal_recipe.environment,
                 unset_environment: terminal_recipe.unset_environment,
             });
