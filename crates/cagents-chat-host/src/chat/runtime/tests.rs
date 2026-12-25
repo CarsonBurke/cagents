@@ -12145,7 +12145,8 @@ fn a_message_that_meets_a_turn_just_begun_waits_for_the_next_one() {
 /// not until asked, so the chat waits for the provider to say that it works.
 #[test]
 fn a_message_an_idle_provider_queues_does_not_make_the_chat_look_at_work() {
-    struct Queues(crossbeam_channel::Sender<()>);
+    use super::super::PromptMode;
+    struct Queues(crossbeam_channel::Sender<PromptMode>);
     impl Adapter for Queues {
         fn initialize(&mut self) -> Result<Step, String> {
             Ok(Step::default())
@@ -12153,24 +12154,34 @@ fn a_message_an_idle_provider_queues_does_not_make_the_chat_look_at_work() {
         fn command(&mut self, command: Command) -> Result<Step, String> {
             Ok(match command {
                 Command::Compact => Step {
-                    events: vec![Event::Ready(true)],
+                    events: vec![
+                        Event::Ready(true),
+                        Event::Capabilities(super::super::Capabilities {
+                            queue: true,
+                            ..Default::default()
+                        }),
+                    ],
                     ..Step::default()
                 },
-                Command::Prompt { text, .. } => {
-                    self.0.send(()).unwrap();
+                Command::Prompt { text, mode, .. } => {
+                    self.0.send(mode).unwrap();
                     Step {
+                        // With nothing ahead of it, a message to queue starts
+                        // the turn itself.
+                        prompt_queued: mode == PromptMode::Queue && text != "alone",
                         prompt_acknowledgement: Some(PromptAcknowledgement::Pending(text)),
                         ..Step::default()
                     }
                 }
-                // The provider's answer to the message.
-                _ => Step {
+                // The provider's answer to the message `model` names.
+                Command::SetModel { model, .. } => Step {
                     prompt_acknowledgement: Some(PromptAcknowledgement::Settled {
-                        request: "message".into(),
+                        request: model,
                         result: Ok(()),
                     }),
                     ..Step::default()
                 },
+                _ => return Err("unsupported fixture command".into()),
             })
         }
         fn receive(&mut self, _: Value) -> Result<Step, String> {
@@ -12195,26 +12206,41 @@ fn a_message_an_idle_provider_queues_does_not_make_the_chat_look_at_work() {
     let handle =
         LocalHandle::start(spec, Box::new(Queues(taken)), initial, store, None, |_| {}).unwrap();
     handle.command(Command::Compact).unwrap();
-    for (mode, busy) in [
-        (super::super::PromptMode::Queue, false),
-        // One that starts the turn is at work before the provider says so.
-        (super::super::PromptMode::Send, true),
-    ] {
-        let sender = thread::spawn({
-            let handle = handle.clone();
-            move || {
-                handle.try_command(Command::Prompt {
-                    text: "message".into(),
-                    attachments: Vec::new(),
-                    mode,
-                })
-            }
+    let send = |text: &'static str, mode| {
+        let handle = handle.clone();
+        let sender = thread::spawn(move || {
+            handle.try_command(Command::Prompt {
+                text: text.into(),
+                attachments: Vec::new(),
+                mode,
+            })
         });
-        submitted.recv_timeout(Duration::from_secs(5)).unwrap();
-        handle.command(Command::Refresh).unwrap();
-        assert_eq!(sender.join().unwrap(), Ok(()));
-        assert_eq!(handle.snapshot(None).unwrap().busy, busy);
-    }
+        let went = submitted.recv_timeout(Duration::from_secs(5)).unwrap();
+        (sender, went)
+    };
+    let answer = |message: &str| {
+        handle
+            .command(Command::SetModel {
+                model: message.into(),
+                reasoning: None,
+            })
+            .unwrap();
+    };
+    let (behind, _) = send("behind", PromptMode::Queue);
+    answer("behind");
+    assert_eq!(behind.join().unwrap(), Ok(()));
+    assert!(!handle.snapshot(None).unwrap().busy);
+    // One that starts the turn is at work before the provider says so, and
+    // what is sent meanwhile waits for the next.
+    let (alone, _) = send("alone", PromptMode::Queue);
+    let (next, went) = send("next", PromptMode::Send);
+    assert_eq!(went, PromptMode::Queue);
+    assert!(!alone.is_finished(), "its answer is still to come");
+    assert!(handle.snapshot(None).unwrap().busy);
+    answer("alone");
+    answer("next");
+    assert_eq!(alone.join().unwrap(), Ok(()));
+    assert_eq!(next.join().unwrap(), Ok(()));
     handle.close().unwrap();
 }
 
