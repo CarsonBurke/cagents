@@ -31,9 +31,10 @@ A linked worktree is eligible for removal only when ALL of the following hold:
   files marked assume-unchanged or skip-worktree, or refs under refs/worktree/;
 - no commit it moved away from, by a reset, an amend, a rebase or leaving a
   detached HEAD, is on no branch, tag or other ref, unless its changes are
-  already present in --base, by themselves or in a line of work that is. Git
-  drops the worktree's reflog with it. As for branches below, a change that
-  differs from the landed one only in whitespace counts as present;
+  already present in --base, by themselves or in a line of work that is. A
+  change made and undone again within such a line goes with it. Git drops the
+  worktree's reflog too. As for branches below, a change that differs from the
+  landed one only in whitespace counts as present;
 - it is not a fresh branch with no commits of its own (or a detached checkout
   at the base ref tip), unless --include-fresh is passed; and
 - its HEAD is already an ancestor of --base (default: origin/main, falling
@@ -373,9 +374,10 @@ def lost_with_reflog(repo: Path, path: Path, base_ref: str | None) -> str | None
     is no loss, and neither are the commits it was made on: landed work is
     commonly squashed, rebased or folded into fewer commits first. That lets go
     of a change such a line of work made and then undid. Deleting the squashed
-    branch drops the same, its author took it back, and it can't be told from a
-    step that later ones rewrote. A commit dropped from the line is no part of
-    it, so it still keeps the worktree, as does one amended into other content.
+    branch, as --include-gone does, drops the same, its author took it back, and
+    it can't be told from a step that later ones rewrote. A commit dropped from
+    the line is no part of it, so it still keeps the worktree, as does one
+    amended into other content.
 
     A branch's own reflog holds nothing: it goes with the branch, which may be
     deleted in the same run.
@@ -427,8 +429,14 @@ def lost_with_reflog(repo: Path, path: Path, base_ref: str | None) -> str | None
                 continue
             for mark in run_git(repo, "cherry", line, commit).stdout.splitlines():
                 judged.add(mark[2:])
-                if mark.startswith("- "):
-                    lost.pop(mark[2:], None)
+                # To Git every empty commit is a copy of every other, whatever
+                # its message says. Only 1 means that it changed something.
+                if (
+                    mark.startswith("- ")
+                    and mark[2:] in lost
+                    and run_git(repo, "diff", "--quiet", f"{mark[2:]}^", mark[2:]).returncode == 1
+                ):
+                    lost.pop(mark[2:])
 
     if lost and base_ref is not None:
         # HEAD first: it settles most of them without a look at all of base_ref.

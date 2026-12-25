@@ -378,6 +378,22 @@ class PruneWorktreesTest(unittest.TestCase):
         git(reset, "branch", "saved", lost_to_reset)
         self.assertEqual(self.decisions("--min-age-seconds", "0")[str(reset)], merged)
 
+    def test_another_empty_commit_does_not_hold_ones_message(self) -> None:
+        notes = self.merged_worktree("notes")
+        git(notes, "commit", "--allow-empty", "-m", "trigger the checks")
+        git(self.repo, "merge", "--no-ff", "-m", "merge notes", "feat/notes")
+        git(self.repo, "push", "origin", "main")
+        git(notes, "checkout", "--detach", "HEAD~1")
+        git(notes, "commit", "--allow-empty", "-m", "what was found out")
+        found = git(notes, "rev-parse", "HEAD").stdout.strip()
+        git(notes, "checkout", "feat/notes")
+
+        self.assertEqual(
+            self.decisions("--min-age-seconds", "0", "--apply")[str(notes)],
+            ("keep", f"a commit only its reflog reaches ({found[:12]})"),
+        )
+        self.assertTrue(notes.exists())
+
     def test_another_worktrees_head_holds_no_commit(self) -> None:
         left = self.merged_worktree("left")
         git(left, "checkout", "--detach")
