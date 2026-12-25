@@ -1595,8 +1595,14 @@ fn launch_ui(
     // tries: should the window open, that screen's Try again just raises it.
     if device.is_some()
         && !caller_reports_startup_failure
-        && slot.is_some_and(instance::device_reconnect_showing)
+        && let Some(slot) = slot
+        && instance::device_reconnect_showing(slot)
     {
+        // It may be behind other windows. One that can't be raised is still
+        // the one to use.
+        if let Err(error) = instance::activate_device_reconnect(slot) {
+            tracing::warn!(%error, slot, "could not raise the reconnect screen");
+        }
         return Ok(already_running_ui_output());
     }
     // A window that switches device or opens another reports a failure itself,
@@ -1630,9 +1636,10 @@ fn launch_ui(
     let _notice = PredecessorNotice;
     loop {
         let mut command = Command::new(&executable);
-        if let Some(device) = &device {
-            command.args(["--device", device, "--device-window-scoped"]);
-        }
+        command.args(window_device_arguments(
+            device.as_deref(),
+            cagents::device::local_chosen(),
+        ));
         if new_window {
             command.arg("--new-window");
         }
@@ -1901,6 +1908,16 @@ fn already_running_ui_output() -> CommandOutput {
         command: "ui",
         data: json!({ "launched": true, "already_running": true }),
         human: "cagents is already running".to_owned(),
+    }
+}
+
+/// The arguments that tell a new window where it runs. One asked for on this
+/// computer is told so: it says nothing of a device it may have been on.
+fn window_device_arguments(device: Option<&str>, local_chosen: bool) -> Vec<&str> {
+    match device {
+        Some(device) => vec!["--device", device, "--device-window-scoped"],
+        None if local_chosen => vec!["--device", "local"],
+        None => Vec::new(),
     }
 }
 

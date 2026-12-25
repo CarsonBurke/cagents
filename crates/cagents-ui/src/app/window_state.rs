@@ -123,6 +123,37 @@ pub struct Startup {
     pub(super) pull_request_memory: pull_request_ui::PullRequestMemory,
 }
 
+impl Startup {
+    /// Says why window `slot` of this computer opened here, when it may have
+    /// been on a device but that couldn't be read. A device removed since is
+    /// no failure, and one who asked for this computer by name got it.
+    pub fn note_lost_placement(&mut self, slot: &str) {
+        use crate::device::placement;
+        if crate::device::local_chosen() {
+            return;
+        }
+        let (headline, error) = match placement::device(slot) {
+            Err(error) => (
+                "Couldn't read whether this window was on another device, so it opened on this computer.",
+                error,
+            ),
+            Ok(Some(device)) => match crate::device::saved(&device) {
+                Err(error) => (
+                    "Couldn't use the device this window was on, so it opened on this computer.",
+                    error,
+                ),
+                Ok(_) => return,
+            },
+            Ok(None) => return,
+        };
+        self.bootstrap.status.push(StartupFailure {
+            headline,
+            cause: error.to_string(),
+            key: None,
+        });
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub(super) struct PullRequestDescription(pub(super) iced::widget::text_editor::Content);
 
