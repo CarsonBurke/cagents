@@ -518,6 +518,26 @@ impl Cache {
         }
     }
 
+    /// The transcripts held beside `found` that were not deleted.
+    pub(crate) fn existing_beside(&self, found: &HashSet<&Path>) -> Vec<PathBuf> {
+        let beside: Vec<PathBuf> = {
+            let entries = self
+                .entries
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            entries
+                .keys()
+                .filter(|path| !found.contains(path.as_path()))
+                .cloned()
+                .collect()
+        };
+        let deleted = |path: &PathBuf| {
+            std::fs::symlink_metadata(path)
+                .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+        };
+        beside.into_iter().filter(|path| !deleted(path)).collect()
+    }
+
     /// Persists changed and pruned entries incrementally to the WAL SQLite
     /// catalog at `path`. Serializes writers via [`CatalogLock`] and uses
     /// row-level conditional upserts so concurrent windows preserve each

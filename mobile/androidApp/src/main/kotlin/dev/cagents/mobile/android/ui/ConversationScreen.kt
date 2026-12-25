@@ -533,6 +533,11 @@ private fun BottomPanel(
     // later and leads doesn't take its place under the person's finger.
     val decisions = rememberDecisionSheetState(session, request = leadingRequest)
     val requests = state.requests
+    val blocked = whyClosed(conversation, watch)
+    val deciding = requests.isNotEmpty() && blocked == null && !decisions.replying
+    decisions.onLeft = { vm.leftAnswers.leave(session, it, boxShows = visible && blocked == null && !deciding) }
+    // Not of what is stale: what it lacks may only not have come back yet.
+    if (conversation.loaded && !conversation.stale) LaunchedEffect(requests) { decisions.keepOnly(requests) }
     LaunchedEffect(requests.map { it.id }, leadingRequest) {
         decisions.keepInFront(requests, leadingRequest)
     }
@@ -544,8 +549,6 @@ private fun BottomPanel(
             watch.showDraft = false
         }
     }
-    val blocked = whyClosed(conversation, watch)
-    val deciding = requests.isNotEmpty() && blocked == null && !decisions.replying
 
     // On the chat's own ground: the message box is what stands out.
     Surface {
@@ -611,7 +614,10 @@ internal fun WritingPanel(
     // Also for one that has ended: it may be why, and may go on by itself.
     if (state.readOnly == null) limited()
 
-    if (blocked == null) UnconfirmedNotice(vm, session, watch, connected, visible)
+    if (blocked == null) {
+        UnconfirmedNotice(vm, session, watch, connected, visible)
+        LeftAnswerNotice(vm, session)
+    }
     SendAgainDialog(vm, watch, connected && blocked == null, onSent)
 
     if (state.queued.isNotEmpty()) QueuedMessages(vm, session, state, caps, connected)
@@ -729,6 +735,16 @@ private fun UnconfirmedNotice(vm: MainViewModel, session: String, watch: Convers
             },
             action = "OK".takeUnless { asking },
         ) { vm.unconfirmed.dismiss(unconfirmed.message.key) }
+    }
+}
+
+/** Offers what was typed towards a question that is gone, which the message box had no room for: it has a message of its own. */
+@Composable
+private fun LeftAnswerNotice(vm: MainViewModel, session: String) {
+    val waiting by vm.leftAnswers.waiting.collectAsStateWithLifecycle()
+    val left = waiting[vm.now(session)] ?: return
+    Box(Modifier.semantics { liveRegion = LiveRegionMode.Polite }) {
+        Notice(leftAnswerNote(left.inDoubt, LeftPlace.Beside), action = "Add to message") { vm.leftAnswers.bringBack(session) }
     }
 }
 

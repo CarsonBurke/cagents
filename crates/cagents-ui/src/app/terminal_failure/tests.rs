@@ -1655,6 +1655,78 @@ fn a_device_transcript_is_found_where_its_saved_path_names_it() {
     ));
 }
 
+/// A device that takes the request and never answers, as over a link that
+/// hangs, is out of reach once the check's time is up.
+#[test]
+fn a_transcript_check_gives_up_on_a_device_that_never_answers() {
+    use crate::{
+        model::{BootId, HostIncarnation, HostSessionId, HostSessionProof},
+        terminal_ipc::{
+            ClientEnvelope, ClientRequest, PROTOCOL_VERSION, ServerEnvelope, ServerMessage,
+            ServerResponse, read_frame, write_frame,
+        },
+    };
+    let (mut app, card, mut session) = app_and_session();
+    session.transcript_path =
+        Some(PathBuf::from("/device/data/cagents/transcripts").join(format!("{}.log", session.id)));
+    let directory = tempfile::tempdir().unwrap();
+    let socket = directory.path().join("daemon.sock");
+    let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    let device = std::thread::spawn(move || {
+        let (mut peer, _) = listener.accept().unwrap();
+        let hello: ClientEnvelope = read_frame(&mut peer).unwrap().unwrap();
+        let proof = HostSessionProof {
+            host_session_id: HostSessionId::new("silent-device"),
+            boot_id: BootId::new("fixture-boot"),
+            host_incarnation: HostIncarnation::new("fixture-incarnation"),
+        };
+        write_frame(
+            &mut peer,
+            &ServerEnvelope {
+                version: PROTOCOL_VERSION,
+                request_id: Some(hello.request_id),
+                proof: proof.clone(),
+                message: ServerMessage::Response {
+                    response: ServerResponse::Connected {
+                        proof,
+                        resumed: Vec::new(),
+                    },
+                },
+            },
+        )
+        .unwrap();
+        let asked: ClientEnvelope = read_frame(&mut peer).unwrap().unwrap();
+        // Holds the connection without a word until the check hangs up.
+        let _ = read_frame::<ClientEnvelope>(&mut peer);
+        asked.request
+    });
+
+    let started = Instant::now();
+    let result = device_transcript_folder(
+        crate::device::DeviceEndpoint::LOCAL,
+        &session,
+        Some(&socket),
+        started + Duration::from_secs(1),
+    );
+    assert!(started.elapsed() < Duration::from_secs(30));
+    assert!(matches!(
+        device.join().unwrap(),
+        ClientRequest::DeviceOperation { .. }
+    ));
+    let away = transcript_location::Unavailable::DeviceUnreachable;
+    assert_eq!(result, Err(away));
+
+    // The pane stops saying that it's checking, and says why.
+    let operation = probing(&mut app, card, &session);
+    drop(app.update_terminal_failure(Action::Probed {
+        card,
+        operation,
+        result: Err(away),
+    }));
+    let probe = &app.terminal_failure.probes[&card];
+    assert!(probe.unreachable && !probe.pending);
+}
+
 /// A transcript among more than one listing holds is asked for by its own
 /// place in the folder, and an older device for the listing it knows.
 #[test]
