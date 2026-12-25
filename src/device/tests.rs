@@ -1538,6 +1538,144 @@ fn only_another_carrier_can_leave_out_the_host() {
     }
 }
 
+/// A process that outlives the change, as the background service does, goes
+/// to the device saved now the next time it connects.
+#[test]
+fn a_changed_device_is_connected_anew_and_an_unchanged_one_is_not() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("devices.json");
+    let id = || {
+        uuid::Uuid::new_v4()
+            .to_string()
+            .parse::<DeviceId>()
+            .unwrap()
+    };
+    let bind = |id| {
+        let mut config = read_configuration(&path).unwrap();
+        config.document.devices[0].device_id = Some(id);
+        persist_binding(&configuration_target(&path).unwrap(), &config).unwrap();
+    };
+    // As a person removes a device by hand and saves its name again.
+    let save_again = |host| {
+        fs::write(&path, r#"{"devices":[]}"#).unwrap();
+        save_to_path(&path, profile("build", host, "cagents")).unwrap();
+    };
+    let registry = DeviceRegistry::new();
+    let connect = || registry.connect_saved_from(path.clone(), "build");
+    let is_closed = |endpoint: DeviceEndpoint| {
+        endpoint
+            .0
+            .unwrap()
+            .closed
+            .load(std::sync::atomic::Ordering::Acquire)
+    };
+
+    save_to_path(&path, profile("build", "10.0.0.4", "cagents")).unwrap();
+    let first = connect().unwrap();
+    assert_eq!(connect().unwrap(), first);
+    // Another process learned its ID.
+    bind(id());
+    assert_eq!(connect().unwrap(), first);
+
+    // Nothing is given while what is saved can't be read, or once it is gone,
+    // and what was connected stays for when it is back.
+    let saved = fs::read(&path).unwrap();
+    for unusable in ["{", r#"{"devices":[]}"#] {
+        fs::write(&path, unusable).unwrap();
+        assert!(connect().is_err(), "{unusable}");
+        assert!(!is_closed(first));
+    }
+    fs::write(&path, saved).unwrap();
+    assert_eq!(connect().unwrap(), first);
+
+    save_again("10.0.0.9");
+    let second = connect().unwrap();
+    assert_ne!(second, first);
+    assert_eq!(second.profile().unwrap().host, "10.0.0.9");
+    assert!(is_closed(first));
+    assert_eq!(registry.remote_by_name("build"), Some(second));
+    assert_eq!(connect().unwrap(), second);
+}
+
+/// The new connection is nobody's to use until the old one has ended.
+#[test]
+fn a_changed_device_is_closed_before_it_is_connected_anew() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("devices.json");
+    let registry = DeviceRegistry::new();
+    let connect = || registry.connect_saved_from(path.clone(), "build").unwrap();
+    save_to_path(&path, profile("build", "10.0.0.4", "cagents")).unwrap();
+    let first = connect();
+    fs::write(&path, r#"{"devices":[]}"#).unwrap();
+    save_to_path(&path, profile("build", "10.0.0.9", "cagents")).unwrap();
+
+    // Closing waits for a bridge being made, as it does here.
+    let making = first.0.unwrap().bridges.lock().unwrap();
+    let second = thread::scope(|scope| {
+        let connecting = scope.spawn(connect);
+        thread::sleep(Duration::from_millis(50));
+        assert_eq!(registry.remote_by_name("build"), Some(first));
+        assert!(!connecting.is_finished());
+        drop(making);
+        connecting.join().unwrap()
+    });
+    assert_ne!(second, first);
+    assert!(first.existing_socket_path().is_err());
+    assert_eq!(registry.remote_by_name("build"), Some(second));
+}
+
+/// Another computer can take over an address, and only its ID tells.
+#[test]
+fn a_device_saved_with_another_id_is_connected_anew() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("devices.json");
+    let id = || {
+        uuid::Uuid::new_v4()
+            .to_string()
+            .parse::<DeviceId>()
+            .unwrap()
+    };
+    let save_with = |id| {
+        fs::write(&path, r#"{"devices":[]}"#).unwrap();
+        save_to_path(&path, profile("build", "10.0.0.4", "cagents")).unwrap();
+        if let Some(id) = id {
+            let mut config = read_configuration(&path).unwrap();
+            config.document.devices[0].device_id = Some(id);
+            persist_binding(&configuration_target(&path).unwrap(), &config).unwrap();
+        }
+    };
+    let registry = DeviceRegistry::new();
+    let connect = || registry.connect_saved_from(path.clone(), "build").unwrap();
+
+    let (old, new) = (id(), id());
+    save_with(Some(old));
+    let first = connect();
+    assert_eq!(first.device_id(), Some(old));
+    save_with(Some(new));
+    let second = connect();
+    assert_ne!(second, first);
+    assert_eq!(second.device_id(), Some(new));
+    assert_eq!(connect(), second);
+
+    // Saved again, and not connected since.
+    save_with(None);
+    let third = connect();
+    assert_ne!(third, second);
+    assert_eq!(third.device_id(), None);
+
+    // A version from before IDs drops one from the profile, which is not
+    // another computer while no other file held it.
+    let write = |id: serde_json::Value| {
+        let device = serde_json::json!({"name": "early", "host": "10.0.0.7", "device_id": id});
+        fs::write(&path, serde_json::json!({"devices": [device]}).to_string()).unwrap();
+    };
+    let connect = || registry.connect_saved_from(path.clone(), "early").unwrap();
+    write(serde_json::json!(new));
+    let early = connect();
+    write(serde_json::Value::Null);
+    assert_eq!(connect(), early);
+}
+
 #[test]
 fn older_client_editing_devices_json_preserves_saved_bindings() {
     let directory = tempfile::tempdir().unwrap();

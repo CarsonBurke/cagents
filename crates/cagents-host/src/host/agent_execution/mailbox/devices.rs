@@ -24,8 +24,8 @@ use crate::{
     },
     control::{ControlClient, ControlError, Hangup},
     device_trust::{
-        DeviceRelayStatus, RELAY_WATCH, Relay, RelayReply, RelayState, RelayedMail, SECRET_BYTES,
-        peer_lineage,
+        DeviceRelayStatus, LinkId, RELAY_WATCH, Relay, RelayReply, RelayState, RelayedMail,
+        SECRET_BYTES, peer_lineage,
     },
     host::{SharedHost, agent_execution::SharedRegistry, device_trust as trust, state::HostLock},
     model::{MessageId, TerminalId},
@@ -134,6 +134,8 @@ struct RelaysState {
 }
 
 struct Watcher {
+    /// The link it relays by. A device linked again gets another watcher.
+    link: LinkId,
     control: Arc<Control>,
     thread: JoinHandle<()>,
 }
@@ -255,6 +257,74 @@ impl Control {
     }
 }
 
+/// The links that allow sessions here to use their devices, unless they can't
+/// be read, which is logged.
+fn links() -> Option<BTreeMap<String, LinkId>> {
+    // A unit test's daemon reaches none of the devices of whoever runs it.
+    if cfg!(test) {
+        return Some(BTreeMap::new());
+    }
+    trust::allowed_links()
+        .inspect_err(|error| {
+            tracing::warn!(%error, "cannot read this computer's device links; mail its sessions get on devices stays there");
+        })
+        .ok()
+}
+
+impl RelaysState {
+    /// Relays by each of `links`, by its device, and by no other.
+    fn follow(
+        &mut self,
+        links: BTreeMap<String, LinkId>,
+        host: &Weak<HostLock>,
+        registry: &SharedRegistry,
+    ) {
+        if self.stopped {
+            return;
+        }
+        let watchers = &mut self.watchers;
+        // One by an old link ends its connection here, before any by a new
+        // one starts. Its thread ends by itself; waiting for that could wait
+        // on whoever changed the link.
+        watchers.retain(|device, watcher| {
+            let kept = links.get(device) == Some(&watcher.link) && !watcher.thread.is_finished();
+            if !kept {
+                watcher.control.stop();
+            }
+            kept
+        });
+        for (device, link) in links {
+            // A link saved again as it was may now reach a device it could
+            // not.
+            if let Some(watcher) = watchers.get(&device) {
+                watcher.control.retry();
+                continue;
+            }
+            let control = Arc::new(Control::default());
+            let (owned, name) = (control.clone(), device.clone());
+            let (host, registry) = (host.clone(), registry.clone());
+            match std::thread::Builder::new()
+                .name("device-mail".into())
+                .spawn(move || watch(&name, link, &owned, &host, &registry))
+            {
+                Ok(thread) => {
+                    watchers.insert(
+                        device,
+                        Watcher {
+                            link,
+                            control,
+                            thread,
+                        },
+                    );
+                }
+                Err(error) => {
+                    tracing::warn!(%device, %error, "cannot relay mail from the device");
+                }
+            }
+        }
+    }
+}
+
 impl Relays {
     fn state(&self) -> MutexGuard<'_, RelaysState> {
         self.state.lock().unwrap_or_else(|p| p.into_inner())
@@ -267,64 +337,22 @@ impl Relays {
         if self.state().stopped {
             return;
         }
-        // A unit test's daemon reaches none of the devices of whoever runs it.
-        let allowed = if cfg!(test) {
-            Ok(Vec::new())
-        } else {
-            trust::allowed_devices()
-        };
-        let allowed = match allowed {
-            Ok(allowed) => allowed,
-            Err(error) => {
-                tracing::warn!(%error, "cannot read this computer's device links; mail its sessions get on devices stays there");
-                return;
-            }
-        };
+        let Some(allowed) = links() else { return };
         // Sessions' uses of devices no longer linked are forgotten, so linking
         // one again gives its mail only to sessions that use it again.
+        let devices: Vec<String> = allowed.into_keys().collect();
         if let Err(error) = registry
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .forget_devices_but(&allowed)
+            .forget_devices_but(&devices)
         {
             tracing::warn!(%error, "cannot forget which sessions used devices no longer linked");
         }
         let mut state = self.state();
-        if state.stopped {
-            return;
-        }
-        let watchers = &mut state.watchers;
-        // A stopped watcher ends by itself; waiting for it here could wait
-        // on whoever changed the link.
-        watchers.retain(|device, watcher| {
-            let kept = allowed.contains(device) && !watcher.thread.is_finished();
-            if !kept {
-                watcher.control.stop();
-            }
-            kept
-        });
-        for device in allowed {
-            // A link saved again may now reach a device it could not. One
-            // re-keyed ends its open connection there, as the device forgets
-            // the old key.
-            if let Some(watcher) = watchers.get(&device) {
-                watcher.control.retry();
-                continue;
-            }
-            let control = Arc::new(Control::default());
-            let (owned, name) = (control.clone(), device.clone());
-            let (host, registry) = (host.clone(), registry.clone());
-            match std::thread::Builder::new()
-                .name("device-mail".into())
-                .spawn(move || watch(&name, &owned, &host, &registry))
-            {
-                Ok(thread) => {
-                    watchers.insert(device, Watcher { control, thread });
-                }
-                Err(error) => {
-                    tracing::warn!(%device, %error, "cannot relay mail from the device");
-                }
-            }
+        // Read under the lock, so of two changes at once the later is the one
+        // followed last.
+        if let Some(links) = links() {
+            state.follow(links, host, registry);
         }
     }
 
@@ -448,21 +476,32 @@ fn refusal(error: ProtocolError) -> ControlError {
     }
 }
 
+/// What a connection to a device was proved by.
+#[derive(Clone, Copy)]
+struct Proved {
+    link: LinkId,
+    /// The peer the device knows this computer as.
+    peer: uuid::Uuid,
+}
+
 /// A connection to `device`'s daemon, proved as this computer's relay by
-/// `deadline`, and the peer the device knows this computer as. `connected`
-/// gets what ends the connection from another thread, before anything is
-/// asked over it.
+/// `deadline`, by `link` alone. That is read before this is called, so one
+/// made while the connection is, which may be for another computer, signs
+/// nothing here. `connected` gets what ends the connection from another
+/// thread, before anything is asked over it.
 fn connect(
     device: &str,
+    link: LinkId,
     deadline: Instant,
     connected: impl FnOnce(Hangup) -> std::io::Result<()>,
-) -> Result<(ControlClient, uuid::Uuid), Failure> {
+) -> Result<(ControlClient, Proved), Failure> {
     let socket = crate::device::registry()
         .connect_saved(device)?
         .existing_socket_path()?;
     prove(
         ControlClient::connect_with_hangup_before(&socket, deadline, connected)?,
         device,
+        link,
         deadline,
     )
 }
@@ -477,32 +516,40 @@ fn answered(error: ControlError) -> Failure {
 }
 
 /// `client`, a connection to `device`, proved as this computer's relay by
-/// `deadline`, and the peer the device knows this computer as. A link this
-/// computer no longer allows, or one the device does not know, is refused.
+/// `deadline`, by `link` alone. A link this computer no longer allows, or one
+/// the device does not know, is refused.
 fn prove(
     mut client: ControlClient,
     device: &str,
+    link: LinkId,
     deadline: Instant,
-) -> Result<(ControlClient, uuid::Uuid), Failure> {
-    let mut link = None;
+) -> Result<(ControlClient, Proved), Failure> {
+    let mut proved = None;
     let sign = |nonce: &[u8; SECRET_BYTES]| {
-        let signed = trust::sign_relay(device, nonce).map_err(refusal)?;
-        link = Some(signed.0);
-        Ok(signed)
+        let trust::SignedRelay { link, peer, proof } =
+            trust::sign_relay(device, link, nonce).map_err(refusal)?;
+        proved = Some(Proved { link, peer });
+        Ok((peer, proof))
     };
     if !client.prove_relay(sign, deadline).map_err(answered)? {
         return Err(Failure::Unsupported);
     }
-    let link = link.ok_or_else(|| Failure::Failed("the relay was not signed".into()))?;
-    Ok((client, link))
+    let proved = proved.ok_or_else(|| Failure::Failed("the relay was not signed".into()))?;
+    Ok((client, proved))
 }
 
-/// Relays `device`'s mail until stopped.
-fn watch(device: &str, control: &Control, host: &Weak<HostLock>, registry: &SharedRegistry) {
+/// Relays `device`'s mail by `link` until stopped.
+fn watch(
+    device: &str,
+    link: LinkId,
+    control: &Control,
+    host: &Weak<HostLock>,
+    registry: &SharedRegistry,
+) {
     let mut failures = 0u32;
     let mut said = None::<String>;
     loop {
-        let connected = connect(device, Instant::now() + REQUEST, |hangup| {
+        let connected = connect(device, link, Instant::now() + REQUEST, |hangup| {
             let mut state = control.state();
             if state.stopped {
                 return Err(std::io::Error::other("the relay stopped"));
@@ -513,7 +560,7 @@ fn watch(device: &str, control: &Control, host: &Weak<HostLock>, registry: &Shar
             state.hangup = Some(hangup);
             Ok(())
         });
-        let ended = connected.and_then(|(mut client, link)| {
+        let ended = connected.and_then(|(mut client, proved)| {
             control.set_relay_state(RelayState::Connected);
             if said.take().is_some() {
                 tracing::info!(%device, "relaying mail from the device again");
@@ -522,7 +569,7 @@ fn watch(device: &str, control: &Control, host: &Weak<HostLock>, registry: &Shar
             while !control.stopped() {
                 carry(
                     device,
-                    link,
+                    proved,
                     &mut client,
                     &mut refused,
                     control,
@@ -574,11 +621,11 @@ fn watch(device: &str, control: &Control, host: &Weak<HostLock>, registry: &Shar
 }
 
 /// Waits for the mail `device` gives over `client`, keeps it here, and only
-/// then tells the device it was kept. `link` is the peer the device knows
-/// this computer as, and `refused` the sessions here that take no mail now.
+/// then tells the device it was kept. `proved` is what `client` was proved
+/// by, and `refused` the sessions here that take no mail now.
 fn carry(
     device: &str,
-    link: uuid::Uuid,
+    proved: Proved,
     client: &mut ControlClient,
     refused: &mut BTreeSet<Lineage>,
     control: &Control,
@@ -623,6 +670,11 @@ fn carry(
         Some(_) => return Err(Failure::Failed("the device answered out of turn".into())),
         None => return Err(Failure::Unsupported),
     };
+    // The link may have been replaced or taken from the agents here while
+    // the answer was on its way.
+    if trust::allowed_links().map_err(Failure::Failed)?.get(device) != Some(&proved.link) {
+        return Err(Failure::Failed("its link changed".into()));
+    }
     if mail.is_empty() {
         return Ok(());
     }
@@ -645,7 +697,7 @@ fn carry(
                 refused.insert(lineage);
                 continue;
             }
-            let Some(mut message) = message(mail, link, device, now) else {
+            let Some(mut message) = message(mail, proved.peer, device, now) else {
                 // The device keeps only what a message may be, so this is a
                 // device out of step with this computer; it is let go rather
                 // than given again forever.
@@ -821,7 +873,10 @@ pub(super) fn reply(
     wait_ms: Option<u64>,
     id: MessageId,
 ) -> Result<RelayedDelivery, AcceptanceError> {
-    let connected = |deadline| connect(device, deadline, |_| Ok(())).map(|(client, _)| client);
+    let connected = |deadline| {
+        let link = trust::relay_link(device).map_err(|error| answered(refusal(error)))?;
+        connect(device, link, deadline, |_| Ok(())).map(|(client, _)| client)
+    };
     reply_over(
         connected, registry, device, replier, original, body, wait_ms, id,
     )
@@ -993,15 +1048,20 @@ mod tests {
         ControlClient::from_stream(stream).unwrap()
     }
 
-    fn relay(host: &SharedHost, client: u64) -> (ControlClient, uuid::Uuid) {
+    fn relay(host: &SharedHost, client: u64) -> (ControlClient, Proved) {
         match prove(
             device_connection(host, client),
             "desktop",
+            trust::relay_link("desktop").unwrap(),
             Instant::now() + REQUEST,
         ) {
             Ok(proved) => proved,
             Err(failure) => panic!("the relay proves itself: {failure}"),
         }
+    }
+
+    fn link(key: u8) -> LinkId {
+        LinkId::of(uuid::Uuid::nil(), &LinkKey::from_bytes([key; SECRET_BYTES]))
     }
 
     fn mail(from: Lineage, to: Lineage, wait_until_ms: Option<u64>, body: &str) -> Message {
@@ -1101,15 +1161,15 @@ mod tests {
                 .unwrap();
         }
 
-        let (mut client, link) = relay(&device, 61);
-        assert_eq!(link, peer);
+        let (mut client, proved) = relay(&device, 61);
+        assert_eq!(proved.peer, peer);
         let host = Arc::downgrade(&device);
         let mut refused = BTreeSet::new();
         let control = Control::default();
         assert!(
             carry(
                 "desktop",
-                link,
+                proved,
                 &mut client,
                 &mut refused,
                 &control,
@@ -1224,7 +1284,7 @@ mod tests {
         assert!(
             carry(
                 "desktop",
-                link,
+                proved,
                 &mut client,
                 &mut refused,
                 &control,
@@ -1247,10 +1307,12 @@ mod tests {
         );
 
         // A device that is not linked is never relayed for.
+        assert!(trust::relay_link("elsewhere").is_err());
         assert!(
             prove(
                 device_connection(&device, 63),
                 "elsewhere",
+                proved.link,
                 Instant::now() + REQUEST
             )
             .is_err()
@@ -1279,6 +1341,233 @@ mod tests {
         assert!(message(relayed("a\0b"), link, "desktop", 5).is_none());
         let long = "x".repeat(MAX_MESSAGE_BYTES + 1);
         assert!(message(relayed(&long), link, "desktop", 5).is_none());
+    }
+
+    /// The relay by the old link ends, and one by the new link starts.
+    #[test]
+    fn a_device_linked_again_is_relayed_by_its_new_link_alone() {
+        const NAME: &str = "host::agent_execution::mailbox::devices::tests::a_device_linked_again_is_relayed_by_its_new_link_alone";
+        // The relay started here looks for the device among the saved ones.
+        if isolated(NAME).is_some() {
+            return;
+        }
+        let directory = tempfile::tempdir().unwrap();
+        let registry: SharedRegistry = Arc::new(Mutex::new(
+            Registry::at(&directory.path().join("registry.sqlite3")).unwrap(),
+        ));
+        let relays = Relays::default();
+        let (running, ends) = std::sync::mpsc::channel::<()>();
+        let first = Arc::new(Control::default());
+        first.set_relay_state(RelayState::Connected);
+        relays.state().watchers.insert(
+            "desktop".into(),
+            Watcher {
+                link: link(1),
+                control: first.clone(),
+                thread: std::thread::spawn(move || {
+                    let _ = ends.recv();
+                }),
+            },
+        );
+        let follow = |links: &[u8]| {
+            relays.state().follow(
+                links
+                    .iter()
+                    .map(|&key| ("desktop".to_owned(), link(key)))
+                    .collect(),
+                &Weak::new(),
+                &registry,
+            );
+        };
+        let current = || {
+            let state = relays.state();
+            let watcher = state.watchers.get("desktop").unwrap();
+            (watcher.link, watcher.control.clone())
+        };
+
+        // Saved again with the same key, it is the same link.
+        follow(&[1]);
+        assert!(!first.stopped());
+        assert!(Arc::ptr_eq(&current().1, &first));
+
+        follow(&[2]);
+        assert!(first.stopped());
+        let (by, second) = current();
+        assert_eq!(by, link(2));
+        assert!(!second.stopped());
+
+        follow(&[]);
+        assert!(second.stopped());
+        assert!(relays.state().watchers.is_empty());
+        drop(running);
+    }
+
+    /// A device's name can come to mean another computer while this daemon
+    /// runs. Its relay and replies go where the name points now.
+    #[test]
+    fn a_device_saved_again_for_another_computer_is_reached_there() {
+        const NAME: &str = "host::agent_execution::mailbox::devices::tests::a_device_saved_again_for_another_computer_is_reached_there";
+        if isolated(NAME).is_some() {
+            return;
+        }
+        // An SSH that writes down where it was sent, and reaches nothing.
+        let root = std::path::PathBuf::from(std::env::var_os("CAGENTS_EXECUTION_FIXTURE").unwrap());
+        let (ssh, sent) = (root.join("bin/ssh"), root.join("sent"));
+        std::fs::write(
+            &ssh,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nexit 255\n",
+                sent.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&ssh, std::os::unix::fs::PermissionsExt::from_mode(0o700))
+            .unwrap();
+        let trust = trust::trust_path().unwrap();
+        let link_to = |host: &str| {
+            crate::device::save(crate::device::Device {
+                name: "desktop".into(),
+                host: host.into(),
+                executable: "cagents".into(),
+            })
+            .unwrap();
+            let (peer, key) = (uuid::Uuid::nil(), LinkKey::generate().unwrap());
+            let link = LinkId::of(peer, &key);
+            let request = Request::SaveLink {
+                device: "desktop".into(),
+                peer,
+                key,
+                agents_allowed: true,
+            };
+            trust::process_at(&trust, request).unwrap();
+            link
+        };
+        let reach = |link| {
+            let reached = connect("desktop", link, Instant::now() + REQUEST, |_| Ok(()));
+            assert!(reached.is_err());
+            std::fs::read_to_string(&sent).unwrap()
+        };
+
+        let sent_first = reach(link_to("first.invalid"));
+        assert!(sent_first.contains("first.invalid"), "{sent_first}");
+        assert!(!sent_first.contains("second.invalid"), "{sent_first}");
+
+        // The person takes the device out of the file and saves its name for
+        // another computer.
+        let configuration = crate::device::configuration_path().unwrap();
+        std::fs::write(&configuration, r#"{"devices":[]}"#).unwrap();
+        let sent_second = reach(link_to("second.invalid"));
+        assert!(sent_second.contains("second.invalid"), "{sent_second}");
+    }
+
+    /// What a connection gives counts only while the link it was proved by
+    /// stands, also when that changes as the answer is awaited.
+    #[test]
+    fn mail_is_taken_only_by_the_link_that_stands() {
+        const NAME: &str = "host::agent_execution::mailbox::devices::tests::mail_is_taken_only_by_the_link_that_stands";
+        if isolated(NAME).is_some() {
+            return;
+        }
+        let now = super::super::super::now;
+        let (device, _, device_registry) = fixture();
+        let trust = trust::trust_path().unwrap();
+        let (peer, key) = (uuid::Uuid::new_v4(), LinkKey::generate().unwrap());
+        let save = |key: &LinkKey, agents_allowed| {
+            let request = Request::SaveLink {
+                device: "desktop".into(),
+                peer,
+                key: key.clone(),
+                agents_allowed,
+            };
+            trust::process_at(&trust, request).unwrap();
+        };
+        trust::process_at(
+            &trust,
+            Request::RegisterPeer {
+                peer,
+                label: "laptop".into(),
+                key: key.clone(),
+            },
+        )
+        .unwrap();
+        save(&key, true);
+        let local: SharedRegistry = Arc::new(Mutex::new(
+            Registry::at(&device_registry.with_file_name("here.sqlite3")).unwrap(),
+        ));
+        let device_registry = super::super::registry(&device).unwrap();
+        let here = Lineage(TerminalId::new());
+        let linked = peer_lineage(peer, here);
+        device_registry
+            .lock()
+            .unwrap()
+            .note_peer_lineage(peer, here, linked, now())
+            .unwrap();
+        local
+            .lock()
+            .unwrap()
+            .note_device_lineage("desktop", here)
+            .unwrap();
+        let post = |body| {
+            let message = mail(Lineage(TerminalId::new()), linked, None, body);
+            device_registry
+                .lock()
+                .unwrap()
+                .post_message(&message)
+                .unwrap();
+            device.mail_posted().notify();
+            message.id
+        };
+        let kept = |id| local.lock().unwrap().message(id).unwrap().is_some();
+        let (mut client, proved) = relay(&device, 71);
+        let (control, host) = (Control::default(), Arc::downgrade(&device));
+        let mut carried = || {
+            carry(
+                "desktop",
+                proved,
+                &mut client,
+                &mut BTreeSet::new(),
+                &control,
+                &host,
+                &local,
+            )
+            .is_ok()
+        };
+
+        // Saved again with the same key, it is the same link.
+        save(&key, true);
+        let id = post("Merged");
+        assert!(carried());
+        assert!(kept(id));
+
+        let id = std::thread::scope(|scope| {
+            let waiting = scope.spawn(&mut carried);
+            // Whether or not it asked by now, its answer comes after this.
+            std::thread::sleep(Duration::from_millis(50));
+            save(&LinkKey::generate().unwrap(), true);
+            let id = post("Go on");
+            assert!(!waiting.join().unwrap());
+            id
+        });
+        assert!(!kept(id));
+        assert!(!carried(), "and none after");
+        assert!(!kept(id));
+        // Nor does a connection made for the old link, and still open, get
+        // anything signed by the new one.
+        let still_open = device_connection(&device, 72);
+        let Err(refused) = prove(still_open, "desktop", proved.link, Instant::now() + REQUEST)
+        else {
+            panic!("the new link signed on the old one's connection");
+        };
+        assert!(
+            refused.to_string().contains("desktop was linked again"),
+            "{refused}"
+        );
+
+        save(&key, false);
+        assert!(!carried(), "nor while agents may not use it");
+        save(&key, true);
+        assert!(carried());
+        assert!(kept(id));
     }
 
     /// A device can leave out which session wrote, and give any title.
@@ -1564,6 +1853,7 @@ mod tests {
         relays.state().watchers.insert(
             "desktop".into(),
             Watcher {
+                link: link(1),
                 control: control.clone(),
                 thread: std::thread::spawn(|| {}),
             },
@@ -1682,6 +1972,7 @@ mod tests {
             state.watchers.insert(
                 "buildbox".into(),
                 Watcher {
+                    link: link(1),
                     control: c_connected.clone(),
                     thread: spawn_live(rx.clone()),
                 },
@@ -1689,6 +1980,7 @@ mod tests {
             state.watchers.insert(
                 "lab".into(),
                 Watcher {
+                    link: link(1),
                     control: c_backoff.clone(),
                     thread: spawn_live(rx.clone()),
                 },
@@ -1696,6 +1988,7 @@ mod tests {
             state.watchers.insert(
                 "legacy".into(),
                 Watcher {
+                    link: link(1),
                     control: c_update.clone(),
                     thread: spawn_live(rx.clone()),
                 },
@@ -1703,6 +1996,7 @@ mod tests {
             state.watchers.insert(
                 "removed".into(),
                 Watcher {
+                    link: link(1),
                     control: c_stopped,
                     thread: spawn_live(rx.clone()),
                 },

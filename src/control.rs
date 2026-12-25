@@ -3746,6 +3746,11 @@ impl ControlClient {
             ServerResponse::DeviceProof { peer, claim, proof } => (peer, claim, proof),
             response => return Err(unexpected_response("a device proof", &response)),
         };
+        // This computer may have linked the name to another one while this
+        // connection stood. Checked once signed, since a link is made only
+        // after its device is saved, so no later link's proof goes out here.
+        crate::device::verify_selected()
+            .map_err(|error| ControlError::DeviceAccess(error.to_string()))?;
         match self
             .device_proof_request(
                 ClientRequest::PeerAuthenticate { peer, claim, proof },

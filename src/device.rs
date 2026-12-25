@@ -469,6 +469,43 @@ impl ConnectionContext {
             closed: std::sync::atomic::AtomicBool::new(false),
         }
     }
+
+    /// The device's ID, once this process knows it.
+    fn known_id(&self) -> Option<identity::KnownId> {
+        self.binding.as_ref().and_then(identity::Binding::known)
+    }
+
+    /// Whether `saved` is still what this connects to, whose ID was `id`
+    /// before `saved` was read: one learned since is no change.
+    fn still_saved_as(&self, saved: &SavedDevice, id: Option<identity::KnownId>) -> bool {
+        saved.connects_with(&self.device) && id.is_none_or(|id| id.still_saved_as(saved.device_id))
+    }
+
+    /// Fails where the device's name was saved for another computer, or
+    /// taken away, since this was made, or where that can't be read. Asked
+    /// once connected: a device that gave no ID by then is not the one an ID
+    /// has been saved for since.
+    fn verify_saved(&self) -> io::Result<()> {
+        let Some(binding) = &self.binding else {
+            return Ok(());
+        };
+        let id = binding.known();
+        let name = &self.device.name;
+        let saved = read_configuration(binding.configuration())?
+            .document
+            .devices;
+        if saved.iter().any(|saved| {
+            saved.device.name == *name
+                && (id.is_some() || saved.device_id.is_none())
+                && self.still_saved_as(saved, id)
+        }) {
+            return Ok(());
+        }
+        Err(io::Error::other(format!(
+            "{name} was changed among this computer's saved devices after this command connected to it. Run the command again"
+        )))
+    }
+
     fn close(&self) {
         // Serialize closure with bridge initialization. Existing consumers may
         // retain their streams, but no caller can reopen a closed context.
@@ -541,6 +578,28 @@ impl DeviceRegistry {
         DeviceEndpoint(Some(*entry))
     }
 
+    /// Closes `stale`, whose profile was changed since, and only then puts
+    /// `context` in its place, so the two are never open at once. Whoever
+    /// still holds the old endpoint finds it closed.
+    fn replace(
+        &self,
+        stale: &'static ConnectionContext,
+        context: ConnectionContext,
+    ) -> DeviceEndpoint {
+        // Closing waits for the bridge's transport, so not under the lock.
+        stale.close();
+        let mut remotes = self.remotes.write().unwrap_or_else(|p| p.into_inner());
+        if let Some(current) = remotes.get(&context.device.name)
+            && !std::ptr::eq(*current, stale)
+        {
+            // Another caller was first.
+            return DeviceEndpoint(Some(*current));
+        }
+        let context: &'static ConnectionContext = Box::leak(Box::new(context));
+        remotes.insert(context.device.name.clone(), context);
+        DeviceEndpoint(Some(context))
+    }
+
     pub fn primary(&self) -> DeviceEndpoint {
         DeviceEndpoint(self.primary.get().copied())
     }
@@ -548,31 +607,59 @@ impl DeviceRegistry {
     /// The endpoint of the saved device `name`, connecting it to this process
     /// if it is not already. Its first handshake binds or verifies the
     /// profile's device ID, as the primary's does. Starting no bridge, this
-    /// reads only the profile.
+    /// reads only the profile. One connected before its profile or its ID was
+    /// changed is connected anew, except the primary, which the process stays
+    /// with. None is given that isn't saved, or while that can't be read.
     pub fn connect_saved(&self, name: &str) -> io::Result<DeviceEndpoint> {
         self.connect_saved_from(configuration_path()?, name)
     }
 
     fn connect_saved_from(&self, configuration: PathBuf, name: &str) -> io::Result<DeviceEndpoint> {
         validate_name(name)?;
-        if let Some(context) = self.remotes().get(name) {
-            return Ok(DeviceEndpoint(Some(*context)));
+        loop {
+            // Read before the file, so an ID the context learns meanwhile is
+            // not taken for a change.
+            let connected = self
+                .remotes()
+                .get(name)
+                .map(|context| (*context, context.known_id()));
+            if let Some((context, _)) = connected
+                && self
+                    .primary
+                    .get()
+                    .is_some_and(|primary| std::ptr::eq(*primary, context))
+            {
+                return Ok(DeviceEndpoint(Some(context)));
+            }
+            let loaded = read_configuration(&configuration)?;
+            let saved = loaded
+                .document
+                .devices
+                .into_iter()
+                .find(|saved| saved.device.name == name)
+                .ok_or_else(|| io::Error::other(format!("unknown device {name:?}")))?;
+            if let Some((context, id)) = connected
+                && context.still_saved_as(&saved, id)
+            {
+                return Ok(DeviceEndpoint(Some(context)));
+            }
+            let mirrored = saved.device_id.is_some()
+                && loaded.bindings.bindings.get(&saved.device.name).copied() == saved.device_id;
+            let binding = identity::Binding::with_mirror_state(
+                configuration.clone(),
+                saved.device_id,
+                mirrored,
+            );
+            let device = saved.into_connectable()?;
+            let context = ConnectionContext::with_binding(device, Some(binding));
+            match connected {
+                Some((stale, _)) => self.replace(stale, context),
+                None => self.insert(context),
+            };
+            crate::descriptor_limit::raise();
+            // Another caller may have been first, with a profile it read
+            // before a change, so what is connected now is checked again.
         }
-        let loaded = read_configuration(&configuration)?;
-        let saved = loaded
-            .document
-            .devices
-            .into_iter()
-            .find(|saved| saved.device.name == name)
-            .ok_or_else(|| io::Error::other(format!("unknown device {name:?}")))?;
-        let mirrored = saved.device_id.is_some()
-            && loaded.bindings.bindings.get(&saved.device.name).copied() == saved.device_id;
-        let binding =
-            identity::Binding::with_mirror_state(configuration, saved.device_id, mirrored);
-        let device = saved.into_connectable()?;
-        let endpoint = self.insert(ConnectionContext::with_binding(device, Some(binding)));
-        crate::descriptor_limit::raise();
-        Ok(endpoint)
     }
 
     /// The remote endpoint registered under `name`, if any.
@@ -738,6 +825,12 @@ pub fn registry() -> &'static DeviceRegistry {
 
 fn primary_context() -> Option<&'static ConnectionContext> {
     registry().primary().0
+}
+/// Fails once the name of the device this process selected is saved for
+/// another computer, or is no longer saved: a link made since is not for the
+/// one this process is connected to.
+pub(crate) fn verify_selected() -> io::Result<()> {
+    primary_context().map_or(Ok(()), ConnectionContext::verify_saved)
 }
 /// Whether the primary daemon runs on another device.
 pub fn is_remote() -> bool {
