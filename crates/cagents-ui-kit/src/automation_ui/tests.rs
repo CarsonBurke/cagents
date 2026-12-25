@@ -4239,7 +4239,7 @@ fn restoring_a_built_in_keeps_the_archived_account_it_uses() {
             .draft
             .as_ref()
             .unwrap()
-            .definition(&state.models)
+            .definition(&state.models, &[])
             .unwrap()
             .agent
             .account,
