@@ -104,9 +104,9 @@ pub struct Report {
     pub loss: Loss,
 }
 
-/// Leaves `report` beside the registry at `path` for the next window to
-/// [take](take_report).
-pub fn report(path: &Path, report: &Report) {
+/// Leaves word beside the database at `path` of what the replacement about to
+/// take its place lacks. Written first, so that a stop doesn't lose it.
+fn report(path: &Path, report: &Report) {
     let path = report_path(path);
     let written = serde_json::to_vec(report)
         .map_err(io::Error::from)
@@ -117,6 +117,12 @@ pub fn report(path: &Path, report: &Report) {
     if let Err(error) = written {
         tracing::warn!(%error, "could not leave word of a damaged database");
     }
+}
+
+/// What the database at [`replacement`] lacks, noted beside it until it takes
+/// the damaged one's place.
+fn loss_path(path: &Path) -> PathBuf {
+    beside(&replacement(path), ".loss")
 }
 
 /// The report left beside the registry at `path`, for one window alone.
@@ -159,14 +165,21 @@ pub fn replacement(path: &Path) -> PathBuf {
 }
 
 /// Puts the database made at [`replacement`], which nothing has open any more,
-/// in the place of the damaged one at `path`. Returns where that one is kept.
+/// in the place of the damaged one at `path`, and leaves a [`Report`] of what
+/// it lacks, if anybody has to know. Returns where the damaged one is kept.
 ///
 /// Stopped at any point, it has either not begun or is [finished](finish) by
 /// the next start.
-pub fn replace(path: &Path) -> io::Result<PathBuf> {
+pub fn replace(path: &Path, loss: Option<Loss>) -> io::Result<PathBuf> {
     fold_log(&replacement(path))?;
+    let noted = loss_path(path);
+    remove_if_exists(&noted)?;
+    if let Some(loss) = loss {
+        crate::secure_file::open_private_append_file(&noted)?
+            .write_all(&serde_json::to_vec(&loss)?)?;
+    }
     let kept = keep(path)?;
-    swap(path)?;
+    swap(path, &kept)?;
     Ok(kept)
 }
 
@@ -182,7 +195,7 @@ pub fn finish(path: &Path) -> io::Result<Option<PathBuf>> {
         return Ok(None);
     };
     keep_logs(path, &kept)?;
-    swap(path)?;
+    swap(path, &kept)?;
     tracing::warn!(kept = %kept.display(), "finished replacing a damaged database");
     Ok(Some(kept))
 }
@@ -211,9 +224,21 @@ fn fold_log(path: &Path) -> io::Result<()> {
     File::open(path)?.sync_all()
 }
 
-/// Puts the replacement in the place of the damaged database, all of which has
-/// a second name.
-fn swap(path: &Path) -> io::Result<()> {
+/// Puts the replacement in the place of the damaged database, all of which is
+/// `kept` under a second name.
+fn swap(path: &Path, kept: &Path) -> io::Result<()> {
+    let noted = loss_path(path);
+    if let Ok(loss) = fs::read(&noted)
+        && let Ok(loss) = serde_json::from_slice(&loss)
+    {
+        report(
+            path,
+            &Report {
+                kept: kept.to_owned(),
+                loss,
+            },
+        );
+    }
     for suffix in LOGS {
         remove_if_exists(&beside(path, suffix))?;
     }
@@ -225,6 +250,7 @@ fn swap(path: &Path) -> io::Result<()> {
     for suffix in LOGS {
         remove_if_exists(&beside(&replacement, suffix))?;
     }
+    remove_if_exists(&noted)?;
     remove_if_exists(&note_path(path))?;
     sync_parent(path)
 }

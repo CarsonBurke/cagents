@@ -64,7 +64,7 @@ pub(crate) fn replace_damaged(
         damaged_database::remove(&replacement)?;
         drop(StateStore::open(&replacement, boot_id.clone())?);
     }
-    let kept = damaged_database::replace(path)?;
+    let kept = damaged_database::replace(path, None)?;
     tracing::warn!(
         kept = %kept.display(),
         rows,

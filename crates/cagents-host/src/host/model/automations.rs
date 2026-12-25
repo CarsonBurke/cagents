@@ -209,7 +209,8 @@ pub(super) fn close_project(
 /// Ends every run under way for `why`, once what a damaged registry said of
 /// some is lost: which of them already ran can't be told any more. With
 /// `pause`, what started them is lost as well, so each automation waits for
-/// the person to turn it on again, from then on.
+/// the person to turn it on again, from then on. Each is left as one they can
+/// turn on, edit and remove.
 pub(super) fn end_after_damage(
     tx: &Transaction<'_>,
     why: &str,
@@ -242,6 +243,30 @@ pub(super) fn end_after_damage(
         let mut automation: Automation = decode(&record)?;
         automation.active_firing = None;
         automation.also_active.clear();
+        // Only the run that did it, which is let go of, could lift it.
+        automation.blocked = None;
+        if let Some(agent) = automation.reuse_agent
+            && !row_exists(tx, "SELECT 1 FROM agents WHERE id=?1", [agent.to_string()])?
+        {
+            automation.reuse_agent = None;
+        }
+        if !row_exists(
+            tx,
+            "SELECT 1 FROM automation_revisions WHERE automation=?1 AND revision=?2",
+            params![automation.id.to_string(), automation.execution_revision],
+        )? {
+            tx.execute(
+                "INSERT INTO automation_revisions(automation,revision,definition,target_identity)
+                 VALUES(?1,?2,?3,?4)",
+                params![
+                    automation.id.to_string(),
+                    automation.execution_revision,
+                    encode(&automation.definition)?,
+                    encode(&TargetIdentity::from(automation.target_identity.clone()))?
+                ],
+            )
+            .map_err(|error| error.to_string())?;
+        }
         let paused = pause && automation.enabled;
         if paused {
             automation.enabled = false;
@@ -255,6 +280,16 @@ pub(super) fn end_after_damage(
         }
     }
     Ok(())
+}
+
+fn row_exists(
+    tx: &Transaction<'_>,
+    query: &str,
+    of: impl rusqlite::Params,
+) -> Result<bool, String> {
+    tx.prepare_cached(query)
+        .and_then(|mut statement| statement.exists(of))
+        .map_err(|error| error.to_string())
 }
 
 /// Whether an event in any project starts `automation`, such as one that

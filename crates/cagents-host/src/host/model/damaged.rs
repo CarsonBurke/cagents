@@ -7,16 +7,16 @@
 use std::{collections::BTreeSet, path::Path};
 
 use rusqlite::{
-    Connection, OpenFlags, Transaction, TransactionBehavior, params_from_iter,
+    Connection, ErrorCode, OpenFlags, Transaction, TransactionBehavior, params_from_iter,
     types::{Value, ValueRef},
 };
 
-use crate::damaged_database::{self, Loss, Report};
+use crate::damaged_database::{self, Loss};
 
 /// Replaces the registry at `path`, which nothing has open, if it is damaged,
-/// and leaves word of it for a window. Returns whether it was. Stopped at any
-/// point, it has either not begun to replace the file or is
-/// [finished](damaged_database::finish) by the next start.
+/// and leaves word of it for a window. Returns whether it was. Stopped or
+/// failed at any point, it has either not begun to replace the file or is
+/// [finished](damaged_database::finish) later.
 pub(super) fn repair(path: &Path) -> Result<bool, String> {
     let Some(damage) = damaged_database::find(path).map_err(|error| error.to_string())? else {
         return Ok(false);
@@ -38,21 +38,22 @@ pub(super) fn repair(path: &Path) -> Result<bool, String> {
     // Brings a registry of an earlier version up to this one's, and refuses
     // one whose layout isn't what its version says.
     let mut db = super::schema::open(&replacement)?;
+    let now_ms = crate::chat::now_ms().unwrap_or(0);
     let loss = match &lost {
+        // Nobody has to know of an index made anew.
         Some(lost) if lost.is_empty() => None,
         Some(lost) => {
             tracing::error!(tables = ?lost, "rows of the workspace registry could not be read");
-            Some(settle(&mut db, lost, crate::chat::now_ms().unwrap_or(0))?)
+            Some(settle(&mut db, lost, now_ms)?)
         }
-        None => Some(Loss::Everything),
+        None => {
+            add_no_builtin(&db, now_ms).map_err(|error| error.to_string())?;
+            Some(Loss::Everything)
+        }
     };
     db.close().map_err(|(_, error)| error.to_string())?;
-    let kept = damaged_database::replace(path).map_err(|error| error.to_string())?;
+    let kept = damaged_database::replace(path, loss).map_err(|error| error.to_string())?;
     tracing::warn!(kept = %kept.display(), ?loss, "replaced the damaged workspace registry");
-    // Nobody has to know of an index made anew.
-    if let Some(loss) = loss {
-        damaged_database::report(path, &Report { kept, loss });
-    }
     Ok(true)
 }
 
@@ -69,6 +70,7 @@ fn settle(db: &mut Connection, lost: &[String], now_ms: u64) -> Result<Loss, Str
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|error| error.to_string())?;
     restore_projects(&tx).map_err(|error| error.to_string())?;
+    remove_unowned_views(&tx).map_err(|error| error.to_string())?;
     remove_orphans(&tx).map_err(|error| error.to_string())?;
 
     let lost = |of: fn(&str) -> bool| lost.iter().any(|table| of(table));
@@ -99,14 +101,7 @@ fn settle(db: &mut Connection, lost: &[String], now_ms: u64) -> Result<Loss, Str
         .map_err(|error| error.to_string())?;
     }
     if lost(|table| table == "automation_builtins_added") {
-        // One the person removed would come back.
-        for key in crate::automations::builtin::KEYS {
-            tx.execute(
-                "INSERT OR IGNORE INTO automation_builtins_added(key, added_ms) VALUES (?1, ?2)",
-                (key, now_ms),
-            )
-            .map_err(|error| error.to_string())?;
-        }
+        add_no_builtin(&tx, now_ms).map_err(|error| error.to_string())?;
     }
     renew(&tx).map_err(|error| error.to_string())?;
     tx.commit().map_err(|error| error.to_string())?;
@@ -117,6 +112,18 @@ fn settle(db: &mut Connection, lost: &[String], now_ms: u64) -> Result<Loss, Str
     } else {
         Loss::Arrangement
     })
+}
+
+/// Has no built-in automation added by itself. One the person removed or turned
+/// off could come back, and even be on; they can add one from the list.
+fn add_no_builtin(db: &Connection, now_ms: u64) -> rusqlite::Result<()> {
+    for key in crate::automations::builtin::KEYS {
+        db.execute(
+            "INSERT OR IGNORE INTO automation_builtins_added(key, added_ms) VALUES (?1, ?2)",
+            (key, now_ms),
+        )?;
+    }
+    Ok(())
 }
 
 /// Ends every run that isn't over, and what would have one go on.
@@ -140,13 +147,15 @@ fn end_runs(tx: &Transaction<'_>, now_ms: u64) -> rusqlite::Result<()> {
     )
 }
 
-/// Gives channels whose project is lost that project back, by its folder's
-/// name, rather than losing them with it.
+/// Gives the channels and views of a lost project that project back, by its
+/// folder's name, rather than losing them with it.
 fn restore_projects(tx: &Transaction<'_>) -> rusqlite::Result<()> {
     let lost = tx
         .prepare(
-            "SELECT DISTINCT repository FROM channels
-             WHERE repository NOT IN (SELECT repository FROM projects)
+            "SELECT repository FROM (
+                 SELECT repository FROM channels
+                 UNION SELECT repository FROM view_scopes WHERE repository IS NOT NULL
+             ) WHERE repository NOT IN (SELECT repository FROM projects)
                AND repository NOT IN (SELECT repository FROM closed_projects)
              ORDER BY repository",
         )?
@@ -167,6 +176,34 @@ fn restore_projects(tx: &Transaction<'_>) -> rusqlite::Result<()> {
         )?;
     }
     Ok(())
+}
+
+/// Removes the views whose channel or project is lost, and what is left of lost
+/// ones. What was closed in them stays closed, but not what was open: a window
+/// that has it offers it again.
+fn remove_unowned_views(tx: &Transaction<'_>) -> rusqlite::Result<()> {
+    tx.execute_batch(
+        "INSERT OR IGNORE INTO scope_retired_panes(pane)
+             SELECT pane FROM retired_panes
+             WHERE scope NOT IN (SELECT id FROM view_scopes)
+               AND pane NOT IN (SELECT id FROM panes);
+         INSERT OR IGNORE INTO detached_view_operations(operation)
+             SELECT operation FROM view_operations
+             WHERE scope NOT IN (SELECT id FROM view_scopes);
+         CREATE TEMP TABLE open_unowned AS
+             SELECT id FROM panes WHERE scope IN (
+                 SELECT id FROM view_scopes
+                 WHERE channel NOT IN (SELECT id FROM channels)
+                    OR repository NOT IN (SELECT repository FROM projects)
+             ) AND id NOT IN (SELECT pane FROM scope_retired_panes);
+         -- Its triggers retire every pane of the view, as when a person
+         -- deletes a channel.
+         DELETE FROM view_scopes
+             WHERE channel NOT IN (SELECT id FROM channels)
+                OR repository NOT IN (SELECT repository FROM projects);
+         DELETE FROM scope_retired_panes WHERE pane IN (SELECT id FROM open_unowned);
+         DROP TABLE open_unowned;",
+    )
 }
 
 /// Removes the rows whose parent couldn't be read, and then theirs.
@@ -270,8 +307,12 @@ fn clone(from: &Path, into: &Path) -> rusqlite::Result<Vec<String>> {
 
     let damaged_trees = damaged_trees(&from);
     let mut lost = Vec::new();
+    // With the indexes, so that a row damage made a second of its kind is one
+    // that can't be read.
+    for object in of_kind("table").chain(of_kind("index")) {
+        tx.execute_batch(&object.sql)?;
+    }
     for table in of_kind("table") {
-        tx.execute_batch(&table.sql)?;
         if !copy_table(&from, &tx, &table.name)? || damaged_trees.contains(&table.root_page) {
             lost.push(table.name.clone());
         }
@@ -280,7 +321,7 @@ fn clone(from: &Path, into: &Path) -> rusqlite::Result<Vec<String>> {
         lost.push("sqlite_sequence".into());
     }
     // A trigger would act on the rows as they are copied.
-    for object in ["index", "view", "trigger"].into_iter().flat_map(of_kind) {
+    for object in ["view", "trigger"].into_iter().flat_map(of_kind) {
         tx.execute_batch(&object.sql)?;
     }
     for value in ["user_version", "application_id"] {
@@ -362,6 +403,9 @@ fn copy_table(from: &Connection, into: &Transaction<'_>, table: &str) -> rusqlit
         vec!["?"; names.len()].join(", ")
     ))?;
 
+    // Most rows are one JSON value beside what is looked up of it.
+    let record = names.iter().position(|name| *name == "\"record\"");
+
     let mut whole = true;
     for direction in ["ASC", "DESC"] {
         let order = order
@@ -388,8 +432,22 @@ fn copy_table(from: &Connection, into: &Transaction<'_>, table: &str) -> rusqlit
             let values = (0..names.len())
                 .map(|column| row.get_ref(column).map(readable))
                 .collect::<rusqlite::Result<Option<Vec<_>>>>()?;
-            let inserted = match values {
-                Some(values) => insert.execute(params_from_iter(values))? == 1,
+            let values = values.filter(|values| {
+                !matches!(
+                    record.map(|record| &values[record]),
+                    Some(Value::Text(record))
+                        if serde_json::from_str::<serde::de::IgnoredAny>(record).is_err()
+                )
+            });
+            let inserted = match values.map(|values| insert.execute(params_from_iter(values))) {
+                Some(Ok(rows)) => rows == 1,
+                // A value damage changed into one the column can't hold.
+                Some(Err(error))
+                    if error.sqlite_error_code() == Some(ErrorCode::ConstraintViolation) =>
+                {
+                    false
+                }
+                Some(Err(error)) => return Err(error),
                 None => false,
             };
             // The second pass meets rows the first one copied.
@@ -439,6 +497,8 @@ fn readable(value: ValueRef<'_>) -> Option<Value> {
         ValueRef::Null => Value::Null,
         ValueRef::Integer(value) => Value::Integer(value),
         ValueRef::Real(value) => Value::Real(value),
+        // A page that was lost and reads as zeros leaves some in the text.
+        ValueRef::Text(text) if text.contains(&0) => return None,
         ValueRef::Text(text) => Value::Text(std::str::from_utf8(text).ok()?.to_owned()),
         ValueRef::Blob(bytes) => Value::Blob(bytes.to_vec()),
     })

@@ -755,15 +755,15 @@ pub(super) fn damaged_window_notice(kept: &std::path::Path) -> TransientNotice {
 pub(super) fn damaged_registry_notice(report: &crate::damaged_database::Report) -> TransientNotice {
     use crate::damaged_database::Loss;
     let lost = match report.loss {
-        Loss::Arrangement => "Panes, channels or projects that no window had open can be missing.",
+        Loss::Arrangement => "Panes, channels, projects or saved commands can be missing.",
         Loss::Work => {
-            "Agents that were working are marked as interrupted, so nothing is done twice. Panes, channels or projects that no window had open can be missing."
+            "Agents that were working are marked as interrupted, so nothing is done twice. Messages that were waiting for an agent, panes, channels, projects or saved commands can be missing."
         }
         Loss::Automations => {
-            "Automations are off so that none runs twice: check them and turn on the ones you want. Agents that were working are marked as interrupted, and panes, channels or projects that no window had open can be missing."
+            "Automations are off so that none runs twice: check them and turn on the ones you want. Agents that were working are marked as interrupted. Messages that were waiting for an agent, panes, channels, projects or saved commands can be missing."
         }
         Loss::Everything => {
-            "Automations and the agents' records couldn't be read, and panes, channels or projects that no window had open are missing."
+            "Your automations, saved commands and the agents' records couldn't be read. Panes, channels and projects come back only as far as a window had them open."
         }
     };
     TransientNotice::warning(

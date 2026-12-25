@@ -12,8 +12,13 @@ use crate::{
     },
     damaged_database::{self, Loss, Report},
     host::model::{Registry, Retained},
-    model::ProjectKind,
-    workspace_model::ModelEdit,
+    model::{
+        BrowserId, BrowserRestoreFidelity, BrowserSession, CardId, CardKind, ChannelId, ProjectKind,
+    },
+    workspace_model::{
+        ModelEdit,
+        views::{Pane, Scope},
+    },
 };
 
 const UNFINISHED: &str =
@@ -224,7 +229,7 @@ fn a_service_starts_after_a_page_of_any_table_is_damaged() {
             Loss::Everything => panic!("{table} is one table"),
         }
         let expected = match table.as_str() {
-            "projects" | "channels" | "views" | "view_scopes" | "metadata" => {
+            "projects" | "channels" | "panes" | "view_scopes" | "metadata" => {
                 Some(Loss::Arrangement)
             }
             "agents" | "agent_runs" | "agent_dispatches" | "messages" => Some(Loss::Work),
@@ -293,6 +298,223 @@ fn a_lost_project_comes_back_by_the_name_of_its_folder() {
         .collect::<Vec<_>>();
     assert_eq!(names, ["Fixture"]);
     assert_eq!(model.channels.len(), channels.len());
+}
+
+/// A channel with one pane open and one closed, in the registry at `path`.
+fn with_a_channel(path: &Path) -> (ModelEdit, Scope, [Pane; 2]) {
+    let mut registry = Registry::at(path).unwrap();
+    let repository = registry.model().unwrap().projects[0].repository.clone();
+    let id = ChannelId::new();
+    let create = ModelEdit::CreateChannel {
+        id,
+        repository,
+        title: "Release review".into(),
+        title_source: Default::default(),
+        checkout: None,
+    };
+    registry.apply(&create).unwrap();
+    let panes = ["open", "closed"].map(|title| Pane {
+        id: CardId::new(),
+        title: title.into(),
+        user_title: None,
+        agent_title: None,
+        pending_terminal_start: false,
+        width_fraction: 0.5,
+        scope: None,
+        kind: CardKind::Browser(BrowserSession {
+            id: BrowserId::new(),
+            current_url: format!("https://example.com/{title}").parse().unwrap(),
+            history: vec![],
+            history_index: 0,
+            scroll_x: 0.,
+            scroll_y: 0.,
+            fidelity: BrowserRestoreFidelity::UrlOnly,
+        }),
+    });
+    let scope = Scope::Channel(id);
+    for closed in [vec![], vec![panes[1].id]] {
+        registry
+            .apply(&ModelEdit::SeedView {
+                scope: scope.clone(),
+                panes: panes.to_vec(),
+                closed,
+            })
+            .unwrap();
+    }
+    drop(registry);
+    Connection::open(path)
+        .unwrap()
+        .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
+        .unwrap();
+    (create, scope, panes)
+}
+
+/// A window that has a lost view offers it again. What was open comes back,
+/// and what the person had closed doesn't.
+#[test]
+fn a_window_brings_back_the_open_panes_of_a_lost_channel_but_no_closed_one() {
+    let source = tempfile::tempdir().unwrap();
+    let saved = saved_registry(source.path());
+    let (create, scope, panes) = with_a_channel(&saved);
+    for (table, page) in trees(&saved, "table") {
+        if !matches!(table.as_str(), "channels" | "view_scopes" | "panes") {
+            continue;
+        }
+        let directory = tempfile::tempdir().unwrap();
+        let path = damaged_copy(&saved, page, directory.path());
+        let mut registry = start(&path, &table);
+        if table == "channels" {
+            registry.apply(&create).unwrap();
+        }
+        registry
+            .apply(&ModelEdit::SeedView {
+                scope: scope.clone(),
+                panes: panes.to_vec(),
+                closed: vec![],
+            })
+            .unwrap();
+        let shown = panes.each_ref().map(|pane| {
+            registry
+                .db
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM panes WHERE id = ?1)",
+                    [pane.id.to_string()],
+                    |row| row.get::<_, bool>(0),
+                )
+                .unwrap()
+        });
+        assert_eq!(shown, [true, false], "{table}");
+    }
+}
+
+/// An automation may wait for a run that nothing remembers after the damage.
+/// The person can turn it on all the same.
+#[test]
+fn an_automation_held_back_by_a_lost_run_can_be_turned_on_again() {
+    let source = tempfile::tempdir().unwrap();
+    let saved = saved_registry(source.path());
+    let db = Connection::open(&saved).unwrap();
+    db.execute(
+        "UPDATE automations SET record = json_set(record, '$.blocked', 'Its last run was cut off')",
+        [],
+    )
+    .unwrap();
+    db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
+        .unwrap();
+    drop(db);
+    for (table, page) in trees(&saved, "table") {
+        if !matches!(
+            table.as_str(),
+            "automation_firings" | "automation_revisions" | "agents"
+        ) {
+            continue;
+        }
+        let directory = tempfile::tempdir().unwrap();
+        let path = damaged_copy(&saved, page, directory.path());
+        let mut registry = start(&path, &table);
+        let record: String = registry
+            .db
+            .query_row("SELECT record FROM automations", [], |row| row.get(0))
+            .unwrap();
+        let automation: crate::automations::Automation = serde_json::from_str(&record).unwrap();
+        assert_eq!(automation.blocked, None, "{table}");
+        let due = Some(Occurrence {
+            due_ms: 120_000,
+            local: "a later fixture minute".into(),
+        });
+        let on = registry
+            .set_automation_enabled(automation.id, automation.revision, due, true, 6_000)
+            .unwrap_or_else(|error| panic!("{table} is damaged: {error}"));
+        assert!(on.enabled, "{table}");
+        let revision = count(
+            &registry.db,
+            "SELECT count(*) FROM automations JOIN automation_revisions AS kept
+             ON kept.automation = automations.id
+             AND kept.revision = json_extract(automations.record, '$.execution_revision')",
+        );
+        assert_eq!(revision, 1, "{table}");
+    }
+}
+
+/// Damage inside a value leaves a file SQLite can read, but not what it says.
+#[test]
+fn a_record_that_makes_no_sense_any_more_is_lost_alone() {
+    let source = tempfile::tempdir().unwrap();
+    let saved = saved_registry(source.path());
+    let (_, page) = trees(&saved, "index").remove(0);
+    let directory = tempfile::tempdir().unwrap();
+    let path = damaged_copy(&saved, page, directory.path());
+    let mut bytes = std::fs::read(&path).unwrap();
+    let prompt = b"\"Read the fixture, waiting\"";
+    let mut garbled = 0;
+    for at in 0..bytes.len() - prompt.len() {
+        if bytes[at..].starts_with(prompt) {
+            bytes[at] = b' ';
+            garbled += 1;
+        }
+    }
+    assert!(garbled > 0);
+    std::fs::write(&path, bytes).unwrap();
+    let registry = start(&path, "a record");
+    assert_eq!(
+        damaged_database::take_report(&path).unwrap().loss,
+        Loss::Work
+    );
+    assert_eq!(count(&registry.db, "SELECT count(*) FROM agent_runs"), 2);
+    assert_eq!(count(&registry.db, UNFINISHED), 0);
+}
+
+/// Some damage lets a service work for a long time. Where the file can't be
+/// replaced, it goes on doing so.
+#[test]
+fn a_service_that_can_run_starts_although_its_registry_cannot_be_replaced() {
+    let source = tempfile::tempdir().unwrap();
+    let saved = saved_registry(source.path());
+    let mut started = 0;
+    for (index, page) in trees(&saved, "index") {
+        let alone = tempfile::tempdir().unwrap();
+        let runs = Registry::at(&damaged_copy(&saved, page, alone.path())).is_ok();
+        let directory = tempfile::tempdir().unwrap();
+        let path = damaged_copy(&saved, page, directory.path());
+        // As many as are kept.
+        for copy in ["", "-2", "-3", "-4", "-5", "-6", "-7", "-8"] {
+            let copy = format!("model.sqlite3.damaged{copy}");
+            std::fs::write(directory.path().join(copy), b"an earlier one").unwrap();
+        }
+        damaged_database::note(&path);
+        assert_eq!(Registry::open_or_repair_at(&path).is_ok(), runs, "{index}");
+        started += usize::from(runs);
+    }
+    assert!(started > 0);
+}
+
+/// A stop once the damaged file has its second name, before the replacement
+/// took its place.
+#[test]
+fn a_replacement_cut_short_is_finished_and_still_tells_what_is_lost() {
+    let source = tempfile::tempdir().unwrap();
+    let saved = saved_registry(source.path());
+    let (_, page) = trees(&saved, "table").remove(0);
+    let directory = tempfile::tempdir().unwrap();
+    let path = damaged_copy(&saved, page, directory.path());
+    let replacement = damaged_database::replacement(&path);
+    std::fs::copy(&saved, &replacement).unwrap();
+    let mut noted = replacement.into_os_string();
+    noted.push(".loss");
+    std::fs::write(&noted, serde_json::to_vec(&Loss::Work).unwrap()).unwrap();
+    let kept = directory.path().join("model.sqlite3.damaged");
+    std::fs::hard_link(&path, &kept).unwrap();
+
+    let registry = Registry::open_or_repair_at(&path).unwrap();
+    assert_eq!(count(&registry.db, UNFINISHED), 3);
+    assert_eq!(
+        damaged_database::take_report(&path),
+        Some(Report {
+            kept,
+            loss: Loss::Work
+        })
+    );
+    assert!(!Path::new(&noted).exists());
 }
 
 /// Without the list of its tables nothing of a file can be read. It is kept,

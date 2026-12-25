@@ -487,7 +487,8 @@ channel's lost project comes back under its folder's name. Nothing may run
 twice:
 
 - if rows about agents, runs or messages are lost, every unfinished run ends as
-  interrupted, and nothing waits to be sent any more;
+  interrupted. If they are runs, messages that waited for an agent aren't sent
+  any more, since it may have them;
 - if rows about automations are lost, they are also turned off, since what
   they already did can't be told.
 

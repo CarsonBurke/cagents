@@ -485,8 +485,14 @@ impl Registry {
 
     fn open_or_repair_at(path: &Path) -> Result<Self, String> {
         crate::damaged_database::finish(path).map_err(|error| error.to_string())?;
-        if crate::damaged_database::noted(path).is_some() {
-            damaged::repair(path)?;
+        if crate::damaged_database::noted(path).is_some()
+            && let Err(error) = damaged::repair(path)
+        {
+            // It may have worked until now, so a full disk that keeps it from
+            // being replaced needn't keep the service from starting. Only one
+            // whose replacement began can't be opened.
+            tracing::error!(%error, "the damaged workspace registry could not be replaced");
+            crate::damaged_database::finish(path).map_err(|error| error.to_string())?;
         }
         Self::at(path).or_else(|error| {
             // A registry that isn't there has nothing to look at.
