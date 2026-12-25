@@ -241,6 +241,60 @@ fn an_earlier_boot_chat_has_stopped_unless_cagents_would_start_it() {
     assert_idle(&host);
 }
 
+/// Work a chat was cut off in goes on in another chat, which the agent is
+/// bound to from then on. A window that still shows the first one isn't told
+/// that it stopped.
+#[test]
+fn a_chat_whose_work_goes_on_in_another_has_not_stopped() {
+    use super::retained_resume::ended_saved_chat;
+    use crate::agent_execution::Update;
+
+    let host = host();
+    let fixture = retained_source(&host, "earlier-boot");
+    let source = &fixture.source;
+    open_project(&host, fixture.directory.path());
+    let registry = registry(&host);
+    {
+        let mut registry = registry.lock().unwrap();
+        let accepted = registry
+            .submit_agent(
+                &Origin::User,
+                &submit(fixture.directory.path(), "goes-on-elsewhere"),
+                1,
+            )
+            .unwrap();
+        let (agent, run) = (accepted.agent.id, accepted.run.id);
+        let bound = HostedSession::Chat(source.clone());
+        registry.bind_agent(agent, None, bound.clone()).unwrap();
+        let started = |key: &str| Update::Started {
+            provider_key: key.into(),
+        };
+        registry
+            .update_agent_run(run, accepted.run.revision, started("turn"), 2)
+            .unwrap();
+        registry.interrupt_unproven_agent_runs(3).unwrap();
+
+        let mut successor = source.clone();
+        successor.id = TerminalId::new();
+        let agent = registry
+            .bind_agent(agent, Some(&bound), HostedSession::Chat(successor))
+            .unwrap();
+        let again = Accepted {
+            agent,
+            run: registry.agent_run(run).unwrap(),
+            created: true,
+        };
+        assert!(registry.claim_agent_dispatch(&again, 4).unwrap());
+        let revision = registry.agent_run(run).unwrap().revision;
+        registry
+            .update_agent_run(run, revision, started("next turn"), 5)
+            .unwrap();
+        assert!(registry.agent_for_session(source.id).unwrap().is_none());
+    }
+    assert!(!ended_saved_chat(&host, source));
+    assert_idle(&host);
+}
+
 /// An open agent bound to `source`, with the run daemon startup could not
 /// prove finished, and no daemon stop recorded: what a crash leaves.
 pub(super) fn lost_agent(

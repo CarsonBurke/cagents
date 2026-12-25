@@ -538,15 +538,15 @@ pub(super) fn ended_saved_chat(host: &SharedHost, source: &Session) -> bool {
         let registry = super::super::agent_execution::registry(host)?;
         let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
         // An agent is bound to its chat only once its launch is confirmed.
-        if registry.has_agent_launch_for_session(source.id)? {
+        // One whose work goes on in another chat is bound to that one.
+        if registry.has_agent_launch_for_session(source.id)?
+            || registry.cut_off_sessions_going_on()?.contains(&source.id)
+        {
             return Ok(false);
         }
-        let Some(agent) = registry.agent_for_session(source.id)? else {
-            return Ok(true);
-        };
-        Ok(!agent.closed
-            && agent.console.is_none()
-            && !registry.cut_off_sessions_going_on()?.contains(&source.id))
+        Ok(registry
+            .agent_for_session(source.id)?
+            .is_none_or(|agent| !agent.closed && agent.console.is_none()))
     };
     waits_for_the_person().unwrap_or(false)
         && (super::from_earlier_boot(host, source)
