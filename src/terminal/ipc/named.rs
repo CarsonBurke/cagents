@@ -655,6 +655,17 @@ impl Operation for ChatFind {
     type Reply = ChatFindReply;
 }
 
+/// Reads a conversation the client has attached and shown from a place of its
+/// own; see [`crate::chat::own_window`]. The question is JSON, so it can gain
+/// fields.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatOwnWindow(#[serde(with = "automation_reply_json")] pub crate::chat::own_window::Ask);
+
+impl Operation for ChatOwnWindow {
+    const CAPABILITY: Capability = Capability::ChatOwnWindow;
+    type Reply = crate::chat::own_window::Reply;
+}
+
 /// Stops a conversation the client has attached, as
 /// [`Command::Interrupt`](crate::chat::Command::Interrupt) does, for the turn
 /// that was on screen. Where that turn has ended and a later one has started,
@@ -1819,6 +1830,33 @@ impl NamedEnvelope {
     }
 }
 
+/// The daemon's last word on a connection, before it closes it: what it has not
+/// answered by then, it has not taken, so a client can ask the next daemon the
+/// same without doing it twice. A connection that ends without this word leaves
+/// open what became of the rest.
+///
+/// Only a client that offered [`Capability::DaemonLeaving`] is told. The name
+/// says all of it: a reader leaves the payload alone, which can gain facts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Leaving;
+
+impl Leaving {
+    /// The frame that says it, which answers no request.
+    pub fn envelope(proof: HostSessionProof) -> Result<NamedEnvelope, FrameError> {
+        NamedEnvelope::new(
+            super::PROTOCOL_VERSION,
+            0,
+            proof,
+            Capability::DaemonLeaving,
+            Self,
+        )
+    }
+
+    pub fn is_said_by(frame: &NamedEnvelope) -> bool {
+        frame.request_id == 0 && frame.capability() == Some(Capability::DaemonLeaving)
+    }
+}
+
 pub enum Frame<T> {
     Baseline(T),
     Named(NamedEnvelope),
@@ -1842,9 +1880,8 @@ fn exact<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, postcard::Error> {
     }
 }
 
-pub(crate) fn read_response(
-    reader: &mut impl Read,
-) -> Result<Option<Frame<ServerEnvelope>>, FrameError> {
+/// Reads what the daemon sends a connection that asks named requests.
+pub fn read_response(reader: &mut impl Read) -> Result<Option<Frame<ServerEnvelope>>, FrameError> {
     read_frame_decoding(reader, MAX_FRAME_BYTES, Frame::decode)
 }
 
@@ -1886,6 +1923,37 @@ mod tests {
     use super::*;
     use crate::digest::hex;
     use crate::terminal_ipc::{ClientEnvelope, write_frame};
+
+    #[test]
+    fn a_daemon_that_leaves_says_so_as_recorded() {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/wire-formats/daemon-leaving.json"
+        ))
+        .unwrap();
+        let proof = HostSessionProof {
+            host_session_id: "session".into(),
+            boot_id: "boot".into(),
+            host_incarnation: "incarnation".into(),
+        };
+        assert_eq!(fixture["feature"], Capability::DaemonLeaving.name());
+        let leaving = NamedEnvelope {
+            version: 331,
+            ..Leaving::envelope(proof.clone()).unwrap()
+        };
+        let mut bytes = Vec::new();
+        write_frame(&mut bytes, &leaving.wire()).unwrap();
+        assert_eq!(hex(&bytes), fixture["event"].as_str().unwrap());
+
+        let said = |request_id, capability| {
+            // What a later daemon may add doesn't change what the name says.
+            let later = "and when the next one is there";
+            let frame = NamedEnvelope::new(331, request_id, proof.clone(), capability, later);
+            Leaving::is_said_by(&frame.unwrap())
+        };
+        assert!(said(0, Capability::DaemonLeaving));
+        assert!(!said(1, Capability::DaemonLeaving), "a reply to a request");
+        assert!(!said(0, Capability::WorkspaceSequenceNamed));
+    }
 
     #[test]
     fn routing_usage_frames_match_the_recording() {
@@ -2088,6 +2156,7 @@ mod tests {
             unchecked: Vec::new(),
             settled: Vec::new(),
             waiting: Vec::new(),
+            waiting_for_newer: Vec::new(),
         });
         let mut frames = serde_json::Map::new();
         frames.insert("feature".into(), ChatUnfinished::CAPABILITY.name().into());
@@ -2244,7 +2313,7 @@ mod tests {
         };
         let question = ChatSent(Question {
             key: uuid::Uuid::from_u128(1),
-            service: proof.clone(),
+            service: proof.clone().into(),
         });
         let reply = ChatSentReply(Became::NotSent);
         let request =
@@ -2268,6 +2337,39 @@ mod tests {
         let recorded: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(current, recorded);
+    }
+
+    #[test]
+    fn chat_own_window_frames_match_the_recording() {
+        use crate::chat::{
+            find::Earlier,
+            own_window::{Ask, Held, Reply, Scope},
+        };
+        exchange_matches_its_recording(
+            330,
+            &ChatOwnWindow(Ask {
+                chat: TerminalId::from_uuid(uuid::Uuid::from_u128(1)),
+                rows: 256,
+                from: Some("first".into()),
+                before: Some("middle".into()),
+                after: Some(7),
+                more: true,
+                held: Some(Held {
+                    last: "last".into(),
+                    rows: 5,
+                }),
+            }),
+            &Reply {
+                scope: Scope::Own {
+                    full: true,
+                    earlier: Earlier::Loading,
+                    rows: 5,
+                },
+                // Whatever the protocol's own encoding of a transcript is, it
+                // is passed on as it came.
+                response: vec![1, 2, 3],
+            },
+        );
     }
 
     #[test]
@@ -3515,6 +3617,7 @@ mod tests {
                     revision: 0,
                     place: Some(place),
                     head: Some(head.into()),
+                    by: None,
                     pull_request: Some("https://github.com/owner/repo/pull/7".into()),
                     given: None,
                 },
@@ -3532,6 +3635,7 @@ mod tests {
                         }),
                     }),
                     head: None,
+                    by: None,
                     pull_request: Some("https://github.com/owner/repo/pull/6".into()),
                     given: Some(Given {
                         revision: 0,
@@ -3574,6 +3678,7 @@ mod tests {
                     mode: Mode::Merge,
                     state: State::NeedsMe,
                     queued_at_unix_ms: 1_000,
+                    queued_by: None,
                     finished_at_unix_ms: Some(2_000),
                     automation: Some(Taker {
                         id: uuid::Uuid::from_u128(2),
@@ -3589,6 +3694,7 @@ mod tests {
                     mode: Mode::Soft,
                     state: State::Queued,
                     queued_at_unix_ms: 3_000,
+                    queued_by: None,
                     finished_at_unix_ms: None,
                     automation: None,
                     firing: None,

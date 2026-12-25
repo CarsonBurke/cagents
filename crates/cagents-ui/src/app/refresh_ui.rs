@@ -2756,6 +2756,7 @@ mod tests {
                 github: availability(),
                 review_binding: None,
                 head_repositories: HashMap::new(),
+                default_remote: None,
             })),
         }));
         assert_eq!(app.refresh_ui.schedule.failures.get(&project), Some(&2));

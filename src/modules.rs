@@ -98,6 +98,8 @@ pub use cagents_repository::git_requirement;
 pub use cagents_repository::github_identity;
 pub use cagents_repository::github_status;
 pub mod hidden_text;
+/// The installation on disk: its versions, moving between them and going back.
+pub use cagents_install as install;
 #[doc(hidden)]
 pub mod install_guard;
 use cagents_os::instance_identity;
@@ -149,6 +151,7 @@ pub mod revision;
 #[doc(hidden)]
 pub use cagents_os::secure_file;
 mod selected_file_path;
+pub mod serving_version;
 #[cfg(feature = "host")]
 pub mod session_environment;
 pub mod settings;
@@ -176,6 +179,7 @@ use cagents_os::user_runtime;
 pub mod git_lock;
 pub mod work;
 pub mod worktree_cleanup;
+pub use cagents_os::window_words;
 use cagents_os::worktree_protection;
 pub use cagents_repository::worktree_content;
 #[cfg(any(feature = "ui", feature = "host"))]

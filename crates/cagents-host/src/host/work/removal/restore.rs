@@ -12,7 +12,7 @@ use crate::{
     process::{CancellationToken, CommandSpec, ProcessExecutor, SystemProcessExecutor},
     repository::{MissingWorktree, RepositoryService, WorktreeRecord},
     work::{Restore, Restored},
-    worktree_cleanup::{Progress, underway},
+    worktree_cleanup::{Hold, Progress, underway},
     worktree_content::SNAPSHOT_REFS,
 };
 
@@ -446,6 +446,7 @@ fn checkout(
 /// a `post-checkout` hook set in Git's configuration.
 fn populate(
     folder: &Path,
+    hold: &Hold,
     origin: &Origin,
     snapshot: &str,
     cancellation: &CancellationToken,
@@ -458,13 +459,13 @@ fn populate(
         .timeout(CHECKOUT_TIME)
         .args(UNCHANGED)
         .args(["reset", "--hard", "--quiet"]);
-    run(checkout, cancellation)?;
+    run(hold.shared_with(checkout)?, cancellation)?;
     // `--index` also brings back which changes were staged.
     let apply = git_command(folder)
         .timeout(APPLY_TIME)
         .args(UNCHANGED)
         .args(["stash", "apply", "--index", "--quiet", snapshot]);
-    run(apply, cancellation).map(drop)
+    run(hold.shared_with(apply)?, cancellation).map(drop)
 }
 
 /// Makes the worktree again where it was and puts its unsaved work back. It
@@ -486,7 +487,7 @@ pub(in crate::host) fn restore(
     crate::worktree_cleanup::make_whole(
         repository,
         &origin.path,
-        |lock| {
+        |lock, hold| {
             let add = git_command(repository).args(UNCHANGED).args([
                 "worktree",
                 "add",
@@ -518,11 +519,11 @@ pub(in crate::host) fn restore(
                     OsStr::new(&origin.head),
                 ]),
             };
-            run(add, cancellation)
+            run(hold.shared_with(add)?, cancellation)
                 .map(drop)
                 .map_err(|error| format!("Git could not make the worktree again: {error}"))
         },
-        |folder| populate(folder, &origin, &request.snapshot, cancellation),
+        |folder, hold| populate(folder, hold, &origin, &request.snapshot, cancellation),
     )
     .map_err(|error| {
         format!(

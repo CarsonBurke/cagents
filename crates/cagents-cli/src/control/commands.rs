@@ -27,20 +27,30 @@ impl Connection<'_> {
         }
         Ok(self.client.as_mut().expect("connected above"))
     }
+
+    fn client_before(&mut self, deadline: Instant) -> Result<&mut ControlClient, AppError> {
+        if self.client.is_none() {
+            self.client = Some(super::patience::connect_before(deadline).map_err(request_error)?);
+        }
+        Ok(self.client.as_mut().expect("connected above"))
+    }
 }
 
 impl Transport for Connection<'_> {
     fn send(&mut self, request: Request, deadline: Option<Instant>) -> Result<Response, AppError> {
         let authority = self.context.authority.clone();
         let scoped = self.context.scoped();
-        let client = self.client()?;
         // Reading a run is what a wait repeats, so it outlasts the daemon.
-        if matches!(request, Request::ShowRun { .. }) && deadline.is_some() {
+        if matches!(request, Request::ShowRun { .. })
+            && let Some(wait_deadline) = deadline
+        {
+            let client = self.client_before(wait_deadline)?;
             return super::patience::patiently(client, deadline, |client| {
                 client.command_before(authority.clone(), request.clone(), deadline)
             })
             .map_err(request_error);
         }
+        let client = self.client()?;
         // A session's command starts no daemon, so what a key keeps from
         // happening twice is asked again of the one that takes over.
         if scoped && deadline.is_none() && has_key(&request) {
@@ -64,7 +74,19 @@ impl Transport for Connection<'_> {
             return Ok(Vec::new());
         }
         let authority = self.context.authority.clone();
-        super::agents::read_wait_mail(self.client()?, &authority, deadline).map_err(request_error)
+        let client = self.client_before(deadline)?;
+        let result = super::agents::read_wait_mail(client, &authority, deadline);
+        if let Err(error) = &result
+            && (is_timeout_error(error)
+                || error.may_have_been_carried_out()
+                || matches!(error, ControlError::Frame(_)))
+        {
+            // A timed-out or broken poll may still have an unanswered reply in
+            // flight on this socket; retire it so the next ShowRun opens a fresh
+            // connection instead of hitting RequestIdMismatch.
+            self.client = None;
+        }
+        result.map_err(request_error)
     }
 }
 
@@ -334,11 +356,14 @@ fn execute_with(
 fn definition_from(path: &Path, complete: impl FnOnce(&mut Value)) -> Result<Definition, AppError> {
     let invalid =
         |error: serde_json::Error| invalid_definition("command_definition", "command", error);
-    let bytes = definition_bytes(path, "command_definition", "command")?;
-    let definition: Definition = parse_definition(&bytes, complete).map_err(invalid)?;
-    let known = serde_json::to_value(&definition).map_err(invalid)?;
-    refuse_unknown_fields(&bytes, &known, "command_definition")?;
-    Ok(definition)
+    let read = || -> Result<Definition, AppError> {
+        let bytes = definition_bytes(path, "command_definition", "command")?;
+        let definition: Definition = parse_definition(&bytes, complete).map_err(invalid)?;
+        let known = serde_json::to_value(&definition).map_err(invalid)?;
+        refuse_unknown_fields(&bytes, &known, "command_definition")?;
+        Ok(definition)
+    };
+    read().map_err(|error| in_definition(path, error))
 }
 
 /// A page of a listing: how many rows it asked for, and the command that
@@ -539,6 +564,13 @@ fn run(
     let revision = request.revision;
     let command = request.command;
     let project = request.project.clone();
+    // Sent with a link only when `--project` named it.
+    let named = project.as_deref().filter(|_| {
+        request
+            .subject
+            .as_ref()
+            .is_some_and(|subject| subject.repository.is_some())
+    });
     let retry_hint = || run_retry_hint(command, revision, key, project.as_deref());
     let response = transport
         .send(Request::Run(request), None)
@@ -586,6 +618,19 @@ fn run(
         "disposition": disposition,
         "idempotency_key": key,
     });
+    let overridden = named.and_then(|named| overridden_project(named, &summary.project));
+    let notice = overridden.as_deref().map(|named| {
+        let used = format::project_location(&summary.project);
+        format!(
+            "The link belongs to {used}, not to {}, which --project named, so the run is in {used}",
+            format::project_location(named)
+        )
+    });
+    let project_from_link = json!({"named": overridden, "used": summary.project});
+    if let Some(notice) = &notice {
+        human.push_str(&format!("\n{notice}."));
+        data["project_from_link"] = project_from_link.clone();
+    }
     if wait.wait && needs_confirmation {
         data["ended_by"] = json!("confirmation");
         data["outcome"] = json!(WaitOutcome::Waiting);
@@ -596,6 +641,9 @@ fn run(
             error
                 .message
                 .push_str(&format!(". Run {id} was accepted. {}", retry_hint()));
+            if let Some(notice) = &notice {
+                error.message.push_str(&format!(". {notice}"));
+            }
             error.details = Some(json!({
                 "run": id,
                 "command": command,
@@ -605,6 +653,9 @@ fn run(
             }));
             if let (Some(project), Some(details)) = (&project, &mut error.details) {
                 details["project"] = json!(project.to_string_lossy());
+            }
+            if let (Some(_), Some(details)) = (&notice, &mut error.details) {
+                details["project_from_link"] = project_from_link;
             }
             error
         })?;
@@ -650,6 +701,61 @@ fn run(
     })
 }
 
+/// The project at `named`, when a link's run went to `used` instead. None when
+/// they are one project, or when one is a fork of the other's repository as far
+/// as their checkouts say: whoever named either then meant this work.
+fn overridden_project(named: &Path, used: &Path) -> Option<PathBuf> {
+    // A folder inside the project, such as a submodule, is the project too.
+    let run_project = cagents::workspace_model::ModelProject {
+        repository: used.to_path_buf(),
+        name: String::new(),
+        kind: cagents::model::ProjectKind::Git,
+        ordinal: 0,
+    };
+    if named == used
+        || cagents::project_location::place_among(named, std::slice::from_ref(&run_project))
+            .project
+            .is_some()
+    {
+        return None;
+    }
+    let named = super::resolve_project_at(named, None)
+        .map_or_else(|_| named.to_path_buf(), |location| location.key);
+    if named == used {
+        return None;
+    }
+    let used = github_repositories(used);
+    let related = github_repositories(&named)
+        .iter()
+        .any(|repository| used.iter().any(|other| other.same_repository(repository)));
+    (!related).then_some(named)
+}
+
+/// The GitHub repositories the checkout of `project` names: its remotes', and
+/// the one `gh repo set-default` chose, which for a fork may be a parent that no
+/// remote has. None when they can't be read.
+fn github_repositories(project: &Path) -> Vec<cagents::github_identity::GitHubRepoKey> {
+    use cagents::{github::remote_repository_key, github_identity::GitHubRepoKey};
+    let remotes = cagents::repository::RepositoryService::system("git")
+        .remotes(project, &cagents::process::CancellationToken::new())
+        .unwrap_or_default();
+    remotes
+        .iter()
+        .filter_map(|remote| {
+            let key = remote_repository_key(remote.fetch_url.as_deref()?)?;
+            let default = remote
+                .gh_resolved
+                .as_deref()
+                .and_then(|resolved| resolved.split_once('/'))
+                .and_then(|(owner, name)| {
+                    GitHubRepoKey::new(key.host.clone(), key.port, owner, name).ok()
+                });
+            Some(std::iter::once(key).chain(default))
+        })
+        .flatten()
+        .collect()
+}
+
 #[derive(Default)]
 struct Waited {
     run: Option<Box<Run>>,
@@ -686,6 +792,9 @@ fn wait_for_run(
                 messages: Vec::new(),
             });
         }
+        if Instant::now() >= deadline {
+            return Ok(Waited::default());
+        }
         if read_mail {
             match transport.read_wait_mail(deadline) {
                 Ok(messages) if !messages.is_empty() => {
@@ -695,7 +804,18 @@ fn wait_for_run(
                     });
                 }
                 Ok(_) => {}
-                Err(error) if error.kind == "timeout" => return Ok(Waited::default()),
+                Err(error) if error.kind == "timeout" => {
+                    if Instant::now() >= deadline {
+                        return Ok(Waited::default());
+                    }
+                    tracing::debug!(
+                        error = %error.message,
+                        "timed out reading messages while waiting; continuing"
+                    );
+                }
+                Err(error) if error.kind == "connection" && Instant::now() >= deadline => {
+                    return Err(error);
+                }
                 Err(error) => {
                     tracing::debug!(error = %error.message, "cannot read messages while waiting");
                     read_mail = false;

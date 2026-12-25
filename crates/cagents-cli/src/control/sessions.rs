@@ -167,7 +167,18 @@ impl Bounds {
 struct WatchOptions {
     interval: Duration,
     json_output: bool,
-    is_terminal: bool,
+    clear_screen: bool,
+}
+
+/// Whether `cagents ls --watch` may emit ANSI screen-clearing sequences:
+/// only when standard output is a terminal with a non-empty, non-`dumb`
+/// `TERM`.
+fn supports_clear_screen(is_terminal: bool, term: Option<&str>) -> bool {
+    is_terminal
+        && term.is_some_and(|term| {
+            let term = term.trim();
+            !term.is_empty() && !term.eq_ignore_ascii_case("dumb")
+        })
 }
 
 /// Re-run `cagents ls` at `interval`, emitting a new frame only when the
@@ -178,7 +189,8 @@ pub(super) fn watch(
     json_output: bool,
 ) -> Result<(), AppError> {
     let stdout = io::stdout();
-    let is_terminal = stdout.is_terminal();
+    let clear_screen =
+        supports_clear_screen(stdout.is_terminal(), std::env::var("TERM").ok().as_deref());
     let mut writer = io::BufWriter::new(stdout.lock());
     watch_loop(
         || list(arguments.clone()),
@@ -186,7 +198,7 @@ pub(super) fn watch(
         WatchOptions {
             interval,
             json_output,
-            is_terminal,
+            clear_screen,
         },
         |duration| {
             thread::sleep(duration);
@@ -213,7 +225,7 @@ fn watch_loop(
         if last_emitted.as_deref() != Some(frame.as_str()) {
             let write_result = if options.json_output {
                 writeln!(writer, "{frame}").and_then(|()| writer.flush())
-            } else if options.is_terminal {
+            } else if options.clear_screen {
                 let secs = options.interval.as_secs();
                 writeln!(
                     writer,
@@ -274,22 +286,32 @@ pub(super) fn list(arguments: SessionsArgs) -> Result<CommandOutput, AppError> {
     let selected = &arguments.fields.fields;
     // The daemon leaves sessions only `--all` shows out of this read, and
     // says how many.
+    let also = if arguments.rollup && super::human_output() {
+        AlsoRead::ChannelTitles
+    } else if arguments.all && !arguments.tree && !arguments.rollup && !cagents::device::is_remote()
+    {
+        // A tree and a rollup describe one computer's sessions, and a
+        // device's own links are not this computer's.
+        AlsoRead::Elsewhere
+    } else {
+        AlsoRead::None
+    };
     let Found {
         listing: DaemonListing::Sessions(listing),
         answerers_left_out,
         devices,
-    } = read_listing(
-        Selection::Scope(scope),
-        arguments.all,
-        // A tree and a rollup describe one computer's sessions, and a
-        // device's own links are not this computer's.
-        arguments.all && !arguments.tree && !arguments.rollup && !cagents::device::is_remote(),
-    )?
+        channel_titles,
+    } = read_listing(Selection::Scope(scope), arguments.all, also)?
     else {
         return Err(unexpected_reply());
     };
     let mut directory = listing.context.into_sessions();
     let elsewhere = Elsewhere::join(devices, &mut directory);
+    let known_channels = if arguments.rollup && super::human_output() {
+        directory_channels(&directory)
+    } else {
+        Vec::new()
+    };
     let directory = filter.filter_sessions(directory);
     if arguments.tree {
         let topology = cagents::agent_execution::topology::build_topology(&directory);
@@ -314,7 +336,7 @@ pub(super) fn list(arguments: SessionsArgs) -> Result<CommandOutput, AppError> {
             "sessions",
             &report,
             super::human_output(),
-            rollup_human,
+            |report| rollup_human(report, &channel_titles, &known_channels),
             |report| {
                 json!({
                     "scope": scope_word,
@@ -617,7 +639,20 @@ fn format_counted_breakdown(counts: &BTreeMap<String, usize>) -> String {
         .join(", ")
 }
 
-fn rollup_human(report: &cagents::agent_execution::topology::RollupReport) -> String {
+fn directory_channels(directory: &Sessions) -> Vec<ChannelId> {
+    directory
+        .caller
+        .iter()
+        .chain(&directory.sessions)
+        .filter_map(|member| member.session.channel)
+        .collect()
+}
+
+fn rollup_human(
+    report: &cagents::agent_execution::topology::RollupReport,
+    channel_titles: &BTreeMap<ChannelId, String>,
+    known_channels: &[ChannelId],
+) -> String {
     if report.projects.is_empty() {
         return "No chats or terminals".to_owned();
     }
@@ -661,10 +696,31 @@ fn rollup_human(report: &cagents::agent_execution::topology::RollupReport) -> St
     }
     if !report.channels.is_empty() {
         lines.push("Channels:".to_owned());
-        for channel in &report.channels {
+        let ids: Vec<String> = report
+            .channels
+            .iter()
+            .map(|channel| channel.channel.to_string())
+            .collect();
+        let known_ids: Vec<String> = channel_titles
+            .keys()
+            .chain(known_channels)
+            .map(ToString::to_string)
+            .collect();
+        let length = super::format::abbreviation_among(
+            ids.iter().map(String::as_str),
+            known_ids.iter().map(String::as_str),
+        );
+        for (channel, id) in report.channels.iter().zip(&ids) {
+            let short = super::format::prefix(id, length);
+            let label = channel_titles
+                .get(&channel.channel)
+                .and_then(|title| super::format::shown(title))
+                .map_or_else(
+                    || short.to_owned(),
+                    |title| format!("{} ({short})", super::format::clip(&title, TITLE_WIDTH)),
+                );
             lines.push(format!(
-                "  {}  {}",
-                channel.channel,
+                "  {label}  {}",
                 format_scope_summary(&channel.rollup)
             ));
         }
@@ -1256,7 +1312,7 @@ pub(super) fn allowance(
                 // Every window it read has reset since, so what is left now
                 // is not known until it is read again.
                 _ if RemainingWindow::refilled(remaining) => "reset since last read",
-                _ => "allowance unknown",
+                _ => "usage limit unknown",
             }
             .into(),
             None,
@@ -1287,7 +1343,7 @@ fn members(
         listing: DaemonListing::Members(members),
         answerers_left_out,
         ..
-    } = read_listing(Selection::Channel(channel), answerers, false)?
+    } = read_listing(Selection::Channel(channel), answerers, AlsoRead::None)?
     else {
         return Err(unexpected_reply());
     };
@@ -2137,6 +2193,18 @@ struct Found {
     listing: DaemonListing,
     answerers_left_out: u32,
     devices: Devices,
+    channel_titles: BTreeMap<ChannelId, String>,
+}
+
+/// What else [`read_listing`] reads on the same connection after the listing.
+#[derive(Clone, Copy)]
+enum AlsoRead {
+    None,
+    /// Sessions on linked devices.
+    Elsewhere,
+    /// Channel titles from the shared workspace model, when the listing names
+    /// any channels.
+    ChannelTitles,
 }
 
 /// The sessions on linked devices, or why they could not be read.
@@ -2145,10 +2213,10 @@ type Devices = Result<Vec<cagents::device_trust::DeviceSessions>, String>;
 /// The sessions `listed` names, listing those of automations that answer
 /// permission prompts only with `answerers`, and how many it left out. A
 /// daemon from before that count leaves them out of a channel's members, and
-/// out of every scope but all projects, without saying how many. With
-/// `elsewhere`, also the sessions on linked devices, as far as the daemon
-/// can say.
-fn read_listing(listed: Selection, answerers: bool, elsewhere: bool) -> Result<Found, AppError> {
+/// out of every scope but all projects, without saying how many. `also`
+/// requests one optional follow-up read on the same connection: linked
+/// devices' sessions, or channel titles for a human rollup.
+fn read_listing(listed: Selection, answerers: bool, also: AlsoRead) -> Result<Found, AppError> {
     let mut client = control_daemon_client()?;
     if let Some(mut reply) = client
         .session_listing(effective_authority(), listed.clone(), answerers)
@@ -2162,15 +2230,19 @@ fn read_listing(listed: Selection, answerers: bool, elsewhere: bool) -> Result<F
             DaemonListing::Members(members) => (&mut members.caller, &mut members.sessions),
         };
         tell_standings(caller, sessions, &standings(&mut client));
-        let devices = if elsewhere {
-            devices(&mut client)
-        } else {
-            Ok(Vec::new())
+        let any_channel = has_channels(caller.as_ref(), sessions);
+        let (devices, channel_titles) = match also {
+            AlsoRead::Elsewhere => (devices(&mut client), BTreeMap::new()),
+            AlsoRead::ChannelTitles if any_channel => {
+                (Ok(Vec::new()), read_channel_titles(&mut client))
+            }
+            AlsoRead::None | AlsoRead::ChannelTitles => (Ok(Vec::new()), BTreeMap::new()),
         };
         return Ok(Found {
             listing: reply.listing,
             answerers_left_out: reply.answerers_left_out,
             devices,
+            channel_titles,
         });
     }
     let operation = baseline_operation(listed, answerers)?;
@@ -2182,12 +2254,50 @@ fn read_listing(listed: Selection, answerers: bool, elsewhere: bool) -> Result<F
         Reply::Members(members) => DaemonListing::Members(members),
         _ => return Err(unexpected_reply()),
     };
+    let any_channel = match &listing {
+        DaemonListing::Sessions(listing) => {
+            let read = &listing.context.sessions;
+            has_channels(read.caller.as_ref(), &read.sessions)
+        }
+        DaemonListing::Members(members) => has_channels(members.caller.as_ref(), &members.sessions),
+    };
+    let channel_titles = if matches!(also, AlsoRead::ChannelTitles) && any_channel {
+        read_channel_titles(&mut client)
+    } else {
+        BTreeMap::new()
+    };
     // A daemon from before those reads knows of no other's sessions either.
     Ok(Found {
         listing,
         answerers_left_out: 0,
         devices: Ok(Vec::new()),
+        channel_titles,
     })
+}
+
+fn has_channels(caller: Option<&Member>, sessions: &[Member]) -> bool {
+    caller
+        .into_iter()
+        .chain(sessions)
+        .any(|member| member.session.channel.is_some())
+}
+
+/// Channel titles from the shared workspace model, for human rollup output.
+/// A rollup stands without them when the model cannot be read.
+fn read_channel_titles(client: &mut ControlClient) -> BTreeMap<ChannelId, String> {
+    client
+        .read_workspace_model()
+        .map(|model| {
+            model
+                .channels
+                .into_iter()
+                .map(|channel| (channel.id, channel.title))
+                .collect()
+        })
+        .unwrap_or_else(|error| {
+            tracing::debug!(%error, "cannot read channel titles");
+            BTreeMap::new()
+        })
 }
 
 /// The sessions on the devices agents here may use. As with [`standings`], a

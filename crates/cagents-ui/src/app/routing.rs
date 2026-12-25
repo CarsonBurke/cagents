@@ -140,7 +140,11 @@ pub(super) fn window_edge_message(event: &iced::Event, window: window::Id) -> Op
             wayland::WindowEvent::WindowState(state),
         ))) => Some(Message::WindowEdgeState {
             window,
-            filled: state.intersects(WindowState::MAXIMIZED | WindowState::FULLSCREEN),
+            fill: window_lifecycle::WindowFill {
+                maximized: state.contains(WindowState::MAXIMIZED),
+                fullscreen: state.contains(WindowState::FULLSCREEN),
+            },
+            tiled: state.intersects(WindowState::TILED),
             right_edge_tiled: state.contains(WindowState::TILED_RIGHT),
         }),
         _ => None,
@@ -397,6 +401,7 @@ pub(super) fn user_message_blocked_during_update(message: &Message) -> bool {
                 | Message::DiscardAndCloseRepository(_)
                 | Message::CancelRepositoryClose
                 | Message::WorktreeBranchChanged(_)
+                | Message::WorktreePrefixChanged(_)
                 | Message::WorktreeBaseChanged(_)
                 | Message::WorktreeDestinationChanged(_)
                 | Message::ToggleWorktreeAdvanced

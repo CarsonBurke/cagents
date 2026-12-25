@@ -769,6 +769,7 @@ no pull requests and no review requests except those seeded below:
 | `gh api graphql` with `mergePullRequest`, and what its commit would say | merges a seeded pull request that is open, at the expected head and ready as its `mergeStateStatus` says, which rewrites the seed, or refuses in GitHub's words; the seed's `fixtureViewerPermission`, `fixtureMergeMethods` and `fixtureMergeMessage` set who may, how, and the message |
 | `gh api graphql` with a review write, and `gh api --method POST repos/OWNER/NAME/pulls/N/comments` | starts, submits or discards the viewer's pending review, adds, answers, edits or deletes its comments and published ones, resolves a thread, or posts a comment alone, in the seed's `fixtureReviews` and `fixtureReviewThreads`; GitHub's `NOT_FOUND` for what is gone, `FORBIDDEN` for someone else's comment and `UNPROCESSABLE` for a second pending review or one already submitted |
 | `gh api repos/OWNER/NAME/issues?creator=LOGIN&...` | the creator's most recently updated seeded pull request, with an `Etag` that changes when that row does, and gh's `HTTP 304` failure when `If-None-Match` still matches it |
+| `gh api repos/OWNER/NAME/pulls/N` and `.../issues/N` | the seeded pull request or issue, through the caller's `--jq`, as a saved command reads what it runs on; `issues/N` answers for pull requests too, and an unknown number is `404 Not Found` |
 | `gh api repos/OWNER/NAME/releases` | `[]`; any other REST endpoint is `404 Not Found` |
 
 Anything else, including every other write, fails and names the command. A project
@@ -869,8 +870,8 @@ Issues a chat names by number come from `home/.config/fixture-forge-issues.json`
 an array of issues each with `number`, `url` (under
 `https://github.com/OWNER/NAME/issues/`), `title`, `state` (`OPEN` or
 `CLOSED`) and `updatedAt`, and optionally `stateReason` (`COMPLETED`,
-`NOT_PLANNED` or `DUPLICATE`) and `author.login`. A number seeded as a pull
-request is answered as that pull request.
+`NOT_PLANNED` or `DUPLICATE`), `author.login` and `body`. A number seeded as a
+pull request is answered as that pull request.
 
 For `cagents gh issue-status`, a closed issue's `fixtureClosedBy` says what
 closed it: the number of a seeded pull request, or a commit's SHA. Without it, a
@@ -2290,9 +2291,11 @@ with no context size. Either shape lists
 `/compact` and `/review` as its commands and `/commits`, `/solve-task` and
 `/writing-copy` as skills, in the one list ACP gives both. It ignores its
 arguments, so a launch recipe written for the real agent runs it unchanged,
-except Antigravity's `--app-data-dir DIR`: like `agy`, a process started
-with it keeps its conversations apart from the ones it lists otherwise, so
-the account check's own sessions are not listed as the reader's.
+except two of Antigravity's. Like `agy`, a process started with
+`--app-data-dir DIR` keeps its conversations apart from the ones it lists
+otherwise, so the account check's own sessions are not listed as the reader's.
+One started with `--cli_dir_name DIR` reads its settings there and exits with
+an error when there are none, so a chat that lost its private settings fails.
 Standalone runs set `HOME` and `FAKE_ACP_STATE` to paths under a marked
 fixture root. It contacts no model, account or network.
 

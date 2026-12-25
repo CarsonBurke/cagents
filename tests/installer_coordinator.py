@@ -128,6 +128,24 @@ elif args[0] == 'select-install':
     switch = prefix / '.select-fixture'
     switch.symlink_to(selected.relative_to(prefix))
     switch.replace(prefix / 'current')
+elif args[0] == 'take-over-update':
+    assert len(args) == 2
+    assert os.environ['CAGENTS_UI_UPDATE_GUARD_FD'] == 'fixture-only'
+    outcomes = os.environ.get('FIXTURE_TAKE_OVER')
+    if outcomes:
+        version_root = pathlib.Path(sys.argv[0]).resolve().parents[1]
+        assert (version_root / '.cagents-prepared-candidate-v1.json').is_file()
+        record('take-over', job=args[1], executable=str(version_root / 'bin/cagents'))
+        runs = sum(json.loads(line)['event'] == 'take-over' for line in log.read_text().splitlines())
+        outcome = outcomes.split()[runs - 1]
+        if outcome in ('updated', 'updated-then-killed'):
+            prefix = version_root.parents[1]
+            switch = prefix / '.select-fixture'
+            switch.symlink_to(version_root.relative_to(prefix))
+            switch.replace(prefix / 'current')
+        if outcome.endswith('killed'):
+            os.kill(os.getpid(), 9)
+        sys.exit(outcome == 'failed')
 elif args[0] == 'settle-editor-install':
     assert len(args) == 2 and os.environ.get('FIXTURE_COMPATIBLE_WORKER')
     record('settle-editor-install', previous=args[1])
@@ -361,6 +379,26 @@ class InstallerCoordinator(unittest.TestCase):
         for name in ("curl", "wget", "gh"):
             self.executable(self.tools / name, '#!/bin/sh\nexit 97\n')
         self.executable(self.tools / "cagentsd", '#!/bin/sh\nexit 96\n')
+        # The installer keeps every version while a program that may be ours hides which one it is.
+        # Some tests start such a program, and the suite's parts run side by side, so each test sees
+        # only those that it started itself.
+        find, awk = (shutil.which(name, path=os.defpath) for name in ("find", "awk"))
+        self.executable(self.tools / "find", f"""#!/bin/sh
+[ "$1" = /proc ] || exec {find} "$@"
+{find} "$@" | {awk} -F '\\t' '
+    $2 == "" {{
+        pid = $1
+        sub(".*/", "", pid)
+        while (pid + 0 > 1 && pid + 0 != {os.getpid()}) {{
+            status = "/proc/" pid "/status"
+            pid = 0
+            while ((getline line < status) > 0) if (split(line, field) == 2 && field[1] == "PPid:") pid = field[2]
+            close(status)
+        }}
+        if (pid + 0 != {os.getpid()}) next
+    }}
+    {{ print }}'
+""")
         # The real user manager must never see a fixture's boot unit.
         self.systemctl_calls = self.directory / "systemctl-calls"
         self.executable(
@@ -485,6 +523,194 @@ class InstallerCoordinator(unittest.TestCase):
         self.assertEqual(list(self.downloads.iterdir()), [], "downloaded coordinator pair was not cleaned")
         return next(e for e in events if e['event'] == 'coordinate')
 
+    def prepared_by_the_service(self, version, digest="0123456789ab", *, base=False):
+        """The folder of a version that Cagents prepared itself, without its
+        window as on a computer without a screen."""
+        tree = self.prefix / "versions" / (f"{version}-{digest}" + ("-base" if base else ""))
+        shutil.copytree(self.payload, tree)
+        if base:
+            for name in ("cagents-ui", "cagents-dictate"):
+                (tree / "bin" / name).unlink()
+        self.write(tree / ".cagents-files.json", json.dumps(
+            {"schema": 1, "product": "cagents", "version": version, "target": "x86_64-unknown-linux-gnu",
+             "files": []}, separators=(",", ":")))
+        self.write(self.prefix / ".cagents-install-root", "cagents install root\n")
+        return tree
+
+    def select(self, **links):
+        for link, tree in links.items():
+            (self.prefix / link).unlink(missing_ok=True)
+            (self.prefix / link).symlink_to(f"versions/{tree.name}")
+
+    def selected(self):
+        """The folders that current, previous and next name."""
+        return [(self.prefix / link).readlink().name if (self.prefix / link).is_symlink() else None
+                for link in ("current", "previous", "next")]
+
+    def versions(self):
+        return {tree.name for tree in (self.prefix / "versions").iterdir()}
+
+    def assert_replaces_a_prepared_version(self, installed):
+        current = self.prepared_by_the_service(installed)
+        previous = self.prepared_by_the_service("9.9.7")
+        # The same version waits already, in the folder Cagents gave it.
+        waiting = self.prepared_by_the_service(VERSION)
+        self.select(current=current, previous=previous, next=waiting)
+        shutil.copytree(self.payload, self.prefix / "versions/9.9.0")
+        (self.prefix / "incoming").mkdir()
+        self.write(self.prefix / "incoming/arriving", "half a version\n")
+        self.assert_installed(self.install(), "candidate")
+        self.assertEqual(self.selected(), [VERSION, None, None])
+        # The service deletes its own, and knows whether something needs them.
+        self.assertEqual(self.versions(), {VERSION, current.name, previous.name, waiting.name})
+        self.assertTrue((self.prefix / "incoming/arriving").exists())
+
+    def test_a_newer_version_replaces_one_cagents_prepared_itself(self):
+        self.assert_replaces_a_prepared_version("9.9.8")
+
+    def test_an_older_version_replaces_one_cagents_prepared_itself(self):
+        self.assert_replaces_a_prepared_version("9.9.10")
+
+    def test_the_same_version_leaves_the_one_cagents_prepared_as_it_is(self):
+        tree = self.prepared_by_the_service(VERSION)
+        others = [self.prepared_by_the_service(version) for version in ("9.9.8", "9.9.10")]
+        self.select(current=tree, previous=others[0], next=others[1])
+        before = {path: path.stat().st_ino for path in tree.rglob("*")}
+        for options in ((), ("--stage-only",), ("--stage-for-upgrade",)):
+            with self.subTest(options=options):
+                refused = self.install(*options)
+                self.assertNotEqual(refused.returncode, 0, refused.stdout + refused.stderr)
+                self.assertIn(f"version {VERSION} is already installed", refused.stderr)
+                self.assertIn(f"'{tree}/bin/cagents'", refused.stderr)
+                self.assertEqual(self.selected(), [tree.name, "9.9.8-0123456789ab", "9.9.10-0123456789ab"])
+                self.assertEqual({path: path.stat().st_ino for path in tree.rglob("*")}, before)
+                self.assertEqual(self.versions(), {tree.name, *(other.name for other in others)})
+        self.assertFalse(any(e["event"] == "daemon-start-fixture" for e in self.events()))
+
+    def test_a_damaged_version_that_cagents_prepared_gets_a_whole_one_beside_it(self):
+        tree = self.prepared_by_the_service(VERSION)
+        (tree / "bin/cagentsd").write_text("damaged\n")
+        self.select(current=tree)
+        self.assert_installed(self.install(), "candidate")
+        self.assertEqual(self.selected(), [VERSION, None, None])
+        self.assertEqual((tree / "bin/cagentsd").read_text(), "damaged\n")
+
+    def test_the_installer_adds_the_window_to_a_version_prepared_without_it(self):
+        tree = self.prepared_by_the_service(VERSION, base=True)
+        self.select(current=tree)
+        self.assert_installed(self.install(), "candidate")
+        self.assertEqual(self.versions(), {VERSION, tree.name})
+
+    def test_a_failed_update_selects_what_was_selected_again(self):
+        trees = [self.prepared_by_the_service(version) for version in ("9.9.8", "9.9.7", "9.9.10")]
+        self.select(**dict(zip(("current", "previous", "next"), trees)))
+        self.environment.update(FIXTURE_DAEMON_START_FAILS="1", FIXTURE_CHECKPOINT_BEFORE="a" * 64)
+        failed = self.install("--restart-daemon")
+        self.assertNotEqual(failed.returncode, 0, failed.stdout + failed.stderr)
+        self.assertIn("the new background service did not start", failed.stderr)
+        self.assertEqual(self.selected(), [tree.name for tree in trees])
+
+    def test_a_version_is_selected_by_its_name_in_the_folder_cagents_gave_it(self):
+        tree = self.prepared_by_the_service("9.9.8")
+        self.select(current=tree)
+        staged = self.install("--stage-only", "--appimage-current", f"versions/{tree.name}")
+        self.assertEqual(staged.returncode, 0, staged.stdout + staged.stderr)
+        self.assertEqual(self.selected(), [VERSION, None, None])
+        withdrawn = self.install("--stage-only", "--select", "9.9.8")
+        self.assertEqual(withdrawn.returncode, 0, withdrawn.stdout + withdrawn.stderr)
+        self.assertEqual(self.selected(), [tree.name, None, None])
+
+    def test_staging_keeps_the_versions_before_and_after_the_running_one(self):
+        current = self.installed_cli(guarded=True, version="9.9.8").parent
+        self.write(current / ".cagents-local-source-v1", "9.9.5\n")
+        (current / ".cagents-local-source-v1").chmod(0o600)
+        for name in ("9.9.6", "9.9.7", "9.9.10"):
+            shutil.copytree(self.payload, self.prefix / "versions" / name)
+        self.select(previous=self.prefix / "versions/9.9.7", next=self.prefix / "versions/9.9.10")
+        staged = self.install("--stage-for-upgrade")
+        self.assertEqual(staged.returncode, 0, staged.stdout + staged.stderr)
+        self.assertEqual(self.selected(), ["9.9.8", "9.9.7", "9.9.10"])
+        self.assertEqual(self.versions(), {VERSION, "9.9.8", "9.9.7", "9.9.10"})
+
+    def test_a_prepared_candidate_may_share_files_with_other_versions_only(self):
+        candidate = self.prepare_candidate()
+        shared = candidate / "bin/cagents-ui"
+        other = self.prepared_by_the_service("9.9.8") / "bin/cagents-ui"
+        elsewhere = self.directory / "elsewhere"
+        self.environment.pop("FIXTURE_WINDOWS_PREPARED")
+        # Unpacking the archive means that the manifest wasn't enough.
+        tar = self.tools / "tar"
+        self.executable(tar, "#!/bin/sh\nexit 99\n")
+        shared.unlink()
+        os.link(other, shared)
+        os.link(other, elsewhere)
+        refused = self.install("--prepared-candidate", JOB)
+        self.assertNotEqual(refused.returncode, 0, refused.stdout + refused.stderr)
+        self.assertEqual(os.readlink(self.prefix / "current"), "versions/old")
+        elsewhere.unlink()
+        finished = self.install("--prepared-candidate", JOB)
+        self.assertEqual(finished.returncode, 0, finished.stdout + finished.stderr)
+        self.assertEqual(self.selected(), [VERSION, None, None])
+
+    def test_nothing_is_selected_or_removed_while_the_versions_are_locked(self):
+        tree = self.prepared_by_the_service("9.9.8")
+        waiting = self.prepared_by_the_service("9.9.10")
+        self.select(current=tree, next=waiting)
+        with (self.prefix / ".stage.lock").open("w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            for change in (self.install, lambda: self.uninstall("install.sh")):
+                refused = change()
+                self.assertNotEqual(refused.returncode, 0, refused.stdout + refused.stderr)
+                self.assertIn("something else is changing the installation", refused.stderr)
+                self.assertEqual(self.selected(), [tree.name, None, waiting.name])
+                self.assertTrue((tree / "bin/cagents").is_file())
+        removed = self.uninstall("install.sh")
+        self.assertEqual(removed.returncode, 0, removed.stdout + removed.stderr)
+        self.assertFalse(self.prefix.exists())
+
+    def test_a_file_system_without_locks_still_installs(self):
+        self.select(current=self.prepared_by_the_service("9.9.8"))
+        self.executable(self.tools / "flock", "#!/bin/sh\nexit 71\n")
+        self.assert_installed(self.install(), "candidate")
+        self.assertEqual(self.selected(), [VERSION, None, None])
+
+    def test_every_script_reads_a_version_alike(self):
+        def function(path):
+            text = path.read_text()
+            begin, end = "\ntree_version() {\n", "\n}\n"
+            self.assertEqual(text.count(begin), 1, path)
+            start = text.index(begin)
+            return text[start:text.index(end, start) + len(end)]
+        reader = function(ROOT / "install.sh")
+        for script in ("install-macos.sh", "packaging/appimage/AppRun", "packaging/macos/first-launch"):
+            self.assertEqual(function(ROOT / script), reader, script)
+
+        digest = "0123456789ab"
+        versions = self.directory / "versions"
+        for folder, listed, expected in (
+            ("9.9.9", None, "9.9.9"),
+            ("9.9.9+local.abcdef012", None, "9.9.9+local.abcdef012"),
+            ("9.9.9-rc.1", None, "9.9.9-rc.1"),
+            (f"9.9.9-{digest}", "9.9.9", "9.9.9"),
+            (f"9.9.9-rc.1-{digest}-base", "9.9.9-rc.1", "9.9.9-rc.1"),
+            ("anything", "9.9.9+local.1", "9.9.9+local.1"),
+            # Without a version that can be read, its name has it.
+            (f"9.9.8-{digest}", None, "9.9.8"),
+            (f"9.9.8-{digest}-base", "../../9.9.9", "9.9.8"),
+            (f"9.9.7-{digest}", "9.9..9", "9.9.7"),
+            (f"9.9.6-{digest}", "9.9.9'; exit 1", "9.9.6"),
+        ):
+            with self.subTest(folder=folder, listed=listed):
+                tree = versions / folder
+                tree.mkdir(parents=True)
+                if listed is not None:
+                    self.write(tree / ".cagents-files.json", json.dumps(
+                        {"schema": 1, "product": "cagents", "version": listed,
+                         "files": [{"path": "bin/cagents", "size": 1}]}, separators=(",", ":")))
+                read = subprocess.run(["/bin/sh", "-eu", "-c", reader + 'tree_version "$1"', "sh", str(tree)],
+                                      capture_output=True, text=True)
+                self.assertEqual((read.returncode, read.stdout, read.stderr), (0, expected + "\n", ""))
+
     def test_install_prunes_only_unneeded_release_trees(self):
         versions = self.prefix / 'versions'
         names = ('9.9.0', '9.9.1', '9.9.2', '9.9.3', '9.9.4', '9.9.5+local.123', '9.9.6', '9.9.7')
@@ -542,6 +768,27 @@ class InstallerCoordinator(unittest.TestCase):
                 process.stdin.close()
         # Without it, as test_install_prunes_only_unneeded_release_trees shows, 9.9.0 would go.
         self.assertEqual({path.name for path in versions.iterdir()}, {VERSION, '9.9.0', '9.9.1'})
+
+    def test_a_process_of_ours_that_is_ending_keeps_no_release_tree(self):
+        versions = self.prefix / 'versions'
+        for name in ('9.9.0', '9.9.1'):
+            shutil.copytree(self.payload, versions / name)
+        self.write(self.prefix / '.cagents-install-root', 'cagents install root\n')
+        (self.prefix / 'current').symlink_to('versions/9.9.1')
+        # Once it has given up its memory, and for a moment before it is a zombie, nobody can
+        # read its executable, and its status says this.
+        uid = os.getuid()
+        self.write(self.directory / 'ending/status', 'Name:\tcagentsd\nState:\tR (running)\n'
+                                                     f'Uid:\t{uid}\t{uid}\t{uid}\t{uid}\n')
+        find = self.tools / 'find'
+        listed = find.with_name('find-listed')
+        find.rename(listed)
+        self.executable(find, f"""#!/bin/sh
+[ "$1" != /proc ] || printf '%s\\t\\n' '{self.directory}/ending'
+exec {listed} "$@"
+""")
+        self.assert_installed(self.install(), 'candidate')
+        self.assertEqual({path.name for path in versions.iterdir()}, {VERSION, '9.9.1'})
 
     def test_a_process_scan_that_misses_the_installer_keeps_every_release_tree(self):
         versions = self.prefix / 'versions'
@@ -619,7 +866,8 @@ for path do case $path in */cagents-install-coordinator) /usr/bin/chmod 0600 "$p
 /usr/bin/mv "$@" || exit
 for destination do :; done
 case "$destination" in
-    */current) kill -KILL "$PPID" ;;
+    # Its parent holds the lock for the installer.
+    */current) kill -KILL $(ps -o ppid= -p "$PPID") "$PPID" ;;
 esac
 ''')
         else:
@@ -858,6 +1106,7 @@ exec /usr/bin/awk "$@"
         current.symlink_to(f'versions/{VERSION}')
         rollback = self.prefix / 'versions/9.9.0'
         shutil.copytree(self.payload, rollback)
+        self.select(previous=rollback)
         del self.environment['FIXTURE_WINDOWS_PREPARED']
 
         result = self.install('--prepared-candidate', JOB)
@@ -865,6 +1114,7 @@ exec /usr/bin/awk "$@"
         self.assertIn(f'Installed cagents {VERSION}', result.stdout)
         self.assertFalse((current / '.cagents-prepared-candidate-v1.json').exists())
         self.assertTrue(rollback.is_dir())
+        self.assertEqual(self.selected(), [VERSION, '9.9.0', None])
 
     def test_fresh_prefix_uses_the_verified_candidate_pair(self):
         real_tar = shutil.which("tar")
@@ -1465,6 +1715,22 @@ os.execv({real_tar!r}, [{real_tar!r}, *args])
         self.assert_adopted(result, member)
         self.assertIn("\nName=cagents background service\n", self.managed_link(member).read_text())
 
+    def test_copy_of_an_entry_the_service_wrote_becomes_the_managed_link(self):
+        self.installed_cli(guarded=True)
+        member = "share/autostart/dev.cagents.Cagents.Daemon.desktop"
+        written = b"[Desktop Entry]\nName=an older version's\n"
+        mark = b"# Kept up to date by cagents until somebody changes it: "
+        entry = mark + hashlib.sha256(written).hexdigest().encode() + b"\n" + written
+        copy = self.place_copy(member, entry + b"Hidden=true\n")
+        result = self.install()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(f"refusing to replace existing file {copy}", result.stderr)
+        self.place_copy(member, entry)
+        self.calls.unlink()
+        result = self.install()
+        self.assert_installed(result, 'installed')
+        self.assert_adopted(result, member)
+
     def test_changed_copy_is_refused_before_installation_changes(self):
         previous = self.installed_cli(guarded=True).parent
         for member in ("bin/cagents", "share/applications/dev.cagents.Cagents.desktop",
@@ -2044,7 +2310,8 @@ cp "$CAGENTS_ARCHIVE" "$CAGENTS_CHECKSUMS" "$CAGENTS_DIST_DIR/"
 /usr/bin/mv "$@" || exit
 for destination do :; done
 case "$destination" in
-    */current) kill -KILL "$PPID" ;;
+    # Its parent holds the lock for the installer.
+    */current) kill -KILL $(ps -o ppid= -p "$PPID") "$PPID" ;;
 esac
 ''')
         else:
@@ -2478,6 +2745,29 @@ esac
                 (candidate / 'unexpected').unlink(missing_ok=True)
                 (candidate / 'bin\nshare').unlink(missing_ok=True)
 
+    def test_a_prepared_candidate_can_finish_the_update_in_place_of_the_older_updater(self):
+        for outcomes, runs, updated in (('updated', 1, True), ('updated-then-killed went-on', 2, True),
+                                        ('went-back', 1, False), ('failed', 1, False), ('killed killed', 2, False)):
+            with self.subTest(outcomes=outcomes):
+                self.environment['FIXTURE_TAKE_OVER'] = outcomes
+                self.environment['CAGENTS_UI_UPDATE_GUARD_FD'] = 'fixture-only'
+                self.environment['FIXTURE_WINDOWS_PREPARED'] = '1'
+                self.installed_cli(guarded=True)
+                candidate = self.prefix / 'versions' / VERSION
+                result = self.install('--prepare-candidate', JOB)
+                failed = outcomes.split()[-1] in ('failed', 'killed')
+                self.assertEqual(result.returncode != 0, failed, result.stdout + result.stderr)
+                self.assertEqual([(e['event'], e.get('job')) for e in self.events()],
+                                 [('verify', None)] + [('take-over', JOB)] * runs)
+                self.assertEqual(os.readlink(self.prefix / 'current'),
+                                 f'versions/{VERSION}' if updated else 'versions/old')
+                for name in ('.cagents-prepared-candidate-v1.json', '.cagents-prepared-manifest-v1'):
+                    self.assertEqual((candidate / name).exists(), not updated,
+                                     'only a version in use is an ordinary installed tree')
+                self.assertTrue((self.prefix / 'versions/old').is_dir(), 'the previous version stays')
+                self.calls.unlink()
+                shutil.rmtree(self.prefix)
+
     def test_unmarked_existing_candidate_cannot_be_claimed_by_an_ordinary_install(self):
         candidate = self.prepare_candidate()
         self.environment.pop('FIXTURE_WINDOWS_PREPARED')
@@ -2754,7 +3044,7 @@ esac
 /usr/bin/mv "$@" || exit
 for destination do :; done
 case $destination in
-    */current) kill -KILL "$PPID" ;;
+    */current) kill -KILL $(ps -o ppid= -p "$PPID") "$PPID" ;;
 esac
 ''')
         killed = self.install('--stage-only')
@@ -2956,6 +3246,83 @@ esac
                     self.assertIn("the background service is starting or stopping; retry once it has settled", result.stderr)
                     self.assert_still_installed()
                     self.assertNotIn("daemon-stop", [e["event"] for e in self.events()])
+
+    def move_entries(self):
+        """Leave what the background service keeps beside the versions."""
+        entries = self.prefix / "entries"
+        entries.mkdir(exist_ok=True)
+        moved = {}
+        for member in ("share/applications/dev.cagents.Cagents.desktop",
+                       "share/autostart/dev.cagents.Cagents.Daemon.desktop",
+                       "share/applications/io.github.cagents.ceditor.desktop"):
+            link = self.managed_link(member)
+            if not link.is_symlink():
+                continue
+            entry = entries / link.name
+            self.write(entry, "[Desktop Entry]\n")
+            link.unlink()
+            link.symlink_to(entry)
+            moved[link] = str(entry)
+        self.assertGreaterEqual(len(moved), 2)
+        return moved
+
+    def test_an_update_leaves_the_entries_where_the_service_keeps_them(self):
+        self.assert_installed(self.install(), 'candidate')
+        moved = self.move_entries()
+        shutil.rmtree(self.prefix / "versions" / VERSION)
+        (self.prefix / "current").unlink()
+        self.calls.unlink()
+        self.assert_installed(self.install(), 'candidate')
+        for link, entry in moved.items():
+            self.assertEqual(os.readlink(link), entry)
+
+    def test_uninstall_removes_what_the_service_keeps_beside_the_versions(self):
+        for uninstaller in self.UNINSTALLERS:
+            with self.subTest(uninstaller=uninstaller):
+                self.install_serving()
+                moved = self.move_entries()
+                for link in ("previous", "next"):
+                    (self.prefix / link).symlink_to(f"versions/{VERSION}")
+                (self.prefix / "incoming/trash").mkdir(parents=True)
+                for name in ("start", "state.json", ".stage.lock", ".state.json.new"):
+                    (self.prefix / name).write_text("")
+                result = self.uninstall(uninstaller)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertFalse(self.prefix.exists(), result.stderr)
+                for link in moved:
+                    self.assertFalse(link.is_symlink(), link)
+                self.calls.unlink()
+
+    def test_uninstall_leaves_a_folder_that_only_has_a_name_of_the_services_files(self):
+        for uninstaller in self.UNINSTALLERS:
+            with self.subTest(uninstaller=uninstaller):
+                self.install_serving()
+                for name in ("next", ".next.new"):
+                    (self.prefix / name).mkdir()
+                (self.prefix / ".mine.new").write_text("")
+                result = self.uninstall(uninstaller)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertFalse((self.prefix / "versions").exists(), result.stderr)
+                self.assertEqual({path.name for path in self.prefix.iterdir()},
+                                 {".cagents-install-root", "next", ".next.new", ".mine.new"})
+                shutil.rmtree(self.prefix)
+                self.calls.unlink()
+
+    def test_uninstall_removes_a_version_cagents_prepared_itself(self):
+        state = Path(self.environment["XDG_DATA_HOME"]) / "cagents"
+        for uninstaller in self.UNINSTALLERS:
+            for options in ((), ("--purge",)):
+                with self.subTest(uninstaller=uninstaller, options=options):
+                    self.install_serving()
+                    self.write(state / "workspace", "chats\n")
+                    self.select(current=self.prepared_by_the_service("9.9.10"),
+                                previous=self.prepared_by_the_service("9.9.8"))
+                    result = self.uninstall(uninstaller, *options)
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    self.assertFalse(self.prefix.exists(), result.stderr)
+                    self.assertFalse(self.managed_link("bin/cagents").is_symlink())
+                    self.assertEqual(state.exists(), not options)
+                    self.calls.unlink()
 
     def test_uninstall_after_an_update_lets_the_same_prefix_be_reinstalled(self):
         for uninstaller in self.UNINSTALLERS:

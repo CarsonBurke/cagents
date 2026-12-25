@@ -560,6 +560,24 @@ pub fn read(key: &PullRequestKey, cancellation: &CancellationToken) -> Result<Re
     )
 }
 
+#[cfg(test)]
+pub(crate) fn read_with_gh(
+    root: &Path,
+    credentials: &str,
+    key: &PullRequestKey,
+    gh: &Path,
+    cancellation: &CancellationToken,
+) -> Result<Report, String> {
+    read_with(
+        root,
+        credentials,
+        key,
+        &StatusService::system(gh),
+        cancellation,
+        || Ok(()),
+    )
+}
+
 pub fn state_root() -> Result<PathBuf, String> {
     let base = std::env::var_os("XDG_STATE_HOME")
         .filter(|path| !path.is_empty())

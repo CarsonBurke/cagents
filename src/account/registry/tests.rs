@@ -206,7 +206,7 @@ fn ordinary_account_writes_remain_readable_by_v024() {
 
     // Some versions before the release stamped every registry edit as v6.
     saved.version = 6;
-    write(&store.directory, &store.path(), &saved).unwrap();
+    write(&store.path(), &saved).unwrap();
     store.update(|_| ()).unwrap();
     assert_eq!(store.load().unwrap(), saved);
 
@@ -603,7 +603,7 @@ fn discovery_retains_interrupted_removal_and_recreated_home_without_permit() {
         .unwrap();
     // A supported registry still provides no actor/reader retirement proof.
     store.load().unwrap();
-    write(&store.directory, &store.path(), &Registry::default()).unwrap();
+    write(&store.path(), &Registry::default()).unwrap();
     store.load_and_sweep(&homes).unwrap();
     assert_eq!(fs::read(home.join("recreated")).unwrap(), b"fixture");
     assert_eq!(fs::read(parked.join("old-history")).unwrap(), b"fixture");
@@ -625,7 +625,7 @@ fn unreadable_newer_or_missing_registry_never_sweeps_unknown_homes() {
         version: VERSION + 1,
         ..Registry::default()
     };
-    write(&store.directory, &store.path(), &newer).unwrap();
+    write(&store.path(), &newer).unwrap();
     store.load_and_sweep(&homes).unwrap();
     assert!(home.is_dir());
     fs::write(store.path(), "invalid = [").unwrap();
@@ -643,6 +643,32 @@ fn managed(provider: Provider, email: &str) -> Registered {
         organization: None,
         added_at: 1,
     }
+}
+
+#[test]
+fn what_a_later_version_adds_survives_a_change_by_this_one() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::at(directory.path().join("config"));
+    let registered = |email| {
+        let account = managed(Provider::Claude, email);
+        store
+            .update(|registry| registry.register(account, &[]).unwrap())
+            .unwrap();
+    };
+    registered("one@example.com");
+    let saved = fs::read_to_string(store.path()).unwrap();
+    fs::write(
+        store.path(),
+        format!("paused = [\"claude\"]\n{saved}\n[turns]\nclaude = 3\n"),
+    )
+    .unwrap();
+
+    registered("two@example.com");
+
+    let saved: toml::Table = fs::read_to_string(store.path()).unwrap().parse().unwrap();
+    assert_eq!(saved["account"].as_array().unwrap().len(), 2);
+    assert_eq!(saved["paused"].as_array().unwrap().len(), 1);
+    assert_eq!(saved["turns"]["claude"].as_integer(), Some(3));
 }
 
 #[test]
@@ -1865,7 +1891,7 @@ fn a_newer_registry_is_never_restored_into() {
         ..Registry::default()
     };
     fs::create_dir_all(&store.directory).unwrap();
-    write(&store.directory, &store.path(), &newer).unwrap();
+    write(&store.path(), &newer).unwrap();
     let bytes = fs::read(store.path()).unwrap();
     let error = store
         .restore_home(&homes, restorable(key, "a@example.com"), &[])

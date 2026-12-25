@@ -1184,6 +1184,7 @@ fn scope_descriptor(
         schema_version: state.schema_version,
         id: state.id,
         generation: state.generation,
+        carried: state.carried,
         existence: state.existence.clone(),
         cards,
         focused,
@@ -2744,9 +2745,21 @@ impl Cagents {
         self.workspace.resize_viewport(width);
         self.rehide_closing_panes();
         // Focus selects the initial position only on the first visit. Returning
-        // to a strip restores its actual offset, even if focus is offscreen.
-        let offset = offset.unwrap_or_else(|| self.workspace.camera().target());
+        // to a strip restores its actual offset, unless this window explicitly
+        // switched here and the saved offset leaves the focused pane unmounted
+        // (offscreen), where it cannot take keyboard focus.
+        let revealed = self.workspace.camera().target();
+        let offset = offset.unwrap_or(revealed);
         self.workspace.native_scroll(offset, width);
+        if self.shows_unasked().is_none()
+            && let Some(focused) = self.workspace.focused()
+            && !self
+                .workspace
+                .visibility(focused)
+                .is_some_and(VisibilityClass::is_mounted)
+        {
+            self.workspace.native_scroll(revealed, width);
+        }
         // The cards this strip shows, and those the strip being left showed.
         // Every surface was just hidden, so a card on screen both before and
         // after is told again to show itself. Every other card stays where

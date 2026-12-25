@@ -40,6 +40,12 @@ pub struct Script {
     /// What a helper that records it says of that end, from when it begins
     /// to take the provider down.
     pub worked_at_exit: Option<bool>,
+    /// What its provider process was started to keep to beyond its mode.
+    pub delegation_restrictions: Vec<Restriction>,
+    /// The helper is of a version that says nothing of them.
+    pub predates_restrictions: bool,
+    /// The conversation it gives a reader; none while there is nothing new.
+    pub snapshot: Option<Snapshot>,
     /// Unacknowledged outcomes, in sequence order.
     pub outbox: Vec<OutboxEntry>,
     pub outbox_ack: u64,
@@ -183,6 +189,7 @@ fn held_reply<T>(pending: PendingReply<T>) -> Result<T, String> {
 fn answer(template: &Resident, script: &mut Script, request: Invocation) -> Result<Value, String> {
     match request.method.as_str() {
         "presentation_codec" => Ok(json!(true)),
+        "own_window_codec" => Err(super::UNKNOWN_METHOD.into()),
         "state" => {
             let mut resident = template.clone();
             resident.changed = script.changed;
@@ -227,6 +234,8 @@ fn answer(template: &Resident, script: &mut Script, request: Invocation) -> Resu
                 resident.close.completed = true;
                 resident.close.owns_work = false;
             }
+            resident.delegation_restrictions =
+                (!script.predates_restrictions).then(|| script.delegation_restrictions.clone());
             resident.outbox_ack = script.outbox_ack;
             resident.attention_turn = script.attention_turn;
             resident.outbox_latest = script
@@ -235,6 +244,7 @@ fn answer(template: &Resident, script: &mut Script, request: Invocation) -> Resu
                 .map_or(script.outbox_ack, |entry| entry.sequence);
             Ok(serde_json::to_value(Some(resident)).unwrap())
         }
+        "snapshot" => Ok(serde_json::to_value(&script.snapshot).unwrap()),
         "recognize_sources" | "preserve" => Ok(Value::Null),
         "outbox_unacked" => Ok(serde_json::to_value(&script.outbox).unwrap()),
         "ack_outbox" => {
