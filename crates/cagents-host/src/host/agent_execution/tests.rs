@@ -213,6 +213,7 @@ if [ -e "$HOME/../hold-start-once" ]; then
 fi
 n=0
 held=0
+taking=0
 lifecycles=0
 session=aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa
 # Confirms the mode it was launched in, as Claude's initialize reply does.
@@ -256,6 +257,7 @@ while IFS= read -r frame; do
           # A turn left open ends as Claude ends an interrupted one.
           if [ "$held" = 1 ]; then
             held=0
+            taking=0
             printf '{"type":"result","uuid":"interrupted-%s","subtype":"success","is_error":false,"terminal_reason":"aborted_streaming","session_id":"%s"}\n' "$n" "$session"
           fi
           ;;
@@ -354,6 +356,25 @@ while IFS= read -r frame; do
       printf '{"type":"result","uuid":"result-%s","subtype":"success","is_error":false,"session_id":"%s","usage":{"input_tokens":7,"output_tokens":3}}\n' "$n" "$session"
       ;;
     *'"type":"user"'*)
+      # The open turn takes what comes meanwhile, unless that says to drop it,
+      # and ends once told to.
+      if [ "$taking" = 1 ]; then
+        id=${frame#*'"uuid":"'}
+        id=${id%%'"'*}
+        printf '%s\n' "$frame" >> "$HOME/../steered-frames"
+        taken=started
+        case "$frame" in *DROP_IT*) taken=discarded ;; esac
+        printf '{"type":"command_lifecycle","command_uuid":"%s","state":"%s","session_id":"%s"}\n' "$id" "$taken" "$session"
+        case "$frame" in
+          *END_THE_TURN*)
+            held=0
+            taking=0
+            printf '{"type":"assistant","uuid":"message-%s","message":{"id":"message-%s","role":"assistant","content":[{"type":"text","text":"SERVICE_RESULT_%s"}],"usage":{"input_tokens":7,"output_tokens":3}}}\n' "$n" "$n" "$n"
+            printf '{"type":"result","uuid":"result-%s","subtype":"success","is_error":false,"session_id":"%s","usage":{"input_tokens":7,"output_tokens":3}}\n' "$n" "$session"
+            ;;
+        esac
+        continue
+      fi
       n=$((n + 1))
       if [ -e "$HOME/../runtime-settings" ]; then
         printf 'first prompt\n' >> "$HOME/../settings-frames"
@@ -507,6 +528,14 @@ while IFS= read -r frame; do
             sleep 300 </dev/null >/dev/null 2>&1 &
             printf '%s\n' "$!" > "$HOME/../survivor-pid"
           fi
+          : > "$HOME/../turn-open"
+          continue
+          ;;
+        # Works on one turn that takes messages, as `taking` says.
+        *HOLD_TAKING_MESSAGES*)
+          held=1
+          taking=1
+          printf '{"type":"stream_event","uuid":"taking-%s","event":{"type":"message_start","message":{"id":"taking-%s","usage":{"input_tokens":7}}}}\n' "$n" "$n"
           : > "$HOME/../turn-open"
           continue
           ;;
@@ -11127,6 +11156,370 @@ fn assert_update_defers_delivery(start_courier: bool) {
         2,
         "the saved message reached its provider once"
     );
+}
+
+/// An agent at work on a run, in a turn that takes messages now.
+fn agent_taking_messages(host: &SharedHost, mut request: Submit, root: &Path) -> Accepted {
+    std::fs::write(root.join("takes-steers"), "").unwrap();
+    request.prompt = "HOLD_TAKING_MESSAGES".into();
+    let accepted = submit(host, &Authority::default(), request).unwrap();
+    // The run is accepted before its chat opens.
+    eventually(|| root.join("turn-open").exists(), "the turn never opened");
+    let handle = chat_handle(host, accepted.agent.id);
+    eventually(
+        || handle.courier_entry() == Some(chat::runtime::CourierEntry::Steer),
+        "the turn never took messages",
+    );
+    accepted
+}
+
+fn chat_handle(host: &SharedHost, agent: AgentId) -> chat::runtime::Handle {
+    let (agent, _) = status(host, &Authority::default(), agent).unwrap();
+    let Some(HostedSession::Chat(session)) = agent.session else {
+        panic!("expected the agent's chat");
+    };
+    live_chat(host, &session).unwrap()
+}
+
+/// Every message the fake provider's open turn took, one frame a line.
+fn steered(root: &Path) -> Vec<String> {
+    std::fs::read_to_string(root.join("steered-frames"))
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_owned)
+        .collect()
+}
+
+fn message_state(
+    host: &SharedHost,
+    id: crate::model::MessageId,
+) -> crate::agent_execution::mailbox::State {
+    let registry = registry(host).unwrap();
+    let registry = registry.lock().unwrap();
+    registry.message(id).unwrap().unwrap().state
+}
+
+fn latest_run(host: &SharedHost, agent: AgentId) -> RunId {
+    status(host, &Authority::default(), agent).unwrap().1.id
+}
+
+/// It arrives under its sender's name and ID, and the run it joins stays
+/// whoever's asked for it: one run, one answer.
+#[test]
+fn a_message_reaches_an_agent_at_work_in_its_running_turn() {
+    use crate::agent_execution::mailbox::{State as Delivery, Taken};
+    if isolated("a_message_reaches_an_agent_at_work_in_its_running_turn").is_some() {
+        return;
+    }
+    let (host, request, path) = fixture();
+    let root = path.parent().unwrap();
+    let courier = mailbox::Courier::start(&host).unwrap();
+    let first = agent_taking_messages(&host, request, root);
+    let agent = first.agent.id;
+    // The turn's start wakes the courier too, which could take the message
+    // before its sender does.
+    courier.wake_and_wait_for_scan();
+
+    let handed = deliver(&host, agent.to_string(), "Look at the other file");
+    assert_eq!(handed.agent, None, "no run of its own: {handed:?}");
+    assert_eq!(handed.delivery.taken, Some(Taken::Steered), "{handed:?}");
+    let id = handed.delivery.sent.message.id;
+    assert_eq!(message_state(&host, id), Delivery::Delivered);
+    let taken = steered(root);
+    assert_eq!(taken.len(), 1, "{taken:?}");
+    assert!(taken[0].contains("Look at the other file"), "{taken:?}");
+    assert!(
+        taken[0].contains(&id.to_string()[..crate::model::MIN_ID_PREFIX]),
+        "it is framed as a message, with the ID a reply names: {taken:?}"
+    );
+    assert_eq!(latest_run(&host, agent), first.run.id);
+    let (_, run) = status(&host, &Authority::default(), agent).unwrap();
+    assert_eq!(run.state, State::Running);
+
+    // The next one goes into the same turn, whose end is the run's.
+    let last = deliver(&host, agent.to_string(), "END_THE_TURN");
+    assert_eq!(last.agent, None, "{last:?}");
+    let ended = settled(&host, first.run.id);
+    assert_eq!(ended.state, State::Succeeded, "{ended:?}");
+    assert_eq!(ended.result.text, "SERVICE_RESULT_1");
+    courier.wake_and_wait_for_scan();
+    assert_eq!(latest_run(&host, agent), first.run.id);
+    assert_eq!(steered(root).len(), 2);
+    assert_eq!(prompts(root), 1, "no message began a turn");
+}
+
+/// A question its sender waits on stays in the agent's inbox, where it ends
+/// the agent's own wait, and holds back nothing sent after it.
+#[test]
+fn messages_that_wait_for_a_turn_arrive_in_it_together_past_a_question() {
+    use crate::agent_execution::{
+        Lineage,
+        mailbox::{Message, Party, State as Delivery},
+    };
+    if isolated("messages_that_wait_for_a_turn_arrive_in_it_together_past_a_question").is_some() {
+        return;
+    }
+    let (host, request, path) = fixture();
+    let root = path.parent().unwrap();
+    let first = agent_taking_messages(&host, request, root);
+    let agent = first.agent.id;
+    let question = Message {
+        id: crate::model::MessageId::new(),
+        from: Party {
+            lineage: Some(Lineage(TerminalId::new())),
+            ..Party::user()
+        },
+        to: Party {
+            lineage: Some(Lineage(chat_of(&host, agent))),
+            ..Party::user()
+        },
+        reply_to: None,
+        body: "Which file?".into(),
+        wait_until_ms: Some(now() + 600_000),
+        state: Delivery::Pending,
+        created_ms: now(),
+    };
+    registry(&host)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .keep_message_once(&question)
+        .unwrap();
+    let one = leaves_message(&host, agent, Party::user(), "The first note");
+    let two = leaves_message(&host, agent, Party::user(), "The second note");
+    let courier = mailbox::Courier::start(&host).unwrap();
+    eventually(
+        || {
+            [one, two]
+                .into_iter()
+                .all(|id| message_state(&host, id) == Delivery::Delivered)
+        },
+        "the messages never reached the turn",
+    );
+    eventually(|| !steered(root).is_empty(), "the turn never took them");
+    let taken = steered(root);
+    assert_eq!(taken.len(), 1, "both arrive at once: {taken:?}");
+    let first_note = taken[0].find("The first note").expect("the first message");
+    let second_note = taken[0]
+        .find("The second note")
+        .expect("the second message");
+    assert!(first_note < second_note, "{taken:?}");
+    assert!(!taken[0].contains("Which file?"), "{taken:?}");
+    assert_eq!(message_state(&host, question.id), Delivery::Pending);
+    assert_eq!(latest_run(&host, agent), first.run.id);
+
+    // Unread by the end of the turn, the question becomes the next run.
+    deliver(&host, agent.to_string(), "END_THE_TURN");
+    assert_eq!(settled(&host, first.run.id).state, State::Succeeded);
+    eventually(
+        || latest_run(&host, agent) != first.run.id,
+        "the question never became a run",
+    );
+    assert_eq!(
+        settled(&host, latest_run(&host, agent)).state,
+        State::Succeeded
+    );
+    assert_eq!(prompts(root), 2);
+    drop(courier);
+}
+
+/// What the provider gives back unread becomes the agent's next run, once.
+#[test]
+fn a_message_the_running_turn_drops_becomes_the_agents_next_run() {
+    use crate::agent_execution::mailbox::State as Delivery;
+    if isolated("a_message_the_running_turn_drops_becomes_the_agents_next_run").is_some() {
+        return;
+    }
+    let (host, request, path) = fixture();
+    let root = path.parent().unwrap();
+    let courier = mailbox::Courier::start(&host).unwrap();
+    let first = agent_taking_messages(&host, request, root);
+    let agent = first.agent.id;
+    let handed = deliver(&host, agent.to_string(), "DROP_IT");
+    assert_eq!(handed.agent, None, "{handed:?}");
+    let id = handed.delivery.sent.message.id;
+    eventually(
+        || message_state(&host, id) == Delivery::Pending,
+        "the dropped message never came back",
+    );
+    courier.wake_and_wait_for_scan();
+    assert_eq!(steered(root).len(), 1, "that turn is not asked again");
+    assert_eq!(latest_run(&host, agent), first.run.id);
+
+    super::interrupt(&host, &Authority::default(), agent, false).unwrap();
+    assert_eq!(settled(&host, first.run.id).state, State::Cancelled);
+    eventually(
+        || latest_run(&host, agent) != first.run.id,
+        "the message never became a run",
+    );
+    let next = settled(&host, latest_run(&host, agent));
+    assert_eq!(next.state, State::Succeeded, "{next:?}");
+    assert_eq!(message_state(&host, id), Delivery::Delivered);
+    assert_eq!(prompts(root), 2, "it arrived once");
+}
+
+/// Claude Code holds a message for the turn's next step. Where the turn ends
+/// first, it goes on with the message in a turn of its own, which answers no
+/// run and changes nothing of the one that ended.
+#[test]
+fn a_message_the_turn_ended_before_leaves_the_run_its_own_answer() {
+    use crate::agent_execution::mailbox::{State as Delivery, Taken};
+    if isolated("a_message_the_turn_ended_before_leaves_the_run_its_own_answer").is_some() {
+        return;
+    }
+    let (host, request, path) = fixture();
+    let root = path.parent().unwrap();
+    std::fs::write(root.join("takes-steers"), "").unwrap();
+    let courier = mailbox::Courier::start(&host).unwrap();
+    let first = busy_agent(&host, request, root);
+    let agent = first.agent.id;
+    let handle = chat_handle(&host, agent);
+    eventually(
+        || handle.courier_entry() == Some(chat::runtime::CourierEntry::Steer),
+        "the turn never took messages",
+    );
+    let handed = deliver(&host, agent.to_string(), "After all, stop");
+    assert_eq!(handed.agent, None, "{handed:?}");
+    assert_eq!(handed.delivery.taken, Some(Taken::NextStep), "{handed:?}");
+    std::fs::write(root.join("cleanup-release"), "").unwrap();
+    let ended = settled(&host, first.run.id);
+    assert_eq!(ended.state, State::Succeeded, "{ended:?}");
+    assert_eq!(ended.result.text, "SERVICE_RESULT_1");
+    eventually(|| prompts(root) == 2, "Claude never went on with it");
+    eventually(|| handle.is_idle(), "that turn never ended");
+    courier.wake_and_wait_for_scan();
+    let id = handed.delivery.sent.message.id;
+    assert_eq!(message_state(&host, id), Delivery::Delivered);
+    assert_eq!(latest_run(&host, agent), first.run.id);
+    assert_eq!(settled(&host, first.run.id), ended);
+    assert_eq!(prompts(root), 2, "it arrived once");
+}
+
+/// One that waits on its inbox, as `cagents agent wait` does, finds it there:
+/// steered, it would arrive only once that wait was over.
+#[test]
+fn a_message_ends_the_wait_of_an_agent_that_watches_its_inbox() {
+    use crate::agent_execution::mailbox::{Inbox, State as Delivery};
+    if isolated("a_message_ends_the_wait_of_an_agent_that_watches_its_inbox").is_some() {
+        return;
+    }
+    let (host, request, path) = fixture();
+    let root = path.parent().unwrap();
+    let courier = mailbox::Courier::start(&host).unwrap();
+    let first = agent_taking_messages(&host, request, root);
+    let agent = first.agent.id;
+    let reader = agent_authority(&host, agent);
+    let query = Inbox {
+        all: false,
+        replies_to: None,
+    };
+    assert!(
+        mailbox::inbox(&host, &reader, query.clone())
+            .unwrap()
+            .is_empty()
+    );
+    let handed = deliver(&host, agent.to_string(), "Stop waiting");
+    assert_eq!((handed.agent, handed.delivery.taken), (None, None));
+    let id = handed.delivery.sent.message.id;
+    let read = mailbox::inbox(&host, &reader, query).unwrap();
+    assert_eq!(read.iter().map(|read| read.id).collect::<Vec<_>>(), [id]);
+    assert_eq!(message_state(&host, id), Delivery::Read);
+
+    // One that looks no more hears the next in its turn.
+    let next = deliver(&host, agent.to_string(), "Go on");
+    let id = next.delivery.sent.message.id;
+    eventually(
+        || message_state(&host, id) == Delivery::Delivered,
+        "the message never reached the turn",
+    );
+    eventually(|| steered(root).len() == 1, "the turn never took it");
+    assert_eq!(latest_run(&host, agent), first.run.id);
+    drop(courier);
+}
+
+/// A daemon that died after it claimed a message for the turn, and before
+/// that had it, leaves it to the next one, which gives it to the same turn.
+#[test]
+fn a_message_a_lost_daemon_claimed_reaches_the_running_turn_once() {
+    use crate::agent_execution::mailbox::{Party, State as Delivery};
+    if isolated("a_message_a_lost_daemon_claimed_reaches_the_running_turn_once").is_some() {
+        return;
+    }
+    let (host, request, path) = fixture();
+    let root = path.parent().unwrap();
+    let first = agent_taking_messages(&host, request, root);
+    let agent = first.agent.id;
+    let id = leaves_message(&host, agent, Party::user(), "From before the crash");
+    let session = chat_of(&host, agent);
+    let claimed = registry(&host)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .deliver_messages(&[id], session, now(), uuid::Uuid::new_v4())
+        .unwrap();
+    assert_eq!(claimed.ids, [id]);
+    let courier = mailbox::Courier::start(&host).unwrap();
+    eventually(|| !steered(root).is_empty(), "the message was lost");
+    eventually(
+        || message_state(&host, id) == Delivery::Delivered,
+        "the message was never settled",
+    );
+    courier.wake_and_wait_for_scan();
+    let taken = steered(root);
+    assert_eq!(taken.len(), 1, "{taken:?}");
+    assert!(taken[0].contains("From before the crash"), "{taken:?}");
+    assert_eq!(latest_run(&host, agent), first.run.id);
+}
+
+/// Feedback for a session carries the person's own words with no frame, so it
+/// waits for a turn of its own rather than pass for the run's prompt.
+#[test]
+fn feedback_in_the_persons_words_waits_for_the_run_to_end() {
+    use crate::agent_execution::{
+        Lineage,
+        mailbox::{Message, Party, State as Delivery},
+    };
+    if isolated("feedback_in_the_persons_words_waits_for_the_run_to_end").is_some() {
+        return;
+    }
+    let (host, request, path) = fixture();
+    let root = path.parent().unwrap();
+    let courier = mailbox::Courier::start(&host).unwrap();
+    let first = agent_taking_messages(&host, request, root);
+    let agent = first.agent.id;
+    let session = chat_of(&host, agent);
+    let feedback = Message {
+        id: crate::model::MessageId::new(),
+        from: Party::user(),
+        to: Party {
+            lineage: Some(Lineage(session)),
+            ..Party::user()
+        },
+        reply_to: None,
+        body: "Please rename the test".into(),
+        wait_until_ms: None,
+        state: Delivery::Pending,
+        created_ms: now(),
+    };
+    registry(&host)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .post_exact_user_message(&feedback, session)
+        .unwrap();
+    courier.wake_and_wait_for_scan();
+    assert_eq!(message_state(&host, feedback.id), Delivery::Pending);
+    assert!(steered(root).is_empty());
+
+    deliver(&host, agent.to_string(), "END_THE_TURN");
+    let ended = settled(&host, first.run.id);
+    assert_eq!(ended.state, State::Succeeded, "{ended:?}");
+    eventually(
+        || message_state(&host, feedback.id) == Delivery::Delivered,
+        "the feedback never arrived",
+    );
+    eventually(|| prompts(root) == 2, "the feedback began no turn");
+    assert_eq!(steered(root).len(), 1);
 }
 
 #[test]

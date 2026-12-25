@@ -1605,6 +1605,102 @@ fn an_update_stopped_turn_carries_on_after_its_daemon_is_killed() {
     );
 }
 
+/// A daemon is killed after it gave a message to an agent's running turn and
+/// before the provider said that it took it, and that turn ends while none
+/// runs. The next daemon finds that the agent has the message, and doesn't
+/// tell it the same again as a run.
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+)]
+fn a_message_taken_into_a_turn_after_its_daemon_was_killed_is_not_said_again() {
+    if retained_fixture::run_isolated() {
+        return;
+    }
+    let mut fixture = Fixture::with_claude();
+    let root = fixture.root.path().to_owned();
+    let appears = |name: &str| {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !root.join(name).exists() {
+            assert!(Instant::now() < deadline, "the provider never wrote {name}");
+            thread::sleep(Duration::from_millis(20));
+        }
+    };
+    fs::write(root.join("takes-steers"), "").unwrap();
+    let project = root.join("project");
+    let project = project.to_str().unwrap();
+    fixture.cli(&["project", "open", project]);
+    let accepted = fixture.cli(&[
+        "agent",
+        "spawn",
+        "--provider",
+        "claude",
+        "--repository",
+        project,
+        "--surface",
+        "chat",
+        "--prompt",
+        "HOLD_TAKING_A_MESSAGE",
+    ]);
+    let agent = accepted["agent"]["id"].as_str().unwrap();
+    let run = accepted["run"]["id"].as_str().unwrap();
+    appears("turn-open");
+    // Sent once the daemon knows that the turn takes messages; one sent
+    // earlier would be the agent's next run.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while fixture.cli(&["agent", "status", agent])["run"]["state"] != "Running" {
+        assert!(Instant::now() < deadline, "the run never went on");
+        thread::sleep(Duration::from_millis(20));
+    }
+    let sent = fixture.cli(&["send", agent, "Leave the second half"]);
+    assert_eq!(sent["taken"], "NextStep", "{sent}");
+    appears("steered-frames");
+
+    fixture.kill_daemon();
+    fs::write(root.join("steer-release"), "").unwrap();
+    appears("turn-over");
+    fixture.start_daemon();
+
+    let ended = fixture.wait(&["agent", "wait", run, "--timeout", "20"], 0);
+    assert_eq!(ended["run"]["state"], "Succeeded", "{ended}");
+    assert_eq!(
+        ended["run"]["result"]["text"], "CONSOLE_RESULT_1",
+        "{ended}"
+    );
+    // It leaves the line in one step, as delivered or as a run of its own.
+    let database = root
+        .join("data")
+        .join(cagents::instance::STORAGE_NAME)
+        .join("workspace-model.sqlite3");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let open: i64 = rusqlite::Connection::open(&database)
+            .unwrap()
+            .query_row(
+                "SELECT count(*) FROM messages
+                 WHERE state = 'pending' OR delivery_claim IS NOT NULL",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        if open == 0 {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the message was never settled");
+        thread::sleep(Duration::from_millis(20));
+    }
+    let latest = fixture.cli(&["agent", "status", agent]);
+    assert_eq!(latest["run"]["id"], run, "it became a run: {latest}");
+    let given = fs::read_to_string(root.join("steered-frames")).unwrap();
+    assert_eq!(given.matches("Leave the second half").count(), 1, "{given}");
+    assert_eq!(
+        fs::read_to_string(root.join("prompts")).unwrap(),
+        "prompt\n",
+        "the message was said again as a run"
+    );
+}
+
 /// A confirmed update stops an agent's turns after its dispatcher claimed a
 /// prompt but before the prompt was sent, and the daemon is killed. The next
 /// daemon sends that prompt once the update ends, as the same run, once,

@@ -322,7 +322,7 @@ impl LocalHandle {
         let agent_addresses = AgentAddresses::default();
         let prompt_cache = PromptCache::default();
         let compaction_pending = Arc::new(AtomicBool::new(false));
-        let courier_steerable = Arc::new(AtomicBool::new(false));
+        let courier_steering = Arc::new(CourierSteering::default());
         let compaction_receipts = Arc::new(Mutex::new(CompactionReceipts::default()));
         let preserve_native = Arc::new(AtomicBool::new(false));
         let release_native = Arc::new(AtomicBool::new(false));
@@ -367,7 +367,7 @@ impl LocalHandle {
             agent_addresses: agent_addresses.clone(),
             prompt_cache: prompt_cache.clone(),
             compaction_pending: compaction_pending.clone(),
-            courier_steerable: courier_steerable.clone(),
+            courier_steering: courier_steering.clone(),
             compaction_receipts: compaction_receipts.clone(),
             visible: visible.clone(),
             observe_next: observe_next.clone(),
@@ -448,7 +448,7 @@ impl LocalHandle {
                     agent_addresses,
                     prompt_cache,
                     compaction_pending,
-                    courier_steerable,
+                    courier_steering,
                     compaction_receipts,
                     tracked_compaction: None,
                     pending_scheduled_turn: false,
@@ -2486,7 +2486,11 @@ impl LocalHandle {
 
     /// Whether the actor last published that the courier may steer.
     pub(crate) fn courier_steerable(&self) -> bool {
-        self.0.courier_steerable.load(Ordering::Acquire)
+        self.0.courier_steering.now.load(Ordering::Acquire)
+    }
+    /// See [`Handle::takes_courier_steers`](handle::Handle::takes_courier_steers).
+    pub(crate) fn takes_courier_steers(&self) -> bool {
+        self.0.courier_steering.turns.load(Ordering::Acquire) && self.can_admit_work()
     }
     /// Pending questions and approvals, read without loading the transcript.
     pub(crate) fn requests(&self) -> Vec<super::super::Request> {

@@ -5665,8 +5665,8 @@ fn a_stopped_correlated_run_gives_steering_back() {
 }
 
 /// The courier steers another session's message into a turn only while the
-/// agent is at work on it as a conversation: not before the agent takes the
-/// turn up, while it is stopped, answers a run, or runs a slash command.
+/// agent is at work on it: not before the agent takes the turn up, while it
+/// is stopped, or runs a slash command.
 #[test]
 fn the_courier_steers_only_a_turn_the_agent_has_taken_up() {
     let mut acp = adapter(&[], None);
@@ -5702,7 +5702,50 @@ fn the_courier_steers_only_a_turn_the_agent_has_taken_up() {
     )
     .unwrap();
     acp.receive(update(&session, working)).unwrap();
-    assert!(!acp.courier_steers(), "a run's turn takes no message");
+    assert!(acp.courier_steers(), "a run's turn takes a message");
+}
+
+/// Another session's message joins the turn that answers a run, which stays
+/// that run's: it ends once, with the turn. A person's own message still
+/// waits for the next turn.
+#[test]
+fn a_courier_message_joins_a_runs_turn_and_leaves_the_run_to_it() {
+    use crate::agent_execution::ProviderEvent;
+    let mut acp = adapter(&[], None);
+    let session = ready(&mut acp);
+    let run = crate::model::RunId::new();
+    let started = acp
+        .command_for_run(run, send("the run's", PromptMode::Send))
+        .unwrap();
+    let asked = only_write(&started).clone();
+    let says = |text: &str| {
+        update(
+            &session,
+            json!({"sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": text}}),
+        )
+    };
+    acp.receive(says("Working. ")).unwrap();
+    let message = courier_steer(&mut acp, "From the lead: stop early.");
+    let steered = only_write(&message).clone();
+    assert_eq!(prompt_texts(&steered), ["From the lead: stop early."]);
+    assert!(steer(&mut acp, "mine").writes.is_empty());
+    assert_eq!(acp.queued.len(), 1, "the person's waits for the run");
+    acp.receive(says("Stopping early.")).unwrap();
+    let ends = |step: &Step| {
+        step.events
+            .iter()
+            .filter(|event| {
+                matches!(event, Event::Execution { run: ended, event: ProviderEvent::Finished { .. } }
+                    if *ended == run)
+            })
+            .count()
+    };
+    let end = json!({"stopReason": "end_turn"});
+    let first = acp.receive(reply(&asked, end.clone())).unwrap();
+    let last = acp.receive(reply(&steered, end)).unwrap();
+    assert_eq!(ends(&first) + ends(&last), 1);
+    assert_eq!(acp.take_courier_steer(), Some(Ok(())));
 }
 
 #[test]

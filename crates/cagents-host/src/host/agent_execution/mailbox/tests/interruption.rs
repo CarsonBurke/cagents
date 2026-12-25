@@ -139,7 +139,7 @@ fn mail_follows_the_owners_continuation(post: fn(Outgoing) -> Operation) {
     );
     // A plain hand-over can have picked a conversation before the
     // interruption was recorded. The claim checks custody again.
-    assert!(courier.hand_now(&host, &message).unwrap().is_none());
+    assert!(courier.hand_now(&host, &message, None).unwrap().is_none());
     assert_eq!(stored().state, State::Pending);
     let order = || std::fs::read_to_string(path.with_file_name("order")).unwrap();
     assert_eq!(order(), "1\n");
@@ -184,6 +184,7 @@ fn mail_follows_the_owners_continuation(post: fn(Outgoing) -> Operation) {
 fn undriven(host: &SharedHost) -> Handle {
     Handle(Arc::new(Inner {
         claim_epoch: uuid::Uuid::new_v4(),
+        started_ms: 0,
         update_runtime: None,
         host: Arc::downgrade(host),
         registry: registry(host).unwrap(),
@@ -196,6 +197,7 @@ fn undriven(host: &SharedHost) -> Handle {
         replanned: Mutex::default(),
         yielding: Mutex::default(),
         continuations: Default::default(),
+        readers: Mutex::default(),
         scanned_generation: Mutex::default(),
         scanned: Condvar::new(),
         answering: Default::default(),
