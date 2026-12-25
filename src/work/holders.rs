@@ -127,7 +127,7 @@ impl SendBack {
             tries => format!(" after {tries} tries"),
         };
         Some(match self {
-            Self::Sent => "Sent back to its agent".to_owned(),
+            Self::Sent => "Its agent was told what to fix".to_owned(),
             Self::FailsOnBase { check, base } => format!("`{check}` fails on {base} too"),
             Self::Conflicts { base, tries } => {
                 format!("Needs you: still conflicts with {base}{}", after(*tries))
@@ -136,11 +136,15 @@ impl SendBack {
                 format!("Needs you: `{check}` still fails{}", after(*tries))
             }
             Self::Refused => "Needs you: a reviewer still asks for changes".to_owned(),
-            Self::TooOften { times } => format!("Needs you: sent back {times} times in 24 hours"),
+            Self::TooOften { times } => {
+                format!("Needs you: its agent was told what to fix {times} times in 24 hours")
+            }
             Self::AgentClosed => "Needs you: its agent is closed".to_owned(),
             Self::AgentStopped => "Needs you: you stopped its agent".to_owned(),
             Self::AgentCutOff => "Needs you: its agent was cut off".to_owned(),
-            Self::AgentInTerminal => "Needs you: its agent runs in a terminal".to_owned(),
+            Self::AgentInTerminal => {
+                "Needs you: tell its agent what to fix, in its terminal".to_owned()
+            }
             Self::Unknown => return None,
         })
     }
@@ -445,7 +449,7 @@ mod tests {
         let check = || "test".to_owned();
         let base = || "main".to_owned();
         for (state, label, needs_you) in [
-            (SendBack::Sent, "Sent back to its agent", false),
+            (SendBack::Sent, "Its agent was told what to fix", false),
             (
                 SendBack::FailsOnBase {
                     check: check(),
@@ -472,12 +476,17 @@ mod tests {
             ),
             (
                 SendBack::TooOften { times: 6 },
-                "Needs you: sent back 6 times in 24 hours",
+                "Needs you: its agent was told what to fix 6 times in 24 hours",
                 true,
             ),
             (
                 SendBack::AgentClosed,
                 "Needs you: its agent is closed",
+                true,
+            ),
+            (
+                SendBack::AgentInTerminal,
+                "Needs you: tell its agent what to fix, in its terminal",
                 true,
             ),
         ] {

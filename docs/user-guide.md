@@ -903,12 +903,12 @@ its checks went and what is not committed yet. Work nobody touched for as long a
 at the end of the list.
 
 A row also says when the agent was cut off, or is out of usage, and until when if
-the provider says. Usage shows only for chats this window has loaded. Press
-**Open chat**, or `C` on the row, to carry on there, or to answer an agent that
-waits for you. An agent that waits is under **Branches** even where it has changed
-nothing or works in the project's main checkout; that worktree can't be deleted
-from here until you answer. If there is nothing left to do, select the row and press **Mark as
-done**.
+the provider says. Usage shows only for chats this window has loaded. Press **Open
+chat**, or `C` on the row, to carry on there, or to answer an agent that waits for
+you. An agent that waits is under **Branches** even where it has changed nothing
+or works in the project's main checkout; that worktree can't be deleted from here
+until you answer. If there is nothing left to do, select the row and press **Mark
+as done**.
 
 To have an automation look after work, press **Steward** on its row, or `S`; do
 it again to take it back while it still waits. The row then says what becomes of
@@ -1100,9 +1100,9 @@ can't tell for certain which agent a pull request belongs to, it tells nobody. T
 computers with agents on the same pull request each count their own messages.
 
 `cagents work` and the pull request's row in [Candidates](#candidates) say how it
-stands, such as "Sent back to its agent" or "Needs you: `test` still fails after two
-tries". Where you closed the agent, open the pull request and write what should
-change in the box beneath its description.
+stands, such as "Its agent was told what to fix" or "Needs you: `test` still fails
+after two tries". Where you closed the agent, open the pull request and write what
+should change in the box beneath its description.
 
 To stop all of it, turn off **Settings → Projects → Pull requests → Send problems back to the agent**.
 

@@ -1214,7 +1214,7 @@ milliseconds to the minute. A `stale` item is one nothing has touched for as
 long as the person's settings call stale, which a client may fold away.
 `sessions` are the `id`s of those at work in its checkout. `sent_back` is what
 became of its open pull request's conflicts, failed checks and refused reviews:
-a `text` in the desktop's words, such as "Sent back to its agent", and
+a `text` in the desktop's words, such as "Its agent was told what to fix", and
 `needs_you` when the person has to do something about it.
 
 A pull request's `state` is `open`, `merged` or `closed`, and `review`, when

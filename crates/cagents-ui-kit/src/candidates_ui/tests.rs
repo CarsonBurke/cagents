@@ -1119,10 +1119,13 @@ fn a_row_says_what_became_of_the_problems_sent_back_to_its_agent() {
 
     let row = |item: &Item| viewing(board(&["atlas"], vec![item.clone()]), Vec::new());
     let quiet = row_name(&row(&item));
-    assert!(!quiet.contains("Sent back"), "{quiet}");
+    assert!(!quiet.contains("told what to fix"), "{quiet}");
     assert!(!quiet.contains("Needs you"), "{quiet}");
     let sent = row_name_with(&row(&item), &told(SendBack::Sent));
-    assert!(sent.contains(", Sent back to its agent, "), "{sent}");
+    assert!(
+        sent.contains(", Its agent was told what to fix, "),
+        "{sent}"
+    );
     let stuck = row_name_with(&row(&item), &told(fails.clone()));
     assert!(stuck.contains(&format!(", {needs_you}, ")), "{stuck}");
 
@@ -1138,7 +1141,7 @@ fn a_row_says_what_became_of_the_problems_sent_back_to_its_agent() {
     assert!(waits.contains("Stewarding needs you"), "{waits}");
     assert!(!waits.contains("Needs you:"), "{waits}");
     let runs = row_name_with(&stewarded(Stage::Running), &told(SendBack::Sent));
-    assert!(!runs.contains("Sent back"), "{runs}");
+    assert!(!runs.contains("told what to fix"), "{runs}");
     // What is being stewarded, or will be, doesn't need the person yet.
     for stage in [Stage::Queued, Stage::Running] {
         let taken = row_name_with(&stewarded(stage), &told(fails.clone()));
