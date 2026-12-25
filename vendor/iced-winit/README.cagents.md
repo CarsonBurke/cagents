@@ -240,9 +240,14 @@ A screen reader hears focus only from the surface that says it is focused, so
 a popup the toplevel's keys are routed to says so in the toplevel's stead for
 as long as either has the platform's keyboard (`a11y::HostFocus`,
 `Control::RoutesKeyboard`), and the last of several does. Without that a
-reader stayed on the control behind a dialog or the command palette. In a
-tree, an open list inside a modal dialog holds the reader's focus rather than
-the dialog (`modal_focus`).
+reader stayed on the control behind a dialog or the command palette. On
+Wayland, SCTK `KeyboardEventVariant::Enter` and `Leave` report non-subsurface
+surface keyboard focus straight to `a11y::HostFocus` through
+`Control::KeyboardFocus`, without emitting a general `WindowEvent::Focused(false)`
+to the application, so a grabbing popup and its window's stand-in lose reader
+focus as soon as the keyboard leaves the popup or the popup closes. In a tree,
+an open list inside a modal dialog holds the reader's focus rather than the
+dialog (`modal_focus`).
 
 The runner drops the application's `run_instance` future when it completes and
 then ignores further events, including those `process_event` delivers to

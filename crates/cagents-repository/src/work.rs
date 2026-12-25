@@ -793,6 +793,17 @@ impl Read {
             checks_at_unix_ms: at_unix_ms,
         }
     }
+
+    /// This read as another process made it at `at`, in Unix seconds, with
+    /// the same credentials, and shared its answer.
+    pub fn shared_at(self, at: u64) -> Self {
+        let at_unix_ms = at.saturating_mul(1000);
+        Self {
+            at_unix_ms,
+            checks_at_unix_ms: at_unix_ms,
+            ..self
+        }
+    }
 }
 
 impl PullRequest {

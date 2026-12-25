@@ -149,11 +149,8 @@ mod tests {
 
     /// A process of the window kept in `database`, and how the window opens.
     fn opened(database: &Path) -> (Cagents, window::Id, window::Settings) {
-        let (session, _) = SessionRuntime::open(
-            database.to_owned(),
-            crate::model::BootId::new("window-frame"),
-        )
-        .unwrap();
+        let (session, _) =
+            SessionRuntime::open(database, crate::model::BootId::new("window-frame")).unwrap();
         let view = (session.operation_store().load_window_view())
             .unwrap()
             .map(|view| serde_json::from_str(&view).unwrap());

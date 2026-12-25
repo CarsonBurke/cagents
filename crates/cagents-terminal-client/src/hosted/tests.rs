@@ -2,6 +2,7 @@ mod device_identity_tests;
 mod explicit_authority_tests;
 mod input_rejection_tests;
 mod leaving_tests;
+mod typing_tests;
 
 mod reconnect_publication {
     use super::*;
@@ -1107,7 +1108,11 @@ fn recovered_terminal_does_not_send_input_without_the_exact_worker() {
         let capability = AttachCheckedTerminal::CAPABILITY;
         assert_eq!(
             hello.capabilities.unwrap(),
-            Some(Capabilities::only(capability).with(Capability::DaemonLeaving))
+            Some(
+                Capabilities::only(capability)
+                    .with(Capability::DaemonLeaving)
+                    .with(Capability::TerminalTyping)
+            )
         );
         assert!(matches!(hello.envelope.request, ClientRequest::Connect {
             expected_host: Some(ref expected), ref resume,
