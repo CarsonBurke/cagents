@@ -527,7 +527,6 @@ impl Cagents {
         // else it reads must not be answered from before it was asked for.
         let follows = matches!(action, Action::Received { .. });
         let wrote_placeholder = matches!(action, Action::Placeholder(_));
-        let starts_new = matches!(action, Action::New);
         let effect = self.automation_ui.update(action);
         if let Some(automation) = self.automation_ui.take_opened() {
             self.acknowledge_automation_pauses(automation);
@@ -570,10 +569,11 @@ impl Cagents {
                 iced::widget::operation::focus(crate::automation_ui::draft_dialog_focus_id())
                     .map(cosmic::Action::App)
             }
-            // A new automation begins with its instructions, and what was
-            // pressed into them is typed on from there.
+            // Opening an automation draft begins with its instructions, and
+            // what was pressed into them is typed on from there.
             None if !self.modal_is_open()
-                && (wrote_placeholder || (starts_new && self.automation_ui.has_draft())) =>
+                && (wrote_placeholder
+                    || (!was_draft_dialog && starts_draft && self.automation_ui.has_draft())) =>
             {
                 iced::widget::operation::focus(crate::automation_ui::draft_editor_focus_id())
                     .map(cosmic::Action::App)
