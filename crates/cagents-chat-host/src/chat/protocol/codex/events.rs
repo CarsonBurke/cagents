@@ -296,7 +296,7 @@ impl Codex {
                     self.terminals_listed(None, &mut step)?;
                     return Ok(step);
                 }
-                if matches!(pending, Pending::StopTerminal) {
+                if matches!(pending, Pending::StopTerminal { .. }) {
                     let reason = if error["code"].as_i64() == Some(-32601) {
                         "This version of Codex can't stop one command"
                     } else {
@@ -1319,8 +1319,9 @@ impl Codex {
                 // The child's own turn completion reports how it ended.
                 Pending::ChildUnsubscribe(_) | Pending::StopChild(_) | Pending::Prediction => {}
                 Pending::Terminals => self.terminals_listed(Some(result), &mut step)?,
-                Pending::StopTerminal => {
+                Pending::StopTerminal { item, .. } => {
                     let ended = if result["terminated"] == true {
+                        self.keep_stopped(item);
                         Ok(())
                     } else {
                         Err(chat::TASK_NOT_RUNNING.into())
@@ -2000,8 +2001,9 @@ impl Codex {
                         self.terminal_ended(string(&params["item"], "id")?, &mut step);
                     }
                 }
-                for item in parsed {
+                for mut item in parsed {
                     if done {
+                        self.show_stopped(&mut item);
                         self.active_items.remove(&item.id);
                         self.output_streams.remove(&item.id);
                         self.output_windows.remove(&item.id);

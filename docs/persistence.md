@@ -123,6 +123,7 @@ pane JSON, in `pending_chat_admissions`, and in `.final` receipts.
 | Linux retained actor final snapshots | cache, boot-scoped | n/a | `${XDG_CACHE_HOME:-$HOME/.cache}/cagents/retained-final-snapshots/` |
 | Live transcript databases and inline images | chat Store | n/a | `transcript-caches/` in the instance's per-user cache directory |
 | What a Claude transcript omits: confirmed stops, calls the permission check blocked | chat adapter | n/a | local data directory, `claude-stop-markers/` and `claude-blocked-calls/` by session |
+| Which commands the person stopped, which Codex records as failed | chat adapter | n/a | local data directory, `codex-stopped-commands/` by thread |
 
 Rules:
 

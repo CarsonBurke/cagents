@@ -191,7 +191,10 @@ pub(super) fn hosted_transcript_sessions(
     let mut roster = chat::protocol::HostedTranscriptSessions::default();
     for record in state.chats.values() {
         let launch = &record.session().launch;
-        if matches!(launch.provider, Provider::Claude | Provider::Antigravity) {
+        if matches!(
+            launch.provider,
+            Provider::Claude | Provider::Antigravity | Provider::Codex
+        ) {
             // A history page can own the actor snapshot while we own the host
             // roster. Defer collection so ordinary host requests can proceed.
             let current = record.handle().try_session_id()?;

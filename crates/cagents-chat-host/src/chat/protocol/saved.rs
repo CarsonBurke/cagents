@@ -21,6 +21,7 @@ pub(super) mod retention;
 pub(super) const BLOCKED_CALLS: &str = "claude-blocked-calls";
 pub(super) const STOP_MARKERS: &str = "claude-stop-markers";
 pub(super) const QUESTIONS: &str = "antigravity-question-records";
+pub(super) const STOPPED_COMMANDS: &str = "codex-stopped-commands";
 
 const SOURCE: &str = ".provider";
 const ACCESSED: &str = ".accessed";
@@ -57,6 +58,9 @@ pub(super) enum Source {
         device: Option<u64>,
         session: uuid::Uuid,
     },
+    Codex {
+        home: PathBuf,
+    },
 }
 
 impl Source {
@@ -85,6 +89,14 @@ pub(super) fn root() -> Option<PathBuf> {
         return None;
     }
     Some(crate::instance::project_dirs()?.data_local_dir().to_owned())
+}
+
+/// Whether `id` is a session as Claude Code and Codex name one, which is also
+/// safe as a directory's name.
+pub(super) fn is_session_id(id: &str) -> bool {
+    id.len() == 36
+        && uuid::Uuid::try_parse(id).is_ok()
+        && !id.bytes().any(|byte| byte.is_ascii_uppercase())
 }
 
 fn file_name(identity: &str) -> String {
@@ -477,7 +489,12 @@ fn read_source(directory: &Root) -> Option<Source> {
 }
 
 fn renew_loaded<T: Fact>(scope: &Scope) {
-    if scope.lock.is_none() || !matches!(T::KIND, BLOCKED_CALLS | STOP_MARKERS | QUESTIONS) {
+    if scope.lock.is_none()
+        || !matches!(
+            T::KIND,
+            BLOCKED_CALLS | STOP_MARKERS | QUESTIONS | STOPPED_COMMANDS
+        )
+    {
         return;
     }
     let path = Path::new(ACCESSED);

@@ -14408,6 +14408,217 @@ fn stopping_one_command_ends_its_process_and_no_other() {
     );
 }
 
+/// A command's end as Codex 0.177.1 reports it, with the status and exit code
+/// it gave.
+fn ended_command(id: &str, status: &str, exit_code: i32) -> Value {
+    json!({"type":"commandExecution","id":id,"pluginId":null,"scriptPath":null,
+        "command":"/usr/bin/bash -lc 'echo start-one; sleep 601 & wait'","cwd":"/project","processId":"56766",
+        "source":"unifiedExecStartup","status":status,
+        "commandActions":[{"type":"unknown","command":"echo start-one; sleep 601 & wait"}],
+        "aggregatedOutput":"start-one\n","exitCode":exit_code,"durationMs":2524,
+        "startedAtMs":1_798_161_561_428_i64,"completedAtMs":1_798_161_563_953_i64})
+}
+
+impl Backgrounds {
+    /// Turn `one` ended while each of `items` runs on.
+    fn with_left(items: &[&str]) -> Self {
+        let mut codex = Self::new();
+        codex.turn_starts("one");
+        for item in items {
+            codex.command("one", item, "npm run dev", false);
+        }
+        let asked = codex.turn_ends("one", "completed").unwrap();
+        let running = items.iter().map(|item| (*item, "npm run dev"));
+        codex.lists(&asked, &running.collect::<Vec<_>>());
+        codex
+    }
+
+    /// Presses Stop for `id`, and returns the request to end its process.
+    fn stops(&mut self, id: &str) -> Value {
+        let mut step = self.adapter.stop_task(&item_key("one", id)).unwrap();
+        step.writes.remove(0)
+    }
+
+    /// Codex answers that request. Returns its next question of what runs.
+    fn says_terminated(&mut self, asked: &Value, terminated: bool) -> Option<Value> {
+        self.receive(json!({"id":asked["id"],"result":{"terminated":terminated}}))
+    }
+
+    fn command_ends(&mut self, id: &str, status: &str, exit_code: i32) {
+        self.receive(json!({"method":"item/completed","params":{"item":ended_command(id, status, exit_code),
+            "threadId":"thread-exact","turnId":"one","contentTokenCount":null,"completedAtMs":1_798_161_563_953_i64},
+            "emittedAtMs":1_798_161_563_954_i64}));
+    }
+
+    /// Codex's history holds `items` for turn `one`, for a window that opens
+    /// the conversation anew.
+    fn reads_history(&mut self, items: Value) {
+        self.snapshot = chat::Snapshot::default();
+        let mut history = Step::default();
+        self.adapter.history(&mut history, None).unwrap();
+        self.receive(json!({"id":history.writes[0]["id"],"result":{"data":[
+            {"id":"one","status":"completed","items":items}],"nextCursor":null}}));
+    }
+
+    /// `thread` opened by an adapter that has seen none of it, over a history
+    /// in which Codex says that its two commands failed.
+    fn reopened(root: &std::path::Path, thread: &str) -> Self {
+        let mut codex = Self::new();
+        codex.adapter.thread = Some(thread.into());
+        codex.adapter.terminals = terminals::Terminals::new(false, Some(root.into()), Some(thread));
+        codex.reads_history(json!([
+            ended_command("server", "failed", -1),
+            ended_command("watch", "failed", -1)
+        ]));
+        codex
+    }
+
+    /// How the row of `id` says that it ended, and what it printed.
+    fn ending(&self, id: &str) -> (ToolStatus, Option<i32>, &str) {
+        let row = item_key("one", id);
+        let item = self.snapshot.items.iter().find(|item| item.id == row);
+        match &item.unwrap().content {
+            ItemContent::Command {
+                status,
+                exit_code,
+                output,
+                ..
+            } => (*status, *exit_code, output.trim_end()),
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
+/// Codex reports the command it stopped as failed, before or after it answers
+/// and lists what still runs.
+#[test]
+fn a_command_stopped_here_never_reads_as_failed() {
+    let stopped = (ToolStatus::Stopped, None, "start-one");
+
+    let mut listed_first = Backgrounds::with_left(&["server"]);
+    let asked = listed_first.stops("server");
+    let list = listed_first.says_terminated(&asked, true).unwrap();
+    listed_first.lists(&list, &[]);
+    assert_eq!(listed_first.row("one", "server"), Some(ToolStatus::Stopped));
+    listed_first.command_ends("server", "failed", -1);
+    assert_eq!(listed_first.ending("server"), stopped);
+
+    let mut answered_first = Backgrounds::with_left(&["server"]);
+    let asked = answered_first.stops("server");
+    let list = answered_first.says_terminated(&asked, true).unwrap();
+    answered_first.command_ends("server", "failed", -1);
+    assert_eq!(answered_first.ending("server"), stopped);
+    // The command ended while that list was read, so Codex is asked again.
+    let list = answered_first.lists(&list, &[]).unwrap();
+    answered_first.lists(&list, &[]);
+    assert_eq!(answered_first.ending("server"), stopped);
+
+    let mut ended_first = Backgrounds::with_left(&["server"]);
+    let asked = ended_first.stops("server");
+    ended_first.command_ends("server", "failed", -1);
+    assert_eq!(ended_first.ending("server"), stopped);
+    let list = ended_first.says_terminated(&asked, true).unwrap();
+    ended_first.lists(&list, &[]);
+    assert_eq!(ended_first.ending("server"), stopped);
+
+    ended_first.reads_history(json!([ended_command("server", "failed", -1)]));
+    assert_eq!(ended_first.ending("server"), stopped);
+}
+
+#[test]
+fn a_command_that_failed_by_itself_still_says_so() {
+    // Nobody stopped it: a signal did, or its own exit. Another command's
+    // stop, still unanswered, says nothing of it.
+    for exit_code in [-1, 1] {
+        let mut codex = Backgrounds::with_left(&["server", "watch"]);
+        codex.stops("watch");
+        codex.command_ends("server", "failed", exit_code);
+        assert_eq!(
+            codex.ending("server"),
+            (ToolStatus::Failed, Some(exit_code), "start-one")
+        );
+    }
+
+    // It failed just before the stop reached it, which Codex still answers
+    // as though it had ended it.
+    let mut codex = Backgrounds::with_left(&["server"]);
+    let asked = codex.stops("server");
+    codex.command_ends("server", "failed", 1);
+    codex.says_terminated(&asked, true);
+    assert_eq!(
+        codex.ending("server"),
+        (ToolStatus::Failed, Some(1), "start-one")
+    );
+
+    // One that Codex left running, and that a signal ended later.
+    let mut codex = Backgrounds::with_left(&["server"]);
+    let asked = codex.stops("server");
+    codex.says_terminated(&asked, false);
+    codex.command_ends("server", "failed", -1);
+    assert_eq!(
+        codex.ending("server"),
+        (ToolStatus::Failed, Some(-1), "start-one")
+    );
+}
+
+/// Codex never answers the request to end the command, and a signal ends it
+/// long after.
+#[test]
+fn an_unanswered_stop_does_not_claim_a_later_failure() {
+    let mut codex = Backgrounds::with_left(&["server"]);
+    codex.stops("server");
+    for pending in codex.adapter.pending.values_mut() {
+        if let Pending::StopTerminal { asked, .. } = pending {
+            *asked = asked
+                .checked_sub(std::time::Duration::from_secs(30))
+                .unwrap();
+        }
+    }
+    codex.command_ends("server", "failed", -1);
+    assert_eq!(
+        codex.ending("server"),
+        (ToolStatus::Failed, Some(-1), "start-one")
+    );
+}
+
+/// Codex keeps saying that the command failed after the chat is closed or the
+/// daemon restarts, so what was stopped here is read back.
+#[test]
+fn a_command_stopped_here_still_reads_as_stopped_when_opened_again() {
+    // A thread as Codex names one, which what is kept of it is filed under.
+    const THREAD: &str = "019b4f6e-0c1a-7d32-9a51-3f0c6f1e2a01";
+    let root = tempfile::tempdir().unwrap();
+    let stopped = (ToolStatus::Stopped, None, "start-one");
+    let failed = (ToolStatus::Failed, Some(-1), "start-one");
+    let mut codex = Backgrounds::with_left(&["server", "watch"]);
+    codex.adapter.thread = Some(THREAD.into());
+    codex.adapter.terminals.saved_root = Some(root.path().into());
+    let asked = codex.stops("server");
+    assert_eq!(
+        Backgrounds::reopened(root.path(), THREAD).ending("server"),
+        failed,
+        "nothing is kept before Codex confirms the stop"
+    );
+    codex.says_terminated(&asked, true);
+
+    let reopened = Backgrounds::reopened(root.path(), THREAD);
+    assert_eq!(reopened.ending("server"), stopped);
+    assert_eq!(reopened.ending("watch"), failed);
+    let other = Backgrounds::reopened(root.path(), "019b4f6e-0c1a-7d32-9a51-3f0c6f1e2a02");
+    assert_eq!(other.ending("server"), failed);
+
+    // A record that can't be read says nothing, and the chat still opens.
+    let kept = root.path().join("codex-stopped-commands").join(THREAD);
+    for file in std::fs::read_dir(kept).unwrap() {
+        let path = file.unwrap().path();
+        if path.extension().is_some_and(|kind| kind == "json") {
+            std::fs::write(path, "{").unwrap();
+        }
+    }
+    let damaged = Backgrounds::reopened(root.path(), THREAD);
+    assert_eq!(damaged.ending("server"), failed);
+}
+
 /// A command whose end was never reported stops with its turn once Codex
 /// no longer lists it, whether that turn was stopped or not.
 #[test]

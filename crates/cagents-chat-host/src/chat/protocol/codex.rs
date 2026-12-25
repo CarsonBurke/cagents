@@ -37,6 +37,7 @@ mod reports;
 mod reroute;
 pub mod rollout;
 mod session;
+mod stopped_commands;
 mod terminals;
 mod terms;
 
@@ -757,7 +758,11 @@ fn create_inner(
             pending: BTreeMap::new(),
             requests: BTreeMap::new(),
             request_limit_notified: false,
-            terminals: terminals::Terminals::new(joined_server),
+            terminals: terminals::Terminals::new(
+                joined_server,
+                super::saved::root(),
+                launch.session_id.as_deref(),
+            ),
             active_items: BTreeMap::new(),
             unknown_kinds: BTreeMap::new(),
             output_streams: BTreeMap::new(),
@@ -1076,8 +1081,12 @@ enum Pending {
     QueueList,
     /// The commands still running past their turns.
     Terminals,
-    /// Ending one of them, whose answer says whether it ended.
-    StopTerminal,
+    /// Ending one of them, by Codex's own ID for its item, whose answer says
+    /// whether it ended.
+    StopTerminal {
+        item: String,
+        asked: std::time::Instant,
+    },
     ChildResume(String),
     ChildUnsubscribe(String),
     ChildRpc {
