@@ -1439,6 +1439,16 @@ unittest.main()
         self.assertIn("`Limits::new` at crates/ui/src/ask.rs:4 and crates/ui/src/open.rs:4", self.output)
         self.assertNotIn("lib.rs", self.output)
 
+    def test_an_impl_written_with_a_path_is_not_for_the_type_the_file_imports(self):
+        method = "impl {}Limits {{\n    fn new() {{}}\n}}\n"
+        for imported in ("RunLimits as Limits", "more::Limits"):
+            with self.subTest(imported=imported):
+                self.adds_a_method(method.format("super::"), f"use crate::{imported};\n\n" + method.format("super::"),
+                                   types="mod ask;\nmod open;\npub struct Limits;\npub struct RunLimits;\n\n"
+                                         "mod more {\n    pub struct Limits;\n}\n")
+                self.assertEqual(self.run_land(), land.REFUSED, self.output)
+                self.assertIn("`Limits::new` at crates/ui/src/ask.rs:4 and crates/ui/src/open.rs:2", self.output)
+
     def test_a_method_added_under_another_name_of_the_type_refuses_the_landing(self):
         method = "impl {0} {{\n    fn new() {{}}\n}}\n"
         renamed = "use crate::RunLimits as {0};\n\n" + method
@@ -1894,7 +1904,7 @@ unittest.main()
     def test_a_line_without_an_outcome_or_anything_after_it_is_named(self):
         def problem(*lines, heading="### #12"):
             body = "\n".join((heading, *lines))
-            return land.landing_checks.missing_account(body, 12, "Two things", "- one\n- two")
+            return land.landing_checks.missing_account(body, "o/r", 12, "Two things", "- one\n- two")
         for line in ("- One: done, `tests/x.py`", "* One — done: see the screenshot", "1. One - not done; #13 has it",
                      "- One: **Done** (tests/x.py)", "- One: not done, because nobody needs it",
                      "- One: done, ![after](https://x/y.webp)", "- One: not done, **#13**", "- One — **Done.** tests/x",
@@ -1909,16 +1919,28 @@ unittest.main()
         self.assertIn("has a list", problem("- One: done, x", heading="```\n## #12"))
         self.assertIn("has a list", problem("- One", "## Else", "- One: done, x"))
         self.assertIn("No line under its heading", problem("- One (done, x)", "- Two: done"))
-        boxes = land.landing_checks.missing_account("", 12, "Two", "- a cause\n- b\n\n- [ ] One.\n- [x] Two")
+        boxes = land.landing_checks.missing_account("", "o/r", 12, "Two", "- a cause\n- b\n\n- [ ] One.\n- [x] Two")
         self.assertTrue(boxes.endswith("asked for\n\n- a cause:\n- b:\n- One:\n- Two:\n"), boxes)
-        self.assertIsNone(land.landing_checks.missing_account(boxes.replace(":\n", ": done, x\n"), 12, "Two", "- a\n- b"))
+        self.assertIsNone(land.landing_checks.missing_account(boxes.replace(":\n", ": done, x\n"), "o/r", 12, "Two", "- a\n- b"))
         # What a command printed is something to see, but not in a block that isn't the item's.
         printed = "```\n3 passed\n```"
         self.assertIsNone(problem("- One: done:", *("  " + line for line in printed.splitlines()), "- Two: done, x"))
         self.assertIn("- One: done:", problem("- Two: done, x", "- One: done:", printed))
-        for heading in ("## [The issue](https://github.com/o/r/issues/12)", "## What GH-12 asked for"):
-            self.assertIsNone(problem("- One: done, x", heading=heading))
-        self.assertIn("has a list", problem("- One: done, x", heading="## https://github.com/o/r/issues/123"))
+        for item, block in (("- One: done:", "  ```\n  ```"), ("- One: done:", "  ~~~text\n\n  ~~~"),
+                            ("- One: done:", "    ```\n    ```"), ("- One: done:", " ```\n 3 passed\n ```"),
+                            ("- One: done:", "  ```\n3 passed\n  ```"), ("- One: done:", "  ```\n  3 passed\n  4 passed"),
+                            ("1. One: done:", "  ```\n  3 passed\n  ```")):
+            with self.subTest(item=item, block=block):
+                self.assertIn(item[item.index("One"):], problem("- Two: done, x", item, block))
+        for item, block in (("1. One: done:", "   ```\n   3 passed\n   ```"), ("- One: done:", "    ```\n    3 passed\n    ```")):
+            with self.subTest(item=item, block=block):
+                self.assertIsNone(problem("- Two: done, x", item, block))
+        for heading in ("## [The issue](https://github.com/o/r/issues/12)", "## What GH-12 asked for", "## O/R#12", "## (#12)"):
+            with self.subTest(heading=heading):
+                self.assertIsNone(problem("- One: done, x", heading=heading))
+        for heading in ("https://github.com/o/r/issues/123", "https://github.com/other/r/issues/12", "other/repo#12", "mo/r#12"):
+            with self.subTest(heading=heading):
+                self.assertIn("has a list", problem("- One: done, x", heading=f"## {heading}"))
         # The lines it gives have to be completed.
         self.assertIn("No line under its heading", problem("- one:", "- two:"))
         self.assertNotIn("No line under", problem("- One: done, x", heading="## Tests"))
@@ -1927,7 +1949,7 @@ unittest.main()
         account = "## What #12 asked for\n### Tools\n- One: done, x\n### Docs\n- Two: {}\n## Else\n- a"
         def problem(outcome):
             body = f"## Paging (#12)\n- reads a page\n- keeps it\n{account.format(outcome)}"
-            return land.landing_checks.missing_account(body, 12, "Two things", "- one\n- " + "x" * 200)
+            return land.landing_checks.missing_account(body, "o/r", 12, "Two things", "- one\n- " + "x" * 200)
         self.assertIsNone(problem("not done, y"))
         self.assertIn("    - Two: maybe\n", problem("maybe"))
         self.assertNotIn("reads a page", problem("maybe"))

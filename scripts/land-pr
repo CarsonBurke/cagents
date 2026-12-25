@@ -1092,7 +1092,7 @@ def sentinel_issues(closing):
     return kept
 
 
-def check_accounts(number, description, closing):
+def check_accounts(repository, number, description, closing):
     """Refuse to close an issue that asks for several things until DESCRIPTION
     says what became of each. Whether it says so truly is the reviewer's to judge."""
     missing = []
@@ -1100,7 +1100,8 @@ def check_accounts(number, description, closing):
         if read.get("state") == "closed":
             continue
         say(f"#{number} closes #{issue}: {read.get('title')}")
-        if problem := landing_checks.missing_account(description, issue, read.get("title"), read.get("body") or ""):
+        if problem := landing_checks.missing_account(description, repository, issue, read.get("title"),
+                                                         read.get("body") or ""):
             missing.append(problem)
     if missing:
         raise Stop(REFUSED, f"#{number} doesn't say what became of each thing asked for. Edit its description. To "
@@ -1596,7 +1597,7 @@ def land(root, repository, number, update=False, dry_run=False, allow_restore=Fa
             if attempt == 0:
                 closing = closing_issues(root, repository, pr, head, main)
                 kept = sentinel_issues(closing)
-                check_accounts(number, pr.get("body") or "", {
+                check_accounts(repository, number, pr.get("body") or "", {
                     issue: read for issue, read in closing.items() if issue not in kept})
             dirty = pr.get("mergeable_state") == "dirty"
             check_hold(root, during_hold)  # Before anything is pushed.

@@ -93,7 +93,7 @@ class RustItems(unittest.TestCase):
 
             fn last() {}
             '''), [("", "Notice"), ("Notice", "DiskFull"), ("Notice", "Failed"), ("Notice", "At"),
-                   ("State", "LIMIT"), ("State", "long"), ("State", "after"), ("", "Row"), ("Row", "card"), ("Row", "type"), ("", "Pair"), ("", "TEXT"), ("", "tests"),
+                   ("super::State", "LIMIT"), ("super::State", "long"), ("super::State", "after"), ("", "Row"), ("Row", "card"), ("Row", "type"), ("", "Pair"), ("", "TEXT"), ("", "tests"),
                    ("tests", "helper"), ("", "last")])
 
     def test_one_name_twice_in_a_block_is_a_repeat(self):
@@ -124,7 +124,7 @@ class RustItems(unittest.TestCase):
     def test_methods_are_told_by_their_type_across_blocks(self):
         self.assertEqual(rust_items.methods("impl Chat {\n    fn open() {}\n}\n\nmod a {\n    impl b::Chat {\n"
                                             "        fn close() {}\n    }\n}\n"),
-                         {("", "Chat", "open"): [2], ("a", "Chat", "close"): [7]})
+                         {("", "Chat", "open"): [2], ("a", "b::Chat", "close"): [7]})
         # Blocks of a generic type may be for different ones.
         self.assertEqual(rust_items.methods("impl Reader<u8> {\n    fn open() {}\n}\n"), {})
 
@@ -146,6 +146,7 @@ class RustItems(unittest.TestCase):
             with self.subTest(name=name):
                 self.assertEqual(rust_items.imported("src/host/run/go.rs", text, "", name), found)
         self.assertEqual(rust_items.imported("src/host/run/go.rs", text, "tests", "Kept"), (None, "Kept"))
+        self.assertEqual(rust_items.imported("src/host/run/go.rs", text, "", "other::Kept"), (None, "Kept"))
 
     def test_a_file_is_left_out_with_a_module_it_is_in(self):
         files = {"src/lib.rs": "#[cfg(unix)]\nmod a;\n#[cfg(test)]\nmod tests;\n", "src/a.rs": "mod b;\n"}

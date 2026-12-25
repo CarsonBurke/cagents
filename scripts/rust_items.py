@@ -12,8 +12,8 @@ import re
 
 Item = collections.namedtuple("Item", "owner space name line conditional")
 # `owner` is where the name must be unique: ("module", "a::b"), ("enum", "a::E"),
-# ("struct", "a::S") or, for an inherent impl, ("impl", "a::b", "E"): E as named
-# in the file's module a::b. Its blocks may stand in any file of the crate.
+# ("struct", "a::S") or, for an inherent impl, ("impl", "a::b", "E"): E as written
+# in the file's module a::b, perhaps with a path. Its blocks may stand in any file of the crate.
 # `conditional`: a cfg may leave the item out, other than cfg(test), beside which
 # an item that is always there still counts twice.
 VISIBILITY = r"(?:pub(?:\([^)]*\))? )?"
@@ -24,7 +24,7 @@ TYPE = re.compile(VISIBILITY + r"(?:unsafe )?(struct|enum|union|type|trait|mod) 
 IMPL = re.compile(r"(?:unsafe )?impl\b")
 # An inherent impl of a type without parameters: `impl a::b::Name`. Blocks of a
 # type with parameters may be for different ones, which don't collide.
-INHERENT = re.compile(r"impl (?:\w+::)*(\w+)$")
+INHERENT = re.compile(r"impl ((?:\w+::)*\w+)$")
 FIELD = re.compile(VISIBILITY + r"(?:r#)?(\w+)\s*:")
 VARIANT = re.compile(r"([A-Z]\w*)\s*(?:[,({=]|$)")
 # How the last line of an item ends. Any other line with no bracket open will do.
@@ -177,8 +177,8 @@ def imported(path, text, inner, name):
     """The type that an impl for NAME is for in the file at PATH or its module INNER:
     the module its `use` line names, or None, and what the type is called there."""
     paths = imports(text).get(name, ()) if not inner else ()
-    if len(paths) != 1:
-        return None, name
+    if len(paths) != 1:  # As for a name written with a path, which no import is.
+        return None, name.rpartition("::")[2]
     here, steps = [*filter(None, module(path).split("::"))], paths[0].split("::")
     if steps[0] == "crate":
         here = []
