@@ -1045,7 +1045,7 @@ impl State {
             self.keep_notice(pressed, said);
         } else {
             self.effects
-                .push(Effect::MarksRefused(refused_in(number, &said)));
+                .push(Effect::Refused(refused_in(number, &said)));
         }
     }
 
@@ -1262,6 +1262,38 @@ mod tests {
         assert_eq!(shown(&state, &whole), Some(ShownPart::Whole));
         drop(state.update(Action::ToggleViewed(path("a.rs"))));
         assert!(state.show_whole.is_empty());
+    }
+
+    /// Going on from a file's last change opens the next as choosing it does:
+    /// on what is new since it was viewed.
+    #[test]
+    fn a_step_to_the_next_file_shows_what_changed_since_it_was_viewed() {
+        use crate::repository_widget::{RepositoryRuntime, test_support::finish_comparison};
+
+        let card = crate::model::CardId::new();
+        let mut runtime = RepositoryRuntime::new(crate::model::RepositoryView {
+            project: crate::model::ProjectId::new(),
+            repository: "/repo".into(),
+            worktree: "/repo".into(),
+            selected_file: None,
+            reveal: None,
+        });
+        let (mut state, _) = state();
+        open_with(&mut state, at("a", &[("a.rs", Unviewed), ("b.rs", Viewed)]));
+        let files = [("a.rs", Unviewed), ("b.rs", Dismissed)];
+        push(&mut state, &files, &["b.rs"], &[]);
+        let _ = state.apply_action(card, Action::SelectFile(path("a.rs")), &mut runtime);
+        finish_comparison(&mut runtime, "old\n", "new\n");
+        let _ = state.apply_action(card, Action::NextChange, &mut runtime);
+        assert_eq!(runtime.selected_path(), Some(Path::new("b.rs")));
+        assert_eq!(
+            *runtime.selected_diff_basis(),
+            DiffBasis::PullRequestSince {
+                number: 1,
+                head: oid("d"),
+                viewed: oid("a"),
+            }
+        );
     }
 
     #[test]

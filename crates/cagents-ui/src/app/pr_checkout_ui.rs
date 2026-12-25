@@ -56,11 +56,17 @@ impl Cagents {
                 operation
                     .pr_origin()
                     .filter(|origin| !self.pr_creation_origin_is_current(origin))
-                    .map(|_| *id)
+                    .map(|origin| (*id, self.cards.contains_key(&origin.card)))
             })
             .collect::<Vec<_>>();
-        for id in stale {
-            drop(self.cancel_worktree_operation(id));
+        for (id, changed) in stale {
+            let goes_on = self
+                .worktree_operations
+                .get_mut(&id)
+                .is_some_and(|operation| operation.outlive_pull_request(changed));
+            if !goes_on {
+                drop(self.cancel_worktree_operation(id));
+            }
         }
     }
 

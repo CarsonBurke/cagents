@@ -3342,7 +3342,7 @@ fn marks_refused_after_leaving_are_said() {
     assert!(state.take_effects().is_empty());
     drop(state.update(answered("b.rs", refused.clone())));
     let said = "Pull request #1: Could not mark b.rs as viewed. GitHub refused.";
-    assert_eq!(state.take_effects(), [Effect::MarksRefused(said.into())]);
+    assert_eq!(state.take_effects(), [Effect::Refused(said.into())]);
     assert!(state.notice.is_none(), "it isn't about the one now open");
 
     let mut shortfall = ViewedShortfall::default();
@@ -3356,7 +3356,7 @@ fn marks_refused_after_leaving_are_said() {
         total,
     }));
     let said = "Pull request #1: 1 of 2 files could not be marked. GitHub refused.";
-    assert_eq!(state.take_effects(), [Effect::MarksRefused(said.into())]);
+    assert_eq!(state.take_effects(), [Effect::Refused(said.into())]);
 }
 
 /// A read that started before GitHub answered doesn't undo a mark made before
@@ -3669,6 +3669,160 @@ fn resolve_action_and_apply_action_drain_review_effects_together() {
     );
     assert!(state.take_effects().is_empty());
     assert_eq!(applied.open_urls, vec![url]);
+}
+
+/// A step between changes in the review `state` shows in `runtime`, and what
+/// was refused of it. A file it opens is read at once: `a.rs` has two changes,
+/// `b.rs` none to step to, and any other one.
+fn step_change(
+    state: &mut State,
+    runtime: &mut crate::repository_widget::RepositoryRuntime,
+    forward: bool,
+) -> Option<String> {
+    let action = if forward {
+        Action::NextChange
+    } else {
+        Action::PreviousChange
+    };
+    let before = runtime.selected_path().map(Path::to_owned);
+    let (_task, applied) = state.apply_action(crate::model::CardId::new(), action, runtime);
+    if runtime.selected_path() != before.as_deref() {
+        assert!(
+            !state.goes_past_changes(runtime, forward),
+            "one still loading may have more changes"
+        );
+        read_changes(runtime);
+    }
+    applied.refused
+}
+
+fn read_changes(runtime: &mut crate::repository_widget::RepositoryRuntime) {
+    let now: String = (1..=200).map(|line| format!("line {line}\n")).collect();
+    let one = now.replace("line 10\n", "was 10\n");
+    let two = one.replace("line 90\n", "was 90\n");
+    let was = match runtime.selected_path().and_then(Path::to_str) {
+        Some("a.rs") => &two,
+        Some("b.rs") => &now,
+        _ => &one,
+    };
+    crate::repository_widget::test_support::finish_comparison(runtime, was, &now);
+}
+
+/// Past the last change of a file is the first of the next, and before its
+/// first the last of the one before. A file without changes to step to is
+/// stopped at, one that is hidden isn't, and nothing moves at the list's ends.
+#[test]
+fn a_step_past_a_files_changes_goes_to_the_next_file() {
+    use crate::repository_widget::test_support::current_change;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut runtime =
+        crate::repository_widget::RepositoryRuntime::new(crate::model::RepositoryView {
+            project: crate::model::ProjectId::new(),
+            repository: dir.path().to_path_buf(),
+            worktree: dir.path().to_path_buf(),
+            selected_file: None,
+            reveal: None,
+        });
+    let (mut state, _) = state();
+    let names = ["a.rs", "b.rs", "c.rs"];
+    open_with(
+        &mut state,
+        loaded(
+            names.map(|name| entry(name, ChangeKind::Modified)).into(),
+            names.map(|name| remote_file(name, false)).into(),
+        ),
+    );
+    drop(state.take_effects());
+    let card = crate::model::CardId::new();
+    let _ = state.apply_action(card, Action::SelectFile(path("a.rs")), &mut runtime);
+    read_changes(&mut runtime);
+    for (forward, shows, change) in [
+        (false, "a.rs", 0),
+        (true, "a.rs", 1),
+        (true, "b.rs", 0),
+        (true, "c.rs", 0),
+        (true, "c.rs", 0),
+        (false, "b.rs", 0),
+        (false, "a.rs", 1),
+        (false, "a.rs", 0),
+    ] {
+        assert_eq!(step_change(&mut state, &mut runtime, forward), None);
+        assert_eq!(state.selected, Some(path(shows)));
+        assert_eq!(runtime.selected_path(), Some(Path::new(shows)));
+        assert_eq!(current_change(&runtime), change, "{shows} {forward}");
+    }
+
+    state.files[1].viewed = true;
+    state.hide_viewed = true;
+    for shows in ["a.rs", "c.rs"] {
+        step_change(&mut state, &mut runtime, true);
+        assert_eq!(state.selected, Some(path(shows)));
+    }
+}
+
+/// A step stays with a comment that has words in it, and says so.
+#[test]
+fn a_step_past_a_files_changes_leaves_no_comment_behind() {
+    use cosmic::iced::widget::text_editor;
+    use discussion_ui::Action as Discussion;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut runtime =
+        crate::repository_widget::RepositoryRuntime::new(crate::model::RepositoryView {
+            project: crate::model::ProjectId::new(),
+            repository: dir.path().to_path_buf(),
+            worktree: dir.path().to_path_buf(),
+            selected_file: None,
+            reveal: None,
+        });
+    let (mut state, _) = state();
+    let names = ["c.rs", "d.rs", "e.rs"];
+    open_with(
+        &mut state,
+        loaded(
+            names.map(|name| entry(name, ChangeKind::Modified)).into(),
+            names.map(|name| remote_file(name, false)).into(),
+        ),
+    );
+    drop(state.take_effects());
+    let card = crate::model::CardId::new();
+    let _ = state.apply_action(card, Action::SelectFile(path("c.rs")), &mut runtime);
+    read_changes(&mut runtime);
+    let mut discuss = |state: &mut State, action| {
+        let action = state.review_action(action);
+        let _ = state.apply_action(card, action, &mut runtime);
+    };
+    discuss(
+        &mut state,
+        Discussion::Begin(discussion::Anchor {
+            path: "c.rs".into(),
+            side: crate::github::ReviewDiffSide::Right,
+            start_line: 10,
+            line: 10,
+        }),
+    );
+    let write = text_editor::Action::Edit(text_editor::Edit::Insert('?'));
+    discuss(&mut state, Discussion::Composer(write));
+    let said = step_change(&mut state, &mut runtime, true).expect("it says why it stays");
+    assert!(said.contains("c.rs"), "{said}");
+    assert_eq!(state.selected, Some(path("c.rs")));
+    assert_eq!(state.draft_path(), Some("c.rs"));
+
+    // At the list's end there is nothing to say.
+    assert_eq!(step_change(&mut state, &mut runtime, false), None);
+
+    // Without words there is nothing to lose, or to stand in the way of a
+    // comment on the next file.
+    let erase = text_editor::Action::Edit(text_editor::Edit::Backspace);
+    let action = state.review_action(Discussion::Composer(erase));
+    let _ = state.apply_action(card, action, &mut runtime);
+    assert_eq!(step_change(&mut state, &mut runtime, true), None);
+    assert_eq!(state.selected, Some(path("d.rs")));
+    assert_eq!(state.draft_path(), None);
+    let action = state.review_action(Discussion::BeginFile("d.rs".into()));
+    let _ = state.apply_action(card, action, &mut runtime);
+    assert_eq!(state.draft_path(), Some("d.rs"));
 }
 
 /// Going back can show another file, or this one as it was: neither is what

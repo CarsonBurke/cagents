@@ -2113,7 +2113,7 @@ impl Editor {
         for url in applied.open_urls {
             tasks.push(self.open_external_link(url));
         }
-        if let Some(said) = applied.marks_refused {
+        if let Some(said) = applied.refused {
             self.notice = Some(said);
         }
         if let Some(target) = applied.checkout {
