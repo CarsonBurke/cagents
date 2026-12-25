@@ -16034,6 +16034,7 @@ fn enter_while_a_pane_changes_says_what_it_waits_for() {
                 resume_committed: false,
                 shared_attachment: None,
                 reopening_admission: None,
+                behind: None,
             }))
         }
     };
@@ -33369,6 +33370,7 @@ fn upgraded_identity_is_installed_only_after_its_exact_durable_receipt() {
                 resume_committed: false,
                 shared_attachment: None,
                 reopening_admission: None,
+                behind: None,
             })),
         );
         app.cards.remove(&card);
@@ -33431,6 +33433,7 @@ fn upgraded_identity_is_installed_only_after_its_exact_durable_receipt() {
                     resume_committed: false,
                     shared_attachment: None,
                     reopening_admission: None,
+                    behind: None,
                 })),
             );
             let _ = app.update(receipt);
@@ -33500,6 +33503,7 @@ fn explicit_codex_reopen_attaches_after_the_workspace_projects_its_successor() {
             resume_committed: false,
             shared_attachment: None,
             reopening_admission: None,
+            behind: None,
         })),
     );
     let mut successor = source.clone();
@@ -40378,6 +40382,7 @@ fn retained_live_model_upgrade_does_not_supersede_account_return_or_close_owners
                 resume_committed: false,
                 shared_attachment: None,
                 reopening_admission: None,
+                behind: None,
             })),
             "return" => Phase::Returning {
                 target,
@@ -40399,6 +40404,7 @@ fn retained_live_model_upgrade_does_not_supersede_account_return_or_close_owners
                     resume_committed: false,
                     shared_attachment: None,
                     reopening_admission: None,
+                    behind: None,
                 }))
             }
             _ => Phase::Closing {
@@ -40689,6 +40695,7 @@ fn retained_claude_identity_is_installed_only_after_its_exact_durable_receipt() 
                 resume_committed: false,
                 shared_attachment: None,
                 reopening_admission: None,
+                behind: None,
             })),
         );
         app.cards.remove(&card);
@@ -40771,6 +40778,7 @@ fn retained_claude_identity_is_installed_only_after_its_exact_durable_receipt() 
                     resume_committed: false,
                     shared_attachment: None,
                     reopening_admission: None,
+                    behind: None,
                 })),
             );
             let _ = app.update(receipt);
