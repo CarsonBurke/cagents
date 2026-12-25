@@ -127,7 +127,8 @@ impl Operation for FindReach {
         _bounds: Rectangle,
         state: &mut dyn operation::Focusable,
     ) {
-        // A selection in chat text registers without an id.
+        // A selection in chat text registers without an id. Other text is a
+        // stop only where asked.
         self.control |= id.is_some() && state.is_focus_stop();
     }
 }

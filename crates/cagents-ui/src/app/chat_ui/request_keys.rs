@@ -1333,6 +1333,14 @@ mod tests {
 
         // The palette opens by key and closes again. Words can't be typed
         // into, so it gives the keyboard to the message box and not to them.
+        // After a press of the pointer's it would do so anyway.
+        let mut select_all = letter("a");
+        if let keyboard::Event::KeyPressed { modifiers, .. } = &mut select_all {
+            *modifiers = keyboard::Modifiers::COMMAND;
+        }
+        let (_, focused) = chat.plays(Task::none(), [keys([select_all])]);
+        assert_eq!(focused, Some(Some(words.clone())), "they keep it");
+        assert!(!crate::interaction::pointer_pressed_last());
         let opened = chat.app.enter_window_overlay(widget::Id::new("palette"));
         let (_, focused) = chat.plays(opened, [drawn()]);
         assert_ne!(focused, Some(Some(words)), "the palette has it");
