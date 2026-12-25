@@ -3609,12 +3609,17 @@ struct ObservedStatus {
 }
 
 impl ObservedStatus {
+    /// Takes the state of the agent's live turn, if that isn't this run's own:
+    /// this run is over, or waits behind it. The listing names the newest run,
+    /// which can have been queued since.
     fn observe_turn(&mut self, summary: Option<&Summary>) {
         self.state = self.run.state;
         if !self.agent.closed
             && self.run.state != State::Interrupted
             && let Some(summary) = summary
-            && (summary.run == self.run.id || self.run.state.is_terminal())
+            && (summary.run == self.run.id
+                || self.run.state == State::Accepted
+                || self.run.state.is_terminal())
             && matches!(summary.state, State::Running | State::Waiting)
         {
             self.state = summary.state;
