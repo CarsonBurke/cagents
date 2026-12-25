@@ -26,6 +26,8 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.selection.selectable
@@ -75,6 +77,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.saveable.Saver
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.luminance
@@ -122,6 +125,7 @@ import dev.cagents.mobile.protocol.FieldAnswer
 import dev.cagents.mobile.protocol.PendingRequest
 import dev.cagents.mobile.protocol.RequestField
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.first
 import kotlin.math.ceil
 import kotlin.time.Duration.Companion.milliseconds
@@ -618,6 +622,12 @@ private fun DecisionPanel(
             state.noteEnd(request)
         }
     }
+    // The field being written in stays in view as the keyboard and the
+    // answer's own button take their room from the request.
+    val writing = remember { BringIntoViewRequester() }
+    LaunchedEffect(scroll, writing) {
+        snapshotFlow { scroll.viewportSize to scroll.maxValue }.collectLatest { writing.bringIntoView() }
+    }
     val onExpand = { state.expandedFor = request.id }
     val inline: @Composable (Modifier) -> Unit = { modifier ->
         Column(modifier.padding(horizontal = 20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -633,7 +643,7 @@ private fun DecisionPanel(
                 }
             }
             Facts(decision)
-            Fields(decision, answers, features, live, state, request, send)
+            Fields(decision, answers, features, live, state, request, send, writing)
             Spacer(Modifier.size(0.dp))
         }
     }
@@ -658,7 +668,7 @@ private fun DecisionPanel(
                 state.noteEnd(request)
             }
             WholeRequest(decision, literal, patch, list, Modifier.weight(1f, fill = false)) {
-                Fields(decision, answers, features, live, state, request, send)
+                Fields(decision, answers, features, live, state, request, send, writing)
             }
             val more by remember(list) { derivedStateOf { list.canScrollForward } }
             if (decision.readFirst) BelowLine(if (more) "Scroll to read the rest." else "")
@@ -1030,6 +1040,8 @@ private fun Fields(
     state: DecisionSheetState,
     request: PendingRequest,
     send: (Choice, List<FieldAnswer>, String) -> Unit,
+    /** Brings the field being written in into view. */
+    writing: BringIntoViewRequester,
 ) {
     decision.fields.forEachIndexed { index, field ->
         FieldView(
@@ -1042,6 +1054,7 @@ private fun Fields(
             plan = decision.kind == DecisionKind.Plan,
             sendsOnTap = decision.answersOnTap,
             last = index == decision.fields.lastIndex,
+            writing = writing,
             onChange = { state.setAnswers(request.id, it) },
             onChose = { chosen ->
                 val primary = decision.primary
@@ -1188,6 +1201,7 @@ private fun FieldView(
     plan: Boolean,
     sendsOnTap: Boolean,
     last: Boolean,
+    writing: BringIntoViewRequester,
     onChange: (Answers) -> Unit,
     onChose: (Answers) -> Unit,
     onDone: () -> Unit,
@@ -1226,6 +1240,7 @@ private fun FieldView(
         }
         if (typed) {
             val text = value?.typed.orEmpty()
+            var focused by remember { mutableStateOf(false) }
             OutlinedTextField(
                 value = text,
                 onValueChange = { onChange(type(answers, field, it)) },
@@ -1254,7 +1269,10 @@ private fun FieldView(
                 maxLines = if (plan) 6 else 1,
                 enabled = enabled,
                 shape = RoundedCornerShape(12.dp),
-                modifier = Modifier.fillMaxWidth().escapeLeavesField(LocalFocusManager.current),
+                modifier = Modifier.fillMaxWidth()
+                    .then(if (focused) Modifier.bringIntoViewRequester(writing) else Modifier)
+                    .onFocusChanged { focused = it.isFocused }
+                    .escapeLeavesField(LocalFocusManager.current),
             )
         }
     }
