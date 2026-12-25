@@ -13,6 +13,10 @@ use std::{
 const DEFAULT_BUDGET: usize = 64 * 1024 * 1024;
 const MAX_ENTRIES: usize = 4096;
 pub(super) const MAX_INPUTS: usize = 1024;
+/// Maximum number of terminal input receipts returned per page or retired per
+/// acknowledgement across every helper version. A page with fewer entries
+/// always contains every remaining terminal receipt in the journal.
+pub(super) const INPUT_RETIRE_BATCH: usize = 64;
 /// How many names of inputs a helper remembers: a daemon that stopped gives
 /// again only what it gave last.
 const MAX_NAMES: usize = 4096;
@@ -849,7 +853,7 @@ impl Journal {
         sequences: impl Iterator<Item = &'a u64>,
     ) -> Result<Vec<InputReceipt>, String> {
         let mut page = Vec::new();
-        for sequence in sequences.take(64) {
+        for sequence in sequences.take(INPUT_RETIRE_BATCH) {
             let (id, hash, state): (String, Vec<u8>, Vec<u8>) = self
                 .db
                 .query_row(
@@ -878,7 +882,7 @@ impl Journal {
     /// The durable high-water sequence continues refusing all retired replay.
     pub fn retire_terminal_inputs(&mut self, identities: &[InputIdentity]) -> Result<(), String> {
         self.ensure_writable()?;
-        if identities.len() > 64 {
+        if identities.len() > INPUT_RETIRE_BATCH {
             return Err("Input retirement batch exceeds capacity".into());
         }
         for identity in identities {

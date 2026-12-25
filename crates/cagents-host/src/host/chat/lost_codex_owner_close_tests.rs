@@ -691,7 +691,8 @@ impl Spawned {
             environment: Default::default(),
             unset_environment: Default::default(),
         };
-        let holder = chat::native_holder::spawn(spec, source.clone()).unwrap();
+        let nothing = chat::native_holder::ProjectLimits::Nothing;
+        let holder = chat::native_holder::spawn(spec, source.clone(), nothing).unwrap();
         Self {
             holder: Some(holder),
             context,

@@ -2,7 +2,6 @@
 //! that was told to stop stays away.
 
 use crate::{host_fixture::PrivateHostFixture, private_cli_capture::DEFAULT_CLI_ENVIRONMENT};
-#[cfg(target_os = "linux")]
 use cagents::daemon::{RuntimePaths, for_good::kill_for_good};
 use cagents::{
     control::{ControlClient, connect_control_socket},
@@ -211,7 +210,6 @@ impl Service {
     }
 
     /// Ends `daemon` as an update does that doesn't ask it.
-    #[cfg(target_os = "linux")]
     pub fn kill_for_good(&mut self, daemon: u32) {
         let socket = self.socket();
         let paths = RuntimePaths {
@@ -221,8 +219,7 @@ impl Service {
         };
         let daemon = PinnedProcess::open(daemon).unwrap();
         assert!(kill_for_good(&paths, &daemon, SOON).unwrap());
-        self.wait_until_none_is_left();
-        assert!(!HostLease::is_held_at(&paths.socket).unwrap());
+        self.assert_nobody_has_its_place();
     }
 
     pub fn log(&self) -> String {
@@ -237,19 +234,17 @@ impl Service {
     /// As [`assert_stays_away`](Self::assert_stays_away), though the socket's
     /// file may be left.
     pub fn assert_nobody_has_its_place(&mut self) {
-        self.wait_until_none_is_left();
-        assert!(!HostLease::is_held_at(&self.socket()).unwrap());
-    }
-
-    fn wait_until_none_is_left(&mut self) {
         let deadline = Instant::now() + SOON;
         loop {
             // The first daemon is this process's child, which has to reap it.
             let _ = self.first.try_wait();
             let left = self.processes();
-            if left.is_empty() {
+            // One that is ending can't be found by its environment any more a
+            // moment before it lets go of its files.
+            if left.is_empty() && !HostLease::is_held_at(&self.socket()).unwrap() {
                 break;
             }
+            // With none listed, somebody still holds the lease.
             assert!(
                 Instant::now() < deadline,
                 "still there: {left:?}: {}",
@@ -382,7 +377,6 @@ fn a_daemon_that_is_killed_right_after_it_was_asked_to_stop_stays_away() {
     service.assert_nobody_has_its_place();
 }
 
-#[cfg(target_os = "linux")]
 #[test]
 fn an_update_can_end_a_daemon_that_would_come_back() {
     let mut service = Service::start();

@@ -524,6 +524,10 @@ impl FrozenFamily {
                         }
                         continue;
                     }
+                    Err(error) if error.kind() == io::ErrorKind::InvalidData => {
+                        settled = false;
+                        continue;
+                    }
                     Err(error) => return Err(error.to_string()),
                 };
                 if let Some(target) = Self::stop(&mut family.journal, process, pidfd, deadline)? {
@@ -707,6 +711,13 @@ impl FrozenFamily {
                         if cfg!(target_os = "linux") {
                             settled = false;
                         }
+                        continue;
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::InvalidData => {
+                        // A running member can call `setpgid` or be reparented
+                        // between the census read and `open_target` before
+                        // `SIGSTOP`; retry within the bounded census loop.
+                        settled = false;
                         continue;
                     }
                     Err(error) => return Err(error.to_string()),
@@ -1379,12 +1390,12 @@ fn read_exiting(pid: libc::pid_t) -> io::Result<(u64, bool)> {
 
 fn reread_process(previous: &CloseProcess) -> io::Result<CloseProcess> {
     let current = read_process(previous.pid)?;
-    // An unreaped session leader cannot have changing session membership,
-    // but on Darwin its session stops being readable at exit. Preserve the
-    // established session only for the same leader, as it cannot run again.
+    // On Darwin `getsid` returns ESRCH for any zombie, leaving `session == 0`.
+    // A zombie cannot run again; preserve the previously observed session for
+    // the same process lifetime (a pre-exit `setsid` would also change `group`,
+    // which `same_identity` still rejects).
     #[cfg(target_os = "macos")]
-    if current.state == b'Z' && previous.pid == previous.session && current.start == previous.start
-    {
+    if current.state == b'Z' && current.session == 0 && current.start == previous.start {
         return Ok(CloseProcess {
             session: previous.session,
             ..current
@@ -3778,5 +3789,114 @@ mod tests {
             !listed.iter().any(|item| item.process.pid == zpid),
             "single-threaded exited zombie must not be reported as lingering work"
         );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn reread_process_preserves_session_for_non_leader_zombie() {
+        let child = ChildGuard(
+            std::process::Command::new("/bin/sh")
+                .args(["-c", "exit 0"])
+                .spawn()
+                .unwrap(),
+        );
+        let pid = child.0.id() as libc::pid_t;
+        wait_child_state(&child, libc::WEXITED | libc::WNOWAIT);
+        let zombie = read_process(pid).unwrap();
+        assert_eq!(zombie.state, b'Z');
+        assert_eq!(zombie.session, 0);
+
+        // SAFETY: getsid(0) queries the current process's session.
+        let expected_session = unsafe { libc::getsid(0) };
+        assert!(expected_session > 0);
+        assert_ne!(pid, expected_session);
+        let start = zombie.start;
+        let previous = CloseProcess {
+            session: expected_session,
+            state: b'R',
+            ..zombie
+        };
+        let reread = reread_process(&previous).unwrap();
+        assert_eq!(reread.state, b'Z');
+        assert_eq!(reread.session, expected_session);
+        assert!(same_identity(&reread, &previous));
+
+        let different_lifetime = CloseProcess {
+            start: start.wrapping_add(1),
+            ..previous
+        };
+        assert_eq!(reread_process(&different_lifetime).unwrap().session, 0);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn capture_with_retries_when_member_identity_changes_before_stop() {
+        use std::os::unix::process::CommandExt;
+
+        let isolated_sleep = || {
+            let mut command = std::process::Command::new("/bin/sleep");
+            command.arg("60");
+            // SAFETY: the child performs only the async-signal-safe setsid
+            // syscall between fork and exec.
+            unsafe {
+                command.pre_exec(|| {
+                    if libc::setsid() == -1 {
+                        Err(io::Error::last_os_error())
+                    } else {
+                        Ok(())
+                    }
+                });
+            }
+            ChildGuard(command.spawn().unwrap())
+        };
+
+        let root_child = isolated_sleep();
+        let root =
+            RootIdentity::capture(root_child.0.id() as libc::pid_t, None, None, None).unwrap();
+        let bystander = isolated_sleep();
+        let stale_member = CloseProcess {
+            session: root.process.session,
+            ..read_process(bystander.0.id() as libc::pid_t).unwrap()
+        };
+
+        let mut passes = 0;
+        let family =
+            FrozenFamily::capture_with(&root, Instant::now() + Duration::from_secs(2), |_, _| {
+                passes += 1;
+                let processes = if passes == 1 {
+                    vec![root.process.clone(), stale_member.clone()]
+                } else {
+                    vec![root.process.clone()]
+                };
+                Ok(ProcessCensus { processes })
+            })
+            .unwrap();
+        assert_eq!(passes, 2);
+        drop(family);
+
+        let bounded_root_child = isolated_sleep();
+        let bounded_root =
+            RootIdentity::capture(bounded_root_child.0.id() as libc::pid_t, None, None, None)
+                .unwrap();
+        let always_stale = CloseProcess {
+            session: bounded_root.process.session,
+            ..read_process(bystander.0.id() as libc::pid_t).unwrap()
+        };
+        let mut unstable_passes = 0;
+        let error = match FrozenFamily::capture_with(
+            &bounded_root,
+            Instant::now() + Duration::from_secs(2),
+            |_, _| {
+                unstable_passes += 1;
+                Ok(ProcessCensus {
+                    processes: vec![bounded_root.process.clone(), always_stale.clone()],
+                })
+            },
+        ) {
+            Ok(_) => panic!("expected unstable census error"),
+            Err(error) => error,
+        };
+        assert_eq!(error, CENSUS_UNSTABLE);
+        assert_eq!(unstable_passes, MAX_FAMILY_PASSES);
     }
 }

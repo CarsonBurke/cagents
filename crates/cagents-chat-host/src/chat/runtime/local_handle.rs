@@ -281,7 +281,11 @@ impl LocalHandle {
             Some(NativeOwnership::New(source, _, _))
                 if matches!(spec.transport, TransportSpec::OwnedUnixWebSocket { .. }) =>
             {
-                Some(super::super::native_holder::spawn(spec.clone(), *source)?)
+                Some(super::super::native_holder::spawn(
+                    spec.clone(),
+                    *source,
+                    adapter.project_limits(),
+                )?)
             }
             Some(NativeOwnership::Adopted(holder, _)) => Some(*holder),
             _ => None,
@@ -322,7 +326,7 @@ impl LocalHandle {
         let server_gone = Arc::new(AtomicBool::new(false));
         let draining = Arc::new(AtomicBool::new(false));
         let failure = Arc::new(Mutex::new(None));
-        let provider_policy = Arc::new(Mutex::new(ProviderPolicy::of(adapter.as_ref())));
+        let provider_policy = Arc::new(Mutex::new(ProviderPolicy::of(adapter.as_ref(), &spec)));
         let cache_reader = store.reader();
         let mut receipt_retries = ReceiptRetries::default();
         receipt_retries.defer(std::mem::take(&mut store.startup_receipt_retries));
@@ -630,6 +634,7 @@ impl LocalHandle {
                 let held = actor.native_holder.as_ref().filter(|_| !cancelled);
                 let memory = held.is_some_and(Holder::memory_exit);
                 let exit = held.and_then(Holder::provider_exit);
+                let held_status = exit.as_ref().and_then(|exit| exit.status);
                 // A lost connection alone proves nothing about the server: a slow
                 // or handed over one keeps its holder. Only the end of the
                 // confirmed server itself does, never that of its launcher.
@@ -934,7 +939,8 @@ impl LocalHandle {
                 }
                 for (run, update) in actor.execution.ended(
                     cancelled,
-                    exit,
+                    // A server a holder keeps is no child of this process.
+                    exit.or(held_status),
                     last_error.as_deref(),
                     usage,
                     without_usage,
@@ -1923,15 +1929,6 @@ impl LocalHandle {
             .answers
             .get(action)
             .copied()
-    }
-    /// Whether the provider read `action` as declining pending request
-    /// `request_id` when it asked it, or `None` when no reading was recorded.
-    pub(crate) fn answer_declines(&self, request_id: &str, action: &str) -> Option<bool> {
-        let state = self.0.state.lock().unwrap_or_else(|p| p.into_inner());
-        state
-            .request_declines
-            .get(request_id)
-            .map(|declines| declines.iter().any(|id| id == action))
     }
 
     pub fn snapshot(&self, after: Option<u64>) -> Option<Snapshot> {

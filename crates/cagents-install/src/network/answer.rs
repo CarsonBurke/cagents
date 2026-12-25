@@ -227,11 +227,13 @@ fn status(here: &Here) -> Status {
         .filter(|next| running.tree.as_deref() != Some(next.root()))
         .map(|next| next.version().to_owned());
     let state = install.state();
+    let now = crate::state::now().as_secs();
     status.wanted = state.wanted.map(|wanted| wanted.version);
     status.presses = state.presses;
     status.failed = state
         .failed
         .into_iter()
+        .filter(|failed| failed.is_active(now))
         .map(|failed| Failure {
             version: failed.version,
             reason: sentence(failed.reason),
