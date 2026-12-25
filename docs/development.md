@@ -1238,8 +1238,8 @@ set starts a new count. Other outside-code stops preserve the count.
 
 The sentinel also reads GitHub's own runs on `main`, which test what landed but
 tell nobody when they fail. For each of the Rust, Rust compile, Script contracts,
-Script contracts, more, Mobile app and Deploy website to GitHub Pages workflows whose
-newest finished run failed, it keeps an issue titled **Main GitHub sentinel:
+Script contracts, more, Mobile app, Deploy website to GitHub Pages and macOS behavior
+workflows whose newest finished run failed, it keeps an issue titled **Main GitHub sentinel:
 WORKFLOW failed**, with a link to the run, the commits since the last run that
 passed, the jobs and steps that failed, and their failed tests or errors. Under
 `Likely (changed a file or test named below):` come first up to five of those
@@ -4835,7 +4835,9 @@ to be verified on a real Mac.
 The "macOS behavior" workflow runs `scripts/test-macos` on one of GitHub's
 standard Apple Silicon runners, which are free for a public repository, each
 night on `main` and by hand:
-`gh workflow run macos.yml --ref BRANCH`. It runs the libraries' tests, moves
+`gh workflow run macos.yml --ref BRANCH`. When the newest run on `main` failed,
+[an issue](#watching-main-after-merges) says so until one there passes, a run by hand
+included. It runs the libraries' tests, moves
 files to the Trash, detaches and reattaches a volume, and opens the window. The
 account can run five macOS jobs at once and releases need them, so don't start
 it for every pull request. The same script runs on any Mac:

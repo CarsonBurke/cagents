@@ -19,7 +19,7 @@ import github_runs  # noqa: E402
 
 REPOSITORY = "fixture/repository"
 RUST, COMPILES, SCRIPTS = ".github/workflows/rust.yml", ".github/workflows/rust-compile.yml", ".github/workflows/script-contracts.yml"
-WEBSITE = ".github/workflows/pages.yml"
+WEBSITE, MAC = ".github/workflows/pages.yml", ".github/workflows/macos.yml"
 LIST = "actions/runs?"
 
 # Answers each request from a file of [part of the path, status, headers, body].
@@ -308,6 +308,47 @@ class Reading(GitHub):
         # A release has it run on main without a push.
         self.run_at(4, "success", path=WEBSITE, event="workflow_dispatch")
         self.assertIsNone(self.read()[0][WEBSITE]["detail"])
+
+    def test_a_nightly_failure_stands_whatever_a_push_runs_until_the_mac_passes(self):
+        self.run_at(0, "success", path=MAC, event="workflow_dispatch")
+        self.run_at(1, "failure", path=MAC, event="schedule")
+        self.job(1, name="Behavior on Apple Silicon", step="Files, folders, ports and tools", log=stamped("""##[group]Run scripts/test-macos system
+##[group]os
+test volumes::fine ... ok
+test volumes::unmounts ... FAILED
+error: test failed, to rerun pass `-p cagents-os --lib`
+##[endgroup]
+##[error]os failed
+test-macos: failed: os
+##[error]Process completed with exit code 1."""))
+        failed = self.read()[0][MAC]
+        self.assertIn("[macOS behavior run 1](https://github.example/runs/101) of main failed", failed["opening"])
+        self.assertEqual(failed["detail"].splitlines()[-5:], [
+            "Behavior on Apple Silicon: failed in Files, folders, ports and tools",
+            "  test volumes::unmounts ... FAILED",
+            "  error: test failed, to rerun pass `-p cagents-os --lib`",
+            "  os failed",
+            "  test-macos: failed: os"])
+        # Newer runs that pass: another workflow's, and this one's for a push, for a branch and in a fork.
+        self.run_at(2, "success")
+        self.run_at(2, "success", path=MAC)
+        self.run_at(3, "success", path=MAC, event="workflow_dispatch", head_branch="fix")
+        self.run_at(4, "success", path=MAC, event="schedule", head_repository={"full_name": "someone/fork"})
+        known = self.read()[0]
+        self.assertEqual(known[MAC], failed)
+        self.assertIsNone(known[RUST]["detail"])
+        # Nor does a night's run speak for what a push runs.
+        self.run_at(3, "failure")
+        self.job(3)
+        red = self.read()[0][RUST]
+        self.run_at(4, "success", event="schedule")
+        self.assertEqual(self.read()[0][RUST], red)
+        # Started by hand on main, it confirms a fix the same day.
+        self.runs = [run for run in self.runs if run["path"] == RUST]
+        self.run_at(4, "success", path=MAC, event="workflow_dispatch")
+        known = self.read()[0]
+        self.assertIsNone(known[MAC]["detail"])
+        self.assertEqual(known[RUST], red)
 
     def test_a_run_going_again_neither_clears_nor_repeats_its_failure(self):
         self.run_at(1, "success")
@@ -938,7 +979,11 @@ not ok 4 - a title
         for path, name in github_runs.WORKFLOWS.items():
             text = (ROOT / path).read_text()
             self.assertRegex(text, rf"(?m)^name: {re.escape(name)}$")
-            self.assertRegex(text, r"(?m)^  push:\n    branches:\n      - main$")
+            for event in github_runs.EVENTS.get(path, ("push",)):
+                self.assertRegex(text, {"push": r"(?m)^  push:\n    branches:\n      - main$",
+                                        # GitHub runs a schedule on the default branch alone.
+                                        "schedule": r"(?m)^  schedule:\n    - cron: ",
+                                        "workflow_dispatch": r"(?m)^  workflow_dispatch:$"}[event])
 
 
 if __name__ == "__main__":
