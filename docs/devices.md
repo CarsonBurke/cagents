@@ -216,22 +216,28 @@ stable, versioned [mobile API](mobile-api.md) rather than the daemon's
 internal protocol.
 
 A window or command carries its connections to a device over one SSH session,
-and the sessions of all your windows and commands of a cagents instance ride
-one OpenSSH connection per device, so only the first pays the SSH handshake.
+and the sessions of all your windows, the background service and commands of a
+cagents instance ride one OpenSSH connection per device, so only the first pays
+the SSH handshake.
 Its control socket is in `ssh/` in cagents' private runtime directory, which
-cagents uses only while no other user can enter it. A window starts the shared
-connection when none is open, on Linux in a systemd user scope of its own so
-that it outlives the window; where no such scope can be had, and for commands
-and windows started in a cagents terminal or by an agent, cagents only joins a
-connection that is open and otherwise connects on its own. Nothing stops the
-shared connection: it ends 3 minutes after its last session, or once its
-keepalives find the device gone. When a session through it stops answering,
-or does not reach the device within 8 seconds, new sessions start a fresh
-shared connection, and the old one ends by itself. If your SSH configuration
-sets `ControlPath` for the device, as `ssh -G` resolves it, and your own shared
-connection is open there, new sessions go through that instead. They never
-start it, since closing a window would then end your own SSH sessions over it;
-while it is closed they use cagents' shared connection.
+cagents uses only while no other user can enter it. A window or the background
+service (`cagentsd`) starts the shared connection when none is open, on Linux
+in a systemd user scope of its own so that it outlives the process that started
+it; where no such scope can be had, and for commands and processes started in a
+cagents terminal or by an agent, cagents only joins a connection that is open
+and otherwise connects on its own. Nothing stops the shared connection: it ends
+3 minutes after its last session, or once its keepalives find the device gone.
+When a session through it stops answering, or does not reach the device within
+2 seconds, new sessions start a fresh shared connection using only the
+remaining connect-timeout budget so a hung shared connection never makes a
+command slower than a direct 15-second connect timeout, and the old one ends by
+itself. Each command still proves its own session in memory (never writing a
+device capability or proof to disk) and reuses its prepared daemon connection
+for the command's own request. If your SSH configuration sets `ControlPath` for
+the device, as `ssh -G` resolves it, and your own shared connection is open
+there, new sessions go through that instead. They never start it, since closing
+a window would then end your own SSH sessions over it; while it is closed they
+use cagents' shared connection.
 The shared connection carries as many sessions as the device's sshd allows
 (`MaxSessions`, 10 by default); each window holds one or two and each command
 one while it runs. A session beyond that limit is refused by the connection
@@ -257,11 +263,13 @@ and command of the instance learns it. Background reconnects then fail at once
 with SSH's reason rather than dial again, for 15 seconds, then 30, then a
 minute after further failures, or from 2 seconds doubling when the dial failed
 at once. A connection you start yourself still dials, unless it was waiting
-for a dial begun after it that found the device down. While a window starts
-the shared connection, or while a device may still be down, one dial goes at a
-time: the others wait up to 16 seconds for it to log in, or for what it finds,
-rather than dial beside it. Otherwise commands, and windows that do not start
-the shared connection, connect side by side.
+for a dial begun after it that found the device down. While a window or the
+background service starts the shared connection, or while a device may still be
+down, background probes and leading processes wait up to 16 seconds for the
+dial under way to log in or record its verdict rather than dial beside it; an
+explicit command that does not lead connects on its own right away so a hung
+dial cannot make it wait out two connect timeouts. Otherwise commands, and
+processes that do not start the shared connection, connect side by side.
 A refused login or an unknown host key is not shared, since another process
 may have the key or agent this one lacked. Nor is a network failure of a dial
 that began before another session reached the device.

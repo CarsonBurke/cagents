@@ -560,6 +560,15 @@ impl<'de> Deserialize<'de> for DeviceBindings {
     }
 }
 
+/// An authenticated daemon connection opened during [`prepare_with`], held
+/// in memory only until the command takes it for its own request or the
+/// context closes.
+struct PreparedClient {
+    socket: PathBuf,
+    authority: crate::agent_execution::Authority,
+    client: crate::control::ControlClient,
+}
+
 /// A selection captures a validated profile rather than consulting mutable
 /// configuration while sessions are live. Each registry entry owns one context
 /// for the life of the process.
@@ -576,6 +585,9 @@ struct ConnectionContext {
     >,
     home: OnceLock<PathBuf>,
     shell: OnceLock<String>,
+    /// Process-local, take-once stash of the authenticated connection opened by
+    /// [`prepare_with`]. Never written to disk.
+    prepared_client: Mutex<Option<PreparedClient>>,
     // Existing-only readers and explicit starts keep separate transports.
     bridges: Mutex<[Option<Bridge>; 2]>,
     /// Every bridge directory this context has created, including retired
@@ -602,9 +614,49 @@ impl ConnectionContext {
             environment: OnceLock::new(),
             home: OnceLock::new(),
             shell: OnceLock::new(),
+            prepared_client: Mutex::new(None),
             bridges: Mutex::new([None, None]),
             directories: Mutex::new(Vec::new()),
             closed: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    fn stash_prepared_client(
+        &self,
+        socket: PathBuf,
+        authority: crate::agent_execution::Authority,
+        client: crate::control::ControlClient,
+    ) {
+        let mut slot = self
+            .prepared_client
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if self.closed.load(std::sync::atomic::Ordering::Acquire) {
+            return;
+        }
+        *slot = Some(PreparedClient {
+            socket,
+            authority,
+            client,
+        });
+    }
+
+    fn take_prepared_client(
+        &self,
+        socket: &Path,
+        authority: &crate::agent_execution::Authority,
+    ) -> Option<crate::control::ControlClient> {
+        let mut slot = self
+            .prepared_client
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let matches = slot
+            .as_ref()
+            .is_some_and(|prepared| prepared.socket == socket && prepared.authority == *authority);
+        if matches {
+            slot.take().map(|prepared| prepared.client)
+        } else {
+            None
         }
     }
 
@@ -644,11 +696,18 @@ impl ConnectionContext {
     }
 
     fn close(&self) {
-        // Serialize closure with bridge initialization. Existing consumers may
-        // retain their streams, but no caller can reopen a closed context.
+        // Serialize closure with bridge initialization and prepared-client
+        // stashing. Existing consumers may retain their streams, but no caller
+        // can reopen a closed context or leave a stashed client behind.
         let mut bridges = self.bridges.lock().unwrap_or_else(|p| p.into_inner());
         self.closed
             .store(true, std::sync::atomic::Ordering::Release);
+        let prepared = self
+            .prepared_client
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take();
+        drop(prepared);
         for bridge in bridges.iter_mut() {
             drop(bridge.take());
         }
@@ -2153,13 +2212,13 @@ fn never_master(command: &mut Command) {
 /// and is never told to exit by cagents. A session that joins only rides a
 /// master that listens. One on its own rides a master of the user's that
 /// listens, by their configuration, and never becomes one ([`never_master`]).
-fn session_ssh(route: &shared_ssh::Route) -> Command {
+fn session_ssh(route: &shared_ssh::Route, connect_timeout: Option<Duration>) -> Command {
     use shared_ssh::Route;
     let mut command = match route {
         Route::Lead(_) => shared_ssh::scope::ssh(),
         Route::Join(_) | Route::Alone => Command::new("ssh"),
     };
-    ssh_options(&mut command);
+    ssh_options(&mut command, connect_timeout);
     compress_stream(&mut command);
     match route {
         Route::Lead(master) => command.args([
@@ -2214,7 +2273,7 @@ pub async fn answers(name: &str) -> bool {
 }
 fn plain_ssh() -> Command {
     let mut command = Command::new("ssh");
-    ssh_options(&mut command);
+    ssh_options(&mut command, None);
     command
 }
 /// [`plain_ssh`] for one command.
@@ -2256,12 +2315,15 @@ pub fn run_cli(
         .map_err(io::Error::other)
 }
 
-fn ssh_options(command: &mut Command) {
+fn ssh_options(command: &mut Command, connect_timeout: Option<Duration>) {
+    let timeout = connect_timeout.map_or(CONNECT_TIMEOUT.as_secs(), |timeout| {
+        timeout.as_secs().max(1)
+    });
     // A session's capability is this computer's alone; on the device it
     // proves itself through a link instead. A `SendEnv` must not carry it.
     command.env_remove(crate::agent_execution::AUTHORITY_ENV);
     command.args(["-T", "-o", "BatchMode=yes", "-o"]);
-    command.arg(format!("ConnectTimeout={}", CONNECT_TIMEOUT.as_secs()));
+    command.arg(format!("ConnectTimeout={timeout}"));
     command.arg("-o");
     command.arg(format!(
         "ServerAliveInterval={}",
@@ -3389,26 +3451,53 @@ pub fn shell() -> Option<&'static str> {
         .and_then(|context| context.shell.get())
         .map(String::as_str)
 }
+/// Returns the authenticated daemon connection opened by [`prepare_with`]
+/// for `socket` and `authority`, if one is still waiting in memory for this
+/// process. Handed out at most once and never written to disk.
+pub fn take_prepared_client(
+    socket: &Path,
+    authority: &crate::agent_execution::Authority,
+) -> Option<crate::control::ControlClient> {
+    primary_context()?.take_prepared_client(socket, authority)
+}
+
 pub fn prepare() -> io::Result<()> {
-    prepare_with(crate::agent_execution::Authority::from_environment())
+    prepare_inner(crate::agent_execution::Authority::from_environment(), false)
 }
 /// [`prepare`] for a caller that has settled whose authority it acts with.
+/// Retains the authenticated connection in memory for one subsequent request
+/// via [`take_prepared_client`].
 pub fn prepare_with(authority: crate::agent_execution::Authority) -> io::Result<()> {
+    prepare_inner(authority, true)
+}
+
+fn prepare_inner(
+    authority: crate::agent_execution::Authority,
+    stash_client: bool,
+) -> io::Result<()> {
     if !is_remote() {
         return Ok(());
     }
-    match crate::device_service::request_refusable(
+    match crate::device_service::request_refusable_client(
         crate::device_service::Operation::Home,
-        authority,
+        authority.clone(),
     ) {
-        Ok(crate::device_service::Reply::Home {
-            path,
-            shell,
-            environment,
-        }) => {
-            let _ = primary_context().unwrap().home.set(path);
-            let _ = primary_context().unwrap().environment.set(environment);
-            let _ = primary_context().unwrap().shell.set(shell);
+        Ok((
+            crate::device_service::Reply::Home {
+                path,
+                shell,
+                environment,
+            },
+            socket,
+            client,
+        )) => {
+            let context = primary_context().unwrap();
+            let _ = context.home.set(path);
+            let _ = context.environment.set(environment);
+            let _ = context.shell.set(shell);
+            if stash_client {
+                context.stash_prepared_client(socket, authority, client);
+            }
             Ok(())
         }
         Ok(_) => Err(io::Error::other(
