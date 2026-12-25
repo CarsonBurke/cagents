@@ -161,10 +161,10 @@ impl Writer {
     }
 
     /// The writer sends nothing below `first` any more.
-    fn forget_below(&mut self, first: u64) -> bool {
+    fn forget_below(&mut self, first: u64) {
         let through = first.saturating_sub(1);
         if through <= self.through {
-            return false;
+            return;
         }
         if through - self.through >= WINDOW {
             self.later = [0; WINDOW_WORDS];
@@ -177,7 +177,6 @@ impl Writer {
         self.through = through;
         self.advance();
         self.drop_settled_fronts();
-        true
     }
 
     fn settle(&mut self, number: u64) {
@@ -529,7 +528,7 @@ impl Ledger {
         };
         state.use_now(index);
         let writer = &mut state.writers[index];
-        let moved = writer.forget_below(input.first.min(input.number));
+        writer.forget_below(input.first.min(input.number));
         let claim = if writer.has(input.number) {
             Claim::Taken
         } else if input.number > writer.through + WINDOW || !writer.has(input.after) {
@@ -544,7 +543,10 @@ impl Ledger {
                 refused: AtomicBool::new(false),
             }))
         };
-        if new || moved {
+        // One without a record of its writer would have to be taken for lost
+        // when this daemon dies. What else changed is stored before it is
+        // written.
+        if new {
             state.store(index);
         }
         claim

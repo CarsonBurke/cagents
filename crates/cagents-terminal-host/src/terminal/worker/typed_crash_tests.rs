@@ -4,7 +4,7 @@
 use std::{
     collections::BTreeSet,
     fs,
-    io::{BufRead, BufReader, Write},
+    io::{BufRead, BufReader, Read, Write},
     path::Path,
     process::{Child, Stdio},
 };
@@ -16,6 +16,8 @@ use crate::{
 };
 
 const FIXTURE: &str = "CAGENTS_TYPED_CRASH_FIXTURE";
+/// Set for a daemon that only measures.
+const COST: &str = "CAGENTS_TYPED_COST_FIXTURE";
 const NAME: &str =
     "terminal::worker::typed_crash_tests::what_is_typed_survives_killed_daemons_exactly_once";
 const DAEMONS: usize = 8;
@@ -88,6 +90,9 @@ fn daemon(directory: &Path) -> ! {
     )
     .unwrap();
     super::tests::wait_for_text(&handle, "ready");
+    if std::env::var_os(COST).is_some() {
+        measure(&handle, &directory.join("received"));
+    }
     for line in std::io::stdin().lines() {
         let (input, typing): (Option<TypedInput>, InputNumber) = {
             let (input, execution, writer, number, first) =
@@ -119,6 +124,50 @@ fn daemon(directory: &Path) -> ! {
     panic!("its parent kills it");
 }
 
+/// Times keys from the request to the byte that the program passes on, by
+/// turns without a number and with one.
+fn measure(handle: &TerminalHandle, received: &Path) -> ! {
+    const KEYS: u64 = 4000;
+    let mut received = fs::File::open(received).unwrap();
+    let writer = Uuid::new_v4();
+    handle.begin_typing(writer, 1).unwrap();
+    let mut times = [Vec::new(), Vec::new()];
+    for number in 1..=KEYS {
+        for (numbered, times) in times.iter_mut().enumerate() {
+            let input = TypedInput::Bytes(vec![b'a']);
+            let began = Instant::now();
+            let claim = if numbered == 0 {
+                InputClaim::default()
+            } else {
+                let number = InputNumber {
+                    execution: None,
+                    writer,
+                    number,
+                    after: 0,
+                    first: number,
+                };
+                handle.claim_input(number).unwrap().unwrap()
+            };
+            handle.type_in(input, claim).unwrap();
+            handle.typing(writer).unwrap();
+            received.read_exact(&mut [0]).unwrap();
+            times.push(began.elapsed());
+        }
+    }
+    for (kind, times) in ["without a number", "with one"].into_iter().zip(&mut times) {
+        times.sort_unstable();
+        let at = |percent: usize| times[times.len() * percent / 100];
+        println!(
+            "\ncost {kind}: median {:?}, 95% {:?}, 99% {:?}, longest {:?}",
+            at(50),
+            at(95),
+            at(99),
+            times.last().unwrap()
+        );
+    }
+    std::process::exit(0);
+}
+
 struct Daemon {
     process: Child,
     replies: std::io::Lines<BufReader<std::process::ChildStdout>>,
@@ -126,7 +175,12 @@ struct Daemon {
 
 impl Daemon {
     fn start(directory: &Path) -> Self {
-        let mut process = std::process::Command::new(std::env::current_exe().unwrap())
+        Self::with(directory, |_| {})
+    }
+
+    fn with(directory: &Path, set: impl FnOnce(&mut std::process::Command)) -> Self {
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command
             .args(["--exact", NAME, "--nocapture"])
             .env_clear()
             .env("PATH", "/usr/bin:/bin")
@@ -134,9 +188,9 @@ impl Daemon {
             .env("XDG_RUNTIME_DIR", directory)
             .env(FIXTURE, directory)
             .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
+            .stdout(Stdio::piped());
+        set(&mut command);
+        let mut process = command.spawn().unwrap();
         let replies = BufReader::new(process.stdout.take().unwrap()).lines();
         Self { process, replies }
     }
@@ -182,6 +236,14 @@ impl Drop for Daemon {
 /// Ends the holder and its program however the test ends.
 struct Holders(PathBuf);
 
+impl Holders {
+    /// Those of a daemon whose runtime directory is `directory`.
+    fn under(directory: &Path) -> Self {
+        let runtime = directory.join(crate::instance::runtime_subdirectory());
+        Self(runtime.join("holders"))
+    }
+}
+
 impl Drop for Holders {
     fn drop(&mut self) {
         let Ok(boot) = crate::daemon::read_boot_id() else {
@@ -204,12 +266,7 @@ fn what_is_typed_survives_killed_daemons_exactly_once() {
         daemon(Path::new(&directory));
     }
     let directory = tempfile::tempdir().unwrap();
-    let _holders = Holders(
-        directory
-            .path()
-            .join(crate::instance::runtime_subdirectory())
-            .join("holders"),
-    );
+    let _holders = Holders::under(directory.path());
     let writer = Uuid::new_v4();
     // The first input is a key that stays down until the last one.
     let last = 1 + DAEMONS as u64 * (ANSWERED + UNANSWERED) + 1;
@@ -308,4 +365,34 @@ fn what_is_typed_survives_killed_daemons_exactly_once() {
     });
     assert_eq!(arrived, expected);
     println!("{} uncertain of {last}", uncertain.len());
+}
+
+/// What the record adds to a key, where the record of a real terminal is.
+#[test]
+#[ignore = "a measurement; run on fw16 with --ignored --nocapture"]
+fn what_a_recorded_key_costs() {
+    let runtime = std::env::var_os("XDG_RUNTIME_DIR").expect("a runtime directory");
+    let directory = tempfile::tempdir_in(runtime).unwrap();
+    let _holders = Holders::under(directory.path());
+    let received = std::ffi::CString::new(
+        directory
+            .path()
+            .join("received")
+            .into_os_string()
+            .into_encoded_bytes(),
+    )
+    .unwrap();
+    // SAFETY: the path ends in NUL and outlives the call.
+    assert_eq!(unsafe { libc::mkfifo(received.as_ptr(), 0o600) }, 0);
+    let mut daemon = Daemon::with(directory.path(), |command| {
+        command.env(COST, "1");
+    });
+    let mut costs = 0;
+    for line in daemon.replies.by_ref().map(Result::unwrap) {
+        if let Some(cost) = line.strip_prefix("cost ") {
+            println!("{cost}");
+            costs += 1;
+        }
+    }
+    assert_eq!(costs, 2);
 }
