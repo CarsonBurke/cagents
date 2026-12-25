@@ -54,7 +54,9 @@ const TOOL_OUTPUT: usize = 64 * 1024;
 /// The patches kept for one edit's files, as much as a live item may hold.
 const EDIT_PATCHES: usize = 512 * 1024;
 /// Openings of the user-role messages Codex itself injects: project
-/// instructions, environment, skill bodies and app-page context.
+/// instructions, environment, skill bodies, app-page context, and what it
+/// tells the model of a goal, such as the prompt that begins each turn
+/// Codex takes for one.
 const HARNESS_CONTEXT: &[&str] = &[
     "# AGENTS.md instructions",
     "<environment_context>",
@@ -63,6 +65,7 @@ const HARNESS_CONTEXT: &[&str] = &[
     "<turn_aborted>",
     "<subagent_notification>",
     "<external_codex_apps_open_page>",
+    "<codex_internal_context source=",
 ];
 
 /// Every item in the rollout at `path`, oldest first.
@@ -2330,6 +2333,74 @@ mod tests {
         ] {
             assert!(!serialized.contains(hidden), "{hidden} leaked");
         }
+    }
+
+    /// What Codex records as the user message that begins a turn it takes
+    /// for a goal.
+    const GOAL_PROMPT: &str = "<codex_internal_context source=\"goal\">\nContinue working toward the active thread goal.\n\n<objective>\nMake the tests pass\n</objective>\n</codex_internal_context>";
+
+    #[test]
+    fn what_codex_tells_the_model_of_a_goal_is_not_the_readers() {
+        let started = json!({"type":"event_msg","payload":{"type":"task_started"}});
+        let complete = json!({"type":"event_msg","payload":{"type":"task_complete"}});
+        let about = "Why does this show?\n<codex_internal_context source=\"goal\">\nContinue";
+        let items = parse(
+            lines(&[
+                started.clone(),
+                message("user", GOAL_PROMPT),
+                message("assistant", "Fixed the first test"),
+                complete.clone(),
+                started,
+                message("user", GOAL_PROMPT),
+                message("assistant", "Fixed the second test"),
+                // The first message in a turn Codex began itself asks for
+                // something new, as it does live; the next one steers.
+                message("user", about),
+                message("assistant", "Looking"),
+                message(
+                    "user",
+                    "<codex_internal_context source=\"user_goal\">\nUser set goal status: \"paused\".\n</codex_internal_context>",
+                ),
+                message("user", "Only the reader"),
+                complete,
+            ])
+            .as_bytes(),
+        );
+        let shown: Vec<_> = items
+            .iter()
+            .map(|item| match &item.content {
+                ItemContent::Text { text, .. } => (item.role, text.as_str(), item.steered()),
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                (Role::Assistant, "Fixed the first test", false),
+                (Role::Assistant, "Fixed the second test", false),
+                (Role::User, about, false),
+                (Role::Assistant, "Looking", false),
+                (Role::User, "Only the reader", true),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_goals_prompt_names_no_conversation() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("rollout.jsonl");
+        let mut records = vec![
+            json!({"type":"session_meta","payload":{"id":"thread"}}),
+            message("user", GOAL_PROMPT),
+        ];
+        std::fs::write(&path, lines(&records) + "\n").unwrap();
+        assert_eq!(opening_title_at(&path, "thread"), None);
+        records.push(message("user", "Fix the login test"));
+        std::fs::write(&path, lines(&records) + "\n").unwrap();
+        assert_eq!(
+            opening_title_at(&path, "thread"),
+            crate::chat::OpeningTitle::from_text("Fix the login test")
+        );
     }
 
     #[test]
