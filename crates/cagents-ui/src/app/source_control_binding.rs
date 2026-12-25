@@ -68,31 +68,34 @@ impl Cagents {
             self.inspector_sources
                 .store_demoted(previous.key.clone(), previous, failed);
         }
-        let primary_task =
-            if let Some((mut promoted, needs_reload)) = self.inspector_sources.take_model(&key) {
-                show_mutation_in(
-                    self.source_control_mutations.get(&key.canonical_path),
-                    &mut promoted,
-                );
-                self.sidebar_model.source_control = Some(promoted);
-                if needs_reload {
-                    self.source_control_snapshot_task(key)
-                } else {
-                    Task::batch([self.load_pending_history(), self.load_deferred_files()])
-                }
-            } else {
-                let mut source = if self.folder_scope(&key) {
-                    SourceControlModel::loading_folder(key.clone())
-                } else {
-                    SourceControlModel::loading(key.clone())
-                };
-                show_mutation_in(
-                    self.source_control_mutations.get(&key.canonical_path),
-                    &mut source,
-                );
-                self.sidebar_model.source_control = Some(source);
+        let primary_task = if let Some((mut promoted, needs_reload, failed)) =
+            self.inspector_sources.take_model(&key)
+        {
+            show_mutation_in(
+                self.source_control_mutations.get(&key.canonical_path),
+                &mut promoted,
+            );
+            self.sidebar_model.source_control = Some(promoted);
+            // Its rows are as old as they were in the other pane.
+            self.refresh_ui.source_failed = failed;
+            if needs_reload {
                 self.source_control_snapshot_task(key)
+            } else {
+                Task::batch([self.load_pending_history(), self.load_deferred_files()])
+            }
+        } else {
+            let mut source = if self.folder_scope(&key) {
+                SourceControlModel::loading_folder(key.clone())
+            } else {
+                SourceControlModel::loading(key.clone())
             };
+            show_mutation_in(
+                self.source_control_mutations.get(&key.canonical_path),
+                &mut source,
+            );
+            self.sidebar_model.source_control = Some(source);
+            self.source_control_snapshot_task(key)
+        };
         let secondary = self.sync_inspector_sources();
         Task::batch([primary_task, secondary])
     }
