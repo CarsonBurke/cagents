@@ -175,6 +175,7 @@ CANARIES=
 REASON=
 # Set while main gives VERSION up instead of going on from its release.
 ABANDON_REASON=
+BUMP_HEAD=
 # The command that goes on after a version bump that did not land.
 AGAIN=
 MACOS_FLAG=false
@@ -1154,8 +1155,8 @@ cut_release() {
 # offer` opens and lands it after each release. Running it again resumes:
 # it lands the pull request already open, or opens it afresh.
 # Rebuilds BRANCH in WORKTREE as main plus the bump to NEXT, and pushes it,
-# which also updates its open pull request. The bump is mechanical, so
-# regenerating it is always right.
+# which also updates its open pull request, and sets BUMP_HEAD to the commit
+# pushed. The bump is mechanical, so regenerating it is always right.
 bump_branch() {
     local next=$1 branch=$2 worktree=$3
     if [[ -d $worktree ]]; then
@@ -1181,16 +1182,18 @@ bump_branch() {
     repository_git -C "$worktree" commit --quiet -am "$BUMP_TITLE" \
         || fail "cannot commit the version bump in $worktree"
     repository_git -C "$worktree" push --quiet --force -u origin "$branch" || fail "cannot push $branch"
+    BUMP_HEAD=$(repository_git -C "$worktree" rev-parse HEAD) || exit 1
 }
 
-# Lands pull request NUMBER, of a branch only this script pushes. Status 4 of
-# land-pr then means that GitHub shows the head from before that push a while.
+# Lands pull request NUMBER, at BUMP_HEAD if this run pushed it: status 4 of
+# land-pr then says that GitHub still shows the head from before that push, or
+# that somebody pushed another, which stays so and is not landed.
 land_bump() {
     local status tries
     for ((tries = 1; ; tries++)); do
         status=0
-        "$ROOT_DIR/scripts/land-pr" "$1" -R "$GITHUB_REPOSITORY" || status=$?
-        ((status == 4 && tries < 4)) || return "$status"
+        "$ROOT_DIR/scripts/land-pr" "$1" -R "$GITHUB_REPOSITORY" ${BUMP_HEAD:+--expect-head "$BUMP_HEAD"} || status=$?
+        [[ $status == 4 && -n $BUMP_HEAD ]] && ((tries < 4)) || return "$status"
         sleep "$SHIP_POLL_SECONDS"
     done
 }
