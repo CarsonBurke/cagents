@@ -762,6 +762,19 @@ pub(super) fn channel_id(
     channel_in(model.as_ref(), handle)
 }
 
+/// The channel `handle` names, with its record from the shared model when it is
+/// open there. A whole ID absent from the model still returns its ID so a keyed
+/// retry or the daemon itself can judge it.
+pub(super) fn channel_with_record(
+    client: &mut ControlClient,
+    handle: Handle<ChannelId>,
+) -> Result<(ChannelId, Option<ModelChannel>), AppError> {
+    let model = client.read_workspace_model().map_err(protocol_error)?;
+    let id = channel_in(Some(&model), handle)?;
+    let channel = model.channel(id).cloned();
+    Ok((id, channel))
+}
+
 /// The channel `handle` names among those of `model`: the only one with that
 /// title, or else the only one whose ID starts so.
 pub(super) fn channel_in(
