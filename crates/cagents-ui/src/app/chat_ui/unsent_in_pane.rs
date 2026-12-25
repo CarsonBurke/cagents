@@ -151,6 +151,23 @@ impl State {
             offered.push(prompt);
         }
     }
+
+    pub(in crate::app) fn take_parked_consumed_aside(
+        &mut self,
+    ) -> Vec<(
+        CardId,
+        crate::chat::Session,
+        Vec<cagents_ui_composer::history::Prompt>,
+    )> {
+        let mut consumed = Vec::new();
+        for (&card, runtime) in &mut self.parked {
+            let prompts = runtime.take_consumed_aside();
+            if !prompts.is_empty() {
+                consumed.push((card, runtime.session.clone(), prompts));
+            }
+        }
+        consumed
+    }
 }
 
 impl Cagents {

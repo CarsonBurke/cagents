@@ -959,9 +959,12 @@ fn older_draft_aside_is_offered_in_composer_history_until_used_or_expired() {
             assert_eq!(shown(&app, card).0, later);
             let target = chat_runtime(&app, card).target;
             drop(app.update(Message::ChatUi(chat_ui::Action::HistoryOlder(target))));
-            assert_eq!(chat_runtime(&app, card).composer.text(), "old, and more");
+            assert_eq!(
+                app.chat_composer_text(card).as_deref(),
+                Some("old, and more")
+            );
             drop(app.update(Message::ChatUi(chat_ui::Action::HistoryNewer(target))));
-            assert_eq!(chat_runtime(&app, card).composer.text(), later);
+            assert_eq!(app.chat_composer_text(card).as_deref(), Some(later));
             window = window.killed(&mut app);
             assert_eq!(window.aside(card).as_deref(), Some("old, and more"));
         }
@@ -970,7 +973,10 @@ fn older_draft_aside_is_offered_in_composer_history_until_used_or_expired() {
         let mut app = window.open();
         let target = chat_runtime(&app, card).target;
         drop(app.update(Message::ChatUi(chat_ui::Action::HistoryOlder(target))));
-        assert_eq!(chat_runtime(&app, card).composer.text(), "old, and more");
+        assert_eq!(
+            app.chat_composer_text(card).as_deref(),
+            Some("old, and more")
+        );
         composed(
             &mut app,
             card,
@@ -995,10 +1001,13 @@ fn older_draft_aside_is_offered_in_composer_history_until_used_or_expired() {
     attach_start(&mut app, card, Some("a thread"));
     let target = chat_runtime(&app, card).target;
     drop(app.update(Message::ChatUi(chat_ui::Action::HistoryOlder(target))));
-    assert_eq!(chat_runtime(&app, card).composer.text(), "old, and more");
+    assert_eq!(
+        app.chat_composer_text(card).as_deref(),
+        Some("old, and more")
+    );
     submit(&mut app, card);
     settle(&mut app, card, Ok(()));
-    assert_eq!(chat_runtime(&app, card).composer.text(), "newer");
+    assert_eq!(app.chat_composer_text(card).as_deref(), Some("newer"));
     window = window.killed(&mut app);
     assert_eq!(window.aside(card), None);
 
@@ -1022,7 +1031,7 @@ fn older_draft_aside_is_offered_in_composer_history_until_used_or_expired() {
     attach_start(&mut app, card, Some("a thread"));
     let target = chat_runtime(&app, card).target;
     drop(app.update(Message::ChatUi(chat_ui::Action::HistoryOlder(target))));
-    assert_ne!(chat_runtime(&app, card).composer.text(), "too old");
+    assert_ne!(app.chat_composer_text(card).as_deref(), Some("too old"));
     window = window.killed(&mut app);
     assert_eq!(window.aside(card), None);
 }
@@ -1111,11 +1120,20 @@ fn closed_chat_kept_aside_is_offered_among_kept_drafts_and_composer_history() {
         .find(|card| !before.contains(card))
         .expect("reopening creates a pane");
     let target = chat_runtime(&app, reopened).target;
-    assert_eq!(chat_runtime(&app, reopened).composer.text(), "newer closed");
+    assert_eq!(
+        app.chat_composer_text(reopened).as_deref(),
+        Some("newer closed")
+    );
     drop(app.update(Message::ChatUi(chat_ui::Action::HistoryOlder(target))));
-    assert_eq!(chat_runtime(&app, reopened).composer.text(), "older closed");
+    assert_eq!(
+        app.chat_composer_text(reopened).as_deref(),
+        Some("older closed")
+    );
     drop(app.update(Message::ChatUi(chat_ui::Action::HistoryNewer(target))));
-    assert_eq!(chat_runtime(&app, reopened).composer.text(), "newer closed");
+    assert_eq!(
+        app.chat_composer_text(reopened).as_deref(),
+        Some("newer closed")
+    );
 
     // Adopting the recalled older draft forgets KEPT_ASIDE.
     drop(app.update(Message::ChatUi(chat_ui::Action::HistoryOlder(target))));
@@ -1175,18 +1193,18 @@ fn quick_chat_aside_is_offered_in_quick_chat_composer_history() {
             let quick = app.quick_chat.shown_card().expect("quick chat opens");
             let target = chat_runtime(&app, quick).target;
             assert_eq!(
-                chat_runtime(&app, quick).composer.text(),
-                later.unwrap_or("")
+                app.chat_composer_text(quick).as_deref(),
+                Some(later.unwrap_or(""))
             );
             drop(app.update(Message::ChatUi(chat_ui::Action::HistoryOlder(target))));
             assert_eq!(
-                chat_runtime(&app, quick).composer.text(),
-                "old quick, and more"
+                app.chat_composer_text(quick).as_deref(),
+                Some("old quick, and more")
             );
             drop(app.update(Message::ChatUi(chat_ui::Action::HistoryNewer(target))));
             assert_eq!(
-                chat_runtime(&app, quick).composer.text(),
-                later.unwrap_or("")
+                app.chat_composer_text(quick).as_deref(),
+                Some(later.unwrap_or(""))
             );
             window = window.killed(&mut app);
             assert!(
@@ -1202,8 +1220,8 @@ fn quick_chat_aside_is_offered_in_quick_chat_composer_history() {
         let target = chat_runtime(&app, quick).target;
         drop(app.update(Message::ChatUi(chat_ui::Action::HistoryOlder(target))));
         assert_eq!(
-            chat_runtime(&app, quick).composer.text(),
-            "old quick, and more"
+            app.chat_composer_text(quick).as_deref(),
+            Some("old quick, and more")
         );
         composed(
             &mut app,

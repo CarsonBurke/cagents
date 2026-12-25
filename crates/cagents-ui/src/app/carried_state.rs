@@ -325,18 +325,13 @@ impl Cagents {
         let mut consumed = Vec::new();
         for (&card, runtime) in &mut self.cards {
             if let CardRuntime::Chat(runtime) = runtime {
-                let prompts = runtime.history.take_consumed_aside();
+                let prompts = runtime.take_consumed_aside();
                 if !prompts.is_empty() {
                     consumed.push((card, runtime.session.clone(), prompts));
                 }
             }
         }
-        for (&card, runtime) in &mut self.chat_ui.parked {
-            let prompts = runtime.history.take_consumed_aside();
-            if !prompts.is_empty() {
-                consumed.push((card, runtime.session.clone(), prompts));
-            }
-        }
+        consumed.extend(self.chat_ui.take_parked_consumed_aside());
         for (card, session, prompts) in consumed {
             for prompt in prompts {
                 self.carried.forget_consumed_chat_aside(

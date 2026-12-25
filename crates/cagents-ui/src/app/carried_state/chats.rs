@@ -789,7 +789,7 @@ impl State {
     }
 
     /// Older drafts kept aside for chats that are currently open in `cards`.
-    pub(super) fn open_draft_asides(&self, cards: &[CardState]) -> Vec<(CardId, Prompt)> {
+    pub(super) fn open_draft_asides(&self, cards: &crate::model::Cards) -> Vec<(CardId, Prompt)> {
         self.chats
             .draft_aside
             .iter()
@@ -843,7 +843,7 @@ impl State {
     pub(in crate::app) fn aside_prompts_for_session(
         &self,
         session: &crate::chat::Session,
-        cards: &[CardState],
+        cards: &crate::model::Cards,
     ) -> Vec<Prompt> {
         let mut prompts = Vec::new();
         let mut push = |prompt: Prompt| {
@@ -956,7 +956,7 @@ impl State {
         &mut self,
         card: CardId,
         session: &crate::chat::Session,
-        cards: &[CardState],
+        cards: &crate::model::Cards,
         prompt: &Prompt,
     ) {
         let origin = self.chats.reopened_from.get(&card).copied();
