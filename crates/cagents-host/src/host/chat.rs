@@ -1846,6 +1846,15 @@ pub(super) fn start_execution_fenced(
     )
 }
 
+/// Whether an earlier daemon can have run `provider` in itself. Since then each
+/// conversation has a helper, as those of the others always had.
+pub(super) fn ran_in_daemon(provider: Provider) -> bool {
+    matches!(
+        provider,
+        Provider::Antigravity | Provider::Muse | Provider::Omp
+    )
+}
+
 /// Discovery can route an old presentation descriptor to recovery, but grants
 /// no launch authority. Recovery authenticates the complete issued descriptor
 /// with the holder before attaching, and never falls back to recipe execution.

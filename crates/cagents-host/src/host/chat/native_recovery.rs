@@ -573,10 +573,8 @@ pub(super) fn lost_daemon_chat(
     source: &Session,
     proof: &HostSessionProof,
 ) -> Option<Session> {
-    if !matches!(
-        source.launch.provider,
-        Provider::Antigravity | Provider::Muse | Provider::Omp
-    ) || source.native_continuity.retains_provider()
+    if !super::ran_in_daemon(source.launch.provider)
+        || source.native_continuity.retains_provider()
         || source.terminal.is_some()
         || source.owned_codex_listener.is_some()
         || source
