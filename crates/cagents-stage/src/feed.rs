@@ -174,7 +174,7 @@ impl Feed {
     }
 
     fn metadata(&self, version: &str, patience: &mut Patience) -> Result<Metadata> {
-        if !semver::Version::parse(version).is_ok_and(|parsed| parsed.to_string() == version) {
+        if !crate::is_version(version) {
             return Err(invalid(format!("{version:?} is not a version of cagents")));
         }
         let path = format!("download/v{version}/{}", self.metadata);
