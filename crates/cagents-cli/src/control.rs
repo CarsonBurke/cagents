@@ -1174,10 +1174,7 @@ fn staged_command_requires_daemon(command: &TopCommand) -> bool {
         | TopCommand::Ask(_)
         | TopCommand::Reply(_)
         | TopCommand::Inbox(_) => true,
-        TopCommand::Agent { command } => !matches!(
-            command,
-            AgentCommand::Console { .. } | AgentCommand::Limits { .. }
-        ),
+        TopCommand::Agent { command } => !matches!(command, AgentCommand::Console { .. }),
         // These paths do not call ensure_daemon_ready. Internal helpers and new
         // commands remain non-recovering until their actual contract requires it.
         _ => false,
@@ -1203,13 +1200,6 @@ fn routes_to_staged_owner(command: &TopCommand) -> bool {
             | TopCommand::Agent {
                 command: AgentCommand::Console { .. }
             }
-            // The limits are a file in this installation's configuration,
-            // written without the daemon; an older owner's CLI has no verb
-            // for them.
-            | TopCommand::Agent {
-                command: AgentCommand::Limits { .. }
-            }
-
             | TopCommand::CoordinateInstall { .. }
             | TopCommand::VerifyInstallGuard { .. }
             | TopCommand::RecordDeferredInstall { .. }
@@ -2782,7 +2772,7 @@ fn protocol_error(error: ControlError) -> AppError {
 }
 
 /// A submission the daemon refused because the runs holding agent slots
-/// reach a limit: `limit_reached`, with the counts and holders as details,
+/// reach the limit: `limit_reached`, with the counts and holders as details,
 /// and retryable, since nothing was accepted.
 fn limit_reached(
     code: ProtocolErrorCode,
@@ -2795,7 +2785,6 @@ fn limit_reached(
         details: Some(json!({
             "code": code,
             "retryable": true,
-            "scope": refusal.scope,
             "running": refusal.running,
             "limit": refusal.limit,
             "yours": refusal.yours,

@@ -5,10 +5,20 @@ use std::os::{fd::OwnedFd, unix::net::UnixStream};
 const QUICK: Limits = Limits {
     request: Duration::from_secs(10),
     silence: Duration::from_secs(600),
+    stalled: Duration::from_secs(600),
     check: Duration::from_millis(10),
     grace: Duration::from_millis(50),
+    last_output: Duration::from_secs(10),
     termination: Duration::from_secs(10),
 };
+
+/// What a login shell that answered gives.
+fn path() -> Resolved {
+    Resolved {
+        path: Some("/usr/bin:/bin".into()),
+        login: true,
+    }
+}
 
 type Window = BufReader<UnixStream>;
 type Served = thread::JoinHandle<io::Result<u8>>;
@@ -23,7 +33,7 @@ fn read_reply(window: &mut Window) -> Reply {
 /// Returns the window's end, the thread and the answer.
 fn ask(
     request: &Request,
-    search_path: impl FnOnce() -> Option<OsString> + Send + 'static,
+    search_path: impl FnOnce() -> Resolved + Send + 'static,
     limits: Limits,
 ) -> (Window, Served, Reply) {
     let (window, helper) = UnixStream::pair().unwrap();
@@ -48,7 +58,7 @@ fn window(script: &str, root: &Path, limits: Limits) -> (Window, Served) {
         command: vec!["sh".into(), "-c".into(), script.into()],
         root: root.to_owned(),
     };
-    let (window, served, answer) = ask(&request, || Some("/usr/bin:/bin".into()), limits);
+    let (window, served, answer) = ask(&request, path, limits);
     assert_eq!(answer, Reply::Ready);
     (window, served)
 }
@@ -64,6 +74,70 @@ fn a_silent_window_ends_the_server() {
     let (window, served) = window("exec sleep 600", root.path(), limits);
     assert_eq!(served.join().unwrap().unwrap(), WINDOW_SILENT_EXIT);
     drop(window);
+}
+
+#[test]
+fn every_end_closes_the_servers_input_before_it_signals() {
+    let limits = Limits {
+        grace: Duration::from_secs(20),
+        ..QUICK
+    };
+    let silent = Limits {
+        silence: Duration::from_millis(100),
+        ..limits
+    };
+    for (limits, code) in [(silent, WINDOW_SILENT_EXIT), (limits, ROOT_GONE_EXIT)] {
+        let parent = tempfile::tempdir().unwrap();
+        let root = parent.path().join("project");
+        fs::create_dir(&root).unwrap();
+        let closed = parent.path().join("closed");
+        let script = format!("cat >/dev/null; touch '{}'", closed.display());
+        // `window` stays open: the helper itself has to close the input.
+        let (window, served) = window(&script, &root, limits);
+        if code == ROOT_GONE_EXIT {
+            fs::rename(&root, parent.path().join("moved")).unwrap();
+        }
+        assert_eq!(served.join().unwrap().unwrap(), code);
+        assert!(closed.exists(), "{code}: the input stayed open");
+        drop(window);
+    }
+}
+
+#[test]
+fn input_is_closed_even_while_the_server_does_not_read_it() {
+    let (reader, writer) = crate::descriptor::pipe(false).unwrap();
+    let (chunks, queued) = crossbeam_channel::bounded(1);
+    let (stop, stopped) = crossbeam_channel::bounded::<Infallible>(0);
+    // More than a pipe holds, so the write blocks for as long as it may.
+    chunks.send(vec![0; 4 * 1024 * 1024]).unwrap();
+    let writing = thread::spawn(move || write_input(ChildStdin::from(writer), &queued, &stopped));
+    let mut first = [0; 1];
+    let mut reader = File::from(reader);
+    reader.read_exact(&mut first).unwrap();
+    drop(stop);
+    writing.join().unwrap().unwrap();
+    let mut rest = Vec::new();
+    reader.read_to_end(&mut rest).unwrap();
+    assert!(rest.len() < 4 * 1024 * 1024 - 1, "everything was written");
+}
+
+#[test]
+fn a_program_a_silent_login_shell_may_know_is_not_called_missing() {
+    let root = tempfile::tempdir().unwrap();
+    let request = Request::Start {
+        command: vec!["cagents-fixture-server".into()],
+        root: root.path().to_owned(),
+    };
+    let (_window, served, answer) = ask(&request, path, QUICK);
+    assert!(matches!(answer, Reply::Missing { .. }), "{answer:?}");
+    served.join().unwrap().unwrap();
+    let silent = || Resolved {
+        login: false,
+        ..path()
+    };
+    let (_window, served, answer) = ask(&request, silent, QUICK);
+    assert!(matches!(answer, Reply::Refused { .. }), "{answer:?}");
+    served.join().unwrap().unwrap();
 }
 
 #[test]
@@ -141,7 +215,7 @@ fn a_window_that_left_during_the_login_shell_starts_nothing() {
     (&window).write_all(&line).unwrap();
     let leave = || {
         drop(window);
-        Some("/usr/bin:/bin".into())
+        path()
     };
     assert_eq!(serve_on(input, output, leave, QUICK).unwrap(), 0);
     assert!(!root.path().join("started").exists());
@@ -149,9 +223,24 @@ fn a_window_that_left_during_the_login_shell_starts_nothing() {
 
 #[test]
 fn a_server_slow_to_read_does_not_make_the_window_look_silent() {
+    let limits = Limits {
+        silence: Duration::ZERO,
+        ..QUICK
+    };
     let waiting = Waiting::new();
-    waiting.set(None);
-    assert!(!waiting.longer_than(Duration::ZERO));
+    let before = Instant::now()
+        .checked_sub(Duration::from_millis(1))
+        .unwrap();
+    waiting.set(Wait::Window(before));
+    assert!(waiting.expired(&limits).is_some());
+    waiting.set(Wait::Server(before));
+    assert!(waiting.expired(&limits).is_none());
+    // But one that never reads again doesn't hide a window that is gone.
+    let limits = Limits {
+        stalled: Duration::ZERO,
+        ..QUICK
+    };
+    assert!(waiting.expired(&limits).is_some());
 }
 
 #[test]
@@ -200,4 +289,13 @@ fn a_root_is_only_looked_for_inside_the_worktree() {
         find_root(worktree.path(), Path::new("file.rs"), &markers),
         Reply::Refused { .. }
     ));
+    for marker in ["../marker", "/etc/passwd", "a/../../marker", ""] {
+        assert!(
+            matches!(
+                find_root(worktree.path(), Path::new("file.rs"), &[marker.into()]),
+                Reply::Refused { .. }
+            ),
+            "{marker:?}"
+        );
+    }
 }

@@ -8,7 +8,7 @@ use cagents::language_server::{MARKER, Reply, Request, write_chunks, write_heart
 use std::{
     fs,
     io::{Read, Write},
-    os::unix::fs::PermissionsExt,
+    os::{fd::AsRawFd, unix::fs::PermissionsExt},
     path::Path,
     process::{Child, ChildStdin, Command, Stdio},
     sync::mpsc,
@@ -230,6 +230,40 @@ fn the_server_and_what_it_started_end_with_the_windows_input() {
     for pid in started {
         assert!(until(|| !runs(pid)), "process {pid} outlived the helper");
     }
+}
+
+#[test]
+fn an_unread_stderr_does_not_keep_a_server_running() {
+    let home = Home::new();
+    let (unread, stderr) = cagents::descriptor::pipe(false).unwrap();
+    // SAFETY: F_GETPIPE_SZ takes no argument, and the descriptor is open.
+    let room = unsafe { libc::fcntl(stderr.as_raw_fd(), libc::F_GETPIPE_SZ) };
+    let mut stderr = fs::File::from(stderr);
+    // Full, so that anything written after this waits for a reader.
+    stderr
+        .write_all(&vec![0; usize::try_from(room).unwrap()])
+        .unwrap();
+    let mut command = command(&home);
+    command.stderr(stderr);
+    let mut helper = Helper::start(&mut command);
+    assert_eq!(
+        helper.request(&serve(
+            &["sh", "-c", "echo $$; exec sleep 600"],
+            home.path()
+        )),
+        Reply::Ready
+    );
+    let server = helper.line().parse().unwrap();
+    // No chunk is this long, which is worth a message.
+    helper
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(&u32::MAX.to_be_bytes())
+        .unwrap();
+    assert!(helper.exits(), "the helper waited for stderr");
+    assert!(!runs(server), "the server outlived the helper");
+    drop(unread);
 }
 
 #[test]

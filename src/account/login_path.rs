@@ -141,30 +141,37 @@ pub unsafe fn adopt() {
     }
 }
 
+/// What [`resolved`] found.
+#[derive(Debug)]
+pub struct Resolved {
+    /// Absolute directories only, so nothing found on it comes from the
+    /// directory a program runs in. `None` when there are none.
+    pub path: Option<OsString>,
+    /// Whether the login shell's directories are in `path`. Without them, a
+    /// program missing from it may still be installed.
+    pub login: bool,
+}
+
 /// The `PATH` [`adopt`] would set, for a process that keeps its own: what a
-/// terminal of this person would search. It names absolute directories only,
-/// so nothing found on it comes from the directory a program runs in. `None`
-/// when neither the shell nor this process names one.
-///
-/// Waits up to five seconds for the shell.
-pub fn resolved() -> Option<OsString> {
+/// terminal of this person would search. Waits up to `timeout` for the shell.
+pub fn resolved(timeout: Duration) -> Resolved {
     let own = std::env::var_os("PATH");
-    let login = if std::env::var_os(ADOPTED_ENV).is_some() {
+    let adopted = std::env::var_os(ADOPTED_ENV).is_some();
+    let login = if adopted {
         None
     } else {
         crate::model::login_shell()
             .ok()
             .zip(std::env::var_os("HOME"))
             .and_then(|(shell, home)| {
-                read(
-                    Path::new(&shell),
-                    Path::new(&home),
-                    own.as_deref(),
-                    SHELL_TIMEOUT,
-                )
+                read(Path::new(&shell), Path::new(&home), own.as_deref(), timeout)
             })
     };
-    merged(own.as_deref(), login.as_deref().unwrap_or_default()).filter(|path| !path.is_empty())
+    Resolved {
+        path: merged(own.as_deref(), login.as_deref().unwrap_or_default())
+            .filter(|path| !path.is_empty()),
+        login: adopted || login.is_some(),
+    }
 }
 
 /// The `PATH` to ask the shell with. A window's own answer is not one: the

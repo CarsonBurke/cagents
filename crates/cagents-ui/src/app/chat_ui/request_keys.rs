@@ -456,6 +456,53 @@ mod tests {
         }
     }
 
+    /// Gives the keyboard to one of the links in a plan's text, by its place
+    /// among them. A link's identity lasts only as long as the frames that
+    /// follow each other.
+    struct FocusPlanLink {
+        link: usize,
+        text: Option<iced::Rectangle>,
+        seen: usize,
+    }
+
+    impl<T> Operation<T> for FocusPlanLink {
+        fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation<T>)) {
+            operate(self);
+        }
+        fn focusable(
+            &mut self,
+            id: Option<&widget::Id>,
+            bounds: iced::Rectangle,
+            state: &mut dyn operation::Focusable,
+        ) {
+            let link = id.is_some() && self.text.is_some_and(|text| text.contains(bounds.center()));
+            if link && self.seen == self.link {
+                state.focus();
+            } else {
+                state.unfocus();
+            }
+            self.seen += usize::from(link);
+        }
+        fn custom(
+            &mut self,
+            _id: Option<&widget::Id>,
+            bounds: iced::Rectangle,
+            state: &mut dyn std::any::Any,
+        ) {
+            if state.is::<crate::text_selection::Selectable>() {
+                self.text = Some(bounds);
+            }
+        }
+    }
+
+    fn focus_plan_link(link: usize) -> Task<Message> {
+        iced::runtime::task::widget(FocusPlanLink {
+            link,
+            text: None,
+            seen: 0,
+        })
+    }
+
     const WINDOW: iced::Size = iced::Size::new(720.0, 800.0);
 
     fn shift_tab() -> keyboard::Event {
@@ -816,6 +863,42 @@ mod tests {
         question.fields.clear();
         chat.asks(&[question]);
         assert!(chat.runtime().waiting_for_keys().is_none());
+    }
+
+    /// The links of a plan open from the keyboard before it is approved:
+    /// neither key that opens one answers it or sends the draft, and Escape
+    /// refuses from there as from the card's other controls.
+    #[test]
+    fn a_link_in_a_plan_opens_by_key_and_answers_nothing() {
+        let mut plan = approval("plan");
+        plan.kind = chat::RequestKind::Plan;
+        plan.description =
+            "Follow [the notes](https://notes.example), then [the board](https://board.example)."
+                .into();
+        plan.fields.clear();
+        let mut chat = Chat::asked(&[plan]);
+        chat.runtime_mut().request_cards.read_to_end_for_test();
+        chat.types("A draft");
+        for (link, url) in ["https://notes.example", "https://board.example"]
+            .into_iter()
+            .enumerate()
+        {
+            let pressed = chat.presses(focus_plan_link(link), enter(false));
+            assert!(
+                matches!(
+                    pressed.as_slice(),
+                    [Action::OpenSharedUrl(target, opened)]
+                        if *target == chat.target && &**opened == url
+                ),
+                "{:?}",
+                names(&pressed)
+            );
+            assert!(chat.presses(focus_plan_link(link), enter(true)).is_empty());
+            let pressed = chat.presses(focus_plan_link(link), escape(false));
+            assert_eq!(names(&pressed), ["RefuseRequest"]);
+        }
+        assert_eq!(chat.written(), "A draft");
+        assert!(chat.runtime().commands.is_idle());
     }
 
     /// A card that took another's place under its ID has answers of its own:

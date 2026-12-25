@@ -49,7 +49,7 @@ share_folder() {
     sudo -n nfsd enable || :
     sudo -n nfsd start || :
     sleep 3
-    if sudo -n mount -t nfs -o resvport,soft,timeo=50 localhost:"$export" "$mount"; then
+    if sudo -n mount -t nfs -o resvport,soft,timeo=50,locallocks localhost:"$export" "$mount"; then
         SHARE=$mount
         export CAGENTS_TEST_NETWORK_SHARE=$mount
     else
@@ -117,12 +117,18 @@ open_app() {
 case $STEP in
     system)
         suite os cagents-os host
-        suite git-watch cagents-git-watch ''
-        suite tools cagents ui account::probe:: account::login_path::
+        suite git-watch cagents-git-watch cagents/host
+        suite tools cagents host account::probe:: account::login_path:: \
+            language_server:: language_server_root::
         suite loopback cagents ui device::loopback::
         suite folders cagents-host '' --include-ignored host::automations::target::
         ;;
     daemon)
+        # Tests of a chat's helper process start this one.
+        cargo build --locked --no-default-features --package cagents-host --bin cagentsd ||
+            FAILED="$FAILED cagentsd"
+        export CAGENTS_TEST_RETAINED_ACTOR_HELPER=$PWD/target/debug/cagentsd
+        suite recovery cagents host daemon:: upgrade::
         suite chat-host cagents-chat-host ''
         suite terminal-host cagents-terminal-host ''
         suite host cagents-host ''

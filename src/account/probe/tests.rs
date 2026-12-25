@@ -1213,7 +1213,7 @@ cat >/dev/null
 
 #[tokio::test]
 async fn codex_account_sessions_use_private_temp_directories() {
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::{ffi::OsStringExt, fs::PermissionsExt};
 
     let fixture = tempfile::tempdir().unwrap();
     let script = fixture.path().join("codex");

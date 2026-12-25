@@ -3230,7 +3230,7 @@ fn validate_language_servers(servers: &[LanguageServerSettings]) -> Result<(), S
 /// separator rejects an empty marker, an absolute path, a trailing or doubled
 /// separator, and any `.` or `..` segment, so discovery can never be pointed
 /// out of the worktree.
-fn is_relative_marker(marker: &str) -> bool {
+pub(crate) fn is_relative_marker(marker: &str) -> bool {
     marker
         .split('/')
         .all(|segment| !segment.is_empty() && segment != "." && segment != "..")

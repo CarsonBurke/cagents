@@ -10,14 +10,16 @@
 //! of no bytes is a heartbeat. sshd may not notice a link that was silently
 //! lost, so a helper that hears nothing for a while takes the window for gone.
 //!
-//! The server never outlives the helper's reasons to run it: it ends, with
-//! everything it left in its process group, when the window's input ends or
+//! The server never outlives the helper's reasons to run it. It ends when the window's input ends or
 //! goes silent, when nobody reads its output any more, or when its folder is
-//! replaced. The helper's exit code tells these apart: see
+//! replaced. Every end closes the server's input first, then signals its
+//! process group. A process that the server moved to a session or group of its
+//! own is not signalled, and may outlive the helper. The helper's exit code tells these apart: see
 //! [`ROOT_GONE_EXIT`] and [`WINDOW_SILENT_EXIT`].
 
 use std::{
-    ffi::{OsStr, OsString},
+    convert::Infallible,
+    ffi::OsStr,
     fs::{self, File, Metadata},
     io::{self, BufRead, BufReader, Read, Write},
     os::{
@@ -34,10 +36,14 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crossbeam_channel::{Receiver, RecvTimeoutError, Sender};
+use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TryRecvError, TrySendError};
 use serde::{Deserialize, Serialize};
 
-use crate::descriptor::OutputHangup;
+use crate::{
+    account::login_path::{Resolved, resolved},
+    descriptor::{OutputHangup, set_nonblocking, wait_for_activity},
+    process::identity::{child_exit_status, child_identity},
+};
 
 /// What a line holding a [`Reply`] starts with.
 pub const MARKER: &str = "cagents-language-server ";
@@ -46,15 +52,23 @@ pub const MAX_CHUNK: usize = 64 * 1024;
 /// The helper's exit code once the server's folder was removed or replaced.
 pub const ROOT_GONE_EXIT: u8 = 66;
 /// The helper's exit code once the window sent neither input nor a heartbeat
-/// for too long.
+/// for too long, or couldn't be heard since the server read none of its input.
 pub const WINDOW_SILENT_EXIT: u8 = 68;
 /// What ssh itself exits with when the connection fails.
 const SSH_FAILED_EXIT: u8 = 255;
 const MAX_REQUEST: usize = 64 * 1024;
 const MAX_MARKERS: usize = 64;
 const MAX_MARKER_BYTES: usize = 256;
-/// Chunks held for a server that is slow to read its input.
-const QUEUED_CHUNKS: usize = 16;
+/// Chunks held for a server that is slow to read its input. The window is
+/// only heard while there is room, so there is room for a lot of typing.
+const QUEUED_CHUNKS: usize = 256;
+/// How long the login shell gets to say its `PATH`. The window already knows
+/// that the link works, so this can be more patient than a daemon starting.
+const SHELL_TIMEOUT: Duration = Duration::from_secs(15);
+/// How often a write the server doesn't take looks for the end of the session.
+const BLOCKED_WRITE_CHECK: Duration = Duration::from_millis(50);
+/// How long a message to a full stderr is waited for.
+const REPORT_TIMEOUT: Duration = Duration::from_millis(100);
 
 /// What the window asks for.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -94,11 +108,16 @@ struct Limits {
     request: Duration,
     /// Between two chunks, before the window counts as gone.
     silence: Duration,
+    /// For a server to take any input while [`QUEUED_CHUNKS`] wait for it.
+    stalled: Duration,
     /// Between looks at the folder and at the silence.
     check: Duration,
     /// For a server that was told to end by its input ending, and for the
-    /// last output of one that ended.
+    /// last output of one that ended on the window's account.
     grace: Duration,
+    /// For the last output of a server that ended by itself, which may say
+    /// why, to reach a window on a slow link.
+    last_output: Duration,
     /// Between `SIGTERM` and `SIGKILL`.
     termination: Duration,
 }
@@ -106,8 +125,10 @@ struct Limits {
 const LIMITS: Limits = Limits {
     request: Duration::from_secs(10),
     silence: Duration::from_secs(60),
+    stalled: Duration::from_secs(600),
     check: Duration::from_secs(5),
     grace: Duration::from_millis(500),
+    last_output: Duration::from_secs(5),
     termination: Duration::from_secs(1),
 };
 
@@ -206,13 +227,13 @@ pub fn serve() -> io::Result<u8> {
     // them when the server ends must not hold the standard library's locks.
     let input = File::from(io::stdin().as_fd().try_clone_to_owned()?);
     let output = File::from(io::stdout().as_fd().try_clone_to_owned()?);
-    serve_on(input, output, crate::account::login_path::resolved, LIMITS)
+    serve_on(input, output, || resolved(SHELL_TIMEOUT), LIMITS)
 }
 
 fn serve_on(
     input: File,
     mut output: File,
-    search_path: impl FnOnce() -> Option<OsString>,
+    search_path: impl FnOnce() -> Resolved,
     limits: Limits,
 ) -> io::Result<u8> {
     reply(&mut output, &Reply::Listening)?;
@@ -259,11 +280,7 @@ fn read_request(input: &mut BufReader<File>, deadline: Instant) -> io::Result<Re
     let mut line = Vec::new();
     loop {
         if input.buffer().is_empty()
-            && !crate::descriptor::wait_for_activity(
-                input.get_ref().as_fd(),
-                libc::POLLIN,
-                Some(deadline),
-            )?
+            && !wait_for_activity(input.get_ref().as_fd(), libc::POLLIN, Some(deadline))?
         {
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
@@ -305,7 +322,7 @@ fn read_request(input: &mut BufReader<File>, deadline: Instant) -> io::Result<Re
 /// Whether the window's input ended, without waiting for more of it.
 fn window_left(input: &mut BufReader<File>) -> io::Result<bool> {
     if !input.buffer().is_empty()
-        || !crate::descriptor::wait_for_activity(
+        || !wait_for_activity(
             input.get_ref().as_fd(),
             libc::POLLIN,
             Some(Instant::now() + Duration::from_millis(1)),
@@ -327,6 +344,12 @@ fn find_root(worktree: &Path, path: &Path, markers: &[String]) -> Reply {
             .all(|part| matches!(part, Component::Normal(_)))
     {
         return refused("The file must be inside the worktree");
+    }
+    if !markers
+        .iter()
+        .all(|marker| crate::settings::is_relative_marker(marker))
+    {
+        return refused("The project markers must be relative paths inside the worktree");
     }
     if markers.len() > MAX_MARKERS || markers.iter().any(|marker| marker.len() > MAX_MARKER_BYTES) {
         return refused("The language server has too many project markers, or too long ones");
@@ -381,7 +404,7 @@ struct Folder {
 fn start(
     command: &[String],
     root: &Path,
-    search_path: Option<OsString>,
+    search_path: Resolved,
 ) -> Result<(Server, Folder), Reply> {
     let Some((program, arguments)) = command
         .split_first()
@@ -407,18 +430,26 @@ fn start(
         .map(PathBuf::from)
         .filter(|home| home.is_absolute())
         .unwrap_or_else(|| PathBuf::from("/"));
-    let resolved =
-        resolve_program(program, search_path.as_deref(), &home).ok_or_else(|| Reply::Missing {
-            program: program.clone(),
+    let executable =
+        resolve_program(program, search_path.path.as_deref(), &home).ok_or_else(|| {
+            if search_path.login {
+                Reply::Missing {
+                    program: program.clone(),
+                }
+            } else {
+                refused(format!(
+                    "`{program}` was not found, but the login shell didn't say its PATH, so it may be installed. Try again"
+                ))
+            }
         })?;
-    let mut process = Command::new(&resolved);
+    let mut process = Command::new(&executable);
     process
         .args(arguments)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
         .process_group(0);
-    match search_path {
+    match search_path.path {
         Some(path) => process.env("PATH", path),
         None => process.env_remove("PATH"),
     };
@@ -441,7 +472,7 @@ fn start(
         // `#!/usr/bin/env node`), is not found now.
         refused(if error.kind() != io::ErrorKind::NotFound {
             format!("`{program}` could not be started: {error}")
-        } else if resolved.exists() {
+        } else if executable.exists() {
             format!("`{program}` could not be started: its interpreter was not found")
         } else {
             format!("`{program}` doesn't exist")
@@ -496,34 +527,46 @@ impl Drop for Server {
     }
 }
 
-/// Since when the helper has waited for the window's next chunk: `None` while
-/// it hands one to the server, since a server that is slow to read says
-/// nothing about the window.
+/// What the helper waits for before it can hear from the window again, and
+/// since when.
+#[derive(Debug, Clone, Copy)]
+enum Wait {
+    /// The window's next chunk.
+    Window(Instant),
+    /// Room for a chunk, which says nothing about the window.
+    Server(Instant),
+}
+
 #[derive(Clone)]
-struct Waiting(Arc<Mutex<Option<Instant>>>);
+struct Waiting(Arc<Mutex<Wait>>);
 
 impl Waiting {
     fn new() -> Self {
-        Self(Arc::new(Mutex::new(Some(Instant::now()))))
+        Self(Arc::new(Mutex::new(Wait::Window(Instant::now()))))
     }
 
-    fn set(&self, since: Option<Instant>) {
-        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = since;
+    fn set(&self, wait: Wait) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = wait;
     }
 
-    fn longer_than(&self, limit: Duration) -> bool {
-        self.0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .is_some_and(|since| since.elapsed() > limit)
+    /// Why the session is over, once this took longer than `limits` allow.
+    fn expired(&self, limits: &Limits) -> Option<&'static str> {
+        match *self.0.lock().unwrap_or_else(PoisonError::into_inner) {
+            Wait::Window(since) => {
+                (since.elapsed() > limits.silence).then_some("the window stopped answering")
+            }
+            Wait::Server(since) => (since.elapsed() > limits.stalled)
+                .then_some("the language server stopped reading its input"),
+        }
     }
 }
 
 /// A part of the session that is over. Each is reported once.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug)]
 enum Event {
-    /// The window sends no more input, or the server takes no more.
-    Input,
+    /// The window sends no more input, or something that isn't input, or the
+    /// server takes no more.
+    Input(io::Result<()>),
     /// The server writes no more output, or nobody reads it.
     Output,
     /// The server exited, and is not reaped yet.
@@ -533,6 +576,7 @@ enum Event {
 /// What is over so far.
 struct Progress {
     events: Receiver<Event>,
+    input: Option<io::Result<()>>,
     output: bool,
     exit: bool,
 }
@@ -541,7 +585,10 @@ impl Progress {
     /// Waits for the next event. False once `deadline` passes without one.
     fn next(&mut self, deadline: Instant) -> bool {
         match self.events.recv_deadline(deadline) {
-            Ok(Event::Input) => true,
+            Ok(Event::Input(result)) => {
+                self.input = Some(result);
+                true
+            }
             Ok(Event::Output) => {
                 self.output = true;
                 true
@@ -577,86 +624,108 @@ fn supervise(
     limits: Limits,
 ) -> io::Result<u8> {
     // Dropping the server on any error here ends it.
+    let pid = server.child.id();
+    let identity = child_identity(&server.child)?;
     reply(&mut output, &Reply::Ready)?;
     let missing_pipe = || io::Error::other("the language server has no pipe");
     let stdin = server.child.stdin.take().ok_or_else(missing_pipe)?;
     let stdout = server.child.stdout.take().ok_or_else(missing_pipe)?;
-    let pid = server.child.id();
     let waiting = Waiting::new();
     // Room for every event there is, so no thread waits to report one.
     let (events, received) = crossbeam_channel::bounded(3);
     let (chunks, queued) = crossbeam_channel::bounded(QUEUED_CHUNKS);
+    // Nothing is ever sent: dropping `stop` is what closes the server's input.
+    let (stop, stopped) = crossbeam_channel::bounded::<Infallible>(0);
     // None of these is joined: each may be blocked on a peer that is gone,
     // and ends with this process.
-    let spawn = |name: &str, event: Event, work: Box<dyn FnOnce() + Send>| {
+    let spawn = |name: &str, work: Box<dyn FnOnce() -> Event + Send>| {
         let events = events.clone();
         thread::Builder::new().name(name.into()).spawn(move || {
-            work();
-            let _ = events.send(event);
+            let _ = events.send(work());
         })
     };
     spawn(
         "cagents-lsp-exit",
-        Event::Exit,
-        Box::new(move || wait_for_exit(pid)),
+        Box::new(move || {
+            // Leaves the server to be reaped. On macOS a plain `waitid` would
+            // also return for a server that was only stopped.
+            let _ = child_exit_status(&identity, pid, libc::WEXITED | libc::WNOWAIT);
+            Event::Exit
+        }),
     )?;
     spawn(
         "cagents-lsp-output",
-        Event::Output,
-        Box::new(move || copy_output(stdout, output)),
+        Box::new(move || {
+            copy_output(stdout, output);
+            Event::Output
+        }),
     )?;
     let input_waiting = waiting.clone();
     spawn(
         "cagents-lsp-input",
-        Event::Input,
-        Box::new(move || {
-            if let Err(error) = read_input(input, &chunks, &input_waiting) {
-                report(&error.to_string());
-            }
-        }),
+        Box::new(move || Event::Input(read_input(input, &chunks, &input_waiting))),
     )?;
     thread::Builder::new()
         .name("cagents-lsp-stdin".into())
-        .spawn(move || write_input(stdin, &queued))?;
+        .spawn(move || {
+            // A server that takes no more input is noticed by `read_input`.
+            let _ = write_input(stdin, &queued, &stopped);
+        })?;
 
     let mut progress = Progress {
         events: received,
+        input: None,
         output: false,
         exit: false,
     };
-    let mut silent = false;
+    let mut silent = None;
     while !progress.next(Instant::now() + limits.check) {
-        silent = waiting.longer_than(limits.silence);
-        if silent || folder.replaced() {
+        silent = waiting.expired(&limits);
+        if silent.is_some() || folder.replaced() {
             break;
         }
     }
-    let reason = if silent {
-        report("the window stopped answering");
-        Some(WINDOW_SILENT_EXIT)
-    } else if folder.replaced() {
-        // Also when the server ended first: this is likely why.
-        report("the project folder was removed or replaced");
-        Some(ROOT_GONE_EXIT)
-    } else {
-        None
-    };
+    // Also when the server ended first: this is likely why.
+    let replaced = silent.is_none() && folder.replaced();
     // An open folder would keep its worktree from being deleted.
     drop(folder);
+    let ended_by_itself = silent.is_none() && !replaced && progress.input.is_none();
+    // Input that ended is closed once the server took what is queued, such as
+    // the window's request to exit. Any other end closes it at once.
+    let stop = progress.input.is_some().then_some(stop);
 
     // A server whose input or output ended is usually already on its way out.
     let exited = progress.exits_within(limits.grace);
-    if exited {
-        progress.drain(limits.grace);
-    } else {
+    if !exited {
+        drop(stop);
         crate::process::signal_process_group(pid, libc::SIGTERM);
         progress.exits_within(limits.termination);
     }
     let status = server.reap()?;
-    Ok(match reason {
-        Some(code) => code,
-        None if exited => server_exit(status.code()),
-        None => 0,
+    if exited {
+        progress.drain(if ended_by_itself {
+            limits.last_output
+        } else {
+            limits.grace
+        });
+    }
+
+    // Only now: nothing may wait for whoever should be reading stderr.
+    if let Some(Err(error)) = &progress.input {
+        report(&error.to_string());
+    }
+    if let Some(reason) = silent {
+        report(reason);
+        return Ok(WINDOW_SILENT_EXIT);
+    }
+    if replaced {
+        report("the project folder was removed or replaced");
+        return Ok(ROOT_GONE_EXIT);
+    }
+    Ok(if exited {
+        server_exit(status.code())
+    } else {
+        0
     })
 }
 
@@ -668,29 +737,18 @@ fn server_exit(code: Option<i32>) -> u8 {
         .unwrap_or(1)
 }
 
-/// Says why serving ended, to whoever still reads this helper's stderr.
+/// Says why serving ended, to whoever still reads this helper's stderr. When
+/// nobody does and its pipe is full, the message is given up.
 fn report(message: &str) {
-    let _ = writeln!(io::stderr(), "cagents daemon language-server: {message}");
-}
-
-/// Returns once the child `pid` has exited, leaving it to be reaped.
-fn wait_for_exit(pid: u32) {
-    loop {
-        // SAFETY: siginfo_t is plain data for which zeroes are valid.
-        let mut information: libc::siginfo_t = unsafe { std::mem::zeroed() };
-        // SAFETY: `information` is writable for the call.
-        let waited = unsafe {
-            libc::waitid(
-                libc::P_PID,
-                pid,
-                &mut information,
-                libc::WEXITED | libc::WNOWAIT,
-            )
-        };
-        if waited == 0 || io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
-            return;
-        }
-    }
+    let line = format!("cagents daemon language-server: {message}\n");
+    let (written, done) = crossbeam_channel::bounded(1);
+    let _ = thread::Builder::new()
+        .name("cagents-lsp-report".into())
+        .spawn(move || {
+            let _ = io::stderr().write_all(line.as_bytes());
+            let _ = written.send(());
+        });
+    let _ = done.recv_timeout(REPORT_TIMEOUT);
 }
 
 /// Copies the server's output until it ends or nobody reads it any more, which
@@ -710,22 +768,62 @@ fn read_input(
     waiting: &Waiting,
 ) -> io::Result<()> {
     loop {
-        waiting.set(Some(Instant::now()));
+        waiting.set(Wait::Window(Instant::now()));
         let Some(chunk) = read_chunk(&mut input)? else {
             return Ok(());
         };
-        waiting.set(None);
-        if !chunk.is_empty() && chunks.send(chunk).is_err() {
-            return Ok(());
+        if chunk.is_empty() {
+            continue;
+        }
+        match chunks.try_send(chunk) {
+            Ok(()) => {}
+            Err(TrySendError::Full(chunk)) => {
+                waiting.set(Wait::Server(Instant::now()));
+                if chunks.send(chunk).is_err() {
+                    return Ok(());
+                }
+            }
+            Err(TrySendError::Disconnected(_)) => return Ok(()),
         }
     }
 }
 
-/// Writes what is queued to the server, then closes its input.
-fn write_input(mut stdin: ChildStdin, queued: &Receiver<Vec<u8>>) {
-    for chunk in queued {
-        if stdin.write_all(&chunk).is_err() {
-            return;
+/// Writes what is queued to the server, then closes its input. Closes it at
+/// once, even in the middle of a write, when the other end of `stop` is gone.
+fn write_input(
+    mut stdin: ChildStdin,
+    queued: &Receiver<Vec<u8>>,
+    stop: &Receiver<Infallible>,
+) -> io::Result<()> {
+    let stopped = || matches!(stop.try_recv(), Err(TryRecvError::Disconnected));
+    // Only this end of the pipe: the server's stays as it was.
+    set_nonblocking(stdin.as_fd())?;
+    loop {
+        let chunk = crossbeam_channel::select! {
+            recv(queued) -> chunk => chunk,
+            recv(stop) -> _ => return Ok(()),
+        };
+        let Ok(chunk) = chunk else {
+            return Ok(());
+        };
+        let mut rest = chunk.as_slice();
+        while !rest.is_empty() {
+            if stopped() {
+                return Ok(());
+            }
+            match stdin.write(rest) {
+                Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+                Ok(count) => rest = &rest[count..],
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    wait_for_activity(
+                        stdin.as_fd(),
+                        libc::POLLOUT,
+                        Some(Instant::now() + BLOCKED_WRITE_CHECK),
+                    )?;
+                }
+                Err(error) => return Err(error),
+            }
         }
     }
 }

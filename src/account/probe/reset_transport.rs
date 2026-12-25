@@ -5,7 +5,7 @@
 //! never its arguments, logs, cache, or a response to the caller. We never
 //! refresh or write credentials. The existing CLI probe owns token refresh.
 use super::*;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::{ffi::OsStringExt, fs::MetadataExt};
 
 const BASE: &str = "https://api.anthropic.com";
 /// Bounds a runaway file only. Both files hold state that Claude Code grows
