@@ -973,7 +973,7 @@ impl Cagents {
                     // A picture of the reply, as the switcher's preview is:
                     // a press on it is the row's, so its links open nothing.
                     Some(preview) => crate::interaction::inert(
-                        crate::code_fence::view(&preview.reply, settings, &preview.fences)
+                        crate::code_fence::view_preview(&preview.reply, settings, &preview.fences)
                             .map(|_| Message::ResumeConversation(Action::Submit)),
                     ),
                     // Until the update that chose it parses the reply.

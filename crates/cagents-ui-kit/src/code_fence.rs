@@ -404,12 +404,32 @@ impl Fences {
         marks: Option<text_selection::Marks<'a>>,
         scroll: Option<&iced::widget::Id>,
     ) -> Element<'a, Message> {
+        self.view_with_scrollbar(settings, language, code, marks, scroll, true)
+    }
+
+    fn view_with_scrollbar<'a, Message: 'a>(
+        &'a self,
+        settings: markdown::Settings,
+        language: Option<&str>,
+        code: &'a str,
+        marks: Option<text_selection::Marks<'a>>,
+        scroll: Option<&iced::widget::Id>,
+        interactive: bool,
+    ) -> Element<'a, Message> {
         let palette = usize::from(cosmic::theme::is_dark());
         let spans = self
             .highlight(language)
             .map(|fence| VisibleSpans { fence, palette });
         let scroll = scroll.filter(|_| marks.is_some_and(|marks| marks.current.is_some()));
-        code_block(settings, spans, code, self.papers[palette], marks, scroll)
+        code_block(
+            settings,
+            spans,
+            code,
+            self.papers[palette],
+            marks,
+            scroll,
+            interactive,
+        )
     }
 
     fn highlight(&self, info: Option<&str>) -> Option<Arc<Fence>> {
@@ -575,14 +595,46 @@ pub fn view<'a>(
     settings: markdown::Settings,
     fences: &'a Fences,
 ) -> Element<'a, markdown::Uri> {
-    text_selection::scope(markdown::view_with(items, settings, &Viewer(fences)))
+    text_selection::scope(markdown::view_with(
+        items,
+        settings,
+        &MarkdownViewer {
+            fences,
+            interactive: true,
+        },
+    ))
+}
+
+/// Draws Markdown for a non-interactive preview (such as the Resume chat
+/// picker): fences keep their horizontal overflow fade while hiding scrollbars
+/// that pointer input cannot drag.
+pub fn view_preview<'a>(
+    items: &'a [markdown::Item],
+    settings: markdown::Settings,
+    fences: &'a Fences,
+) -> Element<'a, markdown::Uri> {
+    text_selection::scope(markdown::view_with(
+        items,
+        settings,
+        &MarkdownViewer {
+            fences,
+            interactive: false,
+        },
+    ))
 }
 
 /// Draws Markdown with its fences drawn by [`Fences::view`] and its text
 /// selectable inside a [`text_selection::scope`].
 pub struct Viewer<'a>(pub &'a Fences);
 
-impl<'a> markdown::Viewer<'a, markdown::Uri, cosmic::Theme, cosmic::Renderer> for Viewer<'a> {
+struct MarkdownViewer<'a> {
+    fences: &'a Fences,
+    interactive: bool,
+}
+
+impl<'a> markdown::Viewer<'a, markdown::Uri, cosmic::Theme, cosmic::Renderer>
+    for MarkdownViewer<'a>
+{
     fn on_link_click(uri: markdown::Uri) -> markdown::Uri {
         uri
     }
@@ -659,7 +711,151 @@ impl<'a> markdown::Viewer<'a, markdown::Uri, cosmic::Theme, cosmic::Renderer> fo
         code: &'a str,
         _lines: &'a [markdown::Text],
     ) -> Element<'a, markdown::Uri> {
-        self.0.view(settings, language, code, None, None)
+        self.fences
+            .view_with_scrollbar(settings, language, code, None, None, self.interactive)
+    }
+}
+
+impl<'a> markdown::Viewer<'a, markdown::Uri, cosmic::Theme, cosmic::Renderer> for Viewer<'a> {
+    fn on_link_click(uri: markdown::Uri) -> markdown::Uri {
+        <MarkdownViewer<'a> as markdown::Viewer<
+            'a,
+            markdown::Uri,
+            cosmic::Theme,
+            cosmic::Renderer,
+        >>::on_link_click(uri)
+    }
+
+    fn heading(
+        &self,
+        settings: markdown::Settings,
+        level: &'a markdown::HeadingLevel,
+        text: &'a markdown::Text,
+        index: usize,
+    ) -> Element<'a, markdown::Uri> {
+        markdown::Viewer::heading(
+            &MarkdownViewer {
+                fences: self.0,
+                interactive: true,
+            },
+            settings,
+            level,
+            text,
+            index,
+        )
+    }
+
+    fn paragraph(
+        &self,
+        settings: markdown::Settings,
+        text: &markdown::Text,
+    ) -> Element<'a, markdown::Uri> {
+        markdown::Viewer::paragraph(
+            &MarkdownViewer {
+                fences: self.0,
+                interactive: true,
+            },
+            settings,
+            text,
+        )
+    }
+
+    fn image(
+        &self,
+        settings: markdown::Settings,
+        url: &'a markdown::Uri,
+        title: &'a str,
+        alt: &markdown::Text,
+    ) -> Element<'a, markdown::Uri> {
+        markdown::Viewer::image(
+            &MarkdownViewer {
+                fences: self.0,
+                interactive: true,
+            },
+            settings,
+            url,
+            title,
+            alt,
+        )
+    }
+
+    fn task(&self, settings: markdown::Settings, done: bool) -> Element<'a, markdown::Uri> {
+        markdown::Viewer::task(
+            &MarkdownViewer {
+                fences: self.0,
+                interactive: true,
+            },
+            settings,
+            done,
+        )
+    }
+
+    fn list_item(
+        &self,
+        number: Option<u64>,
+        bullet: &'a markdown::Bullet,
+        contents: Element<'a, markdown::Uri>,
+    ) -> Element<'a, markdown::Uri> {
+        markdown::Viewer::list_item(
+            &MarkdownViewer {
+                fences: self.0,
+                interactive: true,
+            },
+            number,
+            bullet,
+            contents,
+        )
+    }
+
+    fn table_cell(
+        &self,
+        column: usize,
+        contents: Element<'a, markdown::Uri>,
+    ) -> Element<'a, markdown::Uri> {
+        markdown::Viewer::table_cell(
+            &MarkdownViewer {
+                fences: self.0,
+                interactive: true,
+            },
+            column,
+            contents,
+        )
+    }
+
+    fn table(
+        &self,
+        settings: markdown::Settings,
+        columns: &'a [markdown::Column],
+        rows: &'a [markdown::Row],
+    ) -> Element<'a, markdown::Uri> {
+        markdown::Viewer::table(
+            &MarkdownViewer {
+                fences: self.0,
+                interactive: true,
+            },
+            settings,
+            columns,
+            rows,
+        )
+    }
+
+    fn code_block(
+        &self,
+        settings: markdown::Settings,
+        language: Option<&'a str>,
+        code: &'a str,
+        lines: &'a [markdown::Text],
+    ) -> Element<'a, markdown::Uri> {
+        markdown::Viewer::code_block(
+            &MarkdownViewer {
+                fences: self.0,
+                interactive: true,
+            },
+            settings,
+            language,
+            code,
+            lines,
+        )
     }
 }
 
@@ -673,6 +869,7 @@ fn code_block<'a, Message: 'a>(
     paper: Option<Paper>,
     marks: Option<text_selection::Marks<'a>>,
     scroll: Option<&iced::widget::Id>,
+    interactive: bool,
 ) -> Element<'a, Message> {
     let text: Element<'a, Message> = match spans {
         Some(spans) => text_selection::rich::<(), Message>(spans)
@@ -690,15 +887,48 @@ fn code_block<'a, Message: 'a>(
             .markdown()
             .into(),
     };
-    let mut lines =
-        widget::scrollable(widget::container(text).padding([design::space::S, design::space::M]))
-            .direction(iced::widget::scrollable::Direction::Horizontal(
-                design::scrollbar(),
-            ));
+    let scrollbar = if interactive {
+        design::scrollbar()
+    } else {
+        iced::widget::scrollable::Scrollbar::hidden()
+    };
+    let content_padding = iced::Padding::from([design::space::S, design::space::M]);
+    let content_padding = if interactive {
+        design::with_horizontal_rail(content_padding)
+    } else {
+        content_padding
+    };
+    let mut lines = widget::scrollable(widget::container(text).padding(content_padding))
+        .direction(iced::widget::scrollable::Direction::Horizontal(scrollbar));
     if let Some(scroll) = scroll {
         lines = lines.id(scroll.clone());
     }
-    widget::container(lines)
+    let rail = if interactive {
+        design::SCROLLBAR_GUTTER
+    } else {
+        0.0
+    };
+    let inner_radius =
+        iced::border::Radius::from((design::RADIUS_S - design::BORDER_WIDTH).max(0.0));
+    let faded = match paper {
+        None => crate::interaction::overflow_fade_x_with_rail_rounded(
+            lines,
+            design::sunken,
+            rail,
+            inner_radius,
+        ),
+        Some(paper) => {
+            let background = paper.background;
+            crate::interaction::overflow_fade_x_with_rail_rounded(
+                lines,
+                move |_| background,
+                rail,
+                inner_radius,
+            )
+        }
+    };
+    widget::container(faded)
+        .padding(design::BORDER_WIDTH)
         .width(Length::Fill)
         .class(match paper {
             None => design::surface(Some(design::sunken), [design::RADIUS_S; 4], true),
@@ -1205,5 +1435,30 @@ mod tests {
         let (items, lines) = parse_with_lines(source);
         assert_eq!(items.len(), lines.len());
         assert_eq!(lines.as_ref(), &[1..=1, 3..=4, 6..=9, 11..=11, 13..=14]);
+    }
+
+    #[test]
+    fn code_blocks_render_within_bounds_in_interactive_and_preview_modes() {
+        use cosmic::iced::advanced::{layout, widget::Tree};
+
+        let source = "```rust\nlet very_long_identifier = client.refresh_session_token(&existing_token).await.expect(\"token refresh should succeed\");\n```\n";
+        let items = parse(source);
+        let mut fences = Fences::default();
+        fences.sync(SyntaxTheme::Auto, [&items]);
+        let settings = design::markdown_settings(&cosmic::theme::active(), design::TEXT_BODY);
+        let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+        let limits = layout::Limits::new(iced::Size::ZERO, iced::Size::new(360.0, 200.0));
+
+        for mut element in [
+            view(&items, settings, &fences),
+            view_preview(&items, settings, &fences),
+        ] {
+            let mut tree = Tree::new(element.as_widget());
+            let node = element
+                .as_widget_mut()
+                .layout(&mut tree, &renderer, &limits);
+            assert!(node.bounds().width <= 360.5, "{:?}", node.bounds());
+            assert!(node.bounds().height > 0.0, "{:?}", node.bounds());
+        }
     }
 }
