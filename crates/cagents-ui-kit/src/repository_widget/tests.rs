@@ -1371,7 +1371,8 @@ fn another_head_of_the_file_on_screen_keeps_the_line() {
         merge_base: fixture_oid(merge_base),
     };
     let new = numbered(1..=200);
-    let pushed = format!("pushed 1\npushed 2\n{new}");
+    // Lines were added above the reader, and one below them went.
+    let pushed = format!("pushed 1\npushed 2\n{}", new.replace("line 180\n", ""));
     let old = new.replace("line 90\n", "was 90\n");
     let base = old.replace("line 10\n", "was 10\n");
     // A new file, whose rows all are additions, a changed one, and ones whose

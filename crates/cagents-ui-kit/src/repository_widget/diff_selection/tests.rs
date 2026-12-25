@@ -683,3 +683,97 @@ fn the_caret_stays_where_staged_lines_were() {
     assert!(selection.is_empty());
     assert_eq!(selection.head, At { row: 4, byte: 0 });
 }
+
+/// The staged comparison of a file edited again since: five lines came above
+/// the staged change and one below it went.
+fn staged_then_edited() -> Pane {
+    let head: String = (1..=80).map(|line| format!("line {line}\n")).collect();
+    let staged = head.replace("line 40\n", "staged 40\n");
+    let buffer = format!("{}{}", "top\n".repeat(5), staged.replace("line 70\n", ""));
+    let mut pane = Pane::new(&staged, &buffer);
+    let card = pane.card;
+    let runtime = &mut pane.runtime;
+    runtime.selected.as_mut().unwrap().staged = true;
+    let FileListState::Ready(files) = &mut runtime.files else {
+        panic!("the list is ready");
+    };
+    files[0].staged = true;
+    drop(runtime.update(RepositoryAction::ApplyDiffBasis {
+        card,
+        basis: DiffBasis::HeadToIndex,
+    }));
+    runtime.set_diff_state(
+        DiffBasis::HeadToIndex,
+        DiffState::ready(super::super::tests::staged_text_diff(build_diff(
+            &head, &staged,
+        ))),
+    );
+    pane
+}
+
+fn buffer_line(runtime: &RepositoryRuntime, line: usize) -> String {
+    let DocumentState::Editable(document) = &runtime.document else {
+        panic!("a buffer is open");
+    };
+    document
+        .content
+        .text()
+        .lines()
+        .nth(line)
+        .unwrap_or_default()
+        .to_owned()
+}
+
+/// A staged line has another number in the file once that is edited again.
+#[test]
+fn open_in_editor_goes_to_the_line_where_it_is_now() {
+    let mut pane = staged_then_edited();
+    let model = pane.runtime.diff_model().unwrap();
+    let row = model
+        .inline_rows
+        .iter()
+        .position(|row| row.kind == DiffRowKind::Addition)
+        .unwrap();
+    pane.runtime
+        .select(Some(Selection::caret(UNIFIED, At { row, byte: 0 })));
+    drop(pane.runtime.update(RepositoryAction::DiffText {
+        card: pane.card,
+        command: DiffTextCommand::OpenInEditor,
+    }));
+    let DocumentState::Editable(document) = &pane.runtime.document else {
+        panic!("a buffer is open");
+    };
+    let caret = document.content.cursor().position.line;
+    assert_eq!(buffer_line(&pane.runtime, caret), "staged 40");
+}
+
+#[test]
+fn switching_between_a_staged_diff_and_the_editor_keeps_the_line() {
+    let mut pane = staged_then_edited();
+    let card = pane.card;
+    super::super::test_support::read_line(&mut pane.runtime, card, 41);
+    assert_eq!(super::super::tests::top_text(&pane.runtime), "line 41");
+    drop(
+        pane.runtime
+            .update(RepositoryAction::ApplySourceSurface { card, diff: false }),
+    );
+    let top = pane.runtime.viewports.editor.line;
+    assert_eq!(buffer_line(&pane.runtime, top), "line 41");
+
+    // The editor is moved, and what it shows is found in the comparison.
+    let DocumentState::Editable(document) = &mut pane.runtime.document else {
+        panic!("a buffer is open");
+    };
+    document
+        .content
+        .restore_scroll_position(text_editor::ScrollPosition {
+            line: top + 10,
+            vertical: 0.0,
+            horizontal: 0.0,
+        });
+    drop(
+        pane.runtime
+            .update(RepositoryAction::ApplySourceSurface { card, diff: true }),
+    );
+    assert_eq!(super::super::tests::top_text(&pane.runtime), "line 51");
+}

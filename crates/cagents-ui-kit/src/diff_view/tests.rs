@@ -2938,3 +2938,38 @@ fn benchmark_50k_line_rust_diff_timing_and_memory() {
     assert_eq!(warm.additions, 2);
     assert_eq!(warm.deletions, 2);
 }
+
+#[test]
+fn a_line_is_followed_past_edits_on_both_sides_of_it() {
+    let lines = |lines: &[&str]| {
+        lines
+            .iter()
+            .map(|line| format!("{line}\n"))
+            .collect::<String>()
+    };
+    let from = lines(&["a", "b", "c", "d", "e", "f"]);
+    let to = lines(&["new", "a", "B", "more", "c", "e", "f!"]);
+    for (line, moved) in [
+        (1, 2),
+        // Changed where it is.
+        (2, 3),
+        (3, 5),
+        // Gone: the line that is there now.
+        (4, 6),
+        (5, 6),
+        (6, 7),
+        // The empty line an editor shows after the last.
+        (7, 8),
+    ] {
+        assert_eq!(moved_line(&from, &to, line), moved, "line {line}");
+    }
+    let back = [1, 1, 2, 2, 3, 5, 6, 7];
+    for (line, moved) in (1..).zip(back) {
+        assert_eq!(moved_line(&to, &from, line), moved, "back from line {line}");
+    }
+    // Endings Git writes in another way than the index holds them.
+    let checked_out = to.replace('\n', "\r\n");
+    assert_eq!(moved_line(&from, &checked_out, 3), 5);
+    assert_eq!(moved_line(&from, &from, 3), 3);
+    assert_eq!(moved_line(&from, "", 3), 1);
+}

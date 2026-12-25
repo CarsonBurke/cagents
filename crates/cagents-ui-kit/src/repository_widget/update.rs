@@ -2404,6 +2404,7 @@ impl RepositoryRuntime {
                 self.pending_diff_source = Some(SourceLineAnchor {
                     side,
                     line,
+                    in_buffer: false,
                     fraction: 0.0,
                     horizontal: self.live_diff_horizontal(),
                 });

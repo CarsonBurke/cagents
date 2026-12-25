@@ -3094,6 +3094,9 @@ struct SourceLineAnchor {
     side: crate::github::ReviewDiffSide,
     /// One-based source line, as diff rows number it.
     line: u32,
+    /// Whether that is the buffer's line, which may have another number in
+    /// what is compared.
+    in_buffer: bool,
     /// How far into that line, in line heights.
     fraction: f64,
     horizontal: f32,
