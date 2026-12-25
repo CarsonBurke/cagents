@@ -90,7 +90,7 @@ GH = r"""#!/bin/bash
 echo "$*" >> "$FIXTURE/gh.log"
 # What GitHub answers first, a line each: "HTTP …" is a failure to answer.
 early=$FIXTURE/early-$1-$2
-if [[ -s $early && $* != *release-canary.yml* ]]; then
+if [[ -s $early && ( $2 != list || $* != *release-canary.yml* ) ]]; then
     read -r answer < "$early"
     sed -i 1d "$early"
     [[ $answer != HTTP* ]] || { echo "$answer" >&2; exit 1; }
@@ -1232,7 +1232,8 @@ exec /usr/bin/git "$@"
         self.git("push", "-q", "origin", "main")
         self.state("published")
         (self.root / "open-pr").write_text("77 chore(release): start 0.2.5 after v0.2.4\n")
-        (self.root / "land-statuses").write_text("3\n")
+        # GitHub shows the head from before the new push a moment longer.
+        (self.root / "land-statuses").write_text("3\n4\n")
         # The open pull request's branch, from before main moved on.
         self.git("push", "-q", "origin", f"{self.feature}:refs/heads/release/bump-0.2.5")
         later = self.commit("fix(deps): a change beside the version lines")
@@ -1241,7 +1242,7 @@ exec /usr/bin/git "$@"
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("conflicts with main; making the bump again", result.stdout)
         self.assertEqual([line for line in self.log("calls.log") if line.startswith("land-pr")],
-                         ["land-pr 77 -R CarsonBurke/cagents"] * 2)
+                         ["land-pr 77 -R CarsonBurke/cagents"] * 3)
         self.assertEqual(self.git("rev-parse", "release/bump-0.2.5^", cwd=self.origin), later)
         self.assertFalse(any(line.startswith("pr create") for line in self.log("gh.log")))
 
@@ -2468,7 +2469,11 @@ exec /usr/bin/git "$@"
         promoted, offered = self.publications()
         self.assertEqual(promoted, f"publish-release --version 0.2.4 --promote {digest}")
         self.assertRegex(offered, f"publish-release --version 0.2.4 --offer {digest} --canaries /.*/501-1/canaries.json")
-        self.assertIn("workflow run release-canary.yml -R CarsonBurke/cagents --ref main -f version=0.2.4", self.log("gh.log"))
+        # The canaries get their machines while GitHub signs.
+        asked = self.log("gh.log")
+        started = asked.index("workflow run release-canary.yml -R CarsonBurke/cagents --ref main -f version=0.2.4")
+        self.assertLess(started, next(idx for idx, line in enumerate(asked) if line.startswith("run list") and "--event push" in line))
+        self.assertEqual(sum(line.startswith("workflow run") for line in asked), 1)
         self.assertLess(self.log("calls.log").index(offered), self.log("calls.log").index("land-pr 77 -R CarsonBurke/cagents"))
         self.assertRegex(result.stdout, r"v0\.2\.4 is out, \d+ s after ship began\.\n$")
         # The draft was not rehearsed, and nothing asks for that.
@@ -2520,7 +2525,7 @@ exec /usr/bin/git "$@"
         self.canaries(None, 500, mac="failed", linux="failed")
         self.canaries(digest, 501, mac="failed", linux="not run")
         # A failure to fetch the result is not one to find it.
-        (self.root / "early-run-download").write_text("no artifact matches any of the names or patterns provided\nHTTP 502\n")
+        (self.root / "early-run-download").write_text("HTTP 502\n")
         result = self.release("ship", "--yes")
         self.assertEqual(result.returncode, 1)
         self.assertIn("v0.2.4 stays a prerelease that nobody is offered: a canary could not update to it "
@@ -2606,21 +2611,31 @@ exec /usr/bin/git "$@"
 
     def test_canaries_that_did_not_finish_say_nothing_about_the_release(self):
         _, digest = self.shippable()
-        # The first run left nothing, and so does the one ship starts next.
+        # One from before the tag left nothing. The one started with the tag got no
+        # Mac, and the one started after publication leaves nothing.
         (self.root / "canary-runs").write_text(json.dumps([{
             "databaseId": 500, "attempt": 1, "status": "completed", "displayTitle": "Canary 0.2.4", "url": "fixture"}]))
         self.canaries(digest, 501, mac="not run")
         refused = self.release("ship", "--yes")
         self.assertEqual(refused.returncode, 1)
         self.assertIn("the canaries of v0.2.4 did not finish, so it stays a prerelease", refused.stderr)
-        self.assertEqual(sum(line.startswith("workflow run") for line in self.log("gh.log")), 1)
+        self.assertEqual(sum(line.startswith("workflow run") for line in self.log("gh.log")), 2)
         self.assertFalse(any(line.startswith("land-pr") for line in self.log("calls.log")))
         # Another build's canaries don't count either.
-        self.canaries("0" * 64, 502)
+        self.canaries("0" * 64, 502, mac="failed")
         self.assertIn("did not finish", self.release("ship").stderr)
-        self.canaries(digest, 503)
+        self.canaries(digest, 504)
         result = self.release("ship")
         self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_canaries_that_cannot_start_with_the_tag_start_once_it_is_published(self):
+        _, digest = self.shippable()
+        self.canaries(digest, 501)
+        (self.root / "early-workflow-run").write_text("HTTP 502\n")
+        result = self.release("ship", "--yes")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("The canaries of v0.2.4 start once it is published.", result.stdout)
+        self.assertEqual(sum(line.startswith("workflow run") for line in self.log("gh.log")), 2)
 
     def test_ship_takes_canaries_run_by_hand_while_main_has_no_workflow_for_them(self):
         _, digest = self.shippable(canaries=False)

@@ -1183,6 +1183,18 @@ bump_branch() {
     repository_git -C "$worktree" push --quiet --force -u origin "$branch" || fail "cannot push $branch"
 }
 
+# Lands pull request NUMBER, of a branch only this script pushes. Status 4 of
+# land-pr then means that GitHub shows the head from before that push a while.
+land_bump() {
+    local status tries
+    for ((tries = 1; ; tries++)); do
+        status=0
+        "$ROOT_DIR/scripts/land-pr" "$1" -R "$GITHUB_REPOSITORY" || status=$?
+        ((status == 4 && tries < 4)) || return "$status"
+        sleep "$SHIP_POLL_SECONDS"
+    done
+}
+
 start_next_version() {
     local next branch worktree declared number title body standing status=0 again=${AGAIN:-scripts/release offer $VERSION}
     next=${VERSION%.*}.$((${VERSION##*.} + 1))
@@ -1230,13 +1242,13 @@ start_next_version() {
             printf 'Opened #%s to start %s; landing it.\n' "$number" "$next"
         fi
     fi
-    "$ROOT_DIR/scripts/land-pr" "$number" -R "$GITHUB_REPOSITORY" || status=$?
+    land_bump "$number" || status=$?
     if ((status == 3)); then
         # land-pr's status for a conflict with main.
         printf '#%s conflicts with main; making the bump again on main.\n' "$number"
         bump_branch "$next" "$branch" "$worktree"
         status=0
-        "$ROOT_DIR/scripts/land-pr" "$number" -R "$GITHUB_REPOSITORY" || status=$?
+        land_bump "$number" || status=$?
     fi
     ((status == 0)) \
         || fail "#$number, which starts $next, did not land; run $again again once it can"
