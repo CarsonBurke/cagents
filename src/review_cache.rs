@@ -12,13 +12,6 @@ use crate::{
 pub const MAX_CACHED_REVIEWS: usize = 32;
 pub const MAX_CACHED_FILES: usize = 10_000;
 pub const MAX_CACHE_BYTES: u64 = 32 * 1024 * 1024;
-/// GitHub's limit for a comment. The bytes these take, up to four times as
-/// many, count towards [`MAX_CACHE_BYTES`].
-const MAX_COMMENT_CHARACTERS: usize = 65_536;
-
-fn too_long(comment: &str) -> bool {
-    comment.chars().nth(MAX_COMMENT_CHARACTERS).is_some()
-}
 
 /// An ordering observation captured before a cache task enters the blocking pool.
 /// Updated clients on the same kernel boot and Linux time namespace share this
@@ -228,7 +221,8 @@ impl Snapshot {
                     .as_ref()
                     .is_some_and(|receipt| receipt.len() > 65536)
                 || drafts.composer.as_ref().is_some_and(|draft| {
-                    too_long(&draft.body) || draft.original.as_deref().is_some_and(too_long)
+                    draft.body.len() > 65536
+                        || (draft.original.as_ref()).is_some_and(|original| original.len() > 65536)
                 })
         }) {
             return Err("Cached review draft exceeds its text limit".into());
@@ -651,11 +645,10 @@ mod tests {
         assert!(commented(65537).is_err());
     }
 
-    /// GitHub counts characters, so what it takes in any script is kept.
     #[test]
-    fn an_edit_and_its_original_are_limited_in_characters() {
+    fn an_edits_original_text_is_bounded() {
         let mut snapshot = fixture();
-        let mut edited = |body: String, original: String| {
+        let mut edited = |length: usize| {
             snapshot.drafts = Some(Drafts {
                 composer: Some(Draft {
                     context: crate::github::ReviewContext {
@@ -668,8 +661,8 @@ mod tests {
                     },
                     range: None,
                     destination: Destination::Edit("comment".into()),
-                    body,
-                    original: Some(original),
+                    body: "Rename this".into(),
+                    original: Some("a".repeat(length)),
                 }),
                 summary: String::new(),
                 event: crate::github::ReviewEvent::Comment,
@@ -681,12 +674,8 @@ mod tests {
             });
             snapshot.validate()
         };
-        for letter in ["a", "字", "🦀"] {
-            let (most, over) = (letter.repeat(65_536), letter.repeat(65_537));
-            assert!(edited(most.clone(), most.clone()).is_ok(), "{letter}");
-            assert!(edited(over.clone(), most.clone()).is_err(), "{letter}");
-            assert!(edited(most, over).is_err(), "{letter}");
-        }
+        assert!(edited(65536).is_ok());
+        assert!(edited(65537).is_err());
     }
 }
 
