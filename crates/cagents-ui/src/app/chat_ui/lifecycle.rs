@@ -2878,7 +2878,7 @@ impl Cagents {
         self.open_agent(card, source).is_some()
     }
 
-    pub(super) fn open_agent(
+    pub(in crate::app) fn open_agent(
         &self,
         card: CardId,
         source: &chat::Session,
