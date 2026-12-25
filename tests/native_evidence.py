@@ -2774,6 +2774,27 @@ class Evidence(EvidenceFixture):
         self.assertTrue((fixture / "home" / "seeded").exists())
         self.assertFalse((fixture / "home" / "changed-during-after").exists())
 
+    def test_a_seed_that_cannot_be_copied_leaves_the_last_one(self) -> None:
+        self.built("before")
+        self.run_tool("start", "before")
+        (self.task / "fixture" / "home" / "seeded").write_text("data")
+        self.run_tool("stop")
+        self.run_tool("save-seed")
+        # A disk that fills up partway.
+        write_executable(self.bin / "cp", """
+            #!/bin/sh
+            for destination; do :; done
+            mkdir -p "$destination"
+            echo "cp: No space left on device" >&2
+            exit 1
+        """, self.logs)
+        failed = self.run_tool("save-seed", check=False)
+        self.assertEqual(failed.returncode, 1, failed.stderr)
+        self.assertIn("any seed saved before is still there", failed.stderr)
+        self.assertEqual((self.task / "fixture-seed" / "home" / "seeded").read_text(), "data")
+        self.assertTrue((self.task / "fixture-seed.home").read_text().strip())
+        self.assertFalse((self.task / "fixture-seed.new").exists())
+
     def test_seed_device_gives_one_device_a_workspace_and_keeps_the_rest(self) -> None:
         checkout = self.checkout("after")
         # The generator's arguments, and a history where the device's home is.
