@@ -1,7 +1,7 @@
 //! A conversation that moves to another account, and what everyone else meets
 //! while it does.
 use super::{
-    account_recovery::{REACHED, Reached},
+    account_recovery::{GIVEN, REACHED, Reached},
     lost_agent_close_tests::{agent_open, close_agent, lost_agent},
     *,
 };
@@ -10,7 +10,10 @@ use crate::{
         Command, Event,
         protocol::{Adapter, ProcessSpec, Step},
     },
-    host::client::{control_gate, process_request},
+    host::{
+        agent_execution::continuation::choosing_mode,
+        client::{control_gate, process_request},
+    },
     model::LaunchRecipe,
 };
 use serde_json::{Value, json};
@@ -53,7 +56,12 @@ struct Idle {
     /// Ends by writing to the history, and to the other account's copy as
     /// another process would, when it is given both.
     ending: Option<(PathBuf, PathBuf)>,
+    /// Holds back the mode chosen last, as background work holds one that
+    /// needs a new process.
+    waits: bool,
 }
+
+const WAIT: &str = "Claude waits for its background work. Choose another mode";
 
 impl Drop for Idle {
     fn drop(&mut self) {
@@ -79,6 +87,13 @@ impl Adapter for Idle {
     fn command(&mut self, command: Command) -> Result<Step, String> {
         match command {
             Command::SetModel { .. } => {}
+            Command::SetPermissionMode { mode } => {
+                self.waits = mode == "bypassPermissions";
+                return Ok(Step {
+                    events: vec![Event::PermissionMode(Some(mode))],
+                    ..Step::default()
+                });
+            }
             // The turn stays open.
             Command::Prompt { .. } => {
                 return Ok(Step {
@@ -111,6 +126,12 @@ impl Adapter for Idle {
             }],
             ..Step::default()
         })
+    }
+    fn mode_pending(&self) -> bool {
+        self.waits
+    }
+    fn mode_wait(&self) -> Option<String> {
+        self.waits.then(|| WAIT.to_owned())
     }
     fn receive(&mut self, _: Value) -> Result<Step, String> {
         Ok(Step {
@@ -149,6 +170,7 @@ fn open(host: &SharedHost, session: &Session, ending: Option<(PathBuf, PathBuf)>
         Box::new(Idle {
             conversation,
             ending,
+            waits: false,
         }),
         initial,
         store,
@@ -209,6 +231,13 @@ while IFS= read -r frame; do
     case "$frame" in *'"type":"user"'*) printf '%s\n' "$frame" >> "$CLAUDE_CONFIG_DIR/messages" ;; esac
     request=$(printf '%s' "$frame" | sed -n 's/.*"request_id":"\([^"]*\)".*/\1/p')
     case "$frame" in *'"subtype":"interrupt"'*) printf '%s\n' '{{"type":"result","uuid":"interrupted","subtype":"success","is_error":false,"terminal_reason":"aborted_streaming","session_id":"{CONVERSATION}"}}' ;; esac
+    case "$frame" in *'"subtype":"set_permission_mode"'*)
+        printf '%s\n' "$frame" >> "$CLAUDE_CONFIG_DIR/modes"
+        if [ -e "$CLAUDE_CONFIG_DIR/refuses-modes" ]; then
+            printf '{{"type":"control_response","response":{{"subtype":"error","request_id":"%s","error":"not now"}}}}\n' "$request"
+            continue
+        fi ;;
+    esac
     if [ -n "$request" ]; then
         printf '{{"type":"control_response","response":{{"subtype":"success","request_id":"%s","response":{{"commands":[],"models":[]}}}}}}\n' "$request"
     fi
@@ -295,6 +324,52 @@ done
             _kept: (CloseOnDrop(handle.clone()), directory),
             handle,
         }
+    }
+
+    /// The same for a Codex conversation, whose rollout starts with `meta`
+    /// besides naming the thread.
+    fn of_codex(meta: Value) -> Self {
+        let mut chat = Self::new(false);
+        for (session, home) in [
+            (&mut chat.source, &chat.original_home),
+            (&mut chat.replacement, &chat.alternate_home),
+        ] {
+            session.id = TerminalId::new();
+            session.launch.provider = Provider::Codex;
+            let environment = &mut session.launch.recipe.environment;
+            environment.remove("CLAUDE_CONFIG_DIR");
+            environment.insert("CODEX_HOME".into(), home.to_str().unwrap().into());
+        }
+        let history = PathBuf::from("sessions/2026/12/20")
+            .join(format!("rollout-2026-12-20T10-00-00-{CONVERSATION}.jsonl"));
+        chat.transcript = chat.original_home.join(&history);
+        chat.moved = chat.alternate_home.join(&history);
+        let mut payload = json!({"id": CONVERSATION, "history_mode": "paginated"});
+        payload
+            .as_object_mut()
+            .unwrap()
+            .extend(meta.as_object().unwrap().clone());
+        std::fs::create_dir_all(chat.transcript.parent().unwrap()).unwrap();
+        std::fs::write(
+            &chat.transcript,
+            format!("{}\n", json!({"type": "session_meta", "payload": payload})),
+        )
+        .unwrap();
+        chat.handle = open(&chat.host, &chat.source, None);
+        chat._kept.0 = CloseOnDrop(chat.handle.clone());
+        chat.generation = chat.handle.snapshot(None).unwrap().generation;
+        chat
+    }
+
+    /// The person picks `mode` in the original, then sends from what it shows.
+    fn choose_mode(&mut self, mode: &str) {
+        self.handle
+            .command(Command::SetPermissionMode { mode: mode.into() })
+            .unwrap();
+        crate::test_timing::eventually("the chosen mode", || {
+            self.handle.permission_mode().as_deref() == Some(mode)
+        });
+        self.generation = self.handle.snapshot(None).unwrap().generation;
     }
 
     fn request(&self) -> ClientRequest {
@@ -402,6 +477,23 @@ fn the_slow_parts_of_a_move_hold_nobody_up() {
     chat.assert_moved(response);
 }
 
+/// Its client has already waited for the original, so the new process gets the
+/// rest of that time, and any other conversation all of it.
+#[test]
+fn a_moved_conversation_opens_within_what_its_client_has_left() {
+    let chat = AccountMove::new(false);
+    let host = Arc::clone(&chat.host);
+    let (original, successor) = (chat.source.id, chat.replacement.id);
+    let (response, steps) = chat.run(move |step| {
+        if step == Reached::Confirming {
+            assert_eq!(opening_patience(&host, successor), OPENING_MOVED);
+            assert_eq!(opening_patience(&host, original), OPENING_SAVED);
+        }
+    });
+    assert_eq!(steps, STEPS);
+    chat.assert_moved(response);
+}
+
 /// Only the conversation that moves waits, also between its two processes.
 #[test]
 fn other_panes_take_input_at_every_step_of_a_move() {
@@ -496,6 +588,7 @@ fn a_switch_taken_back_before_it_starts_reserves_nothing() {
             until: Instant::now() + Duration::from_secs(5),
             withdrawn: &|| true,
             chosen: false,
+            keeps_settings: true,
         }),
         Default::default(),
     )
@@ -653,6 +746,209 @@ fn a_message_sent_after_a_move_reaches_the_new_accounts_provider_once() {
     assert!(chat.handle.is_completed());
 }
 
+fn send(host: &SharedHost, chat_id: TerminalId) -> Result<ServerResponse, ProtocolError> {
+    let command = Command::Prompt {
+        text: "One more thing".into(),
+        attachments: Vec::new(),
+        mode: chat::PromptMode::Send,
+    };
+    process_request(host, 1, ClientRequest::ChatCommand { chat_id, command })
+        .map(|(response, _, _)| response)
+}
+
+/// The process on the other account starts with what the conversation was
+/// launched with, which can allow more than the person has let it since.
+#[test]
+fn a_move_keeps_the_permission_mode_chosen_since_the_launch() {
+    let mut chat = AccountMove::new(false);
+    chat.choose_mode("plan");
+    let (response, steps) = chat.run(|_| {});
+    assert_eq!(steps, STEPS);
+    let ServerResponse::ChatAttached { session, snapshot } = response.unwrap() else {
+        panic!("the conversation was not opened on the other account")
+    };
+    // The window sends what the person typed only once it sees this.
+    assert_eq!(snapshot.permission_mode.as_deref(), Some("plan"));
+    send(&chat.host, session.id).unwrap();
+    crate::test_timing::eventually("the message arriving", || {
+        chat.alternate_home.join("messages").exists()
+    });
+    let successor = chat.host.lock().unwrap().chats[&session.id].handle();
+    successor.close().unwrap();
+}
+
+/// The original never took the mode, but the person chose it.
+#[test]
+fn a_move_gives_a_narrower_mode_the_original_never_took() {
+    let chat = AccountMove::new(false);
+    drop(choosing_mode(&chat.host, chat.source.id, "plan").unwrap());
+    assert_ne!(chat.handle.permission_mode().as_deref(), Some("plan"));
+    let (response, _) = chat.run(|_| {});
+    let ServerResponse::ChatAttached { session, snapshot } = response.unwrap() else {
+        panic!("the conversation was not opened on the other account")
+    };
+    assert_eq!(snapshot.permission_mode.as_deref(), Some("plan"));
+    let successor = chat.host.lock().unwrap().chats[&session.id].handle();
+    successor.close().unwrap();
+}
+
+/// An agent that plans in the first turn on the other account goes on planning:
+/// the mode the conversation brought is older than that.
+#[test]
+fn a_mode_the_agent_enters_after_a_move_is_not_set_back() {
+    let mut chat = AccountMove::new(false);
+    chat.choose_mode("acceptEdits");
+    let host = Arc::clone(&chat.host);
+    let id = chat.replacement.id;
+    // The mode is still held here, which is as early as a turn can begin.
+    GIVEN.set(Some(Box::new(move || {
+        let successor = host.lock().unwrap().chats[&id].handle();
+        assert_eq!(successor.permission_mode().as_deref(), Some("acceptEdits"));
+        // As the agent does it, which nobody chose.
+        let plan = Command::SetPermissionMode {
+            mode: "plan".into(),
+        };
+        successor.command(plan).unwrap();
+        crate::test_timing::eventually("the agent planning", || {
+            successor.permission_mode().as_deref() == Some("plan")
+        });
+        send(&host, id).unwrap();
+    })));
+    let (response, _) = chat.run(|_| {});
+    assert!(GIVEN.take().is_none(), "nothing was given");
+    let ServerResponse::ChatAttached { session, snapshot } = response.unwrap() else {
+        panic!("the conversation was not opened on the other account")
+    };
+    assert_eq!(snapshot.permission_mode.as_deref(), Some("plan"));
+    crate::test_timing::eventually("the message arriving", || {
+        chat.alternate_home.join("messages").exists()
+    });
+    let successor = chat.host.lock().unwrap().chats[&session.id].handle();
+    assert_eq!(successor.permission_mode().as_deref(), Some("plan"));
+    // Whatever was written to the provider is read before it ends.
+    successor.close().unwrap();
+    let modes = std::fs::read_to_string(chat.alternate_home.join("modes")).unwrap();
+    let modes: Vec<_> = modes.lines().collect();
+    assert_eq!(modes.len(), 2, "the older mode was set again: {modes:?}");
+    assert!(modes[0].contains("acceptEdits"), "{modes:?}");
+    assert!(modes[1].contains("plan"), "{modes:?}");
+}
+
+/// A process from an earlier version can show a mode only after the person went
+/// back to the one before.
+#[test]
+fn a_move_keeps_the_last_choice_while_an_earlier_one_shows() {
+    let mut chat = AccountMove::new(false);
+    chat.choose_mode("manual");
+    for mode in ["acceptEdits", "manual"] {
+        drop(choosing_mode(&chat.host, chat.source.id, mode).unwrap());
+    }
+    // The provider gets to the first of the two.
+    chat.choose_mode("acceptEdits");
+    let (response, _) = chat.run(|_| {});
+    let ServerResponse::ChatAttached { session, snapshot } = response.unwrap() else {
+        panic!("the conversation was not opened on the other account")
+    };
+    assert_eq!(snapshot.permission_mode.as_deref(), Some("manual"));
+    let successor = chat.host.lock().unwrap().chats[&session.id].handle();
+    successor.close().unwrap();
+}
+
+/// The person can do nothing about the mode there yet, but wait.
+#[test]
+fn a_message_sent_before_the_settings_arrive_is_told_of_the_move() {
+    let mut chat = AccountMove::new(false);
+    chat.choose_mode("manual");
+    let host = Arc::clone(&chat.host);
+    let id = chat.replacement.id;
+    let (response, steps) = chat.run(move |step| {
+        if step == Reached::Confirming {
+            let successor = host.lock().unwrap().chats[&id].handle();
+            crate::test_timing::eventually("the new provider becoming ready", || {
+                successor.is_ready()
+            });
+            let refused = send(&host, id).unwrap_err();
+            assert!(
+                refused.message.contains("is changing accounts"),
+                "{refused:?}"
+            );
+        }
+    });
+    assert_eq!(steps, STEPS);
+    chat.assert_moved(response);
+}
+
+/// Where the new process doesn't take the mode, nothing the person sends runs
+/// in the one it was launched with.
+#[test]
+fn a_message_waits_while_the_chosen_permission_mode_is_missing_after_a_move() {
+    let mut chat = AccountMove::new(false);
+    chat.choose_mode("plan");
+    let refuses = chat.alternate_home.join("refuses-modes");
+    std::fs::write(&refuses, "").unwrap();
+    let (response, _) = chat.run(|_| {});
+    let ServerResponse::ChatAttached { session, snapshot } = response.unwrap() else {
+        panic!("the conversation was not opened on the other account")
+    };
+    assert_ne!(snapshot.permission_mode.as_deref(), Some("plan"));
+    let refused = send(&chat.host, session.id).unwrap_err();
+    assert!(
+        refused.message.contains("Choose a permission mode"),
+        "{refused:?}"
+    );
+    let messages = chat.alternate_home.join("messages");
+    assert!(!messages.exists(), "the message ran in another mode");
+
+    std::fs::remove_file(refuses).unwrap();
+    send(&chat.host, session.id).unwrap();
+    crate::test_timing::eventually("the message arriving", || messages.exists());
+    let successor = chat.host.lock().unwrap().chats[&session.id].handle();
+    assert_eq!(successor.permission_mode().as_deref(), Some("plan"));
+    successor.close().unwrap();
+}
+
+/// An original that isn't left is owed nothing: the person can choose another
+/// mode there, or approve a plan that does.
+#[test]
+fn a_move_that_is_refused_leaves_the_permission_mode_to_the_original() {
+    let mut chat = AccountMove::new(false);
+    chat.choose_mode("plan");
+    let handle = chat.handle.clone();
+    let (response, steps) = chat.run(move |step| {
+        if step == Reached::Closing {
+            let another = Command::SetModel {
+                model: "another".into(),
+                reasoning: None,
+            };
+            handle.command(another).unwrap();
+        }
+    });
+    assert_eq!(steps, STEPS[..2]);
+    assert_eq!(response.unwrap_err().code, ProtocolErrorCode::NotAdmitted);
+    chat.choose_mode("manual");
+    send(&chat.host, chat.source.id).unwrap();
+    assert_eq!(chat.handle.permission_mode().as_deref(), Some("manual"));
+}
+
+/// A mode that waits for background work can wait long, so the refusal names
+/// what it waits for and what lets the move go through.
+#[test]
+fn a_move_refused_for_a_mode_that_waits_says_what_it_waits_for() {
+    let mut chat = AccountMove::new(false);
+    chat.choose_mode("bypassPermissions");
+    let (response, steps) = chat.run(|_| {});
+    assert_eq!(steps, STEPS[..2]);
+    let refusal = response.unwrap_err();
+    assert_eq!(refusal.code, ProtocolErrorCode::NotAdmitted);
+    assert!(refusal.message.contains(WAIT), "{refusal:?}");
+    chat.assert_untouched();
+
+    chat.choose_mode("manual");
+    let (response, steps) = chat.run(|_| {});
+    assert_eq!(steps, STEPS);
+    chat.assert_moved(response);
+}
+
 /// Starts a turn that stays open.
 fn work(handle: &Handle) {
     handle
@@ -795,6 +1091,32 @@ fn a_change_just_before_the_close_leaves_the_original_to_be_asked_again() {
     chat.assert_moved(response);
 }
 
+/// Codex would go on without what another file holds and say nothing, so the
+/// move is refused while the original still runs.
+#[test]
+fn a_move_leaves_a_codex_conversation_whose_history_is_not_all_in_one_file() {
+    let whole = AccountMove::of_codex(json!({}));
+    let revision = whole.transcript.with_file_name(format!(
+        "rollout-2026-12-20T11-00-00-{CONVERSATION}_{}.jsonl",
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::copy(&whole.transcript, revision).unwrap();
+    let branch = AccountMove::of_codex(json!({"history_base": {
+        "thread_id": uuid::Uuid::new_v4(), "end_ordinal_exclusive": 2, "end_byte_offset": 100
+    }}));
+    for chat in [whole, branch] {
+        let (response, steps) = chat.run(|_| {});
+        assert_eq!(steps, [Reached::Staging]);
+        let refused = response.unwrap_err();
+        assert_eq!(refused.code, ProtocolErrorCode::NotAdmitted, "{refused:?}");
+        assert!(
+            refused.message.contains("stays on its original account"),
+            "{refused:?}"
+        );
+        chat.assert_untouched();
+    }
+}
+
 /// Two windows can ask for the same move.
 #[test]
 fn a_conversation_changes_accounts_once_at_a_time() {
@@ -888,6 +1210,7 @@ fn a_move_withdrawn_before_the_close_changes_nothing() {
             until: Instant::now() + Duration::from_secs(30),
             withdrawn: &|| withdrawn.get(),
             chosen: false,
+            keeps_settings: true,
         }),
         Default::default(),
     )

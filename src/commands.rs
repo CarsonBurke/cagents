@@ -33,6 +33,10 @@ pub const MAX_CAUSE_CHAIN: usize = 16;
 /// Run history carries decisions inline, so bound each refusal trace.
 pub const MAX_REFUSED_CANDIDATES: usize = 128;
 
+/// Why a session can't run a command on an agent another computer already
+/// runs: the command's prompt doesn't say who sent it.
+pub const NOT_ON_A_DEVICES_AGENT: &str = "A session can't run a saved command on an existing agent of another computer, which would show it as the person's own words. Send the agent a prompt with `cagents agent send`, or run the command without `--agent`";
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Request {
     List {
@@ -91,6 +95,23 @@ pub enum Request {
         after: Option<RunId>,
         limit: u32,
     },
+}
+
+impl Request {
+    /// Whether asking twice does no more than asking once.
+    pub fn only_reads(&self) -> bool {
+        matches!(
+            self,
+            Self::List { .. }
+                | Self::Show { .. }
+                | Self::History { .. }
+                | Self::Proposals { .. }
+                | Self::Proposal { .. }
+                | Self::ShowRun { .. }
+                | Self::Find { .. }
+                | Self::PendingRunConfirmations { .. }
+        )
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -299,6 +320,43 @@ pub struct UnsentRun {
     /// taken: sent again unchanged, it runs at most once.
     #[serde(default)]
     pub unconfirmed: Option<RunRequest>,
+}
+
+/// What a person wrote in the form of a saved command and has not saved, as
+/// their window saves it. The daemon never sees it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnsentCommand {
+    /// The command it changes and the revision that was read; none for a new
+    /// one.
+    pub base: Option<(Uuid, u64)>,
+    pub name: String,
+    pub description: String,
+    pub accepts: Accepts,
+    /// Whether it asks for input, and what the input is called.
+    pub asks: bool,
+    pub input_label: String,
+    pub prompt: String,
+    pub agents: Vec<UnsentAgent>,
+    /// Whether each run finds its account itself, rather than among `pinned`.
+    pub automatic: bool,
+    pub pinned: Vec<AccountId>,
+    pub background: bool,
+    /// The request that sends `attempted`, whose reply may have been lost:
+    /// sent again unchanged, it is saved once.
+    pub request: Uuid,
+    #[serde(default)]
+    pub attempted: Option<Definition>,
+}
+
+/// An agent chosen in a form, whether or not it could be started.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnsentAgent {
+    pub provider: Provider,
+    pub model: String,
+    /// Whether the model is typed rather than chosen.
+    pub custom_model: bool,
+    pub effort: Option<String>,
+    pub permission: String,
 }
 
 mod versioned {
@@ -688,7 +746,7 @@ impl RoutingReason {
                 let percent = |basis_points: &u16| (basis_points + 50) / 100;
                 let mut reason = if *safe {
                     format!(
-                        "most allowance likely to go unused: {}% left",
+                        "most of its usage limit likely to go unused: {}% left",
                         percent(remaining_basis_points)
                     )
                 } else {

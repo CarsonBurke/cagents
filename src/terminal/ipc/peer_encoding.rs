@@ -160,6 +160,27 @@ pub fn before_background_work<T>(_: &T) -> bool {
     encoding_before(BACKGROUND_WORK)
 }
 
+/// The first protocol whose snapshots say what of a draft on offer the person
+/// wrote (`Snapshot::returned_draft`). A client before it takes the draft for
+/// one the provider suggests.
+pub const RETURNED_DRAFTS: u16 = 331;
+
+pub fn before_returned_drafts<T>(_: &T) -> bool {
+    encoding_before(RETURNED_DRAFTS)
+}
+
+/// The first protocol whose snapshots say which permission mode follows the
+/// one in force (`Snapshot::next_permission_mode`), which one the provider
+/// refused (`Snapshot::refused_permission_mode`), what the next process has to
+/// finish of a change (`Snapshot::left_to_do`), and what a new fork lacks
+/// (`Snapshot::fork_made`). A client before it shows the one in force until
+/// another is.
+pub const NEXT_PERMISSION_MODE: u16 = 332;
+
+pub fn before_next_permission_mode<T>(_: &T) -> bool {
+    encoding_before(NEXT_PERMISSION_MODE)
+}
+
 /// The first protocol whose snapshots distinguish an unreported ACP model's
 /// levels from a confirmed empty list.
 pub const ACP_REASONING_OBSERVATIONS: u16 = 220;
@@ -692,6 +713,7 @@ mod tests {
                 unused_limit_hold: None,
                 restriction: None,
                 claude_usage: None,
+                read_at: None,
             }],
             windows: Vec::new(),
             credits: None,
@@ -757,6 +779,16 @@ mod tests {
             unknown_turn_stopped_by_reader: true,
             compacting: true,
             plan_turn: Some(4),
+            returned_draft: Some("Then the tests".into()),
+            next_permission_mode: Some("readOnly".into()),
+            refused_permission_mode: Some("plan".into()),
+            left_to_do: Some("{}".into()),
+            fork_made: Some(crate::chat::ForkMade {
+                id: "fork".into(),
+                permission_mode: Some("readOnly".into()),
+                confirmed: true,
+                left_to_do: String::new(),
+            }),
             send_now: Some(SendNow::Requested),
             reasoning_observed_at: Some(std::sync::Arc::new(
                 [("model".into(), 5)].into_iter().collect(),
@@ -803,6 +835,10 @@ mod tests {
             KEPT_SCHEDULES,
             PLAN_TURN - 1,
             PLAN_TURN,
+            RETURNED_DRAFTS - 1,
+            RETURNED_DRAFTS,
+            NEXT_PERMISSION_MODE - 1,
+            NEXT_PERMISSION_MODE,
         ] {
             let bytes = encoding_for(protocol, || {
                 postcard::to_stdvec(&(&snapshot, 42_u8)).unwrap()
@@ -831,6 +867,15 @@ mod tests {
             }
             if protocol < PLAN_TURN {
                 expected.plan_turn = None;
+            }
+            if protocol < RETURNED_DRAFTS {
+                expected.returned_draft = None;
+            }
+            if protocol < NEXT_PERMISSION_MODE {
+                expected.next_permission_mode = None;
+                expected.refused_permission_mode = None;
+                expected.left_to_do = None;
+                expected.fork_made = None;
             }
             // An older peer keeps offering images; the adapter refuses them
             // at Send as it did before.
@@ -861,9 +906,21 @@ mod tests {
         );
         json.as_object_mut().unwrap().remove("history");
         json.as_object_mut().unwrap().remove("plan_turn");
+        json.as_object_mut().unwrap().remove("returned_draft");
+        json.as_object_mut().unwrap().remove("next_permission_mode");
+        json.as_object_mut()
+            .unwrap()
+            .remove("refused_permission_mode");
+        json.as_object_mut().unwrap().remove("left_to_do");
+        json.as_object_mut().unwrap().remove("fork_made");
         let legacy: Snapshot = serde_json::from_value(json).unwrap();
         assert_eq!(legacy.history, HistoryExtent::default());
         assert_eq!(legacy.plan_turn, None);
+        assert_eq!(legacy.returned_draft, None);
+        assert_eq!(legacy.next_permission_mode, None);
+        assert_eq!(legacy.refused_permission_mode, None);
+        assert_eq!(legacy.left_to_do, None);
+        assert_eq!(legacy.fork_made, None);
     }
 
     /// A message already with the agent reaches a client that knows the

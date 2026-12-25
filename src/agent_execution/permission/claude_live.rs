@@ -294,7 +294,6 @@ pub(super) fn transcript_dir_safe_to_loosen(
     let Some(options) = claude_all_option_values(arguments) else {
         return false;
     };
-    let mut bare = false;
     let mut add_dirs = Vec::new();
     for (flag, values) in &options {
         match *flag {
@@ -311,7 +310,6 @@ pub(super) fn transcript_dir_safe_to_loosen(
             | "--agent" => {
                 return false;
             }
-            "--bare" => bare = true,
             "--add-dir" => add_dirs.extend(values.iter().copied()),
             _ => {}
         }
@@ -369,11 +367,10 @@ pub(super) fn transcript_dir_safe_to_loosen(
     }
 
     // Inspect every Claude settings layer (user, project, local, primary
-    // worktree checkout, and managed policy including `managed-settings.d`,
-    // which still applies under `--bare`) for non-read-only allow rules or
+    // worktree checkout, and managed policy including `managed-settings.d`),
+    // all of which apply under `--bare` too, for non-read-only allow rules or
     // `permissions.additionalDirectories`.
-    let Ok(settings_files) =
-        crate::chat::claude_permission_settings_files(recipe, session_root, bare)
+    let Ok(settings_files) = crate::chat::claude_permission_settings_files(recipe, session_root)
     else {
         return false;
     };
@@ -793,6 +790,33 @@ fn inspect_line(
         }
     }
     None
+}
+
+/// What a line of a Claude transcript is to one conversation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClaudeLine {
+    /// A message of the conversation itself. What the person, or whoever
+    /// writes in their place, sent names the permission mode it had then.
+    Message { mode: Option<String> },
+    /// Anything else, as a subagent's message or another conversation's.
+    Other,
+    /// It names a permission mode and can't be read.
+    Unreadable,
+}
+
+/// Reads a line of a Claude transcript for the conversation `session_id`.
+pub fn read_claude_line(line: &[u8], session_id: &str) -> ClaudeLine {
+    let mut written = None;
+    let mode = match inspect_line(line, session_id, jiff::Timestamp::MIN, &mut written) {
+        Some(LiveModeOutcome::UnreadableNewer) => return ClaudeLine::Unreadable,
+        Some(LiveModeOutcome::Mode(mode)) => Some(mode),
+        Some(LiveModeOutcome::NoFreshMode) | None => None,
+    };
+    // Only a message of this conversation has its time noted.
+    match written {
+        Some(_) => ClaudeLine::Message { mode },
+        None => ClaudeLine::Other,
+    }
 }
 
 #[cfg(unix)]
@@ -1250,6 +1274,38 @@ mod tests {
             None,
         ));
         fs::remove_file(session_root.join("settings.json")).unwrap();
+
+        // `--bare` still reads the project's settings files.
+        let bare_recipe = claude_recipe(
+            &project,
+            &session_root,
+            &["--permission-mode", "default", "--bare"],
+        );
+        let bare_is_safe = || {
+            transcript_dir_safe_to_loosen(
+                &bare_recipe,
+                &bare_recipe.arguments,
+                &session_root,
+                &path,
+                None,
+            )
+        };
+        assert!(bare_is_safe());
+        fs::create_dir_all(project.join(".claude")).unwrap();
+        for name in ["settings.json", "settings.local.json"] {
+            let file = project.join(".claude").join(name);
+            for settings in [
+                serde_json::json!({"permissions": {"allow": ["Bash(sed -i *)"]}}),
+                serde_json::json!({
+                    "permissions": {"additionalDirectories": [home.to_string_lossy()]}
+                }),
+            ] {
+                fs::write(&file, settings.to_string()).unwrap();
+                assert!(!bare_is_safe(), "{name}: {settings}");
+            }
+            fs::remove_file(&file).unwrap();
+        }
+        assert!(bare_is_safe());
 
         // 5. Symlink at session_root blocks loosening.
         #[cfg(unix)]

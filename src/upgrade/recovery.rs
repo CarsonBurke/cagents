@@ -888,11 +888,19 @@ impl PendingRecovery {
                 .census
                 .terminals
                 .iter()
-                .any(|item| item.continuity.live_proof().as_ref() != Some(&self.source))
+                // A terminal that had already finished has no owner to prove.
+                .any(|item| {
+                    item.continuity
+                        .live_proof()
+                        .is_some_and(|proof| proof != self.source)
+                })
             || self.census.chats.iter().any(|item| {
                 item.proof.as_ref() != Some(&self.source)
                     || item.terminal.as_ref().is_some_and(|paired| {
-                        paired.continuity.live_proof().as_ref() != Some(&self.source)
+                        paired
+                            .continuity
+                            .live_proof()
+                            .is_some_and(|proof| proof != self.source)
                             || self
                                 .census
                                 .terminals
@@ -2348,7 +2356,6 @@ fn verified_console_terminal(
 ) -> bool {
     let paired = census.chats.iter().any(|chat| {
         chat.id == known.id
-            && chat.launch.provider == crate::agent::Provider::Claude
             && chat.native_continuity.is_supported_retained_actor()
             && chat
                 .terminal
@@ -2694,6 +2701,10 @@ fn unfinished_checkpoint_claim(custody: &Path) -> String {
     )
 }
 
+/// The largest daemon that is read to prove which one it is. A development
+/// build with its symbols takes more than half of it; a release, a small part.
+const EXECUTABLE_LIMIT: u64 = 1024 * 1024 * 1024;
+
 fn executable_hash(path: &Path) -> Result<String, String> {
     hash_open_executable(&open_recovery_executable(path)?)
 }
@@ -2703,7 +2714,7 @@ fn open_recovery_executable(path: &Path) -> Result<File, String> {
     let metadata = file.metadata().map_err(|e| e.to_string())?;
     if !metadata.is_file()
         || !crate::install_guard::trusted_executable_owner(metadata.uid())
-        || metadata.len() > 512 * 1024 * 1024
+        || metadata.len() > EXECUTABLE_LIMIT
     {
         return Err("The recovery background service executable is not trusted".into());
     }
@@ -2712,7 +2723,7 @@ fn open_recovery_executable(path: &Path) -> Result<File, String> {
 
 fn hash_open_executable(file: &File) -> Result<String, String> {
     let mut hash = DigestWriter(Sha256::new());
-    io::copy(&mut file.take(512 * 1024 * 1024 + 1), &mut hash).map_err(|e| e.to_string())?;
+    io::copy(&mut file.take(EXECUTABLE_LIMIT + 1), &mut hash).map_err(|e| e.to_string())?;
     Ok(hex(&hash.0.finalize()))
 }
 

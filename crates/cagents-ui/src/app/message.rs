@@ -5,6 +5,8 @@ use super::*;
 #[derive(Debug, Clone)]
 pub enum Message {
     MarkdownFencesReady,
+    /// Of this window and the programs before and after this one.
+    Succession(succession::Event),
     Device(device_ui::Action),
     DeviceUpdate(device_update_ui::Action),
     Phone(phone_ui::Action),
@@ -333,6 +335,8 @@ pub enum Message {
     },
     TerminationRequested,
     CancelTransientWorkClose,
+    /// Closes the window whose panes and drafts couldn't be saved.
+    CloseWithoutSaving,
     ReturnToDeviceBeforeClose,
     ReturnToAutomationBeforeClose,
     DiscardAutomationAndClose(u64),
@@ -340,13 +344,9 @@ pub enum Message {
     DiscardCommandAndClose(u64),
     ReturnToFeedbackBeforeClose,
     DiscardFeedbackAndClose(u64),
+    DiscardUnsentChangesAndClose(u64),
     /// iced has removed a window, and winit has queued its destruction.
     WindowClosed(window::Id),
-    NewWindow,
-    NewWindowOpened {
-        saved: Result<SettingsSaved, String>,
-        result: Result<(), String>,
-    },
     /// What a read of the settings file found wrong with it, ahead of the
     /// settings it holds.
     SettingsFileChecked {
@@ -369,6 +369,9 @@ pub enum Message {
     /// The traffic lights' extent in points, or `None` if AppKit drew none.
     #[cfg(target_os = "macos")]
     WindowControlsMeasured(Option<sidebar::WindowControls>),
+    /// AppKit asked the application to terminate and routed the request here.
+    #[cfg(target_os = "macos")]
+    MacOsQuitRequested,
     StartupReported(Result<(), String>),
     VerifyStartupPanes,
     StartupStateInspected(startup_gate::Inspection),
@@ -512,12 +515,28 @@ pub enum Message {
         window: window::Id,
         size: iced::Size,
     },
+    /// Where a window has settled, where the system says so.
+    WindowMoved {
+        window: window::Id,
+        position: iced::Point,
+    },
+    /// The window manager changed a window state (such as maximized or full
+    /// screen) without necessarily resizing it, as on X11 `_NET_WM_STATE`.
+    WindowStateChanged(window::Id),
     WindowEdgeState {
         window: window::Id,
-        filled: bool,
+        fill: window_lifecycle::WindowFill,
+        tiled: bool,
         right_edge_tiled: bool,
     },
-    WindowFilled(window::Id, bool),
+    WindowFilled {
+        window: window::Id,
+        fill: window_lifecycle::WindowFill,
+        /// The size the window had when it was asked.
+        asked_at: Option<iced::Size>,
+        /// Which `query_window_filled` request this answers.
+        generation: u64,
+    },
     ActivateUi {
         token: Option<String>,
     },
@@ -683,6 +702,7 @@ pub enum Message {
         value: iced::runtime::clipboard::ReadResult<String>,
     },
     WorktreeBranchChanged(String),
+    WorktreePrefixChanged(String),
     WorktreeBaseChanged(String),
     WorktreeDestinationChanged(String),
     ToggleWorktreeAdvanced,
@@ -768,6 +788,8 @@ pub enum Message {
     PullRequestBodyCursor(iced::widget::text_editor::Cursor),
     PullRequestDraftChanged(bool),
     PullRequestRetryConfirmed(bool),
+    /// Reads GitHub again for the open dialog, which can't create without it.
+    PullRequestReadAgain,
     PullRequestDictate,
     PullRequestDictationStop,
     PullRequestDictationDiscard,
@@ -776,6 +798,8 @@ pub enum Message {
     SubmitPullRequest,
     PullRequestCreated {
         dialog: Box<PullRequestDialog>,
+        /// Whose [`NoticeKey::PullRequestCreation`] this answers.
+        submission: uuid::Uuid,
         generation: u64,
         result: Result<PullRequestCreationOutcome, PullRequestNotSent>,
     },
@@ -787,6 +811,8 @@ pub enum Message {
         generation: u64,
     },
     CancelDialog,
+    /// Escape pressed in the dialog on top, which took the key.
+    EscapeDialog,
     KeyEvent {
         event: keyboard::Event,
         /// Whether a widget already consumed this keystroke. The shell's
@@ -812,11 +838,13 @@ pub enum Message {
     TogglePaneInspector(CardId),
     /// Collapses this pane's inspector from over its content.
     ClosePaneInspector(CardId),
+    /// Returns the keyboard from this pane's docked inspector to the pane.
+    LeavePaneInspector(CardId),
     ContextSection(context_sections::Action),
     /// The search of files in this pane's inspector.
     FileSearch(CardId, crate::project_search_ui::Action),
     ContextInspector(InspectorAction),
-    /// A quick action from the top of a pane's inspector.
+    /// The menu at the top of a pane's inspector.
     InspectorToolbar(inspector_toolbar::Action),
     SelectSettingsCategory(SettingsCategory),
     SettingsSearchChanged(String),
@@ -832,6 +860,7 @@ pub enum Message {
         project: String,
         trusted: bool,
     },
+    DeviceProjectTrust(device_project_trust::Action),
     /// Retains the typed draft until its per-field debounce expires.
     SettingsDraftChanged {
         field: SettingsField,
@@ -888,6 +917,7 @@ pub enum Message {
     UpdateUi(update_ui::Action),
     UpdateResume(update_resume::Action),
     MovedPane(pane_follow::Action),
+    Landing(keyboard_focus::LandingEvent),
     WorktreeRestore(worktree_restore::Action),
     NoticeRow(notice_row::Action),
     MissingCheckout(channel_ui::missing_checkout::Action),
@@ -958,6 +988,8 @@ pub enum Message {
     LanguageServersReaped,
     /// The exit stopped waiting for outstanding daemon replies.
     ExitDaemonRequestsTimedOut,
+    /// Exit cleanup and the post-close flush grace period have finished.
+    FinishApplicationExit,
     RetrySessionSave,
     RetrySharedViewSeeds,
     SessionRecovery(session_recovery::Action),

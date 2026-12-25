@@ -172,36 +172,24 @@ impl Cagents {
             // An old-scope receipt cannot retire an already retargeted retry.
             return;
         };
+        // What a terminal reports of itself (how it ended, the conversation it
+        // would resume, its transcript) is nothing a person did, so none of it
+        // is theirs to lose. Another window can have reported the same end or
+        // closed the pane, the daemon can know more already, and an agent's
+        // pane shows its chat again once its console has ended.
+        let terminal_report = matches!(change, Change::UpdateTerminalSource { before, pane, .. }
+            if before.pending_terminal_start == pane.pending_terminal_start
+                && before.scope == pane.scope
+                && matches!((&before.kind, &pane.kind),
+                    (CardKind::Terminal(a), CardKind::Terminal(b)) if a.same_terminal(b)));
         // Another window can publish the same session update first, as when two
-        // windows attached to one conversation both learn its provider session,
-        // or the daemon advances a live terminal's own self-reported metadata
-        // (`resume_hint` / `transcript_path`) ahead of a window echo.
+        // windows attached to one conversation both learn its provider session.
         // Only a session update qualifies: a refused name or width edit can be lost.
         let session_already_applied = matches!(change, Change::Update { before, pane } | Change::UpdateTerminalSource { before, pane, .. } if {
             let same_source = |a: &Pane, b: &Pane| {
                 views::same_source_kind(&a.kind, &b.kind)
                     && a.pending_terminal_start == b.pending_terminal_start
                     && a.scope == b.scope
-            };
-            let superseded_terminal_report = |current: &Pane| {
-                matches!(change, Change::UpdateTerminalSource { .. })
-                    && before.pending_terminal_start == pane.pending_terminal_start
-                    && before.scope == pane.scope
-                    && views::same_removal_source(before, current)
-                    && matches!(
-                        (&before.kind, &pane.kind, &current.kind),
-                        (
-                            CardKind::Terminal(before_terminal),
-                            CardKind::Terminal(pane_terminal),
-                            CardKind::Terminal(current_terminal),
-                        ) if before_terminal.same_terminal(pane_terminal)
-                            && before_terminal.continuity == pane_terminal.continuity
-                            && (before_terminal.resume_hint == pane_terminal.resume_hint
-                                || current_terminal.resume_hint != before_terminal.resume_hint)
-                            && (before_terminal.transcript_path == pane_terminal.transcript_path
-                                || current_terminal.transcript_path
-                                    != before_terminal.transcript_path)
-                    )
             };
             let mut owners = self
                 .workspace_model
@@ -210,9 +198,7 @@ impl Cagents {
                 .flat_map(|view| &view.panes)
                 .filter(|current| current.id == pane.id);
             !same_source(before, pane)
-                && owners
-                    .next()
-                    .is_some_and(|current| same_source(current, pane) || superseded_terminal_report(current))
+                && owners.next().is_some_and(|current| same_source(current, pane))
                 && owners.next().is_none()
         });
         let mut retry = None;
@@ -279,7 +265,7 @@ impl Cagents {
         // Nothing was lost once any name or width it changed is on its way again
         // or already there, so there is nothing to tell anyone about. A field it
         // did not change may have moved on since, as a suggested title does.
-        let already_applied = session_already_applied
+        let nothing_lost = (session_already_applied || terminal_report)
             && (retry.is_some()
                 || matches!(change, Change::Update { before, pane } | Change::UpdateTerminalSource { before, pane, .. }
                     if self
@@ -287,14 +273,14 @@ impl Cagents {
                         .views
                         .iter()
                         .flat_map(|view| &view.panes)
-                        .any(|current| current.id == pane.id
-                            && (before.title == pane.title || current.title == pane.title)
+                        .filter(|current| current.id == pane.id)
+                        .all(|current| (before.title == pane.title || current.title == pane.title)
                             && (before.user_title == pane.user_title
                                 || current.user_title == pane.user_title)
                             && (before.width_fraction == pane.width_fraction
                                 || current.width_fraction == pane.width_fraction))));
-        if already_applied {
-            tracing::debug!(?scope, %operation, %error, "pane session update lost to an identical one");
+        if nothing_lost {
+            tracing::debug!(?scope, %operation, %error, "refused pane session update lost nothing");
         } else {
             tracing::warn!(?scope, %operation, %error, "refused source-sensitive pane intent; host applied no fields");
         }
@@ -326,7 +312,7 @@ impl Cagents {
                     .workspace
                     .pending_close()
                     .is_none_or(|close| close.unmounting != pane.id));
-        if !already_applied && shown {
+        if !nothing_lost && shown {
             self.notices.record(TransientNotice::warning(
                 Raised::Background,
                 if retried_layout {
@@ -607,6 +593,14 @@ impl Cagents {
         self.shared_views.disk_full
             && !self.shared_views.quarantined.contains(&card)
             && self.terminal_start_held(card, false)
+    }
+
+    /// Says that the daemon's disk is full, naming the device it is on.
+    pub(in crate::app) fn full_disk() -> String {
+        match crate::device::selected() {
+            Some(device) => format!("The disk on {} is full.", device.name),
+            None => "The disk is full.".to_owned(),
+        }
     }
 
     /// Whether a peer can see this pane, including an insert already queued
@@ -2083,6 +2077,7 @@ impl Cagents {
                 || self.shared_views.defaults.contains_key(&pane.id)
                 || self.pane_move_lifecycle_pending(pane.id)
                 || self.chat_awaiting_admission(pane.id)
+                || self.page_awaits_connection(pane.id)
                 || self.saved_terminals.entries.contains_key(&pane.id)
                 || !self.cards.contains_key(&pane.id)
                 || matches!(self.cards.get(&pane.id), Some(CardRuntime::Loading))
@@ -3228,17 +3223,30 @@ impl Cagents {
         }
         let mut phase = WorkspaceProjectionTiming::new(matches!(projection, ViewProjection::All));
         let LocalViews {
-            scopes,
+            mut scopes,
             cards,
             mut panes,
             mut settled,
         } = projected;
+        // A channel being deleted publishes nothing. It and its baseline may
+        // still hold a pane someone has since moved out of it, so it is no
+        // end of a transfer either.
+        let deleting = |scope: &Scope| {
+            matches!(scope, Scope::Channel(id)
+                if self.channel_ui.was_deleted(*id) || self.channel_ui.is_deleting(*id))
+        };
+        let unsettled = panes.len();
+        scopes.retain(|scope| !deleting(scope));
+        panes.retain(|scope, _| !deleting(scope));
+        settled.retain(|scope| !deleting(scope));
+        let withheld = panes.len() != unsettled;
         // Ownership is global even when only one destination is published: a
         // transfer's source can be outside the projected scopes.
         let previous_owners = self
             .shared_views
             .baseline
             .iter()
+            .filter(|(scope, _)| !deleting(scope))
             .flat_map(|(scope, panes)| panes.iter().map(|pane| (pane.id, scope.clone())))
             .collect::<HashMap<_, _>>();
         // A settled scope's panes are its baseline. It publishes nothing
@@ -3280,6 +3288,7 @@ impl Cagents {
         phase.mark("publish_owners");
         if matches!(projection, ViewProjection::All)
             && panes.is_empty()
+            && !withheld
             && self.publication_has_no_outstanding_default_or_close()
         {
             return true;
@@ -3390,7 +3399,6 @@ impl Cagents {
         self.publish_detached_closes();
         // Prioritize the active/visible scope so its SeedView and edits are
         // queued ahead of background or historical scopes.
-        let mut scopes = scopes;
         if let Some(active) = self.active_view_scope()
             && let Some(index) = scopes.iter().position(|scope| *scope == active)
             && index > 0
@@ -3404,18 +3412,15 @@ impl Cagents {
             {
                 continue;
             }
-            if matches!(&scope, Scope::Channel(id) if self.channel_ui.was_deleted(*id) || self.channel_ui.is_deleting(*id))
-            {
-                continue;
-            }
             let settled = settled.contains(&scope);
             let panes = panes.remove(&scope).unwrap_or_default();
             if !settled && !self.shared_views.initialized.contains(&scope) {
                 if self.shared_views.seeding.insert(scope.clone()) {
                     // Only close IDs belonging to this host view. The window
                     // store also records omissions, which are not deliberate
-                    // closes. Other views' tombstones and utility panes are
-                    // unrelated client state.
+                    // closes, and closes it only inferred from an older model
+                    // the registry's listing disproves. Other views' tombstones
+                    // and utility panes are unrelated client state.
                     // A detached Close has its own scoped, bounded publication.
                     // A pane given another terminal or conversation since it
                     // closed here isn't what closed.
@@ -3432,6 +3437,7 @@ impl Cagents {
                                                 &card.existence,
                                                 Existence::Closed { tombstone }
                                                     if tombstone.operation_id.is_none()
+                                                        && !Self::closed_for_absence(tombstone)
                                             ) && !cagents_window_store::is_snapshot_absence(
                                                 &card.existence,
                                             ) && holds_what_closed(&card.kind, &pane.kind)
@@ -3613,10 +3619,13 @@ impl Cagents {
     ) {
         if let Some(operation) = operation {
             self.settle_detached_close(&scope, operation);
-            if let Some(transfer) = self.shared_views.requested_transfers.remove(&operation)
-                && !self.pane_transfer_pending(transfer.card)
-            {
-                self.resolve_close_kept_if(transfer.card, CloseKeptCondition::Transferring);
+            if let Some(transfer) = self.shared_views.requested_transfers.remove(&operation) {
+                if self.workspace.focused() == Some(transfer.card) {
+                    self.input_focus.moved_away = Some(transfer.card);
+                }
+                if !self.pane_transfer_pending(transfer.card) {
+                    self.resolve_close_kept_if(transfer.card, CloseKeptCondition::Transferring);
+                }
             }
             if self.workspace_write_held()
                 && self.shared_views.pending.iter().any(|(id, _, change)| {

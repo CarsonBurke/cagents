@@ -34,6 +34,8 @@ FAMILIES = (("osc", "\x1b]", "\x1b\\", "x"),
             ("pm", "\x1b^", "\x07", "x"),
             ("csi", "\x1b[", "m", "1;"),
             ("esc", "\x1b(", "B", " "))
+SANDBOXES = {"read-only": "readOnly", "workspace-write": "workspaceWrite",
+             "danger-full-access": "dangerFullAccess"}
 EXPECTED = "".join(f"{name} stream sentinel\n" for name, *_ in FAMILIES)
 
 
@@ -194,11 +196,19 @@ def serve(connection, root, payload_bytes, start_lock, stream_started):
             result = {"thread": {"id": thread_id, "name": "Offline terminal stream", "status": {"type": "idle"}, "canAcceptDirectInput": True},
                       "model": "gpt-5.4-mini", "reasoningEffort": "low", "approvalPolicy": "never",
                       "sandbox": {"type": "dangerFullAccess"}, "initialTurnsPage": {"data": [], "nextCursor": None}}
+            if method == "thread/resume":
+                # Like Codex, a resumed thread goes on with what the resume names.
+                if "approvalPolicy" in params:
+                    result["approvalPolicy"] = params["approvalPolicy"]
+                if params.get("sandbox") in SANDBOXES:
+                    result["sandbox"] = {"type": SANDBOXES[params["sandbox"]]}
         elif method == "model/list":
             result = {"data": [{"id": "fixture-mini", "model": "gpt-5.4-mini", "displayName": "Fixture Codex",
                        "supportedReasoningEfforts": [{"reasoningEffort": "low", "description": "Fixture"}], "defaultReasoningEffort": "low"}], "nextCursor": None}
         elif method in ("skills/list", "thread/list", "thread/turns/list", "thread/queue/list"):
             result = {"data": [], "nextCursor": None}
+        elif method == "config/read":
+            result = {"config": {}, "layers": []}
         elif method == "account/read":
             result = {"account": {"type": "chatgpt", "email": "fixture@invalid", "planType": "free"}}
         elif method == "turn/start":

@@ -20,12 +20,13 @@
 //! user saw the plan. Changes inside a collapsed ignored directory are not
 //! bound, nor are those inside the repository of a submodule that is no longer
 //! checked out, which is bound by name. Removal also drops the worktree's admin
-//! directory: its HEAD reflog, so commits reachable only from it, such as those
-//! a `reset --hard` left behind, are not judged; and its `config.worktree` and
-//! sparse-checkout patterns.
+//! directory: its `config.worktree` and sparse-checkout patterns; and its HEAD
+//! reflog. Commits reachable only from that, such as those a `reset --hard` left
+//! behind, are not judged: a removal that doesn't discard them keeps them in a
+//! snapshot.
 
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// What to inspect, and the refs whose content counts as landed besides the
 /// repository's default branch.
@@ -72,6 +73,14 @@ pub struct Inspection {
     pub token: Option<String>,
 }
 
+impl Inspection {
+    /// Whether a snapshot keeps any of the unsaved work.
+    pub fn snapshot_keeps_work(&self) -> bool {
+        matches!(self.verdict, Verdict::Unsaved { unreachable, .. }
+            if unreachable || self.staged + self.modified + self.untracked > 0)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IgnoredEntry {
     pub path: String,
@@ -106,7 +115,9 @@ pub enum Verdict {
 pub enum Blocker {
     #[error("{version} is older than Git 2.36")]
     GitTooOld { version: String },
-    #[error("the repository's reference storage is unsupported")]
+    #[error(
+        "the repository doesn't keep its branches in the usual files in its Git folder, for example because it uses Git's reftable format. cagents can't lock those while deleting, so nothing was deleted. To delete the worktree, run git worktree remove"
+    )]
     RefStorage,
     #[error("the worktree is not registered with its repository")]
     NotRegistered,
@@ -165,12 +176,33 @@ impl std::fmt::Display for Operation {
     }
 }
 
+/// What an unfinished operation leaves in a worktree's Git directory.
+const OPERATIONS: [(&str, Operation); 7] = [
+    ("MERGE_HEAD", Operation::Merge),
+    ("rebase-merge", Operation::Rebase),
+    ("rebase-apply", Operation::Rebase),
+    ("CHERRY_PICK_HEAD", Operation::CherryPick),
+    ("REVERT_HEAD", Operation::Revert),
+    ("BISECT_LOG", Operation::Bisect),
+    ("sequencer", Operation::Sequencer),
+];
+
+/// What the worktree whose Git directory is `admin` is in the middle of.
+pub fn unfinished_operation(admin: &Path) -> Option<Operation> {
+    OPERATIONS
+        .into_iter()
+        .find(|(name, _)| admin.join(name).symlink_metadata().is_ok())
+        .map(|(_, operation)| operation)
+}
+
 /// Where snapshots live. Shared by every worktree, unlike `refs/worktree/`.
 pub const SNAPSHOT_REFS: &str = "refs/cagents/snapshots/";
 
 /// A stash-shaped commit holding a worktree's uncommitted content: its tree is
 /// `W`, and its parents are HEAD, the index and, when there are any, the
-/// untracked files. `git stash apply --index <refname>` restores it. A Git
+/// untracked files. The index's commit has as further parents the commits that
+/// only the worktree's HEAD reflog still reached.
+/// `git stash apply --index <refname>` restores it. A Git
 /// LFS file is kept as its pointer; `git lfs prune` may delete an object only
 /// a snapshot refers to.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

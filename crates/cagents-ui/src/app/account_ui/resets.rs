@@ -70,6 +70,9 @@ struct Attempt {
     total_count: u64,
     identity: Option<Identity>,
     usage_generation: Option<cagents_ui_accounts::probe::InventoryRevision>,
+    /// When it was first sent. If only a retry arrived, the device records
+    /// when that used the reset, which the next reading brings here.
+    sent_at: Millis,
 }
 
 impl Attempt {
@@ -215,6 +218,7 @@ impl State {
             total_count: confirmation.total_count,
             identity: confirmation.identity,
             usage_generation: None,
+            sent_at: now_ms(),
         };
         self.pending = Some(attempt.clone());
         self.feedback = None;
@@ -592,6 +596,7 @@ impl Controls {
             }
             reset.available_count.hash(hasher);
             reset.expires_at.hash(hasher);
+            reset.read_at.hash(hasher);
             reset.usable.hash(hasher);
             reset.unused_limit_hold.is_some().hash(hasher);
             if let Some(hold) = &reset.unused_limit_hold {
@@ -719,6 +724,7 @@ impl Controls {
             unused_limit_hold: None,
             restriction: None,
             claude_usage: None,
+            read_at: None,
         };
         let mut state = State::default();
         if let Some(surface) = confirmation_surface {
@@ -768,6 +774,9 @@ impl Controls {
                 rate_limit_tier: None,
                 detail: None,
                 resets_unread: None,
+                key_setting: None,
+                off_plan: false,
+                shell_key: None,
             },
             state,
             now: 10_000,
@@ -1155,6 +1164,8 @@ impl Controls {
                 .any(|group| group.availability == ResetAvailability::Unread)
             {
                 ""
+            } else if groups.iter().any(|group| group.read_at.is_some()) {
+                "Resets couldn't be checked again. "
             } else {
                 "Some resets couldn't be checked. "
             };
@@ -1438,6 +1449,11 @@ impl Cagents {
         };
         attempt.incidents = incidents;
         attempt.usage_generation = Some(state.probe.inventory_revision());
+        // The reading it was confirmed on can be from a device whose clock
+        // is ahead of this one's.
+        attempt.sent_at = attempt
+            .sent_at
+            .max(state.probe.inventory_observed_at().unwrap_or(0));
         state.reset.pending = Some(attempt.clone());
         let owner = state.owner;
         // A pre-consume probe must not overwrite the refreshed result.
@@ -1479,29 +1495,38 @@ impl Cagents {
             return Task::none();
         };
         let submitted = state.reset.pending.clone();
-        let recurring =
-            state.reset.pending.as_ref().is_some_and(|attempt| {
-                attempt.reset.kind == account::resets::ResetKind::WeeklySession
-            });
-        let (status, message, snapshot) = match result {
-            Ok(outcome) => {
-                let message = reset_feedback(
-                    outcome.status,
-                    outcome.message.as_deref(),
-                    outcome.snapshot.is_some(),
-                    recurring,
-                );
-                (outcome.status, message, outcome.snapshot)
-            }
-            Err(_) => (
-                ConsumeStatus::Unconfirmed,
-                reset_feedback(ConsumeStatus::Unconfirmed, None, false, recurring),
-                None,
-            ),
+        let recurring = submitted
+            .as_ref()
+            .is_some_and(|attempt| attempt.reset.kind == account::resets::ResetKind::WeeklySession);
+        let (status, detail, snapshot) = match result {
+            Ok(outcome) => (outcome.status, outcome.message, outcome.snapshot),
+            Err(_) => (ConsumeStatus::Unconfirmed, None, None),
         };
+        let figures = match (&snapshot, &submitted, state.probe.snapshot()) {
+            (None, ..) => Figures::Unread,
+            (Some(after), Some(attempt), Some(before)) => {
+                let cleared: Vec<_> = before
+                    .windows
+                    .iter()
+                    .filter(|window| attempt.reset.clears(window))
+                    .cloned()
+                    .collect();
+                if account::resets::unrefilled(&cleared, &after.windows).is_empty() {
+                    Figures::Current
+                } else {
+                    Figures::Behind
+                }
+            }
+            _ => Figures::Current,
+        };
+        let message = reset_feedback(status, detail.as_deref(), figures, recurring);
         if !state.reset.finish(&key, status, message) {
             return Task::none();
         }
+        if let Some(attempt) = &submitted {
+            self.account_ui.settle_reset(attempt, status);
+        }
+        let state = self.account_ui.account_mut(&id).expect("account checked");
         if submitted.as_ref().is_some_and(|attempt| {
             state.usage().identity != attempt.identity
                 && !attempt.belongs_to(state.usage().identity.as_ref())
@@ -1554,12 +1579,36 @@ impl Cagents {
     }
 }
 
+impl super::State {
+    /// Applies the answer to `attempt` to every account signed in to its
+    /// login, so that none offers a reset just used until a check reports it.
+    fn settle_reset(&mut self, attempt: &Attempt, status: ConsumeStatus) {
+        for state in &mut self.accounts {
+            if attempt.belongs_to(state.usage().identity.as_ref()) {
+                state
+                    .probe
+                    .settle_reset(&attempt.reset.id, status, attempt.sent_at);
+            }
+        }
+    }
+}
+
+/// What the usage read after a reset says of the limits it clears.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Figures {
+    Current,
+    /// No better than before it.
+    Behind,
+    Unread,
+}
+
 fn reset_feedback(
     status: ConsumeStatus,
     detail: Option<&str>,
-    refreshed: bool,
+    figures: Figures,
     recurring: bool,
 ) -> String {
+    let later = "The new numbers can take a few minutes to show.";
     if status == ConsumeStatus::Unconfirmed {
         let recovery = if recurring {
             "Check usage before doing more."
@@ -1568,17 +1617,21 @@ fn reset_feedback(
         };
         return format!(
             "The reset could not be confirmed. {recovery}{}",
-            if refreshed {
-                ""
-            } else {
+            if figures == Figures::Unread {
                 " Current usage could not be refreshed."
+            } else {
+                ""
             }
         );
     }
     if let Some(detail) = detail.filter(|detail| {
         !detail.trim().is_empty() && !detail.to_ascii_lowercase().contains("idempotency")
     }) {
-        return detail.to_owned();
+        return if status == ConsumeStatus::Reset && figures != Figures::Current {
+            format!("{detail} {later}")
+        } else {
+            detail.to_owned()
+        };
     }
     let message = match status {
         ConsumeStatus::Reset => "Reset used.",
@@ -1588,11 +1641,11 @@ fn reset_feedback(
         ConsumeStatus::Unconfirmed => unreachable!(),
     };
     format!(
-        "{message}{}",
-        if refreshed {
-            " Usage refreshed."
-        } else {
-            " Current usage could not be refreshed."
+        "{message} {}",
+        match figures {
+            Figures::Behind | Figures::Unread if status == ConsumeStatus::Reset => later,
+            Figures::Current | Figures::Behind => "Usage refreshed.",
+            Figures::Unread => "Current usage could not be refreshed.",
         }
     )
 }

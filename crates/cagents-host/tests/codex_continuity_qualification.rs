@@ -1,13 +1,12 @@
 //! Qualifies one real Codex CLI for durable native continuity.
 //!
-//! `VERIFIED_CODEX_VERSIONS` in `chat/native_holder.rs` is a claim that a
-//! Codex app-server keeps a running turn alive when its only client vanishes,
-//! and that the replacement daemon reattaches to that same server and thread
-//! without anything being sent twice. These tests are how a version earns its
-//! place there. Each one hosts the real executable in an isolated daemon, with
-//! a local stand-in for the Responses API so no model is ever called, brings a
-//! turn to one boundary, kills the daemon with `SIGKILL`, starts another, and
-//! checks what survived:
+//! cagents relies on a Codex app-server of any version keeping a running turn
+//! alive when its only client vanishes, and on the replacement daemon
+//! reattaching to that same server and thread without anything being sent
+//! twice. These tests show whether a new version still does. Each one hosts
+//! the real executable in an isolated daemon, with a local stand-in for the
+//! Responses API so no model is ever called, brings a turn to one boundary,
+//! kills the daemon with `SIGKILL`, starts another, and checks what survived:
 //!
 //! - a command that is still running,
 //! - a poll of a command that yielded while it runs, and
@@ -15,7 +14,7 @@
 //!
 //! They need Linux and an executable this repository does not ship, so they
 //! are ignored, and the target is built only with the host's `qualification`
-//! feature. To qualify a version, add it to the allowlist locally, then run
+//! feature. To try a version, run
 //!
 //! ```sh
 //! CAGENTS_QUALIFY_CODEX=/path/to/native/codex cargo test --locked \
@@ -23,10 +22,10 @@
 //!     --test codex_continuity_qualification -- --include-ignored --test-threads=1
 //! ```
 //!
-//! and keep the allowlist entry only if all three pass. The path must name the
-//! native executable, not a Node launcher: the fixture prepends that program
-//! to its standard utility paths. Codex may still reach the network for its own
-//! housekeeping; the model endpoint never leaves this process.
+//! and add it to those `docs/daemon.md` names once it passes. The path must
+//! name the native executable, not a Node launcher: the fixture prepends that
+//! program to its standard utility paths. Codex may still reach the network
+//! for its own housekeeping; the model endpoint never leaves this process.
 
 #[path = "support/cli.rs"]
 mod cli;
@@ -174,7 +173,19 @@ fn serve(stream: TcpStream, seen: &Mutex<Vec<ModelRequest>>) {
             text.contains("SCENARIO").then_some(text)
         })
         .collect::<Vec<_>>();
-    let last = input.last().cloned().unwrap_or(Value::Null);
+    // Codex can add messages of its own after a tool's output, so this is the
+    // last item that is either an output or the scenario's prompt.
+    let last = input
+        .iter()
+        .rev()
+        .find(|item| {
+            item["type"]
+                .as_str()
+                .is_some_and(|kind| kind.ends_with("_output"))
+                || item["role"] == "user" && item.to_string().contains("SCENARIO")
+        })
+        .cloned()
+        .unwrap_or(Value::Null);
     let output = last["type"]
         .as_str()
         .is_some_and(|kind| kind.ends_with("_output"))
@@ -438,7 +449,8 @@ impl Fixture {
 
         host.init_project("main", false);
         let root = host.root.path();
-        fs::create_dir(root.join("home/.codex")).unwrap();
+        // Codex 0.177 makes it when asked its version.
+        fs::create_dir_all(root.join("home/.codex")).unwrap();
         symlink(&codex, root.join("bin/codex")).unwrap();
         let model = Model::start();
         // No sandbox, so a command's fate depends only on the approval policy
@@ -518,13 +530,19 @@ unified_exec = true
         assert_eq!(
             chat.native_continuity,
             NativeContinuity::Durable {
-                provider_version: self.version.clone()
+                provider_version: self.release().into()
             },
-            "Codex {} is not on the allowlist, so its holder ends with the daemon and there is \
-             nothing to qualify. Add it to VERIFIED_CODEX_VERSIONS locally and run this again.",
+            "Codex {} was not confirmed, so its holder ends with the daemon",
             self.version
         );
         chat
+    }
+
+    /// The release a prerelease belongs to, which is what a chat records.
+    fn release(&self) -> &str {
+        self.version
+            .split_once(['-', '+'])
+            .map_or(self.version.as_str(), |(release, _)| release)
     }
 
     /// The provider's processes: everything running its app-server on a

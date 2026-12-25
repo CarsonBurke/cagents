@@ -1,4 +1,5 @@
 use super::*;
+use crate::agent_execution::permission::allows_no_more;
 
 impl Codex {
     pub(super) fn observe_scalar_busy(&mut self, busy: bool) {
@@ -53,6 +54,18 @@ impl Codex {
         } else {
             None
         }
+    }
+
+    /// Has Codex end `turn` of this thread.
+    pub(super) fn send_interrupt(&mut self, turn: String, step: &mut Step) -> Result<(), String> {
+        self.call(
+            step,
+            "turn/interrupt",
+            json!({"threadId":self.thread,"turnId":turn}),
+            Pending::Interrupt(turn.clone()),
+        )?;
+        self.interrupted_turn = Some(turn);
+        Ok(())
     }
 
     pub(super) fn confirmed_turn(&self) -> Option<&str> {
@@ -358,7 +371,9 @@ impl Codex {
             && origin == ChildName::Current
             && status.is_some_and(|status| !status.is_live());
         let unsubscribing = discovered && self.child_unsubscribe_pending(id);
-        let mut load = load && !observed_settlement && !unsubscribing;
+        // Once the chat's own thread is loaded, they are listed again.
+        let loaded = self.attached && !self.unloaded;
+        let mut load = load && loaded && !observed_settlement && !unsubscribing;
         let mut new_notice = false;
         let mut newly_loaded = false;
         let mut awaiting_observation = only_listed_running;
@@ -372,7 +387,17 @@ impl Codex {
             child.expected_home = self.expected_home.clone();
             child.is_child = true;
             child.parent_child = parent;
+            // One the server has loaded isn't compared to what it is given.
+            let not_loaded = match origin {
+                ChildName::Recorded => true,
+                ChildName::Listed => metadata["status"]["type"] == "notLoaded",
+                ChildName::Current => false,
+            };
+            if not_loaded {
+                child.opening = self.confirmed_policy.limit();
+            }
             let previous = self.listed_unloaded.remove(id);
+            child.began_here = origin == ChildName::Current && !retired && previous.is_none();
             awaiting_observation |= status.is_none()
                 && previous
                     .as_ref()
@@ -735,10 +760,42 @@ impl Codex {
     }
 
     pub(super) fn resume_child(&mut self, id: &str, step: &mut Step) -> Result<(), String> {
+        let mut params = json!({"threadId":id,"excludeTurns":true,"initialTurnsPage":{"limit":4,"sortDirection":"desc","itemsView":"full"}});
+        let unloaded = self
+            .children
+            .get(id)
+            .is_some_and(|child| child.opening.is_some());
+        let began_here = self.children.get(id).is_some_and(|child| child.began_here);
+        // Its chat's mode may have changed since it was found.
+        let limit = self.confirmed_policy.limit();
+        let limit = limit.map(|limit| self.within_limits(limit));
+        // What is named is within the project's limits already.
+        let named = limit.is_some();
+        match limit {
+            // It began while this connection was there, which it told of it. So
+            // it keeps what it runs with, whatever is named.
+            Some(limit) if began_here => limit.nameable().name_in(&mut params),
+            // One the server has loaded keeps what it runs with only while some
+            // connection still follows it. This one leaves those it has no room
+            // for, and others leave a server that goes on. It is given what is
+            // named then, so that is no more than it had.
+            Some(limit) => match self.child_settings(id, limit, !unloaded) {
+                Ok(settings) => {
+                    settings.name_in(&mut params);
+                    if unloaded && let Some(child) = self.children.get_mut(id) {
+                        child.opening = Some(settings);
+                    }
+                }
+                Err(why) => return self.child_read_failed(id, why, step),
+            },
+            // Nothing of its chat is known before that is attached.
+            None => {}
+        }
+        self.settle_project(&mut params, !named && !self.chose_permissions);
         self.call(
             step,
             "thread/resume",
-            json!({"threadId":id,"excludeTurns":true,"initialTurnsPage":{"limit":4,"sortDirection":"desc","itemsView":"full"}}),
+            params,
             Pending::ChildResume(id.into()),
         )
     }
@@ -1131,6 +1188,27 @@ impl Codex {
         Ok(())
     }
 
+    /// Says which mode the thread has under this account, where the one it had
+    /// before allowed more.
+    fn tell_mode_left(&mut self, step: &mut Step) {
+        let provider = crate::agent::Provider::Codex;
+        let Some(left) = self.mode_left.take() else {
+            return;
+        };
+        let now = self.reported_mode();
+        if now.is_some_and(|now| allows_no_more(provider, now, &left)) {
+            return;
+        }
+        let now = now.map_or_else(
+            || chat::permission_mode::own(provider),
+            |now| chat::permission_mode::label(provider, now).to_owned(),
+        );
+        let left = chat::permission_mode::label(provider, &left);
+        step.events.push(session_notice(format!(
+            "This chat changed accounts, and its permission mode is now {now}. Before that it was {left}. To go back, choose {left} as its permission mode."
+        )));
+    }
+
     /// The first queued prompt needs the catalog to resolve skill mentions
     /// into typed inputs. Attachment and catalog responses can arrive in
     /// either order; subsequent catalog refreshes leave the session usable.
@@ -1140,12 +1218,14 @@ impl Codex {
             && !self
                 .pending
                 .values()
-                .any(|pending| matches!(pending, Pending::Skills))
+                .any(|pending| matches!(pending, Pending::Skills | Pending::Limits))
         {
             self.initializing = false;
             self.ready = true;
             self.model_events(step);
             step.events.push(Event::Ready(true));
+            self.goal_waits(step);
+            self.tell_mode_left(step);
             if self.direct_input
                 && let Err(message) = self.read_queue(step)
             {
@@ -1158,13 +1238,13 @@ impl Codex {
     }
 
     pub(super) fn read_queue(&mut self, step: &mut Step) -> Result<(), String> {
-        if !self.queue_available {
+        if !self.queue_available || self.thread.is_none() {
             return Ok(());
         }
         if self
             .pending
             .values()
-            .any(|pending| matches!(pending, Pending::QueueList))
+            .any(|pending| matches!(pending, Pending::QueueList(_)))
         {
             self.queue_stale = true;
             return Ok(());
@@ -1173,11 +1253,99 @@ impl Codex {
         self.queue_inputs.clear();
         self.queue_cursors.clear();
         self.queue_stale = false;
+        self.queue_empty = false;
         self.call(
             step,
             "thread/queue/list",
             json!({"threadId":self.thread, "limit":64}),
-            Pending::QueueList,
+            Pending::QueueList(std::time::Instant::now()),
+        )
+    }
+
+    /// Whether a message has nothing to wait for: no work, and no queue that
+    /// it would go ahead of.
+    pub(super) fn nothing_ahead(&self) -> bool {
+        !self.activity.is_busy()
+            && !self.compaction_pending()
+            && self.submissions.next_queued().is_none()
+            && !self.pending.values().any(|pending| {
+                matches!(
+                    pending,
+                    Pending::QueueAdd(_) | Pending::QueueStart(..) | Pending::QueueList(_)
+                )
+            })
+    }
+
+    pub(super) fn stop_queue(&mut self) {
+        self.stopped = Some(Stopped {
+            after: self.next_id,
+            written: Vec::new(),
+        });
+    }
+
+    /// Codex took up `request`, which starts a turn, and goes on to its queue
+    /// after that one, unless a stop has been asked for since.
+    pub(super) fn turn_taken_up(&mut self, request: &Value) {
+        let number = request
+            .as_str()
+            .and_then(|id| id.strip_prefix("cagents-")?.parse::<u64>().ok());
+        if let Some(stopped) = &self.stopped
+            && number.is_some_and(|number| number > stopped.after)
+        {
+            self.stopped = None;
+        }
+    }
+
+    pub(super) fn queue_after_turn(&mut self, interrupted: bool, step: &mut Step) {
+        if interrupted {
+            if self.stopped.is_none() {
+                self.stop_queue();
+            }
+            self.read_stopped_queue(step);
+        } else if !self.stop_unconfirmed() && !self.goals.may_have_begun() {
+            // A goal can have begun another turn, which such a stop is for.
+            self.stopped = None;
+        }
+    }
+
+    /// Reads the queue, to start it if a message was written since the stop.
+    pub(super) fn read_stopped_queue(&mut self, step: &mut Step) {
+        if self
+            .stopped
+            .as_ref()
+            .is_some_and(|stopped| !stopped.written.is_empty())
+            && let Err(error) = self.read_queue(step)
+        {
+            tracing::debug!(%error, "Could not read the queue to start after a stop");
+        }
+    }
+
+    /// Starts the queue if it holds a message written since the stop, now
+    /// that all of it is listed. Codex goes on to the rest after that turn.
+    fn start_stopped_queue(&mut self, step: &mut Step) -> Result<(), String> {
+        let Some(stopped) = &self.stopped else {
+            return Ok(());
+        };
+        if self.activity.is_busy()
+            || !self.submissions.queued_any(&stopped.written)
+            // Once answered, the queue is read again or a turn is stopped.
+            || self.pending.values().any(|pending| {
+                matches!(
+                    pending,
+                    Pending::QueueStart(..)
+                        | Pending::QueueDelete { .. }
+                        | Pending::GoalStop { until: Some(_), .. }
+                )
+            })
+        {
+            return Ok(());
+        }
+        let id = self.submissions.next_queued().map(str::to_owned);
+        self.call(
+            step,
+            "thread/queue/start",
+            json!({"threadId":self.thread,"queuedSubmissionId":id}),
+            Pending::QueueStart(std::time::Instant::now(), id),
         )
     }
 
@@ -1310,18 +1478,45 @@ impl Codex {
                 step,
                 "thread/queue/list",
                 json!({"threadId":self.thread, "limit":64, "cursor":cursor}),
-                Pending::QueueList,
+                Pending::QueueList(std::time::Instant::now()),
             )?;
         } else if self.queue_stale {
             self.read_queue(step)?;
         } else {
+            self.queue_empty = self.queue_listing.is_empty();
             self.submissions
                 .listed(std::mem::take(&mut self.queue_inputs));
             step.events
                 .push(Event::QueueChanged(std::mem::take(&mut self.queue_listing)));
             self.tell_blocked_messages(step)?;
+            self.start_stopped_queue(step)?;
         }
         Ok(())
+    }
+
+    /// Start or resume the thread, and ask for what goes with it.
+    pub(super) fn attach_thread(&mut self, step: &mut Step) -> Result<(), String> {
+        self.find_settings();
+        // Only the configuration tells of a permission profile, so with these
+        // it goes on once that was read.
+        if self.opening.is_none() {
+            self.attach(None, step)?;
+        }
+        self.call(step, "model/list", json!({"limit":100}), Pending::Models)?;
+        self.read_config(step)?;
+        self.skills(step)
+    }
+
+    pub(super) fn read_config(&mut self, step: &mut Step) -> Result<(), String> {
+        self.confirmed_policy.config_asked();
+        // Configuration layers - the home's, the project's,
+        // profiles and overrides - are Codex's to resolve.
+        self.call(
+            step,
+            "config/read",
+            json!({"includeLayers":self.trusts_project(),"cwd":self.cwd}),
+            Pending::Config,
+        )
     }
 
     pub(super) fn call(
@@ -1454,6 +1649,10 @@ impl Codex {
         {
             self.latest_turn = Some(id.into());
             self.latest_turn_evidence = source_order;
+            self.goals.turn_began();
+            for item in page["data"][0]["items"].as_array().into_iter().flatten() {
+                self.goals.turn_item(item);
+            }
         }
     }
     /// Ask the account's server which skills apply to this conversation's
@@ -1479,6 +1678,21 @@ impl Codex {
         let cwd = self.cwd.clone();
         self.call(step, "skills/list", json!({"cwds":[cwd]}), Pending::Skills)
     }
+    /// The effort chosen with `model`, or the one its catalog entry names.
+    pub(super) fn chosen_reasoning(&self, model: &str) -> Option<String> {
+        self.reasoning
+            .clone()
+            .or_else(|| self.default_reasoning.get(model).cloned())
+    }
+    /// Says that the chosen model waits for a turn the reader starts.
+    pub(super) fn choice_waits(&self) -> Event {
+        Event::Status {
+            busy: self.activity.is_busy(),
+            detail:
+                "Model/reasoning selection will apply to your next new turn, not the running turn"
+                    .into(),
+        }
+    }
     /// Asks for the chosen model and effort in the running turn as well.
     ///
     /// The choice is staged for the next turn whatever comes of this: Codex
@@ -1492,10 +1706,7 @@ impl Codex {
         ) else {
             return;
         };
-        let reasoning = self
-            .reasoning
-            .clone()
-            .or_else(|| self.default_reasoning.get(&model).cloned());
+        let reasoning = self.chosen_reasoning(&model);
         // Codex reads no effort as the one the turn has, so a default it
         // hasn't named can't be asked for.
         if reasoning.is_none()
@@ -1579,7 +1790,15 @@ impl Codex {
     pub(super) fn report_permission_mode(&mut self, mode: Option<String>, step: &mut Step) {
         let offered = self.capabilities();
         self.permission_mode.clone_from(&mode);
+        if self
+            .mode_unreported
+            .as_ref()
+            .is_some_and(|(taken, _)| Some(taken) == mode.as_ref())
+        {
+            self.mode_unreported = None;
+        }
         step.events.push(Event::PermissionMode(mode));
+        self.tell_let_go(step);
         let offers = self.capabilities();
         if offers != offered {
             step.events.push(Event::Capabilities(offers));
@@ -1673,15 +1892,18 @@ impl Codex {
             self.history_refresh = true;
             return Ok(());
         }
-        self.call(
-            step,
-            "thread/read",
-            json!({"threadId":self.thread,"includeTurns":false}),
-            Pending::ReadThread {
-                name_revision: self.name_revision,
-                activity_revision: (self.lifecycle_revision, self.notification_revision),
-            },
-        )?;
+        // Reading a thread that isn't loaded would tell only that.
+        if !self.unloaded {
+            self.call(
+                step,
+                "thread/read",
+                json!({"threadId":self.thread,"includeTurns":false}),
+                Pending::ReadThread {
+                    name_revision: self.name_revision,
+                    activity_revision: (self.lifecycle_revision, self.notification_revision),
+                },
+            )?;
+        }
         self.history(step, None)
     }
     pub(super) fn finish_history(&mut self, step: &mut Step) -> Result<(), String> {
@@ -1788,6 +2010,10 @@ impl Codex {
         for turn in turns.iter().rev() {
             let turn_id = string(turn, "id")?;
             let active = turn["status"] == "inProgress";
+            // The transcript holds this turn's messages under their live IDs,
+            // by which these copies can't be matched. A turn known only from
+            // pages is numbered alike each time, so its rows still merge.
+            let shown = self.renumbers_items && self.live_turns.contains(turn_id);
             // Codex keeps a message steered into a turn among that turn's
             // items, after what the agent had done by then.
             let mut placing = crate::chat::turn_work::TurnWork::default();
@@ -1864,7 +2090,8 @@ impl Codex {
                     self.note_file_change(turn_id, value, step);
                 }
                 let mut windows = BTreeMap::new();
-                let parsed = if self.repeats_spawn(turn_id, value) {
+                let parsed = if (shown && is_numbered(value)) || self.repeats_spawn(turn_id, value)
+                {
                     Vec::new()
                 } else {
                     parse_item_with_windows(value, !active, turn_id, |id, window| {
@@ -1894,7 +2121,27 @@ impl Codex {
                 }
                 items.push(marker);
             }
+            // A failure this child was seen to end on is in its transcript
+            // already, with details its history doesn't keep.
+            if turn["status"] == "failed"
+                && turn["error"].is_object()
+                && !self
+                    .child_failure
+                    .as_ref()
+                    .is_some_and(|(turn, _)| turn == turn_id)
+            {
+                items.push(failed_marker(turn_id, errors::error_report(&turn["error"])));
+            }
         }
+        // Only now is the page known to be valid. One refused above shows
+        // nothing, and is read again.
+        self.live_turns.extend(
+            turns
+                .iter()
+                .filter(|turn| turn["status"] == "inProgress")
+                .filter_map(|turn| turn["id"].as_str())
+                .map(str::to_owned),
+        );
         if !earlier {
             self.child_history_outcome(turns.first(), step);
         }
@@ -2047,13 +2294,17 @@ impl Codex {
         // Close revokes current notification ownership. Pending exact
         // managed outcomes may still settle independently at their ACK.
         self.notification_revision = self.notification_revision.wrapping_add(1);
+        let turn = self.turn().unwrap_or("closed").to_owned();
         self.turn_boundary.retire();
         self.history_turn = None;
+        self.named_turn = None;
         if self.held_stop == HeldStop::Waiting {
             self.held_stop = HeldStop::Dropped;
         }
         self.ready = false;
         self.attached = false;
+        // Nothing of its queue is started any more.
+        self.stopped = None;
         self.subagent_waiting = false;
         self.subagent_detail = if method == "thread/deleted" {
             "Removed by Codex"
@@ -2066,10 +2317,9 @@ impl Codex {
         self.activity.end_turn();
         self.activity.set_reserved(false);
         // Nothing more comes of what it had under way.
-        if let Err(error) = self.queue_unlisted(step) {
-            tracing::debug!(%error, "Could not show a message a Codex hook blocked");
+        if let Err(error) = self.messages_abandoned(&turn, step) {
+            tracing::debug!(%error, "Could not show a message Codex didn't record");
         }
-        self.submissions = Default::default();
         self.stop_active_items(step);
         self.outage_unanswered(None, step);
         self.compaction_starting = false;
@@ -2318,6 +2568,8 @@ impl Codex {
             "item/tool/requestUserInput" | "mcpServer/elicitation/request" => terms::Asked::Form,
             _ => terms::Asked::Other,
         };
+        // The title of a form that asks to approve an MCP tool's call.
+        let mut tool_call = None;
         let (title, kind) = match method {
             "item/commandExecution/requestApproval" => {
                 description = format!(
@@ -2332,7 +2584,9 @@ impl Codex {
                 // the command would run.
                 let details = command_approval_details(params);
                 let network = details.contains_key("networkApprovalContext");
-                let runs = !details.contains_key("kind") || details["kind"] == "humanCommand";
+                let kind = details.get("kind");
+                let runs = kind.is_none_or(|kind| kind == "humanCommand");
+                let continues = kind.is_some_and(|kind| kind == "writeStdin");
                 if runs && !network {
                     asked = terms::Asked::Command;
                 }
@@ -2340,17 +2594,19 @@ impl Codex {
                     format!("{agent} wants to use the network")
                 } else if runs {
                     format!("{agent} wants to run a command")
-                } else if details["kind"] == "writeStdin" {
+                } else if continues {
                     format!("{agent} wants to continue a command")
                 } else {
-                    // A kind of request a later Codex adds is not known to
-                    // be about what its command says.
-                    subject.unshown =
-                        "This version of cagents doesn\u{2019}t know this kind of request.".into();
                     format!("{agent} asks to continue")
                 };
+                // A kind of request a later Codex adds is not known to be
+                // about what its command says.
+                let known = runs || continues;
+                if !known {
+                    subject.unshown = chat::subject::UNKNOWN_KIND.into();
+                }
                 subject.literal = params["command"].as_str().unwrap_or_default().to_owned();
-                if subject.literal.trim().is_empty() && !network {
+                if subject.literal.trim().is_empty() && !network && known {
                     subject.unshown =
                         "Codex didn\u{2019}t say which command it wants to run.".into();
                 }
@@ -2394,11 +2650,7 @@ impl Codex {
                 }
                 let mut beyond_parts = String::new();
                 if !kinds.is_empty() {
-                    unshown.push(
-                        "This version of cagents doesn\u{2019}t know what Codex would do to a \
-                         file here."
-                            .into(),
-                    );
+                    unshown.push(chat::subject::UNKNOWN_CHANGE.into());
                     let (named, patches) = take_unknown(&mut changes, &kinds);
                     beyond_parts = format!("\nUnknown kind of change:\n{named}\n{patches}");
                     subject.detail("Unknown kind", named);
@@ -2555,17 +2807,10 @@ impl Codex {
                                 fields = value;
                                 actions.insert("accept".into(), json!("accept"));
                                 if fields.is_empty() {
-                                    let lasting = actions.len();
                                     actions.extend(terms::lasting_tool_approvals(&params["_meta"]));
-                                    // A server can send the same marks itself, so what is
-                                    // allowed to last says whose request it is, whatever
-                                    // the server's own words say. Codex runs the person's
-                                    // connectors as one server of its own.
-                                    if actions.len() > lasting
-                                        && let Some(server) = params["serverName"].as_str()
-                                        && server != "codex_apps"
-                                    {
-                                        description.push_str(&format!("\nAsked for by the MCP server {server}."));
+                                    if terms::asks_for_tool(&params["_meta"]) {
+                                        tool_call = Some(terms::tool_title(params));
+                                        description = terms::tool_call(params, agent, &mut subject);
                                     }
                                 }
                             }
@@ -2594,23 +2839,30 @@ impl Codex {
             // answer; see its terms.
             subject.allows = None;
         }
+        let for_a_person = subject.is_for_a_person();
         step.events.push(Event::Request(Request {
             kind: match &kind {
                 RequestKind::Decision | RequestKind::Permissions => chat::RequestKind::Approval,
+                // A form with nothing to fill in: it asks for permission.
+                RequestKind::Elicitation if tool_call.is_some() => chat::RequestKind::Approval,
                 RequestKind::Questions => chat::RequestKind::Question,
                 RequestKind::Elicitation => chat::RequestKind::Consent,
             },
             id: id.clone(),
-            title: if child {
-                format!("Child agent · {title}")
-            } else {
-                title.into()
+            title: {
+                let title = tool_call.as_deref().unwrap_or(title);
+                if child {
+                    format!("Child agent · {title}")
+                } else {
+                    title.into()
+                }
             },
             description,
             fields,
             actions: choices,
-            subject: matches!(kind, RequestKind::Decision | RequestKind::Permissions)
-                .then(|| Box::new(subject)),
+            subject: (tool_call.is_some()
+                || matches!(kind, RequestKind::Decision | RequestKind::Permissions))
+            .then(|| Box::new(subject)),
         }));
         self.requests.insert(
             id,
@@ -2618,6 +2870,7 @@ impl Codex {
                 frame,
                 actions,
                 kind,
+                for_a_person,
             },
         );
         Ok(())
@@ -2694,9 +2947,17 @@ impl Codex {
             || result["decision"]
                 .get("acceptWithExecpolicyAmendment")
                 .is_some();
+        // Codex stops the turn that asked for it, as for a Stop.
+        let params = &request.frame["params"];
+        let stopped = (result["decision"] == "cancel"
+            && params["threadId"].as_str() == self.thread.as_deref())
+        .then(|| params["turnId"].as_str().map(str::to_owned));
         step.writes
             .push(json!({"id":request.frame["id"],"result":result}));
         self.requests.remove(&id);
+        if let Some(turn) = stopped {
+            self.stopped_by_answer(turn, step);
+        }
         step.events.push(Event::RequestResolved { id });
         Ok(())
     }

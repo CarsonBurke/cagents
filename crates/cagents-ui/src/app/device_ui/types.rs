@@ -102,7 +102,7 @@ pub(in crate::app) fn sidebar_route(action: &SidebarAction) -> Option<SidebarRou
         | SidebarAction::CancelDiscard
         | SidebarAction::DismissDiscardUndo { .. }
         | SidebarAction::CancelGitConfirmation
-        | SidebarAction::CancelPublish
+        | SidebarAction::CancelPublish { .. }
         // Source control asks the device's Git through the device's daemon,
         // and a change opens in an editor pane on the device's checkout, so
         // the Changes panel works as a local one does.
@@ -143,6 +143,7 @@ pub(in crate::app) fn sidebar_route(action: &SidebarAction) -> Option<SidebarRou
         | SidebarAction::CancelMutation { .. }
         | SidebarAction::ToggleGitOutput { .. }
         | SidebarAction::CopyGitOutput { .. }
+        | SidebarAction::CopyCommand { .. }
         | SidebarAction::OpenPublish { .. }
         | SidebarAction::PublishRemoteChanged { .. }
         | SidebarAction::PublishBranchChanged { .. }
@@ -293,7 +294,12 @@ pub enum Action {
     EditorLoaded {
         generation: u64,
         result: Result<editor::Reply, String>,
+        /// What a window that is gone left unsaved of the file read.
+        unsaved: Option<Box<unsaved::Recovered>>,
     },
+    /// The open file was typed in for a moment, so its unsaved text is
+    /// copied to this computer's disk.
+    KeepUnsaved,
     SaveFailed {
         generation: u64,
         failure: FileSaveFailure,
@@ -307,6 +313,12 @@ pub enum Action {
         path: PathBuf,
         result: Result<Reply, crate::device_service::Unanswered>,
     },
+    /// The project of an unanswered Recreate at `path` is due to be listed
+    /// again, as `due` arranged.
+    RecreationDue {
+        path: PathBuf,
+        due: uuid::Uuid,
+    },
     ImageLoaded {
         generation: u64,
         result: Result<iced::widget::image::Handle, String>,
@@ -319,13 +331,50 @@ pub enum Action {
         replace: bool,
         source_token: Option<String>,
     },
+    /// Goes on with the switch the banner is about: closes this window for
+    /// the one opened, or connects to the device it asked about.
     FinishSwitch,
+    /// Does so although changes the background service hasn't taken are lost.
+    SwitchAnyway,
+    /// Drops the switch the banner asked about before it connected.
+    StayOnDevice,
     KeepBothWindows,
+    /// The window of `slot` was told that this one is still open, for as long
+    /// as `report` is kept.
+    HeldWindowReported {
+        slot: String,
+        report: Option<std::sync::Arc<crate::instance::HeldWindowReport>>,
+    },
+    /// A switch to this window left the one it says open.
+    WindowHeld(crate::instance::HeldWindowNotice),
+    /// That window closed, or no longer waits to.
+    WindowReleased(crate::instance::HeldWindowNotice),
+    /// Brings the window of this slot forward.
+    ShowWindow(String),
+    WindowShown {
+        slot: String,
+        result: Result<bool, String>,
+    },
     SwitchDestinationChecked {
         slot: String,
         result: Result<bool, String>,
         source_token: Option<String>,
     },
+}
+
+/// What the standing [`NoticeKey::DeviceSwitch`] notice says, by what ends it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SwitchRefusal {
+    /// This window waits for what this says.
+    Blocked(&'static str),
+    /// Leaving loses changes, which the banner asks about.
+    LosesChanges,
+    /// Another device operation is under way.
+    Busy,
+    /// An earlier switch is neither finished nor given up.
+    Undecided,
+    /// It was tried and failed.
+    Failed,
 }
 
 /// The exact window the opener found ready. `origin` is the slot whose device
@@ -335,6 +384,22 @@ pub struct OpenedSwitch {
     pub(super) device: String,
     pub(super) slot: String,
     pub(super) origin: Option<String>,
+}
+
+#[cfg(test)]
+impl OpenedSwitch {
+    /// A window found ready on `device`, and its slot.
+    pub(in crate::app) fn fixture(device: &str) -> (Self, String) {
+        let (_, opened) = Self::target(
+            device,
+            WindowOrigin {
+                name: "primary".into(),
+                takes_place: true,
+            },
+        );
+        let slot = opened.slot.clone();
+        (opened, slot)
+    }
 }
 
 /// The name this window shares with its counterparts on other devices, which
@@ -439,7 +504,7 @@ pub enum OpenFailure {
     },
     Other(String),
 }
-#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Panel {
     #[default]
     Files,
@@ -460,7 +525,8 @@ impl Panel {
 pub(super) struct UnconfirmedFileSave {
     pub(super) root: PathBuf,
     pub(super) path: PathBuf,
-    pub(super) submissions: HashSet<blake3::Hash>,
+    /// What was sent to be saved, the last one last.
+    pub(super) submissions: Vec<blake3::Hash>,
 }
 
 #[derive(Default)]

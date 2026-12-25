@@ -769,16 +769,24 @@ pub(super) fn record_event_from(
             exit_code, signal, ..
         } = &wire_event
         {
+            let code = signal
+                .is_none()
+                .then(|| i32::try_from(*exit_code).ok())
+                .flatten();
+            let occurred_at_unix_ms = record
+                .handle
+                .completed_exit()
+                .filter(|completed| completed.code == code && completed.signal == *signal)
+                .map_or_else(unix_time_ms, |completed| completed.occurred_at_unix_ms);
             Some(TerminalExit {
-                code: signal
-                    .is_none()
-                    .then(|| i32::try_from(*exit_code).ok())
-                    .flatten(),
+                code,
                 signal: signal.clone(),
-                occurred_at_unix_ms: unix_time_ms(),
+                occurred_at_unix_ms,
             })
         } else if completed_without_status {
             record.handle.completed_without_status().cloned()
+        } else if completed && record.last_exit.is_none() {
+            record.handle.completed_exit().cloned()
         } else {
             None
         };

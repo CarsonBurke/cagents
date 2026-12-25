@@ -298,6 +298,10 @@ The queued line covers winit key presses, including ones handled by an overlay
 before reaching the traced widgets. Read both for keys that type or move.
 A key that changes nothing visible still reports the wait for the next frame
 on any surface.
+`ui-trace keys missed a frame N` counts key presses that had arrived when a
+frame was drawn without them, because the shell hands input to the widgets after
+the frame. Such a key waits one more display refresh. Frames on any surface
+count, so with a popup or a second window open this is an upper bound.
 `ui-trace startup STEP MS` gives how long the process had been running at each
 step of a launch: the window lease, the daemon's answer, the saved workspace,
 the application's start, its window and its first frame, and once for every
@@ -307,6 +311,15 @@ launches. `ui-trace latency first conversations shown MS`, `channel shown MS`
 and `comparison shown MS` run from asking for a view to the first frame where
 nothing in the visible panes is still loading; opening another view first
 starts the time over. `palette shown MS` runs to the palette's first frame.
+`changes shown MS` runs from choosing a worktree whose Changes the window
+doesn't hold to the first frame that lists them, and `file shown MS` from
+choosing a file in a panel to the first frame with its text. Neither starts
+another over. In a window on another device, `ui-trace device connection N`
+counts each connection the window opens to it: the lines between two latencies
+say how many a step needed. To compare two revisions over a slow link, set
+[the fixture device's delay](fixtures.md#a-device), take the same steps
+with `--ui-trace`, and read the lines of both logs; run once without the delay
+too, to see that nothing got slower nearby.
 `scripts/native-evidence start SIDE --ui-trace` sets the variable for a session;
 the lines go to its `logs/ui-SIDE.log`. With the variable set, one thread writes
 these and the ordinary debug lines, so no timed step includes waiting for a busy
@@ -1091,11 +1104,11 @@ cost incremental.
 
 ## Idle retained actors
 
-Each retained Claude agent keeps a `cagents-native --cagents-native-actor`
-process alive between turns. An idle actor should not wake: its serve loop
-reaps adopted tool orphans when a child exits, read from a signalfd, and its
-`cagents-commands` cgroup sweeper backs off from 1 s to 8 s once a provider
-that reports its own activity has been quiet.
+Each Claude, Antigravity, Muse or Oh My Pi chat keeps a `cagents-native
+--cagents-native-actor` process alive between turns. An idle actor should not
+wake: its serve loop reaps adopted tool orphans when a child exits, read from a
+signalfd, and its `cagents-commands` cgroup sweeper backs off from 1 s to 8 s
+once a provider that reports its own activity has been quiet.
 
 `scripts/measure-idle-wakeups` counts context switches and on-CPU time per
 thread name from `/proc` alone, without signalling anything, so it is safe to
@@ -1188,6 +1201,16 @@ request for a fresh board re-reads every worktree. A project whose
 bookkeeping cannot be watched is polled: each worktree comes due on its own,
 every 15 s while live and every 120 s otherwise, with the refs at each poll
 and the worktree list every 120 s.
+
+GitHub is read with `gh`: two `gh pr list` calls per repository, plus a cached
+lookup for a checked-out branch whose pull request someone else opened. While
+a board is being read, listings refresh every 30 seconds; otherwise every 10
+minutes, enough to keep merges and pins current. Failures back off, and a
+project without a GitHub remote is asked again hourly. `--fresh` reuses a scan
+or listing from the last five seconds. It, and a merge made in cagents, also ask
+sooner about checked-out branches with someone else's pull request or none: one
+batch of up to 50, leaving out those whose pull request merged at the commit
+checked out.
 
 Before, a project past the budget re-read every worktree's status every
 120 s and a covered one every 10 minutes, and the publisher reassembled a

@@ -36,11 +36,11 @@ pub(in crate::app) enum UpdateWait {
 }
 
 pub(super) const RESTORING_TITLE: &str = "Reopening after the update";
-pub(super) const HELD_TITLE: &str = "Held after the update";
+pub(super) const HELD_TITLE: &str = "Not reopened after the update";
 const RESTORING: &str = "cagents is still reopening chats after the update.";
 /// The hold lasts as long as the daemon that holds it, so nothing here says
 /// it ends by itself.
-const HELD: &str = "The update couldn't reopen every chat, so cagents is holding them as they were. Nothing was closed or deleted.";
+const HELD: &str = "The update couldn't reopen some chats. Any that were still running were left running, and nothing was deleted.";
 
 /// How the reader ends a hold. A pane may learn of it after the window's
 /// retained notice is gone, so it carries the same steps. In a window showing
@@ -51,7 +51,9 @@ fn held_steps(device: Option<&str>) -> String {
         || "run \"cagents daemon stop\" and reopen cagents".to_owned(),
         |device| format!("run \"cagents daemon stop\" on {device} and reopen cagents here"),
     );
-    format!("To end the hold, let what is held finish, or close it, then {stop}.")
+    format!(
+        "To get them back, let the chats and terminals that weren't reopened finish or close them, then {stop}. That also closes any you started since."
+    )
 }
 
 /// The name of the device this window shows, if it isn't this computer.
@@ -84,10 +86,10 @@ impl UpdateWait {
                 "Your message is kept here, and you can send it once that finishes."
             }
             (Self::Held, false) => {
-                "The update couldn't reopen every chat, so cagents is holding this one as it was. Nothing was closed or deleted, and any unsent message is kept here. New chats can start meanwhile."
+                "The update couldn't reopen some chats, and this is one of them. Nothing was deleted, and any unsent message is kept here. You can start new chats meanwhile."
             }
             (Self::Held, true) => {
-                "Your message wasn't sent and is kept here: cagents is holding chats from the update, and this one can't start during the hold."
+                "Your message wasn't sent and is kept here: the update couldn't reopen some chats, and this one can't start until that is settled."
             }
             // The action is on the button beside it, whose label differs
             // between a pane and a pane that has no conversation yet.
@@ -328,6 +330,11 @@ impl Cagents {
                 } else {
                     let target = runtime.target;
                     let session = runtime.session.clone();
+                    // Nobody asked for one that this window never connected
+                    // to and only went back to as it opened.
+                    let restoring = runtime.handle().is_none()
+                        && runtime.connect == saved_view::Connect::Unasked
+                        && session.launch.opens_saved_history();
                     // An agent's pane rejoins the agent the daemon restored,
                     // and starts nothing beside it (see `reattach`).
                     if self.chat_awaiting_admission(card) {
@@ -339,6 +346,15 @@ impl Cagents {
                         // Nothing is left for a later release to retry.
                         self.chat_ui.blocked_starts.remove(&card);
                         self.chat_connection_lost(card, Instant::now())
+                    } else if restoring
+                        && self.chat_retry_intent(card, &session) == chat::Intent::Restore
+                    {
+                        self.chat_ui.blocked_starts.remove(&card);
+                        if let Some(runtime) = self.chat_runtime_mut(target) {
+                            runtime.error = None;
+                            runtime.connect = saved_view::Connect::Restoring;
+                        }
+                        self.start_chat(card, session, chat::Intent::Restore, None, false)
                     } else {
                         self.handle_chat_ui_inner(Action::Reconnect(target))
                     });
@@ -562,11 +578,11 @@ mod tests {
     fn the_steps_for_ending_a_hold_name_the_device_the_window_shows() {
         assert_eq!(
             held_steps(Some("build-host")),
-            "To end the hold, let what is held finish, or close it, then run \"cagents daemon stop\" on build-host and reopen cagents here."
+            "To get them back, let the chats and terminals that weren't reopened finish or close them, then run \"cagents daemon stop\" on build-host and reopen cagents here. That also closes any you started since."
         );
         assert_eq!(
             held_steps(None),
-            "To end the hold, let what is held finish, or close it, then run \"cagents daemon stop\" and reopen cagents."
+            "To get them back, let the chats and terminals that weren't reopened finish or close them, then run \"cagents daemon stop\" and reopen cagents. That also closes any you started since."
         );
     }
 }

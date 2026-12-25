@@ -5,7 +5,8 @@ use crate::app::chat_ui::test_support::{
     click, coded_key, laid_out, mount_focused, mounted_chat, operated, said, texts,
 };
 use crate::app::chat_ui::tests::chat_runtime;
-use crate::app::dialog_ui::tests::key_press;
+use crate::app::dialog_ui::tests::{key_control, key_press};
+use crate::chat::waiting_work::{For, Sender};
 
 mod completion_choices;
 
@@ -672,6 +673,318 @@ fn the_antigravity_composer_note_offers_to_copy_the_draft_to_a_new_chat() {
     assert!(button_bounds(&accessible, "Copy draft to new chat").is_none());
 }
 
+#[test]
+fn the_missing_provider_composer_note_offers_install_or_open_accounts() {
+    use iced::advanced::{Layout, mouse};
+
+    let (runtime, _handle) = frame_cost::live_runtime(&[]);
+    let renderer = crate::app::tests::headless_renderer();
+    let viewport = iced::Rectangle::with_size(iced::Size::new(520.0, 800.0));
+    let text = "Claude Code isn't installed on this computer. Install it to start this chat.";
+
+    let mut element = runtime
+        .composer_note_view(
+            Some(ProviderNote {
+                text: text.into(),
+                action: MissingCliAction::Install { installing: false },
+            }),
+            true,
+        )
+        .unwrap();
+    let (mut tree, node) = laid_out(&mut element, &renderer, viewport.size());
+    let accessible =
+        element
+            .as_widget()
+            .a11y_nodes(Layout::new(&node), &tree, mouse::Cursor::Unavailable);
+    let install = button_bounds(&accessible, "Install Claude Code")
+        .expect("local missing-CLI draft note offers Install");
+    let mut messages = vec![];
+    click(
+        &mut element,
+        &mut tree,
+        Layout::new(&node),
+        &renderer,
+        mouse::Cursor::Available(centre(install)),
+        &viewport,
+        &mut messages,
+    );
+    assert!(
+        matches!(
+            messages.as_slice(),
+            [Message::AccountUi(crate::app::account_ui::Action::Install(
+                Provider::Claude
+            ))]
+        ),
+        "install button triggers account install: {messages:?}"
+    );
+
+    let mut element = runtime
+        .composer_note_view(
+            Some(ProviderNote {
+                text: text.into(),
+                action: MissingCliAction::Install { installing: true },
+            }),
+            true,
+        )
+        .unwrap();
+    let (tree, node) = laid_out(&mut element, &renderer, viewport.size());
+    let accessible =
+        element
+            .as_widget()
+            .a11y_nodes(Layout::new(&node), &tree, mouse::Cursor::Unavailable);
+    assert!(
+        button_bounds(&accessible, "Installing…").is_some(),
+        "in-progress install labels the draft note button as Installing…"
+    );
+
+    let mut element = runtime
+        .composer_note_view(
+            Some(ProviderNote {
+                text: "Claude Code isn't installed on fw16. Install it there to start this chat."
+                    .into(),
+                action: MissingCliAction::OpenAccounts,
+            }),
+            true,
+        )
+        .unwrap();
+    let (mut tree, node) = laid_out(&mut element, &renderer, viewport.size());
+    let accessible =
+        element
+            .as_widget()
+            .a11y_nodes(Layout::new(&node), &tree, mouse::Cursor::Unavailable);
+    let accounts = button_bounds(&accessible, "Open Accounts")
+        .expect("remote missing-CLI draft note offers Open Accounts");
+    let mut messages = vec![];
+    click(
+        &mut element,
+        &mut tree,
+        Layout::new(&node),
+        &renderer,
+        mouse::Cursor::Available(centre(accounts)),
+        &viewport,
+        &mut messages,
+    );
+    assert!(
+        matches!(
+            messages.as_slice(),
+            [Message::AccountUi(crate::app::account_ui::Action::OpenPane)]
+        ),
+        "accounts button opens Accounts pane: {messages:?}"
+    );
+}
+
+#[test]
+fn missing_cli_controls_stay_visible_while_waiting_for_account_home_or_workspace() {
+    use iced::advanced::{Layout, mouse};
+
+    let (mut runtime, _handle) = frame_cost::live_runtime(&[]);
+    runtime.replace_draft(text_editor::Content::with_text("Keep this draft"));
+    let message = "Claude Code isn't installed on this computer. Install it, then try again.";
+    runtime.error = Some(message.into());
+    runtime.missing_cli_failure = Some((Provider::Claude, message.into()));
+    runtime.refresh_failure_ui();
+
+    assert_eq!(runtime.missing_cli_provider(), Some(Provider::Claude));
+    assert_eq!(runtime.failure_ui.incidents.len(), 1);
+    assert!(
+        runtime.failure_ui.incidents[0].active_recovery,
+        "missing-CLI controls disclose the local error so the transcript leaves it out"
+    );
+
+    let renderer = crate::app::tests::headless_renderer();
+    let shortcuts = crate::settings::KeyboardShortcuts::default();
+    let viewport = iced::Rectangle::with_size(iced::Size::new(640.0, 800.0));
+    let view = |waiting_for_account_home: bool,
+                waiting_for_workspace: bool,
+                missing_cli_action: MissingCliAction| {
+        runtime.view_with_resets(
+            None,
+            false,
+            true,
+            crate::settings::default_context_usage_display(),
+            crate::settings::ComposerStatusBar::default(),
+            &shortcuts,
+            viewport.width,
+            viewport.height,
+            0.0,
+            Place::default(),
+            true,
+            None,
+            vec![],
+            None,
+            None,
+            true,
+            None,
+            missing_cli_action,
+            waiting_for_account_home,
+            waiting_for_workspace,
+            None,
+            true,
+            None,
+            Vec::new(),
+            None,
+            1.0,
+        )
+    };
+
+    // Waiting for an Antigravity account home still keeps the missing-CLI
+    // error and its install action visible, without offering a blocked retry.
+    let mut element = view(true, false, MissingCliAction::Install { installing: false });
+    let (mut tree, node) = laid_out(&mut element, &renderer, viewport.size());
+    let accessible =
+        element
+            .as_widget()
+            .a11y_nodes(Layout::new(&node), &tree, mouse::Cursor::Unavailable);
+    let drawn = operated(&mut element, &mut tree, &node, &renderer, Texts::default()).0;
+    assert_eq!(
+        drawn.iter().filter(|line| line.as_str() == message).count(),
+        1,
+        "missing-CLI error must appear once while waiting for account home: {drawn:?}"
+    );
+    assert!(
+        button_bounds(&accessible, "Try again").is_none(),
+        "blocked retry stays hidden while waiting for account home"
+    );
+    let install = button_bounds(&accessible, "Install Claude Code")
+        .expect("install action remains available while waiting for account home");
+    let mut messages = vec![];
+    click(
+        &mut element,
+        &mut tree,
+        Layout::new(&node),
+        &renderer,
+        mouse::Cursor::Available(centre(install)),
+        &viewport,
+        &mut messages,
+    );
+    // A press anywhere else lets go of what is selected in the composer.
+    messages.retain(|message| {
+        !matches!(
+            message,
+            Message::ChatUi(Action::Composer(_, text_editor::Action::ClearSelection))
+        )
+    });
+    assert!(
+        matches!(
+            messages.as_slice(),
+            [Message::AccountUi(crate::app::account_ui::Action::Install(
+                Provider::Claude
+            ))]
+        ),
+        "install button still triggers account install: {messages:?}"
+    );
+
+    // Even after Accounts detects the CLI as installed, waiting for the
+    // account home still keeps the error visible without a blocked retry.
+    let mut element = view(true, false, MissingCliAction::Installed);
+    let (mut tree, node) = laid_out(&mut element, &renderer, viewport.size());
+    let accessible =
+        element
+            .as_widget()
+            .a11y_nodes(Layout::new(&node), &tree, mouse::Cursor::Unavailable);
+    let drawn = operated(&mut element, &mut tree, &node, &renderer, Texts::default()).0;
+    assert_eq!(
+        drawn.iter().filter(|line| line.as_str() == message).count(),
+        1,
+        "missing-CLI error stays visible once installed while waiting for account home: {drawn:?}"
+    );
+    assert!(button_bounds(&accessible, "Open Accounts").is_some());
+    assert!(button_bounds(&accessible, "Try again").is_none());
+
+    // Waiting for a workspace keeps the missing-CLI error and install action
+    // visible while replacing Try again with the workspace wait notice.
+    let mut element = view(false, true, MissingCliAction::Install { installing: false });
+    let (mut tree, node) = laid_out(&mut element, &renderer, viewport.size());
+    let accessible =
+        element
+            .as_widget()
+            .a11y_nodes(Layout::new(&node), &tree, mouse::Cursor::Unavailable);
+    let drawn = operated(&mut element, &mut tree, &node, &renderer, Texts::default()).0;
+    assert_eq!(
+        drawn.iter().filter(|line| line.as_str() == message).count(),
+        1,
+        "missing-CLI error stays visible while waiting for workspace: {drawn:?}"
+    );
+    assert!(
+        drawn.iter().any(|line| line == WAITING_FOR_WORKSPACE),
+        "workspace wait caption replaces Try again: {drawn:?}"
+    );
+    assert!(button_bounds(&accessible, "Install Claude Code").is_some());
+    assert!(button_bounds(&accessible, "Try again").is_none());
+
+    // Outside those holds, normal missing-CLI controls offer Install and Try
+    // again without duplicating the error text in the transcript (#10711).
+    let mut element = view(
+        false,
+        false,
+        MissingCliAction::Install { installing: false },
+    );
+    let (mut tree, node) = laid_out(&mut element, &renderer, viewport.size());
+    let accessible =
+        element
+            .as_widget()
+            .a11y_nodes(Layout::new(&node), &tree, mouse::Cursor::Unavailable);
+    let drawn = operated(&mut element, &mut tree, &node, &renderer, Texts::default()).0;
+    assert_eq!(
+        drawn.iter().filter(|line| line.as_str() == message).count(),
+        1,
+        "normal missing-CLI view renders the error once without transcript duplication: {drawn:?}"
+    );
+    assert!(button_bounds(&accessible, "Install Claude Code").is_some());
+    assert!(button_bounds(&accessible, "Try again").is_some());
+}
+
+#[test]
+fn missing_cli_error_returns_to_transcript_when_closed_elsewhere() {
+    let (mut runtime, _handle) = frame_cost::live_runtime(&[]);
+    let message = "Claude Code isn't installed on this computer. Install it, then try again.";
+    runtime.error = Some(message.into());
+    runtime.missing_cli_failure = Some((Provider::Claude, message.into()));
+    runtime.refresh_failure_ui();
+    assert!(runtime.failure_ui.incidents[0].active_recovery);
+
+    runtime.closed_elsewhere = true;
+    assert!(runtime.reconcile_failure_ui());
+    assert_eq!(runtime.missing_cli_provider(), None);
+    assert_eq!(runtime.failure_ui.incidents.len(), 1);
+    assert!(!runtime.failure_ui.incidents[0].active_recovery);
+
+    let shortcuts = crate::settings::KeyboardShortcuts::default();
+    let mut element = runtime.view_with_resets(
+        None,
+        false,
+        true,
+        crate::settings::default_context_usage_display(),
+        crate::settings::ComposerStatusBar::default(),
+        &shortcuts,
+        640.0,
+        800.0,
+        0.0,
+        Place::default(),
+        true,
+        None,
+        vec![],
+        None,
+        None,
+        true,
+        None,
+        MissingCliAction::Install { installing: false },
+        false,
+        false,
+        None,
+        true,
+        None,
+        Vec::new(),
+        None,
+        1.0,
+    );
+    let drawn = texts(&mut element, iced::Size::new(640.0, 800.0));
+    assert!(
+        drawn.iter().any(|line| line.contains(message)),
+        "closed-elsewhere transcript keeps the missing-CLI error visible: {drawn:?}"
+    );
+}
+
 type TextState = iced::advanced::widget::text::State<
     <cosmic::Renderer as iced::advanced::text::Renderer>::Paragraph,
 >;
@@ -869,7 +1182,7 @@ fn saved_history_composer_offers_attachment_in_its_actions_without_enabling_send
         // menu starts keyboard focus on it.
         runtime.composer_actions = true;
         assert_eq!(
-            runtime.composer_action_rows(transitioning),
+            runtime.composer_action_rows(transitioning, false),
             [(ComposerRow::Attach, !transitioning)]
         );
         let mut element = runtime.view(
@@ -1135,54 +1448,60 @@ fn a_question_offers_a_box_to_type_in_only_where_the_agent_takes_typed_text() {
         choices_only,
     };
     let question = "Which color should I use?";
-    let request = chat::Request {
-        kind: chat::RequestKind::Question,
-        id: "ask".into(),
-        title: "Questions".into(),
-        description: chat::CLAUDE_QUESTION_WAITING.into(),
-        fields: vec![
-            field("closed", vec![choice("warm"), choice("dry")], true),
-            chat::Field {
-                label: "Color".into(),
-                description: question.into(),
-                ..field(question, vec![choice("green"), choice("red")], false)
-            },
-            // A field with nothing to choose takes text whatever it says.
-            field("plain", vec![], true),
-        ],
-        actions: vec![choice("accept")],
-        subject: None,
-    };
     let answers = Answers::new();
     let target = Target {
         card: CardId::new(),
         generation: 1,
     };
     let answer_context = AnswerContext::fixture(TerminalId::new());
-    let mut element = RequestCard::new(target, answer_context.clone(), &request, &answers).view();
     let renderer = crate::app::tests::headless_renderer();
-    let (mut tree, node) = laid_out(&mut element, &renderer, iced::Size::new(520.0, 1000.0));
-    let inputs = operated(&mut element, &mut tree, &node, &renderer, Inputs::default());
-    let typed_into: Vec<&str> = ["closed", question, "plain"]
-        .into_iter()
-        .enumerate()
-        .filter(|(index, _)| {
-            inputs
-                .0
-                .contains(&Some(question_text_id(target, &request, *index)))
-        })
-        .map(|(_, field)| field)
-        .collect();
-    assert_eq!(typed_into, [question, "plain"], "{:?}", inputs.0);
-    let nodes =
-        element
-            .as_widget()
-            .a11y_nodes(Layout::new(&node), &tree, mouse::Cursor::Unavailable);
-    let names: Vec<_> = a11y_nodes(&nodes)
-        .filter(|node| node.node().role() == iced_accessibility::accesskit::Role::TextInput)
-        .filter_map(|node| node.node().label())
-        .collect();
-    assert_eq!(names, [question, "plain"]);
+    for waiting in [
+        chat::CLAUDE_QUESTION_WAITING,
+        chat::CLAUDE_SINGLE_QUESTION_WAITING,
+    ] {
+        let request = chat::Request {
+            kind: chat::RequestKind::Question,
+            id: "ask".into(),
+            title: "Questions".into(),
+            description: waiting.into(),
+            fields: vec![
+                field("closed", vec![choice("warm"), choice("dry")], true),
+                chat::Field {
+                    label: "Color".into(),
+                    description: question.into(),
+                    ..field(question, vec![choice("green"), choice("red")], false)
+                },
+                // A field with nothing to choose takes text whatever it says.
+                field("plain", vec![], true),
+            ],
+            actions: vec![choice("accept")],
+            subject: None,
+        };
+        let mut element =
+            RequestCard::new(target, answer_context.clone(), &request, &answers).view();
+        let (mut tree, node) = laid_out(&mut element, &renderer, iced::Size::new(520.0, 1000.0));
+        let inputs = operated(&mut element, &mut tree, &node, &renderer, Inputs::default());
+        let typed_into: Vec<&str> = ["closed", question, "plain"]
+            .into_iter()
+            .enumerate()
+            .filter(|(index, _)| {
+                inputs
+                    .0
+                    .contains(&Some(question_text_id(target, &request, *index)))
+            })
+            .map(|(_, field)| field)
+            .collect();
+        assert_eq!(typed_into, [question, "plain"], "{waiting}: {:?}", inputs.0);
+        let nodes =
+            element
+                .as_widget()
+                .a11y_nodes(Layout::new(&node), &tree, mouse::Cursor::Unavailable);
+        let names: Vec<_> = a11y_nodes(&nodes)
+            .filter(|node| node.node().role() == iced_accessibility::accesskit::Role::TextInput)
+            .filter_map(|node| node.node().label())
+            .collect();
+        assert_eq!(names, [question, "plain"], "{waiting}");
+    }
 
     // A refusal can carry a note, whose box waits to be asked for.
     let approval = chat::Request {
@@ -1217,6 +1536,110 @@ fn a_question_offers_a_box_to_type_in_only_where_the_agent_takes_typed_text() {
             ["allow", "deny", "Deny with a note"]
         };
         assert_eq!(buttons, expected);
+    }
+}
+
+/// Unchosen answers without a mark read as plain text, and nothing told one
+/// answer from several.
+#[test]
+fn every_answer_carries_a_mark_and_stays_one_control() {
+    use iced::advanced::{
+        Layout, mouse,
+        widget::{Operation, operation::Focusable},
+    };
+    use iced_accessibility::accesskit::Role;
+
+    /// How many controls Tab stops at.
+    #[derive(Default)]
+    struct Stops(usize);
+    impl Operation for Stops {
+        fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
+            visit(self);
+        }
+        fn focusable(
+            &mut self,
+            _: Option<&widget::Id>,
+            _: iced::Rectangle,
+            state: &mut dyn Focusable,
+        ) {
+            self.0 += usize::from(state.is_focus_stop());
+        }
+    }
+
+    /// The squares the size of a mark in `layout`.
+    fn marks(layout: Layout<'_>) -> usize {
+        let size = f32::from(design::ROW_ICON_SIZE);
+        if layout.bounds().size() == iced::Size::new(size, size) {
+            return 1;
+        }
+        layout.children().map(marks).sum()
+    }
+
+    let answer = |id: &str| chat::Choice {
+        id: id.into(),
+        label: format!("The {id} one"),
+        description: "What it means.".into(),
+    };
+    let target = Target {
+        card: CardId::new(),
+        generation: 1,
+    };
+    let context = AnswerContext::fixture(TerminalId::new());
+    let renderer = crate::app::tests::headless_renderer();
+    for multiple in [false, true] {
+        let request = chat::Request {
+            kind: chat::RequestKind::Question,
+            id: "ask".into(),
+            title: "Questions".into(),
+            description: String::new(),
+            fields: vec![chat::Field {
+                id: "color".into(),
+                label: "Color".into(),
+                description: String::new(),
+                choices: ["green", "red", "blue"].map(answer).to_vec(),
+                multiple,
+                secret: false,
+                initial: String::new(),
+                choices_only: true,
+            }],
+            actions: vec![],
+            subject: None,
+        };
+        for chosen in [None, Some("red")] {
+            let answers: Answers = chosen
+                .map(|id| {
+                    let answer = FieldValue {
+                        chosen: vec![id.to_owned()],
+                        typed: String::new(),
+                    };
+                    (("ask".to_owned(), "color".to_owned()), answer)
+                })
+                .into_iter()
+                .collect();
+            let mut element = field_view(target, &context, &request, 0, &answers, true, true);
+            let (mut tree, node) = laid_out(&mut element, &renderer, iced::Size::new(520.0, 600.0));
+            let case = format!("several: {multiple}, chosen: {chosen:?}");
+            assert_eq!(marks(Layout::new(&node)), 3, "{case}");
+
+            let stops = operated(&mut element, &mut tree, &node, &renderer, Stops::default());
+            assert_eq!(stops.0, 3, "{case}");
+
+            let heard = element.as_widget().a11y_nodes(
+                Layout::new(&node),
+                &tree,
+                mouse::Cursor::Unavailable,
+            );
+            let controls: Vec<_> = a11y_nodes(&heard)
+                .map(|node| node.node().role())
+                .filter(|role| matches!(role, Role::Button | Role::CheckBox | Role::RadioButton))
+                .collect();
+            let row = if multiple {
+                Role::Button
+            } else {
+                Role::RadioButton
+            };
+            assert_eq!(controls, [row; 3], "{case}");
+        }
     }
 }
 
@@ -1746,6 +2169,114 @@ fn a_chat_shown_again_catches_up_with_what_it_missed() {
     }
 }
 
+/// The window follows what arrives, and would push out what a reader reads.
+/// One left at the first line of an answer takes it over with the first notch
+/// from there, whichever way, and further notches cost the model nothing.
+#[test]
+fn a_reader_left_at_an_answer_says_once_that_they_read_on() {
+    let long = "One line of a long answer.\n\n".repeat(80);
+    for (y, expected) in [(-40.0, Page::Newer), (40.0, Page::Earlier)] {
+        let mut reader = NativeReader::new(&[
+            said("before", chat::Role::Assistant, long.clone()),
+            said("prompt", chat::Role::User, "Why?"),
+            said("answer", chat::Role::Assistant, long.clone()),
+        ]);
+        reader.drain();
+        drop(reader.fresh_frame());
+        reader.lay_out();
+        let rest = reader.runtime().scroll_memory.resting();
+        assert_eq!(rest.expect("rests at its first line").message, "answer");
+
+        let mut frame = reader.frame();
+        let over = iced::mouse::Cursor::Available(frame.read().viewport.center());
+        let mut notch = || {
+            let wheel = iced::mouse::Event::WheelScrolled {
+                delta: iced::mouse::ScrollDelta::Pixels { x: 0.0, y },
+            };
+            let messages = frame.update(iced::Event::Mouse(wheel), over);
+            messages
+                .into_iter()
+                .filter_map(|message| match message {
+                    Message::ChatUi(Action::Scrolled(_, None, _, direction)) => direction,
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(notch(), [expected]);
+        assert!(notch().is_empty());
+    }
+}
+
+/// Behind a subagent's transcript the conversation is as much out of sight as
+/// behind another chat, until the reader is back at it. A window held where
+/// they read is as they left it.
+#[test]
+fn one_back_from_a_subagent_catches_up_with_what_they_missed() {
+    use crate::app::chat_ui::tests::subagent;
+
+    let show = |reader: &mut NativeReader, id: Option<&str>| {
+        let runtime = reader.runtime_mut();
+        runtime.select_subagent(id.map(str::to_owned));
+        // One comes that says nothing new.
+        runtime.refresh();
+    };
+    let shown_again = |reader: &mut NativeReader| {
+        reader.runtime_mut().set_visible(false).unwrap();
+        reader.runtime_mut().set_visible(true).unwrap();
+        reader.handle.deliver_unchanged_for_test();
+        reader.runtime_mut().refresh();
+    };
+    let steps: [(&str, bool, &dyn Fn(&mut NativeReader)); 7] = [
+        ("at a subagent", true, &|_| {}),
+        ("at one from a held window", false, &|_| {}),
+        (
+            "at one from a held window, shown again",
+            false,
+            &shown_again,
+        ),
+        ("at another", true, &|reader| show(reader, Some("other"))),
+        ("at one in a chat shown again", true, &shown_again),
+        ("back before it", false, &|reader| show(reader, None)),
+        ("back as the subagent is gone", false, &|reader| {
+            reader.publish(|snapshot| snapshot.subagents.clear());
+        }),
+    ];
+    for (place, missed, step) in steps {
+        let long = "One line of a long answer.\n\n".repeat(80);
+        let mut reader = NativeReader::new(&[
+            said("prompt", chat::Role::User, "Why?"),
+            said("answer", chat::Role::Assistant, long),
+        ]);
+        reader.publish(|snapshot| {
+            snapshot.subagents = ["scout", "other"]
+                .map(|id| {
+                    let asked = Arc::new(said("asked", chat::Role::User, "Look into it"));
+                    subagent(id, chat::ToolStatus::Running, vec![asked])
+                })
+                .into();
+        });
+        reader.drain();
+        drop(reader.fresh_frame());
+        reader.lay_out();
+        let rest = reader.runtime().scroll_memory.resting();
+        assert_eq!(rest.expect("rests at its first line").message, "answer");
+
+        reader.runtime_mut().window_held = place.contains("held window");
+        show(&mut reader, Some("scout"));
+        step(&mut reader);
+        reader.publish(|snapshot| {
+            let reply = said("reply", chat::Role::User, "And then?");
+            snapshot.items.push(Arc::new(reply));
+        });
+        show(&mut reader, None);
+        assert_eq!(
+            reader.runtime().scroll_memory.catching_up(),
+            missed,
+            "{place}"
+        );
+    }
+}
+
 /// A reply or prompt shorter than its Copy and time keeps those on one line,
 /// as wide as they are drawn alone, rather than wrapping them into the
 /// message's own width over the message (#7686): a prompt's beneath it, at
@@ -2077,6 +2608,8 @@ fn native_cost_estimates_are_labeled_and_partial_coverage_is_explicit() {
     });
     assert_eq!(label, "$0.03 est.");
     assert!(tooltip.contains("ChatGPT plan usage is not billed per token"));
+    let checked = format!("Rates checked {}.", crate::chat::pricing::RATES_CHECKED);
+    assert!(tooltip.contains(&checked), "{tooltip}");
     let (label, tooltip) = cost_estimate_label(crate::chat::pricing::CostEstimate {
         microusd: 1_000,
         partial: true,
@@ -2092,8 +2625,19 @@ fn fast_mode_explains_preference_and_cooldown_without_protocol_terms() {
         disabled_reason: Some("sdk_opt_in_required".into()),
     };
     assert!(preference.changeable());
-    assert!(fast_mode_tooltip(&preference).starts_with("Enable faster responses"));
+    assert_eq!(
+        fast_mode_tooltip(&preference),
+        "Enable faster responses for subsequent turns. This can use more of your usage limit or cost more."
+    );
     assert!(!fast_mode_tooltip(&preference).contains("sdk"));
+    let default_off = crate::chat::FastMode {
+        state: crate::chat::FastModeState::Off,
+        disabled_reason: None,
+    };
+    assert_eq!(
+        fast_mode_tooltip(&default_off),
+        "Use the agent's faster mode for subsequent turns. It can use more of your usage limit or cost more."
+    );
     let cooldown = crate::chat::FastMode {
         state: crate::chat::FastModeState::Cooldown,
         disabled_reason: None,
@@ -2378,9 +2922,14 @@ fn a_turn_without_an_outcome_reads_as_unknown_not_finished() {
     runtime.finished_stamp.as_mut().unwrap().outcome = TurnOutcome::Finished;
     let mut published = (*runtime.snapshot).clone();
     published.generation += 1;
-    published.detail = "Turn failed".into();
+    published.detail = "Codex reported a system error".into();
     runtime.install_snapshot(Arc::new(published.clone()), None);
     assert_eq!(runtime.finished_outcome().label(), "Finished");
+    published.generation += 1;
+    published.detail = chat::TURN_FAILED.into();
+    runtime.install_snapshot(Arc::new(published.clone()), None);
+    assert_eq!(runtime.finished_outcome().label(), "Failed");
+    runtime.finished_stamp.as_mut().unwrap().outcome = TurnOutcome::Finished;
     published.generation += 1;
     published.detail = chat::TURN_OUTCOME_UNKNOWN.into();
     runtime.install_snapshot(Arc::new(published), None);
@@ -2742,13 +3291,14 @@ fn status_failure_button_opens_the_exact_transcript_and_multiple_failures_open_a
     let mut failed = native_child_fixture();
     failed.status = chat::ToolStatus::Failed;
     failed.description = "Check restart safety".into();
-    failed.detail = "The soak test crashed".into();
+    failed.detail = format!("The soak test crashed\n{}", "trace ".repeat(400));
     Arc::make_mut(&mut runtime.snapshot).subagents.push(failed);
     let mut renderer = crate::app::tests::headless_renderer();
     let mut ui = UserInterface::build(
         activity_row(
             TurnStateGlyph::Icon(Icon::Error),
             String::new(),
+            None,
             runtime.agent_failure_control(),
         ),
         iced::Size::new(800.0, 36.0),
@@ -2760,6 +3310,16 @@ fn status_failure_button_opens_the_exact_transcript_and_multiple_failures_open_a
         .find(|node| node.node().label() == Some("Open failed subagent: Check restart safety"))
         .and_then(|node| node.node().bounds())
         .expect("an actionable named failure");
+    let described = |nodes: &iced_accessibility::A11yTree, name: &str| {
+        a11y_nodes(nodes)
+            .find(|node| node.node().label() == Some(name))
+            .and_then(|node| node.node().description().map(str::to_owned))
+            .expect("a described failure")
+    };
+    // It describes itself by the start of the error, not all of it.
+    let said = described(&nodes, "Open failed subagent: Check restart safety");
+    assert!(said.starts_with("The soak test crashed"), "{said}");
+    assert!(said.chars().count() <= FAILURE_SPOKEN_CHARS + 1, "{said}");
     let pointer = iced::Point::new(
         (bounds.x0 + bounds.x1) as f32 / 2.0,
         (bounds.y0 + bounds.y1) as f32 / 2.0,
@@ -2801,6 +3361,7 @@ fn status_failure_button_opens_the_exact_transcript_and_multiple_failures_open_a
         activity_row(
             TurnStateGlyph::Icon(Icon::Error),
             String::new(),
+            None,
             runtime.agent_failure_control(),
         ),
         iced::Size::new(800.0, 36.0),
@@ -2812,6 +3373,12 @@ fn status_failure_button_opens_the_exact_transcript_and_multiple_failures_open_a
         .find(|node| node.node().label() == Some("Show 2 failed subagents in the inspector"))
         .and_then(|node| node.node().bounds())
         .expect("a control naming both failures");
+    let said = described(&nodes, "Show 2 failed subagents in the inspector");
+    assert!(
+        said.starts_with("First: Check restart safety: The soak test crashed"),
+        "{said}"
+    );
+    assert_eq!(said.matches("The soak test").count(), 1, "{said}");
     let pointer = iced::Point::new(
         (bounds.x0 + bounds.x1) as f32 / 2.0,
         (bounds.y0 + bounds.y1) as f32 / 2.0,
@@ -2850,12 +3417,187 @@ fn status_failure_button_opens_the_exact_transcript_and_multiple_failures_open_a
     assert!(app.pane_inspectors.is_open(target.card));
 }
 
+/// The time beside "Responding" counts from the message that asked for the
+/// turn, and is left out where the agent began the turn by itself.
+#[test]
+fn a_turn_that_only_writes_counts_from_the_message_that_began_it() {
+    use crate::app::chat_ui::tests::publish_runtime;
+
+    let said = |id: &str, role: chat::Role, at: u64| {
+        Arc::new(chat::Item {
+            id: id.into(),
+            role,
+            content: ItemContent::Text {
+                text: id.into(),
+                thinking: false,
+                phase: chat::Phase::Final,
+            },
+            started_at: Some(at),
+            at: Some(at),
+        })
+    };
+    let (mut runtime, handle) = frame_cost::live_runtime(&[]);
+    let counts = |runtime: &Runtime| {
+        let (glyph, label) = runtime.closing_activity(false, None).expect("it works");
+        let (shown, _) = runtime
+            .closing_line(glyph, label, false, None)
+            .expect("no row says so");
+        runtime.closing_elapsed(shown).is_some()
+    };
+
+    publish_runtime(&mut runtime, &handle, |snapshot| {
+        snapshot.ready = true;
+        snapshot.busy = true;
+        snapshot.turn_generation = 1;
+        snapshot.items.push(said("ask", chat::Role::User, 10_000));
+    });
+    assert_eq!(runtime.turn_began, Some(10_000), "nothing is written yet");
+    assert!(counts(&runtime));
+    publish_runtime(&mut runtime, &handle, |snapshot| {
+        snapshot
+            .items
+            .push(said("answer", chat::Role::Assistant, 20_000));
+    });
+    assert_eq!(runtime.turn_began, Some(10_000), "the same turn goes on");
+    assert!(counts(&runtime));
+
+    publish_runtime(&mut runtime, &handle, |snapshot| snapshot.busy = false);
+    assert_eq!(runtime.turn_began, None);
+
+    // Woken by itself, with an old message and its answer above.
+    publish_runtime(&mut runtime, &handle, |snapshot| {
+        snapshot.busy = true;
+        snapshot.turn_generation = 2;
+    });
+    assert_eq!(runtime.turn_began, None);
+    assert!(!counts(&runtime));
+
+    // The next message and the first words of its answer come at once.
+    publish_runtime(&mut runtime, &handle, |snapshot| {
+        snapshot.turn_generation = 3;
+        snapshot.items.push(said("next", chat::Role::User, 50_000));
+        snapshot
+            .items
+            .push(said("reply", chat::Role::Assistant, 52_000));
+    });
+    assert_eq!(runtime.turn_began, Some(50_000));
+}
+
+/// A message stopped before it had an answer began neither the turn after it
+/// nor one the agent begins by itself, and what ran in the background says it
+/// finished without having asked for anything.
+#[test]
+fn a_turn_counts_neither_from_a_stopped_message_nor_from_a_notice() {
+    use crate::app::chat_ui::tests::publish_runtime;
+
+    let user = |id: &str, content: ItemContent, at: u64| {
+        Arc::new(chat::Item {
+            id: id.into(),
+            role: chat::Role::User,
+            content,
+            started_at: Some(at),
+            at: Some(at),
+        })
+    };
+    let asks = |id: &str, at: u64| {
+        let content = ItemContent::Text {
+            text: id.into(),
+            thinking: false,
+            phase: chat::Phase::Final,
+        };
+        user(id, content, at)
+    };
+    let (mut runtime, handle) = frame_cost::live_runtime(&[]);
+    publish_runtime(&mut runtime, &handle, |snapshot| {
+        snapshot.ready = true;
+        snapshot.busy = true;
+        snapshot.turn_generation = 1;
+        snapshot.items.push(asks("stopped", 10_000));
+    });
+    assert_eq!(runtime.turn_began, Some(10_000));
+    publish_runtime(&mut runtime, &handle, |snapshot| snapshot.busy = false);
+
+    // The turn begins before its message is here.
+    publish_runtime(&mut runtime, &handle, |snapshot| {
+        snapshot.busy = true;
+        snapshot.turn_generation = 2;
+    });
+    assert_eq!(runtime.turn_began, None);
+    publish_runtime(&mut runtime, &handle, |snapshot| {
+        snapshot.items.push(asks("again", 610_000));
+    });
+    assert_eq!(runtime.turn_began, Some(610_000));
+
+    // Taken from the queue once that was answered, in the same turn.
+    publish_runtime(&mut runtime, &handle, |snapshot| {
+        let mut answer = Arc::unwrap_or_clone(asks("answer", 620_000));
+        answer.role = chat::Role::Assistant;
+        snapshot.items.push(Arc::new(answer));
+    });
+    assert_eq!(runtime.turn_began, Some(610_000));
+    publish_runtime(&mut runtime, &handle, |snapshot| {
+        snapshot.items.push(asks("queued", 900_000));
+    });
+    assert_eq!(runtime.turn_began, Some(900_000));
+
+    // A whole turn missed, and then one the agent begins by itself.
+    publish_runtime(&mut runtime, &handle, |snapshot| {
+        snapshot.busy = false;
+        snapshot.turn_generation = 3;
+        snapshot.items.push(asks("missed", 910_000));
+    });
+    publish_runtime(&mut runtime, &handle, |snapshot| {
+        snapshot.busy = true;
+        snapshot.turn_generation = 4;
+    });
+    assert_eq!(runtime.turn_began, None);
+    // An older page brings a message from before all that is shown.
+    publish_runtime(&mut runtime, &handle, |snapshot| {
+        snapshot.items.retain(|item| !item.reader_message());
+    });
+    publish_runtime(&mut runtime, &handle, |snapshot| {
+        snapshot.items.insert(0, asks("older", 5_000));
+    });
+    assert_eq!(runtime.turn_began, None);
+
+    // Opened at rest with its one message, long answered or not.
+    let (mut runtime, handle) = frame_cost::live_runtime(&[]);
+    publish_runtime(&mut runtime, &handle, |snapshot| {
+        snapshot.ready = true;
+        snapshot.items.push(asks("old", 10_000));
+    });
+    publish_runtime(&mut runtime, &handle, |snapshot| {
+        snapshot.busy = true;
+        snapshot.turn_generation = 1;
+    });
+    assert_eq!(runtime.turn_began, None);
+
+    let (mut runtime, handle) = frame_cost::live_runtime(&[]);
+    publish_runtime(&mut runtime, &handle, |snapshot| {
+        snapshot.ready = true;
+        snapshot.busy = true;
+        snapshot.turn_generation = 1;
+    });
+    publish_runtime(&mut runtime, &handle, |snapshot| {
+        let notice = ItemContent::Delivery {
+            kind: chat::DeliveryKind::Notice,
+            from: String::new(),
+            sender: String::new(),
+            summary: "Background command finished".into(),
+            body: String::new(),
+        };
+        snapshot.items.push(user("notice", notice, 600_000));
+    });
+    assert_eq!(runtime.turn_began, None);
+}
+
 #[test]
 fn long_activity_remains_one_line_in_a_narrow_pane() {
     let renderer = crate::app::tests::headless_renderer();
     let mut row = activity_row(
         TurnStateGlyph::Spinner,
         "7 subagents working\n1 waiting on background work · ".repeat(20),
+        None,
         None,
     );
     let (_, node) = laid_out(&mut row, &renderer, iced::Size::new(240.0, 200.0));
@@ -3342,11 +4084,13 @@ fn a_working_turn_shows_one_activity_indicator_on_its_newest_live_row() {
         height(activity_row(
             TurnStateGlyph::Spinner,
             "Thinking".into(),
+            None,
             None
         )),
         height(activity_row(
             TurnStateGlyph::WorkingDot,
             "1 subagent working".into(),
+            None,
             None
         ))
     );
@@ -3354,11 +4098,13 @@ fn a_working_turn_shows_one_activity_indicator_on_its_newest_live_row() {
         height(activity_row(
             TurnStateGlyph::Spinner,
             "Thinking".into(),
+            None,
             None
         )),
         height(turn_state_row(
             TurnStateGlyph::Icon(Icon::Check),
             "Finished 10 min ago".into(),
+            None,
             None,
             None
         ))
@@ -5345,6 +6091,36 @@ fn a_conversation_opened_for_the_first_time_shows_its_messages_together() {
     assert!(!shown.contains("Reading paragraph 0079"), "{shown}");
 }
 
+/// A chat that opens waits for no answer that is still being written, but one
+/// that opens at its end does: the answer can be longer than the pane.
+#[test]
+fn a_chat_left_at_its_end_waits_for_the_answer_that_is_being_written() {
+    let mut reader = NativeReader::new(&[]);
+    reader.publish(|snapshot| {
+        snapshot.items = vec![
+            Arc::new(said("asked", chat::Role::User, "Read it to me")),
+            Arc::new(cold_rich()),
+        ];
+    });
+    // Only now, as such an answer is prepared in the same update if it can be.
+    Arc::make_mut(&mut reader.runtime_mut().snapshot).busy = true;
+    assert!(reader.runtime().cache["cold-rich"].placeholder);
+    let memory = &reader.runtime().scroll_memory;
+    memory.request_edge(None, scroll::Edge::End);
+    assert!(memory.unread(None));
+
+    let mut frame = reader.fresh_frame();
+    redraw_at(&mut frame, std::time::Instant::now());
+    let waiting = reader_says(&frame);
+    assert!(!waiting.contains("Read it to me"), "{waiting}");
+    drop(frame);
+
+    reader.drain();
+    reader.lay_out();
+    let reading = reader.runtime().scroll_memory.reading(None).unwrap();
+    assert!(reading.at_end);
+}
+
 #[test]
 fn an_answer_that_arrives_while_read_hides_nothing() {
     let mut reader = NativeReader::new(&[said("asked", chat::Role::User, "Read it to me")]);
@@ -6012,6 +6788,297 @@ fn native_app_dispatches_home_end_and_latest_while_cold_placeholder_fits() {
             .abs()
                 <= 1.0,
             "original selected context retains its own explicit edge"
+        );
+    }
+}
+
+/// Pressing Escape with nothing to close or stop leaves the keyboard in the
+/// message box; Page Up, Page Down, Home and End still reach the
+/// conversation from there, including while a draft is read-only.
+#[test]
+fn composer_scroll_keys_move_the_conversation_while_keeping_keyboard_focus() {
+    use crate::app::dialog_ui::tests::focus_after_key;
+    use iced::keyboard::{Event, Modifiers, key::Named};
+
+    let mut reader = NativeReader::new(&[cold_rich()]);
+    let target = reader.target;
+    let card = target.card;
+    let composer = card_control_id(card, "chat-composer");
+    reader.drain();
+
+    let press = |key: Named, with: Modifiers| {
+        let mut event = key_press(key);
+        if let Event::KeyPressed { modifiers, .. } = &mut event {
+            *modifiers = with;
+        }
+        event
+    };
+
+    // Start in the middle of the transcript so Page Up, Page Down, Home and
+    // End each have room to move it.
+    let start = {
+        let mut frame = reader.fresh_frame();
+        frame.scroll_to(700.0);
+        let reading = frame.read();
+        assert!(reading.top > 500.0 && reading.top < reading.travel);
+        reading
+    };
+
+    // Escape with nothing to close or stop leaves focus in the empty message
+    // box, and Page Up / Page Down / Home / End all leave it uncaptured and
+    // scroll the conversation.
+    let (focused, captured) = focus_after_key(
+        card_view(&reader.app, target, 620.0),
+        composer.clone(),
+        press(Named::Escape, Modifiers::empty()),
+    );
+    assert!(!captured);
+    assert_eq!(focused, Some(composer.clone()));
+
+    let page_up = press(Named::PageUp, Modifiers::empty());
+    let (focused, captured) = focus_after_key(
+        card_view(&reader.app, target, 620.0),
+        composer.clone(),
+        page_up.clone(),
+    );
+    assert!(!captured);
+    assert_eq!(focused, Some(composer.clone()));
+    let task = reader
+        .app
+        .chat_scroll_key(&page_up)
+        .expect("plain Page Up scrolls the conversation");
+    let after_up = {
+        let mut frame = reader.frame();
+        frame.apply(task);
+        frame.read()
+    };
+    assert!(after_up.top < start.top, "{after_up:?} vs {start:?}");
+
+    let page_down = press(Named::PageDown, Modifiers::empty());
+    assert!(
+        !key_control(
+            card_view(&reader.app, target, 620.0),
+            composer.clone(),
+            page_down.clone(),
+        )
+        .1
+    );
+    let task = reader
+        .app
+        .chat_scroll_key(&page_down)
+        .expect("plain Page Down scrolls the conversation");
+    let after_down = {
+        let mut frame = reader.frame();
+        frame.apply(task);
+        frame.read()
+    };
+    assert!(
+        after_down.top > after_up.top,
+        "{after_down:?} vs {after_up:?}"
+    );
+
+    let home = press(Named::Home, Modifiers::empty());
+    assert!(
+        !key_control(
+            card_view(&reader.app, target, 620.0),
+            composer.clone(),
+            home.clone(),
+        )
+        .1
+    );
+    let task = reader
+        .app
+        .chat_scroll_key(&home)
+        .expect("plain Home on an empty draft scrolls to the start");
+    {
+        let mut frame = reader.frame();
+        frame.apply(task);
+        assert_eq!(frame.read().top, 0.0);
+    }
+
+    let end = press(Named::End, Modifiers::empty());
+    assert!(
+        !key_control(
+            card_view(&reader.app, target, 620.0),
+            composer.clone(),
+            end.clone(),
+        )
+        .1
+    );
+    let task = reader
+        .app
+        .chat_scroll_key(&end)
+        .expect("plain End on an empty draft scrolls to the end");
+    {
+        let mut frame = reader.frame();
+        frame.apply(task);
+        let reading = frame.read();
+        assert!((reading.top - reading.travel).abs() <= 1.0, "{reading:?}");
+    }
+
+    // Once there is a draft, plain Home and End move the caret in it instead
+    // of scrolling, while plain Page Up / Page Down still scroll.
+    reader
+        .runtime_mut()
+        .replace_draft(text_editor::Content::with_text("Line one\nLine two"));
+    for key in [Named::Home, Named::End] {
+        let (messages, captured) = key_control(
+            card_view(&reader.app, target, 620.0),
+            composer.clone(),
+            press(key, Modifiers::empty()),
+        );
+        assert!(captured, "{key:?} moves the caret in a non-empty draft");
+        assert!(
+            matches!(
+                messages.as_slice(),
+                [Message::ChatUi(Action::Composer(
+                    found,
+                    text_editor::Action::Move(_)
+                ))] if *found == target
+            ),
+            "{key:?}: {messages:?}"
+        );
+    }
+
+    // While the draft is read-only (for example, while the conversation
+    // closes or changes hands), Escape still keeps focus in the message box,
+    // plain Page Up / Page Down and primary+Home / End still scroll the
+    // conversation, and plain Home / End and Shift-selection stay in the
+    // draft.
+    reader.app.chat_ui.phases.insert(
+        card,
+        super::super::Phase::Closing {
+            target,
+            restart: None,
+        },
+    );
+    assert!(reader.app.chat_composer_read_only(card));
+    let read_only_start = {
+        let mut frame = reader.frame();
+        frame.scroll_to(700.0);
+        frame.read()
+    };
+
+    let (focused, captured) = focus_after_key(
+        card_view(&reader.app, target, 620.0),
+        composer.clone(),
+        press(Named::Escape, Modifiers::empty()),
+    );
+    assert!(!captured);
+    assert_eq!(focused, Some(composer.clone()));
+
+    let (focused, captured) = focus_after_key(
+        card_view(&reader.app, target, 620.0),
+        composer.clone(),
+        page_up.clone(),
+    );
+    assert!(
+        !captured,
+        "read-only composer leaves plain Page Up uncaptured"
+    );
+    assert_eq!(focused, Some(composer.clone()));
+    let task = reader
+        .app
+        .chat_scroll_key(&page_up)
+        .expect("plain Page Up scrolls from a read-only composer");
+    let after_ro_up = {
+        let mut frame = reader.frame();
+        frame.apply(task);
+        frame.read()
+    };
+    assert!(
+        after_ro_up.top < read_only_start.top,
+        "{after_ro_up:?} vs {read_only_start:?}"
+    );
+
+    assert!(
+        !key_control(
+            card_view(&reader.app, target, 620.0),
+            composer.clone(),
+            page_down.clone(),
+        )
+        .1,
+        "read-only composer leaves plain Page Down uncaptured"
+    );
+    let task = reader
+        .app
+        .chat_scroll_key(&page_down)
+        .expect("plain Page Down scrolls from a read-only composer");
+    let after_ro_down = {
+        let mut frame = reader.frame();
+        frame.apply(task);
+        frame.read()
+    };
+    assert!(
+        after_ro_down.top > after_ro_up.top,
+        "{after_ro_down:?} vs {after_ro_up:?}"
+    );
+
+    let primary_home = press(Named::Home, Modifiers::COMMAND);
+    assert!(
+        !key_control(
+            card_view(&reader.app, target, 620.0),
+            composer.clone(),
+            primary_home.clone(),
+        )
+        .1,
+        "read-only composer leaves Ctrl/Cmd+Home uncaptured"
+    );
+    let task = reader
+        .app
+        .chat_scroll_key(&primary_home)
+        .expect("Ctrl/Cmd+Home scrolls to start from a read-only composer");
+    {
+        let mut frame = reader.frame();
+        frame.apply(task);
+        assert_eq!(frame.read().top, 0.0);
+    }
+
+    let primary_end = press(Named::End, Modifiers::COMMAND);
+    assert!(
+        !key_control(
+            card_view(&reader.app, target, 620.0),
+            composer.clone(),
+            primary_end.clone(),
+        )
+        .1,
+        "read-only composer leaves Ctrl/Cmd+End uncaptured"
+    );
+    let task = reader
+        .app
+        .chat_scroll_key(&primary_end)
+        .expect("Ctrl/Cmd+End scrolls to end from a read-only composer");
+    {
+        let mut frame = reader.frame();
+        frame.apply(task);
+        let reading = frame.read();
+        assert!((reading.top - reading.travel).abs() <= 1.0, "{reading:?}");
+    }
+
+    // Plain Home / End and Shift-selection stay in the read-only draft.
+    for (key, modifiers) in [
+        (Named::Home, Modifiers::empty()),
+        (Named::End, Modifiers::empty()),
+        (Named::PageUp, Modifiers::SHIFT),
+        (Named::PageDown, Modifiers::SHIFT),
+        (Named::Home, Modifiers::COMMAND | Modifiers::SHIFT),
+        (Named::End, Modifiers::COMMAND | Modifiers::SHIFT),
+    ] {
+        let (messages, captured) = key_control(
+            card_view(&reader.app, target, 620.0),
+            composer.clone(),
+            press(key, modifiers),
+        );
+        assert!(
+            captured,
+            "{modifiers:?}+{key:?} stays in the read-only draft"
+        );
+        assert!(
+            matches!(
+                messages.as_slice(),
+                [Message::ChatUi(Action::ReadComposer(found, _))] if *found == target
+            ),
+            "{modifiers:?}+{key:?}: {messages:?}"
         );
     }
 }
@@ -7346,6 +8413,8 @@ pub(super) struct Laid {
     pub(super) placed_text: Vec<(iced::Rectangle, String)>,
     /// What assistive technology is told inside the footer.
     footer_names: Vec<String>,
+    /// How each of `footer_names` that has a description is described.
+    footer_descriptions: HashMap<String, String>,
     /// Where each of `footer_names` is drawn.
     footer_name_bounds: Vec<iced::Rectangle>,
     /// The far edge of whatever the footer draws, text or named glyph.
@@ -7370,6 +8439,20 @@ pub(super) fn lay_out(
 
 fn lay_out_with_status_bar(
     runtime: &Runtime,
+    width: f32,
+    place: Place,
+    status_bar: crate::settings::ComposerStatusBar,
+    accounts: Option<ChatAccounts>,
+    roles: &[&str],
+) -> Laid {
+    lay_out_in_transition(runtime, false, width, place, status_bar, accounts, roles)
+}
+
+/// [`lay_out_with_status_bar`], while the session connects or switches where
+/// `transitioning`.
+fn lay_out_in_transition(
+    runtime: &Runtime,
+    transitioning: bool,
     width: f32,
     place: Place,
     status_bar: crate::settings::ComposerStatusBar,
@@ -7414,7 +8497,7 @@ fn lay_out_with_status_bar(
     let shortcuts = crate::settings::KeyboardShortcuts::default();
     let mut element = runtime.view_with_resets(
         None,
-        false,
+        transitioning,
         true,
         crate::settings::default_context_usage_display(),
         status_bar,
@@ -7430,6 +8513,7 @@ fn lay_out_with_status_bar(
         None,
         true,
         None,
+        MissingCliAction::OpenAccounts,
         false,
         false,
         runtime.send_refusal(true).map(|(_, note)| note),
@@ -7480,6 +8564,13 @@ fn lay_out_with_status_bar(
         })
         .filter(|(bounds, _)| footer.contains(bounds.center()))
         .collect();
+    let footer_descriptions = a11y_nodes(&accessible)
+        .filter_map(|node| {
+            let node = node.node();
+            Some((node.label()?.to_owned(), node.description()?.to_owned()))
+        })
+        .filter(|(label, _)| named.iter().any(|(_, name)| name == label))
+        .collect();
     let all_text = probe.text.iter().map(|(_, text)| text.clone()).collect();
     let placed_text = probe.text.clone();
     let text: Vec<(iced::Rectangle, String)> = probe
@@ -7499,12 +8590,13 @@ fn lay_out_with_status_bar(
             .fold(f32::MIN, f32::max),
         footer_text: text.into_iter().map(|(_, text)| text).collect(),
         footer_name_bounds: named.iter().map(|(bounds, _)| *bounds).collect(),
+        footer_descriptions,
         footer_names: named.into_iter().map(|(_, name)| name).collect(),
     }
 }
 
 /// A settled conversation with every footer control a provider offers.
-pub(super) fn furnished_runtime() -> (Runtime, Arc<ClientHandle>) {
+pub(in crate::app::chat_ui) fn furnished_runtime() -> (Runtime, Arc<ClientHandle>) {
     let (mut runtime, handle) = frame_cost::live_runtime(&frame_cost::transcript(1));
     let snapshot = Arc::make_mut(&mut runtime.snapshot);
     snapshot.capabilities.model_selection = true;
@@ -7546,8 +8638,8 @@ fn fixture_accounts() -> ChatAccounts<'static> {
 }
 
 /// A draft says why it won't start on the reader's default only while Send
-/// may choose its account: one that names a skill or a command starts on the
-/// account it shows, and a started chat has its account already.
+/// may choose its account: one that is a command starts on the account it
+/// shows, and a started chat has its account already.
 #[test]
 fn a_draft_says_why_it_leaves_the_default_while_send_may_choose() {
     let (mut runtime, _handle) = furnished_runtime();
@@ -7566,7 +8658,7 @@ fn a_draft_says_why_it_leaves_the_default_while_send_may_choose() {
     for (draft, said) in [
         ("", accounts.rerouted),
         ("Fix the layout", accounts.rerouted),
-        ("/review the layout", None),
+        ("/review the layout", accounts.rerouted),
         ("/resume layout", None),
     ] {
         runtime.replace_draft(text_editor::Content::with_text(draft));
@@ -7674,7 +8766,7 @@ fn a_stop_waiting_for_confirmation_keeps_its_place_and_says_what_it_stops() {
         );
         let says = |laid: &Laid| {
             laid.text.iter().any(|text| {
-                text == "Press Stop or Esc again to cancel the turn and stop 2 background subagents"
+                text == "Press Stop or Esc again to stop the turn and its 2 background subagents"
             })
         };
         assert!(!says(&first));
@@ -7687,7 +8779,7 @@ fn a_stop_waiting_for_confirmation_keeps_its_place_and_says_what_it_stops() {
     assert!(!laid.controls.contains_key("chat-stop"));
     assert!(
         laid.text.iter().any(|text| {
-            text == "Press Esc again to cancel the turn and stop 2 background subagents"
+            text == "Press Esc again to stop the turn and its 2 background subagents"
         }),
         "{:?}",
         laid.text
@@ -7793,6 +8885,34 @@ fn a_draft_shows_one_send_in_place_of_stop() {
     );
 }
 
+/// A mode that waits for the turn under way never reads as the one that turn
+/// runs in.
+#[test]
+fn a_permission_mode_for_the_next_turn_says_so_in_the_footer() {
+    let (mut runtime, _handle) = furnished_runtime();
+    let snapshot = Arc::make_mut(&mut runtime.snapshot);
+    snapshot.busy = true;
+    snapshot.next_permission_mode = Some("default".into());
+    // A narrow footer cuts off the end, so what it leaves says it too.
+    for width in [900.0, 320.0] {
+        let laid = lay_out(&runtime, width, None, &["chat-permission-picker"]);
+        let text = laid.footer_text.join(" | ");
+        assert!(text.contains("Next turn: Ask before edits"), "{text}");
+        let names = laid.footer_names.join(" | ");
+        assert!(
+            names.contains("Choose permissions, now Auto-accept edits, next turn Ask before edits"),
+            "{names}"
+        );
+    }
+
+    // With no turn left to wait for, it is the one that counts.
+    Arc::make_mut(&mut runtime.snapshot).busy = false;
+    let laid = lay_out(&runtime, 900.0, None, &["chat-permission-picker"]);
+    let text = laid.footer_text.join(" | ");
+    assert!(text.contains("Ask before edits"), "{text}");
+    assert!(!text.contains("Next turn"), "{text}");
+}
+
 #[test]
 fn narrow_footer_keeps_its_controls_on_one_line_without_an_overflow() {
     let roles = ["chat-model-picker", "chat-permission-picker"];
@@ -7835,7 +8955,7 @@ fn narrow_footer_keeps_its_controls_on_one_line_without_an_overflow() {
         // A ring alone says nothing about whose allowance it is, so the
         // account is named down to a split pane.
         assert_eq!(text.contains("Synthetic account"), roomy, "{text}");
-        assert_eq!(text.contains("Claude Sonnet 4.5"), roomy, "{text}");
+        assert!(text.contains("Claude Sonnet 4.5"), "{text}");
         assert_eq!(text.contains("42% used"), roomy, "{text}");
         // Dollar spend is hidden by default until the user enables Cost in the
         // composer status bar settings.
@@ -7857,9 +8977,8 @@ fn narrow_footer_keeps_its_controls_on_one_line_without_an_overflow() {
         ] {
             assert!(names.contains(choice), "{choice:?} at {width}: {names}");
         }
-        assert_eq!(
+        assert!(
             names.contains("Account: Synthetic account with a long name"),
-            fit != FooterFit::Wide,
             "{names}"
         );
         let ring = laid
@@ -8041,6 +9160,183 @@ fn composer_status_bar_hides_branch_cost_and_schedule_by_default_and_toggles_eve
     assert_eq!(custom_menu.len(), ComposerStatusBarItem::ALL.len() + 2);
 }
 
+/// Under a split pane's width the model is still named, in the room the
+/// account's ring, the permission mode and the context ring leave it, and its
+/// name is the first thing cut.
+#[test]
+fn the_tightest_footer_names_the_model_where_it_has_room() {
+    let roles = [
+        "chat-account-picker",
+        "chat-model-picker",
+        "chat-permission-picker",
+    ];
+    let lay = |width: f32| {
+        let (mut runtime, _handle) = furnished_runtime();
+        runtime.connection = Connection::Draft;
+        let snapshot = Arc::make_mut(&mut runtime.snapshot);
+        snapshot.models[0].id = "default".into();
+        snapshot.models[0].label = "Default (Opus 5.5)".into();
+        snapshot.selected_model = Some("default".into());
+        snapshot.active_model = None;
+        snapshot.reasoning = None;
+        lay_out(&runtime, width, Some(fixture_accounts()), &roles)
+    };
+    // How much of the model's name is drawn. A default is named by what it
+    // resolves to, which is what a cut would take.
+    let named = |laid: &Laid| {
+        laid.placed_text
+            .iter()
+            .find(|(bounds, text)| text == "Opus 5.5" && laid.footer.contains(bounds.center()))
+            .map(|(bounds, _)| bounds.width)
+            .expect("the footer names the model")
+    };
+    let whole = named(&lay(439.0));
+    assert!(whole > FOOTER_NAME_LEAST, "{whole}");
+    for width in [439.0_f32, 400.0, 380.0, 340.0, 320.0, 300.0, 280.0] {
+        assert_eq!(FooterFit::for_width(width), FooterFit::Tight);
+        let laid = lay(width);
+        let name = named(&laid);
+        if width >= 380.0 {
+            assert!((name - whole).abs() <= 0.5, "{name} of {whole} at {width}");
+        }
+        assert!(
+            name == 0.0 || name >= FOOTER_NAME_LEAST - 0.5,
+            "a sliver of the name at {width}: {name}"
+        );
+        let [account, model, permissions] = roles.map(|role| laid.controls[role]);
+        assert!(
+            account.x + account.width <= model.x + 0.5
+                && model.x + model.width <= permissions.x + 0.5,
+            "nothing overlaps at {width}: {account:?} {model:?} {permissions:?}"
+        );
+        assert!(
+            model.width >= TIGHT_MODEL_LEAST - 0.5 && permissions.width >= 64.0,
+            "both stay in reach at {width}: {model:?} {permissions:?}"
+        );
+        // Said whole, however it is drawn.
+        assert!(
+            laid.footer_names
+                .iter()
+                .any(|name| name == "Choose a model, now Default (Opus 5.5)"),
+            "{:?}",
+            laid.footer_names
+        );
+    }
+}
+
+/// A pane that works in another project says so in the tightest footer too,
+/// where that name gives way before the account's ring and chevron do.
+#[test]
+fn a_projects_name_never_takes_the_accounts_room() {
+    let roles = [
+        "chat-account-picker",
+        "chat-model-picker",
+        "chat-permission-picker",
+    ];
+    let lay = |width: f32, works_in: Option<&str>| {
+        let (mut runtime, _handle) = furnished_runtime();
+        runtime.connection = Connection::Draft;
+        lay_out_with_status_bar(
+            &runtime,
+            width,
+            Place {
+                works_in: works_in.map(Into::into),
+                ..Place::default()
+            },
+            crate::settings::ComposerStatusBar::default(),
+            Some(fixture_accounts()),
+            &roles,
+        )
+    };
+    for width in [439.0_f32, 380.0, 320.0, 280.0] {
+        let alone = lay(width, None).controls["chat-account-picker"];
+        for project in ["api · main", "a-project-with-a-long-name · dev"] {
+            let laid = lay(width, Some(&format!("Works in {project}")));
+            let [account, model, permissions] = roles.map(|role| laid.controls[role]);
+            assert!(
+                (account.width - alone.width).abs() <= 0.5,
+                "the account keeps its width beside {project} at {width}: {account:?}"
+            );
+            assert!(
+                account.x + account.width <= model.x + 0.5
+                    && model.x + model.width <= permissions.x + 0.5
+                    && permissions.x + permissions.width <= laid.footer.x + laid.footer.width,
+                "nothing overlaps at {width}: {account:?} {model:?} {permissions:?}"
+            );
+            let place = laid
+                .placed_text
+                .iter()
+                .find(|(bounds, text)| text == project && laid.footer.contains(bounds.center()))
+                .map(|(bounds, _)| *bounds)
+                .expect("the footer names the project");
+            // A short place can be read down to here.
+            if project == "api · main" && width >= 380.0 {
+                assert!(place.width >= 40.0, "{place:?} at {width}");
+            }
+            assert!(
+                laid.footer_names.contains(&format!("Works in {project}")),
+                "{:?}",
+                laid.footer_names
+            );
+            assert!(place.x + place.width <= account.x + 0.5, "{place:?}");
+        }
+    }
+}
+
+/// While a session connects or changes account, the footer's names stay as
+/// they were, on the one line they were on.
+#[test]
+fn a_transition_leaves_the_tightest_footer_as_it_was() {
+    for width in [439.0_f32, 320.0, 280.0] {
+        let lay = |transitioning: bool| {
+            let (mut runtime, _handle) = furnished_runtime();
+            let snapshot = Arc::make_mut(&mut runtime.snapshot);
+            snapshot.models[0].id = "default".into();
+            snapshot.models[0].label = "Default (Opus 5.5)".into();
+            snapshot.selected_model = Some("default".into());
+            snapshot.active_model = None;
+            snapshot.reasoning = None;
+            lay_out_in_transition(
+                &runtime,
+                transitioning,
+                width,
+                Place::default(),
+                crate::settings::ComposerStatusBar::default(),
+                Some(fixture_accounts()),
+                &[],
+            )
+        };
+        let (idle, moving) = (lay(false), lay(true));
+        assert_eq!(
+            moving.footer.height, idle.footer.height,
+            "the footer keeps its height at {width}"
+        );
+        for name in ["Opus 5.5", "Auto-accept edits"] {
+            assert!(
+                moving.footer_text.iter().any(|text| text == name),
+                "{name} at {width}: {:?}",
+                moving.footer_text
+            );
+        }
+    }
+}
+
+#[test]
+fn a_default_is_named_by_its_model_where_room_is_short() {
+    for (label, short) in [
+        ("Default (Opus 5.5)", "Opus 5.5"),
+        ("Default (Opus 5.5) · High", "Opus 5.5 · High"),
+        (
+            "Default (Opus (1M context)) · Fast",
+            "Opus (1M context) · Fast",
+        ),
+        ("Default model", "Default model"),
+        ("Opus 5.5 · High", "Opus 5.5 · High"),
+    ] {
+        assert_eq!(without_default(label.into()), short);
+    }
+}
+
 /// In a split pane the account's name is what gives way as the pane
 /// narrows: the model, the permission mode and a blocked permission's
 /// control keep their width, and the name, cut short and then left out as
@@ -8108,7 +9404,7 @@ fn a_split_pane_cuts_the_account_name_before_the_controls_beside_it() {
             );
             // Never a sliver: drawn in its least room, or left out.
             assert!(
-                name == 0.0 || name >= ACCOUNT_NAME_LEAST - 0.5,
+                name == 0.0 || name >= FOOTER_NAME_LEAST - 0.5,
                 "a sliver of the name at {width} (blocked {blocked}): {name}"
             );
             // A blocked-permission action takes room of its own, so the
@@ -8165,10 +9461,10 @@ fn the_account_ring_fits_the_footer_and_a_sole_account_offers_no_picker() {
             };
             let laid = lay_out(&runtime, width, Some(accounts), &["chat-account-picker"]);
             let names = laid.footer_names.join(" | ");
-            let expected = match (fit == FooterFit::Wide, choosable) {
-                (_, true) => format!("Choose an account, now {name}, {}", gauge.label),
-                (true, false) => gauge.label.clone(),
-                (false, false) => format!("Account: {name}, {}", gauge.label),
+            let expected = if choosable {
+                format!("Choose an account, now {name}, {}", gauge.label)
+            } else {
+                format!("Account: {name}, {}", gauge.label)
             };
             let (bounds, _) = laid
                 .footer_name_bounds
@@ -8178,6 +9474,14 @@ fn the_account_ring_fits_the_footer_and_a_sole_account_offers_no_picker() {
                 .unwrap_or_else(|| {
                     panic!("{expected:?} is said at {width}, choosable {choosable}: {names}")
                 });
+            if !choosable {
+                // The fixed account is one node, which its tooltip describes.
+                let described = laid.footer_descriptions.get(&expected);
+                assert!(
+                    described.is_some_and(|said| said.contains("The only account signed in")),
+                    "why it is fixed is said at {width}: {described:?}"
+                );
+            }
             let footer = laid.footer;
             assert!(
                 bounds.x >= footer.x && bounds.x + bounds.width <= footer.x + footer.width,
@@ -9483,7 +10787,7 @@ fn actual_web_search_find_indexes_visible_result_snippet() {
         target,
         "WEB_SEARCH_FIND_NEEDLE".into(),
     ));
-    drop(app.handle_chat_ui(Action::FindNext(target, true)));
+    drop(find_navigation::step_for_test(&mut app, target, true));
     let task = app.resume_current_find(target, false);
     let reply = find_navigation::finish_indexing_for_test(&mut app, task);
     drop(app.handle_chat_ui(reply));
@@ -9797,6 +11101,108 @@ fn multistep_card_detail_stays_prepared_across_external_item_toggle() {
             .is_some_and(|out| out.text.contains("9c0ffee1")),
         "shared call output must remain prepared while step 1 is open"
     );
+}
+
+/// A selection and Find take from an opened call what its detail draws, and
+/// not the parts it leaves out as already said or meant only for the model.
+#[test]
+fn an_opened_call_selects_only_what_it_draws() {
+    use chat::ToolStatus::{Failed, Succeeded};
+    let question = r#"{"questions":[{"question":"Which port?","options":[{"label":"8080"}]}]}"#;
+    let plan = r##"{"plan":"# Retry uploads"}"##;
+    let states = r#"{"thread-a":{"status":{"type":"completed"},"message":"Docs checked"}}"#;
+    for (provider, name, input, output, status, drawn) in [
+        (
+            Provider::Claude,
+            "AskUserQuestion",
+            question,
+            "Which port? 8080",
+            Succeeded,
+            (false, true),
+        ),
+        (
+            Provider::Claude,
+            "AskUserQuestion",
+            question,
+            "Skipped",
+            Succeeded,
+            (true, true),
+        ),
+        (
+            Provider::Claude,
+            "ExitPlanMode",
+            plan,
+            "Approved · auto-accept edits",
+            Succeeded,
+            (false, false),
+        ),
+        (
+            Provider::Claude,
+            "ExitPlanMode",
+            plan,
+            "You are not in plan mode.",
+            Failed,
+            (false, true),
+        ),
+        (
+            Provider::Claude,
+            "EnterPlanMode",
+            "{}",
+            "Entered plan mode. Explore the codebase first.",
+            Succeeded,
+            (false, false),
+        ),
+        (
+            Provider::Claude,
+            "EnterPlanMode",
+            "{}",
+            "Plan mode is unavailable.",
+            Failed,
+            (false, true),
+        ),
+        (
+            Provider::Codex,
+            "wait",
+            r#"{"timeout_ms":5000}"#,
+            states,
+            Succeeded,
+            (true, false),
+        ),
+    ] {
+        let item = chat::Item {
+            id: "call".into(),
+            role: chat::Role::Assistant,
+            content: ItemContent::Tool {
+                name: name.into(),
+                input: input.into(),
+                output: output.into(),
+                status,
+            },
+            started_at: None,
+            at: None,
+        };
+        let (runtime, _handle) = frame_cost::live_runtime_of(provider, std::slice::from_ref(&item));
+        let target = runtime.target;
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        app.cards
+            .insert(target.card, CardRuntime::Chat(Box::new(runtime)));
+        // The row, and the call a card keeps folded beneath it.
+        drop(app.handle_chat_ui(Action::Toggle(target, "call".into())));
+        drop(app.handle_chat_ui(Action::Unfold(target, "call".into(), "call".into())));
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        preparation::drain_fixture(runtime);
+        assert!(runtime.row_expanded(&item));
+        let cached = &runtime.cache[&item.id];
+        assert!(cached.tool_input.is_some() && cached.tool_output.is_some());
+        let mut catalog = selection::Source::default();
+        runtime.selection_item(&mut catalog, &item, turn::Slot::Card, true);
+        let blocks = catalog.build(None).search_blocks();
+        let holds = |path: u32| {
+            let identity = selection::logical_identity(&item.id, &[path]);
+            blocks.iter().any(|(block, _)| *block == identity)
+        };
+        assert_eq!((holds(4), holds(5)), drawn, "{name}: {output}");
+    }
 }
 
 #[test]
@@ -10199,6 +11605,56 @@ fn delivery_details_are_closed_at_narrow_width_and_preserve_literal_output() {
     );
 }
 
+/// The row about what a project would pay with has one button, without being
+/// opened, where there is something to use.
+#[test]
+fn a_projects_key_can_be_used_from_its_row() {
+    use iced::advanced::{Layout, layout, widget::Tree};
+    let mut item = frame_cost::transcript(1).remove(0);
+    item.id = "cagents-project-payer".into();
+    let renderer = crate::app::tests::headless_renderer();
+    let settings = design::markdown_settings(&cosmic::Theme::dark(), design::TEXT_TRANSCRIPT);
+    let limits = layout::Limits::new(iced::Size::ZERO, iced::Size::new(600.0, 1000.0));
+    let entry = "ANTHROPIC_API_KEY from .claude/settings.json";
+    let mut heights = Vec::new();
+    for sender in [String::new(), format!("/fixture/project\n{entry}")] {
+        let offers = !sender.is_empty();
+        item.content = ItemContent::Delivery {
+            kind: chat::DeliveryKind::Notice,
+            from: String::new(),
+            sender,
+            summary: format!("{entry} isn’t used"),
+            body: "This chat runs on the account you chose.".into(),
+        };
+        let (runtime, _handle) = frame_cost::live_runtime(std::slice::from_ref(&item));
+        let item = &runtime.snapshot.items[0];
+        let mut view = runtime.delivery_view(item, &runtime.cache[&item.id], settings);
+        let mut tree = Tree::new(&view);
+        let node = view.as_widget_mut().layout(&mut tree, &renderer, &limits);
+        heights.push(node.size().height);
+        if !offers {
+            continue;
+        }
+        let layout = Layout::new(&node);
+        let button = layout.children().next().unwrap().children().last().unwrap();
+        let mut messages = Vec::new();
+        click(
+            &mut view,
+            &mut tree,
+            layout,
+            &renderer,
+            iced::mouse::Cursor::Available(button.bounds().center()),
+            &layout.bounds(),
+            &mut messages,
+        );
+        let [Message::ChatUi(Action::UseProjectPayer(project, used))] = &messages[..] else {
+            panic!("the button wasn't pressed: {messages:?}");
+        };
+        assert_eq!((&**project, &**used), ("/fixture/project", entry));
+    }
+    assert!(heights[0] < heights[1], "{heights:?}");
+}
+
 #[test]
 fn monitor_event_output_remains_visible_and_selectable_without_expanding() {
     use iced::advanced::{layout, widget::Tree};
@@ -10229,6 +11685,218 @@ fn monitor_event_output_remains_visible_and_selectable_without_expanding() {
         catalog.build(None).retained_plain_bytes() > 0,
         "visible event has selection geometry"
     );
+}
+
+/// Text drawn with a place in the selection, in the order drawn.
+#[derive(Default)]
+struct PlacedInSelection(Vec<(u64, String)>);
+
+impl iced::advanced::widget::Operation for PlacedInSelection {
+    fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn iced::advanced::widget::Operation)) {
+        visit(self);
+    }
+    fn custom(
+        &mut self,
+        _: Option<&widget::Id>,
+        _: iced::Rectangle,
+        state: &mut dyn std::any::Any,
+    ) {
+        if let Some(prose) = state.downcast_ref::<selectable_prose::State>()
+            && let Some(logical) = &prose.logical
+        {
+            self.0.push((logical.identity, prose.plain.to_string()));
+        }
+    }
+}
+
+/// A delivered message's heading goes on beneath its row where it has more
+/// lines, or a first line longer than the row carries. Each is selected in
+/// its place above the message.
+#[test]
+fn an_opened_deliverys_heading_is_selected_as_drawn() {
+    let long = "long ".repeat(300);
+    let long = long.trim_end();
+    for (kind, summary, heading) in [
+        (
+            chat::DeliveryKind::Message,
+            "Suite passes\nTwo were slow\nOne was skipped".to_owned(),
+            vec!["Two were slow\nOne was skipped".to_owned()],
+        ),
+        (
+            chat::DeliveryKind::Message,
+            format!("{long}\nlater"),
+            vec!["later".to_owned(), format!("Message from tester: {long}")],
+        ),
+        (
+            chat::DeliveryKind::Notice,
+            long.to_owned(),
+            vec![long.to_owned()],
+        ),
+        (
+            chat::DeliveryKind::Message,
+            "Suite passes".to_owned(),
+            vec![],
+        ),
+    ] {
+        let mut item = frame_cost::transcript(1).remove(0);
+        item.id = "delivery".into();
+        item.content = ItemContent::Delivery {
+            kind,
+            from: "tester".into(),
+            sender: "tester-session".into(),
+            summary,
+            body: "All the details.".into(),
+        };
+        let (mut runtime, _handle) = frame_cost::live_runtime(&[item]);
+        let item = runtime.snapshot.items[0].clone();
+        let selected = |runtime: &Runtime| {
+            let mut catalog = selection::Source::default();
+            runtime.selection_item(&mut catalog, &item, turn::Slot::Prose, true);
+            catalog
+                .build(None)
+                .search_blocks()
+                .into_iter()
+                .map(|(identity, text)| (identity, text.to_string()))
+                .collect::<Vec<_>>()
+        };
+        assert!(selected(&runtime).is_empty(), "closed, it shows none of it");
+        runtime.expanded.edit().insert(item.id.clone());
+        let selected = selected(&runtime);
+        let mut expected = heading;
+        expected.push("All the details.".into());
+        assert_eq!(
+            selected.iter().map(|(_, text)| text).collect::<Vec<_>>(),
+            expected.iter().collect::<Vec<_>>()
+        );
+        let settings = design::markdown_settings(&cosmic::Theme::dark(), design::TEXT_TRANSCRIPT);
+        let renderer = crate::app::tests::headless_renderer();
+        let mut view = runtime.delivery_view(&item, &runtime.cache[&item.id], settings);
+        let (mut tree, node) = laid_out(&mut view, &renderer, iced::Size::new(600.0, 4000.0));
+        let drawn = operated(
+            &mut view,
+            &mut tree,
+            &node,
+            &renderer,
+            PlacedInSelection::default(),
+        );
+        assert_eq!(drawn.0, selected);
+    }
+}
+
+/// An open launch is selected as its detail draws it: a brief its agents
+/// share above their prompts, then what came back, but for the reason a
+/// refused launch gives, which its row says.
+#[test]
+fn an_open_launch_is_selected_as_drawn() {
+    use chat::ToolStatus::{Failed, Succeeded};
+    let audit = r#"{"description":"Audit","prompt":"Audit it."}"#;
+    let shared = r#"{"context":"Shared notes","tasks":[{"name":"Docs","agent":"task","task":"Write docs"},{"name":"Tests","agent":"task","task":"Write tests"}]}"#;
+    let refusal = "Agent type 'reviewer' not found";
+    for (provider, name, input, output, status, expected) in [
+        (
+            Provider::Claude,
+            "Agent",
+            audit,
+            refusal,
+            Failed,
+            vec!["Audit it."],
+        ),
+        (
+            Provider::Claude,
+            "Agent",
+            audit,
+            "All clear.",
+            Succeeded,
+            vec!["Audit it.", "All clear."],
+        ),
+        (
+            Provider::Omp,
+            "task",
+            shared,
+            "",
+            Succeeded,
+            vec!["Shared notes", "Write docs", "Write tests"],
+        ),
+    ] {
+        let item = chat::Item {
+            id: "launch".into(),
+            role: chat::Role::Assistant,
+            content: ItemContent::Tool {
+                name: name.into(),
+                input: input.into(),
+                output: output.into(),
+                status,
+            },
+            started_at: None,
+            at: None,
+        };
+        let (mut runtime, _handle) =
+            frame_cost::live_runtime_of(provider, std::slice::from_ref(&item));
+        runtime.expanded.edit().insert(item.id.clone());
+        let mut catalog = selection::Source::default();
+        runtime.selection_item(&mut catalog, &item, turn::Slot::Card, true);
+        let selected: Vec<_> = catalog
+            .build(None)
+            .search_blocks()
+            .into_iter()
+            .map(|(identity, text)| (identity, text.to_string()))
+            .collect();
+        assert_eq!(
+            selected.iter().map(|(_, text)| text).collect::<Vec<_>>(),
+            expected
+        );
+        let settings = design::markdown_settings(&cosmic::Theme::dark(), design::TEXT_TRANSCRIPT);
+        let renderer = crate::app::tests::headless_renderer();
+        let cached = &runtime.cache[&item.id];
+        let coordinated = cached.coordination.as_deref().expect("a launch");
+        let mut card = runtime.coordination_card(&item, cached, coordinated, settings);
+        let (mut tree, node) = laid_out(&mut card, &renderer, iced::Size::new(600.0, 4000.0));
+        let drawn = operated(
+            &mut card,
+            &mut tree,
+            &node,
+            &renderer,
+            PlacedInSelection::default(),
+        );
+        assert_eq!(drawn.0, selected);
+    }
+}
+
+/// A command that only waited for an agent draws the messages that arrived
+/// above its output, and leaves the agent's answer to the output.
+#[test]
+fn a_lone_waits_result_is_selected_in_its_output() {
+    let item = chat::Item {
+        id: "wait".into(),
+        role: chat::Role::Assistant,
+        content: ItemContent::Command {
+            label: String::new(),
+            command: "cagents agent wait 1a2b3c4d".into(),
+            working_directory: "/project".into(),
+            action: chat::CommandAction::Run,
+            status: chat::ToolStatus::Succeeded,
+            exit_code: Some(0),
+            duration_ms: None,
+            output: "agent 1a2b3c4d (codex) run 5e6f7a8b Succeeded\n\nAll green.\n\n\n\
+                     Messages arrived while waiting:\n\nab12  from the user\n  hi\n\n\
+                     hint: `cagents reply ab12 MESSAGE` answers it; \
+                     `cagents agent wait 1a2b3c4d` waits again"
+                .into(),
+        },
+        started_at: None,
+        at: None,
+    };
+    let (mut runtime, _handle) = frame_cost::live_runtime(std::slice::from_ref(&item));
+    runtime.expanded.edit().insert(item.id.clone());
+    let coordinated = runtime.cache[&item.id].coordination.as_deref().unwrap();
+    assert!(!coordinated.is_card());
+    assert_eq!(coordinated.contents().count(), 2);
+    let mut catalog = selection::Source::default();
+    runtime.selection_item(&mut catalog, &item, turn::Slot::Card, true);
+    let blocks = catalog.build(None).search_blocks();
+    let holds = |said: &str| blocks.iter().any(|(_, text)| text.as_ref() == said);
+    assert!(holds("hi"));
+    assert!(!holds("All green."));
 }
 
 #[test]
@@ -10658,14 +12326,14 @@ fn waiting_queue_is_bounded_and_independent_of_transcript_scroll() {
         true,
         crate::settings::SyntaxTheme::default(),
     );
-    assert!(runtime.queue_view(false, 900.0).is_none());
+    assert!(runtime.queue_view(false, true, 900.0).is_none());
     runtime.followups.push(super::super::Followup::new(
         0,
         "Local follow-up".into(),
         Vec::new(),
         None,
     ));
-    assert!(runtime.queue_view(false, 900.0).is_some());
+    assert!(runtime.queue_view(false, true, 900.0).is_some());
     runtime.selected_subagent = Some("child".into());
     let snapshot = Arc::make_mut(&mut runtime.snapshot);
     snapshot.capabilities.queue_remove = true;
@@ -10675,7 +12343,7 @@ fn waiting_queue_is_bounded_and_independent_of_transcript_scroll() {
         .collect();
     let renderer = crate::app::tests::headless_renderer();
     for width in [320.0, 400.0, 960.0] {
-        let mut element = runtime.queue_view(false, width).unwrap();
+        let mut element = runtime.queue_view(false, true, width).unwrap();
         let mut tree = iced::advanced::widget::Tree::new(&element);
         let node = element.as_widget_mut().layout(
             &mut tree,
@@ -12480,7 +14148,7 @@ fn the_queue_heading_counts_and_folds_its_messages() {
         chat::QueuedMessage::new("b".into(), "Then the docs".into()),
     ];
     let size = iced::Size::new(600.0, 400.0);
-    let open = texts(&mut runtime.queue_view(false, 900.0).unwrap(), size);
+    let open = texts(&mut runtime.queue_view(false, true, 900.0).unwrap(), size);
     for expected in [
         "2 queued",
         "Check the build",
@@ -12497,7 +14165,7 @@ fn the_queue_heading_counts_and_folds_its_messages() {
         "no keyboard hint in {open:?}"
     );
     let renderer = crate::app::tests::headless_renderer();
-    let mut element = runtime.queue_view(false, 900.0).unwrap();
+    let mut element = runtime.queue_view(false, true, 900.0).unwrap();
     let (tree, node) = laid_out(&mut element, &renderer, size);
     let accessible = element.as_widget().a11y_nodes(
         iced::advanced::Layout::new(&node),
@@ -12515,14 +14183,14 @@ fn the_queue_heading_counts_and_folds_its_messages() {
     drop(element);
 
     runtime.queue_collapsed = true;
-    let folded = texts(&mut runtime.queue_view(false, 900.0).unwrap(), size);
+    let folded = texts(&mut runtime.queue_view(false, true, 900.0).unwrap(), size);
     assert!(folded.iter().any(|text| text == "2 queued"));
     assert!(
         folded.iter().any(|text| text == "Check the build"),
         "folded, the queue shows what goes first: {folded:?}"
     );
     assert!(!folded.iter().any(|text| text.contains("Then the docs")));
-    let mut element = runtime.queue_view(false, 900.0).unwrap();
+    let mut element = runtime.queue_view(false, true, 900.0).unwrap();
     let (tree, node) = laid_out(&mut element, &renderer, size);
     assert!(node.size().height < open_height);
     let accessible = element.as_widget().a11y_nodes(
@@ -12562,6 +14230,8 @@ fn key(named: keyboard::key::Named, modifiers: keyboard::Modifiers) -> text_edit
         modifiers,
         text: None,
         status: text_editor::Status::Focused { is_hovered: false },
+        repeat: false,
+        composing: false,
     }
 }
 
@@ -13008,6 +14678,113 @@ fn a_question_is_split_only_where_the_provider_drew_a_boundary() {
     assert_eq!(
         question_and_context("```\ngit push --force\n```"),
         ("", "git push --force")
+    );
+}
+
+/// What a request in the conversation shows of `description`, above its
+/// answers.
+fn request_texts(description: &str) -> Vec<String> {
+    let (mut runtime, handle) = frame_cost::live_runtime(&[]);
+    publish_working(&mut runtime, &handle, |snapshot| {
+        snapshot.requests = vec![chat::Request {
+            kind: chat::RequestKind::Consent,
+            id: "asked".into(),
+            title: "Asked".into(),
+            description: description.into(),
+            fields: vec![],
+            actions: vec![choice("accept"), choice("decline")],
+            subject: None,
+        }];
+    });
+    let renderer = crate::app::tests::headless_renderer();
+    let mut element = runtime.requests_view(true, 960.0, 900.0, None);
+    let (mut tree, node) = laid_out(&mut element, &renderer, iced::Size::new(960.0, 900.0));
+    operated(
+        &mut element,
+        &mut tree,
+        &node,
+        &renderer,
+        TextsAndProse::default(),
+    )
+    .0
+}
+
+/// Only a language cagents writes is markup. Whatever else a fence's line
+/// says, and a fence around nothing, is shown as it was sent.
+#[test]
+fn a_request_shows_its_text_whole() {
+    for description in [
+        "Continue?\n```production\nok\n```",
+        "Continue?\n```sh then restart\nok\n```",
+        "Continue?\n```text production\n```",
+        "Continue?\n```sh\n```",
+        "Continue?\n```\n  \n```",
+        "Continue?\n```production\nok",
+        "Continue?\n```production\nok\n```\nThen:\n```sh\nls\n```",
+        "Continue?\n\n```production\nfirst\n\nsecond\n```",
+        "```production\nok\n```",
+    ] {
+        let shown = request_texts(description);
+        assert!(
+            shown.iter().any(|text| text == description),
+            "{description:?}: {shown:?}"
+        );
+    }
+}
+
+/// A block whose fence names a language cagents writes, or none, is set
+/// apart without its fence, and holds everything down to the last one.
+#[test]
+fn a_request_sets_its_fenced_block_apart() {
+    for (description, block) in [
+        ("Continue?\n\n```sh\nls -a\n```", "ls -a"),
+        ("Continue?\n```diff\n-old\n+new\n```", "-old\n+new"),
+        ("Continue?\n```text\nname: a\n```", "name: a"),
+        ("Continue?\n``` SH \r\nls -a\n```", "ls -a"),
+        ("Continue?\n```\nls -a\n```", "ls -a"),
+        ("Continue?\n```sh\nls -a", "ls -a"),
+        ("Continue?\n```sh\necho ```", "echo ```"),
+        ("Continue?\n```text\n  a:\n    b\n```", "  a:\n    b"),
+        ("Continue?\r\n```text\r\n\r\n  a\r\n```\r\n", "  a"),
+        (
+            "Continue?\n```sh\nls\n```\nThen:\n```production\nrm a\n```",
+            "ls\n```\nThen:\n```production\nrm a",
+        ),
+    ] {
+        let shown = request_texts(description);
+        for part in ["Continue?", block] {
+            assert!(
+                shown.iter().any(|text| text == part),
+                "{description:?}: {shown:?}"
+            );
+        }
+    }
+}
+
+/// What comes with an authorization page is written out as a request is.
+#[test]
+fn an_authorization_page_spells_out_its_instructions() {
+    let (mut runtime, handle) = frame_cost::live_runtime(&[]);
+    publish_working(&mut runtime, &handle, |snapshot| {
+        snapshot.open_url = Some((
+            "https://example.com/authorize".into(),
+            "Sign in\u{200b} to go on".into(),
+        ));
+    });
+    let renderer = crate::app::tests::headless_renderer();
+    let mut element = view_at(&runtime, 960.0);
+    let (mut tree, node) = laid_out(&mut element, &renderer, iced::Size::new(960.0, 900.0));
+    let shown = operated(
+        &mut element,
+        &mut tree,
+        &node,
+        &renderer,
+        TextsAndProse::default(),
+    )
+    .0;
+    assert!(
+        shown.iter().any(|text| text == "Sign in\\u{200b} to go on"),
+        "{shown:?}"
     );
 }
 
@@ -14961,6 +16738,53 @@ fn switching_review_and_fork_popover_keeps_the_composer_visible_at_600px() {
     }
 }
 
+/// The keyboard stays in the `+` menu's search while the arrows mark a row,
+/// so the search names that row to a screen reader.
+#[test]
+fn the_composer_menu_search_names_the_marked_row_to_assistive_technologies() {
+    use iced_accessibility::{
+        A11yId, IdEq,
+        accesskit::{NodeId, Role},
+    };
+    let renderer = crate::app::tests::headless_renderer();
+    let (mut runtime, _handle) = frame_cost::live_runtime(&[]);
+    let snapshot = Arc::make_mut(&mut runtime.snapshot);
+    snapshot.ready = true;
+    snapshot.commands = ["/review", "/status"]
+        .map(|name| chat::SlashCommand {
+            name: name.into(),
+            description: String::new(),
+        })
+        .into();
+    runtime.composer_actions = true;
+    runtime.composer_search_focused = true;
+    let row = runtime
+        .step_composer_menu(false, false, false)
+        .expect("a second row to mark");
+    let marked = {
+        let entries = runtime.composer_menu(false, false);
+        runtime.composer_menu_controls(&entries)[row].clone()
+    };
+    let marked = NodeId::from(A11yId::from(marked));
+    let mut menu = runtime.composer_menu_view(false, false);
+    let (tree, node) = laid_out(&mut menu, &renderer, iced::Size::new(500.0, 600.0));
+    let accessible = menu.as_widget().a11y_nodes(
+        iced::advanced::Layout::new(&node),
+        &tree,
+        iced::mouse::Cursor::Unavailable,
+    );
+    let search = a11y_nodes(&accessible)
+        .find(|node| node.node().role() == Role::EditableComboBox)
+        .expect("the search reads as a combo box");
+    assert_eq!(search.node().active_descendant(), Some(marked));
+    let id = A11yId::from(marked);
+    let option = a11y_nodes(&accessible)
+        .find(|node| IdEq::eq(node.id(), &id))
+        .expect("the marked row is in the tree");
+    assert_eq!(option.node().role(), Role::ListBoxOption);
+    assert_eq!(option.node().is_selected(), Some(true));
+}
+
 /// The composer is one row, `+ | draft | send | stop`, at every width.
 /// Send is offered only for a draft, and a busy conversation always
 /// offers Stop after it.
@@ -14991,7 +16815,7 @@ fn composer_is_one_row_and_offers_stop_while_busy_with_an_empty_draft() {
                             "Attach files and more actions",
                             "Message",
                             "Send message",
-                            "Cancel active turn",
+                            "Stop the turn",
                             "Send while it works",
                             "Send when it's done",
                         ]
@@ -15017,7 +16841,7 @@ fn composer_is_one_row_and_offers_stop_while_busy_with_an_empty_draft() {
                 let send = find("Send message")
                     .or_else(|| find("Send while it works"))
                     .or_else(|| find("Send when it's done"));
-                let stop = find("Cancel active turn");
+                let stop = find("Stop the turn");
                 let trailing = match (busy, draft.is_empty()) {
                     (false, true) => {
                         assert!(stop.is_none(), "{state}: idle has nothing to stop");
@@ -15080,12 +16904,14 @@ fn composer_is_one_row_and_offers_stop_while_busy_with_an_empty_draft() {
     }
 }
 
-/// The label and description of everything `runtime` shows.
-fn described(runtime: &Runtime) -> Vec<(String, String)> {
+/// The label and description of every accessible node inside `element`.
+fn described_element(
+    element: &mut Element<'_, Message>,
+    size: iced::Size,
+) -> Vec<(String, String)> {
     use iced::advanced::Layout;
     let renderer = crate::app::tests::headless_renderer();
-    let mut element = view_at(runtime, 960.0);
-    let (tree, node) = laid_out(&mut element, &renderer, iced::Size::new(960.0, 900.0));
+    let (tree, node) = laid_out(element, &renderer, size);
     let accessible =
         element
             .as_widget()
@@ -15098,6 +16924,11 @@ fn described(runtime: &Runtime) -> Vec<(String, String)> {
             )
         })
         .collect()
+}
+
+/// The label and description of everything `runtime` shows.
+fn described(runtime: &Runtime) -> Vec<(String, String)> {
+    described_element(&mut view_at(runtime, 960.0), iced::Size::new(960.0, 900.0))
 }
 
 /// Where the provider spares background subagents, Stop asks nothing and
@@ -15127,17 +16958,17 @@ fn stop_says_which_subagents_keep_running() {
             });
         let nodes = described(&runtime);
         assert!(
-            nodes.iter().any(
-                |(label, description)| label.starts_with("Cancel active turn")
-                    && description.ends_with(says)
-            ),
+            nodes
+                .iter()
+                .any(|(label, description)| label.starts_with("Stop the turn")
+                    && description.ends_with(says)),
             "{nodes:?}"
         );
     }
 }
 
 /// Stop and Send now are the two ways to reach a working turn, and each
-/// says how it differs from the other: Stop cancels the turn and what it
+/// says how it differs from the other: Stop ends the turn and what it
 /// started, Send now cancels nothing.
 #[test]
 fn stop_and_send_now_each_say_what_the_other_does() {
@@ -15151,7 +16982,7 @@ fn stop_and_send_now_each_say_what_the_other_does() {
     let nodes = described(&runtime);
     let stop = nodes
         .iter()
-        .find(|(label, _)| label.starts_with("Cancel active turn"))
+        .find(|(label, _)| label.starts_with("Stop the turn"))
         .unwrap_or_else(|| panic!("Stop: {nodes:?}"));
     assert!(
         stop.1.ends_with(
@@ -15165,8 +16996,118 @@ fn stop_and_send_now_each_say_what_the_other_does() {
         .find(|(label, _)| label == "Send the queued message now")
         .unwrap_or_else(|| panic!("Send now: {nodes:?}"));
     assert!(
-        send_now.1.contains("keep running") && send_now.1.contains("Stop cancels the turn"),
+        send_now.1.contains("keep running") && send_now.1.contains("Stop ends the turn"),
         "{send_now:?}"
+    );
+    assert!(
+        send_now
+            .1
+            .ends_with("With nothing typed, Enter does the same."),
+        "{send_now:?}"
+    );
+}
+
+/// When the queue heading counts more rows than Send now can deliver (such as
+/// app-held follow-ups, other senders' work, or messages already with the
+/// provider), the Send now tooltip explains why the counts differ.
+#[test]
+fn send_now_tooltip_explains_when_fewer_messages_can_go_now() {
+    let send_now_tip = |runtime: &Runtime| {
+        described(runtime)
+            .into_iter()
+            .find(|(label, _)| {
+                label == "Send the queued message now"
+                    || (label.starts_with("Send the ") && label.ends_with(" queued messages now"))
+            })
+            .expect("Send now button")
+            .1
+    };
+
+    // App-held follow-up beside two provider-queued messages -> "3 queued" / "Send 2 now".
+    let (mut runtime, _handle) = frame_cost::live_runtime(&[]);
+    let snapshot = Arc::make_mut(&mut runtime.snapshot);
+    snapshot.busy = true;
+    snapshot.capabilities.queue_remove = true;
+    snapshot.capabilities.send_queued_now = true;
+    snapshot.queued_messages = vec![
+        chat::QueuedMessage::new("a".into(), "First".into()),
+        chat::QueuedMessage::new("b".into(), "Second".into()),
+    ];
+    let equal_tip = send_now_tip(&runtime);
+    assert!(
+        !equal_tip.contains("held here") && !equal_tip.contains("Only "),
+        "{equal_tip}"
+    );
+
+    runtime.followups.push(super::super::Followup::new(
+        1,
+        "Local follow-up".into(),
+        Vec::new(),
+        None,
+    ));
+    let held_one = send_now_tip(&runtime);
+    assert!(
+        held_one
+            .contains("The other message is held here until this turn ends, so it can't go early."),
+        "{held_one}"
+    );
+    assert!(
+        held_one.ends_with("With nothing typed, Enter does the same."),
+        "{held_one}"
+    );
+
+    runtime.followups.push(super::super::Followup::new(
+        2,
+        "Second follow-up".into(),
+        Vec::new(),
+        None,
+    ));
+    let held_two = send_now_tip(&runtime);
+    assert!(
+        held_two
+            .contains("The other 2 are held here until this turn ends, so they can't go early."),
+        "{held_two}"
+    );
+
+    // Mixed excluded causes (app-held follow-ups + another sender's work).
+    runtime.waiting_work = waiting_on([(lead(), "From lead")]);
+    let mixed = send_now_tip(&runtime);
+    assert!(
+        mixed.contains("Only 2 of the 5 queued messages can be sent now."),
+        "{mixed}"
+    );
+
+    // Only another sender's work excluded -> matches Stop's wording.
+    runtime.followups.clear();
+    let others_only = send_now_tip(&runtime);
+    assert!(
+        others_only.contains("What others sent stays queued."),
+        "{others_only}"
+    );
+
+    // Already with the provider.
+    runtime.waiting_work = Default::default();
+    let mut with_agent = chat::QueuedMessage::new("c".into(), "Already handed over".into());
+    with_agent.delivery = chat::QueueDelivery::WithAgent;
+    Arc::make_mut(&mut runtime.snapshot)
+        .queued_messages
+        .push(with_agent);
+    let handed_over = send_now_tip(&runtime);
+    assert!(
+        handed_over.contains("The other message is already with Claude Code."),
+        "{handed_over}"
+    );
+
+    // Transitioning keeps only the transitioning reason.
+    let mut control = runtime
+        .send_now_control(true, true, 3, 900.0)
+        .expect("transitioning control");
+    let transitioning_nodes = described_element(&mut control, iced::Size::new(900.0, 100.0));
+    assert!(
+        transitioning_nodes
+            .iter()
+            .any(|(_, tip)| tip.contains("finish changing") && !tip.contains("already with")),
+        "{transitioning_nodes:?}"
     );
 }
 
@@ -16124,7 +18065,7 @@ fn a_send_now_under_way_says_how_it_stands() {
     let renderer = crate::app::tests::headless_renderer();
     let size = iced::Size::new(900.0, 400.0);
     let labels = |runtime: &Runtime| -> Vec<String> {
-        let mut element = runtime.queue_view(false, 900.0).unwrap();
+        let mut element = runtime.queue_view(false, true, 900.0).unwrap();
         let (tree, node) = laid_out(&mut element, &renderer, size);
         let accessible =
             element
@@ -16194,7 +18135,7 @@ fn a_send_now_under_way_says_how_it_stands() {
 /// shows and offers.
 pub(in crate::app::chat_ui) fn queue_shown(runtime: &Runtime, width: f32) -> (f32, Vec<String>) {
     let renderer = crate::app::tests::headless_renderer();
-    let mut element = runtime.queue_view(false, width).unwrap();
+    let mut element = runtime.queue_view(false, true, width).unwrap();
     let (tree, node) = laid_out(&mut element, &renderer, iced::Size::new(width, 400.0));
     let accessible = element.as_widget().a11y_nodes(
         iced::advanced::Layout::new(&node),
@@ -16357,6 +18298,198 @@ fn a_queued_message_names_its_files_beside_its_controls() {
     says(&runtime, "Next turn. Sent when this turn ends");
 }
 
+fn waiting_on(
+    entries: impl IntoIterator<Item = (Option<Sender>, &'static str)>,
+) -> waiting_work::Waiting {
+    waiting_work::Waiting::of(
+        entries
+            .into_iter()
+            .map(|(from, text)| waiting_work::tests::entry(from, text))
+            .collect(),
+    )
+}
+
+fn lead() -> Option<Sender> {
+    Some(Sender::Chat {
+        title: Some("Lead".into()),
+    })
+}
+
+/// What another agent queued is a line of the queue which says whose it is
+/// and what it waits for. The person can drop it, not change it.
+#[test]
+fn what_others_sent_names_its_sender_and_can_only_be_removed() {
+    let (mut runtime, _handle) = frame_cost::live_runtime(&[]);
+    assert!(runtime.queue_is_empty());
+    runtime.waiting_work = waiting_on([(lead(), "Check the build")]);
+    assert!(!runtime.queue_is_empty());
+    let size = iced::Size::new(900.0, 400.0);
+    let says = |runtime: &Runtime, expected: &str| {
+        let shown = texts(&mut runtime.queue_view(false, true, 900.0).unwrap(), size);
+        assert!(
+            shown.iter().any(|text| text == "Lead: Check the build"),
+            "{shown:?}"
+        );
+        let (_, names) = queue_shown(runtime, 900.0);
+        assert!(
+            names.iter().any(|name| name.starts_with(expected)),
+            "{expected} in {names:?}"
+        );
+        for (control, there) in [
+            ("Remove from the queue", true),
+            ("Take back to edit", false),
+            ("Send now", false),
+        ] {
+            assert_eq!(names.iter().any(|name| name == control), there, "{names:?}");
+        }
+    };
+    says(&runtime, "Sending…");
+    Arc::make_mut(&mut runtime.snapshot).busy = true;
+    says(&runtime, "Next turn");
+    runtime.update_holds = true;
+    says(&runtime, "After the update");
+    runtime.update_holds = false;
+    Arc::make_mut(&mut runtime.snapshot).detail = chat::TURN_STOPPING.into();
+    says(&runtime, "Goes after the stop");
+    for (waits, expected) in [
+        (For::Usage, "Waiting for usage"),
+        (For::Access, "Waiting. The agent can't take work now"),
+        (For::Slot, "Waiting for an agent slot"),
+        (For::Newer, "Waiting for a cagents update"),
+    ] {
+        runtime.waiting_work = waiting_work::Waiting::of(vec![crate::chat::waiting_work::Entry {
+            waits,
+            ..waiting_work::tests::entry(lead(), "Check the build")
+        }]);
+        says(&runtime, expected);
+    }
+}
+
+/// A message lets the reader's own waiting messages go first, for as long as
+/// they wait, and says so. A prompt goes by itself.
+#[test]
+fn what_others_sent_says_when_it_goes_after_the_readers() {
+    let (mut runtime, _handle) = frame_cost::live_runtime(&[]);
+    let snapshot = Arc::make_mut(&mut runtime.snapshot);
+    snapshot.capabilities.queue_holds = true;
+    let mut message = chat::QueuedMessage::new("a".into(), "Mine".into());
+    message.delivery = chat::QueueDelivery::NextTurn;
+    snapshot.queued_messages = vec![message];
+    let after = |after_person| {
+        waiting_work::Waiting::of(vec![crate::chat::waiting_work::Entry {
+            after_person,
+            ..waiting_work::tests::entry(lead(), "Check the build")
+        }])
+    };
+    let says = |runtime: &Runtime, expected: &str| {
+        let (_, names) = queue_shown(runtime, 900.0);
+        names.iter().any(|name| name.starts_with(expected))
+    };
+    runtime.waiting_work = after(true);
+    assert!(says(&runtime, "Waiting for you"));
+    assert!(says(&runtime, "After your messages"));
+    assert!(!says(&runtime, "Sending…"));
+    runtime.waiting_work = after(false);
+    assert!(says(&runtime, "Sending…"));
+    assert!(!says(&runtime, "After your messages"));
+    // Still true while a turn runs, or is stopped from elsewhere.
+    runtime.waiting_work = after(true);
+    Arc::make_mut(&mut runtime.snapshot).busy = true;
+    assert!(says(&runtime, "After your messages"));
+    Arc::make_mut(&mut runtime.snapshot).detail = chat::TURN_STOPPING.into();
+    assert!(says(&runtime, "After your messages"));
+    // With none of the reader's left, it goes.
+    let snapshot = Arc::make_mut(&mut runtime.snapshot);
+    snapshot.busy = false;
+    snapshot.detail.clear();
+    snapshot.queued_messages.clear();
+    assert!(says(&runtime, "Sending…"));
+}
+
+/// Taking everything back brings the person's own messages alone.
+#[test]
+fn what_others_sent_never_returns_to_the_composer() {
+    let (mut runtime, _handle) = frame_cost::live_runtime(&[]);
+    let snapshot = Arc::make_mut(&mut runtime.snapshot);
+    snapshot.busy = true;
+    snapshot.capabilities.queue_remove = true;
+    runtime.waiting_work = waiting_on([(lead(), "Check the build")]);
+    assert!(!runtime.can_take_back_all());
+    assert_eq!(runtime.send_now_count(), 0);
+}
+
+/// The heading counts every message, but what it says of when they go, and the
+/// numbers under it, are of the person's own. The others each say when.
+#[test]
+fn a_heading_over_mixed_senders_speaks_only_of_ones_own() {
+    let (mut runtime, _handle) = frame_cost::live_runtime(&[]);
+    let snapshot = Arc::make_mut(&mut runtime.snapshot);
+    snapshot.busy = true;
+    snapshot.capabilities.queue_remove = true;
+    snapshot.capabilities.send_queued_now = true;
+    snapshot.queued_messages = vec![chat::QueuedMessage::new("a".into(), "Mine".into())];
+    runtime.waiting_work = waiting_on([(lead(), "First"), (Some(Sender::Cagents), "Second")]);
+    let size = iced::Size::new(900.0, 400.0);
+    let shown =
+        |runtime: &Runtime| texts(&mut runtime.queue_view(false, true, 900.0).unwrap(), size);
+    let lines = shown(&runtime);
+    for expected in [
+        "3 queued",
+        "Mine",
+        "Lead: First",
+        "cagents: Second",
+        "Send 1 now",
+    ] {
+        assert!(
+            lines.iter().any(|text| text == expected),
+            "{expected} in {lines:?}"
+        );
+    }
+    assert!(!lines.iter().any(|text| text == "1"), "{lines:?}");
+    Arc::make_mut(&mut runtime.snapshot)
+        .queued_messages
+        .push(chat::QueuedMessage::new("b".into(), "Mine too".into()));
+    let lines = shown(&runtime);
+    for (place, there) in [("1", true), ("2", true), ("3", false)] {
+        assert_eq!(
+            lines.iter().any(|text| text == place),
+            there,
+            "{place} in {lines:?}"
+        );
+    }
+}
+
+#[test]
+fn stop_says_that_what_others_sent_stays() {
+    const STAYS: &str = "What others sent stays queued.";
+    let (mut runtime, _handle) = frame_cost::live_runtime(&[]);
+    let snapshot = Arc::make_mut(&mut runtime.snapshot);
+    snapshot.busy = true;
+    snapshot.capabilities.queue_remove = true;
+    let stop = |runtime: &Runtime| {
+        described(runtime)
+            .into_iter()
+            .find(|(label, _)| label.starts_with("Stop the turn"))
+            .expect("Stop")
+            .1
+    };
+    runtime.waiting_work = waiting_on([(lead(), "Check the build")]);
+    let says = stop(&runtime);
+    assert!(says.ends_with(STAYS), "{says}");
+    assert!(!says.contains("return to the composer"), "{says}");
+    Arc::make_mut(&mut runtime.snapshot).queued_messages =
+        vec![chat::QueuedMessage::new("a".into(), "Mine".into())];
+    let says = stop(&runtime);
+    assert!(
+        says.contains("Your queued messages return to the composer.") && says.ends_with(STAYS),
+        "{says}"
+    );
+    // A stop withdraws what cagents itself wrote.
+    runtime.waiting_work = waiting_on([(Some(Sender::Cagents), "Merged")]);
+    let says = stop(&runtime);
+    assert!(!says.contains(STAYS), "{says}");
+}
+
 /// Rows are numbered only while every message goes the same way, so a number
 /// is always a place in the order they go.
 #[test]
@@ -16374,7 +18507,7 @@ fn queued_messages_are_numbered_only_in_the_order_they_go() {
         .into();
     let size = iced::Size::new(900.0, 400.0);
     let numbered = |runtime: &Runtime| {
-        let shown = texts(&mut runtime.queue_view(false, 900.0).unwrap(), size);
+        let shown = texts(&mut runtime.queue_view(false, true, 900.0).unwrap(), size);
         ["1", "2"].map(|place| shown.iter().any(|text| text == place))
     };
     assert_eq!(numbered(&runtime), [true, true]);
@@ -16432,7 +18565,7 @@ fn a_queued_messages_menu_closes_when_the_message_goes() {
             let mut messages: Vec<Message> = Vec::new();
             let mut frame = |runtime: &Runtime, events: &[iced::Event], at: iced::Point| {
                 let mut ui = UserInterface::build(
-                    runtime.queue_view(false, 900.0).unwrap(),
+                    runtime.queue_view(false, true, 900.0).unwrap(),
                     iced::Size::new(900.0, 600.0),
                     std::mem::take(&mut cache),
                     &mut renderer,
@@ -16524,7 +18657,7 @@ fn a_sent_message_leaves_the_waiting_ones_their_order_and_timing() {
     // Folded, it shows the first that waits, not the one already gone.
     runtime.queue_collapsed = true;
     let size = iced::Size::new(900.0, 400.0);
-    let shown = texts(&mut runtime.queue_view(false, 900.0).unwrap(), size);
+    let shown = texts(&mut runtime.queue_view(false, true, 900.0).unwrap(), size);
     assert!(shown.iter().any(|text| text == "Message 1"), "{shown:?}");
 }
 
@@ -16582,7 +18715,7 @@ fn a_folded_queue_names_a_message_of_files_alone() {
         ));
     }
     let size = iced::Size::new(900.0, 400.0);
-    let shown = texts(&mut runtime.queue_view(false, 900.0).unwrap(), size);
+    let shown = texts(&mut runtime.queue_view(false, true, 900.0).unwrap(), size);
     assert!(shown.iter().any(|text| text == "notes.txt"), "{shown:?}");
 }
 
@@ -16692,7 +18825,7 @@ fn send_now_is_offered_only_while_the_running_turn_can_take_the_queue() {
     assert_eq!(runtime.send_now_count(), 2);
     assert!(runtime.can_send_now());
     assert_eq!(runtime.queue_title(2), "Queued · 2 · waiting for you");
-    assert!(runtime.queue_view(false, 900.0).is_some());
+    assert!(runtime.queue_view(false, true, 900.0).is_some());
     // Without a turn running Send now needs no say-so to steer.
     Arc::make_mut(&mut runtime.snapshot)
         .capabilities
@@ -16713,7 +18846,7 @@ fn send_now_is_offered_only_while_the_running_turn_can_take_the_queue() {
     assert_eq!(runtime.submit_modes()[0], PromptMode::Steer);
     Arc::make_mut(&mut runtime.snapshot).detail = chat::TURN_STOPPING.into();
     assert!(!runtime.can_send_now());
-    assert!(runtime.send_now_control(false, 2, 900.0).is_none());
+    assert!(runtime.send_now_control(false, true, 2, 900.0).is_none());
     assert_eq!(
         runtime.send_now_waits().as_deref(),
         Some(
@@ -16736,7 +18869,7 @@ fn send_now_is_offered_only_while_the_running_turn_can_take_the_queue() {
     // The control fits beside the heading at narrow and wide widths.
     let renderer = crate::app::tests::headless_renderer();
     for width in [320.0, 960.0] {
-        let mut element = runtime.queue_view(false, width).unwrap();
+        let mut element = runtime.queue_view(false, true, width).unwrap();
         let mut tree = iced::advanced::widget::Tree::new(&element);
         let node = element.as_widget_mut().layout(
             &mut tree,
@@ -17227,6 +19360,7 @@ fn repeated_completions_are_distinct_options() {
     let row = completion::Candidate {
         kind: completion::Kind::Command,
         name: "review",
+        also: &[],
         insertion: Cow::Borrowed("/review"),
         description: "",
     };
@@ -17331,6 +19465,125 @@ fn the_effort_control_selects_a_level() {
     assert!(rows.windows(2).all(|pair| pair[0] == pair[1]), "{rows:?}");
     assert_eq!(effort_segment_label("xhigh"), "XHigh");
     assert_eq!(effort_segment_label("medium"), "Med");
+}
+
+/// An ACP catalog with a dozen reasoning levels, or a long provider-defined
+/// label, switches from narrow segments to full-width scrollable rows inside
+/// the picker width so every level stays readable and selectable.
+#[test]
+fn large_or_long_reasoning_catalog_uses_full_width_rows() {
+    let target = Target {
+        card: CardId::new(),
+        generation: 1,
+    };
+
+    // 12 levels + Default (13 choices), including a long provider-defined label.
+    let levels: Vec<String> = (1..=11)
+        .map(|index| format!("Budget {index}"))
+        .chain([String::from("Extended deep analysis (32k budget)")])
+        .collect();
+    let dozen = chat::Model {
+        id: "acp-model".into(),
+        label: "ACP Model".into(),
+        reasoning: levels,
+    };
+    let mut control: Element<'_, Message> = widget::container(reasoning_control(
+        target,
+        &dozen,
+        Some("Budget 3"),
+        Some("Budget 2"),
+    ))
+    .width(design::MODEL_POPUP_WIDTH)
+    .into();
+    let target_id = card_control_id(target.card, "chat-reasoning-choice-1");
+    let (laid, messages) = PickerLayout::with_messages(&mut control, Some(&target_id));
+    assert_eq!(laid.description("Budget 2"), Some("Selected"));
+    assert_eq!(laid.description("Default (Budget 3)"), None);
+    assert!(
+        laid.names
+            .iter()
+            .any(|(name, _)| name == "Extended deep analysis (32k budget)"),
+        "{:?}",
+        laid.names
+    );
+    assert!(
+        messages.iter().any(|message| matches!(message,
+            Message::ChatUi(Action::Reasoning(actual, id, Some(effort)))
+                if *actual == target && id == "acp-model" && effort == "Budget 2")),
+        "{messages:?}"
+    );
+    // Every choice gets a full-width row on its own vertical slot (never < 22 px).
+    let choice_bounds: Vec<_> = std::iter::once(card_control_id(
+        target.card,
+        "chat-reasoning-choice-default",
+    ))
+    .chain(
+        (0..12)
+            .map(|index| card_control_id(target.card, &format!("chat-reasoning-choice-{index}"))),
+    )
+    .map(|id| {
+        laid.controls
+            .iter()
+            .find(|(found, _)| *found == id)
+            .unwrap_or_else(|| panic!("missing reasoning choice {id:?}"))
+            .1
+    })
+    .collect();
+    assert!(
+        choice_bounds.iter().all(|bounds| bounds.width >= 200.0),
+        "expected full-width rows, got {choice_bounds:?}"
+    );
+    assert!(
+        choice_bounds.windows(2).all(|pair| pair[1].y > pair[0].y),
+        "expected stacked rows, got {choice_bounds:?}"
+    );
+
+    // Even a small catalog switches to full-width rows when a label is too long
+    // for a horizontal segment.
+    let long_label = chat::Model {
+        id: "acp-long".into(),
+        label: "ACP Long".into(),
+        reasoning: ["Fast", "Extended reasoning budget"]
+            .map(str::to_owned)
+            .into(),
+    };
+    let mut control: Element<'_, Message> = widget::container(reasoning_control(
+        target,
+        &long_label,
+        None,
+        Some("Extended reasoning budget"),
+    ))
+    .width(design::MODEL_POPUP_WIDTH)
+    .into();
+    let long_id = card_control_id(target.card, "chat-reasoning-choice-1");
+    let (laid, messages) = PickerLayout::with_messages(&mut control, Some(&long_id));
+    assert_eq!(
+        laid.description("Extended reasoning budget"),
+        Some("Selected")
+    );
+    assert!(
+        messages.iter().any(|message| matches!(message,
+            Message::ChatUi(Action::Reasoning(actual, id, Some(effort)))
+                if *actual == target && id == "acp-long" && effort == "Extended reasoning budget")),
+        "{messages:?}"
+    );
+    let default_bounds = laid
+        .controls
+        .iter()
+        .find(|(found, _)| *found == card_control_id(target.card, "chat-reasoning-choice-default"))
+        .unwrap()
+        .1;
+    let long_bounds = laid
+        .controls
+        .iter()
+        .find(|(found, _)| *found == long_id)
+        .unwrap()
+        .1;
+    assert!(long_bounds.width >= 200.0, "{long_bounds:?}");
+    assert!(
+        long_bounds.y > default_bounds.y,
+        "{default_bounds:?} vs {long_bounds:?}"
+    );
 }
 
 /// The rail keeps the providers' own order whichever one the conversation
@@ -17472,6 +19725,18 @@ fn the_new_activity_jump_floats_over_the_transcript_without_taking_a_row() {
     assert!(main.y - (jump.y + jump.height) < 2.0 * LATEST_JUMP_BAND);
     let centre = jump.x + jump.width / 2.0;
     assert!((centre - 300.0).abs() < 1.0, "{jump:?}");
+    let (pressed, _) = key_control(
+        runtime.latest_jump(false).unwrap(),
+        card_control_id(runtime.target.card, LATEST_JUMP),
+        key_press(keyboard::key::Named::Enter),
+    );
+    assert!(
+        matches!(
+            pressed.as_slice(),
+            [Message::ChatUi(Action::JumpToLatest(target))] if *target == runtime.target
+        ),
+        "{pressed:?}"
+    );
     // Disconnected, it stays, unable to act.
     runtime.disconnected = true;
     let (disconnected, _) = strip_scene(&runtime);
@@ -17972,9 +20237,9 @@ fn a_stop_on_its_way_says_so_and_is_not_offered_again() {
                     node.is_disabled(),
                 )
             })
-            .find(|(label, _)| label.starts_with("Cancel active turn") || label == "Stopping…")
+            .find(|(label, _)| label.starts_with("Stop the turn") || label == "Stopping…")
     };
-    assert_eq!(stop(&app), Some(("Cancel active turn".into(), false)));
+    assert_eq!(stop(&app), Some(("Stop the turn".into(), false)));
     drop(app.handle_chat_ui(Action::Interrupt(target)));
     assert!(chat_runtime(&app, target.card).commands.stopping());
     assert_eq!(stop(&app), Some(("Stopping…".into(), true)));
@@ -18095,7 +20360,8 @@ fn the_step_in_hand_spins_only_while_the_agent_works_on_it() {
     assert_eq!(PlanMarker::of(Done, false), PlanMarker::Check);
     assert_eq!(PlanMarker::of(Active, true), PlanMarker::Spinner);
     assert_eq!(PlanMarker::of(Active, false), PlanMarker::Pointer);
-    assert_eq!(PlanMarker::of(Pending, true), PlanMarker::None);
+    assert_eq!(PlanMarker::of(Pending, true), PlanMarker::Ring);
+    assert_eq!(PlanMarker::of(Pending, false), PlanMarker::Ring);
 
     let mut snapshot = chat::Snapshot::default();
     assert!(!snapshot.works_on_plan(), "an idle agent works on nothing");
@@ -18155,6 +20421,58 @@ fn the_plan_card_heads_its_steps_with_how_many_are_done() {
     assert!(
         a11y_labels.iter().any(|label| label == "1 of 3 steps done"),
         "expected accessible progress label in {a11y_labels:?}"
+    );
+}
+
+#[test]
+fn a_pending_plan_step_centers_its_ring_in_the_marker_column() {
+    use chat::PlanState::{Active, Done, Pending};
+    use cosmic::iced::advanced::Layout;
+
+    let plan = [
+        plan_step("Reproduce with 50 concurrent requests", Done),
+        plan_step("Hold the token behind the refresh lock", Active),
+        plan_step("Run the focused auth tests", Pending),
+    ];
+    let mut card = plan_card(&plan, false);
+    let renderer = crate::app::tests::headless_renderer();
+    let (_tree, node) = laid_out(&mut card, &renderer, iced::Size::new(520.0, 1000.0));
+    let card_layout = Layout::new(&node);
+    let body_col = card_layout.children().next().expect("card column");
+    let scrollable = body_col.children().nth(1).expect("steps scrollable");
+    let steps_col = scrollable.children().next().expect("steps column");
+    let rows: Vec<_> = steps_col.children().collect();
+    assert_eq!(rows.len(), 3);
+
+    let text_x: Vec<f32> = rows
+        .iter()
+        .map(|row| row.children().nth(1).expect("step text").bounds().x)
+        .collect();
+    assert!((text_x[0] - text_x[1]).abs() < 0.5);
+    assert!((text_x[1] - text_x[2]).abs() < 0.5);
+
+    let pending_slot = rows[2].children().next().expect("pending marker slot");
+    let slot_bounds = pending_slot.bounds();
+    let ring_bounds = pending_slot
+        .children()
+        .next()
+        .expect("pending ring")
+        .bounds();
+    assert!((slot_bounds.width - PLAN_MARKER).abs() < 0.5);
+    assert!((slot_bounds.height - design::LINE_BODY).abs() < 0.5);
+    assert!((ring_bounds.width - PENDING_RING).abs() < 0.5);
+    assert!((ring_bounds.height - PENDING_RING).abs() < 0.5);
+    assert!(
+        (ring_bounds.center_x() - slot_bounds.center_x()).abs() < 0.5,
+        "ring center_x {} vs slot center_x {}",
+        ring_bounds.center_x(),
+        slot_bounds.center_x(),
+    );
+    assert!(
+        (ring_bounds.center_y() - slot_bounds.center_y()).abs() < 0.5,
+        "ring center_y {} vs slot center_y {}",
+        ring_bounds.center_y(),
+        slot_bounds.center_y(),
     );
 }
 
@@ -18320,16 +20638,33 @@ fn succeeded_edits_appear_once_as_canonical_edit_cards_and_never_as_patch_blocks
     let (mut runtime, _handle) = frame_cost::live_runtime(&[read, edit.clone(), cmd]);
     runtime.tool_groups_expanded = true;
     let turn = &runtime.turns[0];
-    // The strip contains only non-carded steps (Read + Run); the edit lives
+    // The strip contains only the non-carded step (Read); the edit lives
     // solely in TurnPart::Edits with zero duplication.
     let strip_steps = runtime.strip_steps(turn);
-    assert_eq!(strip_steps.len(), 2);
+    assert_eq!(strip_steps.len(), 1);
     assert!(
         strip_steps
             .iter()
             .all(|placed| runtime.snapshot.items[placed.index].id != "e1")
     );
     assert!(runtime.turn_has_edits(turn));
+    // The command ran after the edit, so its row is drawn beneath the card.
+    let mut drawn = Vec::new();
+    for turn in runtime.turns.iter() {
+        runtime.for_each_turn_part(turn, |placement| {
+            if let Placement::Row(part, _) = placement {
+                drawn.push((runtime.turn_part_first(turn, part), part));
+            }
+        });
+    }
+    assert_eq!(
+        drawn,
+        [
+            (0, TurnPart::Steps),
+            (1, TurnPart::Edits),
+            (2, TurnPart::Steps)
+        ]
+    );
     // Even if `step_detail` is rendered for an ItemContent::Changes item,
     // the deleted plain-code-block "Patch" renderer is gone.
     let settings = design::markdown_settings(&cosmic::theme::active(), design::TEXT_TRANSCRIPT);
@@ -18894,6 +21229,65 @@ fn flat_single_step_with_thought_carries_open_state_when_second_step_arrives() {
     assert!(runtime.item_expanded("c1"));
 }
 
+/// A command Claude is still writing after an edit has no row until it is
+/// whole. The closing line says work is under way meanwhile, and leaves that
+/// to the row once there is one.
+#[test]
+fn the_closing_line_spins_for_a_command_with_no_row_yet() {
+    let item = |id: &str, content| chat::Item {
+        id: id.into(),
+        role: chat::Role::Assistant,
+        content,
+        started_at: None,
+        at: None,
+    };
+    let edit = item(
+        "e1",
+        ItemContent::Changes {
+            changes: vec![chat::FileChange {
+                path: "/project/src/a.rs".into(),
+                kind: chat::ChangeKind::Updated,
+                diff: "@@ -1,1 +1,2 @@\n fn a() {}\n+fn b() {}\n".into(),
+                lines: chat::LineOrigin::default(),
+                patch_too_large: false,
+            }],
+            status: chat::ToolStatus::Succeeded,
+        },
+    );
+    let (mut runtime, handle) = frame_cost::live_runtime(&[edit]);
+    for (written, directory, groups) in [("", "", 1), ("mak", "", 1), ("make", "/project", 2)] {
+        let mut snapshot = (*handle.snapshot()).clone();
+        snapshot.generation += 1;
+        snapshot.busy = true;
+        snapshot.items.truncate(1);
+        snapshot.items.push(Arc::new(item(
+            "c1",
+            ItemContent::Command {
+                label: String::new(),
+                command: written.into(),
+                working_directory: directory.into(),
+                action: chat::CommandAction::Run,
+                status: chat::ToolStatus::Running,
+                exit_code: None,
+                duration_ms: None,
+                output: String::new(),
+            },
+        )));
+        handle.publish_delta_snapshot_for_test(snapshot);
+        runtime.refresh();
+        preparation::drain_fixture(&mut runtime);
+        assert_eq!(runtime.turns.len(), groups, "{written}");
+        assert_eq!(runtime.work_shown(None), groups == 2, "{written}");
+        let (glyph, label) = runtime
+            .timeline_activity(false, None)
+            .expect("the agent is working");
+        let spins = runtime
+            .closing_line(glyph, label, false, None)
+            .is_some_and(|(lead, _)| lead == TurnStateGlyph::Spinner);
+        assert_eq!(spins, groups == 1, "{written}");
+    }
+}
+
 #[test]
 fn flat_single_finished_command_with_streaming_trailing_thought_renders_flat_and_live() {
     let settings = design::markdown_settings(&cosmic::theme::active(), design::TEXT_TRANSCRIPT);
@@ -19112,4 +21506,307 @@ fn an_attachments_close_shows_in_every_theme() {
             theme.cosmic().is_dark
         );
     }
+}
+
+/// The permissions popover centers above its trigger chip (or the blocked-
+/// permissions notice when no mode chip is shown) instead of the full-width
+/// footer, and falls back to the footer when neither or both toggles exist.
+#[test]
+fn permissions_popover_anchors_to_its_trigger_and_falls_back_to_footer() {
+    use super::super::{PERMISSION_PICKER_CONTROL, PERMISSION_RESOLVE_CONTROL};
+    use iced::advanced::widget::{
+        Operation,
+        operation::{Focusable, Scrollable},
+    };
+    use iced::advanced::{Layout, layout, widget::Tree};
+
+    struct FindControl {
+        id: widget::Id,
+        rect: Option<iced::Rectangle>,
+    }
+    impl Operation for FindControl {
+        fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
+            visit(self);
+        }
+        fn focusable(
+            &mut self,
+            id: Option<&widget::Id>,
+            bounds: iced::Rectangle,
+            _: &mut dyn Focusable,
+        ) {
+            if id == Some(&self.id) {
+                self.rect = Some(bounds);
+            }
+        }
+    }
+
+    struct FindScrollable {
+        id: widget::Id,
+        rect: Option<iced::Rectangle>,
+    }
+    impl Operation for FindScrollable {
+        fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
+            visit(self);
+        }
+        fn scrollable(
+            &mut self,
+            id: Option<&widget::Id>,
+            bounds: iced::Rectangle,
+            _: iced::Rectangle,
+            _: iced::Vector,
+            _: &mut dyn Scrollable,
+        ) {
+            if id == Some(&self.id) {
+                self.rect = Some(bounds);
+            }
+        }
+    }
+
+    let measure_overlay = |runtime: &Runtime, width: f32, control: Option<&str>| {
+        let renderer = crate::app::tests::headless_renderer();
+        let shortcuts = crate::settings::KeyboardShortcuts::default();
+        let mut element = view_with(runtime, &shortcuts, width);
+        let mut tree = Tree::new(element.as_widget());
+        let viewport = iced::Rectangle::with_size(iced::Size::new(width, 900.0));
+        let node = element.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(iced::Size::ZERO, viewport.size()),
+        );
+        let trigger = control.map(|role| {
+            operated(
+                &mut element,
+                &mut tree,
+                &node,
+                &renderer,
+                FindControl {
+                    id: card_control_id(runtime.target.card, role),
+                    rect: None,
+                },
+            )
+            .rect
+            .unwrap_or_else(|| panic!("{role} should be mounted"))
+        });
+        let mut overlay = element
+            .as_widget_mut()
+            .overlay(
+                &mut tree,
+                Layout::new(&node),
+                &renderer,
+                &viewport,
+                iced::Vector::ZERO,
+            )
+            .expect("open permissions popover draws an overlay");
+        let popup_node = overlay.as_overlay_mut().layout(&renderer, viewport.size());
+        let mut found = FindScrollable {
+            id: card_control_id(runtime.target.card, "chat-permissions-scroll"),
+            rect: None,
+        };
+        overlay
+            .as_overlay_mut()
+            .operate(Layout::new(&popup_node), &renderer, &mut found);
+        let scroll = found
+            .rect
+            .expect("permissions popover scroll area should be laid out");
+        (trigger, scroll)
+    };
+
+    // Normal mode chip (no blocked notice): centers on the permissions chip,
+    // not the middle of the wide footer.
+    let (mut runtime, _handle) = furnished_runtime();
+    runtime.permission_picker = true;
+    let (trigger, scroll) = measure_overlay(&runtime, 1200.0, Some(PERMISSION_PICKER_CONTROL));
+    let trigger = trigger.unwrap();
+    assert!(
+        (scroll.center_x() - trigger.center_x()).abs() <= 1.5,
+        "popover should center on its trigger chip: scroll={scroll:?}, trigger={trigger:?}"
+    );
+    assert!(
+        scroll.center_x() > 600.0 + 100.0,
+        "popover should sit over the trailing chip rather than the footer's center: {scroll:?}"
+    );
+
+    // Narrower viewport: clamps cleanly inside the pane while still covering
+    // the trigger.
+    let (narrow_trigger, narrow_scroll) =
+        measure_overlay(&runtime, 720.0, Some(PERMISSION_PICKER_CONTROL));
+    let narrow_trigger = narrow_trigger.unwrap();
+    assert!(
+        narrow_scroll.x >= crate::ui_controls::SCROLLING_FRAME - 0.5
+            && narrow_scroll.x + narrow_scroll.width + crate::ui_controls::SCROLLING_FRAME <= 720.5,
+        "clamped popover should stay inside the pane: {narrow_scroll:?}"
+    );
+    assert!(
+        narrow_scroll.x <= narrow_trigger.center_x()
+            && narrow_trigger.center_x() <= narrow_scroll.x + narrow_scroll.width,
+        "clamped popover should still span its trigger: {narrow_scroll:?} vs {narrow_trigger:?}"
+    );
+
+    // No mode chip, only blocked notice: centers on the resolve notice.
+    let (mut resolve_only, _handle) = furnished_runtime();
+    resolve_only.permission_picker = true;
+    let snapshot = Arc::make_mut(&mut resolve_only.snapshot);
+    snapshot.capabilities.permission_modes.clear();
+    snapshot.permission_denials.push(chat::PermissionDenial {
+        tool_use_id: "toolu_1".into(),
+        tool_name: "Bash".into(),
+        tool_input: None,
+        reason: "Not allowed".into(),
+        reason_type: None,
+        agent_id: None,
+    });
+    let (resolve, resolve_scroll) =
+        measure_overlay(&resolve_only, 1200.0, Some(PERMISSION_RESOLVE_CONTROL));
+    let resolve = resolve.unwrap();
+    assert!(
+        (resolve_scroll.center_x() - resolve.center_x()).abs() <= 1.5,
+        "popover should center on the resolve notice when no mode chip exists: {resolve_scroll:?} vs {resolve:?}"
+    );
+
+    // No mode chip and no blocked notice: still opens via the footer fallback.
+    let (mut fallback, _handle) = furnished_runtime();
+    fallback.permission_picker = true;
+    Arc::make_mut(&mut fallback.snapshot)
+        .capabilities
+        .permission_modes
+        .clear();
+    let (_, fallback_scroll) = measure_overlay(&fallback, 1200.0, None);
+    assert!(fallback_scroll.width > 0.0 && fallback_scroll.height > 0.0);
+}
+
+/// The default-choice footer gives its caption the full popover width and
+/// stacks the action beneath it so neither the model nor permission menu wraps
+/// a trailing orphan word.
+#[test]
+fn default_footer_stacks_caption_above_action_without_orphan_wrap() {
+    use super::super::make_default::{DefaultPart, Press};
+    use iced::advanced::widget::{Operation, operation::Focusable};
+
+    struct FindButton {
+        id: widget::Id,
+        rect: Option<iced::Rectangle>,
+    }
+    impl Operation for FindButton {
+        fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
+            visit(self);
+        }
+        fn focusable(
+            &mut self,
+            id: Option<&widget::Id>,
+            bounds: iced::Rectangle,
+            _: &mut dyn Focusable,
+        ) {
+            if id == Some(&self.id) {
+                self.rect = Some(bounds);
+            }
+        }
+    }
+
+    let renderer = crate::app::tests::headless_renderer();
+    let target = Target {
+        card: CardId::new(),
+        generation: 0,
+    };
+    let button_id = card_control_id(target.card, "chat-make-default");
+
+    for (width, part, caption_text) in [
+        (
+            design::MODEL_POPUP_WIDTH,
+            DefaultPart::Model,
+            "New chats start with what you used last.",
+        ),
+        (
+            crate::ui_controls::scrolling_width(design::PERMISSIONS_POPOVER_WIDTH)
+                - design::SCROLLBAR_GUTTER,
+            DefaultPart::PermissionMode,
+            "New Claude Code chats start with what you used last.",
+        ),
+    ] {
+        let mut footer = DefaultFooter {
+            part,
+            text: caption_text.into(),
+            warns: false,
+            press: Some(Press::Make),
+        }
+        .view(target);
+        let (mut tree, node) = laid_out(&mut footer, &renderer, iced::Size::new(width, 200.0));
+        let texts = operated(
+            &mut footer,
+            &mut tree,
+            &node,
+            &renderer,
+            PlacedTexts(vec![]),
+        )
+        .0;
+        let caption = texts
+            .iter()
+            .find(|(text, _)| text == caption_text)
+            .map(|(_, rect)| *rect)
+            .expect("footer caption should be laid out");
+        let button = operated(
+            &mut footer,
+            &mut tree,
+            &node,
+            &renderer,
+            FindButton {
+                id: button_id.clone(),
+                rect: None,
+            },
+        )
+        .rect
+        .expect("Make default button should be laid out");
+        assert!(
+            caption.height <= design::LINE_CAPTION + 1.0,
+            "caption should stay on one line at {width}px: {caption:?}"
+        );
+        assert!(
+            button.y >= caption.y + caption.height,
+            "action should sit beneath the caption: button={button:?}, caption={caption:?}"
+        );
+        assert_eq!(button.x, design::POPOVER_ROW_INSET_X);
+    }
+
+    // Quiet Remove default aligns its label with the caption while keeping its
+    // outdented hit target inside the popover inset.
+    let mut remove = DefaultFooter {
+        part: DefaultPart::PermissionMode,
+        text: "Default for new Claude Code chats\nAsk before edits".into(),
+        warns: false,
+        press: Some(Press::Remove),
+    }
+    .view(target);
+    let (mut tree, node) = laid_out(&mut remove, &renderer, iced::Size::new(364.0, 200.0));
+    let texts = operated(
+        &mut remove,
+        &mut tree,
+        &node,
+        &renderer,
+        PlacedTexts(vec![]),
+    )
+    .0;
+    let label = texts
+        .iter()
+        .find(|(text, _)| text == "Remove default")
+        .map(|(_, rect)| *rect)
+        .expect("Remove default label should be laid out");
+    let button = operated(
+        &mut remove,
+        &mut tree,
+        &node,
+        &renderer,
+        FindButton {
+            id: button_id,
+            rect: None,
+        },
+    )
+    .rect
+    .expect("Remove default button should be laid out");
+    assert!(
+        button.x >= 0.0,
+        "outdented button should stay in bounds: {button:?}"
+    );
+    assert!(
+        (label.x - design::POPOVER_ROW_INSET_X).abs() <= 0.5,
+        "Remove default label should align with the caption: {label:?}"
+    );
 }

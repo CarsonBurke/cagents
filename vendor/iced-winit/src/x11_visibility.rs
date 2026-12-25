@@ -1,4 +1,4 @@
-//! Event-driven X11 `_NET_WM_STATE_HIDDEN` and unmap watcher.
+//! Event-driven X11 `_NET_WM_STATE` and unmap watcher.
 //!
 //! Under compositing X11 window managers, windows are redirected offscreen via
 //! XComposite and receive no `VisibilityNotify` when minimized or moved to
@@ -12,10 +12,16 @@
 //! on each watched X11 window ID, and blocks in `poll(2)` with zero timers and
 //! zero UI-thread X11 roundtrips. On Wayland, macOS, and Windows it starts no
 //! thread and allocates nothing.
+//!
+//! It also reports `_NET_WM_STATE` maximized/fullscreen transitions to the
+//! shell (ignoring unrelated state churn such as `_NET_WM_STATE_FOCUSED`), and
+//! reads `_NET_WM_STATE_FULLSCREEN` when asked: `winit-x11` says a window is
+//! full screen when the application asked for it, also once the window manager
+//! has ended it, and not when the window manager did it by itself.
 
 use crate::Control;
 use crate::core::window;
-use crate::futures::futures::channel::mpsc;
+use crate::futures::futures::channel::{mpsc, oneshot};
 
 #[cfg(all(
     feature = "x11",
@@ -29,7 +35,7 @@ use crate::futures::futures::channel::mpsc;
 ))]
 mod imp {
     use super::*;
-    use crate::visibility::X11HiddenState;
+    use crate::visibility::{X11FillState, X11HiddenState};
     use rustc_hash::FxHashMap;
     use rustix::event::{PollFd, PollFlags, poll};
     use std::io::{ErrorKind, Read, Write};
@@ -48,6 +54,11 @@ mod imp {
     enum Command {
         Watch { id: window::Id, xwindow: u32 },
         Unwatch { id: window::Id },
+        Mode {
+            id: window::Id,
+            said: window::Mode,
+            answer: oneshot::Sender<window::Mode>,
+        },
         Shutdown,
     }
 
@@ -58,16 +69,21 @@ mod imp {
     }
 
     impl Worker {
-        fn send(&mut self, command: Command) {
-            if self.commands.send(command).is_ok() {
-                let _ = self.wake.write(&[1]);
+        /// `command` back if the thread has ended.
+        fn send(&mut self, command: Command) -> Option<Command> {
+            match self.commands.send(command) {
+                Ok(()) => {
+                    let _ = self.wake.write(&[1]);
+                    None
+                }
+                Err(std_mpsc::SendError(command)) => Some(command),
             }
         }
     }
 
     impl Drop for Worker {
         fn drop(&mut self) {
-            self.send(Command::Shutdown);
+            let _ = self.send(Command::Shutdown);
             if let Some(thread) = self.thread.take() {
                 let _ = thread.join();
             }
@@ -112,13 +128,31 @@ mod imp {
                 }
             }
             if let Some(worker) = self.worker.as_mut() {
-                worker.send(Command::Watch { id, xwindow });
+                let _ = worker.send(Command::Watch { id, xwindow });
             }
         }
 
         pub(crate) fn unwatch(&mut self, id: window::Id) {
             if let Some(worker) = self.worker.as_mut() {
-                worker.send(Command::Unwatch { id });
+                let _ = worker.send(Command::Unwatch { id });
+            }
+        }
+
+        /// Answers whether the window manager has a shown window full screen,
+        /// or with what winit `said` of one that isn't watched.
+        pub(crate) fn answer_mode(
+            &mut self,
+            id: window::Id,
+            said: window::Mode,
+            answer: oneshot::Sender<window::Mode>,
+        ) {
+            let question = Command::Mode { id, said, answer };
+            let unasked = match self.worker.as_mut() {
+                Some(worker) => worker.send(question),
+                None => Some(question),
+            };
+            if let Some(Command::Mode { said, answer, .. }) = unasked {
+                let _ = answer.send(said);
             }
         }
 
@@ -153,14 +187,85 @@ mod imp {
         }
     }
 
+    struct Atoms {
+        net_wm_state: u32,
+        hidden: u32,
+        maximized_horz: u32,
+        maximized_vert: u32,
+        fullscreen: u32,
+    }
+
+    impl Atoms {
+        fn intern(conn: &RustConnection) -> Option<Self> {
+            let net_wm_state = conn.intern_atom(false, b"_NET_WM_STATE").ok()?;
+            let hidden =
+                conn.intern_atom(false, b"_NET_WM_STATE_HIDDEN").ok()?;
+            let maximized_horz = conn
+                .intern_atom(false, b"_NET_WM_STATE_MAXIMIZED_HORZ")
+                .ok()?;
+            let maximized_vert = conn
+                .intern_atom(false, b"_NET_WM_STATE_MAXIMIZED_VERT")
+                .ok()?;
+            let fullscreen =
+                conn.intern_atom(false, b"_NET_WM_STATE_FULLSCREEN").ok()?;
+            Some(Self {
+                net_wm_state: net_wm_state.reply().ok()?.atom,
+                hidden: hidden.reply().ok()?.atom,
+                maximized_horz: maximized_horz.reply().ok()?.atom,
+                maximized_vert: maximized_vert.reply().ok()?.atom,
+                fullscreen: fullscreen.reply().ok()?.atom,
+            })
+        }
+    }
+
     struct WatchedWindow {
         id: window::Id,
         state: X11HiddenState,
         reported_hidden: Option<bool>,
+        fill: X11FillState,
     }
 
     impl WatchedWindow {
-        fn sync_report(
+        fn sync_wm_state(
+            &mut self,
+            property: &[u32],
+            atoms: &Atoms,
+            control_sender: &mpsc::UnboundedSender<Control>,
+            proxy: &winit::event_loop::EventLoopProxy,
+        ) {
+            self.state.set_wm_state_hidden(X11HiddenState::property_contains(
+                property,
+                atoms.hidden,
+            ));
+            let next_fill = X11FillState::from_atoms(
+                property,
+                atoms.maximized_horz,
+                atoms.maximized_vert,
+                atoms.fullscreen,
+            );
+            let mut wake = false;
+            let hidden = self.state.is_hidden();
+            if self.reported_hidden != Some(hidden) {
+                self.reported_hidden = Some(hidden);
+                let _ = control_sender.unbounded_send(Control::WindowHidden {
+                    id: self.id,
+                    hidden,
+                });
+                wake = true;
+            }
+            if self.fill.update(next_fill) {
+                let _ = control_sender.unbounded_send(Control::WindowWmState {
+                    id: self.id,
+                    fill: next_fill,
+                });
+                wake = true;
+            }
+            if wake {
+                proxy.wake_up();
+            }
+        }
+
+        fn sync_hidden(
             &mut self,
             control_sender: &mpsc::UnboundedSender<Control>,
             proxy: &winit::event_loop::EventLoopProxy,
@@ -177,12 +282,12 @@ mod imp {
         }
     }
 
-    fn query_net_wm_state_hidden(
+    /// Reads the window's `_NET_WM_STATE` atom list, or empty if absent.
+    fn query_net_wm_state_atoms(
         conn: &RustConnection,
         xwindow: u32,
         net_wm_state: u32,
-        net_wm_state_hidden: u32,
-    ) -> bool {
+    ) -> Vec<u32> {
         let Ok(cookie) = conn.get_property(
             false,
             xwindow,
@@ -191,16 +296,15 @@ mod imp {
             0,
             1024,
         ) else {
-            return false;
+            return Vec::new();
         };
         let Ok(reply) = cookie.reply() else {
-            return false;
+            return Vec::new();
         };
         let Some(atoms) = reply.value32() else {
-            return false;
+            return Vec::new();
         };
-        let atoms: Vec<u32> = atoms.collect();
-        X11HiddenState::property_contains_hidden(&atoms, net_wm_state_hidden)
+        atoms.collect()
     }
 
     fn drain_wake(wake_rx: &mut UnixStream) {
@@ -226,20 +330,7 @@ mod imp {
             log::debug!("X11 visibility watcher could not connect to display");
             return;
         };
-        let Some(net_wm_state) = conn
-            .intern_atom(false, b"_NET_WM_STATE")
-            .ok()
-            .and_then(|cookie| cookie.reply().ok())
-            .map(|reply| reply.atom)
-        else {
-            return;
-        };
-        let Some(net_wm_state_hidden) = conn
-            .intern_atom(false, b"_NET_WM_STATE_HIDDEN")
-            .ok()
-            .and_then(|cookie| cookie.reply().ok())
-            .map(|reply| reply.atom)
-        else {
+        let Some(atoms) = Atoms::intern(&conn) else {
             return;
         };
 
@@ -263,19 +354,23 @@ mod imp {
                             continue;
                         }
                         let _ = conn.flush();
-                        let mut state = X11HiddenState::default();
-                        state.set_wm_state_hidden(query_net_wm_state_hidden(
+                        let property = query_net_wm_state_atoms(
                             &conn,
                             xwindow,
-                            net_wm_state,
-                            net_wm_state_hidden,
-                        ));
+                            atoms.net_wm_state,
+                        );
                         let mut watched = WatchedWindow {
                             id,
-                            state,
+                            state: X11HiddenState::default(),
                             reported_hidden: None,
+                            fill: X11FillState::default(),
                         };
-                        watched.sync_report(&control_sender, &proxy);
+                        watched.sync_wm_state(
+                            &property,
+                            &atoms,
+                            &control_sender,
+                            &proxy,
+                        );
                         let _ = windows.insert(xwindow, watched);
                         let _ = by_id.insert(id, xwindow);
                     }
@@ -288,6 +383,27 @@ mod imp {
                             let _ = conn.flush();
                         }
                     }
+                    Ok(Command::Mode { id, said, answer }) => {
+                        let mode = match by_id.get(&id) {
+                            None => said,
+                            Some(&xwindow) => {
+                                let property = query_net_wm_state_atoms(
+                                    &conn,
+                                    xwindow,
+                                    atoms.net_wm_state,
+                                );
+                                if X11HiddenState::property_contains(
+                                    &property,
+                                    atoms.fullscreen,
+                                ) {
+                                    window::Mode::Fullscreen
+                                } else {
+                                    window::Mode::Windowed
+                                }
+                            }
+                        };
+                        let _ = answer.send(mode);
+                    }
                     Ok(Command::Shutdown)
                     | Err(std_mpsc::TryRecvError::Disconnected) => return,
                     Err(std_mpsc::TryRecvError::Empty) => break,
@@ -297,21 +413,24 @@ mod imp {
             loop {
                 match conn.poll_for_event() {
                     Ok(Some(XEvent::PropertyNotify(event)))
-                        if event.atom == net_wm_state =>
+                        if event.atom == atoms.net_wm_state =>
                     {
                         if let Some(watched) = windows.get_mut(&event.window) {
-                            let hidden = if event.state == Property::DELETE {
-                                false
+                            let property = if event.state == Property::DELETE {
+                                Vec::new()
                             } else {
-                                query_net_wm_state_hidden(
+                                query_net_wm_state_atoms(
                                     &conn,
                                     event.window,
-                                    net_wm_state,
-                                    net_wm_state_hidden,
+                                    atoms.net_wm_state,
                                 )
                             };
-                            watched.state.set_wm_state_hidden(hidden);
-                            watched.sync_report(&control_sender, &proxy);
+                            watched.sync_wm_state(
+                                &property,
+                                &atoms,
+                                &control_sender,
+                                &proxy,
+                            );
                         }
                     }
                     Ok(Some(XEvent::UnmapNotify(event)))
@@ -319,7 +438,7 @@ mod imp {
                     {
                         if let Some(watched) = windows.get_mut(&event.window) {
                             watched.state.set_unmapped(true);
-                            watched.sync_report(&control_sender, &proxy);
+                            watched.sync_hidden(&control_sender, &proxy);
                         }
                     }
                     Ok(Some(XEvent::MapNotify(event)))
@@ -327,15 +446,17 @@ mod imp {
                     {
                         if let Some(watched) = windows.get_mut(&event.window) {
                             watched.state.set_unmapped(false);
-                            watched.state.set_wm_state_hidden(
-                                query_net_wm_state_hidden(
-                                    &conn,
-                                    event.window,
-                                    net_wm_state,
-                                    net_wm_state_hidden,
-                                ),
+                            let property = query_net_wm_state_atoms(
+                                &conn,
+                                event.window,
+                                atoms.net_wm_state,
                             );
-                            watched.sync_report(&control_sender, &proxy);
+                            watched.sync_wm_state(
+                                &property,
+                                &atoms,
+                                &control_sender,
+                                &proxy,
+                            );
                         }
                     }
                     Ok(Some(XEvent::DestroyNotify(event)))
@@ -401,6 +522,15 @@ mod imp {
         }
 
         pub(crate) fn unwatch(&mut self, _id: window::Id) {}
+
+        pub(crate) fn answer_mode(
+            &mut self,
+            _id: window::Id,
+            said: window::Mode,
+            answer: oneshot::Sender<window::Mode>,
+        ) {
+            let _ = answer.send(said);
+        }
     }
 }
 

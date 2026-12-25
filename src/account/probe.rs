@@ -52,7 +52,9 @@ mod reset_consume;
 #[cfg(test)]
 mod reset_contract_tests;
 mod reset_transport;
+pub mod shell_key;
 pub use reset_consume::consume;
+pub(super) use reset_transport::BASE as CLAUDE_ADDRESS;
 
 /// The standard deadline for one provider read or a bounded account operation.
 pub const TIMEOUT: Duration = Duration::from_secs(30);
@@ -90,6 +92,7 @@ const ANTIGRAVITY_LOCK_RETRY: Duration = Duration::from_millis(100);
 const SCRUBBED_ENVIRONMENT: &[&str] = &[
     crate::instance::UI_LAUNCH_HANDSHAKE_ENV,
     crate::instance::UI_LAUNCH_RECOVERY_PROGRESS_ENV,
+    crate::instance::UI_LAUNCH_FROM_APP_ENV,
 ];
 
 /// Removes [`SCRUBBED_ENVIRONMENT`], `extra` and every provider session
@@ -149,21 +152,42 @@ pub use background::{BackgroundProbes, run_probe_launcher};
 /// (see [`inputs`]). Explicit refreshes
 /// wait for an in-flight reader within the provider's deadline and take a fresh reading:
 /// a read that started before a reset cannot establish its resulting state.
+///
+/// Earlier figures outlive a check that couldn't read them, whether or not
+/// it was `force`d: it is reported as failed.
 pub async fn run(account: Account, cache: Option<Cache>, force: bool) -> Outcome {
     let second_home = second_home(&account, &|name| std::env::var(name).ok());
     if force {
-        let timeout = probe_timeout(account.provider, Reuse::Never);
-        run_forced(account, cache, second_home, timeout).await
+        let timeout = probe_timeout(account.provider, Reuse::Refresh);
+        run_forced(account, cache, Reuse::Refresh, second_home, timeout).await
     } else {
         run_reading(account, cache, Reuse::Reading, second_home, None).await
     }
 }
 
-/// Refreshes one account inside a caller's budget for several account reads.
-#[cfg(feature = "host")]
-pub async fn run_with_standard_deadline(account: Account, cache: Option<Cache>) -> Outcome {
+/// A `force`d [`run`] for a login that may have changed. Its answer stands
+/// even without figures, since the earlier ones may be another login's.
+pub async fn run_after_sign_in(account: Account, cache: Option<Cache>) -> Outcome {
     let second_home = second_home(&account, &|name| std::env::var(name).ok());
-    run_forced(account, cache, second_home, TIMEOUT).await
+    let timeout = probe_timeout(account.provider, Reuse::Never);
+    run_forced(account, cache, Reuse::Never, second_home, timeout).await
+}
+
+/// Refreshes one account inside a caller's budget for several account reads.
+/// `sign_in` asks who is signed in, as [`run_after_sign_in`] does.
+#[cfg(feature = "host")]
+pub async fn run_with_standard_deadline(
+    account: Account,
+    cache: Option<Cache>,
+    sign_in: bool,
+) -> Outcome {
+    let second_home = second_home(&account, &|name| std::env::var(name).ok());
+    let reuse = if sign_in {
+        Reuse::Never
+    } else {
+        Reuse::Refresh
+    };
+    run_forced(account, cache, reuse, second_home, TIMEOUT).await
 }
 
 /// Read stale routing evidence without overriding another reader or probing
@@ -218,8 +242,11 @@ pub async fn login(account: Account, cache: Option<Cache>) -> Outcome {
 /// Which cached answer a probe may return instead of running the CLI.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Reuse {
-    /// None: the caller needs a reading taken now.
+    /// None, and nothing of an earlier answer is kept: the login may have
+    /// changed since.
     Never,
+    /// None: the reader asked for a reading taken now.
+    Refresh,
     /// A complete reading, whose plan, credits and windows are as current as
     /// its figures. The caller treats the answer's time as the inventory's.
     Reading,
@@ -230,6 +257,19 @@ enum Reuse {
     /// Opportunistic routing evidence, with its own cadence and no cooldown.
     #[cfg(feature = "host")]
     Background,
+}
+
+impl Reuse {
+    /// Whether the CLI is asked however recent the cached answer is.
+    fn asks_anyway(self) -> bool {
+        matches!(self, Self::Never | Self::Refresh)
+    }
+
+    /// Whether figures read earlier stay when this check couldn't read them
+    /// for a passing reason, which it then reports as its failure.
+    fn keeps_figures(self) -> bool {
+        matches!(self, Self::Reading | Self::Refresh | Self::Routing)
+    }
 }
 
 fn probe_timeout(provider: Provider, reuse: Reuse) -> Duration {
@@ -245,6 +285,7 @@ fn probe_timeout(provider: Provider, reuse: Reuse) -> Duration {
 async fn run_forced(
     account: Account,
     cache: Option<Cache>,
+    reuse: Reuse,
     second_home: Option<PathBuf>,
     timeout: Duration,
 ) -> Outcome {
@@ -254,7 +295,7 @@ async fn run_forced(
             let outcome = run_reading(
                 account.clone(),
                 cache.clone(),
-                Reuse::Never,
+                reuse,
                 second_home.clone(),
                 Some(deadline),
             )
@@ -347,7 +388,10 @@ async fn run_reading(
         .as_mut()
         .ok()
         .and_then(|probed| probed.antigravity.take());
-    let unread_resets = result.as_ref().ok().and_then(|probed| probed.unread_resets);
+    let unread_resets = result
+        .as_mut()
+        .ok()
+        .and_then(|probed| probed.unread_resets.take());
     let mut outcome = completed_probe(result);
     if let (Some(identity), Some(cache), Some(key), Some(home)) = (
         outcome.identity_mut(),
@@ -377,37 +421,26 @@ async fn run_reading(
     {
         return Outcome::Failed("The background probe did not obtain usage".into());
     }
-    // A reset that could not be read is unknown, not gone. Keep its earlier
-    // row, disabled until a check reads it.
+    // A reset that could not be read is not gone, nor does it stop being
+    // usable. Keep what an earlier check read of it.
     if let Outcome::Answered {
         identity, snapshot, ..
     } = &mut outcome
-        && let Some(unread) = unread_resets
+        && let Some(unread) = &unread_resets
         && let Some(previous) = cache.as_ref().and_then(|cache| {
             key.as_ref()
                 .and_then(|key| cache.load(now_ms()).remove(key))
         })
         && super::resets::may_act_for(identity.as_ref(), previous.identity.as_ref())
     {
-        for mut reset in previous.snapshot.resets {
-            if !unread.contains(reset.kind)
-                || snapshot.resets.iter().any(|read| read.id == reset.id)
-            {
-                continue;
-            }
-            reset.usable = false;
-            reset.unused_limit_hold = None;
-            reset.restriction = None;
-            reset.claude_usage = None;
-            snapshot.resets.push(reset);
-        }
+        unread.keep(snapshot, previous, now_ms());
     }
-    // Scheduled checks keep previous quota through transient failures. An
-    // explicit refresh or sign-in check reports its own answer instead.
+    // Previous quota outlives transient failures, which the check reports.
+    // One after a sign-in reports its own answer instead.
     let retryable_quota_error = antigravity
         .as_ref()
         .and_then(|agy| agy.quota_error)
-        .filter(|error| matches!(reuse, Reuse::Reading | Reuse::Routing) && error.retryable());
+        .filter(|error| reuse.keeps_figures() && error.retryable());
     if let (
         Outcome::Answered {
             identity,
@@ -536,7 +569,7 @@ fn prepare(
     // An account whose home was never created was never set up. It is not a
     // login to prompt for - most people have one of the two CLIs, not both -
     // so it reports nothing rather than a "Sign in" chip.
-    let set_up = account.resolved_home().is_some_and(|home| home.is_dir());
+    let set_up = account.is_set_up();
     if !set_up && !account.provider.speaks_acp() {
         return unavailable(format!(
             "{} has not been set up",
@@ -555,7 +588,7 @@ fn prepare(
     // the same, in case it signed in without writing there; once the agent
     // has answered, its answer is what stands.
     if !set_up
-        && reuse != Reuse::Never
+        && !reuse.asks_anyway()
         && !cache
             .zip(key.as_ref())
             .is_some_and(|(cache, key)| cache.load(now).contains_key(key))
@@ -596,12 +629,12 @@ fn prepare(
     };
     // A routing reply still goes through the ordinary inventory owner.
     // Reuse a complete reading if the routing freshness test accepts it.
-    if reuse != Reuse::Never
+    if !reuse.asks_anyway()
         && let Some(entry) = key.as_ref().and_then(|key| cache.load(now).remove(key))
         && match reuse {
             Reuse::Routing => {
                 entry.inventory_observed_at == Some(entry.snapshot.observed_at)
-                    && super::routing::fresh(&entry.snapshot, now)
+                    && super::routing::needs_no_read(&entry.snapshot, now)
                     // An unidentified allowance cannot authorize a shared
                     // routing decision. Read the account directly instead.
                     && (!matches!(
@@ -678,9 +711,9 @@ struct Probed {
     /// A model response has its own observation, independent of quota.
     catalog: Option<CatalogObservation>,
     antigravity: Option<AntigravityProbe>,
-    /// The kinds of reset this check could not read, for which an earlier
-    /// check's rows are kept. The snapshot says why.
-    unread_resets: Option<reset_transport::UnreadKinds>,
+    /// The resets this check could not read, for which an earlier check's
+    /// rows are kept. The snapshot says why.
+    unread_resets: Option<reset_transport::UnreadResets>,
 }
 
 struct AntigravityProbe {
@@ -712,17 +745,17 @@ impl Probed {
     fn resets_unread(
         &mut self,
         account: &Account,
-        kinds: reset_transport::UnreadKinds,
+        unread: reset_transport::UnreadResets,
         reason: String,
     ) {
         tracing::warn!(account = %account.id(), %reason, "Claude resets could not be read");
         // The CLI's own usage answer can list resets too, but not in the
         // context they are offered in, so it can't stand in for the read.
-        if kinds == reset_transport::UnreadKinds::ALL {
+        if unread == reset_transport::UnreadResets::ALL {
             self.snapshot.resets.clear();
         }
         self.snapshot.set_resets_unread(reason);
-        self.unread_resets = Some(kinds);
+        self.unread_resets = Some(unread);
     }
 
     fn into_outcome(self) -> Outcome {
@@ -780,12 +813,32 @@ async fn probe_cli(
     search_path: Option<&OsStr>,
     cache: Option<(&Cache, &str)>,
     deadline: Instant,
-    refresh_login: bool,
+    account_first: bool,
 ) -> Result<Probed, Failure> {
     match account.provider {
-        Provider::Claude => probe_claude_with_path(account, program, search_path, cache).await,
+        Provider::Claude => {
+            let probed = probe_claude_with_path(account, program, search_path, cache).await;
+            let own = key_setting(account).await;
+            let shell = prepared_command(account, program, search_path).1;
+            match own.filter(|own| !shell.outranks(own)) {
+                Some(setting) => {
+                    let mut probed = if super::redirects(setting) {
+                        name_redirect(probed, setting)
+                    } else {
+                        charge_to_setting(probed, Some(setting))
+                    }?;
+                    probed.snapshot.shell_key = shell.beside_own();
+                    Ok(probed)
+                }
+                None => note_shell_key(probed, &shell),
+            }
+        }
         Provider::Codex => {
-            probe_codex_with_path(account, program, search_path, refresh_login).await
+            let probed = probe_codex_with_path(account, program, search_path, account_first).await;
+            match key_setting(account).await {
+                Some(setting) => name_redirect(probed, setting),
+                None => probed,
+            }
         }
         Provider::Omp => Err("Omp does not report account usage".into()),
         Provider::Antigravity => {
@@ -1065,6 +1118,9 @@ async fn shell_path_in_mode(shell: &Path, mode: &str, timeout: Duration) -> Opti
     let mut command = Command::new(shell);
     command.args([mode, "-c", SHELL_PATH_COMMAND]);
     scrub(&mut command, SHELL_SCRUBBED_ENVIRONMENT);
+    for name in login_path::TERMINAL_INTEGRATION_ENVIRONMENT {
+        command.env_remove(name);
+    }
     if let Some(home) = std::env::var_os("HOME") {
         command.current_dir(home);
     }
@@ -1148,6 +1204,18 @@ pub fn find_executable(name: &str, search_path: Option<&OsStr>) -> Option<PathBu
         .find(|candidate| is_executable(candidate))
 }
 
+/// Whether `provider`'s CLI is where a terminal here finds it, as far as the
+/// shell has said, or on this process's own `PATH`.
+#[cfg(feature = "host")]
+pub fn finds_cli(provider: Provider) -> bool {
+    let found = |path: Option<OsString>| {
+        provider
+            .programs()
+            .any(|program| find_executable(program, path.as_deref()).is_some())
+    };
+    found(current_search_path()) || found(std::env::var_os("PATH"))
+}
+
 /// CLI availability from the search path on the machine that will launch it.
 pub fn provider_installations(
     search_path: Option<&OsStr>,
@@ -1177,6 +1245,25 @@ fn command(account: &Account, program: &Path) -> Command {
 }
 
 fn command_with_path(account: &Account, program: &Path, search_path: Option<&OsStr>) -> Command {
+    prepared_command(account, program, search_path).0
+}
+
+/// Whether an added account's own key is for the address that the environment
+/// sets.
+fn follows_environment(account: &Account) -> bool {
+    account
+        .resolved_home()
+        .is_some_and(|home| super::shell_route::follows(&super::shell_route::inherited, &home))
+}
+
+/// A command of `account`'s CLI, and what became of the credentials that it
+/// would have taken from this process's environment. A check goes without the
+/// ones a chat does, or they would hide the plan that chats use.
+fn prepared_command(
+    account: &Account,
+    program: &Path,
+    search_path: Option<&OsStr>,
+) -> (Command, shell_key::Decision) {
     let mut command = Command::new(program);
     scrub(&mut command, &[]);
     match account.probe_environment() {
@@ -1198,6 +1285,32 @@ fn command_with_path(account: &Account, program: &Path, search_path: Option<&OsS
     for variable in account.credential_overrides() {
         command.env_remove(variable);
     }
+    let added = !account.credential_overrides().is_empty();
+    let shell = if account.provider != Provider::Claude {
+        shell_key::Decision::default()
+    } else if added && !follows_environment(account) {
+        let inherited = &super::shell_route::inherited;
+        for variable in super::shell_route::belonging(inherited) {
+            command.env_remove(variable);
+        }
+        super::shell_route::route(inherited)
+            .map(shell_key::Decision::of_added)
+            .unwrap_or_default()
+    } else {
+        shell_key::decide(&|name| {
+            let set = command
+                .as_std()
+                .get_envs()
+                .find(|(variable, _)| *variable == OsStr::new(name));
+            match set {
+                Some((_, value)) => value?.to_str().map(str::to_owned),
+                None => std::env::var(name).ok(),
+            }
+        })
+    };
+    for variable in shell.withheld() {
+        command.env_remove(variable);
+    }
     // The probe reads the sign-in from where the account's agents keep it.
     for (name, value) in super::credential_storage(account.provider) {
         command.env(name, value);
@@ -1211,7 +1324,7 @@ fn command_with_path(account: &Account, program: &Path, search_path: Option<&OsS
         .stderr(Stdio::null())
         .kill_on_drop(true)
         .process_group(0);
-    command
+    (command, shell)
 }
 
 /// Check the installed CLI before linking an existing Antigravity home.
@@ -1627,10 +1740,8 @@ impl Group {
         }
         self.kill();
         let _ = self.wait().await;
-        if let Some(cleanup) = self.temp_dir.take().and_then(|temp| temp.defer_cleanup())
-            && let Ok(Err(error)) = cleanup.await
-        {
-            tracing::warn!(%error, "Codex probe temporary directory could not be cleaned up");
+        if let Some(temp) = self.temp_dir.take() {
+            temp.close_after_check();
         }
     }
 
@@ -1691,7 +1802,7 @@ impl Drop for Group {
         // anything it started.
         self.kill();
         if let Some(temp) = self.temp_dir.take() {
-            let _ = temp.defer_cleanup();
+            temp.close_after_check();
         }
     }
 }
@@ -1716,6 +1827,20 @@ impl Session {
         let mut command = command_with_path(account, program, search_path);
         command.arg("app-server");
         Self::spawn_inner(command, true).await
+    }
+
+    #[cfg(feature = "host")]
+    async fn spawn_codex_for(
+        account: &Account,
+        program: &Path,
+        search_path: Option<&OsStr>,
+        admission: AccountAdmission,
+        kind: Option<super::login_activity::ProcessKind>,
+    ) -> Result<Self, String> {
+        let mut command = command_with_path(account, program, search_path);
+        command.arg("app-server");
+        let group = Group::spawn_inner(command, true, true, admission, kind).await?;
+        Self::from_group(group)
     }
 
     async fn spawn_inner(command: Command, codex_temp: bool) -> Result<Self, String> {
@@ -1804,14 +1929,20 @@ fn spawn_failure(error: &io::Error) -> String {
 
 /// Runs a CLI that prints one JSON document and exits.
 async fn run_json(command: Command) -> Result<Observed<Value>, String> {
-    let mut group = Group::spawn_inner(
+    run_json_with_admission(
         command,
-        false,
-        false,
         AccountAdmission::Launch,
         Some(super::login_activity::ProcessKind::LoginStatus),
     )
-    .await?;
+    .await
+}
+
+async fn run_json_with_admission(
+    command: Command,
+    admission: AccountAdmission,
+    kind: Option<super::login_activity::ProcessKind>,
+) -> Result<Observed<Value>, String> {
+    let mut group = Group::spawn_inner(command, false, false, admission, kind).await?;
     let mut output = Vec::new();
     // The output is dropped once read, so a CLI that writes past the limit
     // meets a closed pipe rather than blocking until the timeout.
@@ -1862,12 +1993,79 @@ pub(crate) async fn logout(account: Account) -> Result<(), String> {
     )
     .await?;
     if !status.success() {
+        // A prior archive attempt may have signed the provider out before
+        // saving its confirmation, making a repeated logout exit non-zero.
+        // Settle only when the provider explicitly reports no stored login.
+        let admission = AccountAdmission::SignOut((account.provider, key));
+        if confirm_signed_out(&account, &program, search_path.as_deref(), admission).await {
+            return Ok(());
+        }
         return Err(format!(
             "{} could not confirm sign-out ({status})",
             cli_name(account.provider)
         ));
     }
     Ok(())
+}
+
+#[cfg(feature = "host")]
+async fn confirm_signed_out(
+    account: &Account,
+    program: &Path,
+    search_path: Option<&OsStr>,
+    admission: AccountAdmission,
+) -> bool {
+    let kind = Some(super::login_activity::ProcessKind::SignOut);
+    match account.provider {
+        Provider::Claude => {
+            let mut status = command_with_path(account, program, search_path);
+            status.args(["auth", "status", "--json"]);
+            let observed = run_json_with_admission(status, admission, kind);
+            let read = tokio::time::timeout(TIMEOUT, observed).await;
+            matches!(read, Ok(Ok(observed)) if claude_confirms_signed_out(&observed.value))
+        }
+        Provider::Codex => {
+            codex_confirm_signed_out(account, program, search_path, admission, kind).await
+        }
+        _ => false,
+    }
+}
+
+#[cfg(feature = "host")]
+async fn codex_confirm_signed_out(
+    account: &Account,
+    program: &Path,
+    search_path: Option<&OsStr>,
+    admission: AccountAdmission,
+    kind: Option<super::login_activity::ProcessKind>,
+) -> bool {
+    let read = tokio::time::timeout(TIMEOUT, async {
+        let mut session =
+            Session::spawn_codex_for(account, program, search_path, admission, kind).await?;
+        let read = codex_read_account(&mut session).await;
+        after_close(read, session.close()).await
+    })
+    .await;
+    matches!(read, Ok(Ok(Ok(value))) if codex_confirms_signed_out(&value))
+}
+
+#[cfg(feature = "host")]
+async fn codex_read_account(session: &mut Session) -> Result<RpcResult, String> {
+    codex_initialize(session).await?;
+    session
+        .send(&json!({"id": 2, "method": "account/read", "params": {}}))
+        .await?;
+    codex_response(session, 2).await
+}
+
+#[cfg(feature = "host")]
+fn claude_confirms_signed_out(status: &Value) -> bool {
+    status.get("loggedIn").and_then(Value::as_bool) == Some(false)
+}
+
+#[cfg(feature = "host")]
+fn codex_confirms_signed_out(result: &Value) -> bool {
+    result.get("account").is_some_and(Value::is_null)
 }
 
 #[cfg(feature = "host")]
@@ -1978,11 +2176,11 @@ async fn probe_claude_with_path(
                     Ok(inventory) => {
                         probed.snapshot.resets = inventory.resets;
                         if let Some(unread) = inventory.unread {
-                            probed.resets_unread(account, unread.kinds, unread.reason);
+                            probed.resets_unread(account, unread.resets, unread.reason);
                         }
                     }
                     Err(reason) => {
-                        probed.resets_unread(account, reset_transport::UnreadKinds::ALL, reason)
+                        probed.resets_unread(account, reset_transport::UnreadResets::ALL, reason)
                     }
                 }
             }
@@ -1990,9 +2188,116 @@ async fn probe_claude_with_path(
                 if reset_transport::login_was_removed(account).await {
                     invalidate_claude_plan(cache).await?;
                 }
-                probed.resets_unread(account, reset_transport::UnreadKinds::ALL, reason);
+                probed.resets_unread(account, reset_transport::UnreadResets::ALL, reason);
             }
         }
+    }
+    Ok(probed)
+}
+
+/// The setting in the account's own settings file that its work goes to
+/// ahead of its login, or that sends its requests elsewhere. Claude's usage
+/// session leaves the settings out, and Codex doesn't say where one came from.
+async fn key_setting(account: &Account) -> Option<&'static str> {
+    let home = account.resolved_home()?;
+    let provider = account.provider;
+    tokio::task::spawn_blocking(move || match provider {
+        // Settings that can't be read say nothing either way.
+        Provider::Claude => super::claude_settings::deciding(&home).ok().flatten(),
+        Provider::Codex => super::codex_settings::deciding(&home).ok().flatten(),
+        Provider::Omp | Provider::Antigravity | Provider::Muse => None,
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+/// Puts `setting` in place of the figures read for the login it outranks. An
+/// account whose usage couldn't be read says so too, since that usage would
+/// not apply. One Claude calls signed out even with its settings stays so.
+fn charge_to_setting(
+    probed: Result<Probed, Failure>,
+    setting: Option<&str>,
+) -> Result<Probed, Failure> {
+    let Some(setting) = setting else {
+        return probed;
+    };
+    let mut probed = match probed {
+        Ok(probed) => probed,
+        Err(failure) => match failure.learned {
+            Some(learned) if learned.identity.is_some() => Probed {
+                identity: learned.identity,
+                ..Probed::state(UsageStatus::Unavailable, "", now_ms(), learned.catalog)
+            },
+            learned => return Err(Failure { learned, ..failure }),
+        },
+    };
+    if probed.identity.is_some() || probed.snapshot.status != UsageStatus::NeedsLogin {
+        probed.snapshot.charge_to_setting(setting);
+        probed.unread_resets = None;
+    }
+    Ok(probed)
+}
+
+/// Names `setting`, which [sends the account's requests
+/// elsewhere](super::redirects) or other credentials with them. Whether its
+/// login still pays isn't known. A check may have failed for it.
+fn name_redirect(probed: Result<Probed, Failure>, setting: &str) -> Result<Probed, Failure> {
+    let file = if super::codex_settings::sends_elsewhere(setting) {
+        super::codex_settings::FILE
+    } else {
+        super::claude_settings::FILE
+    };
+    match probed {
+        Ok(mut probed) => {
+            probed.snapshot.key_setting = Some(setting.to_owned());
+            Ok(probed)
+        }
+        Err(failure) => Err(Failure {
+            message: format!(
+                "{}. Its {file} sets {setting}, which changes how its requests are sent",
+                failure.message
+            ),
+            ..failure
+        }),
+    }
+}
+
+/// Has the reading say what became of the credentials cagents was started
+/// with: that the account's work is charged to one, or goes without them.
+fn note_shell_key(
+    probed: Result<Probed, Failure>,
+    shell: &shell_key::Decision,
+) -> Result<Probed, Failure> {
+    // A plan's own token draws on a plan, whose figures the check has read.
+    let billed = shell
+        .charged()
+        .filter(|name| *name != super::claude_settings::PLAN_TOKEN);
+    let Some(name) = billed else {
+        let mut probed = probed?;
+        probed.snapshot.shell_key = shell.recorded();
+        return Ok(probed);
+    };
+    // Its login may still pay, so what that has left stays.
+    if super::redirects(name) {
+        let mut probed = probed.map_err(|failure| Failure {
+            message: format!(
+                "{}. {name} is set where cagents was started, which changes how its requests are sent",
+                failure.message
+            ),
+            ..failure
+        })?;
+        probed.snapshot.key_setting = Some(name.to_owned());
+        probed.snapshot.shell_key = shell.recorded();
+        return Ok(probed);
+    }
+    let mut probed = charge_to_setting(probed, Some(name))?;
+    let snapshot = &mut probed.snapshot;
+    if snapshot.key_setting.is_some() {
+        snapshot.detail = Some(format!(
+            "{name} is set where cagents was started. Claude uses that, so plan limits don't apply."
+        ));
+        snapshot.shell_key = shell.recorded();
     }
     Ok(probed)
 }
@@ -2008,7 +2313,7 @@ fn reset_inventory_decreased(
         let unread = after
             .unread
             .as_ref()
-            .is_some_and(|unread| unread.kinds.contains(prior.kind));
+            .is_some_and(|unread| unread.resets.contains(prior.kind));
         prior.available_count > 0
             && !unread
             && after
@@ -2279,7 +2584,7 @@ fn finish_claude_probe(
             )),
             // Most likely the service, not the account: retried with
             // backoff while the figures already on screen stay.
-            None => Err("Claude Code could not read usage just now"),
+            None => Err(super::claude::USAGE_UNREAD),
         },
     };
     let mut snapshot = match read {
@@ -2435,10 +2740,10 @@ async fn probe_codex_with_path(
     account: &Account,
     program: &Path,
     search_path: Option<&OsStr>,
-    refresh_login: bool,
+    account_first: bool,
 ) -> Result<Probed, Failure> {
     let mut session = Session::spawn_codex(account, program, search_path).await?;
-    let result = codex_exchange(&mut session, refresh_login).await;
+    let result = codex_exchange(&mut session, account_first).await;
     finish_codex_probe(after_close(result, session.close()).await)
 }
 
@@ -2505,15 +2810,15 @@ fn finish_codex_probe(result: Result<CodexSession, String>) -> Result<Probed, Fa
             // Asked for a plan's limits, Codex answers a key with an error,
             // which would read as a check that failed.
             Ok(identity) if !super::codex::on_a_plan(&result) => {
-                return Ok(Probed {
-                    identity: Some(identity),
-                    ..Probed::state(
-                        UsageStatus::Unavailable,
-                        "Codex isn't using a ChatGPT plan here, so there are no plan limits to show",
-                        account_read.observed_at,
-                        catalog,
-                    )
-                });
+                let mut probed = Probed::state(
+                    UsageStatus::Unavailable,
+                    "Codex isn't using a ChatGPT plan here, so there are no plan limits to show",
+                    account_read.observed_at,
+                    catalog,
+                );
+                probed.identity = Some(identity);
+                probed.snapshot.off_plan = true;
+                return Ok(probed);
             }
             Ok(identity) => Some(identity),
             Err(state) => {
@@ -2521,12 +2826,10 @@ fn finish_codex_probe(result: Result<CodexSession, String>) -> Result<Probed, Fa
                     UsageStatus::NeedsLogin => "Signed out of Codex",
                     _ => "Codex is not signed in to a ChatGPT plan",
                 };
-                return Ok(Probed::state(
-                    state,
-                    detail,
-                    account_read.observed_at,
-                    catalog,
-                ));
+                let mut probed = Probed::state(state, detail, account_read.observed_at, catalog);
+                // It asks for no login, so another provider takes the work.
+                probed.snapshot.off_plan = state == UsageStatus::Unavailable;
+                return Ok(probed);
             }
         },
         Err(error) if limits_read.is_none() => {
@@ -2567,7 +2870,7 @@ fn finish_codex_probe(result: Result<CodexSession, String>) -> Result<Probed, Fa
                 "This version of Codex does not report usage",
                 observed_at,
             )),
-            None => Err("Codex could not read usage just now"),
+            None => Err(super::codex::USAGE_UNREAD),
         },
     };
     let mut snapshot = match read {
@@ -2643,21 +2946,19 @@ async fn codex_request_models(session: &mut Session) -> Result<(), String> {
 
 async fn codex_exchange(
     session: &mut Session,
-    refresh_login: bool,
+    account_first: bool,
 ) -> Result<CodexSession, String> {
     codex_initialize(session).await?;
-    let params = if refresh_login {
-        json!({"refreshToken": true})
-    } else {
-        json!({})
-    };
+    // Never ask for a renewal: Codex spends its saved refresh token before it
+    // saves the next one, so a probe killed in between, as any may be, could
+    // leave the account signed out. Codex renews a login that needs it.
     session
-        .send(&json!({"id": 2, "method": "account/read", "params": params}))
+        .send(&json!({"id": 2, "method": "account/read", "params": {}}))
         .await?;
     let mut answers = CodexAnswers::default();
-    if refresh_login {
-        // The native client refreshes its own session. Get that answer before
-        // quota so a signed-out or unverifiable account cannot look usable.
+    if account_first {
+        // Get this answer before quota so a signed-out or unverifiable
+        // account cannot look usable.
         let value = codex_response(session, 2).await?;
         let observed_at = now_ms();
         // A key or a cloud account names nobody, and has no limits to ask for.

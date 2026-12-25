@@ -9,6 +9,8 @@ import runpy
 import socket
 import threading
 import tempfile
+import time
+import uuid
 import unittest
 from unittest import mock
 
@@ -420,6 +422,13 @@ class CodexToolRowsFixture(unittest.TestCase):
             Path(second, "fixture-account-email").write_text("second@invalid\n")
             [own] = PEER["Scenario"]().request(read, str(second))
             self.assertEqual(own["result"]["account"]["email"], "second@invalid")
+            Path(second, "fixture-account-key").touch()
+            Path(second, "fixture-rate-limits.json").write_text("{}")
+            [key] = PEER["Scenario"]().request(read, str(second))
+            self.assertEqual(key["result"], {"account": {"type": "apiKey"}, "requiresOpenaiAuth": True})
+            [limits] = PEER["Scenario"]().request({"id": 1, "method": "account/rateLimits/read"}, str(second))
+            self.assertEqual(limits["error"]["code"], -32600)
+            Path(second, "fixture-account-key").unlink()
 
             original = PEER["Scenario"]()
             original.request({"id": 2, "method": "thread/start", "params": {}}, str(first))
@@ -436,13 +445,72 @@ class CodexToolRowsFixture(unittest.TestCase):
             resume = {"id": 3, "method": "thread/resume", "params": {"threadId": original.thread}}
             replacement = PEER["Scenario"]()
             [unknown] = replacement.request(resume, str(second))
-            self.assertEqual(unknown["error"]["message"], "Unknown fixture thread")
+            missing = f"no rollout found for thread id {original.thread}"
+            self.assertEqual(unknown["error"], {"code": -32600, "message": missing})
+            [unread] = replacement.request({**resume, "method": "thread/read"}, str(second))
+            self.assertEqual(unread["error"]["message"], f"thread not loaded: {original.thread}")
             copy = second / written.relative_to(first)
             copy.parent.mkdir(parents=True)
             copy.write_bytes(written.read_bytes())
             [resumed] = replacement.request(resume, str(second))
             self.assertEqual(resumed["result"]["thread"]["id"], original.thread)
             self.assertEqual(replacement.thread, original.thread)
+
+    def test_a_resume_is_answered_with_the_permissions_it_names(self):
+        with tempfile.TemporaryDirectory(dir="/var/tmp") as directory:
+            home = Path(directory)
+            chosen = {"approvalPolicy": "never", "sandbox": {"type": "workspaceWrite"}}
+            Path(home, "fixture-permissions.json").write_text(json.dumps(chosen))
+            scenario = PEER["Scenario"]()
+
+            def resumed(**named):
+                [reply] = scenario.request({"id": 1, "method": "thread/resume", "params": {
+                    "threadId": scenario.thread, **named}}, str(home))
+                return {key: reply["result"][key] for key in chosen}
+
+            self.assertEqual(resumed(), chosen)
+            held = {**chosen, "sandbox": {"type": "readOnly"}}
+            self.assertEqual(resumed(sandbox="read-only"), held)
+            self.assertEqual(resumed(), held)
+            self.assertEqual(resumed(approvalPolicy="untrusted"),
+                             {**held, "approvalPolicy": "untrusted"})
+
+    def test_a_resume_that_configures_the_sandbox_gives_up_the_saved_one(self):
+        with tempfile.TemporaryDirectory(dir="/var/tmp") as directory:
+            home = Path(directory)
+            saved = {"type": "workspaceWrite", "networkAccess": True}
+            Path(home, "fixture-permissions.json").write_text(
+                json.dumps({"approvalPolicy": "never", "sandbox": saved}))
+            Path(home, "config.toml").write_text('sandbox_mode = "danger-full-access"\n')
+            resume = {"id": 1, "method": "thread/resume"}
+
+            def resumed(**named):
+                scenario = PEER["Scenario"]()
+                params = {"threadId": scenario.thread, **named}
+                [reply] = scenario.request({**resume, "params": params}, str(home))
+                return reply["result"]["approvalPolicy"], reply["result"]["sandbox"]
+
+            own = {"type": "dangerFullAccess"}
+            self.assertEqual(resumed(config={"web_search": "disabled"}), ("never", saved))
+            self.assertEqual(
+                resumed(config={"sandbox_workspace_write": {"exclude_slash_tmp": True}}),
+                ("never", own))
+            Path(home, "fixture-forgets-sandbox").touch()
+            self.assertEqual(resumed(), ("never", own))
+
+    def test_a_permission_set_alone_keeps_the_other(self):
+        with tempfile.TemporaryDirectory(dir="/var/tmp") as directory:
+            home = Path(directory)
+            chosen = {"approvalPolicy": "never", "sandbox": {"type": "workspaceWrite"}}
+            Path(home, "fixture-permissions.json").write_text(json.dumps(chosen))
+            scenario = PEER["Scenario"]()
+            held = {"type": "workspaceWrite", "writableRoots": [], "networkAccess": False,
+                    "excludeTmpdirEnvVar": False, "excludeSlashTmp": False}
+            [answer, updated] = scenario.request({"id": 1, "method": "thread/settings/update", "params": {
+                "threadId": scenario.thread, "sandboxPolicy": held}}, str(home))
+            self.assertEqual(answer["result"], {})
+            settings = updated["params"]["threadSettings"]
+            self.assertEqual((settings["approvalPolicy"], settings["sandboxPolicy"]), ("never", held))
 
     def test_a_server_that_resumes_a_thread_in_its_home_replays_the_last_finished_turn(self):
         with tempfile.TemporaryDirectory(dir="/var/tmp") as directory:
@@ -454,6 +522,12 @@ class CodexToolRowsFixture(unittest.TestCase):
             earlier.request({"id": 1, "method": "thread/start", "params": {"cwd": directory}},
                             str(home))
             resume = {"id": 3, "method": "thread/resume", "params": {"threadId": earlier.thread}}
+            # Its goal can be read before it is resumed, and an unknown one's can't.
+            Path(home, "fixture-idle-goal.json").write_text("null")
+            for thread, answer in ((earlier.thread, "result"), ("unknown", "error")):
+                [goal] = PEER["Scenario"]().request(
+                    {"id": 2, "method": "thread/goal/get", "params": {"threadId": thread}}, str(home))
+                self.assertIn(answer, goal)
             # A thread that finished nothing comes back with nothing.
             [empty] = PEER["Scenario"]().request(resume, str(home))
             self.assertEqual(empty["result"]["initialTurnsPage"]["data"], [])
@@ -487,6 +561,123 @@ class CodexToolRowsFixture(unittest.TestCase):
             self.assertEqual(sorted(kept), sorted(
                 [f"turn-{earlier.thread}.json",
                  next(name for name in kept if name.startswith("rollout-"))]))
+
+    def test_a_server_runs_what_is_still_queued_when_it_resumes_the_thread(self):
+        import json
+        with tempfile.TemporaryDirectory(dir="/var/tmp") as directory:
+            Path(directory, ".cagents-fixture-root").touch()
+            home = Path(directory, "home")
+            home.mkdir()
+            Path(home, "fixture-rollouts").touch()
+            queue = Path(home, "fixture-queue.json")
+            queue.write_text("[]")
+            earlier = PEER["Scenario"]()
+            earlier.request({"id": 1, "method": "thread/start", "params": {"cwd": directory}},
+                            str(home))
+            thread = {"threadId": earlier.thread}
+            ids = [earlier.request({"id": 2, "method": "thread/queue/add", "params": {
+                **thread, "input": [{"type": "text", "text": text}]}},
+                str(home))[0]["result"]["queuedSubmission"]["id"] for text in ("One", "Two")]
+            later = PEER["Scenario"]()
+            [deleted] = later.request({"id": 3, "method": "thread/queue/delete", "params": {
+                **thread, "queuedSubmissionId": ids[0]}}, str(home))
+            self.assertTrue(deleted["result"]["deleted"])
+            later.request({"id": 4, "method": "thread/resume", "params": thread}, str(home))
+            [left] = later.request({"id": 5, "method": "thread/queue/list", "params": thread},
+                                   str(home))
+            self.assertEqual(left["result"]["data"], [])
+            ran = json.loads(Path(home, "fixture-queue-ran.json").read_text())
+            self.assertEqual([entry["id"] for entry in ran], ids[1:])
+
+    def test_a_server_keeps_the_mode_of_a_thread_unless_it_forgets_and_takes_the_one_named(self):
+        import json
+        with tempfile.TemporaryDirectory(dir="/var/tmp") as directory:
+            Path(directory, ".cagents-fixture-root").touch()
+            home = Path(directory, "home")
+            home.mkdir()
+            Path(home, "fixture-rollouts").touch()
+            permissions = Path(home, "fixture-permissions.json")
+            account = {"approvalPolicy": "on-request", "sandbox": {"type": "readOnly"},
+                       "sandbox_workspace_write": {"network_access": True, "writable_roots": ["/srv"]}}
+            permissions.write_text(json.dumps(account))
+            earlier = PEER["Scenario"]()
+            earlier.request({"id": 1, "method": "thread/start", "params": {"cwd": directory}},
+                            str(home))
+            thread = {"threadId": earlier.thread}
+            [answer, told] = earlier.request({"id": 2, "method": "thread/settings/update", "params": {
+                **thread, "approvalPolicy": "on-request",
+                "sandboxPolicy": {"type": "workspaceWrite"}}}, str(home))
+            self.assertEqual(answer["result"], {})
+            chosen = told["params"]["threadSettings"]["sandboxPolicy"]
+            self.assertFalse(chosen["networkAccess"])
+            self.assertIsNone(told["params"]["threadSettings"]["activePermissionProfile"])
+            [answer, named] = PEER["Scenario"]().request({
+                "id": 2, "method": "thread/settings/update", "params": {
+                    **thread, "approvalPolicy": "on-request", "permissions": "mine"}}, str(home))
+            self.assertEqual(answer["result"], {})
+            self.assertEqual(named["params"]["threadSettings"]["activePermissionProfile"],
+                             {"id": "mine"})
+            for fault, replies in (("unanswered", 0), ("refused", 1)):
+                Path(home, "fixture-mode-updates").write_text(fault)
+                frames = earlier.request({"id": 2, "method": "thread/settings/update", "params": {
+                    **thread, "approvalPolicy": "never",
+                    "sandboxPolicy": {"type": "dangerFullAccess"}}}, str(home))
+                self.assertEqual(["error" in frame for frame in frames], [True] * replies)
+            Path(home, "fixture-mode-updates").unlink()
+
+            def resumed(scenario, **named):
+                [answer, *_] = scenario.request({"id": 3, "method": "thread/resume", "params": {
+                    **thread, **named}}, str(home))
+                return answer["result"]["sandbox"]
+
+            self.assertEqual(resumed(earlier), chosen)
+            later = PEER["Scenario"]
+            self.assertEqual(resumed(later()), chosen)
+            account["forgetsPermissions"] = True
+            permissions.write_text(json.dumps(account))
+            self.assertEqual(resumed(earlier), chosen)
+            self.assertEqual(resumed(later()), {"type": "readOnly"})
+            # Nor does it have it where its goal is read first.
+            Path(home, "fixture-goals").touch()
+            goal_first = later()
+            goal_first.request({"id": 4, "method": "thread/goal/get", "params": thread}, str(home))
+            self.assertEqual(resumed(goal_first), {"type": "readOnly"})
+            Path(home, "fixture-goals").unlink()
+            configured = resumed(later(), sandbox="workspace-write")
+            self.assertTrue(configured["networkAccess"])
+            self.assertEqual(configured["writableRoots"], ["/srv"])
+            self.assertEqual(resumed(later(), sandbox="workspace-write", config={
+                "sandbox_workspace_write": {"network_access": False, "writable_roots": []}}), chosen)
+            permissions.write_text(json.dumps({**account, "ignoresResume": True}))
+            self.assertEqual(resumed(later(), sandbox="danger-full-access"), {"type": "readOnly"})
+
+    def test_a_thread_the_session_index_names_keeps_its_name(self):
+        with tempfile.TemporaryDirectory(dir="/var/tmp") as directory:
+            Path(directory, ".cagents-fixture-root").touch()
+            home = Path(directory, "home")
+            home.mkdir()
+            named, unnamed = str(uuid.uuid4()), str(uuid.uuid4())
+            for thread in (named, unnamed):
+                PEER["write_rollout"](str(home), thread, directory)
+            Path(home, "session_index.jsonl").write_text("".join(line + "\n" for line in (
+                json.dumps({"id": named, "thread_name": "Page the orders"}), "{cut off",
+                json.dumps({"id": named, "thread_name": "Page the orders by cursor"}))))
+            peer = PEER["Scenario"]()
+
+            def name(method, thread):
+                [reply] = peer.request({"id": 1, "method": method, "params": {"threadId": thread}}, str(home))
+                return reply["result"]["thread"]["name"]
+
+            self.assertEqual(name("thread/read", named), "Page the orders by cursor")
+            self.assertEqual(name("thread/resume", named), "Page the orders by cursor")
+            self.assertEqual(name("thread/resume", unnamed), "Offline tool rows")
+            # A script written since names the threads it plays, not that one.
+            Path(home, "fixture-turn.json").write_text(json.dumps(
+                {"name": "Race", "answer": "Done.", "items": []}))
+            self.assertEqual(name("thread/resume", named), "Page the orders by cursor")
+            [started] = PEER["Scenario"]().request(
+                {"id": 2, "method": "thread/start", "params": {"cwd": directory}}, str(home))
+            self.assertEqual(started["result"]["thread"]["name"], "Race")
 
     def test_a_resumed_thread_serves_its_every_turn_with_thread_history(self):
         import json
@@ -644,6 +835,30 @@ class CodexToolRowsFixture(unittest.TestCase):
                 "threadId": restored.thread}}, home)
             self.assertEqual(resumed["result"]["reasoningEffort"], "low")
 
+    def test_chosen_permissions_are_kept_for_a_resumed_thread(self):
+        with tempfile.TemporaryDirectory(dir="/var/tmp") as home:
+            Path(home, ".cagents-fixture-root").touch()
+            scenario = PEER["Scenario"]()
+            [started] = scenario.request({"id": 1, "method": "thread/start", "params": {}}, home)
+            self.assertEqual(started["result"]["sandbox"], {"type": "readOnly"})
+            sandbox = {"type": "workspaceWrite", "writableRoots": ["/srv"], "networkAccess": False,
+                       "excludeTmpdirEnvVar": False, "excludeSlashTmp": False}
+            chosen = {"approvalPolicy": "never", "sandboxPolicy": sandbox}
+            self.assertEqual(
+                scenario.request({"id": 2, "method": "thread/settings/update",
+                                  "params": {"threadId": scenario.thread, **chosen}}, home),
+                [{"id": 2, "result": {}},
+                 {"method": "thread/settings/updated", "params": {
+                     "threadId": scenario.thread, "threadSettings": {
+                         **chosen, "activePermissionProfile": None,
+                         "model": scenario.model, "effort": scenario.reasoning}}}])
+            restored = PEER["Scenario"]()
+            restored.restore(scenario.state())
+            [resumed] = restored.request({"id": 3, "method": "thread/resume", "params": {
+                "threadId": restored.thread}}, home)
+            self.assertEqual(resumed["result"]["approvalPolicy"], "never")
+            self.assertEqual(resumed["result"]["sandbox"], sandbox)
+
     def test_a_configured_model_is_what_runs_though_model_list_flags_another(self):
         import json
         catalog = {"data": [{"model": "offline-mini", "isDefault": True},
@@ -656,6 +871,14 @@ class CodexToolRowsFixture(unittest.TestCase):
             Path(home, "config.toml").write_text('model = "offline-max"\n')
             [read] = scenario.request({"id": 2, "method": "config/read", "params": {}}, home)
             self.assertEqual(read["result"]["config"]["model"], "offline-max")
+            self.assertNotIn("layers", read["result"])
+            Path(home, "config.toml").write_text('model = "offline-max"\ndefault_permissions = "mine"\n')
+            [read] = scenario.request(
+                {"id": 4, "method": "config/read", "params": {"includeLayers": True}}, home)
+            self.assertEqual(read["result"]["config"]["default_permissions"], "mine")
+            [layer] = read["result"]["layers"]
+            self.assertEqual(layer["config"]["default_permissions"], "mine")
+            self.assertIsNone(layer["disabledReason"])
             [started] = scenario.request({"id": 3, "method": "thread/start", "params": {}}, home)
             self.assertEqual(started["result"]["model"], "offline-max")
 
@@ -871,6 +1094,34 @@ class CodexToolRowsFixture(unittest.TestCase):
             users = [item["content"] for item in completed["items"] if item["type"] == "userMessage"]
             self.assertEqual(users, [asked, steered])
             self.assertEqual(completed["items"][-1]["type"], "agentMessage")
+
+    def test_a_steer_held_back_is_accepted_and_gone_once_the_turn_is_stopped(self):
+        with tempfile.TemporaryDirectory(dir="/var/tmp") as home:
+            Path(home, ".cagents-fixture-root").touch()
+            Path(home, "fixture-user-items").touch()
+            Path(home, "fixture-unread-steers").touch()
+            scenario = PEER["Scenario"]()
+            scenario.history = []
+            replies = scenario.request({"id": 1, "method": "turn/start", "params": {
+                "threadId": scenario.thread, "clientUserMessageId": "client-1",
+                "input": [{"type": "text", "text": "List the open pull requests."}]}}, home)
+            turn = replies[0]["result"]["turn"]["id"]
+            pause = next(index for index, reply in enumerate(replies) if "_sleep" in reply)
+            sent = self.publish(scenario, replies[:pause], scenario.playback(replies))
+            self.assertEqual([frame["params"]["item"]["clientId"] for frame in sent
+                              if frame.get("method") == "item/completed"
+                              and frame["params"]["item"]["type"] == "userMessage"], ["client-1"])
+            steer = scenario.request({"id": 2, "method": "turn/steer", "params": {
+                "threadId": scenario.thread, "expectedTurnId": turn, "clientUserMessageId": "client-2",
+                "input": [{"type": "text", "text": "Also note any failures."}]}}, home)
+            self.assertEqual(steer, [{"id": 2, "result": {"turnId": turn}}])
+            stopped = scenario.request({"id": 3, "method": "turn/interrupt", "params": {
+                "threadId": scenario.thread, "turnId": turn}}, home)
+            completed = next(frame["params"]["turn"] for frame in stopped
+                             if frame.get("method") == "turn/completed")
+            self.assertEqual(completed["status"], "interrupted")
+            self.assertEqual([item["clientId"] for item in completed["items"]
+                              if item["type"] == "userMessage"], ["client-1"])
 
     def test_parent_and_child_complete_after_the_pause_without_phantom_work(self):
         scenario = PEER["Scenario"]()
@@ -1101,6 +1352,36 @@ class CodexToolRowsFixture(unittest.TestCase):
             self.assertEqual(report["params"]["goal"]["status"], "complete")
             self.assertEqual(scenario.carry_on(home), [])
 
+    def test_a_saved_goal_can_be_paused_before_its_thread_is_resumed_and_starts_nothing_until_then(self):
+        with self.goals() as (scenario, home, ask):
+            Path(home, ".cagents-fixture-root").touch()
+            Path(home, "fixture-rollouts").touch()
+            scenario.request({"id": 1, "method": "thread/start", "params": {"cwd": home}}, home)
+            ask("goal/set", objective="Fix the build", status="active")
+            PEER["save_state"](home, scenario.state())
+            audit = Path(home, "fixture-goal-audit")
+            audit.touch()
+
+            replacement = PEER["Scenario"]()
+
+            def request(method, **params):
+                return replacement.request({"id": 1, "method": f"thread/{method}", "params": {
+                    "threadId": scenario.thread, **params}}, home)
+            self.assertEqual(request("goal/get")[0]["result"]["goal"]["status"], "active")
+            self.assertEqual(replacement.carry_on(home), [])
+            request("goal/set", status="paused")
+            request("resume")
+            self.assertEqual(replacement.carry_on(home), [])
+            request("settings/update", approvalPolicy="on-request", sandboxPolicy={"type": "readOnly"})
+            request("goal/set", status="active")
+            self.assertTrue(replacement.carry_on(home))
+            self.assertEqual(audit.read_text().splitlines(), [
+                "thread/goal/set paused", "thread/resume",
+                "thread/settings/update readOnly", "thread/goal/set active"])
+            [unknown] = PEER["Scenario"]().request({"id": 1, "method": "thread/goal/get", "params": {
+                "threadId": "unknown"}}, home)
+            self.assertIn("error", unknown)
+
     def test_a_home_without_goals_answers_as_an_older_codex(self):
         scenario = PEER["Scenario"]()
         for method in ("set", "get", "clear"):
@@ -1308,6 +1589,37 @@ class CodexToolRowsFixture(unittest.TestCase):
                 self.assertTrue(done.wait(HANG_GUARD), "the server outlived its crash")
         self.assertEqual(endings, [asked])
         self.assertFalse(any(frame.get("method") == "turn/completed" for frame in sent))
+
+    def test_a_held_resume_is_reported_and_answers_once_released(self):
+        with tempfile.TemporaryDirectory(dir="/var/tmp") as home:
+            Path(home, ".cagents-fixture-root").touch()
+            held = Path(home, "fixture-hold-thread-resume")
+            held.touch()
+            with self.connected_peer(False, home) as (client, _done):
+                def ask(identifier, method, **params):
+                    client.sendall(PEER["transport"].frame(
+                        {"id": identifier, "method": method, "params": params}))
+
+                def heard():
+                    return PEER["transport"].receive(client, lambda _payload: None)
+
+                ask(1, "thread/start", cwd=home)
+                while (started := heard()).get("id") != 1:
+                    pass
+                thread = started["result"]["thread"]["id"]
+                ask(2, "thread/resume", threadId=thread)
+                deadline = time.monotonic() + HANG_GUARD
+                while held.read_text() != f"{thread}\n":
+                    self.assertLess(time.monotonic(), deadline, "the peer never reported the resume")
+                    time.sleep(0.01)
+                client.settimeout(0.05)
+                with self.assertRaises(TimeoutError):
+                    client.recv(1)
+                client.settimeout(HANG_GUARD)
+                held.unlink()
+                while (resumed := heard()).get("id") != 2:
+                    pass
+                self.assertEqual(resumed["result"]["thread"]["id"], thread)
 
     def test_never_confirm_close_does_not_hold_a_disconnected_peer(self):
         with self.connected_peer(True) as (client, done):

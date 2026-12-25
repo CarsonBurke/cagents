@@ -54,6 +54,7 @@ fn until(until_ms: Option<u64>) -> Option<WaitsFor> {
         account: None,
         until_ms,
         seen_ms: HOUR,
+        closed: Vec::new(),
     })
 }
 
@@ -82,6 +83,66 @@ fn a_wait_changes_only_as_it_was_last_read() {
     assert!(!registry.forget_limit_wait(&saved).unwrap());
     assert!(registry.forget_limit_wait(&again).unwrap());
     assert_eq!(registry.limit_waits().unwrap(), []);
+}
+
+/// What a move is still to say is kept with the wait. An earlier daemon wrote
+/// rows without it, and one of its own reads those as nothing to say.
+#[test]
+fn a_wait_keeps_what_its_move_is_to_say() {
+    let (mut registry, _directory) = registry();
+    let work = Account::system(Provider::Claude).id();
+    let elsewhere = Account::system(Provider::Codex).id();
+    let mut wait = stopped(HOUR);
+    wait.unsaid = Some(Unsaid {
+        account: work.clone(),
+        moved: Moved {
+            to: Some("Work".into()),
+            from: None,
+            left: Cause::Usage,
+            back_ms: Some(2 * HOUR),
+            archived: false,
+        },
+        why: "Continue.".into(),
+        ended: 1,
+    });
+    let wait = registry.follow_limit_stop(wait).unwrap();
+    let saved = registry.limit_wait(wait.lineage).unwrap().unwrap();
+    assert_eq!(saved, wait);
+    assert_eq!(saved.unsaid_on(Some(&work)), wait.unsaid.as_ref());
+    assert_eq!(saved.unsaid_on(Some(&elsewhere)), None);
+    assert_eq!(saved.unsaid_on(None), None);
+
+    // Fields it has gained since count as "no" where they are missing.
+    let mut earlier = serde_json::to_value(&wait).unwrap();
+    assert!(
+        earlier
+            .as_object_mut()
+            .unwrap()
+            .remove("project_chose")
+            .is_some()
+    );
+    let moved = earlier["unsaid"]["moved"].as_object_mut().unwrap();
+    assert!(moved.remove("archived").is_some());
+    let earlier: LimitWait = serde_json::from_value(earlier).unwrap();
+    assert!(!earlier.project_chose);
+    assert_eq!(earlier.unsaid, wait.unsaid);
+
+    let mut earlier = serde_json::to_value(&wait).unwrap();
+    assert!(earlier.as_object_mut().unwrap().remove("unsaid").is_some());
+    let earlier: LimitWait = serde_json::from_value(earlier).unwrap();
+    assert_eq!(earlier.unsaid, None);
+}
+
+/// A window shows only a wait that has something to wait for.
+#[test]
+fn a_wait_is_unannounced_until_it_says_what_it_waits_for() {
+    let mut wait = stopped(HOUR);
+    assert!(wait.unannounced());
+    wait.waits_for = until(None);
+    assert!(!wait.unannounced());
+    wait.waits_for = None;
+    wait.phase = WaitPhase::Ended;
+    assert!(!wait.unannounced());
 }
 
 /// What is about to go on comes first, then what goes on first.
@@ -118,6 +179,32 @@ fn an_unreadable_wait_hides_no_other() {
     assert_eq!(registry.limit_waits().unwrap(), [wait]);
 }
 
+/// Nor does a later stop take its place, as it can say more than this daemon
+/// knows of.
+#[test]
+fn an_unreadable_wait_is_not_replaced() {
+    let (mut registry, _directory) = registry();
+    let wait = registry.follow_limit_stop(stopped(HOUR)).unwrap();
+    let saved = |registry: &Registry| -> (u64, String) {
+        registry
+            .db
+            .query_row("SELECT revision, record FROM chat_limit_waits", [], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .unwrap()
+    };
+    registry
+        .db
+        .execute(
+            "UPDATE chat_limit_waits SET record = json_set(record, '$.phase', 'Later')",
+            [],
+        )
+        .unwrap();
+    let before = saved(&registry);
+    assert!(registry.follow_limit_stop(wait).is_err());
+    assert_eq!(saved(&registry), before);
+}
+
 #[test]
 fn owed_modes_are_replaced_as_a_whole() {
     let (mut registry, _directory) = registry();
@@ -134,6 +221,50 @@ fn owed_modes_are_replaced_as_a_whole() {
     ] {
         registry.save_owed_modes(&owed).unwrap();
         assert_eq!(registry.owed_modes().unwrap(), owed);
+    }
+}
+
+/// The update finds each chat of the earlier version, under its lineage. What
+/// is known of one stays so, and one that begins later was never unknown.
+#[test]
+fn a_chat_from_before_an_update_is_known_as_such_until_its_mode_is() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("model.sqlite3");
+    let join = |registry: &Registry, session: TerminalId, lineage: TerminalId| {
+        let insert = "INSERT INTO session_lineages(session_id, lineage) VALUES (?1, ?2)";
+        let ids = [session.to_string(), lineage.to_string()];
+        registry.db.execute(insert, ids).unwrap();
+    };
+    let [first, successor, second, later] = std::array::from_fn(|_| TerminalId::new());
+    let registry = Registry::at(&path).unwrap();
+    join(&registry, first, first);
+    join(&registry, successor, first);
+    join(&registry, second, second);
+    drop(registry);
+    super::super::schema::downgrade(&path, 65).unwrap();
+
+    let mut registry = Registry::at(&path).unwrap();
+    join(&registry, later, later);
+    for (chat, earlier) in [
+        (first, true),
+        (successor, true),
+        (second, true),
+        (later, false),
+    ] {
+        assert_eq!(registry.has_earlier_mode(chat).unwrap(), earlier);
+    }
+    // Neither loses the other.
+    assert!(registry.owed_modes().unwrap().is_empty());
+    let owed: BTreeMap<String, String> = [("conversation".into(), "plan".into())].into();
+    registry.save_owed_modes(&owed).unwrap();
+    registry.settle_earlier_mode(successor).unwrap();
+    assert_eq!(registry.owed_modes().unwrap(), owed);
+    registry.save_owed_modes(&BTreeMap::new()).unwrap();
+    drop(registry);
+
+    let registry = Registry::at(&path).unwrap();
+    for (chat, earlier) in [(first, false), (successor, false), (second, true)] {
+        assert_eq!(registry.has_earlier_mode(chat).unwrap(), earlier);
     }
 }
 

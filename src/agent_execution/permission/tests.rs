@@ -19,6 +19,7 @@ fn a_stated_ceiling_reads_back_as_the_same_ceiling() {
             sandbox: None,
             provider_sandbox: false,
             unproven_origin: false,
+            keeps_sandbox: KeepsSandbox::No,
         });
         let modes = provider
             .permission_modes()
@@ -33,6 +34,7 @@ fn a_stated_ceiling_reads_back_as_the_same_ceiling() {
                 sandbox: None,
                 provider_sandbox: false,
                 unproven_origin: false,
+                keeps_sandbox: KeepsSandbox::No,
             });
         }
     }
@@ -45,6 +47,7 @@ fn a_stated_ceiling_reads_back_as_the_same_ceiling() {
         sandbox: None,
         provider_sandbox: false,
         unproven_origin: false,
+        keeps_sandbox: KeepsSandbox::No,
     });
     for ceiling in ceilings {
         assert_eq!(
@@ -665,6 +668,7 @@ fn an_omitted_mode_never_exceeds_the_lead() {
             sandbox: None,
             provider_sandbox: false,
             unproven_origin: false,
+            keeps_sandbox: KeepsSandbox::No,
         },
         Ceiling::confirmed(Provider::Omp, Some("write")),
     ];
@@ -679,6 +683,7 @@ fn an_omitted_mode_never_exceeds_the_lead() {
                 sandbox: None,
                 provider_sandbox: false,
                 unproven_origin: false,
+                keeps_sandbox: KeepsSandbox::No,
             });
         }
     }
@@ -691,6 +696,7 @@ fn an_omitted_mode_never_exceeds_the_lead() {
             sandbox: None,
             provider_sandbox: false,
             unproven_origin: false,
+            keeps_sandbox: KeepsSandbox::No,
         });
         let named = provider
             .permission_modes()
@@ -706,6 +712,7 @@ fn an_omitted_mode_never_exceeds_the_lead() {
                 sandbox: None,
                 provider_sandbox: false,
                 unproven_origin: false,
+                keeps_sandbox: KeepsSandbox::No,
             });
         }
     }
@@ -770,6 +777,7 @@ fn a_refusal_names_the_mode_an_omitted_one_gives() {
         sandbox: None,
         provider_sandbox: false,
         unproven_origin: false,
+        keeps_sandbox: KeepsSandbox::No,
     };
     assert_eq!(
         never.child(Provider::Codex, Some("never/danger-full-access")),
@@ -1177,8 +1185,7 @@ fn a_restriction_caps_the_ceiling_at_asking() {
         Ceiling::confirmed(Provider::Antigravity, Some(BYPASS)).restricted(Restriction::Sandbox);
     assert_eq!(sandboxed.tier(), Tier::AutoEdit);
     assert!(!sandboxed.may_approve());
-    assert!(sandboxed.requires_sandbox(Provider::Antigravity));
-    assert!(!sandboxed.requires_sandbox(Provider::Claude));
+    assert_eq!(sandboxed.keeps_sandbox(), KeepsSandbox::Yes);
     assert_eq!(
         sandboxed.child(Provider::Antigravity, None).as_deref(),
         Ok(BYPASS)
@@ -1233,7 +1240,7 @@ fn a_bypassed_antigravity_terminal_follows_its_account_settings() {
     std::fs::write(&settings, r#"{"enableTerminalSandbox": true}"#).unwrap();
     let sandboxed = bypass();
     assert_eq!(sandboxed.tier(), Tier::AutoEdit);
-    assert!(sandboxed.requires_sandbox(Provider::Antigravity));
+    assert_eq!(sandboxed.keeps_sandbox(), KeepsSandbox::Yes);
     assert_eq!(
         sandboxed.child(Provider::Antigravity, None).as_deref(),
         Ok(BYPASS)
@@ -1366,6 +1373,170 @@ fn a_bypassed_antigravity_terminal_follows_its_account_settings() {
         refusal.contains("runs in auto mode with its tool actions reviewed"),
         "{refusal}"
     );
+}
+
+/// A terminal is refused when its command line can't be read, or names
+/// permissions cagents can't rank, and not for an option that has no part in
+/// them. Neither changes what a running session counts as.
+#[cfg(feature = "host")]
+#[test]
+fn a_terminal_an_agent_starts_hides_no_permissions() {
+    let home = tempfile::tempdir().unwrap();
+    let recipe = |program: &str, arguments: &[&str]| crate::model::LaunchRecipe {
+        program: program.into(),
+        arguments: arguments.iter().map(|&argument| argument.into()).collect(),
+        working_directory: "/".into(),
+        environment: [("HOME".into(), home.path().display().to_string())].into(),
+        unset_environment: Default::default(),
+    };
+    let review = crate::agent::antigravity::TERMINAL_REVIEW_SETTINGS;
+    let asking = Ceiling::confirmed(Provider::Claude, Some("default"));
+    let full = Ceiling::confirmed(Provider::Claude, Some("bypassPermissions"));
+    let refused: [(&str, &[&str]); 43] = [
+        ("agy", &["--new-project", "--dangerously-skip-permissions"]),
+        ("agy", &["-dangerously-skip-permissions"]),
+        ("agy", &["--dangerously-skip-permissions=true"]),
+        (
+            "agy",
+            &["--dangerously-skip-permissions=true", "--settings", review],
+        ),
+        (
+            "agy",
+            &[
+                "--conversation",
+                "--log-file",
+                "--dangerously-skip-permissions",
+            ],
+        ),
+        ("agy", &["--unknown", "--mode", "default"]),
+        ("codex", &["--unknown", "--yolo"]),
+        ("codex", &["--oss", "--yolo"]),
+        ("codex", &["--image", "a.png", "b.png", "--yolo"]),
+        ("codex", &["-s", "danger-full-access"]),
+        ("codex", &["-a", "never"]),
+        ("codex", &["-c", "approval_policy=\"never\""]),
+        (
+            "codex",
+            &[
+                "-a",
+                "untrusted",
+                "-s",
+                "read-only",
+                "--config=sandbox_mode=x",
+            ],
+        ),
+        // A profile, a trusted project's configuration or a feature may set
+        // anything.
+        ("codex", &["-p", "full"]),
+        ("codex", &["--profile=full"]),
+        ("codex", &["-c", "profile=full"]),
+        ("codex", &["-c", "profiles.x={approval_policy=\"never\"}"]),
+        (
+            "codex",
+            &["-c", "projects.\"/repo\".trust_level=\"trusted\""],
+        ),
+        ("codex", &["-c", "features.x=true"]),
+        ("codex", &["--enable", "x"]),
+        // It asks nobody, whatever its policy says.
+        ("codex", &["exec", "-s", "workspace-write"]),
+        ("codex", &["-m", "x", "e", "-s", "workspace-write"]),
+        (
+            "codex",
+            &["-a", "untrusted", "-s", "workspace-write", "exec", "fix it"],
+        ),
+        ("codex", &["exec", "fix it"]),
+        ("codex", &["-s", "workspace-write", "review"]),
+        ("codex", &["review"]),
+        ("codex", &["review", "--uncommitted"]),
+        ("codex", &["review", "--base", "main", "--title", "x"]),
+        // Codex reads its subcommand after a prompt too.
+        ("codex", &["hi", "exec", "-s", "workspace-write", "do it"]),
+        ("codex", &["-m", "x", "hi", "e", "-s", "workspace-write"]),
+        ("codex", &["hi", "review", "change it"]),
+        (
+            "codex",
+            &["--image", "a.png", "exec", "-s", "workspace-write"],
+        ),
+        // What only prints is no cover for an agent.
+        ("agy", &["--dangerously-skip-permissions", "--version"]),
+        ("codex", &["--yolo", "--version"]),
+        ("claude", &["fix it", "--help"]),
+        ("muse", &["--unknown", "--approval-mode", "untrusted"]),
+        ("muse", &["--approval-mode", "untrusted", "--yolo"]),
+        (
+            "muse",
+            &["--approval-mode", "untrusted", "--disable-approval"],
+        ),
+        (
+            "muse",
+            &["--approval-mode", "untrusted", "-c", "approval.mode=never"],
+        ),
+        (
+            "muse",
+            &["--approval-mode", "untrusted", "--permission-profile", "x"],
+        ),
+        ("omp", &["--plan-yolo", "--approval-mode", "always-ask"]),
+        ("omp", &["--print", "--auto-approve"]),
+        ("omp", &["--approval-mode", "always-ask", "--yolo"]),
+    ];
+    for (program, arguments) in refused {
+        let recipe = recipe(program, arguments);
+        assert!(
+            asking.terminal_child(&recipe).is_err(),
+            "{program} {arguments:?}"
+        );
+        assert_eq!(
+            full.terminal_child(&recipe),
+            Ok(()),
+            "{program} {arguments:?}"
+        );
+    }
+    let refusal = asking
+        .terminal_child(&recipe("codex", &["--unknown"]))
+        .unwrap_err();
+    assert!(
+        refusal.contains("with options cagents can't confirm"),
+        "{refusal}"
+    );
+
+    let admitted: [(&str, &[&str]); 23] = [
+        ("agy", &["--new-project", "--mode", "default"]),
+        ("agy", &["-p", "--dangerously-skip-permissions"]),
+        ("codex", &[]),
+        ("codex", &["--oss", "--image", "a.png", "b.png"]),
+        ("codex", &["-c", "model=x"]),
+        ("codex", &["-a", "untrusted", "-s", "workspace-write"]),
+        ("codex", &["exec", "-s", "read-only", "explain it"]),
+        ("codex", &["-s", "read-only", "review", "--uncommitted"]),
+        ("codex", &["login", "--device-auth"]),
+        ("codex", &["login", "--with-api-key"]),
+        ("codex", &["exec", "--help"]),
+        ("codex", &["--version"]),
+        ("claude", &["--help"]),
+        ("claude", &["--version"]),
+        ("claude", &["mcp", "--help"]),
+        ("agy", &["--help"]),
+        ("agy", &["--version"]),
+        ("muse", &["--help"]),
+        ("muse", &["--version"]),
+        ("omp", &["--version"]),
+        ("muse", &["--approval-mode", "untrusted", "-w"]),
+        ("muse", &["--approval-mode", "untrusted", "-c", "model=x"]),
+        ("omp", &["--print", "--approval-mode", "always-ask"]),
+    ];
+    for (program, arguments) in admitted {
+        assert_eq!(
+            asking.terminal_child(&recipe(program, arguments)),
+            Ok(()),
+            "{program} {arguments:?}"
+        );
+    }
+
+    let launched = Ceiling::launched(&recipe(
+        "agy",
+        &["--new-project", "--dangerously-skip-permissions"],
+    ));
+    assert_eq!(launched.tier(), Tier::Ask);
 }
 
 /// Approving a plan leaves the child in the mode the approval names, so
@@ -1605,7 +1776,10 @@ fn a_terminal_launch_names_its_mode() {
     };
     for (arguments, tier) in [
         (&[][..], Tier::Full),
-        (&["--bare"][..], Tier::Ask),
+        // Neither switch leaves out the account's settings.
+        (&["--bare"][..], Tier::Full),
+        (&["--safe-mode"][..], Tier::Full),
+        (&["--bare", "--setting-sources", ""][..], Tier::Ask),
         (&["--setting-sources", ""][..], Tier::Ask),
         (&["--settings", "strict.json"][..], Tier::Ask),
         (
@@ -1643,7 +1817,18 @@ fn a_terminal_launch_names_its_mode() {
                 "observed dontAsk must keep its stricter refusal of default"
             );
         }
+        // `--bare` reads the same mode, and is capped the same.
+        assert_eq!(
+            Ceiling::observed_terminal(&account(&["--bare"]), "observed-session").tier(),
+            expected_tier,
+            "--bare: {default_mode}"
+        );
     }
+    // The last of them, `plan`, limits a launch with `--bare` too.
+    assert_eq!(
+        Ceiling::launched(&account(&["--bare"])).tier(),
+        Tier::ReadOnly
+    );
     std::fs::write(
         config.path().join("settings.json"),
         r#"{"permissions":{"defaultMode":"bypassPermissions"}}"#,
@@ -2066,7 +2251,7 @@ fn a_sandboxed_antigravity_conversation_cannot_delegate_unsandboxed_bypass() {
         let sandboxed = Ceiling::conversation(Provider::Antigravity, Some(mode), &recipe);
         assert_eq!(sandboxed.tier(), Tier::AutoEdit);
         assert!(!sandboxed.may_approve());
-        assert!(sandboxed.requires_sandbox(Provider::Antigravity));
+        assert_eq!(sandboxed.keeps_sandbox(), KeepsSandbox::Yes);
         assert_eq!(
             sandboxed.child(Provider::Antigravity, None).as_deref(),
             Ok(mode)
@@ -2094,7 +2279,7 @@ fn a_sandboxed_antigravity_conversation_cannot_delegate_unsandboxed_bypass() {
     recipe.arguments.clear();
     let unrestricted = Ceiling::conversation(Provider::Antigravity, Some(BYPASS), &recipe);
     assert!(unrestricted.may_approve());
-    assert!(!unrestricted.requires_sandbox(Provider::Antigravity));
+    assert_eq!(unrestricted.keeps_sandbox(), KeepsSandbox::No);
     assert_eq!(
         unrestricted.child(Provider::Antigravity, None).as_deref(),
         Ok(BYPASS)
@@ -2116,7 +2301,7 @@ fn a_restricted_antigravity_terminal_cannot_delegate_auto() {
     };
     let sandboxed = Ceiling::launched(&recipe(&["--mode", "auto", "--sandbox"]));
     assert_eq!(sandboxed.tier(), Tier::AutoEdit);
-    assert!(sandboxed.requires_sandbox(Provider::Antigravity));
+    assert_eq!(sandboxed.keeps_sandbox(), KeepsSandbox::Yes);
     assert_eq!(
         sandboxed
             .child(Provider::Antigravity, Some("auto"))
@@ -2210,6 +2395,11 @@ fn sandboxed_muse_delegation_ranking_and_same_sandbox_children() {
     assert!(
         sandboxed
             .terminal_child(&recipe(&["--approval-mode", "never", "--disable-sandbox"]))
+            .is_err()
+    );
+    assert!(
+        sandboxed
+            .terminal_child(&recipe(&["--image", "a.png", "--disable-sandbox"]))
             .is_err()
     );
 
@@ -2364,6 +2554,16 @@ fn a_draft_mode_allows_no_more_than_itself_and_the_freer_ones() {
 }
 
 #[test]
+fn a_chat_goes_on_only_without_a_mode_that_allows_more() {
+    let goes_on = |asked, in_force| goes_on_without(Provider::Codex, asked, in_force);
+    assert!(goes_on("yolo", Some("workspaceWrite")));
+    assert!(!goes_on("readOnly", Some("workspaceWrite")));
+    assert!(!goes_on("yolo", None));
+    assert!(!goes_on("yolo", Some("future")));
+    assert!(!goes_on("future", Some("readOnly")));
+}
+
+#[test]
 fn within_picks_stricter_mode_within_the_same_tier() {
     let default = Ceiling::confirmed(Provider::Claude, Some("default"));
     let dont_ask = Ceiling::confirmed(Provider::Claude, Some("dontAsk"));
@@ -2372,6 +2572,31 @@ fn within_picks_stricter_mode_within_the_same_tier() {
     let unranked = Ceiling::confirmed(Provider::Claude, None);
     assert_eq!(unranked.clone().within(dont_ask.clone()), dont_ask);
     assert_eq!(dont_ask.clone().within(unranked), dont_ask);
+}
+
+#[test]
+fn a_ceiling_keeps_to_a_sandbox_through_any_provider() {
+    let confirmed = |provider| Ceiling::confirmed(provider, Some("default"));
+    let sandboxed = confirmed(Provider::Antigravity).restricted(Restriction::Sandbox);
+    let unreadable = confirmed(Provider::Antigravity).restricted(Restriction::UnreadableSettings);
+    for provider in Provider::ALL {
+        let own = confirmed(provider);
+        assert_eq!(own.keeps_sandbox(), KeepsSandbox::No, "{provider:?}");
+        for (other, kept) in [
+            (&sandboxed, KeepsSandbox::Yes),
+            (&unreadable, KeepsSandbox::Unknown),
+            (&Ceiling::unknown(), KeepsSandbox::Unknown),
+        ] {
+            let inner = own.clone().within(other.clone());
+            assert_eq!(inner.keeps_sandbox(), kept, "{provider:?}");
+            let outer = other.clone().within(own.clone());
+            assert_eq!(outer.keeps_sandbox(), kept, "{provider:?}");
+        }
+    }
+    assert_eq!(
+        unreadable.within(sandboxed).keeps_sandbox(),
+        KeepsSandbox::Yes
+    );
 }
 
 #[cfg(feature = "host")]
@@ -2469,4 +2694,27 @@ fn unknown_or_non_provider_child_ceiling_disables_unconfined_bypass() {
             .allows_unconfined_bypass()
     );
     assert!(!claude_plan.within(child_shell).allows_unconfined_bypass());
+}
+
+/// A ceiling of which only a part is known differs from one of which nothing
+/// is, also where the mode of the known part is no longer named.
+#[cfg(feature = "host")]
+#[test]
+fn a_partly_known_ceiling_is_told_apart_from_an_unknown_one() {
+    let unknown = Ceiling::unknown;
+    assert!(!unknown().names_mode());
+    for mode in ["plan", "default", "acceptEdits", "bypassPermissions"] {
+        let known = Ceiling::confirmed(Provider::Claude, Some(mode));
+        assert!(known.names_mode(), "{mode}");
+        for partly in [
+            unknown().within(known.clone()),
+            known.clone().within(unknown()),
+        ] {
+            assert_ne!(partly, unknown(), "{mode}");
+            assert!(partly.tier() <= Tier::Ask, "{mode}");
+        }
+    }
+    let silent = Ceiling::confirmed(Provider::Claude, None);
+    assert!(!silent.names_mode());
+    assert_ne!(silent, unknown());
 }

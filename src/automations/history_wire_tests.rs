@@ -77,6 +77,7 @@ fn the_account_a_run_went_to_is_saved_but_leaves_the_positional_layout_alone() {
             account: "claude/system".parse().unwrap(),
             reason,
             instead_of: None,
+            billed: Some(true),
         };
         let firing = Firing {
             account: Some(used),
@@ -188,6 +189,7 @@ fn a_run_says_in_one_sentence_which_account_it_went_to_and_why() {
                     account: "claude/system".parse().unwrap(),
                     because,
                 }),
+                billed: None,
             }),
             ..counted_wire_firing()
         };

@@ -9,8 +9,6 @@
 //! renderer publishes a fresh baseline after each interval of output, so the
 //! ring only has to hold the output since the last one.
 
-mod boundary;
-
 use std::{
     fs::File,
     io::{self, Read},
@@ -22,24 +20,23 @@ use std::{
     },
 };
 
-use ghostty_vt::{Terminal, screen::Screen};
+use ghostty_vt::Terminal;
 use portable_pty::PtySize;
 
 use super::{PtyMessage, TerminalSize, carry};
-use boundary::Boundary;
 
 /// PTY output since the current baseline.
 const RING: usize = 1 << 20;
-/// Large enough for a carried screen. A checkpoint uses only
-/// `CHECKPOINT_BUDGET` of it, so its pages are touched only after a planned
-/// carry.
+/// Large enough for a carried screen. A checkpoint rarely uses much more than
+/// `CHECKPOINT_SCROLLBACK` of it, so most of its pages are touched only after
+/// a planned carry.
 const BASELINE: usize = 1 << 20;
 const MAX_CHANGES: usize = 512;
 /// The newest scrollback a checkpoint keeps, and how much parsed output
 /// earns another one. Formatting runs about seven times slower per byte than
 /// parsing, so a 128 KiB screen every 512 KiB costs under a quarter of the
 /// parse work, about 4 ms on fw16 at a time when no output is waiting.
-const CHECKPOINT_BUDGET: usize = 128 << 10;
+const CHECKPOINT_SCROLLBACK: usize = 128 << 10;
 const CHECKPOINT_INTERVAL: usize = 512 << 10;
 /// A checkpoint taken while the reader is further ahead than this could not
 /// last until the next one before the ring overwrote its start.
@@ -452,7 +449,6 @@ impl History {
     fn replay(
         &self,
         terminal: &mut Terminal<'_>,
-        boundary: &mut Boundary,
     ) -> Result<(usize, TerminalSize, Vec<u8>), String> {
         let written = self.available().ok_or("terminal history is unavailable")?;
         let parsed = self.header().parsed.load(Ordering::Acquire);
@@ -495,11 +491,9 @@ impl History {
         };
         resize(terminal, size)?;
         terminal.vt_write(screen);
-        *boundary = Boundary::default();
-        let mut write = |terminal: &mut Terminal<'_>, from, to| {
+        let write = |terminal: &mut Terminal<'_>, from, to| {
             for bytes in self.ring_slices(from, to) {
                 terminal.vt_write(bytes);
-                boundary.advance(bytes);
             }
         };
         let mut from = origin;
@@ -533,12 +527,10 @@ fn size_seals() -> libc::c_int {
     libc::F_SEAL_GROW | libc::F_SEAL_SHRINK | libc::F_SEAL_SEAL
 }
 
-/// The renderer's side of a history: what it has parsed, and when the parser
-/// next reaches a point a checkpoint can start from.
+/// The renderer's side of a history: what it has parsed.
 pub(super) struct Recorder {
     history: Arc<History>,
     offset: usize,
-    boundary: Boundary,
     /// A failed checkpoint waits for this offset before formatting again.
     retry_at: usize,
 }
@@ -549,7 +541,6 @@ impl Recorder {
         Self {
             history,
             offset,
-            boundary: Boundary::default(),
             retry_at: 0,
         }
     }
@@ -559,13 +550,11 @@ impl Recorder {
         history: Arc<History>,
         terminal: &mut Terminal<'_>,
     ) -> Result<(Self, TerminalSize, Vec<u8>), String> {
-        let mut boundary = Boundary::default();
-        let (offset, size, unread) = history.replay(terminal, &mut boundary)?;
+        let (offset, size, unread) = history.replay(terminal)?;
         Ok((
             Self {
                 history,
                 offset,
-                boundary,
                 retry_at: 0,
             },
             size,
@@ -580,7 +569,6 @@ impl Recorder {
     /// Note that the parser has consumed `bytes`.
     pub(super) fn parsed(&mut self, bytes: &[u8]) {
         self.offset += bytes.len();
-        self.boundary.advance(bytes);
         self.history
             .header()
             .parsed
@@ -607,28 +595,70 @@ impl Recorder {
         self.history.invalidate();
     }
 
-    /// Publish a new baseline once enough output has passed since the last
-    /// one, or once something invalidated it. Waits for the parser to be
-    /// idle on the primary screen: formatting the alternate screen would
-    /// leave it, and no format can resume a sequence midway. The format
-    /// places the cursor, which would drop a wrap pending at the last column.
-    pub(super) fn checkpoint(&mut self, terminal: &mut Terminal<'_>, size: TerminalSize) {
+    fn can_checkpoint(terminal: &Terminal<'_>, size: TerminalSize) -> bool {
+        matches!(terminal.at_ground(), Ok(true))
+            && !terminal.has_failed_resize()
+            && terminal.cols().ok() == Some(size.columns)
+            && terminal.rows().ok() == Some(size.rows)
+    }
+
+    /// Publish a fresh baseline right before `CommitAdoption` folds
+    /// `detached_len` bytes into the ring, bypassing `CHECKPOINT_INTERVAL`
+    /// and `CHECKPOINT_MAX_LAG` while keeping the emulator safety guards.
+    pub(super) fn checkpoint_for_adoption(
+        &mut self,
+        terminal: &Terminal<'_>,
+        size: TerminalSize,
+        detached_len: usize,
+    ) {
         let history = &*self.history;
         let invalid = history.header().invalid.load(Ordering::Acquire);
-        if self.offset < self.retry_at
-            || (!invalid && self.offset.saturating_sub(history.origin()) < CHECKPOINT_INTERVAL)
+        let origin = history.origin();
+        let would_overflow = self.offset > origin
+            && history
+                .written()
+                .saturating_sub(origin)
+                .saturating_add(detached_len)
+                > RING;
+        if (!invalid && !would_overflow) || !Self::can_checkpoint(terminal, size) {
+            return;
+        }
+        match carry::checkpoint(terminal, CHECKPOINT_SCROLLBACK, BASELINE) {
+            Ok(screen) => {
+                history.publish(self.offset, size, &screen);
+                self.retry_at = 0;
+            }
+            Err(error) => {
+                tracing::debug!(%error, "adoption terminal history checkpoint was skipped");
+                self.retry_at = self.offset + CHECKPOINT_INTERVAL;
+            }
+        }
+    }
+
+    /// Publish a new baseline once enough output has passed since the last
+    /// one, once the changes to replay on it fill half their table, or once
+    /// something invalidated it. Waits for the parser to be between
+    /// sequences, when a replay has nothing to resume.
+    pub(super) fn checkpoint(&mut self, terminal: &Terminal<'_>, size: TerminalSize) {
+        let history = &*self.history;
+        let due = history.header().invalid.load(Ordering::Acquire)
+            || self.offset.saturating_sub(history.origin()) >= CHECKPOINT_INTERVAL
+            || history.changes(history.current()).load(Ordering::Relaxed) >= MAX_CHANGES / 2;
+        if !due
+            || self.offset < self.retry_at
             || history.written().saturating_sub(self.offset) > CHECKPOINT_MAX_LAG
-            || !self.boundary.idle()
-            || !matches!(terminal.active_screen(), Ok(Screen::Primary))
-            || terminal.has_failed_resize()
-            || terminal.cols().ok() != Some(size.columns)
-            || terminal.rows().ok() != Some(size.rows)
-            || terminal.cursor_x().is_ok_and(|x| x + 1 >= size.columns)
+            || !Self::can_checkpoint(terminal, size)
         {
             return;
         }
-        match carry::screen(terminal, CHECKPOINT_BUDGET) {
-            Ok(screen) => history.publish(self.offset, size, &screen),
+        let started = std::time::Instant::now();
+        match carry::checkpoint(terminal, CHECKPOINT_SCROLLBACK, BASELINE) {
+            Ok(screen) => {
+                history.publish(self.offset, size, &screen);
+                let elapsed_us = started.elapsed().as_micros();
+                let bytes = screen.len();
+                tracing::debug!(elapsed_us, bytes, "terminal history checkpoint was taken");
+            }
             Err(error) => {
                 tracing::debug!(%error, "terminal history checkpoint was skipped");
                 self.retry_at = self.offset + CHECKPOINT_INTERVAL;

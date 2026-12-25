@@ -809,6 +809,7 @@ fn rate_limited(reset_in: Duration) -> forge::Outcome {
     forge::Outcome::Failed(forge::Failure {
         message: "GitHub rate limit reached. Retrying at 18:42 UTC".into(),
         retry_at: Some(crate::github::polling::now() + reset_in.as_secs()),
+        renamed: false,
     })
 }
 
@@ -919,6 +920,40 @@ fn a_board_read_during_a_rate_limit_waits_for_the_reset() {
         .paused_until = Some(crate::github::polling::now());
     handle.settle(&selected, false, handle.shared());
     assert!(handle.shared().projects[&selected[0].repository].poll_requested);
+}
+
+#[test]
+fn only_a_persons_refresh_has_tickets_that_could_not_be_read_tried_again() {
+    const PERSON: ClientId = 1;
+    const AGENT: ClientId = 2;
+    let directory = tempfile::tempdir().unwrap();
+    let registry =
+        super::super::model::Registry::at(&directory.path().join("registry.sqlite3")).unwrap();
+    let host = super::super::service::test_host();
+    let work = Handle::idle(Arc::downgrade(&host));
+    host.services().set_work(Some(work.clone()));
+    host.services()
+        .set_execution_registry(Some(Arc::new(Mutex::new(registry))));
+    for (client, in_agent_session) in [(PERSON, false), (AGENT, true)] {
+        host.lock().unwrap().register_client(client);
+        host.client_standing()
+            .record_peer(client, None, None, in_agent_session, false, None);
+    }
+    let retries = |client, fresh| {
+        crate::host::client::process_request(
+            &host,
+            client,
+            crate::terminal_ipc::ClientRequest::Work(Request::Board {
+                scope: Scope::All,
+                fresh,
+            }),
+        )
+        .unwrap();
+        std::mem::take(&mut work.shared().refresh_tickets)
+    };
+    assert!(retries(PERSON, true));
+    assert!(!retries(PERSON, false));
+    assert!(!retries(AGENT, true));
 }
 
 #[test]
@@ -1199,6 +1234,8 @@ fn pins_outlive_their_card_only_until_git_and_the_forge_disagree() {
     assert!(tracked.live_pin("branch:draft"));
     assert!(!tracked.live_pin("branch:merged"));
     assert!(tracked.live_pin("branch:switched-away"));
+    assert!(tracked.live_pin("branch:open:1"));
+    assert!(!tracked.live_pin("branch:open:2"));
     assert!(!tracked.live_pin("branch:gone"));
     assert!(tracked.live_pin("worktree:/repo"));
     assert!(!tracked.live_pin("worktree:/repo/.worktrees/gone"));
@@ -1494,4 +1531,47 @@ fn duplicate_invalid_branch_pins_follow_the_exact_checkout() {
     Arc::make_mut(tracked.local.as_mut().unwrap()).worktrees[0].branch =
         Some("legacy-\u{fffd}".into());
     assert!(!tracked.live_pin(&key));
+}
+
+#[test]
+fn pre_fetch_in_flight_full_scan_does_not_mark_last_full_scan_fresh() {
+    let handle = polling_handle();
+    let repository = PathBuf::from("/repo");
+    let id = {
+        let mut shared = handle.shared();
+        let tracked = shared.track(&repository, "repo", 0, None);
+        tracked.scans_started = 2;
+        tracked.scanning = true;
+        tracked.last_full_scan = None;
+        tracked.fetched_at_scan = tracked.scans_started;
+        tracked.id
+    };
+
+    let job = |sequence| Job {
+        repository: repository.clone(),
+        id,
+        previous: None,
+        change: git_watch::Change::default(),
+        full: true,
+        in_use: Arc::default(),
+        hints: Arc::default(),
+        sequence,
+    };
+
+    // An in-flight full scan started before the fetch must not make
+    // `last_full_scan` fresh when it finishes afterwards.
+    handle.publish(job(2), Ok(scan::Local::default()));
+    assert!(
+        handle.shared().projects[&repository]
+            .last_full_scan
+            .is_none()
+    );
+
+    // A full scan started after the fetch marks `last_full_scan` fresh.
+    handle.publish(job(3), Ok(scan::Local::default()));
+    assert!(
+        handle.shared().projects[&repository]
+            .last_full_scan
+            .is_some()
+    );
 }

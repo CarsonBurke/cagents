@@ -1,0 +1,3819 @@
+#!/usr/bin/python3
+"""Repeatable crash-only restart torture harness for cagentsd.
+
+Starts an isolated cagentsd instance with fake offline providers inside a
+private marked fixture root (no real providers, no real accounts, no touch to
+the machine's own cagents), drives steady workloads at a normal pace, sends
+seeded SIGKILLs to the private daemon, restarts it as the CLI or app would,
+and verifies external crash-only invariants.
+"""
+
+import sys
+
+sys.dont_write_bytecode = True
+
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+import fcntl
+import json
+import math
+import os
+from pathlib import Path
+import random
+import re
+import secrets
+import select
+import shlex
+import shutil
+import signal
+import socket
+import sqlite3
+import statistics
+import struct
+import subprocess
+import tempfile
+import threading
+import time
+import uuid
+
+HERE = Path(__file__).resolve()
+SCRIPTS_DIR = HERE.parent
+REPO_ROOT = SCRIPTS_DIR.parent
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+from fixture_home import (
+    FIXTURE_ROOT_MARKER,
+    atomic_fixture_write,
+    open_fixture_write,
+    require_fixture_home,
+)
+import git_ancestry
+
+AUTHORITY_ENV_VARS = (
+    "CAGENTS_AGENT_AUTHORITY",
+    "CAGENTS_AGENT_TOKEN",
+    "CAGENTS_SESSION_TOKEN",
+)
+AUTHORITY_EXIT_CODE = 77
+# Cap at 12 chars so default /var/tmp/trXXXXXXXX (19 bytes) always stays <= UNIX_PATH_LIMIT.
+INSTANCE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]{0,11}$")
+SAFE_PATH_RE = re.compile(r"^/[A-Za-z0-9._/-]+$")
+LINE_RE = re.compile(r"^(T\d+)-LINE-(\d{6})$")
+OSC_SIZE_RE = re.compile(r"\x1b\]7717;cagents-size=\d+x\d+\x07")
+LOST_OUTPUT_MARKER = "Earlier terminal output was not kept when cagents restarted."
+UNIX_PATH_LIMIT = 107
+KNOWN_TRANSIENT_HELPER_FLAGS = (
+    "--cagents-terminal-root",
+    "--cagents-probe-launcher",
+    "--cagents-upgrade-inspect",
+    "--cagents-automation-precheck",
+)
+
+# Fewer than a terminal shows at once, for the time a line stays in view.
+VIEW_ROWS = 20
+
+PROFILES = {
+    "smoke": {"terminals": 2, "chats": 2, "term_interval": 0.6, "full_features": False},
+    "full": {"terminals": 4, "chats": 4, "term_interval": 0.6, "full_features": True},
+    "scale": {"terminals": 30, "chats": 25, "term_interval": 1.5, "full_features": False},
+}
+
+
+# ---------------------------------------------------------------------------
+# Environment & Path Safety Guards
+# ---------------------------------------------------------------------------
+
+
+def check_caller_authority(environ=None):
+    """Refuse hosted agent shells (by presence, not truthiness) before any mutation."""
+    env = os.environ if environ is None else environ
+    for name in AUTHORITY_ENV_VARS:
+        if name in env:
+            print(
+                "torture-restart: run this from a genuine user shell, such as plain "
+                "`ssh fw16`; inherited agent authority was not modified",
+                file=sys.stderr,
+            )
+            raise SystemExit(AUTHORITY_EXIT_CODE)
+
+
+def strip_mise_shims(path_value):
+    """Drop mise shims so subprocesses under a moved HOME cannot loop or prompt."""
+    entries = []
+    for part in path_value.split(os.pathsep):
+        if not part:
+            continue
+        norm = os.path.normpath(part)
+        if norm.endswith("/mise/shims") or "/mise/shims/" in norm:
+            continue
+        entries.append(part)
+    return os.pathsep.join(entries)
+
+
+def validate_instance_name(name):
+    if not INSTANCE_RE.fullmatch(name):
+        raise ValueError(
+            f"instance must be 1-12 ASCII letters, digits or hyphens, not {name!r}"
+        )
+    return name
+
+
+def validate_root_path(root, instance, *, real_home=None):
+    """Validate that root is private, safe, outside Git, and short enough for sockets."""
+    raw = Path(root)
+    for component in (raw, *raw.parents):
+        if component.is_symlink():
+            raise ValueError(f"root path must not traverse a symlink: {component}")
+    resolved = Path(os.path.realpath(raw))
+    text = str(resolved)
+    if not SAFE_PATH_RE.fullmatch(text):
+        raise ValueError(f"root has unsupported characters: {text}")
+    home_real = Path(os.path.realpath(real_home or os.environ.get("HOME", "/")))
+    if resolved == home_real or (
+        home_real != Path("/")
+        and (resolved.is_relative_to(home_real) or home_real.is_relative_to(resolved))
+    ):
+        raise ValueError("root must not overlap the real HOME")
+    allowed_prefixes = ("/var/tmp/", "/tmp/", "/dev/shm/")
+    if not any(text.startswith(prefix) for prefix in allowed_prefixes):
+        raise ValueError(f"root must be under /var/tmp, /tmp or /dev/shm: {text}")
+    if git_ancestry.enclosing_checkout(resolved) is not None:
+        raise ValueError(f"root must be outside any Git checkout: {text}")
+    # Longest Unix socket path: <root>/rt/cagents-development-<instance>/native-holders/<uuid>
+    longest = len(f"{text}/rt/cagents-development-{instance}/native-holders/") + 36
+    if longest > UNIX_PATH_LIMIT:
+        raise ValueError(
+            f"root path too long for Unix sockets ({longest} > {UNIX_PATH_LIMIT} bytes): {text}"
+        )
+    return resolved
+
+
+def _safe_mtime(path):
+    try:
+        return path.stat().st_mtime
+    except OSError:
+        return -1.0
+
+
+def discover_binaries(explicit=None):
+    """Locate a matched cagents + cagentsd binary pair."""
+    candidates = []
+    if explicit:
+        candidates.append(Path(explicit).expanduser().resolve())
+    else:
+        sentinel_root = Path.home() / ".local/state/cagents-main-sentinel/builds"
+        if sentinel_root.is_dir():
+            dirs = sorted(
+                (p for p in sentinel_root.iterdir() if p.is_dir()),
+                key=_safe_mtime,
+                reverse=True,
+            )
+            candidates.extend(dirs)
+        local_dev = REPO_ROOT / "target/dev-runtime"
+        if local_dev.is_dir():
+            candidates.append(local_dev)
+    for directory in candidates:
+        cli = directory / "cagents"
+        daemon = directory / "cagentsd"
+        if (
+            cli.is_file()
+            and os.access(cli, os.X_OK)
+            and daemon.is_file()
+            and os.access(daemon, os.X_OK)
+        ):
+            return directory
+    raise FileNotFoundError(
+        "could not find matched executable `cagents` and `cagentsd`; pass --binaries DIR"
+    )
+
+
+# ---------------------------------------------------------------------------
+# Pure Invariant Evaluators (unit-tested offline without launching cagentsd)
+# ---------------------------------------------------------------------------
+
+
+def parse_numbered_lines(lines, tag):
+    """Extract ordered integer line numbers matching TAG-LINE-NNNNNN."""
+    numbers = []
+    for raw in lines:
+        cleaned = OSC_SIZE_RE.sub("", raw).strip()
+        match = LINE_RE.fullmatch(cleaned)
+        if match and match.group(1) == tag:
+            numbers.append(int(match.group(2)))
+    return numbers
+
+
+def check_snapshot_sequence(previous_range, lines, tag):
+    """Verify one viewport snapshot has contiguous +1 numbers and overlaps previous_range.
+
+    Returns (new_range, issues). ``previous_range`` is ``(min_n, max_n)`` or ``None``.
+    """
+    issues = []
+    if any(LOST_OUTPUT_MARKER in row for row in lines):
+        issues.append("lost_output_marker_present")
+    nums = parse_numbered_lines(lines, tag)
+    if not nums:
+        if previous_range is not None:
+            issues.append("blank_snapshot_after_output")
+        return previous_range, issues
+    for prev, curr in zip(nums, nums[1:]):
+        if curr == prev:
+            issues.append(f"repeat_in_snapshot:{curr}")
+        elif curr < prev:
+            issues.append(f"out_of_order_in_snapshot:{prev}->{curr}")
+        elif curr != prev + 1:
+            issues.append(f"gap_in_snapshot:{prev}->{curr}")
+    cur_min, cur_max = nums[0], nums[-1]
+    if previous_range is not None:
+        prev_min, prev_max = previous_range
+        if cur_max < prev_max:
+            issues.append(f"regressed_snapshot:{prev_max}->{cur_max}")
+        if cur_min > prev_max + 1:
+            issues.append(f"gap_across_snapshots:{prev_max}->{cur_min}")
+        return (min(prev_min, cur_min), max(prev_max, cur_max)), issues
+    return (cur_min, cur_max), issues
+
+
+def check_transcript_repeats(raw_text, tag):
+    """Verify transcript log has zero repeated/out-of-order numbered lines.
+
+    Also reports any gap count separately (transcript_path is durable_offset=0
+    across SIGKILL, so gaps there are tracked separately from snapshot continuity).
+    """
+    cleaned = OSC_SIZE_RE.sub("", raw_text)
+    nums = []
+    for line in cleaned.splitlines():
+        match = LINE_RE.fullmatch(line.strip())
+        if match and match.group(1) == tag:
+            nums.append(int(match.group(2)))
+    repeats = []
+    gaps = []
+    seen = set()
+    prev = None
+    for n in nums:
+        if n in seen:
+            repeats.append(n)
+        elif prev is not None and n < prev:
+            repeats.append(n)
+        elif prev is not None and n > prev + 1:
+            gaps.append((prev, n))
+        seen.add(n)
+        prev = n
+    return {
+        "count": len(nums),
+        "min": nums[0] if nums else None,
+        "max": nums[-1] if nums else None,
+        "repeats": repeats,
+        "gaps": gaps,
+    }
+
+
+def evaluate_ledger_counts(accepted_tokens, ledger_events, event_name):
+    """Check every accepted token appears with exact count == 1 in ledger_events."""
+    counts = {token: 0 for token in accepted_tokens}
+    unexpected = []
+    for row in ledger_events:
+        if row.get("event") != event_name:
+            continue
+        token = row.get("token")
+        if token in counts:
+            counts[token] += 1
+        elif token is not None:
+            unexpected.append(token)
+    missing = sorted(t for t, c in counts.items() if c == 0)
+    doubled = sorted((t, c) for t, c in counts.items() if c > 1)
+    return {"counts": counts, "missing": missing, "doubled": doubled, "unexpected": unexpected}
+
+
+def summarize_timings(samples_ms):
+    if not samples_ms:
+        return {"count": 0, "median_ms": None, "p95_ms": None, "worst_ms": None}
+    ordered = sorted(samples_ms)
+    p95_index = min(len(ordered) - 1, max(0, int(round(0.95 * (len(ordered) - 1)))))
+    return {
+        "count": len(ordered),
+        "median_ms": round(statistics.median(ordered), 1),
+        "p95_ms": round(ordered[p95_index], 1),
+        "worst_ms": round(ordered[-1], 1),
+    }
+
+
+def check_fifo_sequence(session_prompt_starts, expected_tokens):
+    """Verify every expected token ran once and in strict FIFO order within a session."""
+    issues = []
+    positions = []
+    for tok in expected_tokens:
+        indices = [idx for idx, seen in enumerate(session_prompt_starts) if seen == tok]
+        if not indices:
+            issues.append(f"fifo_missing:{tok}")
+        elif len(indices) > 1:
+            issues.append(f"fifo_doubled:{tok}:{len(indices)}")
+        else:
+            positions.append((tok, indices[0]))
+    for (tok_a, idx_a), (tok_b, idx_b) in zip(positions, positions[1:]):
+        if idx_b <= idx_a:
+            issues.append(f"fifo_out_of_order:{tok_a}@{idx_a}->{tok_b}@{idx_b}")
+    return issues
+
+
+def find_matching_approval_request(requests, req_prefix, token):
+    """Find a pending approval/question request for `token`.
+
+    Older builds expose the provider's raw `request_id` (matching `req_prefix`);
+    newer builds (#10651) bind each pending request to an opaque holder-generated
+    ID, in which case `token` appears in the request's question/command payload.
+    """
+    for req in requests or []:
+        if not isinstance(req, dict):
+            continue
+        rid = str(req.get("id") or "")
+        if not rid:
+            continue
+        if req_prefix and rid.startswith(req_prefix):
+            return req
+    if token:
+        for req in requests or []:
+            if not isinstance(req, dict):
+                continue
+            rid = str(req.get("id") or "")
+            if not rid:
+                continue
+            if token in json.dumps(req, sort_keys=True):
+                return req
+    return None
+
+
+def is_prompt_gone_error(rc, stderr_text):
+    """Verify a duplicate `cagents agent answer` fails with the expected gone-prompt error."""
+    if rc != 1:
+        return False, f"expected rc=1, got rc={rc}"
+    try:
+        payload = json.loads(stderr_text)
+    except json.JSONDecodeError as exc:
+        return False, f"stderr was not JSON: {exc}: {stderr_text[:200]!r}"
+    if payload.get("ok") is not False:
+        return False, f"expected ok=false, got {payload!r}"
+    err = payload.get("error") or {}
+    if err.get("kind") != "protocol":
+        return False, f"expected error.kind='protocol', got {err.get('kind')!r}"
+    details = err.get("details") or {}
+    if details.get("code") != "invalid_request" or details.get("retryable") is not False:
+        return False, f"unexpected error.details={details!r}"
+    msg = (err.get("message") or "").lower()
+    if "no longer waiting" not in msg and "no pending request" not in msg:
+        return False, f"unexpected prompt-gone message: {err.get('message', '')[:200]!r}"
+    return True, ""
+
+
+def verify_workspace_sqlite(db_path, expected_channels, expected_nav_prefix, expected_panes):
+    """Open workspace-model.sqlite3 read-only and verify saved channels, order, and panes."""
+    issues = []
+    db_file = Path(db_path)
+    if not db_file.is_file():
+        return [f"workspace_db_missing:{db_file}"]
+    try:
+        conn = sqlite3.connect(f"file:{db_file}?mode=ro", uri=True, timeout=5.0)
+    except sqlite3.Error as exc:
+        return [f"workspace_db_error:{exc}"]
+    try:
+        cur = conn.cursor()
+        ch_rows = {
+            row[0]: {"title": row[1], "title_source": row[2], "repository": row[3]}
+            for row in cur.execute("SELECT id, title, title_source, repository FROM channels")
+        }
+        for ch_id, exp in expected_channels.items():
+            actual = ch_rows.get(ch_id)
+            if actual is None:
+                issues.append(f"sqlite_channel_missing:{ch_id}")
+                continue
+            if exp.get("title") is not None and actual["title"] != exp["title"]:
+                issues.append(
+                    f"sqlite_channel_title_mismatch:{ch_id}:{actual['title']!r}!={exp['title']!r}"
+                )
+        for repo, prefix in expected_nav_prefix.items():
+            row = cur.execute(
+                "SELECT items FROM navigation_orders WHERE repository = ?", (repo,)
+            ).fetchone()
+            if row is None:
+                issues.append(f"sqlite_nav_order_missing:{repo}")
+                continue
+            try:
+                items = json.loads(row[0])
+            except json.JSONDecodeError:
+                issues.append(f"sqlite_nav_order_corrupt:{repo}")
+                continue
+            ch_order = [
+                item["Channel"]
+                for item in items
+                if isinstance(item, dict) and "Channel" in item
+            ]
+            if ch_order[: len(prefix)] != list(prefix):
+                issues.append(f"sqlite_nav_order_mismatch:{ch_order[:len(prefix)]}!={list(prefix)}")
+        pane_rows = {
+            row[0]: {"title": row[1], "user_title": row[2], "width_fraction": row[3]}
+            for row in cur.execute("SELECT id, title, user_title, width_fraction FROM panes")
+        }
+        for pane_id, exp in expected_panes.items():
+            actual = pane_rows.get(pane_id)
+            if actual is None:
+                issues.append(f"sqlite_pane_missing:{pane_id}")
+                continue
+            if exp.get("user_title") is not None and actual["user_title"] != exp["user_title"]:
+                issues.append(
+                    f"sqlite_pane_title_mismatch:{pane_id}:{actual['user_title']!r}!={exp['user_title']!r}"
+                )
+            if exp.get("width_fraction") is not None:
+                actual_w = actual["width_fraction"]
+                if actual_w is None or abs(float(actual_w) - float(exp["width_fraction"])) > 0.01:
+                    issues.append(
+                        f"sqlite_pane_width_mismatch:{pane_id}:{actual_w!r}!={exp['width_fraction']!r}"
+                    )
+    except sqlite3.Error as exc:
+        issues.append(f"workspace_db_error:{exc}")
+    finally:
+        conn.close()
+    return issues
+
+
+def verify_kill_at_receipt(receipt_path, arm_path, expected_instant, expected_pid):
+    """Verify a named-instant kill consumed its arm file and wrote an exact receipt."""
+    issues = []
+    if Path(arm_path).exists():
+        issues.append(f"kill_at_arm_not_consumed:{arm_path}")
+    rpath = Path(receipt_path)
+    if not rpath.is_file():
+        issues.append(f"kill_at_receipt_missing:{rpath}")
+        return issues
+    try:
+        data = json.loads(rpath.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        issues.append(f"kill_at_receipt_unreadable:{exc}")
+        return issues
+    if not isinstance(data, dict):
+        issues.append(f"kill_at_receipt_unreadable:expected object, got {type(data).__name__}")
+        return issues
+    if data.get("instant") != expected_instant:
+        issues.append(f"kill_at_instant_mismatch:{data.get('instant')!r}!={expected_instant!r}")
+    if data.get("pid") != expected_pid:
+        issues.append(f"kill_at_pid_mismatch:{data.get('pid')!r}!={expected_pid!r}")
+    return issues
+
+
+# ---------------------------------------------------------------------------
+# Fake Provider Hook (`_work` subcommand invoked by chat-composer-claude.sh)
+# ---------------------------------------------------------------------------
+
+
+def is_earlier_messages_error(parsed, err_text):
+    """Return True when agent send was legitimately refused due to pending mail."""
+    if isinstance(parsed, dict):
+        err_obj = parsed.get("error") or {}
+        details = err_obj.get("details") or {}
+        if details.get("code") == "EARLIER_MESSAGES":
+            return True
+        msg = err_obj.get("message") or ""
+        if "Messages sent to this agent earlier" in msg:
+            return True
+    return "EARLIER_MESSAGES" in err_text or "Messages sent to this agent earlier" in err_text
+
+
+def parse_mail_frames(prompt):
+    """Extract per-frame (mail_token, reply_msg_id, reply_token) tuples from a prompt."""
+    frames = []
+    # Split into blank-line-separated blocks so reply hints in one frame cannot bleed
+    # into a neighboring frame when multiple messages are batched together.
+    blocks = re.split(r"\n\s*\n", prompt)
+    for block in blocks:
+        matches = list(re.finditer(r"\[torture-mail:\s*([A-Za-z0-9._-]+)\]", block))
+        if not matches:
+            continue
+        for idx, match in enumerate(matches):
+            prev_end = matches[idx - 1].end() if idx > 0 else 0
+            next_start = matches[idx + 1].start() if idx + 1 < len(matches) else len(block)
+            segment = block[prev_end:next_start]
+            mail_token = match.group(1)
+            reply_m = re.search(r"reply-back=([A-Za-z0-9._-]+)", segment)
+            msg_m = re.search(r"cagents reply ([0-9a-f-]+)", segment)
+            frames.append((
+                mail_token,
+                msg_m.group(1) if msg_m else None,
+                reply_m.group(1) if reply_m else None,
+            ))
+    return frames
+
+
+def append_ledger(root, **fields):
+    path = Path(root) / "ledger.jsonl"
+    with open_fixture_write("TORTURE_LEDGER", path, "a", permissions=0o600) as stream:
+        fcntl.flock(stream, fcntl.LOCK_EX)
+        stream.write(json.dumps({"at": round(time.time(), 4), **fields}) + "\n")
+        stream.flush()
+
+
+def find_marked_root(path):
+    resolved = Path(os.path.realpath(path))
+    for ancestor in (resolved, *resolved.parents):
+        marker = ancestor / FIXTURE_ROOT_MARKER
+        if not marker.is_symlink() and marker.is_file():
+            return ancestor
+    raise RuntimeError(f"no {FIXTURE_ROOT_MARKER} ancestor for {resolved}")
+
+
+def _run_cagents_no_start_retry(args, *, deadline_sec=60.0):
+    """Run a cagents CLI call inside _work with --no-start, retrying across daemon restarts."""
+    deadline = time.monotonic() + deadline_sec
+    last_rc = 1
+    last_out = ""
+    last_err = ""
+    while True:
+        remaining = max(5.0, min(20.0, deadline - time.monotonic()))
+        try:
+            res = subprocess.run(
+                ["cagents", "--json", "--no-start", *args],
+                capture_output=True,
+                text=True,
+                timeout=remaining,
+            )
+            last_rc = res.returncode
+            last_out = res.stdout
+            last_err = res.stderr
+        except subprocess.TimeoutExpired as exc:
+            last_rc = 124
+            last_out = ""
+            last_err = f"timeout after {exc.timeout}s"
+        if last_rc == 0:
+            return last_rc, last_out, last_err
+        if time.monotonic() >= deadline:
+            return last_rc, last_out, last_err
+        # Only retry while daemon is absent/restarting/closing; fail fast on logical errors.
+        combined = f"{last_out} {last_err}".lower()
+        retryable = any(
+            needle in combined
+            for needle in (
+                "not running",
+                "connection",
+                "closed",
+                "refused",
+                "starting",
+                "stopping",
+                "timed out",
+                "timeout",
+                "unavailable",
+                "broken pipe",
+            )
+        )
+        if not retryable:
+            return last_rc, last_out, last_err
+        time.sleep(0.3)
+
+
+def run_provider_work(history, turn_str, step_str):
+    """Fake Claude fixture-work hook executed inside chat-composer-claude.sh."""
+    config = require_fixture_home("CLAUDE_CONFIG_DIR")
+    require_fixture_home("HOME")
+    require_fixture_home("XDG_RUNTIME_DIR")
+    root = find_marked_root(config)
+    prompt = sys.stdin.read()
+    session = Path(history).stem
+    turn = int(turn_str)
+    step = int(step_str)
+
+    prompt_match = re.search(r"\[torture-prompt:\s*([A-Za-z0-9._-]+)([^\]]*)\]", prompt)
+    sched_match = re.search(r"\[torture-sched:\s*([A-Za-z0-9._-]+)([^\]]*)\]", prompt)
+    chat_cron_match = re.search(r"\[torture-chat-cron:\s*([A-Za-z0-9._-]+)([^\]]*)\]", prompt)
+    mail_frames = parse_mail_frames(prompt)
+    token = None
+    kind = "other"
+    opts = {}
+    if prompt_match:
+        token = prompt_match.group(1)
+        kind = "prompt"
+        for key, value in re.findall(r"([a-z0-9_-]+)=([A-Za-z0-9._:-]+)", prompt_match.group(2)):
+            opts[key] = value
+    elif sched_match:
+        token = sched_match.group(1)
+        kind = "sched"
+        for key, value in re.findall(r"([a-z0-9_-]+)=([A-Za-z0-9._:-]+)", sched_match.group(2)):
+            opts[key] = value
+    elif chat_cron_match:
+        token = chat_cron_match.group(1)
+        kind = "chat_cron"
+        for key, value in re.findall(r"([a-z0-9_-]+)=([A-Za-z0-9._:-]+)", chat_cron_match.group(2)):
+            opts[key] = value
+    elif mail_frames:
+        token = mail_frames[0][0]
+        kind = "mail"
+
+    steps_total = max(1, int(opts.get("steps", "2")))
+    sleep_sec = float(opts.get("sleep", "0.35"))
+    send_mail_to = opts.get("send-mail-to")
+    mail_token = opts.get("mail-token")
+    approve_kind = opts.get("approve")
+    spawn_child_name = opts.get("spawn-child")
+    child_token = opts.get("child-token")
+    cron_create_token = opts.get("cron-create")
+    chosen_mode = opts.get("mode")
+
+    if step == 1:
+        if kind == "mail":
+            for frame_tok, _, _ in mail_frames:
+                append_ledger(
+                    root,
+                    event="mail_received",
+                    token=frame_tok,
+                    session=session,
+                    turn=turn,
+                    pid=os.getpid(),
+                    ppid=os.getppid(),
+                    has_auth="CAGENTS_AGENT_AUTHORITY" in os.environ,
+                    prompt=prompt[:240],
+                )
+        else:
+            start_event = {
+                "prompt": "prompt_start",
+                "sched": "sched_start",
+                "chat_cron": "chat_cron_start",
+            }.get(kind, "other_start")
+            append_ledger(
+                root,
+                event=start_event,
+                token=token,
+                session=session,
+                turn=turn,
+                pid=os.getpid(),
+                ppid=os.getppid(),
+                has_auth="CAGENTS_AGENT_AUTHORITY" in os.environ,
+                mode=os.environ.get("FIXTURE_MODE"),
+                prompt=prompt[:240],
+            )
+        if chosen_mode:
+            # What Claude Code reports when its session goes over to another permission mode.
+            print(json.dumps({"type": "system", "subtype": "status", "status": None,
+                              "permissionMode": chosen_mode, "session_id": session}))
+
+    if approve_kind in ("question", "bash"):
+        answer_raw = os.environ.get("FIXTURE_ANSWER", "").strip()
+        req_id = f"req-{approve_kind}-{token}-{turn}"
+        tool_call_id = f"approve-tool-{turn}"
+        if not answer_raw:
+            if step == 1:
+                append_ledger(
+                    root,
+                    event="approval_asked",
+                    token=token,
+                    request_id=req_id,
+                    approval_kind=approve_kind,
+                    session=session,
+                    turn=turn,
+                )
+                if approve_kind == "question":
+                    print(json.dumps({
+                        "type": "control_request",
+                        "request_id": req_id,
+                        "request": {
+                            "subtype": "can_use_tool",
+                            "tool_name": "AskUserQuestion",
+                            "tool_use_id": f"ask-{turn}",
+                            "input": {
+                                "questions": [{
+                                    "question": f"Proceed with torture step {token}?",
+                                    "header": "Proceed",
+                                    "multiSelect": False,
+                                    "options": [
+                                        {"label": "Yes", "description": "Continue step"},
+                                        {"label": "No", "description": "Skip step"},
+                                    ],
+                                }],
+                            },
+                        },
+                    }))
+                else:
+                    print(json.dumps({
+                        "type": "assistant",
+                        "uuid": f"{tool_call_id}-call",
+                        "message": {
+                            "id": tool_call_id,
+                            "role": "assistant",
+                            "content": [{
+                                "type": "tool_use",
+                                "id": tool_call_id,
+                                "name": "Bash",
+                                "input": {"command": f"echo approved-{token}"},
+                            }],
+                        },
+                    }))
+                    print(json.dumps({
+                        "type": "control_request",
+                        "request_id": req_id,
+                        "request": {
+                            "subtype": "can_use_tool",
+                            "tool_name": "Bash",
+                            "tool_use_id": tool_call_id,
+                            "input": {"command": f"echo approved-{token}"},
+                            "description": f"Run torture command for {token}",
+                        },
+                    }))
+            print(json.dumps({"_sleep": 0.4}))
+            return 0
+        try:
+            ans_obj = json.loads(answer_raw)
+        except json.JSONDecodeError:
+            ans_obj = {}
+        resp_outer = ans_obj.get("response") or {}
+        resp_inner = resp_outer.get("response") or {}
+        append_ledger(
+            root,
+            event="approval_answered",
+            token=token,
+            request_id=resp_outer.get("request_id") or req_id,
+            approval_kind=approve_kind,
+            behavior=resp_inner.get("behavior"),
+            session=session,
+            turn=turn,
+        )
+        if approve_kind == "bash":
+            print(json.dumps({
+                "type": "user",
+                "uuid": f"{tool_call_id}-res",
+                "message": {
+                    "role": "user",
+                    "content": [{
+                        "type": "tool_result",
+                        "tool_use_id": tool_call_id,
+                        "content": f"approved-{token}",
+                    }],
+                },
+            }))
+        reply = f"Approval {approve_kind} answered ({resp_inner.get('behavior')}) for {token}."
+        append_ledger(
+            root,
+            event="prompt_done",
+            token=token,
+            session=session,
+            turn=turn,
+            pid=os.getpid(),
+        )
+        print(json.dumps({
+            "type": "assistant",
+            "uuid": f"reply-{turn}",
+            "message": {
+                "id": f"reply-{turn}",
+                "role": "assistant",
+                "content": [{"type": "text", "text": reply}],
+            },
+        }))
+        print(json.dumps({
+            "type": "result",
+            "uuid": f"result-{turn}",
+            "subtype": "success",
+            "is_error": False,
+            "result": reply,
+        }))
+        print(json.dumps({"_end": True}))
+        return 0
+
+    if step == 1 and spawn_child_name and child_token:
+        child_prompt = f"Child work [torture-prompt: {child_token} steps=2 sleep=0.35]"
+        rc, stdout_s, stderr_s = _run_cagents_no_start_retry([
+            "agent",
+            "spawn",
+            "--provider",
+            "claude",
+            "--model",
+            "haiku",
+            "--surface",
+            "chat",
+            "--name",
+            spawn_child_name,
+            "--idempotency-key",
+            f"ik-{child_token}",
+            child_prompt,
+        ])
+        child_agent_id = None
+        child_run_id = None
+        if rc == 0 and stdout_s.strip():
+            try:
+                parsed_child = json.loads(stdout_s)
+                child_agent_id = (parsed_child.get("data") or {}).get("agent", {}).get("id")
+                child_run_id = (parsed_child.get("data") or {}).get("run", {}).get("id")
+            except json.JSONDecodeError:
+                pass
+        append_ledger(
+            root,
+            event="child_spawned",
+            token=child_token,
+            source_token=token,
+            child_name=spawn_child_name,
+            child_agent_id=child_agent_id,
+            child_run_id=child_run_id,
+            session=session,
+            turn=turn,
+            returncode=rc,
+            stderr=stderr_s.strip()[:200],
+        )
+        call_id = f"spawn-child-{turn}-{step}"
+        print(json.dumps({
+            "type": "assistant",
+            "uuid": f"{call_id}-call",
+            "message": {
+                "id": call_id,
+                "role": "assistant",
+                "content": [{
+                    "type": "tool_use",
+                    "id": call_id,
+                    "name": "Bash",
+                    "input": {"command": f"cagents agent spawn --name {spawn_child_name} ..."},
+                }],
+            },
+        }))
+        print(json.dumps({
+            "type": "user",
+            "uuid": f"{call_id}-res",
+            "message": {
+                "role": "user",
+                "content": [{
+                    "type": "tool_result",
+                    "tool_use_id": call_id,
+                    "is_error": rc != 0,
+                    "content": (stdout_s.strip() or stderr_s.strip() or "spawned")[:300],
+                }],
+            },
+        }))
+        print(json.dumps({"_sleep": sleep_sec}))
+        return 0
+
+    if step == 1 and cron_create_token:
+        append_ledger(
+            root,
+            event="chat_cron_created",
+            token=cron_create_token,
+            source_token=token,
+            session=session,
+            turn=turn,
+        )
+        call_id = f"toolu_cron_{turn}"
+        print(json.dumps({
+            "type": "assistant",
+            "uuid": f"cron-{turn}",
+            "message": {
+                "id": f"cron-{turn}",
+                "role": "assistant",
+                "content": [{
+                    "type": "tool_use",
+                    "id": call_id,
+                    "name": "mcp__cagents__CronCreate",
+                    "input": {
+                        "cron": "* * * * *",
+                        "prompt": f"Chat cron tick [torture-chat-cron: {cron_create_token} steps=1 sleep=0.2]",
+                        "recurring": False,
+                    },
+                }],
+            },
+        }))
+        print(json.dumps({"_sleep": sleep_sec}))
+        return 0
+
+    if step == 1 and kind == "mail":
+        reply_jobs = [(mtok, mid, rtok) for (mtok, mid, rtok) in mail_frames if mid and rtok]
+        if reply_jobs:
+            outputs = []
+            any_err = False
+            for mtok, msg_id, rtok in reply_jobs:
+                rc, stdout_s, stderr_s = _run_cagents_no_start_retry(
+                    ["reply", msg_id, f"Reply from {session[:8]} [torture-reply: {rtok}]"]
+                )
+                any_err = any_err or (rc != 0)
+                outputs.append((stdout_s.strip() or stderr_s.strip() or "replied")[:160])
+                append_ledger(
+                    root,
+                    event="mail_reply_sent",
+                    token=rtok,
+                    source_token=mtok,
+                    reply_to=msg_id,
+                    session=session,
+                    turn=turn,
+                    returncode=rc,
+                    stderr=stderr_s.strip()[:200],
+                )
+            call_id = f"reply-tool-{turn}-{step}"
+            print(json.dumps({
+                "type": "assistant",
+                "uuid": f"{call_id}-call",
+                "message": {
+                    "id": call_id,
+                    "role": "assistant",
+                    "content": [{
+                        "type": "tool_use",
+                        "id": call_id,
+                        "name": "Bash",
+                        "input": {"command": f"cagents reply ({len(reply_jobs)} frame(s))"},
+                    }],
+                },
+            }))
+            print(json.dumps({
+                "type": "user",
+                "uuid": f"{call_id}-res",
+                "message": {
+                    "role": "user",
+                    "content": [{
+                        "type": "tool_result",
+                        "tool_use_id": call_id,
+                        "is_error": any_err,
+                        "content": "; ".join(outputs)[:300],
+                    }],
+                },
+            }))
+            print(json.dumps({"_sleep": sleep_sec}))
+            return 0
+
+    if step == 1 and send_mail_to and mail_token:
+        # Session-to-session mail executed using this chat's inherited CAGENTS_AGENT_AUTHORITY.
+        rc, stdout_s, stderr_s = _run_cagents_no_start_retry(
+            ["send", send_mail_to, f"Relay from {session[:8]} [torture-mail: {mail_token}]"]
+        )
+        append_ledger(
+            root,
+            event="session_mail_sent",
+            token=mail_token,
+            source_token=token,
+            target=send_mail_to,
+            session=session,
+            turn=turn,
+            returncode=rc,
+            stderr=stderr_s.strip()[:200],
+        )
+        call_id = f"mail-{turn}-{step}"
+        print(json.dumps({
+            "type": "assistant",
+            "uuid": f"{call_id}-call",
+            "message": {
+                "id": call_id,
+                "role": "assistant",
+                "content": [{
+                    "type": "tool_use",
+                    "id": call_id,
+                    "name": "Bash",
+                    "input": {"command": f"cagents send {send_mail_to} ..."},
+                }],
+            },
+        }))
+        print(json.dumps({
+            "type": "user",
+            "uuid": f"{call_id}-res",
+            "message": {
+                "role": "user",
+                "content": [{
+                    "type": "tool_result",
+                    "tool_use_id": call_id,
+                    "is_error": rc != 0,
+                    "content": (stdout_s.strip() or stderr_s.strip() or "sent")[:300],
+                }],
+            },
+        }))
+        print(json.dumps({"_sleep": sleep_sec}))
+        return 0
+
+    if step <= steps_total:
+        call_id = f"work-{turn}-{step}"
+        print(json.dumps({
+            "type": "assistant",
+            "uuid": f"{call_id}-call",
+            "message": {
+                "id": call_id,
+                "role": "assistant",
+                "content": [{
+                    "type": "tool_use",
+                    "id": call_id,
+                    "name": "Bash",
+                    "input": {"command": f"echo step-{step}-{token or 'turn'}"},
+                }],
+            },
+        }))
+        print(json.dumps({
+            "type": "user",
+            "uuid": f"{call_id}-res",
+            "message": {
+                "role": "user",
+                "content": [{
+                    "type": "tool_result",
+                    "tool_use_id": call_id,
+                    "content": f"step-{step}-{token or 'turn'}",
+                }],
+            },
+        }))
+        print(json.dumps({"_sleep": sleep_sec}))
+        return 0
+
+    reply = f"Completed {kind} {token or turn} in {steps_total} steps."
+    if kind == "mail":
+        for frame_tok, _, _ in mail_frames:
+            append_ledger(
+                root,
+                event="mail_done",
+                token=frame_tok,
+                session=session,
+                turn=turn,
+                pid=os.getpid(),
+            )
+    else:
+        done_event = {
+            "prompt": "prompt_done",
+            "sched": "sched_done",
+            "chat_cron": "chat_cron_done",
+        }.get(kind, "other_done")
+        append_ledger(
+            root,
+            event=done_event,
+            token=token,
+            session=session,
+            turn=turn,
+            pid=os.getpid(),
+        )
+    print(json.dumps({
+        "type": "assistant",
+        "uuid": f"reply-{turn}",
+        "message": {
+            "id": f"reply-{turn}",
+            "role": "assistant",
+            "content": [{"type": "text", "text": reply}],
+        },
+    }))
+    print(json.dumps({
+        "type": "result",
+        "uuid": f"result-{turn}",
+        "subtype": "success",
+        "is_error": False,
+        "result": reply,
+    }))
+    print(json.dumps({"_end": True}))
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# Process & Scope Inspection (strictly scoped to private root)
+# ---------------------------------------------------------------------------
+
+
+def read_proc_stat(pid):
+    """Return (state, ppid, start_ticks) or None if process exited."""
+    try:
+        raw = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
+        after = raw.rpartition(")")[2].split()
+        return after[0], int(after[1]), int(after[19])
+    except (OSError, IndexError, ValueError):
+        return None
+
+
+def read_proc_cgroup_scope(pid):
+    """Return cagents-session-*.scope relative cgroup path if present, else None."""
+    try:
+        for line in Path(f"/proc/{pid}/cgroup").read_text(encoding="utf-8", errors="replace").splitlines():
+            parts = line.split(":", 2)
+            if len(parts) == 3 and "cagents-session-" in parts[2]:
+                path = parts[2].strip()
+                # Strip provider/ or command-N/ leaf to get the scope directory itself.
+                idx = path.find(".scope")
+                if idx != -1:
+                    return path[: idx + len(".scope")]
+    except OSError:
+        pass
+    return None
+
+
+def discover_root_processes(root):
+    """Find every process carrying our private HOME or XDG_RUNTIME_DIR, plus descendants."""
+    home_marker = f"HOME={root}/home".encode()
+    rt_marker = f"XDG_RUNTIME_DIR={root}/rt".encode()
+    matched = {}
+    all_ppids = {}
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdigit():
+            continue
+        pid = int(entry.name)
+        stat_info = read_proc_stat(pid)
+        if stat_info is None:
+            continue
+        state, ppid, start_ticks = stat_info
+        all_ppids[pid] = (state, ppid, start_ticks)
+        try:
+            env_parts = (entry / "environ").read_bytes().split(b"\0")
+        except OSError:
+            continue
+        if home_marker in env_parts or rt_marker in env_parts:
+            matched[pid] = (state, ppid, start_ticks)
+
+    # Walk descendants of matched PIDs to catch brief .env_clear() exec stages.
+    changed = True
+    while changed:
+        changed = False
+        for pid, (state, ppid, start_ticks) in all_ppids.items():
+            if pid not in matched and ppid in matched:
+                matched[pid] = (state, ppid, start_ticks)
+                changed = True
+
+    rows = []
+    for pid, (state, ppid, start_ticks) in sorted(matched.items()):
+        proc = Path(f"/proc/{pid}")
+        try:
+            exe = os.readlink(proc / "exe")
+        except OSError:
+            exe = ""
+        try:
+            argv = (proc / "cmdline").read_bytes().rstrip(b"\0").decode(errors="replace").split("\0")
+        except OSError:
+            argv = []
+        # Re-read stat to guard against PID reuse.
+        confirm = read_proc_stat(pid)
+        if confirm is None or confirm[2] != start_ticks:
+            continue
+        rows.append({
+            "pid": pid,
+            "ppid": ppid,
+            "state": confirm[0],
+            "start_ticks": start_ticks,
+            "exe": exe,
+            "argv": argv,
+            "scope": read_proc_cgroup_scope(pid),
+        })
+    return rows
+
+
+def verify_owned_daemon(root, runtime_subdir, expected_daemon_exe):
+    """Return authenticated (pid, pidfd) of this root's cagentsd via SO_PEERCRED + lock + environ.
+
+    The pidfd is opened BEFORE inspecting /proc and cagentsd.lock so PID reuse cannot
+    substitute another process between verification and signal delivery. Caller owns pidfd.
+    """
+    sock_path = runtime_subdir / "cagentsd.sock"
+    lock_path = runtime_subdir / "cagentsd.lock"
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as peer:
+        peer.settimeout(5.0)
+        peer.connect(str(sock_path))
+        pid, uid, _ = struct.unpack(
+            "3i", peer.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
+        )
+    if uid != os.getuid():
+        raise RuntimeError(f"socket peer uid {uid} != {os.getuid()}")
+    pidfd = os.pidfd_open(pid)
+    try:
+        # Confirm the pinned descriptor still refers to a live process before checking /proc.
+        ready, _, _ = select.select([pidfd], [], [], 0)
+        if ready:
+            raise RuntimeError(f"socket peer pid {pid} exited before verification")
+        proc = Path(f"/proc/{pid}")
+        exe = Path(os.readlink(proc / "exe"))
+        if exe.resolve() != expected_daemon_exe.resolve():
+            raise RuntimeError(f"socket peer exe {exe} != {expected_daemon_exe}")
+        env_parts = (proc / "environ").read_bytes().split(b"\0")
+        if (
+            f"HOME={root}/home".encode() not in env_parts
+            or f"XDG_RUNTIME_DIR={root}/rt".encode() not in env_parts
+        ):
+            raise RuntimeError("socket peer does not belong to this torture root")
+        lock_data = json.loads(lock_path.read_text(encoding="utf-8"))
+        if lock_data.get("pid") != pid:
+            raise RuntimeError(f"cagentsd.lock pid {lock_data.get('pid')} != socket peer {pid}")
+        # Re-check pidfd liveness after reading /proc so the process could not have been reaped.
+        ready, _, _ = select.select([pidfd], [], [], 0)
+        if ready:
+            raise RuntimeError(f"socket peer pid {pid} exited during verification")
+        return pid, pidfd
+    except BaseException:
+        os.close(pidfd)
+        raise
+
+
+def kill_pidfd(pid, pidfd, *, timeout=15.0):
+    """Send SIGKILL to an already-authenticated pidfd, wait for exit, and close pidfd."""
+    try:
+        t_kill = time.monotonic()
+        signal.pidfd_send_signal(pidfd, signal.SIGKILL)
+        ready, _, _ = select.select([pidfd], [], [], timeout)
+        if not ready:
+            raise RuntimeError(f"pinned daemon pid {pid} did not exit within {timeout}s after SIGKILL")
+        return t_kill
+    finally:
+        os.close(pidfd)
+
+
+def signal_owned_process(proc, sig, root):
+    """Pin a discovered root process via pidfd, re-verify start_ticks + environ, then signal.
+
+    Returns whether the signal was sent."""
+    pid = proc["pid"]
+    try:
+        fd = os.pidfd_open(pid)
+    except OSError:
+        return False
+    try:
+        stat_info = read_proc_stat(pid)
+        if stat_info is None or stat_info[2] != proc["start_ticks"]:
+            return False
+        try:
+            env_parts = Path(f"/proc/{pid}/environ").read_bytes().split(b"\0")
+        except OSError:
+            return False
+        home_marker = f"HOME={root}/home".encode()
+        rt_marker = f"XDG_RUNTIME_DIR={root}/rt".encode()
+        if home_marker not in env_parts and rt_marker not in env_parts:
+            return False
+        signal.pidfd_send_signal(fd, sig)
+        return True
+    except (ProcessLookupError, PermissionError, OSError):
+        return False
+    finally:
+        os.close(fd)
+
+
+def end_root_processes(root):
+    """End whatever still runs in this root, first politely, and what it started meanwhile."""
+    for sig in (signal.SIGTERM, *[signal.SIGKILL] * 5):
+        left = discover_root_processes(root)
+        if not left:
+            return
+        for proc in left:
+            signal_owned_process(proc, sig, root)
+        time.sleep(0.3)
+
+
+# ---------------------------------------------------------------------------
+# Torture Runner
+# ---------------------------------------------------------------------------
+
+
+# More chats than this may ask again when their start isn't answered in time.
+MANY_CHATS = 20
+
+
+def slow_starts(report):
+    """What a run says of starts that had to be asked for again, if any had to."""
+    return f" chats that had to ask again to start={report['slow_starts']}" if report["slow_starts"] else ""
+
+
+class TortureRun:
+    # Whether something before this run made the root, as an installed release's private user.
+    root_is_prepared = False
+
+    def __init__(self, options):
+        self.options = options
+        self.seed = options.seed if options.seed is not None else secrets.randbits(63)
+        self.rng = random.Random(self.seed)
+        self.instance = validate_instance_name(options.instance)
+        self.binaries = discover_binaries(options.binaries)
+        self.cli_bin = self.binaries / "cagents"
+        self.daemon_bin = self.binaries / "cagentsd"
+
+        if options.root:
+            self.root = validate_root_path(options.root, self.instance)
+            self.root.mkdir(mode=0o700, parents=False, exist_ok=self.root_is_prepared)
+            self._created_root = True
+        else:
+            # Pre-validate the 19-byte mkdtemp path budget before creating anything on disk.
+            validate_root_path("/var/tmp/tr12345678", self.instance)
+            raw = tempfile.mkdtemp(prefix="tr", dir="/var/tmp")
+            try:
+                self.root = validate_root_path(raw, self.instance)
+            except BaseException:
+                shutil.rmtree(raw, ignore_errors=True)
+                raise
+            self._created_root = True
+
+        self.home = self.root / "home"
+        self.runtime = self.root / "rt"
+        self.project = self.home / "proj"
+        self.work_dir = self.root / "work"
+        self.socket_path = None
+        self.runtime_subdir = None
+        self._log_lock = threading.Lock()
+
+        self.failures = []
+        self.kill_records = []
+        self.first_answer_ms = []
+        self.usable_ms = []
+        self.slow_starts = 0  # chats whose start wasn't answered in time
+        self.recorded_scopes = set()
+
+        self.terminals = {}  # name -> {id, tag, transcript_path, count_file, range, holder_id, root_id}
+        self.chats = {}  # name -> {id, session_id, holder_id, root_id}
+        self.child_agents = {}  # child_agent_id -> {name, token, source_token}
+        self.channels = set()
+        self.expected_channels = {}  # ch_id -> {title}
+        self.expected_nav_prefix = {}  # repo -> [ch_id, ...]
+        self.expected_panes = {}  # pane_id -> {user_title, width_fraction}
+        self.pinned_pane_id = None
+        self.secondary_channel_id = None
+        self.automation = None  # {id, revision, execution_revision, tag, manual_request_id, manual_firing_id}
+        self.expected_chat_crons = set()
+        self.pending_approvals = {}  # cname -> {request_id, kind, token, field_id, choice_label}
+        self.renamed_approvals = []  # Chats whose request got another id when the service changed.
+        self.answered_approvals = []  # [{request_id, kind, token, agent}]
+        self.expected_fifo = []  # [{agent, tokens}]
+        self.accepted_prompts = {}  # token -> {agent, run_id, idempotency_key, ...}
+        self.accepted_chat_mails = {}  # token -> {target, from, message_id}
+        self.expected_user_replies = {}  # token -> {target, mail_token}
+        self.seen_user_replies = {}  # token -> count
+        self.seen_inbox_ids = set()
+        self.kill_at_receipt = None
+        self.token_counter = 0
+
+    def daemon_programs(self):
+        """Every `cagentsd` whose processes belong to this run; a run across versions has several."""
+        return {self.daemon_bin.resolve()}
+
+    @property
+    def full_features(self):
+        return bool(PROFILES[self.options.profile].get("full_features"))
+
+    @property
+    def data_home(self):
+        return self.root / "data"
+
+    @property
+    def workspace_db_path(self):
+        data_root = self.data_home
+        candidates = []
+        if self.runtime_subdir is not None:
+            candidates.append(data_root / self.runtime_subdir.name.lower() / "workspace-model.sqlite3")
+        candidates.append(
+            data_root / f"cagents-development-{self.instance.lower()}" / "workspace-model.sqlite3"
+        )
+        candidates.append(data_root / "cagents" / "workspace-model.sqlite3")
+        for cand in candidates:
+            if cand.is_file():
+                return cand
+        if data_root.is_dir():
+            for child in sorted(data_root.iterdir()):
+                cand = child / "workspace-model.sqlite3"
+                if cand.is_file():
+                    return cand
+        return candidates[0]
+
+    def next_token(self, prefix):
+        self.token_counter += 1
+        return f"{prefix}-{self.seed & 0xffff:04x}-{self.token_counter:04d}"
+
+    def record_failure(self, kind, area, detail, *, kill_index=None):
+        entry = {
+            "kind": kind,
+            "area": area,
+            "kill_index": kill_index,
+            "seed": self.seed,
+            "detail": detail,
+        }
+        self.failures.append(entry)
+        print(
+            f"torture-restart: FAILURE [kill={kill_index}] [{area}/{kind}]: {detail}",
+            file=sys.stderr,
+            flush=True,
+        )
+
+    def env(self, extra=None):
+        paths = {
+            "HOME": self.home,
+            "XDG_RUNTIME_DIR": self.runtime,
+            "XDG_DATA_HOME": self.data_home,
+            "XDG_CONFIG_HOME": self.root / "config",
+            "XDG_CACHE_HOME": self.root / "cache",
+            "XDG_STATE_HOME": self.root / "state",
+            "CLAUDE_CONFIG_DIR": self.home / ".claude",
+            "CODEX_HOME": self.home / ".codex",
+        }
+        for var, path in paths.items():
+            require_fixture_home(var, path)
+        base_path = strip_mise_shims(f"{self.binaries}:{self.root}/bin:/usr/local/bin:/usr/bin:/bin")
+        result = {
+            **{k: str(v) for k, v in paths.items()},
+            "USER": os.environ.get("USER", "torture"),
+            "LOGNAME": os.environ.get("LOGNAME", os.environ.get("USER", "torture")),
+            "SHELL": "/bin/bash",
+            "LANG": "C.UTF-8",
+            "TZ": "UTC",
+            "GIT_ALLOW_PROTOCOL": "file",
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_CONFIG_GLOBAL": "/dev/null",
+            "CAGENTS_DEVELOPMENT_INSTANCE": self.instance,
+            # This starts the daemon again itself after each kill.
+            "CAGENTS_DAEMON_SUPERVISOR": "off",
+            "PATH": base_path,
+        }
+        if extra:
+            result.update(extra)
+        return result
+
+    def cli(self, *args, check=True, timeout=60.0, extra_env=None):
+        proc = subprocess.run(
+            [str(self.cli_bin), "--json", *args],
+            env=self.env(extra_env),
+            cwd=self.project,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+        with self._log_lock:
+            with open(self.root / "commands.log", "a", encoding="utf-8") as log:
+                log.write(
+                    f"$ cagents {' '.join(args)}\n[{proc.returncode}] "
+                    f"{proc.stdout[:400]}{proc.stderr[:400]}\n"
+                )
+        parsed = None
+        if proc.stdout.strip():
+            try:
+                parsed = json.loads(proc.stdout)
+            except json.JSONDecodeError:
+                parsed = None
+        if check and proc.returncode != 0:
+            raise RuntimeError(
+                f"cagents {' '.join(args)} failed (rc={proc.returncode}): "
+                f"{proc.stderr.strip() or proc.stdout.strip()}"
+            )
+        return proc.returncode, parsed, proc.stdout, proc.stderr
+
+    def setup(self):
+        marker = self.root / FIXTURE_ROOT_MARKER
+        marker.touch(mode=0o600, exist_ok=self.root_is_prepared)
+        for rel in (
+            "rt",
+            "data",
+            "config",
+            "cache",
+            "state",
+            "work",
+            "bin/lib",
+            "home/.claude",
+            "home/.codex",
+            "home/.config",
+            "home/proj",
+        ):
+            target = self.root / rel
+            require_fixture_home("TORTURE_ROOT", target)
+            target.mkdir(parents=True, exist_ok=True)
+        os.chmod(self.root, 0o700)
+        os.chmod(self.runtime, 0o700)
+        os.chmod(self.home / ".claude", 0o700)
+        os.chmod(self.home / ".codex", 0o700)
+
+        fixtures_dir = REPO_ROOT / "tests/fixtures"
+        claude_dst = self.root / "bin/claude"
+        require_fixture_home("TORTURE_BIN", claude_dst)
+        shutil.copy(fixtures_dir / "chat-composer-claude.sh", claude_dst)
+        os.chmod(claude_dst, 0o755)
+        helper_dst = self.root / "bin/lib/fixture-home.sh"
+        require_fixture_home("TORTURE_BIN", helper_dst)
+        shutil.copy(fixtures_dir / "lib/fixture-home.sh", helper_dst)
+        os.chmod(helper_dst, 0o644)
+
+        for stub_name, body in (
+            ("curl", '#!/bin/sh\necho "curl: (7) torture fixture has no network access" >&2\nexit 7\n'),
+            ("gh", '#!/bin/sh\necho "gh: torture fixture has no GitHub access" >&2\nexit 1\n'),
+        ):
+            if stub_name == "curl" and self.root_is_prepared:
+                continue  # it has one that reads its release feed, and nothing else
+            stub = self.root / "bin" / stub_name
+            with atomic_fixture_write("TORTURE_BIN", stub) as stream:
+                stream.write(body)
+            os.chmod(stub, 0o755)
+
+        claude_cfg = self.home / ".claude"
+        for filename in ("fixture-turns.jsonl", "fixture-launches"):
+            path = claude_cfg / filename
+            require_fixture_home("CLAUDE_CONFIG_DIR", path)
+            path.touch(mode=0o600)
+        with atomic_fixture_write("CLAUDE_CONFIG_DIR", claude_cfg / "fixture-auth-status.json") as stream:
+            json.dump(
+                {"loggedIn": True, "email": "torture@example.invalid", "subscriptionType": "max"},
+                stream,
+            )
+        hook_path = claude_cfg / "fixture-work"
+        interpreter = os.path.realpath(sys.executable)
+        with atomic_fixture_write("CLAUDE_CONFIG_DIR", hook_path) as stream:
+            stream.write(
+                f"#!/bin/sh\nexec {shlex.quote(interpreter)} -I -B {shlex.quote(str(HERE))} _work \"$@\"\n"
+            )
+        os.chmod(hook_path, 0o755)
+
+        (self.root / "ledger.jsonl").touch(mode=0o600)
+
+        git_env = {
+            **self.env(),
+            "GIT_AUTHOR_NAME": "Torture",
+            "GIT_AUTHOR_EMAIL": "torture@example.invalid",
+            "GIT_COMMITTER_NAME": "Torture",
+            "GIT_COMMITTER_EMAIL": "torture@example.invalid",
+        }
+        subprocess.run(
+            ["git", "-C", str(self.project), "init", "-q", "--initial-branch=main"],
+            env=git_env,
+            check=True,
+        )
+        (self.project / "README.txt").write_text("torture workspace\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(self.project), "add", "."], env=git_env, check=True)
+        subprocess.run(
+            ["git", "-C", str(self.project), "commit", "-qm", "Initial commit"],
+            env=git_env,
+            check=True,
+        )
+
+    def start_daemon(self, *, extra_env=None):
+        rc, data, _, err = self.cli(
+            "daemon", "start", check=False, timeout=90.0, extra_env=extra_env
+        )
+        if rc != 0 or not data or not data.get("ok"):
+            raise RuntimeError(f"daemon start failed: rc={rc} err={err}")
+        self.socket_path = Path(data["data"]["socket"])
+        self.runtime_subdir = self.socket_path.parent
+        pid, pidfd = verify_owned_daemon(self.root, self.runtime_subdir, self.daemon_bin)
+        os.close(pidfd)
+        return pid
+
+    def read_holder_records(self, kind_dir):
+        directory = self.runtime_subdir / kind_dir
+        records = {}
+        if not directory.is_dir():
+            return records
+        for entry in sorted(directory.glob("*.json")):
+            try:
+                records[entry.stem] = json.loads(entry.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                continue
+        return records
+
+    def snapshot_scopes(self):
+        for proc in discover_root_processes(self.root):
+            if proc["scope"]:
+                self.recorded_scopes.add(proc["scope"])
+
+    def chat_choice(self, index):
+        """The provider, model and permissions of the chat with this number, as arguments."""
+        return ("--provider", "claude", "--model", "haiku", "--permission-mode", "bypassPermissions")
+
+    def seed_workload(self):
+        self.cli("project", "open", str(self.project))
+        rc, ch_data, _, _ = self.cli("channel", "spawn", "--repository", str(self.project), "--title", "Torture main")
+        ch_main = ch_data["data"]["channel"]["id"]
+        self.project_repo_key = ch_data["data"]["channel"]["repository"]
+        self.channels.add(ch_main)
+        self.expected_channels[ch_main] = {"title": "Torture main"}
+
+        defaults = PROFILES[self.options.profile]
+        n_terms = self.options.terminals if self.options.terminals is not None else defaults["terminals"]
+        n_chats = self.options.chats if self.options.chats is not None else defaults["chats"]
+        self.term_interval = term_interval = (
+            self.options.term_interval
+            if self.options.term_interval is not None
+            else defaults["term_interval"]
+        )
+
+        stop_file = self.work_dir / "stop-terminals"
+
+        for idx in range(1, n_terms + 1):
+            tag = f"T{idx}"
+            count_file = self.work_dir / f"term-{idx}.count"
+            script = (
+                f'i=1; while [ ! -f "{stop_file}" ]; do '
+                f'printf "{tag}-LINE-%06d\\n" "$i"; '
+                f'printf "%d\\n" "$i" > "{count_file}.tmp" && mv "{count_file}.tmp" "{count_file}"; '
+                f'i=$((i+1)); sleep {term_interval}; done'
+            )
+            _, out, _, _ = self.cli(
+                "terminal", "spawn", "--cwd", str(self.project), "--", "/bin/sh", "-c", script
+            )
+            term = out["data"]["terminal"]
+            tid = term["session"]["id"]
+            # Releases up to 0.2.19 keep no transcript of a plain terminal.
+            transcript = term["session"].get("transcript_path")
+            self.terminals[f"term-{idx}"] = {
+                "id": tid,
+                "tag": tag,
+                "transcript_path": Path(transcript) if transcript else None,
+                "count_file": count_file,
+                "range": None,
+                "holder_id": None,
+                "root_id": None,
+            }
+
+        # Wait briefly for terminals to emit at least line 1 and register holders.
+        deadline = time.monotonic() + 15.0
+        while time.monotonic() < deadline:
+            holder_recs = self.read_holder_records("holders")
+            if all(
+                info["count_file"].exists() and info["id"] in holder_recs
+                for info in self.terminals.values()
+            ):
+                break
+            time.sleep(0.1)
+
+        holder_recs = self.read_holder_records("holders")
+        for name, info in self.terminals.items():
+            rec = holder_recs.get(info["id"])
+            if rec:
+                info["holder_id"] = (rec["holder"]["pid"], rec["holder"]["start"])
+                info["root_id"] = (rec["root"]["pid"], rec["root"]["start"])
+            else:
+                self.record_failure(
+                    "terminal_seed_holder_missing",
+                    "terminals",
+                    f"{name} ({info['id']}) never created holders/<id>.json during seed",
+                    kill_index=0,
+                )
+            self.verify_terminal_snapshot(name, kill_index=0)
+
+        def spawn(item):
+            idx, cname, ikey, prompt = item
+            command = (
+                "agent",
+                "spawn",
+                *self.chat_choice(idx),
+                "--surface",
+                "chat",
+                "--project",
+                str(self.project),
+                "--name",
+                cname,
+                "--idempotency-key",
+                ikey,
+                prompt,
+            )
+            # So many chats that begin at once can keep the service from answering in time. Asking
+            # again with the same key is what the command itself advises.
+            for _ in range(5 if n_chats > MANY_CHATS else 1):
+                rc, out, _, err = self.cli(*command, check=False)
+                if rc == 0:
+                    return out
+                if '"kind":"timeout"' not in err:
+                    break
+                self.slow_starts += 1
+            raise RuntimeError(f"{cname} did not start (rc={rc}): {err.strip()}")
+
+        work = []
+        for idx in range(1, n_chats + 1):
+            cname = f"chat-{idx}"
+            tok = self.next_token(f"init-{cname}")
+            prompt = f"Initial check for {cname} [torture-prompt: {tok} steps=2 sleep=0.35]"
+            work.append((tok, (idx, cname, f"ik-{tok}", prompt)))
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            spawned = list(pool.map(spawn, [item for _, item in work]))
+        for (tok, (_, cname, ikey, prompt)), out in zip(work, spawned):
+            self.chats[cname] = {
+                "id": out["data"]["agent"]["id"],
+                "session_id": None,
+                "holder_id": None,
+                "root_id": None,
+            }
+            self.accepted_prompts[tok] = {
+                "agent": cname,
+                "run_id": out["data"]["run"]["id"],
+                "idempotency_key": ikey,
+                "prompt": prompt,
+            }
+
+        # Wait for initial chat sessions to establish their retained actors before kills begin.
+        deadline = time.monotonic() + max(30.0, n_chats * 3.0)
+        while time.monotonic() < deadline:
+            ready = 0
+            native_recs = self.read_holder_records("native-holders")
+            for cname, info in self.chats.items():
+                if info["session_id"] is None:
+                    rc, st, _, _ = self.cli("agent", "status", cname, check=False)
+                    if rc == 0 and st and st.get("ok"):
+                        sess = (st["data"]["agent"].get("session") or {}).get("Chat")
+                        if sess and sess.get("id"):
+                            info["session_id"] = sess["id"]
+                if info["session_id"] and info["session_id"] in native_recs:
+                    rec = native_recs[info["session_id"]]
+                    info["holder_id"] = (rec["holder"]["pid"], rec["holder"]["start"])
+                    info["root_id"] = (rec["root"]["pid"], rec["root"]["start"])
+                    ready += 1
+            if ready == len(self.chats):
+                break
+            time.sleep(0.25)
+
+        if any(info["session_id"] is None or info["holder_id"] is None for info in self.chats.values()):
+            self.record_failure(
+                "chat_seed_timeout",
+                "chats",
+                f"some chats never bound a retained holder: {self.chats}",
+                kill_index=0,
+            )
+
+        if self.full_features:
+            self._seed_full_features(ch_main)
+
+        self.snapshot_scopes()
+
+    def _seed_full_features(self, ch_main):
+        """Seed Milestone 2 features: channel/pane saves, scheduled automation, and chat cron."""
+        # 1. Channel create, rename, reorder & pane rename/width persisted in workspace-model.sqlite3.
+        _, ch2_out, _, _ = self.cli(
+            "channel", "spawn", "--repository", str(self.project), "--title", "Torture secondary"
+        )
+        ch2 = ch2_out["data"]["channel"]["id"]
+        self.secondary_channel_id = ch2
+        self.channels.add(ch2)
+        self.cli("channel", "rename", "Torture renamed", "--channel", ch2)
+        self.expected_channels[ch2] = {"title": "Torture renamed"}
+        # Move ch_main to --last (or --first if already last) so `changed == True` and a
+        # real `navigation_orders` row is persisted in workspace-model.sqlite3.
+        _, ord_out, _, _ = self.cli("channel", "order", "--channel", ch_main, "--last")
+        if not (ord_out.get("data") or {}).get("changed"):
+            _, ord_out, _, _ = self.cli("channel", "order", "--channel", ch_main, "--first")
+        ordered_ids = [item["id"] for item in (ord_out.get("data") or {}).get("order") or []]
+        if (ord_out.get("data") or {}).get("changed") and ordered_ids:
+            self.expected_nav_prefix[self.project_repo_key] = ordered_ids[:2]
+
+        # Open a real shared file pane in ch_main so `panes` table has a row to rename/resize/move.
+        rc_o, opened, _, err_o = self.cli(
+            "pane", "open", str(self.project / "README.txt"), "--channel", ch_main, check=False
+        )
+        if rc_o != 0 or not opened or not opened.get("ok"):
+            self.record_failure(
+                "pane_open_seed_failed", "workspace", f"rc={rc_o} err={err_o.strip()}", kill_index=0
+            )
+        else:
+            pane_raw = opened["data"].get("pane")
+            pane_id = pane_raw.get("id") if isinstance(pane_raw, dict) else pane_raw
+            rc, ren, _, err = self.cli(
+                "pane", "rename", "Torture pinned pane", "--pane", pane_id, check=False
+            )
+            if rc == 0 and ren and ren.get("ok"):
+                pane_id = ren["data"]["pane"]["id"]
+                self.pinned_pane_id = pane_id
+                self.expected_panes[pane_id] = {"user_title": "Torture pinned pane"}
+                rc_w, wid, _, err_w = self.cli(
+                    "pane", "width", "50%", "--pane", pane_id, check=False
+                )
+                if rc_w == 0 and wid and wid.get("ok"):
+                    self.expected_panes[pane_id]["width_fraction"] = 0.5
+                else:
+                    self.record_failure(
+                        "pane_width_seed_failed", "workspace", f"rc={rc_w} err={err_w.strip()}", kill_index=0
+                    )
+            else:
+                self.record_failure(
+                    "pane_rename_seed_failed", "workspace", f"rc={rc} err={err.strip()}", kill_index=0
+                )
+
+        # 2. Scheduled automation: create, enable (* * * * * UTC), and trigger immediate run-now.
+        sched_tag = self.next_token("auto")
+        def_path = self.work_dir / "automation.json"
+        definition = {
+            "name": f"Torture schedule {sched_tag}",
+            "prompt": f"Scheduled run [torture-sched: {sched_tag} steps=1 sleep=0.25]",
+            "agent": {
+                "provider": "claude",
+                "surface": "chat",
+                "model": "haiku",
+                "permission_mode": "bypassPermissions",
+                "target": {
+                    "repository": str(self.project),
+                    "directory": str(self.project),
+                },
+            },
+            "schedule": {
+                "pattern": {"cron": {"expression": "* * * * *"}},
+                "timezone": "UTC",
+            },
+            "session_mode": "fresh",
+            "visibility": "headless",
+        }
+        # Releases up to 0.2.19 write these with a capital.
+        for provider, surface in (("claude", "chat"), ("Claude", "Chat")):
+            definition["agent"].update(provider=provider, surface=surface)
+            with atomic_fixture_write("TORTURE_WORK", def_path) as stream:
+                json.dump(definition, stream)
+            rc, created, _, err = self.cli("automation", "create", "--definition", str(def_path), check=False)
+            if "unknown variant" not in err:
+                break
+        if rc != 0 or not created or not created.get("ok"):
+            self.record_failure(
+                "automation_create_failed", "schedules", f"rc={rc} err={err.strip()}", kill_index=0
+            )
+        else:
+            auto = created["data"]["automation"]
+            aid = auto["id"]
+            rev = auto["revision"]
+            rc_e, enabled, _, err_e = self.cli(
+                "automation", "enable", aid, "--revision", str(rev), "--confirm", check=False
+            )
+            if rc_e != 0 or not enabled or not enabled.get("ok"):
+                self.record_failure(
+                    "automation_enable_failed", "schedules", f"rc={rc_e} err={err_e.strip()}", kill_index=0
+                )
+            else:
+                auto = enabled["data"]["automation"]
+                req_id = str(uuid.uuid4())
+                rc_r, fired, _, err_r = self.cli(
+                    "automation",
+                    "run-now",
+                    aid,
+                    "--execution-revision",
+                    str(auto["execution_revision"]),
+                    "--request-id",
+                    req_id,
+                    "--confirm",
+                    check=False,
+                )
+                manual_firing_id = None
+                if rc_r == 0 and fired and fired.get("ok"):
+                    manual_firing_id = (fired["data"].get("firing") or {}).get("id")
+                else:
+                    self.record_failure(
+                        "automation_run_now_failed", "schedules", f"rc={rc_r} err={err_r.strip()}", kill_index=0
+                    )
+                self.automation = {
+                    "id": aid,
+                    "revision": auto["revision"],
+                    "execution_revision": auto["execution_revision"],
+                    "tag": sched_tag,
+                    "manual_request_id": req_id,
+                    "manual_firing_id": manual_firing_id,
+                }
+
+        # 3. Chat-level schedule via mcp__cagents__CronCreate inside fake Claude.
+        if "chat-1" in self.chats:
+            ptok = self.next_token("cronseed")
+            ctok = self.next_token("ccron")
+            ikey = f"ik-{ptok}"
+            prompt = (
+                f"Create one-shot chat schedule "
+                f"[torture-prompt: {ptok} steps=1 sleep=0.25 cron-create={ctok}]"
+            )
+            rc, out, _, err = self.cli(
+                "agent", "send", "chat-1", "--idempotency-key", ikey, prompt, check=False, timeout=30.0
+            )
+            if rc == 0 and out and out.get("ok"):
+                self.accepted_prompts[ptok] = {
+                    "agent": "chat-1",
+                    "run_id": out["data"]["run"]["id"],
+                    "idempotency_key": ikey,
+                    "prompt": prompt,
+                }
+                self.expected_chat_crons.add(ctok)
+            elif not is_earlier_messages_error(out, err):
+                self.record_failure(
+                    "chat_cron_seed_failed", "schedules", f"rc={rc} err={err.strip()}", kill_index=0
+                )
+
+    def verify_terminal_snapshot(self, name, *, kill_index):
+        info = self.terminals[name]
+        rc, snap, _, err = self.cli("terminal", "snapshot", info["id"], check=False, timeout=30.0)
+        if rc != 0 or not snap or not snap.get("ok"):
+            self.record_failure(
+                "terminal_snapshot_failed",
+                "terminals",
+                f"{name} ({info['id']}) snapshot failed: rc={rc} err={err.strip()}",
+                kill_index=kill_index,
+            )
+            return False
+        lines = snap["data"]["snapshot"]["lines"]
+        new_range, issues = check_snapshot_sequence(info["range"], lines, info["tag"])
+        info["range"] = new_range
+        seen_at, info["seen_at"] = info.get("seen_at"), time.monotonic()
+        if seen_at is not None and info["seen_at"] - seen_at > VIEW_ROWS * self.term_interval:
+            # Nobody looked for so long that lines have scrolled out of the view.
+            issues = [issue for issue in issues if not issue.startswith("gap_across_snapshots")]
+        for issue in issues:
+            self.record_failure(
+                "terminal_lines_invariant",
+                "terminals",
+                f"{name} ({info['id']}): {issue} (range={new_range})",
+                kill_index=kill_index,
+            )
+        return not issues
+
+    def before_snapshots(self, kill_index):
+        """What a run adds to the work in hand just before a kill."""
+
+    def drive_steady_work(self, kill_index):
+        """Issue steady chat prompts and mail before a kill; returns any in-flight thread."""
+        chat_names = sorted(self.chats.keys())
+        if not chat_names:
+            return None
+
+        # Check which chats are currently idle/succeeded so we keep steady turns moving.
+        free_chats = [c for c in chat_names if c not in self.pending_approvals]
+        if not free_chats:
+            free_chats = chat_names
+        target = self.rng.choice(free_chats)
+        if self.full_features:
+            if kill_index % 4 == 1 and target not in self.pending_approvals:
+                action = "approval"
+            elif kill_index % 4 == 2 and target not in self.pending_approvals:
+                action = "fifo_queue"
+            elif kill_index == 3 and target not in self.pending_approvals:
+                action = "spawn_child"
+            elif kill_index % 4 == 0:
+                action = "workspace_save"
+            else:
+                action = self.rng.choice(("prompt", "user_mail_chat", "session_mail_chat", "user_mail_reply"))
+        else:
+            action = self.rng.choice(("prompt", "user_mail_chat", "session_mail_chat", "user_mail_reply"))
+
+        if action == "approval":
+            approve_kind = "question" if (kill_index // 4) % 2 == 0 else "bash"
+            tok = self.next_token(f"appr-{target}")
+            ikey = f"ik-{tok}"
+            prompt = (
+                f"Approval check {kill_index} "
+                f"[torture-prompt: {tok} steps=1 sleep=0.3 approve={approve_kind}]"
+            )
+            rc, out, _, err = self.cli(
+                "agent", "send", target, "--idempotency-key", ikey, prompt, check=False, timeout=30.0
+            )
+            if rc == 0 and out and out.get("ok"):
+                self.accepted_prompts[tok] = {
+                    "agent": target,
+                    "run_id": out["data"]["run"]["id"],
+                    "idempotency_key": ikey,
+                    "prompt": prompt,
+                }
+                # Wait briefly for the matching pending approval to appear BEFORE SIGKILL
+                # so it crosses the kill live.
+                req_prefix = f"req-{approve_kind}-{tok}-"
+                deadline = time.monotonic() + 20.0
+                found_req = None
+                looks = []
+                while time.monotonic() < deadline:
+                    rc_r, req_out, _, req_err = self.cli("agent", "requests", target, check=False, timeout=15.0)
+                    looks.append((rc_r, [r.get("id") for r in ((req_out or {}).get("data") or {}).get("requests") or []],
+                                  req_err.strip()[-200:]))
+                    if rc_r == 0 and req_out and req_out.get("ok"):
+                        reqs = (req_out.get("data") or {}).get("requests") or []
+                        found_req = find_matching_approval_request(reqs, req_prefix, tok)
+                        if found_req is not None:
+                            break
+                    time.sleep(0.2)
+                if found_req is not None:
+                    field_id = None
+                    choice_label = None
+                    if found_req.get("kind") == "Question":
+                        fields = found_req.get("fields") or []
+                        if fields:
+                            field_id = fields[0].get("id")
+                            choices = fields[0].get("choices") or []
+                            if choices:
+                                choice_label = choices[0].get("label")
+                    self.pending_approvals[target] = {
+                        "request_id": found_req["id"],
+                        "kind": found_req.get("kind"),
+                        "token": tok,
+                        "field_id": field_id,
+                        "choice_label": choice_label,
+                    }
+                else:
+                    self.record_failure(
+                        "approval_request_timeout",
+                        "approvals",
+                        f"expected request {req_prefix}* on {target} did not appear within 20s "
+                        f"(looked {len(looks)} times, last {looks[-1:]})",
+                        kill_index=kill_index,
+                    )
+            elif not is_earlier_messages_error(out, err):
+                self.record_failure(
+                    "approval_prompt_failed",
+                    "approvals",
+                    f"agent send {target} for approval failed: rc={rc} err={err.strip()}",
+                    kill_index=kill_index,
+                )
+
+        elif action == "fifo_queue":
+            busy_tok = self.next_token(f"q0-{target}")
+            q1_tok = self.next_token(f"q1-{target}")
+            q2_tok = self.next_token(f"q2-{target}")
+            seq_specs = [
+                (busy_tok, f"Busy head {kill_index} [torture-prompt: {busy_tok} steps=6 sleep=0.55]"),
+                (q1_tok, f"Queued first {kill_index} [torture-prompt: {q1_tok} steps=1 sleep=0.25]"),
+                (q2_tok, f"Queued second {kill_index} [torture-prompt: {q2_tok} steps=1 sleep=0.25]"),
+            ]
+            accepted_seq = []
+            queued_tokens = []
+            for idx_q, (qtok, qprompt) in enumerate(seq_specs):
+                qkey = f"ik-{qtok}"
+                rc, out, _, err = self.cli(
+                    "agent", "send", target, "--idempotency-key", qkey, qprompt, check=False, timeout=30.0
+                )
+                if rc == 0 and out and out.get("ok"):
+                    self.accepted_prompts[qtok] = {
+                        "agent": target,
+                        "run_id": out["data"]["run"]["id"],
+                        "idempotency_key": qkey,
+                        "prompt": qprompt,
+                    }
+                    accepted_seq.append(qtok)
+                    start_info = out["data"].get("start")
+                    if idx_q > 0 and isinstance(start_info, dict) and "Queued" in start_info:
+                        queued_tokens.append(qtok)
+                elif is_earlier_messages_error(out, err):
+                    break
+                else:
+                    self.record_failure(
+                        "fifo_send_failed",
+                        "queues",
+                        f"fifo agent send {target} ({qtok}) failed: rc={rc} err={err.strip()}",
+                        kill_index=kill_index,
+                    )
+                    break
+            if len(accepted_seq) >= 2:
+                self.expected_fifo.append({
+                    "agent": target,
+                    "tokens": accepted_seq,
+                    "queued_tokens": queued_tokens,
+                })
+
+        elif action == "spawn_child":
+            child_name = f"child-{kill_index}-{self.token_counter + 1}"
+            ptok = self.next_token(f"sp-{target}")
+            ctok = self.next_token(f"ch-{child_name}")
+            ikey = f"ik-{ptok}"
+            prompt = (
+                f"Spawn child agent {child_name} "
+                f"[torture-prompt: {ptok} steps=2 sleep=0.35 spawn-child={child_name} child-token={ctok}]"
+            )
+            rc, out, _, err = self.cli(
+                "agent", "send", target, "--idempotency-key", ikey, prompt, check=False, timeout=30.0
+            )
+            if rc == 0 and out and out.get("ok"):
+                self.accepted_prompts[ptok] = {
+                    "agent": target,
+                    "run_id": out["data"]["run"]["id"],
+                    "idempotency_key": ikey,
+                    "prompt": prompt,
+                    "expected_child": {"name": child_name, "token": ctok},
+                }
+            elif not is_earlier_messages_error(out, err):
+                self.record_failure(
+                    "spawn_child_prompt_failed",
+                    "agents",
+                    f"agent send {target} to spawn child failed: rc={rc} err={err.strip()}",
+                    kill_index=kill_index,
+                )
+
+        elif action == "workspace_save":
+            if self.secondary_channel_id:
+                new_title = f"Torture ch k{kill_index}"
+                rc, out, _, err = self.cli(
+                    "channel", "rename", new_title, "--channel", self.secondary_channel_id, check=False
+                )
+                if rc == 0 and out and out.get("ok"):
+                    self.expected_channels[self.secondary_channel_id] = {"title": new_title}
+                else:
+                    self.record_failure(
+                        "channel_rename_failed", "workspace", f"rc={rc} err={err.strip()}", kill_index=kill_index
+                    )
+            if self.pinned_pane_id:
+                new_pane_title = f"Pinned k{kill_index}"
+                new_width = 0.45 if (kill_index // 4) % 2 == 0 else 0.55
+                rc_r, out_r, _, err_r = self.cli(
+                    "pane", "rename", new_pane_title, "--pane", self.pinned_pane_id, check=False
+                )
+                if rc_r == 0 and out_r and out_r.get("ok"):
+                    self.expected_panes.setdefault(self.pinned_pane_id, {})["user_title"] = new_pane_title
+                else:
+                    self.record_failure(
+                        "pane_rename_failed", "workspace", f"rc={rc_r} err={err_r.strip()}", kill_index=kill_index
+                    )
+                rc_w, out_w, _, err_w = self.cli(
+                    "pane", "width", str(new_width), "--pane", self.pinned_pane_id, check=False
+                )
+                if rc_w == 0 and out_w and out_w.get("ok"):
+                    self.expected_panes.setdefault(self.pinned_pane_id, {})["width_fraction"] = new_width
+                else:
+                    self.record_failure(
+                        "pane_width_failed", "workspace", f"rc={rc_w} err={err_w.strip()}", kill_index=kill_index
+                    )
+
+        elif action == "prompt":
+            tok = self.next_token(f"p-{target}")
+            ikey = f"ik-{tok}"
+            prompt = f"Steady step {kill_index} [torture-prompt: {tok} steps=2 sleep=0.45]"
+            rc, out, _, err = self.cli(
+                "agent", "send", target, "--idempotency-key", ikey, prompt, check=False, timeout=30.0
+            )
+            if rc == 0 and out and out.get("ok"):
+                self.accepted_prompts[tok] = {
+                    "agent": target,
+                    "run_id": out["data"]["run"]["id"],
+                    "idempotency_key": ikey,
+                    "prompt": prompt,
+                }
+            elif not is_earlier_messages_error(out, err):
+                self.record_failure(
+                    "agent_send_failed",
+                    "chats",
+                    f"agent send {target} failed before kill {kill_index}: rc={rc} err={err.strip()}",
+                    kill_index=kill_index,
+                )
+
+        elif action == "user_mail_chat":
+            tok = self.next_token(f"um-{target}")
+            rc, out, _, err = self.cli(
+                "send", target, f"User mail at kill {kill_index} [torture-mail: {tok}]",
+                check=False, timeout=30.0,
+            )
+            if rc == 0 and out and out.get("ok"):
+                self.accepted_chat_mails[tok] = {
+                    "target": target,
+                    "from": "user",
+                    "message_id": out["data"]["message"]["id"],
+                }
+            else:
+                self.record_failure(
+                    "mail_send_failed",
+                    "mailbox",
+                    f"send {target} failed before kill {kill_index}: rc={rc} err={err.strip()}",
+                    kill_index=kill_index,
+                )
+
+        elif action == "session_mail_chat" and len(chat_names) >= 2:
+            sender, receiver = self.rng.sample(chat_names, 2)
+            ptok = self.next_token(f"sm-{sender}")
+            mtok = self.next_token(f"smail-{sender}-{receiver}")
+            ikey = f"ik-{ptok}"
+            prompt = (
+                f"Relay mail to {receiver} "
+                f"[torture-prompt: {ptok} steps=2 sleep=0.4 send-mail-to={receiver} mail-token={mtok}]"
+            )
+            rc, out, _, err = self.cli(
+                "agent", "send", sender, "--idempotency-key", ikey, prompt, check=False, timeout=30.0
+            )
+            if rc == 0 and out and out.get("ok"):
+                self.accepted_prompts[ptok] = {
+                    "agent": sender,
+                    "run_id": out["data"]["run"]["id"],
+                    "idempotency_key": ikey,
+                    "prompt": prompt,
+                    "expected_session_mail": {"token": mtok, "target": receiver},
+                }
+            elif not is_earlier_messages_error(out, err):
+                self.record_failure(
+                    "session_mail_prompt_failed",
+                    "mailbox",
+                    f"agent send {sender} for session mail failed: rc={rc} err={err.strip()}",
+                    kill_index=kill_index,
+                )
+
+        elif action == "user_mail_reply":
+            tok = self.next_token(f"umr-{target}")
+            rtok = self.next_token(f"rep-{target}")
+            rc, out, _, err = self.cli(
+                "send",
+                target,
+                f"User mail expecting reply at kill {kill_index} [torture-mail: {tok}] reply-back={rtok}",
+                check=False,
+                timeout=30.0,
+            )
+            if rc == 0 and out and out.get("ok"):
+                self.accepted_chat_mails[tok] = {
+                    "target": target,
+                    "from": "user",
+                    "message_id": out["data"]["message"]["id"],
+                    "reply_token": rtok,
+                }
+                self.expected_user_replies[rtok] = {"target": target, "mail_token": tok}
+            else:
+                self.record_failure(
+                    "mail_reply_send_failed",
+                    "mailbox",
+                    f"send {target} (reply-back) failed: rc={rc} err={err.strip()}",
+                    kill_index=kill_index,
+                )
+
+        self.before_snapshots(kill_index)
+
+        # Take pre-kill terminal snapshots BEFORE launching any concurrent in-flight CLI
+        # thread so sequential snapshot RPCs do not let the race thread finish before SIGKILL.
+        for name in self.terminals:
+            self.verify_terminal_snapshot(name, kill_index=kill_index)
+
+        # On every 3rd kill, fire a concurrent --no-start prompt right before SIGKILL so we
+        # exercise in-flight RPC interruption + idempotent retry after our own restart.
+        if kill_index % 3 == 0:
+            race_candidates = [c for c in chat_names if c not in self.pending_approvals] or chat_names
+            inflight_target = self.rng.choice(race_candidates)
+            tok = self.next_token(f"race-{inflight_target}")
+            ikey = f"ik-{tok}"
+            prompt = f"In-flight race prompt {kill_index} [torture-prompt: {tok} steps=1 sleep=0.3]"
+            box = {"token": tok, "agent": inflight_target, "idempotency_key": ikey, "prompt": prompt}
+
+            def worker():
+                try:
+                    rc, out, _, err = self.cli(
+                        "--no-start",
+                        "agent",
+                        "send",
+                        inflight_target,
+                        "--idempotency-key",
+                        ikey,
+                        prompt,
+                        check=False,
+                        timeout=30.0,
+                    )
+                    box["rc"] = rc
+                    box["out"] = out
+                    box["err"] = err
+                except Exception as exc:
+                    box["exc"] = repr(exc)
+
+            thread = threading.Thread(target=worker, daemon=True)
+            thread.start()
+            return thread, box
+        return None
+
+    def _sync_child_agents_from_ledger(self):
+        for row in self._read_ledger():
+            if row.get("event") != "child_spawned":
+                continue
+            cid = row.get("child_agent_id")
+            ctok = row.get("token")
+            if row.get("returncode") == 0 and cid and cid not in self.child_agents:
+                self.child_agents[cid] = {
+                    "name": row.get("child_name"),
+                    "token": ctok,
+                    "source_token": row.get("source_token"),
+                }
+                if ctok and ctok not in self.accepted_prompts:
+                    self.accepted_prompts[ctok] = {
+                        "agent": cid,
+                        "run_id": row.get("child_run_id"),
+                        "idempotency_key": f"ik-{ctok}",
+                        "child": True,
+                    }
+
+    def _answer_surviving_approvals(self, *, kill_index):
+        for cname in list(self.pending_approvals.keys()):
+            pending = self.pending_approvals.pop(cname)
+            req_id = pending["request_id"]
+            rc, req_out, _, err = self.cli("agent", "requests", cname, check=False, timeout=20.0)
+            if rc != 0 or not req_out or not req_out.get("ok"):
+                self.record_failure(
+                    "approval_requests_after_restart_failed",
+                    "approvals",
+                    f"{cname} requests failed after restart: rc={rc} err={err.strip()}",
+                    kill_index=kill_index,
+                )
+                continue
+            reqs = (req_out.get("data") or {}).get("requests") or []
+            matching = [r for r in reqs if r.get("id") == req_id]
+            if not matching and [r.get("kind") for r in reqs] == [pending.get("kind")]:
+                # A service that makes the ids gives one to a request of an older helper too.
+                matching, req_id = reqs, reqs[0]["id"]
+                self.renamed_approvals.append(cname)
+            if not matching:
+                self.record_failure(
+                    "pending_approval_lost_across_kill",
+                    "approvals",
+                    f"{cname} lost pending approval {req_id} across SIGKILL (now: {[r.get('id') for r in reqs]})",
+                    kill_index=kill_index,
+                )
+                continue
+            ans_args = ["agent", "answer", cname, req_id, "allow"]
+            if pending.get("kind") == "Question" and pending.get("field_id") and pending.get("choice_label"):
+                ans_args.extend(["--field", f"{pending['field_id']}={pending['choice_label']}"])
+            rc_a, ans_out, _, err_a = self.cli(*ans_args, check=False, timeout=30.0)
+            if rc_a != 0 or not ans_out or not ans_out.get("ok"):
+                self.record_failure(
+                    "approval_answer_after_restart_failed",
+                    "approvals",
+                    f"{cname} answer {req_id} failed: rc={rc_a} err={err_a.strip()}",
+                    kill_index=kill_index,
+                )
+                continue
+            self.answered_approvals.append({
+                "agent": cname,
+                "request_id": req_id,
+                "kind": pending.get("kind"),
+                "token": pending.get("token"),
+            })
+            # Verify answering the same request a second time is rejected (answered once).
+            rc_2, _, _, err_2 = self.cli(*ans_args, check=False, timeout=20.0)
+            gone_ok, gone_reason = is_prompt_gone_error(rc_2, err_2)
+            if not gone_ok:
+                self.record_failure(
+                    "approval_double_answer_not_rejected",
+                    "approvals",
+                    f"{cname} 2nd answer to {req_id} unexpected: {gone_reason}",
+                    kill_index=kill_index,
+                )
+
+    def _verify_full_features_post_restart(self, kill_index):
+        # 1. Verify pending approvals survived SIGKILL, answer them, and verify 2nd answer fails.
+        self._answer_surviving_approvals(kill_index=kill_index)
+
+        # 2. Verify workspace-model.sqlite3 preserved channels, order, and pane edits.
+        if self.expected_channels or self.expected_panes:
+            sql_issues = verify_workspace_sqlite(
+                self.workspace_db_path,
+                self.expected_channels,
+                self.expected_nav_prefix,
+                self.expected_panes,
+            )
+            for issue in sql_issues:
+                self.record_failure(
+                    "workspace_sqlite_invariant", "workspace", issue, kill_index=kill_index
+                )
+
+        # 3. Verify child agents survive in `sessions --all` and `agent status <child_id>`.
+        self._sync_child_agents_from_ledger()
+        if self.child_agents:
+            rc_s, sess_out, _, err_s = self.cli("sessions", "--all", check=False, timeout=20.0)
+            if rc_s != 0 or not sess_out or not sess_out.get("ok"):
+                self.record_failure(
+                    "sessions_all_failed", "agents", f"rc={rc_s} err={err_s.strip()}", kill_index=kill_index
+                )
+            else:
+                by_agent = {
+                    row.get("agent"): row
+                    for row in (sess_out.get("data") or {}).get("sessions") or []
+                    if row.get("agent")
+                }
+                for cid, meta in self.child_agents.items():
+                    row = by_agent.get(cid)
+                    if row is None:
+                        self.record_failure(
+                            "child_agent_missing_in_sessions",
+                            "agents",
+                            f"child {meta['name']} ({cid}) missing from sessions --all",
+                            kill_index=kill_index,
+                        )
+                    elif row.get("owner") == "user":
+                        self.record_failure(
+                            "child_agent_wrong_owner",
+                            "agents",
+                            f"child {meta['name']} ({cid}) reported owner='user'",
+                            kill_index=kill_index,
+                        )
+                    rc_c, cst, _, err_c = self.cli("agent", "status", cid, check=False, timeout=20.0)
+                    if rc_c != 0 or not cst or not cst.get("ok"):
+                        self.record_failure(
+                            "child_agent_status_failed",
+                            "agents",
+                            f"child {meta['name']} ({cid}) status failed: rc={rc_c} err={err_c.strip()}",
+                            kill_index=kill_index,
+                        )
+                    else:
+                        cagent = (cst.get("data") or {}).get("agent") or {}
+                        if cagent.get("name") != meta["name"]:
+                            self.record_failure(
+                                "child_agent_name_changed",
+                                "agents",
+                                f"child {cid} name {meta['name']!r} -> {cagent.get('name')!r}",
+                                kill_index=kill_index,
+                            )
+                        cstate = ((cst.get("data") or {}).get("run") or {}).get("state")
+                        if cstate in ("Failed", "Interrupted", "failed", "interrupted"):
+                            self.record_failure(
+                                "child_agent_interrupted",
+                                "agents",
+                                f"child {meta['name']} ({cid}) state={cstate!r}",
+                                kill_index=kill_index,
+                            )
+
+        # 4. Verify scheduled automation survives restart enabled and unblocked.
+        if self.automation:
+            rc_a, aout, _, err_a = self.cli("automation", "list", check=False, timeout=20.0)
+            if rc_a != 0 or not aout or not aout.get("ok"):
+                self.record_failure(
+                    "automation_list_failed", "schedules", f"rc={rc_a} err={err_a.strip()}", kill_index=kill_index
+                )
+            else:
+                autos = {
+                    row["id"]: row
+                    for row in (aout.get("data") or {}).get("automations") or []
+                }
+                row = autos.get(self.automation["id"])
+                if row is None:
+                    self.record_failure(
+                        "automation_missing",
+                        "schedules",
+                        f"automation {self.automation['id']} missing after restart",
+                        kill_index=kill_index,
+                    )
+                elif not row.get("enabled") or row.get("blocked"):
+                    self.record_failure(
+                        "automation_unhealthy",
+                        "schedules",
+                        f"automation {self.automation['id']} enabled={row.get('enabled')} blocked={row.get('blocked')}",
+                        kill_index=kill_index,
+                    )
+
+    def verify_post_restart(self, kill_index, old_pid, new_pid):
+        if new_pid == old_pid:
+            self.record_failure(
+                "same_daemon_pid", "startup", f"daemon PID stayed {old_pid}", kill_index=kill_index
+            )
+
+        # 1. Verify CLI finds every terminal under the same ID and state == running.
+        rc, tlist, _, err = self.cli("terminal", "list", "--all", "--limit", "0", check=False)
+        if rc != 0 or not tlist or not tlist.get("ok"):
+            self.record_failure(
+                "terminal_list_failed", "terminals", f"rc={rc} err={err.strip()}", kill_index=kill_index
+            )
+        else:
+            by_id = {row["id"]: row for row in tlist["data"]["terminals"]}
+            for name, info in self.terminals.items():
+                row = by_id.get(info["id"])
+                if not row:
+                    self.record_failure(
+                        "terminal_missing_after_restart",
+                        "terminals",
+                        f"{name} ({info['id']}) missing from terminal list",
+                        kill_index=kill_index,
+                    )
+                elif row.get("state") != "running":
+                    self.record_failure(
+                        "terminal_not_running",
+                        "terminals",
+                        f"{name} ({info['id']}) state={row.get('state')!r}",
+                        kill_index=kill_index,
+                    )
+
+        # 2. Verify every terminal snapshot continuity and holder PID invariance.
+        holder_recs = self.read_holder_records("holders")
+        for name, info in self.terminals.items():
+            self.verify_terminal_snapshot(name, kill_index=kill_index)
+            rec = holder_recs.get(info["id"])
+            if not rec:
+                self.record_failure(
+                    "terminal_holder_record_missing",
+                    "terminals",
+                    f"{name} ({info['id']}) missing holders/<id>.json",
+                    kill_index=kill_index,
+                )
+            elif info["holder_id"] is not None:
+                cur_holder = (rec["holder"]["pid"], rec["holder"]["start"])
+                cur_root = (rec["root"]["pid"], rec["root"]["start"])
+                if cur_holder != info["holder_id"] or cur_root != info["root_id"]:
+                    self.record_failure(
+                        "terminal_holder_replaced",
+                        "terminals",
+                        f"{name} changed holder/root {info['holder_id']}/{info['root_id']} -> {cur_holder}/{cur_root}",
+                        kill_index=kill_index,
+                    )
+
+        # 3. Verify CLI finds every chat under the same name & ID.
+        rc, alist, _, err = self.cli("agent", "list", check=False)
+        if rc != 0 or not alist or not alist.get("ok"):
+            self.record_failure(
+                "agent_list_failed", "chats", f"rc={rc} err={err.strip()}", kill_index=kill_index
+            )
+        else:
+            by_name = {row.get("name"): row for row in alist["data"]["agents"]}
+            for cname, info in self.chats.items():
+                row = by_name.get(cname)
+                if not row:
+                    self.record_failure(
+                        "agent_missing_after_restart",
+                        "chats",
+                        f"{cname} ({info['id']}) missing from agent list",
+                        kill_index=kill_index,
+                    )
+                elif row.get("id") != info["id"]:
+                    self.record_failure(
+                        "agent_id_changed",
+                        "chats",
+                        f"{cname} id changed {info['id']} -> {row.get('id')}",
+                        kill_index=kill_index,
+                    )
+                elif row.get("state") in ("failed", "interrupted"):
+                    self.record_failure(
+                        "agent_failed_or_interrupted",
+                        "chats",
+                        f"{cname} entered state={row.get('state')} stopped={row.get('stopped')!r}",
+                        kill_index=kill_index,
+                    )
+
+        # 4. Verify channels still present.
+        rc, clist, _, err = self.cli("channel", "list", check=False)
+        if rc != 0 or not clist or not clist.get("ok"):
+            self.record_failure(
+                "channel_list_failed", "workspace", f"rc={rc} err={err.strip()}", kill_index=kill_index
+            )
+        else:
+            found_ch = {row["id"] for row in clist["data"]["channels"]}
+            for ch_id in self.channels:
+                if ch_id not in found_ch:
+                    self.record_failure(
+                        "channel_missing", "workspace", f"channel {ch_id} missing", kill_index=kill_index
+                    )
+
+        # 5. Verify native-holder + provider root survival & no orphan/duplicate daemons/holders.
+        native_recs = self.read_holder_records("native-holders")
+        for cname, info in self.chats.items():
+            sid = info["session_id"]
+            if sid and info["holder_id"] is not None:
+                rec = native_recs.get(sid)
+                if not rec:
+                    self.record_failure(
+                        "native_holder_missing",
+                        "chats",
+                        f"{cname} ({sid}) lost native-holders record after SIGKILL",
+                        kill_index=kill_index,
+                    )
+                else:
+                    cur_h = (rec["holder"]["pid"], rec["holder"]["start"])
+                    cur_r = (rec["root"]["pid"], rec["root"]["start"])
+                    if cur_h != info["holder_id"] or cur_r != info["root_id"]:
+                        self.record_failure(
+                            "native_holder_replaced",
+                            "chats",
+                            f"{cname} ({sid}) holder/root changed "
+                            f"{info['holder_id']}/{info['root_id']} -> {cur_h}/{cur_r}",
+                            kill_index=kill_index,
+                        )
+
+        self.verify_live_processes(kill_index, new_pid, holder_recs, native_recs)
+        if self.full_features:
+            self._verify_full_features_post_restart(kill_index)
+
+    def verify_live_processes(self, kill_index, daemon_pid, holder_recs, native_recs):
+        procs = discover_root_processes(self.root)
+        self.snapshot_scopes()
+        daemon_programs = self.daemon_programs()
+        daemons = []
+        keepers = []
+        term_holders = []
+        native_holders = []
+        unexpected_helpers = []
+        for proc in procs:
+            if proc["state"] in ("Z", "X"):
+                continue
+            argv = proc["argv"]
+            exe_path = None
+            if proc["exe"]:
+                try:
+                    exe_path = Path(proc["exe"]).resolve()
+                except OSError:
+                    exe_path = None
+            if exe_path in daemon_programs:
+                if len(argv) >= 2 and argv[1] == "--supervise":
+                    keepers.append(proc)
+                elif len(argv) >= 2 and argv[1] in ("--supervised", "--await-update-handoff"):
+                    daemons.append(proc)
+                elif len(argv) >= 2 and argv[1] == "--cagents-terminal-holder":
+                    term_holders.append(proc)
+                elif len(argv) >= 2 and argv[1] in ("--cagents-native-actor", "--cagents-native-holder"):
+                    native_holders.append(proc)
+                elif len(argv) >= 2 and (
+                    argv[1] in KNOWN_TRANSIENT_HELPER_FLAGS or argv[1].startswith("--internal-")
+                ):
+                    pass
+                elif len(argv) >= 2 and argv[1].startswith("--"):
+                    unexpected_helpers.append(proc)
+                else:
+                    daemons.append(proc)
+
+        if unexpected_helpers:
+            self.record_failure(
+                "unexpected_helper_process",
+                "processes",
+                f"unexpected cagentsd helper processes: {[(p['pid'], p['argv'][:3]) for p in unexpected_helpers]}",
+                kill_index=kill_index,
+            )
+
+        if len(daemons) != 1 or daemons[0]["pid"] != daemon_pid:
+            self.record_failure(
+                "unexpected_daemon_count",
+                "processes",
+                f"expected 1 daemon pid={daemon_pid}, found {[(d['pid'], d['argv']) for d in daemons]}",
+                kill_index=kill_index,
+            )
+
+        if len(keepers) > 1:
+            self.record_failure(
+                "more_than_one_supervisor",
+                "processes",
+                f"found {[(k['pid'], k['argv'][:3]) for k in keepers]}",
+                kill_index=kill_index,
+            )
+
+        expected_th = {rec["holder"]["pid"] for rec in holder_recs.values()}
+        actual_th = {p["pid"] for p in term_holders}
+        if actual_th != expected_th:
+            self.record_failure(
+                "orphan_or_missing_terminal_holder",
+                "processes",
+                f"expected terminal holders {sorted(expected_th)}, found {sorted(actual_th)}",
+                kill_index=kill_index,
+            )
+
+        expected_nh = {rec["holder"]["pid"] for rec in native_recs.values()}
+        actual_nh = {p["pid"] for p in native_holders}
+        if actual_nh != expected_nh:
+            # Re-check once after a short beat so an automation's transient fresh actor
+            # spawning or retiring between read_holder_records and /proc scan does not
+            # false-positive as an orphan.
+            time.sleep(0.25)
+            fresh_recs = self.read_holder_records("native-holders")
+            fresh_procs = discover_root_processes(self.root)
+            fresh_nh = {
+                p["pid"]
+                for p in fresh_procs
+                if p["state"] not in ("Z", "X")
+                and p["exe"]
+                and Path(p["exe"]).resolve() in daemon_programs
+                and len(p["argv"]) >= 2
+                and p["argv"][1] in ("--cagents-native-actor", "--cagents-native-holder")
+            }
+            fresh_expected_nh = {rec["holder"]["pid"] for rec in fresh_recs.values()}
+            if fresh_nh != fresh_expected_nh:
+                self.record_failure(
+                    "orphan_or_missing_native_holder",
+                    "processes",
+                    f"expected native holders {sorted(fresh_expected_nh)}, found {sorted(fresh_nh)}",
+                    kill_index=kill_index,
+                )
+
+    def drain_user_inbox(self, *, kill_index=None):
+        """Drain user inbox (2-phase PeekInbox + AcknowledgeInbox) to avoid the 64-item cap."""
+        rc, inbox_out, _, inbox_err = self.cli("inbox", "--all", "--limit", "0", check=False, timeout=30.0)
+        if rc != 0 or not inbox_out or not inbox_out.get("ok"):
+            self.record_failure(
+                "user_inbox_failed",
+                "mailbox",
+                f"cagents inbox --all failed: rc={rc} err={inbox_err.strip()}",
+                kill_index=kill_index,
+            )
+            return
+        for msg in (inbox_out.get("data") or {}).get("messages") or []:
+            mid = msg.get("id")
+            # `--all` shows recent messages again, also those read before.
+            if mid in self.seen_inbox_ids:
+                continue
+            self.seen_inbox_ids.add(mid)
+            m = re.search(r"\[torture-reply:\s*([A-Za-z0-9._-]+)\]", msg.get("body", ""))
+            if m:
+                rtok = m.group(1)
+                self.seen_user_replies[rtok] = self.seen_user_replies.get(rtok, 0) + 1
+
+    def run_named_instant(self):
+        """Run one deterministic crash at a named debug fault instant (`--kill-at`)."""
+        instant = self.options.kill_at
+        arm_path = self.home / ".cagents-torture-kill-arm"
+        receipt_path = self.home / ".cagents-torture-kill-fired"
+        receipt_path.unlink(missing_ok=True)
+        arm_path.unlink(missing_ok=True)
+
+        fault_env = {
+            "CAGENTS_TORTURE_KILL_AT": instant,
+            "CAGENTS_TORTURE_ARM_FILE": str(arm_path),
+            "CAGENTS_TORTURE_RECEIPT_FILE": str(receipt_path),
+        }
+
+        if instant == "startup_after_bind_before_restore":
+            # Seed state first on an unarmed daemon, SIGKILL it so live terminal/chat
+            # holders survive for startup restore, then arm before starting the victim.
+            self.start_daemon()
+            self.seed_workload()
+            seed_pid, seed_fd = verify_owned_daemon(self.root, self.runtime_subdir, self.daemon_bin)
+            kill_pidfd(seed_pid, seed_fd)
+            with atomic_fixture_write("HOME", arm_path) as stream:
+                stream.write(f"{instant}\n")
+            t_start = time.monotonic()
+            self.cli("daemon", "start", check=False, timeout=30.0, extra_env=fault_env)
+            # Wait briefly for the self-killed victim receipt and confirm it died cleanly.
+            receipt_data = None
+            victim_pid = None
+            wait_deadline = time.monotonic() + 10.0
+            while time.monotonic() < wait_deadline:
+                if receipt_path.is_file():
+                    try:
+                        parsed = json.loads(receipt_path.read_text(encoding="utf-8"))
+                        if isinstance(parsed, dict):
+                            receipt_data = parsed
+                            victim_pid = parsed.get("pid")
+                            break
+                    except (OSError, json.JSONDecodeError):
+                        pass
+                time.sleep(0.1)
+            if not isinstance(victim_pid, int) or victim_pid <= 0 or victim_pid == seed_pid:
+                self.record_failure(
+                    "kill_at_verification",
+                    "fault_hook",
+                    f"startup fault receipt had invalid victim pid={victim_pid!r} (seed_pid={seed_pid})",
+                    kill_index=1,
+                )
+            else:
+                exit_deadline = time.monotonic() + 10.0
+                while time.monotonic() < exit_deadline:
+                    if read_proc_stat(victim_pid) is None:
+                        break
+                    time.sleep(0.05)
+                for issue in verify_kill_at_receipt(receipt_path, arm_path, instant, victim_pid):
+                    self.record_failure("kill_at_verification", "fault_hook", issue, kill_index=1)
+                self.kill_at_receipt = receipt_data
+            arm_path.unlink(missing_ok=True)
+            new_pid = self.start_daemon(extra_env=None)
+            t_first = time.monotonic()
+            self.first_answer_ms.append((t_first - t_start) * 1000.0)
+            self.verify_post_restart(1, victim_pid or seed_pid, new_pid)
+            self.usable_ms.append((time.monotonic() - t_start) * 1000.0)
+            self.kill_records.append({
+                "kill": 1,
+                "instant": instant,
+                "killed_pid": victim_pid,
+                "new_pid": new_pid,
+                "first_answer_ms": round(self.first_answer_ms[-1], 1),
+                "usable_ms": round(self.usable_ms[-1], 1),
+            })
+            return
+
+        # Start victim daemon with fault configuration (unarmed while seeding).
+        victim_pid = self.start_daemon(extra_env=fault_env)
+        self.seed_workload()
+
+        # Prepare prerequisites before arming the fault hook.
+        workspace_target_ch = None
+        workspace_old_title = None
+        workspace_new_title = f"Torture {instant}"
+        if instant.startswith("workspace_edit_") and self.channels:
+            workspace_target_ch = next(iter(self.channels))
+            if workspace_target_ch in self.expected_channels:
+                workspace_old_title = self.expected_channels[workspace_target_ch].get("title")
+            else:
+                rc_cl, cl_out, _, _ = self.cli("--no-start", "channel", "list", check=False, timeout=15.0)
+                if rc_cl == 0 and cl_out and cl_out.get("ok"):
+                    for row in (cl_out.get("data") or {}).get("channels") or []:
+                        if row.get("id") == workspace_target_ch:
+                            workspace_old_title = row.get("title")
+                            break
+
+        if instant.startswith("automation_") and not self.automation:
+            sched_tag = self.next_token("fault-auto")
+            def_path = self.work_dir / "fault-automation.json"
+            definition = {
+                "name": f"Fault schedule {sched_tag}",
+                "prompt": f"Scheduled run [torture-sched: {sched_tag} steps=1 sleep=0.2]",
+                "agent": {
+                    "provider": "claude",
+                    "surface": "chat",
+                    "model": "haiku",
+                    "permission_mode": "bypassPermissions",
+                    "target": {
+                        "repository": str(self.project),
+                        "directory": str(self.project),
+                    },
+                },
+                "schedule": {
+                    "pattern": {"cron": {"expression": "* * * * *"}},
+                    "timezone": "UTC",
+                },
+                "session_mode": "fresh",
+                "visibility": "headless",
+            }
+            with atomic_fixture_write("TORTURE_WORK", def_path) as stream:
+                json.dump(definition, stream)
+            rc_ac, ac_out, _, err_ac = self.cli(
+                "--no-start", "automation", "create", "--definition", str(def_path), check=False, timeout=20.0
+            )
+            if rc_ac == 0 and ac_out and ac_out.get("ok"):
+                auto = ac_out["data"]["automation"]
+                rc_ae, ae_out, _, _ = self.cli(
+                    "--no-start", "automation", "enable", auto["id"],
+                    "--revision", str(auto["revision"]), "--confirm", check=False, timeout=20.0,
+                )
+                if rc_ae == 0 and ae_out and ae_out.get("ok"):
+                    auto = ae_out["data"]["automation"]
+                self.automation = {
+                    "id": auto["id"],
+                    "revision": auto["revision"],
+                    "execution_revision": auto["execution_revision"],
+                    "tag": sched_tag,
+                    "manual_request_id": None,
+                    "manual_firing_id": None,
+                }
+            else:
+                self.record_failure(
+                    "kill_at_setup_failed",
+                    "fault_hook",
+                    f"automation setup failed: rc={rc_ac} err={err_ac.strip()}",
+                    kill_index=1,
+                )
+
+        if instant.startswith("schedule_") and not self.expected_chat_crons and self.chats:
+            cname = sorted(self.chats)[0]
+            ptok = self.next_token("fault-cronseed")
+            ctok = self.next_token("fault-ccron")
+            ikey = f"ik-{ptok}"
+            prompt = (
+                f"Create one-shot chat schedule "
+                f"[torture-prompt: {ptok} steps=1 sleep=0.2 cron-create={ctok}]"
+            )
+            rc_cs, cs_out, _, _ = self.cli(
+                "--no-start", "agent", "send", cname, "--idempotency-key", ikey, prompt,
+                check=False, timeout=20.0,
+            )
+            if rc_cs == 0 and cs_out and cs_out.get("ok"):
+                self.accepted_prompts[ptok] = {
+                    "agent": cname,
+                    "run_id": cs_out["data"]["run"]["id"],
+                    "idempotency_key": ikey,
+                    "prompt": prompt,
+                }
+                self.expected_chat_crons.add(ctok)
+
+        # Pin victim pidfd BEFORE arming and triggering the target operation.
+        pinned_pid, pinned_fd = verify_owned_daemon(self.root, self.runtime_subdir, self.daemon_bin)
+        trigger_box = {}
+        worker = None
+        ready = []
+        t_kill = time.monotonic()
+        try:
+            with atomic_fixture_write("HOME", arm_path) as stream:
+                stream.write(f"{instant}\n")
+
+            def trigger():
+                try:
+                    if instant.startswith("workspace_edit_"):
+                        if workspace_target_ch is None:
+                            trigger_box["error"] = "no seeded channel"
+                            return
+                        rc, out, _, err = self.cli(
+                            "--no-start",
+                            "channel",
+                            "rename",
+                            workspace_new_title,
+                            "--channel",
+                            workspace_target_ch,
+                            check=False,
+                            timeout=20.0,
+                        )
+                        trigger_box.update({"rc": rc, "out": out, "err": err})
+                    elif instant.startswith("terminal_spawn_"):
+                        rc, out, _, err = self.cli(
+                            "--no-start",
+                            "terminal",
+                            "spawn",
+                            "--cwd",
+                            str(self.project),
+                            "--",
+                            "/bin/sh",
+                            "-c",
+                            "echo fault-term; sleep 5",
+                            check=False,
+                            timeout=20.0,
+                        )
+                        trigger_box.update({"rc": rc, "out": out, "err": err})
+                    elif instant.startswith("automation_"):
+                        if not self.automation:
+                            trigger_box["error"] = "no seeded automation"
+                            return
+                        req_id = str(uuid.uuid4())
+                        rc, out, _, err = self.cli(
+                            "--no-start",
+                            "automation",
+                            "run-now",
+                            self.automation["id"],
+                            "--execution-revision",
+                            str(self.automation["execution_revision"]),
+                            "--request-id",
+                            req_id,
+                            "--confirm",
+                            check=False,
+                            timeout=20.0,
+                        )
+                        trigger_box.update({"rc": rc, "out": out, "err": err, "req_id": req_id})
+                    elif instant.startswith("schedule_"):
+                        # Chat schedule fires on the next minute boundary; wait for the hook.
+                        trigger_box["waited_for_schedule"] = True
+                    elif instant.startswith("mailbox_"):
+                        if not self.chats:
+                            trigger_box["error"] = "no seeded chats"
+                            return
+                        cname = sorted(self.chats)[0]
+                        tok = self.next_token(f"fault-mail-{cname}")
+                        rc, out, _, err = self.cli(
+                            "--no-start",
+                            "send",
+                            cname,
+                            f"Fault mail [torture-mail: {tok}]",
+                            check=False,
+                            timeout=20.0,
+                        )
+                        trigger_box.update({"rc": rc, "out": out, "err": err, "mail_token": tok, "target": cname})
+                        if (rc == 0 and out and out.get("ok")) or instant in (
+                            "mailbox_after_commit_before_deliver",
+                            "mailbox_after_claim_before_provider",
+                        ):
+                            self.accepted_chat_mails[tok] = {"target": cname, "from": "user"}
+                    else:
+                        if not self.chats:
+                            trigger_box["error"] = "no seeded chats"
+                            return
+                        cname = sorted(self.chats)[0]
+                        tok = self.next_token(f"fault-{cname}")
+                        ikey = f"ik-{tok}"
+                        prompt = f"Fault instant {instant} [torture-prompt: {tok} steps=1 sleep=0.25]"
+                        rc, out, _, err = self.cli(
+                            "--no-start",
+                            "agent",
+                            "send",
+                            cname,
+                            "--idempotency-key",
+                            ikey,
+                            prompt,
+                            check=False,
+                            timeout=20.0,
+                        )
+                        trigger_box.update({
+                            "rc": rc, "out": out, "err": err,
+                            "token": tok, "ikey": ikey, "prompt": prompt, "agent": cname,
+                        })
+                        if rc == 0 and out and out.get("ok"):
+                            self.accepted_prompts[tok] = {
+                                "agent": cname,
+                                "run_id": out["data"]["run"]["id"],
+                                "idempotency_key": ikey,
+                                "prompt": prompt,
+                            }
+                except Exception as exc:
+                    trigger_box["exc"] = repr(exc)
+
+            worker = threading.Thread(target=trigger, daemon=True)
+            worker.start()
+            wait_secs = 75.0 if instant.startswith("schedule_") else 30.0
+            ready, _, _ = select.select([pinned_fd], [], [], wait_secs)
+            t_kill = time.monotonic()
+        finally:
+            os.close(pinned_fd)
+        if worker is not None:
+            worker.join(timeout=25.0)
+
+        if not ready:
+            self.record_failure(
+                "kill_at_not_triggered",
+                "fault_hook",
+                f"instant {instant!r} did not kill daemon pid {pinned_pid} within timeout (trigger={trigger_box})",
+                kill_index=1,
+            )
+            arm_path.unlink(missing_ok=True)
+            return
+
+        if workspace_target_ch is not None:
+            if instant == "workspace_edit_after_commit_before_reply":
+                self.expected_channels[workspace_target_ch] = {"title": workspace_new_title}
+            elif instant == "workspace_edit_before_commit" and workspace_old_title is not None:
+                self.expected_channels[workspace_target_ch] = {"title": workspace_old_title}
+
+        for issue in verify_kill_at_receipt(receipt_path, arm_path, instant, pinned_pid):
+            self.record_failure("kill_at_verification", "fault_hook", issue, kill_index=1)
+        if receipt_path.is_file():
+            try:
+                parsed = json.loads(receipt_path.read_text(encoding="utf-8"))
+                if isinstance(parsed, dict):
+                    self.kill_at_receipt = parsed
+            except (OSError, json.JSONDecodeError):
+                pass
+        arm_path.unlink(missing_ok=True)
+
+        # Clean restart with extra_env=None so CAGENTS_TORTURE_KILL_AT is unset.
+        new_pid = self.start_daemon(extra_env=None)
+        t_first = time.monotonic()
+        self.first_answer_ms.append((t_first - t_kill) * 1000.0)
+        self.verify_post_restart(1, pinned_pid, new_pid)
+        self.usable_ms.append((time.monotonic() - t_kill) * 1000.0)
+        if trigger_box.get("token") and trigger_box["token"] not in self.accepted_prompts:
+            rc_r, out_r, _, err_r = self.cli(
+                "agent",
+                "send",
+                trigger_box["agent"],
+                "--idempotency-key",
+                trigger_box["ikey"],
+                trigger_box["prompt"],
+                check=False,
+                timeout=30.0,
+            )
+            if rc_r == 0 and out_r and out_r.get("ok"):
+                self.accepted_prompts[trigger_box["token"]] = {
+                    "agent": trigger_box["agent"],
+                    "run_id": out_r["data"]["run"]["id"],
+                    "idempotency_key": trigger_box["ikey"],
+                    "prompt": trigger_box["prompt"],
+                }
+            elif not is_earlier_messages_error(out_r, err_r):
+                self.record_failure(
+                    "kill_at_retry_failed",
+                    "fault_hook",
+                    f"idempotent retry for {trigger_box['token']} failed: rc={rc_r} err={err_r.strip()}",
+                    kill_index=1,
+                )
+        self.kill_records.append({
+            "kill": 1,
+            "instant": instant,
+            "killed_pid": pinned_pid,
+            "new_pid": new_pid,
+            "first_answer_ms": round(self.first_answer_ms[-1], 1),
+            "usable_ms": round(self.usable_ms[-1], 1),
+        })
+
+    def replace_service(self, kill_index, pinned_pid, pinned_fd):
+        """Kill the pinned service and start it again. Returns (killed at, first answer at, new pid)."""
+        t_kill = kill_pidfd(pinned_pid, pinned_fd)
+
+        # Restart as app or CLI would.
+        if self.options.restart_via == "cli":
+            rc, st, _, err = self.cli("agent", "list", check=False, timeout=90.0)
+            t_first = time.monotonic()
+            if rc != 0 or not st or not st.get("ok"):
+                self.record_failure(
+                    "cli_autostart_failed",
+                    "startup",
+                    f"cagents agent list failed to auto-start: rc={rc} err={err.strip()}",
+                    kill_index=kill_index,
+                )
+                new_pid = self.start_daemon()
+            else:
+                new_pid, check_fd = verify_owned_daemon(
+                    self.root, self.runtime_subdir, self.daemon_bin
+                )
+                os.close(check_fd)
+        else:
+            new_pid = self.start_daemon()
+            rc, st, _, err = self.cli("daemon", "status", check=False, timeout=30.0)
+            t_first = time.monotonic()
+            if rc != 0 or not st or not st.get("ok") or not st["data"].get("running"):
+                self.record_failure(
+                    "daemon_status_after_start",
+                    "startup",
+                    f"daemon status unhealthy after start: rc={rc} out={st} err={err.strip()}",
+                    kill_index=kill_index,
+                )
+        return t_kill, t_first, new_pid
+
+    def run_kills(self):
+        daemon_pid = self.start_daemon()
+        self.seed_workload()
+
+        for kill_index in range(1, self.options.kills + 1):
+            inflight = self.drive_steady_work(kill_index)
+
+            if inflight is not None:
+                # Hit mid-request window shortly after starting the concurrent CLI call.
+                delay = self.rng.uniform(0.02, 0.25)
+            else:
+                delay = self.rng.uniform(self.options.pace_min, self.options.pace_max)
+            time.sleep(delay)
+
+            try:
+                pinned_pid, pinned_fd = verify_owned_daemon(
+                    self.root, self.runtime_subdir, self.daemon_bin
+                )
+            except Exception as exc:
+                self.record_failure(
+                    "daemon_lost_before_kill", "startup", str(exc), kill_index=kill_index
+                )
+                # Never fall back to killing an unverified PID; recover cleanly and continue.
+                daemon_pid = self.start_daemon()
+                if inflight is not None:
+                    inflight[0].join(timeout=35.0)
+                continue
+
+            t_kill, t_first, new_pid = self.replace_service(kill_index, pinned_pid, pinned_fd)
+
+            first_ms = (t_first - t_kill) * 1000.0
+            self.first_answer_ms.append(first_ms)
+
+            # Verify every terminal and chat answers, measuring usable_ms.
+            self.verify_post_restart(kill_index, pinned_pid, new_pid)
+            t_usable = time.monotonic()
+            usable_ms = (t_usable - t_kill) * 1000.0
+            self.usable_ms.append(usable_ms)
+            daemon_pid = new_pid
+
+            # Periodically drain user inbox so long runs never hit MAX_PENDING = 64.
+            if kill_index % 10 == 0:
+                self.drain_user_inbox(kill_index=kill_index)
+
+            # Resolve any concurrent in-flight CLI request via idempotent retry!
+            if inflight is not None:
+                thread, box = inflight
+                thread.join(timeout=35.0)
+                tok = box["token"]
+                if thread.is_alive():
+                    self.record_failure(
+                        "inflight_thread_hung",
+                        "chats",
+                        f"concurrent agent send {box['idempotency_key']} still alive 35s after SIGKILL",
+                        kill_index=kill_index,
+                    )
+                elif box.get("rc") == 0 and box.get("out") and box["out"].get("ok"):
+                    self.accepted_prompts[tok] = {
+                        "agent": box["agent"],
+                        "run_id": box["out"]["data"]["run"]["id"],
+                        "idempotency_key": box["idempotency_key"],
+                        "prompt": box["prompt"],
+                    }
+                elif is_earlier_messages_error(box.get("out"), box.get("err", "")):
+                    pass
+                else:
+                    # CLI was interrupted by SIGKILL; retry with the EXACT SAME idempotency key.
+                    rc, retry_out, _, retry_err = self.cli(
+                        "agent",
+                        "send",
+                        box["agent"],
+                        "--idempotency-key",
+                        box["idempotency_key"],
+                        box["prompt"],
+                        check=False,
+                        timeout=30.0,
+                    )
+                    if rc == 0 and retry_out and retry_out.get("ok"):
+                        self.accepted_prompts[tok] = {
+                            "agent": box["agent"],
+                            "run_id": retry_out["data"]["run"]["id"],
+                            "idempotency_key": box["idempotency_key"],
+                            "prompt": box["prompt"],
+                            "retried_after_kill": True,
+                            "retry_created": retry_out["data"].get("created"),
+                        }
+                    elif not is_earlier_messages_error(retry_out, retry_err):
+                        self.record_failure(
+                            "idempotent_retry_failed",
+                            "chats",
+                            f"retry {box['idempotency_key']} failed after kill: rc={rc} err={retry_err.strip()}",
+                            kill_index=kill_index,
+                        )
+
+            self.kill_records.append({
+                "kill": kill_index,
+                "killed_pid": pinned_pid,
+                "new_pid": new_pid,
+                "first_answer_ms": round(first_ms, 1),
+                "usable_ms": round(usable_ms, 1),
+            })
+            print(
+                f"torture-restart: kill {kill_index}/{self.options.kills} "
+                f"first={first_ms:.0f}ms usable={usable_ms:.0f}ms failures={len(self.failures)}",
+                file=sys.stderr,
+                flush=True,
+            )
+
+    def _read_ledger(self):
+        ledger_path = self.root / "ledger.jsonl"
+        if not ledger_path.exists():
+            return []
+        return [
+            json.loads(line)
+            for line in ledger_path.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+
+    def run_now(self, run_id):
+        """What the service says of a run, for a failure to name."""
+        try:
+            _, out, _, err = self.cli("agent", "wait", run_id, "--timeout", "1", check=False, timeout=20.0)
+        except subprocess.TimeoutExpired:
+            return "no answer within 20 s"
+        return json.dumps(out)[:900] if out else err.strip()[-300:]
+
+    def settle_and_verify_end(self):
+        # 1. Stop terminal producers FIRST so chat settling never causes a viewport wrap gap.
+        (self.work_dir / "stop-terminals").touch()
+        time.sleep(1.5)
+        self.transcript_metrics = {}
+        for name, info in self.terminals.items():
+            self.verify_terminal_snapshot(name, kill_index=None)
+            expected_final = None
+            if info["count_file"].exists():
+                try:
+                    expected_final = int(info["count_file"].read_text(encoding="utf-8").strip())
+                except ValueError:
+                    expected_final = None
+            if expected_final is not None:
+                if info["range"] is None or info["range"][1] < expected_final:
+                    self.record_failure(
+                        "terminal_missing_tail",
+                        "terminals",
+                        f"{name} final snapshot range={info['range']} < producer count={expected_final}",
+                    )
+            if info["transcript_path"] is None:
+                continue
+            if not info["transcript_path"].exists():
+                self.record_failure(
+                    "terminal_transcript_missing",
+                    "terminals",
+                    f"{name} transcript missing at {info['transcript_path']}",
+                )
+            else:
+                metrics = check_transcript_repeats(
+                    info["transcript_path"].read_text(encoding="utf-8", errors="replace"), info["tag"]
+                )
+                metrics["printed"] = expected_final
+                self.transcript_metrics[name] = metrics
+                if metrics["repeats"]:
+                    self.record_failure(
+                        "terminal_transcript_repeat",
+                        "terminals",
+                        f"{name} transcript repeated lines: {metrics['repeats'][:10]}",
+                    )
+
+        # 2. Wait for all chats AND expected prompts/mails to settle in the ledger (avoid
+        # exiting early during the brief window between sender finish and courier mail delivery).
+        if self.pending_approvals:
+            self._answer_surviving_approvals(kill_index=None)
+        deadline = time.monotonic() + max(60.0, len(self.chats) * 5.0)
+        settled = False
+        quiet_polls = 0
+        while time.monotonic() < deadline:
+            self._sync_child_agents_from_ledger()
+            rc, alist, _, _ = self.cli("agent", "list", check=False)
+            agents_ok = False
+            if rc == 0 and alist and alist.get("ok"):
+                states = {row.get("name"): row.get("state") for row in alist["data"]["agents"]}
+                agents_ok = all(states.get(name) == "succeeded" for name in self.chats)
+            events = self._read_ledger()
+            done_prompts = {r.get("token") for r in events if r.get("event") == "prompt_done"}
+            done_mails = {r.get("token") for r in events if r.get("event") == "mail_done"}
+            sent_session_mails = {
+                r.get("token")
+                for r in events
+                if r.get("event") == "session_mail_sent" and r.get("returncode") == 0 and r.get("token")
+            }
+            all_expected_mails = set(self.accepted_chat_mails.keys()) | sent_session_mails
+            ledger_ok = (
+                set(self.accepted_prompts.keys()).issubset(done_prompts)
+                and all_expected_mails.issubset(done_mails)
+            )
+            if agents_ok and ledger_ok:
+                quiet_polls += 1
+                if quiet_polls >= 2:
+                    settled = True
+                    break
+            else:
+                quiet_polls = 0
+            time.sleep(0.5)
+
+        if self.options.wait_schedules and (self.automation or self.expected_chat_crons):
+            sched_deadline = time.monotonic() + 70.0
+            auto_sched_seen = not bool(self.automation)
+            while time.monotonic() < sched_deadline:
+                events = self._read_ledger()
+                chat_crons_done = {
+                    r.get("token") for r in events if r.get("event") == "chat_cron_done"
+                }
+                if self.automation:
+                    firings, _ = self._all_automation_firings(self.automation["id"])
+                    auto_sched_seen = any(
+                        isinstance(f.get("trigger"), dict) and "scheduled" in f["trigger"]
+                        and f.get("state") == "succeeded"
+                        for f in firings
+                    )
+                if self.expected_chat_crons.issubset(chat_crons_done) and auto_sched_seen:
+                    break
+                time.sleep(1.0)
+            if self.automation and not auto_sched_seen:
+                self.record_failure(
+                    "automation_scheduled_missed",
+                    "schedules",
+                    f"automation {self.automation['id']} did not record a succeeded scheduled firing within 70s",
+                )
+
+        # Quiesce the cron automation before snapshotting automation history and
+        # fixture-launches so a minute-boundary firing cannot race with launch counts.
+        if self.automation:
+            self._disable_automation()
+            quiesce_deadline = time.monotonic() + 30.0
+            terminal_states = {"succeeded", "failed", "interrupted", "skipped", "cancelled"}
+            while time.monotonic() < quiesce_deadline:
+                firings, ok_f = self._all_automation_firings(self.automation["id"])
+                if ok_f and all(f.get("state") in terminal_states for f in firings):
+                    break
+                time.sleep(0.5)
+
+        if not settled:
+            rc, alist, _, _ = self.cli("agent", "list", check=False)
+            states = {row.get("name"): row.get("state") for row in (alist or {}).get("data", {}).get("agents", [])}
+            self.record_failure(
+                "chats_stuck_at_end",
+                "chats",
+                f"chats or pending mail did not settle within timeout: {states}",
+            )
+
+        # 3. Verify independent provider ledger: every accepted prompt ran & completed EXACTLY ONCE.
+        events = self._read_ledger()
+        prompt_eval = evaluate_ledger_counts(self.accepted_prompts.keys(), events, "prompt_start")
+        for tok in prompt_eval["missing"]:
+            now = self.run_now(self.accepted_prompts[tok]["run_id"])
+            self.record_failure("prompt_lost", "chats", f"accepted prompt {tok} never ran in provider, its run is {now}")
+        for tok, count in prompt_eval["doubled"]:
+            self.record_failure("prompt_doubled", "chats", f"accepted prompt {tok} ran {count} times")
+        for tok in prompt_eval["unexpected"]:
+            self.record_failure("prompt_unexpected", "chats", f"unexpected prompt token {tok} ran in provider")
+
+        prompt_done_eval = evaluate_ledger_counts(self.accepted_prompts.keys(), events, "prompt_done")
+        for tok in prompt_done_eval["missing"]:
+            self.record_failure("prompt_unfinished", "chats", f"accepted prompt {tok} started but never completed")
+        for tok, count in prompt_done_eval["doubled"]:
+            self.record_failure("prompt_completed_twice", "chats", f"accepted prompt {tok} completed {count} times")
+        for tok in prompt_done_eval["unexpected"]:
+            self.record_failure("prompt_done_unexpected", "chats", f"unexpected prompt_done token {tok}")
+
+        # 4. Verify session-to-session mails: every prompt with expected_session_mail actually
+        # attempted send, every succeeded send + user mail was received & completed exact-once.
+        sent_by_token = {}
+        expected_chat_mails = set(self.accepted_chat_mails.keys())
+        for row in events:
+            if row.get("event") == "session_mail_sent" and row.get("token"):
+                sent_by_token[row["token"]] = row
+                if row.get("returncode") == 0:
+                    expected_chat_mails.add(row["token"])
+                else:
+                    self.record_failure(
+                        "session_mail_send_failed",
+                        "mailbox",
+                        f"session mail {row.get('token')} rc={row.get('returncode')} err={row.get('stderr')}",
+                    )
+        for ptok, meta in self.accepted_prompts.items():
+            exp_mail = meta.get("expected_session_mail")
+            if exp_mail and exp_mail["token"] not in sent_by_token:
+                self.record_failure(
+                    "session_mail_never_sent",
+                    "mailbox",
+                    f"prompt {ptok} never executed session mail {exp_mail['token']} to {exp_mail['target']}",
+                )
+
+        mail_eval = evaluate_ledger_counts(expected_chat_mails, events, "mail_received")
+        for tok in mail_eval["missing"]:
+            self.record_failure("chat_mail_lost", "mailbox", f"chat mail {tok} never delivered")
+        for tok, count in mail_eval["doubled"]:
+            self.record_failure("chat_mail_doubled", "mailbox", f"chat mail {tok} delivered {count} times")
+        for tok in mail_eval["unexpected"]:
+            self.record_failure("chat_mail_unexpected", "mailbox", f"unexpected chat mail {tok} received")
+
+        mail_done_eval = evaluate_ledger_counts(expected_chat_mails, events, "mail_done")
+        for tok in mail_done_eval["missing"]:
+            self.record_failure("chat_mail_unfinished", "mailbox", f"chat mail {tok} never completed")
+        for tok, count in mail_done_eval["doubled"]:
+            self.record_failure("chat_mail_completed_twice", "mailbox", f"chat mail {tok} completed {count} times")
+
+        # 5. Final drain of user inbox and verify every chat->user reply arrived exactly once.
+        self.drain_user_inbox(kill_index=None)
+        failed_reply_tokens = set()
+        for row in events:
+            if row.get("event") == "mail_reply_sent" and row.get("returncode") != 0:
+                if row.get("token"):
+                    failed_reply_tokens.add(row["token"])
+                self.record_failure(
+                    "mail_reply_cmd_failed",
+                    "mailbox",
+                    f"reply {row.get('token')} rc={row.get('returncode')} err={row.get('stderr')}",
+                )
+        for rtok in self.expected_user_replies:
+            if rtok in failed_reply_tokens:
+                continue
+            count = self.seen_user_replies.get(rtok, 0)
+            if count == 0:
+                self.record_failure("user_reply_lost", "mailbox", f"reply {rtok} missing from user inbox")
+            elif count > 1:
+                self.record_failure("user_reply_doubled", "mailbox", f"reply {rtok} arrived {count} times")
+
+        # 6. Verify Milestone 2 invariants (FIFO queues, exact-once approvals, children,
+        # automations/chat-cron schedules, workspace SQLite, and exact launch count).
+        if self.expected_fifo:
+            # Ledger records provider conversation UUIDs in `session`, while every prompt token is
+            # globally unique. Check both strict FIFO order in the ledger AND that all tokens in
+            # each FIFO batch executed inside the same provider session.
+            ordered_prompt_starts = [
+                (row.get("token"), row.get("session"))
+                for row in events
+                if row.get("event") == "prompt_start" and row.get("token")
+            ]
+            all_start_tokens = [tok for tok, _ in ordered_prompt_starts]
+            for entry in self.expected_fifo:
+                cname = entry["agent"]
+                for issue in check_fifo_sequence(all_start_tokens, entry["tokens"]):
+                    self.record_failure(
+                        "fifo_queue_invariant", "queues", f"{cname}: {issue}"
+                    )
+                batch_sessions = {
+                    sess for tok, sess in ordered_prompt_starts if tok in entry["tokens"] and sess
+                }
+                if len(batch_sessions) > 1:
+                    self.record_failure(
+                        "fifo_queue_split_sessions",
+                        "queues",
+                        f"{cname}: fifo batch {entry['tokens']} ran across multiple sessions {sorted(batch_sessions)}",
+                    )
+
+        if self.answered_approvals or any(r.get("event") == "approval_answered" for r in events):
+            appr_eval = evaluate_ledger_counts(
+                [a["token"] for a in self.answered_approvals], events, "approval_answered"
+            )
+            for tok in appr_eval["missing"]:
+                self.record_failure(
+                    "approval_answer_never_reached_provider",
+                    "approvals",
+                    f"answered approval {tok} never delivered to provider",
+                )
+            for tok, count in appr_eval["doubled"]:
+                self.record_failure(
+                    "approval_answered_twice_in_provider",
+                    "approvals",
+                    f"approval {tok} delivered {count} times to provider",
+                )
+            for tok in appr_eval["unexpected"]:
+                self.record_failure(
+                    "approval_unexpected_in_provider",
+                    "approvals",
+                    f"unexpected approval_answered token {tok} in provider ledger",
+                )
+            for row in events:
+                if row.get("event") == "approval_answered" and row.get("behavior") != "allow":
+                    self.record_failure(
+                        "approval_wrong_behavior",
+                        "approvals",
+                        f"approval {row.get('token')} delivered behavior={row.get('behavior')!r}, expected 'allow'",
+                    )
+
+        for ptok, meta in self.accepted_prompts.items():
+            exp_child = meta.get("expected_child")
+            if exp_child:
+                spawned = [
+                    r for r in events
+                    if r.get("event") == "child_spawned" and r.get("token") == exp_child["token"]
+                ]
+                if not spawned:
+                    self.record_failure(
+                        "child_agent_never_spawned",
+                        "agents",
+                        f"prompt {ptok} never spawned child {exp_child['name']}",
+                    )
+                elif any(r.get("returncode") != 0 for r in spawned):
+                    self.record_failure(
+                        "child_agent_spawn_failed",
+                        "agents",
+                        f"child {exp_child['name']} spawn failed: {spawned[0].get('stderr')}",
+                    )
+
+        automation_launches = 0
+        if self.automation:
+            firings, ok_h = self._all_automation_firings(self.automation["id"])
+            if not ok_h:
+                self.record_failure(
+                    "automation_history_failed",
+                    "schedules",
+                    f"could not paginate history for automation {self.automation['id']}",
+                )
+            else:
+                automation_launches = sum(1 for f in firings if f.get("agent"))
+                if self.automation.get("manual_firing_id"):
+                    manual = [f for f in firings if f.get("id") == self.automation["manual_firing_id"]]
+                    if not manual:
+                        self.record_failure(
+                            "automation_manual_firing_lost",
+                            "schedules",
+                            f"manual firing {self.automation['manual_firing_id']} missing from history",
+                        )
+                    elif manual[0].get("state") != "succeeded":
+                        self.record_failure(
+                            "automation_manual_firing_failed",
+                            "schedules",
+                            f"manual firing state={manual[0].get('state')!r}, expected 'succeeded'",
+                        )
+                seen_occ = set()
+                for f in firings:
+                    trig = f.get("trigger")
+                    if isinstance(trig, dict) and "scheduled" in trig:
+                        occ = (trig["scheduled"].get("occurrence") or {}).get("due_ms")
+                        if occ in seen_occ:
+                            self.record_failure(
+                                "automation_scheduled_doubled",
+                                "schedules",
+                                f"automation {self.automation['id']} fired twice for occurrence {occ}",
+                            )
+                        seen_occ.add(occ)
+                sched_starts = sum(
+                    1 for r in events
+                    if r.get("event") == "sched_start" and r.get("token") == self.automation["tag"]
+                )
+                sched_dones = sum(
+                    1 for r in events
+                    if r.get("event") == "sched_done" and r.get("token") == self.automation["tag"]
+                )
+                if sched_starts != sched_dones:
+                    self.record_failure(
+                        "automation_ledger_unfinished",
+                        "schedules",
+                        f"sched_start={sched_starts} != sched_done={sched_dones} for tag {self.automation['tag']}",
+                    )
+                if automation_launches != sched_dones:
+                    self.record_failure(
+                        "automation_launch_ledger_mismatch",
+                        "schedules",
+                        f"history agent firings={automation_launches} != sched_done={sched_dones}",
+                    )
+
+        if self.expected_chat_crons or any(
+            r.get("event") in ("chat_cron_start", "chat_cron_done") for r in events
+        ):
+            cron_starts = evaluate_ledger_counts(self.expected_chat_crons, events, "chat_cron_start")
+            cron_dones = evaluate_ledger_counts(self.expected_chat_crons, events, "chat_cron_done")
+            for tok, count in cron_starts["doubled"]:
+                self.record_failure(
+                    "chat_cron_doubled", "schedules", f"chat cron {tok} fired {count} times"
+                )
+            for tok in cron_starts["unexpected"]:
+                self.record_failure(
+                    "chat_cron_unexpected", "schedules", f"unexpected chat cron {tok} started"
+                )
+            for tok, count in cron_dones["doubled"]:
+                self.record_failure(
+                    "chat_cron_completed_twice", "schedules", f"chat cron {tok} completed {count} times"
+                )
+            for tok in cron_dones["unexpected"]:
+                self.record_failure(
+                    "chat_cron_done_unexpected", "schedules", f"unexpected chat cron {tok} completed"
+                )
+            started_set = {r.get("token") for r in events if r.get("event") == "chat_cron_start" and r.get("token")}
+            done_set = {r.get("token") for r in events if r.get("event") == "chat_cron_done" and r.get("token")}
+            for tok in sorted(started_set - done_set):
+                self.record_failure(
+                    "chat_cron_unfinished", "schedules", f"chat cron {tok} started but never completed"
+                )
+            if self.options.wait_schedules:
+                for tok in cron_starts["missing"]:
+                    self.record_failure(
+                        "chat_cron_missed", "schedules", f"chat cron {tok} never fired within wait window"
+                    )
+
+        # 7. Verify fixture-launches count matches expected sessions (no spurious relaunches).
+        launches_path = self.home / ".claude/fixture-launches"
+        launches = [line.strip() for line in launches_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+        expected_launches = len(self.chats) + len(self.child_agents) + automation_launches
+        if len(launches) != expected_launches:
+            self.record_failure(
+                "unexpected_provider_launches",
+                "chats",
+                f"expected {expected_launches} provider launches "
+                f"(chats={len(self.chats)}, children={len(self.child_agents)}, auto={automation_launches}), "
+                f"saw {len(launches)}: {launches[:10]}",
+            )
+
+    def _disable_automation(self):
+        if not self.automation or self.automation.get("disabled"):
+            return
+        rc_s, show_out, _, _ = self.cli(
+            "--no-start", "automation", "show", self.automation["id"], check=False, timeout=15.0
+        )
+        cur_rev = (
+            ((show_out or {}).get("data") or {}).get("automation", {}).get("revision")
+            or self.automation["revision"]
+        )
+        rc_d, _, _, _ = self.cli(
+            "--no-start", "automation", "disable", self.automation["id"],
+            "--revision", str(cur_rev), check=False, timeout=15.0,
+        )
+        if rc_d == 0:
+            self.automation["disabled"] = True
+
+    def _all_automation_firings(self, aid):
+        firings = []
+        seen_ids = set()
+        before_ms = None
+        before_id = None
+        for _ in range(50):
+            args = ["automation", "history", aid, "--limit", "100"]
+            if before_ms is not None and before_id is not None:
+                args.extend(["--before-ms", str(before_ms), "--before-id", str(before_id)])
+            rc_h, hout, _, _ = self.cli(*args, check=False, timeout=20.0)
+            if rc_h != 0 or not hout or not hout.get("ok"):
+                return firings, False
+            page = ((hout.get("data") or {}).get("history") or {}).get("firings") or []
+            added = 0
+            for row in page:
+                fid = row.get("id")
+                if fid and fid in seen_ids:
+                    continue
+                if fid:
+                    seen_ids.add(fid)
+                firings.append(row)
+                added += 1
+            if len(page) < 100 or added == 0:
+                return firings, True
+            last = page[-1]
+            before_ms = last.get("created_at_ms") or last.get("created_ms")
+            before_id = last.get("id")
+            if before_ms is None or before_id is None:
+                return firings, True
+        return firings, True
+
+    def teardown(self):
+        # Close all terminals, child agents, automations, and agents cleanly through CLI
+        # (--no-start so SIGINT while daemon is dead never starts a fresh daemon), then stop daemon.
+        try:
+            if self.runtime_subdir is not None and (self.runtime_subdir / "cagentsd.sock").exists():
+                self._disable_automation()
+                for info in self.terminals.values():
+                    self.cli("--no-start", "terminal", "close", info["id"], check=False, timeout=20.0)
+                for cid in self.child_agents:
+                    self.cli("--no-start", "agent", "close", cid, check=False, timeout=20.0)
+                for cname in self.chats:
+                    self.cli("--no-start", "agent", "close", cname, check=False, timeout=20.0)
+                for _ in range(3):
+                    rc, pre, _, _ = self.cli("--no-start", "daemon", "preflight", check=False, timeout=20.0)
+                    if rc != 0 or not pre or not pre.get("ok"):
+                        break
+                    cap = json.dumps(pre["data"]["capability"])
+                    rc_st, st_out, _, err_st = self.cli(
+                        "--no-start", "daemon", "stop", "--confirm", cap, check=False, timeout=30.0
+                    )
+                    if rc_st == 0 and st_out and st_out.get("ok"):
+                        break
+                    code = (((st_out or {}).get("error") or {}).get("details") or {}).get("code") or ""
+                    if "inventory" not in str(code).lower() and "inventory" not in err_st.lower():
+                        break
+                    time.sleep(0.25)
+        except Exception as exc:
+            self.record_failure("teardown_error", "processes", repr(exc))
+
+        deadline = time.monotonic() + 15.0
+        while time.monotonic() < deadline:
+            left = discover_root_processes(self.root)
+            if not left:
+                break
+            time.sleep(0.25)
+
+        left = discover_root_processes(self.root)
+        if left:
+            self.record_failure(
+                "orphan_processes_after_teardown",
+                "processes",
+                f"leftover processes after clean close+stop: {[(p['pid'], p['state'], p['argv'][:3]) for p in left]}",
+            )
+            end_root_processes(self.root)
+
+        # Check systemd transient scopes recorded during this run are no longer populated.
+        populated_scopes = []
+        for scope in sorted(self.recorded_scopes):
+            events_file = Path("/sys/fs/cgroup") / scope.lstrip("/") / "cgroup.events"
+            try:
+                if "populated 1" in events_file.read_text(encoding="utf-8"):
+                    populated_scopes.append(scope)
+            except OSError:
+                pass
+        if populated_scopes:
+            self.record_failure(
+                "populated_scopes_after_teardown",
+                "processes",
+                f"scopes still populated after teardown: {populated_scopes}",
+            )
+
+        if not self.options.keep and self._created_root:
+            shutil.rmtree(self.root, ignore_errors=True)
+
+    def report(self):
+        return {
+            "seed": self.seed,
+            "profile": self.options.profile,
+            "instance": self.instance,
+            "binaries": str(self.binaries),
+            "root": str(self.root),
+            "kills_requested": 1 if self.options.kill_at else self.options.kills,
+            "kills_completed": len(self.kill_records),
+            "restart_via": self.options.restart_via,
+            "terminals": len(self.terminals),
+            "chats": len(self.chats),
+            "child_agents": len(self.child_agents),
+            "answered_approvals": len(self.answered_approvals),
+            "renamed_approvals": len(self.renamed_approvals),
+            "fifo_sequences": len(self.expected_fifo),
+            "automation_id": self.automation["id"] if self.automation else None,
+            "drafts_scope": "ui_window_store_only",
+            "kill_at": self.options.kill_at,
+            "kill_at_receipt": self.kill_at_receipt,
+            "accepted_prompts": len(self.accepted_prompts),
+            "accepted_chat_mails": len(self.accepted_chat_mails),
+            "expected_user_replies": len(self.expected_user_replies),
+            "slow_starts": self.slow_starts,
+            "first_answer": summarize_timings(self.first_answer_ms),
+            "usable": summarize_timings(self.usable_ms),
+            "transcript_metrics": getattr(self, "transcript_metrics", {}),
+            "failure_count": len(self.failures),
+            "failures": self.failures,
+            "kills": self.kill_records,
+        }
+
+
+def build_parser():
+    parser = argparse.ArgumentParser(
+        prog="torture-restart",
+        description=__doc__,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    sub = parser.add_subparsers(dest="command")
+    run_p = sub.add_parser("run", help="Run the seeded SIGKILL restart torture loop")
+    run_p.add_argument("--binaries", help="Directory holding matched `cagents` and `cagentsd` executables")
+    run_p.add_argument("--root", help="Private fixture root under /var/tmp, /tmp or /dev/shm")
+    run_p.add_argument("--instance", default="torture", help="Isolated development instance name (default: torture)")
+    run_p.add_argument("--profile", choices=sorted(PROFILES), default="smoke", help="Workload profile (default: smoke)")
+    run_p.add_argument("--terminals", type=int, help="Override number of terminals")
+    run_p.add_argument("--chats", type=int, help="Override number of Claude chats")
+    run_p.add_argument("--term-interval", type=float, help="Seconds between terminal lines (profile default: 0.6s, scale: 1.5s)")
+    run_p.add_argument("--kills", type=int, default=20, help="Number of SIGKILL restarts (default: 20)")
+    run_p.add_argument("--seed", type=int, help="Random seed for repeatable runs")
+    run_p.add_argument("--pace-min", type=float, default=1.0, help="Minimum seconds between kills (default: 1.0)")
+    run_p.add_argument("--pace-max", type=float, default=2.5, help="Maximum seconds between kills (default: 2.5)")
+    run_p.add_argument(
+        "--kill-at",
+        help="Run a single deterministic crash at a named debug fault instant instead of random kills",
+    )
+    run_p.add_argument(
+        "--wait-schedules",
+        action="store_true",
+        help="Wait up to 70s at the end of --profile full for cron/chat schedules to cross a minute boundary",
+    )
+    run_p.add_argument(
+        "--restart-via",
+        choices=("daemon-start", "cli"),
+        default="daemon-start",
+        help="Restart daemon via `cagents daemon start` or ordinary CLI auto-start",
+    )
+    run_p.add_argument("--keep", action="store_true", help="Keep private fixture root after run")
+    run_p.add_argument("--json", action="store_true", help="Print full JSON report to stdout")
+    run_p.add_argument("--report", help="Write full JSON report to PATH")
+    return parser
+
+
+def main(argv=None):
+    args_list = sys.argv[1:] if argv is None else list(argv)
+    if args_list[:1] == ["_work"]:
+        if len(args_list) < 4:
+            print("torture-restart: _work requires HISTORY TURN STEP", file=sys.stderr)
+            return 2
+        return run_provider_work(args_list[1], args_list[2], args_list[3])
+
+    parser = build_parser()
+    options = parser.parse_args(args_list)
+    if options.command is None:
+        parser.print_help()
+        return 0
+
+    check_caller_authority()
+    if options.kills < 0:
+        parser.error("--kills must be non-negative")
+    if options.terminals is not None and options.terminals < 0:
+        parser.error("--terminals must be non-negative")
+    if options.chats is not None and options.chats < 0:
+        parser.error("--chats must be non-negative")
+    if options.term_interval is not None and (
+        not math.isfinite(options.term_interval) or options.term_interval <= 0
+    ):
+        parser.error("--term-interval must be finite and > 0")
+    if (
+        not math.isfinite(options.pace_min)
+        or not math.isfinite(options.pace_max)
+        or options.pace_min < 0
+        or options.pace_max < options.pace_min
+    ):
+        parser.error("--pace-min and --pace-max must be finite with --pace-max >= --pace-min >= 0")
+
+    for sig in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, lambda num, _: sys.exit(128 + num))
+
+    runner = None
+    try:
+        runner = TortureRun(options)
+        print(
+            f"torture-restart: seed={runner.seed} profile={options.profile} "
+            f"instance={runner.instance} kills={options.kills} kill_at={options.kill_at} "
+            f"root={runner.root} binaries={runner.binaries}",
+            file=sys.stderr,
+            flush=True,
+        )
+        runner.setup()
+        if options.kill_at:
+            runner.run_named_instant()
+        else:
+            runner.run_kills()
+        runner.settle_and_verify_end()
+    except Exception as exc:
+        if runner is not None:
+            runner.record_failure("harness_exception", "harness", repr(exc))
+        else:
+            print(f"torture-restart: {exc}", file=sys.stderr)
+            return 2
+    finally:
+        for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+            signal.signal(sig, signal.SIG_IGN)
+        if runner is not None:
+            runner.teardown()
+
+    report = runner.report()
+    if options.report:
+        Path(options.report).write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    if options.json:
+        print(json.dumps(report, indent=2))
+    else:
+        fa = report["first_answer"]
+        us = report["usable"]
+        print(
+            f"seed={report['seed']} kills={report['kills_completed']}/{report['kills_requested']} "
+            f"failures={report['failure_count']} "
+            f"first_answer(med/p95/max)={fa['median_ms']}/{fa['p95_ms']}/{fa['worst_ms']}ms "
+            f"usable(med/p95/max)={us['median_ms']}/{us['p95_ms']}/{us['worst_ms']}ms"
+            + slow_starts(report)
+        )
+    return 0 if report["failure_count"] == 0 else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

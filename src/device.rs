@@ -2,6 +2,7 @@
 //! SSH trust configuration.
 use crate::descriptor::OutputHangup;
 use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
 use std::{
     collections::BTreeMap,
     fs, io,
@@ -27,9 +28,15 @@ pub mod loopback;
 #[doc(hidden)]
 pub use identity::load_or_create as load_or_create_id;
 pub(crate) use identity::local_handshake;
+#[cfg(feature = "ui")]
+pub(crate) use identity::read_saved as read_saved_id;
 pub use identity::{DeviceId, IdentityError, offer_local_identity, resolve_local_device_id};
 pub use key::{DeviceKey, DeviceUnavailable};
 mod multiplex;
+mod network;
+pub use network::serve_network;
+#[cfg(feature = "host")]
+pub use network::{Call, Ended, Heard};
 #[cfg(test)]
 mod no_start_tests;
 pub mod placement;
@@ -78,7 +85,7 @@ const DEVICE_BINDINGS_FILE_NAME: &str = "device-bindings.json";
 #[derive(Debug, Default)]
 struct Devices {
     devices: Vec<SavedDevice>,
-    extra: BTreeMap<String, Box<serde_json::value::RawValue>>,
+    extra: BTreeMap<String, Box<RawValue>>,
 }
 
 #[derive(Debug)]
@@ -86,9 +93,21 @@ struct SavedDevice {
     device: Device,
     /// How to reach the device, kept as written so that saving another
     /// profile loses nothing a newer version added. SSH when absent.
-    carrier: Option<Box<serde_json::value::RawValue>>,
+    carrier: Option<Box<RawValue>>,
+    /// The ID to expect of the device, from either file: `devices.json`'s
+    /// where the other disagrees.
     device_id: Option<DeviceId>,
-    extra: BTreeMap<String, Box<serde_json::value::RawValue>>,
+    /// What to tell a person about a device that nothing may connect to or
+    /// bind until its entries are corrected by hand. Which of two IDs is
+    /// right, or what an unusable value was meant to be, can't be told from
+    /// here, so both files keep what they say about it.
+    problem: Option<String>,
+    /// The entry exactly as typed, where this version can't use it. `device`
+    /// then holds what could be read of it. For SSH that leaves out a host or
+    /// program that can't be used, so nothing that only lists the device can
+    /// run one; what another carrier's entry says there isn't checked.
+    as_typed: Option<Box<RawValue>>,
+    extra: BTreeMap<String, Box<RawValue>>,
 }
 
 impl SavedDevice {
@@ -113,11 +132,25 @@ impl SavedDevice {
         self.device == *device && self.other_carrier().is_none()
     }
 
+    /// Whether this is the entry to ask about `device`: the profile itself, or
+    /// one under its name that can't be read well enough to tell.
+    fn answers_for(&self, device: &Device) -> bool {
+        self.connects_with(device) || self.as_typed.is_some() && self.device.name == device.name
+    }
+
+    /// Fails for a device whose entries have to be corrected first.
+    fn refuse_problem(&self) -> io::Result<()> {
+        self.problem.as_ref().map_or(Ok(()), |problem| {
+            Err(io::Error::new(io::ErrorKind::InvalidData, problem.clone()))
+        })
+    }
+
     /// The profile to connect with. A profile for a carrier this version
     /// doesn't know is refused, never dialled at its `host`: a newer version
     /// can leave one there for older readers, and SSH may find another
-    /// computer at it.
+    /// computer at it. So is one with a `problem`.
     fn into_connectable(self) -> io::Result<Device> {
+        self.refuse_problem()?;
         match self.other_carrier() {
             None => Ok(self.device),
             Some(kind) => Err(io::Error::new(
@@ -130,20 +163,132 @@ impl SavedDevice {
         }
     }
 
-    fn validate(&self) -> io::Result<()> {
-        // Another carrier's profile is only listed and kept, so its name is
-        // all that has to make sense here.
-        match self.other_carrier() {
-            None => validate(&self.device),
-            Some(_) => validate_name(&self.device.name),
+    /// Reads the `position`th entry of `configuration`. It fails only for one
+    /// without a name to list it and refuse it by. Any other fault is that
+    /// device's `problem`, and costs no other device.
+    fn from_entry(typed: &RawValue, position: usize, configuration: &Path) -> io::Result<Self> {
+        let nameless = |fault: &str| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "Entry {position} of the devices in {} {fault}. Correct or remove it: until then, none of your saved devices can be used.",
+                    configuration.display()
+                ),
+            )
+        };
+        let entry: TypedEntry =
+            serde_json::from_str(typed.get()).map_err(|_| nameless("isn't a device"))?;
+        if entry.repeated.contains(&"name") {
+            return Err(nameless("has more than one `name`"));
         }
+        let name = entry.name.ok_or_else(|| nameless("has no `name`"))?;
+        let name: String = serde_json::from_str(name.get())
+            .map_err(|_| nameless("has a `name` that isn't text"))?;
+        validate_name(&name)
+            .map_err(|error| nameless(&format!("has a `name` that can't be used ({error})")))?;
+
+        let mut faults: Vec<String> = entry
+            .repeated
+            .iter()
+            .map(|field| format!("it has more than one `{field}`"))
+            .collect();
+        if entry.overlong {
+            faults.push("its list has more values than a device has".into());
+        }
+        // Which of several was meant can't be told, so none of them is.
+        let once = |field: &str| !entry.repeated.contains(&field);
+        let mut text = |field: &str, value: Option<&RawValue>| {
+            let value = serde_json::from_str::<String>(value.filter(|_| once(field))?.get());
+            value
+                .map_err(|_| faults.push(format!("its `{field}` isn't text")))
+                .ok()
+        };
+        let host = text("host", entry.host);
+        let executable = text("executable", entry.executable);
+        let device_id = entry.device_id.filter(|_| once("device_id"));
+        let device_id = device_id.and_then(|id| {
+            serde_json::from_str::<Option<DeviceId>>(id.get()).unwrap_or_else(|_| {
+                faults.push("its `device_id` isn't a device ID".into());
+                None
+            })
+        });
+
+        let host_was_read = host.is_some();
+        let mut saved = Self {
+            device: Device {
+                name,
+                host: host.unwrap_or_default(),
+                executable: executable.unwrap_or_else(default_executable),
+            },
+            carrier: entry
+                .carrier
+                .filter(|carrier| carrier.get() != "null")
+                .map(ToOwned::to_owned),
+            device_id,
+            problem: None,
+            as_typed: None,
+            extra: entry.extra,
+        };
+        // Another carrier's profile is only listed and kept, so it can leave
+        // out the host, and what it says there doesn't have to suit SSH.
+        if saved.other_carrier().is_none() {
+            if entry.host.is_none() {
+                faults.push("it has no `host`".into());
+            } else if host_was_read && !valid_host(&saved.device.host) {
+                faults.push(
+                    "its `host` is empty, starts with a hyphen or has a space or control character in it"
+                        .into(),
+                );
+                saved.device.host.clear();
+            }
+            if !valid_executable(&saved.device.executable) {
+                faults.push("its `executable` is empty or has a control character in it".into());
+                saved.device.executable = default_executable();
+            }
+        }
+        if !faults.is_empty() {
+            let name = &saved.device.name;
+            saved.problem = Some(format!(
+                "The entry for {name} in {} can't be used: {}. Correct it there, then connect again.",
+                configuration.display(),
+                faults.join(", and ")
+            ));
+            saved.as_typed = Some(typed.to_owned());
+        }
+        Ok(saved)
     }
+}
+
+/// `devices.json` as typed: its entries are read one by one afterwards, so
+/// that a fault in one is not a fault of the file.
+struct TypedDevices<'a> {
+    devices: Vec<&'a RawValue>,
+    extra: BTreeMap<String, Box<RawValue>>,
+}
+
+/// One entry as typed: its fields are read one by one afterwards, so that a
+/// value that can't be used still leaves the device's name.
+#[derive(Default)]
+struct TypedEntry<'a> {
+    name: Option<&'a RawValue>,
+    host: Option<&'a RawValue>,
+    executable: Option<&'a RawValue>,
+    carrier: Option<&'a RawValue>,
+    device_id: Option<&'a RawValue>,
+    /// The fields above that an object gives more than once.
+    repeated: Vec<&'static str>,
+    /// Whether a positional array goes on after the fields above.
+    overlong: bool,
+    extra: BTreeMap<String, Box<RawValue>>,
 }
 
 #[derive(Debug, Default)]
 struct DeviceBindings {
     bindings: BTreeMap<String, DeviceId>,
-    extra: BTreeMap<String, Box<serde_json::value::RawValue>>,
+    /// What stands where a device's one ID should, for devices refused over
+    /// it: something that isn't an ID, or several values.
+    unusable: BTreeMap<String, Vec<Box<RawValue>>>,
+    extra: BTreeMap<String, Box<RawValue>>,
 }
 
 impl Serialize for Devices {
@@ -158,47 +303,12 @@ impl Serialize for Devices {
     }
 }
 
-impl<'de> Deserialize<'de> for Devices {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct DevicesVisitor;
-
-        impl<'de> serde::de::Visitor<'de> for DevicesVisitor {
-            type Value = Devices;
-
-            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                formatter.write_str("a device registry object")
-            }
-
-            fn visit_map<A: serde::de::MapAccess<'de>>(
-                self,
-                mut map: A,
-            ) -> Result<Self::Value, A::Error> {
-                let mut devices = None;
-                let mut extra = BTreeMap::new();
-                while let Some(key) = map.next_key::<String>()? {
-                    if key == "devices" {
-                        if devices.is_some() {
-                            return Err(serde::de::Error::duplicate_field("devices"));
-                        }
-                        devices = Some(map.next_value()?);
-                    } else {
-                        extra.insert(key, map.next_value()?);
-                    }
-                }
-                Ok(Devices {
-                    devices: devices.unwrap_or_default(),
-                    extra,
-                })
-            }
-        }
-
-        deserializer.deserialize_map(DevicesVisitor)
-    }
-}
-
 impl Serialize for SavedDevice {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeMap;
+        if let Some(typed) = &self.as_typed {
+            return typed.serialize(serializer);
+        }
         // Only a carrier other than SSH may leave its profile without a host.
         let host = (!self.device.host.is_empty()).then_some(&self.device.host);
         let len = 2
@@ -225,14 +335,52 @@ impl Serialize for SavedDevice {
     }
 }
 
+impl<'de> Deserialize<'de> for TypedDevices<'de> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct DevicesVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for DevicesVisitor {
+            type Value = TypedDevices<'de>;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a device registry object")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut devices = None;
+                let mut extra = BTreeMap::new();
+                while let Some(key) = map.next_key::<String>()? {
+                    if key == "devices" {
+                        if devices.is_some() {
+                            return Err(serde::de::Error::duplicate_field("devices"));
+                        }
+                        devices = Some(map.next_value()?);
+                    } else {
+                        extra.insert(key, map.next_value()?);
+                    }
+                }
+                Ok(TypedDevices {
+                    devices: devices.unwrap_or_default(),
+                    extra,
+                })
+            }
+        }
+
+        deserializer.deserialize_map(DevicesVisitor)
+    }
+}
+
 // Accept the same field order for legacy positional entries as well as
 // preserving extra keys in object entries.
-impl<'de> Deserialize<'de> for SavedDevice {
+impl<'de> Deserialize<'de> for TypedEntry<'de> {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct SavedDeviceVisitor;
+        struct EntryVisitor;
 
-        impl<'de> serde::de::Visitor<'de> for SavedDeviceVisitor {
-            type Value = SavedDevice;
+        impl<'de> serde::de::Visitor<'de> for EntryVisitor {
+            type Value = TypedEntry<'de>;
 
             fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
                 formatter.write_str("a saved device object or legacy positional array")
@@ -242,105 +390,81 @@ impl<'de> Deserialize<'de> for SavedDevice {
                 self,
                 mut seq: A,
             ) -> Result<Self::Value, A::Error> {
-                let name = seq
-                    .next_element()?
-                    .ok_or_else(|| serde::de::Error::invalid_length(0, &self))?;
-                let host = seq
-                    .next_element()?
-                    .ok_or_else(|| serde::de::Error::invalid_length(1, &self))?;
-                let executable = seq.next_element()?.unwrap_or_else(default_executable);
-                let carrier = seq
-                    .next_element::<Option<Box<serde_json::value::RawValue>>>()?
-                    .flatten();
-                let device_id = seq.next_element::<Option<DeviceId>>()?.flatten();
-                Ok(SavedDevice {
-                    device: Device {
-                        name,
-                        host,
-                        executable,
-                    },
-                    carrier,
-                    device_id,
-                    extra: BTreeMap::new(),
-                })
+                let mut entry = TypedEntry {
+                    name: seq.next_element()?,
+                    host: seq.next_element()?,
+                    executable: seq.next_element()?,
+                    carrier: seq.next_element()?,
+                    device_id: seq.next_element()?,
+                    ..TypedEntry::default()
+                };
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {
+                    entry.overlong = true;
+                }
+                Ok(entry)
             }
 
             fn visit_map<A: serde::de::MapAccess<'de>>(
                 self,
                 mut map: A,
             ) -> Result<Self::Value, A::Error> {
-                let mut name = None;
-                let mut host = None;
-                let mut executable = None;
-                let mut carrier = None;
-                let mut device_id = None;
-                let mut extra = BTreeMap::new();
+                let mut entry = TypedEntry::default();
                 while let Some(key) = map.next_key::<String>()? {
-                    match key.as_str() {
-                        "name" => {
-                            if name.is_some() {
-                                return Err(serde::de::Error::duplicate_field("name"));
-                            }
-                            name = Some(map.next_value()?);
-                        }
-                        "host" => {
-                            if host.is_some() {
-                                return Err(serde::de::Error::duplicate_field("host"));
-                            }
-                            host = Some(map.next_value()?);
-                        }
-                        "executable" => {
-                            if executable.is_some() {
-                                return Err(serde::de::Error::duplicate_field("executable"));
-                            }
-                            executable = Some(map.next_value()?);
-                        }
-                        "carrier" => {
-                            if carrier.is_some() {
-                                return Err(serde::de::Error::duplicate_field("carrier"));
-                            }
-                            carrier = Some(map.next_value()?);
-                        }
-                        "device_id" => {
-                            if device_id.is_some() {
-                                return Err(serde::de::Error::duplicate_field("device_id"));
-                            }
-                            device_id = Some(map.next_value()?);
-                        }
+                    let (field, value) = match key.as_str() {
+                        "name" => ("name", &mut entry.name),
+                        "host" => ("host", &mut entry.host),
+                        "executable" => ("executable", &mut entry.executable),
+                        "carrier" => ("carrier", &mut entry.carrier),
+                        "device_id" => ("device_id", &mut entry.device_id),
                         _ => {
-                            extra.insert(key, map.next_value()?);
+                            entry.extra.insert(key, map.next_value()?);
+                            continue;
                         }
+                    };
+                    if value.replace(map.next_value()?).is_some()
+                        && !entry.repeated.contains(&field)
+                    {
+                        entry.repeated.push(field);
                     }
                 }
-                let name = name.ok_or_else(|| serde::de::Error::missing_field("name"))?;
-                let executable = executable.unwrap_or_else(default_executable);
-                let missing_host = host.is_none();
-                let saved = SavedDevice {
-                    device: Device {
-                        name,
-                        host: host.unwrap_or_default(),
-                        executable,
-                    },
-                    carrier: carrier.flatten(),
-                    device_id: device_id.flatten(),
-                    extra,
-                };
-                if missing_host && saved.other_carrier().is_none() {
-                    return Err(serde::de::Error::missing_field("host"));
-                }
-                Ok(saved)
+                Ok(entry)
             }
         }
 
-        deserializer.deserialize_any(SavedDeviceVisitor)
+        deserializer.deserialize_any(EntryVisitor)
     }
 }
 
 impl Serialize for DeviceBindings {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeMap;
+        #[derive(Serialize)]
+        #[serde(untagged)]
+        enum Bound<'a> {
+            Id(&'a DeviceId),
+            Unusable(&'a RawValue),
+        }
+        /// Every value under its name, so one typed twice is written twice.
+        struct Bindings<'a>(Vec<(&'a String, Bound<'a>)>);
+        impl Serialize for Bindings<'_> {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                let mut map = serializer.serialize_map(Some(self.0.len()))?;
+                for (name, bound) in &self.0 {
+                    map.serialize_entry(name, bound)?;
+                }
+                map.end()
+            }
+        }
+        let ids = self.bindings.iter().map(|(name, id)| (name, Bound::Id(id)));
+        let unusable = self.unusable.iter().flat_map(|(name, typed)| {
+            typed
+                .iter()
+                .map(move |typed| (name, Bound::Unusable(typed.as_ref())))
+        });
+        let mut bindings: Vec<_> = ids.chain(unusable).collect();
+        bindings.sort_by_key(|(name, _)| *name);
         let mut map = serializer.serialize_map(Some(1 + self.extra.len()))?;
-        map.serialize_entry("bindings", &self.bindings)?;
+        map.serialize_entry("bindings", &Bindings(bindings))?;
         for (key, value) in &self.extra {
             map.serialize_entry(key, value)?;
         }
@@ -350,7 +474,11 @@ impl Serialize for DeviceBindings {
 
 impl<'de> Deserialize<'de> for DeviceBindings {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct UniqueBindings(BTreeMap<String, DeviceId>);
+        #[derive(Default)]
+        struct UniqueBindings {
+            ids: BTreeMap<String, DeviceId>,
+            unusable: BTreeMap<String, Vec<Box<RawValue>>>,
+        }
 
         impl<'de> Deserialize<'de> for UniqueBindings {
             fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
@@ -370,15 +498,23 @@ impl<'de> Deserialize<'de> for DeviceBindings {
                         self,
                         mut map: A,
                     ) -> Result<Self::Value, A::Error> {
-                        let mut bindings = BTreeMap::new();
-                        while let Some((name, id)) = map.next_entry::<String, DeviceId>()? {
-                            if bindings.insert(name.clone(), id).is_some() {
-                                return Err(serde::de::Error::custom(format!(
-                                    "duplicate device binding {name:?}"
-                                )));
+                        let mut typed = BTreeMap::<String, Vec<Box<RawValue>>>::new();
+                        while let Some((name, value)) = map.next_entry::<String, &RawValue>()? {
+                            typed.entry(name).or_default().push(value.to_owned());
+                        }
+                        let mut bindings = UniqueBindings::default();
+                        for (name, values) in typed {
+                            let id = match values.as_slice() {
+                                [value] => serde_json::from_str(value.get()).ok(),
+                                _ => None,
+                            };
+                            if let Some(id) = id {
+                                bindings.ids.insert(name, id);
+                            } else {
+                                bindings.unusable.insert(name, values);
                             }
                         }
-                        Ok(UniqueBindings(bindings))
+                        Ok(bindings)
                     }
                 }
 
@@ -406,13 +542,15 @@ impl<'de> Deserialize<'de> for DeviceBindings {
                         if bindings.is_some() {
                             return Err(serde::de::Error::duplicate_field("bindings"));
                         }
-                        bindings = Some(map.next_value::<UniqueBindings>()?.0);
+                        bindings = Some(map.next_value::<UniqueBindings>()?);
                     } else {
                         extra.insert(key, map.next_value()?);
                     }
                 }
+                let UniqueBindings { ids, unusable } = bindings.unwrap_or_default();
                 Ok(DeviceBindings {
-                    bindings: bindings.unwrap_or_default(),
+                    bindings: ids,
+                    unusable,
                     extra,
                 })
             }
@@ -420,6 +558,15 @@ impl<'de> Deserialize<'de> for DeviceBindings {
 
         deserializer.deserialize_map(DeviceBindingsVisitor)
     }
+}
+
+/// An authenticated daemon connection opened during [`prepare_with`], held
+/// in memory only until the command takes it for its own request or the
+/// context closes.
+struct PreparedClient {
+    socket: PathBuf,
+    authority: crate::agent_execution::Authority,
+    client: crate::control::ControlClient,
 }
 
 /// A selection captures a validated profile rather than consulting mutable
@@ -438,6 +585,9 @@ struct ConnectionContext {
     >,
     home: OnceLock<PathBuf>,
     shell: OnceLock<String>,
+    /// Process-local, take-once stash of the authenticated connection opened by
+    /// [`prepare_with`]. Never written to disk.
+    prepared_client: Mutex<Option<PreparedClient>>,
     // Existing-only readers and explicit starts keep separate transports.
     bridges: Mutex<[Option<Bridge>; 2]>,
     /// Every bridge directory this context has created, including retired
@@ -464,17 +614,100 @@ impl ConnectionContext {
             environment: OnceLock::new(),
             home: OnceLock::new(),
             shell: OnceLock::new(),
+            prepared_client: Mutex::new(None),
             bridges: Mutex::new([None, None]),
             directories: Mutex::new(Vec::new()),
             closed: std::sync::atomic::AtomicBool::new(false),
         }
     }
+
+    fn stash_prepared_client(
+        &self,
+        socket: PathBuf,
+        authority: crate::agent_execution::Authority,
+        client: crate::control::ControlClient,
+    ) {
+        let mut slot = self
+            .prepared_client
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if self.closed.load(std::sync::atomic::Ordering::Acquire) {
+            return;
+        }
+        *slot = Some(PreparedClient {
+            socket,
+            authority,
+            client,
+        });
+    }
+
+    fn take_prepared_client(
+        &self,
+        socket: &Path,
+        authority: &crate::agent_execution::Authority,
+    ) -> Option<crate::control::ControlClient> {
+        let mut slot = self
+            .prepared_client
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let matches = slot
+            .as_ref()
+            .is_some_and(|prepared| prepared.socket == socket && prepared.authority == *authority);
+        if matches {
+            slot.take().map(|prepared| prepared.client)
+        } else {
+            None
+        }
+    }
+
+    /// The device's ID, once this process knows it.
+    fn known_id(&self) -> Option<identity::KnownId> {
+        self.binding.as_ref().and_then(identity::Binding::known)
+    }
+
+    /// Whether `saved` is still what this connects to, whose ID was `id`
+    /// before `saved` was read: one learned since is no change.
+    fn still_saved_as(&self, saved: &SavedDevice, id: Option<identity::KnownId>) -> bool {
+        saved.connects_with(&self.device) && id.is_none_or(|id| id.still_saved_as(saved.device_id))
+    }
+
+    /// Fails where the device's name was saved for another computer, or
+    /// taken away, since this was made, or where that can't be read. Asked
+    /// once connected: a device that gave no ID by then is not the one an ID
+    /// has been saved for since.
+    fn verify_saved(&self) -> io::Result<()> {
+        let Some(binding) = &self.binding else {
+            return Ok(());
+        };
+        let id = binding.known();
+        let name = &self.device.name;
+        let saved = read_configuration(binding.configuration())?
+            .document
+            .devices;
+        if let Some(saved) = saved.iter().find(|saved| saved.device.name == *name) {
+            saved.refuse_problem()?;
+            if (id.is_some() || saved.device_id.is_none()) && self.still_saved_as(saved, id) {
+                return Ok(());
+            }
+        }
+        Err(io::Error::other(format!(
+            "{name} was changed among this computer's saved devices after this command connected to it. Run the command again"
+        )))
+    }
+
     fn close(&self) {
-        // Serialize closure with bridge initialization. Existing consumers may
-        // retain their streams, but no caller can reopen a closed context.
+        // Serialize closure with bridge initialization and prepared-client
+        // stashing. Existing consumers may retain their streams, but no caller
+        // can reopen a closed context or leave a stashed client behind.
         let mut bridges = self.bridges.lock().unwrap_or_else(|p| p.into_inner());
         self.closed
             .store(true, std::sync::atomic::Ordering::Release);
+        let prepared = self
+            .prepared_client
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take();
+        drop(prepared);
         for bridge in bridges.iter_mut() {
             drop(bridge.take());
         }
@@ -541,6 +774,28 @@ impl DeviceRegistry {
         DeviceEndpoint(Some(*entry))
     }
 
+    /// Closes `stale`, whose profile was changed since, and only then puts
+    /// `context` in its place, so the two are never open at once. Whoever
+    /// still holds the old endpoint finds it closed.
+    fn replace(
+        &self,
+        stale: &'static ConnectionContext,
+        context: ConnectionContext,
+    ) -> DeviceEndpoint {
+        // Closing waits for the bridge's transport, so not under the lock.
+        stale.close();
+        let mut remotes = self.remotes.write().unwrap_or_else(|p| p.into_inner());
+        if let Some(current) = remotes.get(&context.device.name)
+            && !std::ptr::eq(*current, stale)
+        {
+            // Another caller was first.
+            return DeviceEndpoint(Some(*current));
+        }
+        let context: &'static ConnectionContext = Box::leak(Box::new(context));
+        remotes.insert(context.device.name.clone(), context);
+        DeviceEndpoint(Some(context))
+    }
+
     pub fn primary(&self) -> DeviceEndpoint {
         DeviceEndpoint(self.primary.get().copied())
     }
@@ -548,31 +803,61 @@ impl DeviceRegistry {
     /// The endpoint of the saved device `name`, connecting it to this process
     /// if it is not already. Its first handshake binds or verifies the
     /// profile's device ID, as the primary's does. Starting no bridge, this
-    /// reads only the profile.
+    /// reads only the profile. One connected before its profile or its ID was
+    /// changed is connected anew, except the primary, which the process stays
+    /// with. None is given that isn't saved, or while that can't be read.
     pub fn connect_saved(&self, name: &str) -> io::Result<DeviceEndpoint> {
         self.connect_saved_from(configuration_path()?, name)
     }
 
     fn connect_saved_from(&self, configuration: PathBuf, name: &str) -> io::Result<DeviceEndpoint> {
         validate_name(name)?;
-        if let Some(context) = self.remotes().get(name) {
-            return Ok(DeviceEndpoint(Some(*context)));
+        loop {
+            // Read before the file, so an ID the context learns meanwhile is
+            // not taken for a change.
+            let connected = self
+                .remotes()
+                .get(name)
+                .map(|context| (*context, context.known_id()));
+            if let Some((context, _)) = connected
+                && self
+                    .primary
+                    .get()
+                    .is_some_and(|primary| std::ptr::eq(*primary, context))
+            {
+                return Ok(DeviceEndpoint(Some(context)));
+            }
+            let loaded = read_configuration(&configuration)?;
+            let saved = loaded
+                .document
+                .devices
+                .into_iter()
+                .find(|saved| saved.device.name == name)
+                .ok_or_else(|| io::Error::other(format!("unknown device {name:?}")))?;
+            // One connected before its IDs came to differ is refused too.
+            saved.refuse_problem()?;
+            if let Some((context, id)) = connected
+                && context.still_saved_as(&saved, id)
+            {
+                return Ok(DeviceEndpoint(Some(context)));
+            }
+            let mirrored = saved.device_id.is_some()
+                && loaded.bindings.bindings.get(&saved.device.name).copied() == saved.device_id;
+            let binding = identity::Binding::with_mirror_state(
+                configuration.clone(),
+                saved.device_id,
+                mirrored,
+            );
+            let device = saved.into_connectable()?;
+            let context = ConnectionContext::with_binding(device, Some(binding));
+            match connected {
+                Some((stale, _)) => self.replace(stale, context),
+                None => self.insert(context),
+            };
+            crate::descriptor_limit::raise();
+            // Another caller may have been first, with a profile it read
+            // before a change, so what is connected now is checked again.
         }
-        let loaded = read_configuration(&configuration)?;
-        let saved = loaded
-            .document
-            .devices
-            .into_iter()
-            .find(|saved| saved.device.name == name)
-            .ok_or_else(|| io::Error::other(format!("unknown device {name:?}")))?;
-        let mirrored = saved.device_id.is_some()
-            && loaded.bindings.bindings.get(&saved.device.name).copied() == saved.device_id;
-        let binding =
-            identity::Binding::with_mirror_state(configuration, saved.device_id, mirrored);
-        let device = saved.into_connectable()?;
-        let endpoint = self.insert(ConnectionContext::with_binding(device, Some(binding)));
-        crate::descriptor_limit::raise();
-        Ok(endpoint)
     }
 
     /// The remote endpoint registered under `name`, if any.
@@ -739,6 +1024,12 @@ pub fn registry() -> &'static DeviceRegistry {
 fn primary_context() -> Option<&'static ConnectionContext> {
     registry().primary().0
 }
+/// Fails once the name of the device this process selected is saved for
+/// another computer, or is no longer saved: a link made since is not for the
+/// one this process is connected to.
+pub(crate) fn verify_selected() -> io::Result<()> {
+    primary_context().map_or(Ok(()), ConnectionContext::verify_saved)
+}
 /// Whether the primary daemon runs on another device.
 pub fn is_remote() -> bool {
     registry().primary().is_remote()
@@ -754,6 +1045,13 @@ const STREAMS_PER_MASTER: usize = 8;
 const MASTER_PERSIST_SECONDS: u32 = 60;
 /// How long SSH tries to reach a device before giving up.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+/// How often SSH asks a server it hears nothing from whether it is there, and
+/// how many times before it gives the connection up.
+const SSH_ALIVE_INTERVAL: Duration = Duration::from_secs(15);
+const SSH_ALIVE_COUNT: u32 = 3;
+/// How long SSH keeps a connection that has fallen silent: the last question
+/// has an interval to be answered in too.
+const SSH_GIVES_UP: Duration = SSH_ALIVE_INTERVAL.saturating_mul(SSH_ALIVE_COUNT + 1);
 /// Exceeds `ConnectTimeout`. A stream still connected then without a master
 /// either cannot multiplex here or is authenticating unusually slowly, so later
 /// streams stop waiting on one for `MULTIPLEX_RETRY`.
@@ -783,6 +1081,15 @@ impl std::fmt::Display for DaemonNotRunning {
     }
 }
 impl std::error::Error for DaemonNotRunning {}
+/// The command this bridge was started as leads to another version by now.
+#[derive(Debug)]
+struct BridgeReplaced;
+impl std::fmt::Display for BridgeReplaced {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("cagents was replaced on this device; connect again")
+    }
+}
+impl std::error::Error for BridgeReplaced {}
 pub fn daemon_absent(error: &io::Error) -> bool {
     error
         .get_ref()
@@ -991,6 +1298,9 @@ impl CarrierDiagnostics {
 #[derive(Clone, Default)]
 struct StreamFailure {
     unreachable: Option<UnreachableReason>,
+    /// When a shared `.down` record that held this stream back without
+    /// dialling expires, if that is why it failed.
+    down_until: Option<std::time::SystemTime>,
     /// The remote bridge explicitly reported that its daemon was absent.
     daemon_missing: bool,
     /// Daemon presence reported by a bridge that found a held lease.
@@ -1121,6 +1431,15 @@ impl DeviceEndpoint {
             .and_then(|context| context_transport(context, true))
             .and_then(|transport| transport.newest_stream())
             .is_some_and(|stream| stream.failure().daemon_missing)
+    }
+
+    /// If the newest stream to this device's existing daemon was held back by
+    /// a shared `.down` record without dialling, when that record expires.
+    pub fn existing_down_until(self) -> Option<std::time::SystemTime> {
+        self.0
+            .and_then(|context| context_transport(context, true))
+            .and_then(|transport| transport.newest_stream())
+            .and_then(|stream| stream.failure().down_until)
     }
 }
 
@@ -1256,9 +1575,16 @@ pub fn configuration_path() -> io::Result<PathBuf> {
         .map(|dirs| dirs.config_dir().join("devices.json"))
         .ok_or_else(|| io::Error::other("configuration directory unavailable"))
 }
-/// Every saved device, whether or not this version can connect to it.
+/// Every saved device, whether or not this version can connect to it. A host or
+/// program that can't be used is left out of its device; connect by name, which
+/// says why it is refused.
 pub fn list() -> io::Result<Vec<Device>> {
     list_from_path(&configuration_path()?)
+}
+/// Every saved device, as [`list`] gives them, each with what to tell a person
+/// when it can't be used until its entries are corrected.
+pub fn list_with_problems() -> io::Result<Vec<(Device, Option<String>)>> {
+    list_with_problems_from_path(&configuration_path()?)
 }
 /// The saved device `name` to connect with, if there is one.
 pub fn saved(name: &str) -> io::Result<Option<Device>> {
@@ -1285,6 +1611,61 @@ fn known_from_path(path: &Path) -> io::Result<Vec<(DeviceId, Device)>> {
     Ok(known)
 }
 
+/// A saved device as this computer's updates see it.
+#[cfg(feature = "host")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Linked {
+    pub device: Device,
+    /// Whether it is updated together with this computer. It is unless
+    /// `devices.json` says `"update_together": false` for it.
+    pub together: bool,
+}
+
+/// Every saved device that this version can connect to, each once however many
+/// names it is saved under.
+#[cfg(feature = "host")]
+pub fn linked() -> io::Result<Vec<Linked>> {
+    linked_from_path(&configuration_path()?)
+}
+
+#[cfg(feature = "host")]
+fn linked_from_path(path: &Path) -> io::Result<Vec<Linked>> {
+    use std::collections::BTreeSet;
+
+    let saved = read_devices(path)?;
+    let is_apart = |saved: &SavedDevice| {
+        let together = saved.extra.get("update_together");
+        together.is_some_and(|together| together.get() == "false")
+    };
+    // A device can be kept apart under any of its names, also under one that
+    // can't be connected to.
+    let apart: BTreeSet<DeviceId> = saved
+        .iter()
+        .filter(|saved| is_apart(saved))
+        .filter_map(|saved| saved.device_id)
+        .collect();
+    let mut known = BTreeSet::new();
+    let mut linked = Vec::new();
+    for saved in saved {
+        let id = saved.device_id;
+        let together = !is_apart(&saved) && id.is_none_or(|id| !apart.contains(&id));
+        let Ok(device) = saved.into_connectable() else {
+            continue;
+        };
+        if id.is_none_or(|id| known.insert(id)) {
+            linked.push(Linked { device, together });
+        }
+    }
+    Ok(linked)
+}
+
+/// When a window or command of this user last reached `device`, as far as is
+/// known since this computer started. It asks nobody.
+#[cfg(feature = "host")]
+pub fn last_reached(device: &Device) -> Option<std::time::SystemTime> {
+    shared_ssh::reached(&device.host)
+}
+
 /// The names saved devices had when this process last read or wrote
 /// `devices.json`, by ID. A device that has since been removed keeps the
 /// name it was last saved under, which still names it best.
@@ -1294,7 +1675,9 @@ static SAVED_NAMES: std::sync::RwLock<BTreeMap<DeviceId, String>> =
 fn remember_names(devices: &[SavedDevice]) {
     let mut names = SAVED_NAMES.write().unwrap_or_else(|p| p.into_inner());
     for saved in devices {
-        if let Some(id) = saved.device_id {
+        if let Some(id) = saved.device_id
+            && saved.problem.is_none()
+        {
             names.insert(id, saved.device.name.clone());
         }
     }
@@ -1329,6 +1712,13 @@ fn list_from_path(path: &Path) -> io::Result<Vec<Device>> {
         .collect())
 }
 
+fn list_with_problems_from_path(path: &Path) -> io::Result<Vec<(Device, Option<String>)>> {
+    Ok(read_devices(path)?
+        .into_iter()
+        .map(|saved| (saved.device, saved.problem))
+        .collect())
+}
+
 fn saved_from_path(path: &Path, name: &str) -> io::Result<Option<Device>> {
     read_devices(path)?
         .into_iter()
@@ -1343,6 +1733,12 @@ fn read_devices(path: &Path) -> io::Result<Vec<SavedDevice>> {
 
 fn bindings_path(configuration_target: &Path) -> io::Result<PathBuf> {
     Ok(configuration_directory(configuration_target)?.join(DEVICE_BINDINGS_FILE_NAME))
+}
+
+/// Names the file a fault is in: serde's own message gives only the line and
+/// column.
+fn unreadable(path: &Path, error: serde_json::Error) -> io::Error {
+    io::Error::other(format!("{} can't be read: {error}", path.display()))
 }
 
 fn read_bindings(path: &Path) -> io::Result<DeviceBindings> {
@@ -1369,14 +1765,22 @@ fn read_bindings(path: &Path) -> io::Result<DeviceBindings> {
                 return Err(io::Error::other("device-bindings.json exceeds 64 KiB"));
             }
             let bindings: DeviceBindings =
-                serde_json::from_slice(&bytes).map_err(io::Error::other)?;
-            if bindings.bindings.len() > MAX_DEVICES {
+                serde_json::from_slice(&bytes).map_err(|error| unreadable(path, error))?;
+            if bindings.bindings.len() + bindings.unusable.len() > MAX_DEVICES {
                 return Err(io::Error::other(
                     "device-bindings.json binds at most 64 devices",
                 ));
             }
-            for name in bindings.bindings.keys() {
-                validate_name(name)?;
+            for name in bindings.bindings.keys().chain(bindings.unusable.keys()) {
+                validate_name(name).map_err(|error| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "{} has a device name that can't be used, {name:?}: {error}. Correct or remove it: until then, none of your saved devices can be used.",
+                            path.display()
+                        ),
+                    )
+                })?;
             }
             Ok(bindings)
         }
@@ -1415,43 +1819,76 @@ fn read_configuration(path: &Path) -> io::Result<LoadedConfiguration> {
             if bytes.len() > MAX_CONFIGURATION_BYTES {
                 return Err(io::Error::other("devices.json exceeds 64 KiB"));
             }
-            let document: Devices = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
-            if document.devices.len() > MAX_DEVICES {
+            let typed: TypedDevices =
+                serde_json::from_slice(&bytes).map_err(|error| unreadable(&target, error))?;
+            if typed.devices.len() > MAX_DEVICES {
                 return Err(io::Error::other("configure at most 64 devices"));
             }
-            for saved in &document.devices {
-                saved.validate()?;
-            }
-            let mut names = std::collections::HashSet::new();
-            if document
+            let devices = typed
                 .devices
                 .iter()
-                .any(|saved| !names.insert(&saved.device.name))
+                .enumerate()
+                .map(|(index, entry)| SavedDevice::from_entry(entry, index + 1, &target))
+                .collect::<io::Result<Vec<_>>>()?;
+            let mut names = std::collections::HashSet::new();
+            if let Some(repeated) = devices
+                .iter()
+                .map(|saved| &saved.device.name)
+                .find(|name| !names.insert(*name))
             {
-                return Err(io::Error::other("duplicate device name"));
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "More than one device in {} is named {repeated}. Rename or remove all but one: until then, none of your saved devices can be used.",
+                        target.display()
+                    ),
+                ));
             }
-            document
+            Devices {
+                devices,
+                extra: typed.extra,
+            }
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => Devices::default(),
         Err(error) => return Err(error),
     };
-    let bindings = read_bindings(&bindings_path(&target)?)?;
+    let bindings_path = bindings_path(&target)?;
+    let bindings = read_bindings(&bindings_path)?;
     let mut registry_device_ids = BTreeMap::new();
     for saved in &mut document.devices {
+        let name = &saved.device.name;
         if let Some(id) = saved.device_id {
-            registry_device_ids.insert(saved.device.name.clone(), id);
+            registry_device_ids.insert(name.clone(), id);
         }
-        match (
-            saved.device_id,
-            bindings.bindings.get(&saved.device.name).copied(),
-        ) {
+        // The other devices are not in doubt, so a device with a problem is
+        // refused alone, wherever it would be used.
+        if saved.problem.is_some() {
+            continue;
+        }
+        if let Some(typed) = bindings.unusable.get(name) {
+            let remedy = match saved.device_id {
+                Some(id) => {
+                    format!("remove {name} from that file to go by its ID in devices.json, {id}")
+                }
+                None => format!("remove {name} from that file to connect to it as a new device"),
+            };
+            let file = bindings_path.display();
+            saved.problem = Some(if typed.len() > 1 {
+                format!(
+                    "{name} is in {file} more than once. Keep only the one with the right ID, or {remedy}."
+                )
+            } else {
+                format!(
+                    "The ID of {name} in {file} isn't a device ID. Correct it there, or {remedy}."
+                )
+            });
+            continue;
+        }
+        match (saved.device_id, bindings.bindings.get(name).copied()) {
             (Some(in_registry), Some(in_bindings)) if in_registry != in_bindings => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!(
-                        "device {:?} has conflicting saved IDs ({in_registry} in devices.json, {in_bindings} in {DEVICE_BINDINGS_FILE_NAME})",
-                        saved.device.name,
-                    ),
+                saved.problem = Some(format!(
+                    "The saved IDs of {name} differ: {in_registry} in devices.json, {in_bindings} in {DEVICE_BINDINGS_FILE_NAME}. Both files are in {}. Give {name} the same ID in both, or remove {name} from both, then connect again.",
+                    configuration_directory(&target)?.display(),
                 ));
             }
             (None, Some(in_bindings)) => {
@@ -1482,17 +1919,20 @@ pub fn validate_name(name: &str) -> io::Result<()> {
     }
     Ok(())
 }
-fn validate(device: &Device) -> io::Result<()> {
-    validate_name(&device.name)?;
-    if device.host.is_empty()
-        || device.host.starts_with('-')
-        || device
-            .host
+/// Whether `host` can be given to SSH as the computer to connect to.
+fn valid_host(host: &str) -> bool {
+    !host.is_empty()
+        && !host.starts_with('-')
+        && !host
             .bytes()
             .any(|c| c.is_ascii_whitespace() || c.is_ascii_control())
-        || device.executable.is_empty()
-        || device.executable.bytes().any(|c| c.is_ascii_control())
-    {
+}
+fn valid_executable(executable: &str) -> bool {
+    !executable.is_empty() && !executable.bytes().any(|c| c.is_ascii_control())
+}
+fn validate(device: &Device) -> io::Result<()> {
+    validate_name(&device.name)?;
+    if !valid_host(&device.host) || !valid_executable(&device.executable) {
         return Err(io::Error::other("invalid SSH host or remote executable"));
     }
     Ok(())
@@ -1762,7 +2202,16 @@ fn share_master(command: &mut Command, control: Option<&str>) {
             "-o",
             &format!("ControlPersist={MASTER_PERSIST_SECONDS}"),
         ]);
+    } else {
+        never_master(command);
     }
+}
+/// Keeps SSH from becoming the user's own master, where their configuration
+/// has the first connection be one: cagents ends its connections with what
+/// they are for, which would end every session of the user's riding on it. A
+/// master of theirs that listens still carries it.
+fn never_master(command: &mut Command) {
+    command.args(["-o", "ControlMaster=no"]);
 }
 /// A multiplexed session's SSH, by its `route`: through the master every
 /// cagents process of this user and instance shares for its destination
@@ -1770,15 +2219,15 @@ fn share_master(command: &mut Command, control: Option<&str>) {
 /// when none listens, and keeps only a client of it: OpenSSH detaches the
 /// master, which ends `SHARED_MASTER_PERSIST_SECONDS` after its last session
 /// and is never told to exit by cagents. A session that joins only rides a
-/// master that listens. One on its own adds no control options, so the
-/// user's own multiplexing applies, as it did before masters were shared.
-fn session_ssh(route: &shared_ssh::Route) -> Command {
+/// master that listens. One on its own rides a master of the user's that
+/// listens, by their configuration, and never becomes one ([`never_master`]).
+fn session_ssh(route: &shared_ssh::Route, connect_timeout: Option<Duration>) -> Command {
     use shared_ssh::Route;
     let mut command = match route {
         Route::Lead(_) => shared_ssh::scope::ssh(),
         Route::Join(_) | Route::Alone => Command::new("ssh"),
     };
-    ssh_options(&mut command);
+    ssh_options(&mut command, connect_timeout);
     compress_stream(&mut command);
     match route {
         Route::Lead(master) => command.args([
@@ -1798,7 +2247,10 @@ fn session_ssh(route: &shared_ssh::Route) -> Command {
             "-o",
             &format!("ControlPath={}", master.control),
         ]),
-        Route::Alone => &mut command,
+        Route::Alone => {
+            never_master(&mut command);
+            &mut command
+        }
     };
     command
 }
@@ -1813,7 +2265,7 @@ pub async fn answers(name: &str) -> bool {
         // No longer saved, which connecting says.
         return true;
     };
-    let mut command = tokio::process::Command::from(plain_ssh());
+    let mut command = tokio::process::Command::from(lone_ssh());
     command
         .args(["--", &device.host, "true"])
         .stdin(Stdio::null())
@@ -1830,7 +2282,13 @@ pub async fn answers(name: &str) -> bool {
 }
 fn plain_ssh() -> Command {
     let mut command = Command::new("ssh");
-    ssh_options(&mut command);
+    ssh_options(&mut command, None);
+    command
+}
+/// [`plain_ssh`] for one command.
+fn lone_ssh() -> Command {
+    let mut command = plain_ssh();
+    never_master(&mut command);
     command
 }
 /// How long [`run_cli`] waits for a device, connecting included.
@@ -1846,11 +2304,11 @@ pub fn run_cli(
     input: Vec<u8>,
 ) -> io::Result<crate::process::ProcessOutput> {
     validate(device)?;
-    let ssh = plain_ssh();
+    // A master this left behind would hold the output open, too.
+    let ssh = lone_ssh();
     let mut spec = crate::process::CommandSpec::new(ssh.get_program())
         .args(ssh.get_args())
-        // A master this left behind would hold the output open.
-        .args(["-o", "ControlMaster=no", "--", device.host.as_str()])
+        .args(["--", device.host.as_str()])
         .arg(remote_cli_command(&device.executable, arguments))
         .stdin(input)
         .timeout(CLI_TIMEOUT)
@@ -1866,18 +2324,22 @@ pub fn run_cli(
         .map_err(io::Error::other)
 }
 
-fn ssh_options(command: &mut Command) {
+fn ssh_options(command: &mut Command, connect_timeout: Option<Duration>) {
+    let timeout = connect_timeout.map_or(CONNECT_TIMEOUT.as_secs(), |timeout| {
+        timeout.as_secs().max(1)
+    });
     // A session's capability is this computer's alone; on the device it
     // proves itself through a link instead. A `SendEnv` must not carry it.
     command.env_remove(crate::agent_execution::AUTHORITY_ENV);
     command.args(["-T", "-o", "BatchMode=yes", "-o"]);
-    command.arg(format!("ConnectTimeout={}", CONNECT_TIMEOUT.as_secs()));
-    command.args([
-        "-o",
-        "ServerAliveInterval=15",
-        "-o",
-        "ServerAliveCountMax=3",
-    ]);
+    command.arg(format!("ConnectTimeout={timeout}"));
+    command.arg("-o");
+    command.arg(format!(
+        "ServerAliveInterval={}",
+        SSH_ALIVE_INTERVAL.as_secs()
+    ));
+    command.arg("-o");
+    command.arg(format!("ServerAliveCountMax={SSH_ALIVE_COUNT}"));
 }
 /// Conversations and terminals are text, which shrinks several times over,
 /// and a chat opens only once its window has crossed. Only the connections
@@ -2069,14 +2531,6 @@ fn evict_stopped(bridge: &mut Option<Bridge>) {
     }) {
         drop(bridge.take());
     }
-}
-/// Accept errors that pass on their own: the process or system is out of
-/// descriptors or memory for the moment, or a client gave up while queued.
-fn transient_accept_error(error: &io::Error) -> bool {
-    matches!(
-        error.raw_os_error(),
-        Some(libc::EMFILE | libc::ENFILE | libc::ENOBUFS | libc::ENOMEM | libc::ECONNABORTED)
-    )
 }
 /// The longest a bridge waits before accepting again after a transient error.
 const ACCEPT_BACKOFF_LIMIT: Duration = Duration::from_secs(1);
@@ -2372,6 +2826,7 @@ impl Forwarding {
                 .lock()
                 .unwrap_or_else(|p| p.into_inner()) = StreamFailure {
                 unreachable,
+                down_until: None,
                 daemon_missing: status.code() == Some(i32::from(BRIDGE_ABSENT_EXIT))
                     && detail.daemon_absent,
                 held_lease_daemon_present: (status.code()
@@ -2776,6 +3231,12 @@ fn bridge_preflight() -> io::Result<()> {
             "a daemon bridge cannot target another device",
         ));
     }
+    find_runtime_directory()
+}
+
+/// Makes sure that this computer's runtime directory is known, which SSH may
+/// not say, by running the same command again with it.
+fn find_runtime_directory() -> io::Result<()> {
     // Darwin always resolves its own runtime directory; see
     // `instance::runtime_base`.
     #[cfg(target_os = "linux")]
@@ -2805,17 +3266,36 @@ fn bridge_preflight() -> io::Result<()> {
 /// daemon unless `--no-start` says not to.
 fn bridge_daemon_socket() -> io::Result<PathBuf> {
     if crate::control::daemon_autostart_disabled() {
-        crate::terminal::ipc::daemon_socket_path()
-    } else {
-        crate::terminal::ensure_daemon_ready().map_err(io::Error::other)
+        return crate::terminal::ipc::daemon_socket_path();
     }
+    let refused = match crate::terminal::ensure_daemon_ready() {
+        Ok(socket) => return Ok(socket),
+        Err(refused) => refused,
+    };
+    // While an update waits for the windows of the version before it, no other
+    // daemon may start, and looking for theirs brings it back. It can't start
+    // while a second look is under way, and streams that a daemon's end closed
+    // all open again at once.
+    static LOOKING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one = LOOKING.lock().unwrap_or_else(|p| p.into_inner());
+    let owner = crate::install_guard::staged_owner_bin(
+        &crate::process::current_executable()?,
+        true,
+        #[cfg(target_os = "macos")]
+        None,
+    )?;
+    if owner.is_none() {
+        return Err(io::Error::other(refused));
+    }
+    crate::terminal::ipc::daemon_socket_path()
 }
 
 /// Runs on the selected host through SSH. stdout contains only framed protocol
 /// bytes; diagnostics stay on stderr. EOF detaches the UI, leaving jobs alive.
 pub fn serve_stdio() -> io::Result<()> {
     bridge_preflight()?;
-    let stream = connect_bridged_daemon()?;
+    // It lasts as long as its one connection, so it was started just now.
+    let stream = connect_bridged_daemon(|| false)?;
     // A single reader owns stdin. Use an unbuffered handle so a readiness
     // check cannot block while stdio still has bytes buffered in userspace.
     let stdin = fs::File::from(io::stdin().as_fd().try_clone_to_owned()?);
@@ -2823,43 +3303,61 @@ pub fn serve_stdio() -> io::Result<()> {
 }
 
 /// Every daemon connection the computer that started this makes, over this
-/// one SSH session: `cagents daemon bridge --multiplex`.
-pub fn serve_multiplexed() -> io::Result<()> {
-    multiplex::serve_stdio()
+/// one SSH session: `cagents daemon bridge --multiplex`. `carried` is the
+/// descriptor of a session that another version hands on to this one.
+pub fn serve_multiplexed(carried: Option<std::os::fd::RawFd>) -> io::Result<()> {
+    multiplex::serve_stdio(carried)
 }
 
 /// Connects one bridged connection to the device's daemon. A daemon that is
 /// absent or between owners is a typed error the bridge reports as such.
-fn connect_bridged_daemon() -> io::Result<UnixStream> {
-    let path = bridge_daemon_socket()?;
-    let stream = match crate::control::connect_control_socket(&path, Duration::from_secs(5)) {
-        Ok(stream) => stream,
-        Err(error)
-            if crate::control::daemon_autostart_disabled()
-                && matches!(
+///
+/// Whoever listens is the daemon, of whatever version, and what it can do for
+/// the computer at the other end is between those two. One that only holds the
+/// lease is about to serve, or to end. Where there is neither, one is started,
+/// and not by a bridge that was `replaced`: where the selected version can't be
+/// used by it, it would bring back the one before an update.
+fn connect_bridged_daemon(replaced: impl Fn() -> bool) -> io::Result<UnixStream> {
+    let connect =
+        |path: &Path| crate::control::connect_control_socket(path, Duration::from_secs(5));
+    let path = crate::terminal::ipc::daemon_socket_path()?;
+    let until = Instant::now() + crate::control::takeover_time();
+    let mut pauses = crate::control::Pauses::begin();
+    loop {
+        match connect(&path) {
+            Err(error)
+                if matches!(
                     error.kind(),
                     io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
-                ) =>
-        {
-            if crate::daemon::HostLease::is_held_at(&path).map_err(io::Error::other)? {
-                // Only a definitive answer can refine the legacy receipt.
-                // A daemon starting up may not have published its PID yet.
-                let reservation_only = crate::daemon::RuntimePaths::discover()
-                    .and_then(|paths| crate::daemon::daemon_process_alive_at(&paths))
-                    .is_ok_and(|present| !present);
-                return Err(io::Error::new(
-                    io::ErrorKind::WouldBlock,
-                    DaemonTransitioning { reservation_only },
-                ));
-            }
-            return Err(io::Error::new(
-                io::ErrorKind::NotConnected,
-                DaemonNotRunning,
-            ));
+                ) => {}
+            connected => return connected,
         }
-        Err(error) => return Err(error),
-    };
-    Ok(stream)
+        let starts_none = crate::control::daemon_autostart_disabled();
+        if !starts_none && !replaced() {
+            return connect(&bridge_daemon_socket()?);
+        }
+        let held = crate::daemon::HostLease::is_held_at(&path).map_err(io::Error::other)?;
+        // Only a definitive answer can refine the legacy receipt.
+        // A daemon starting up may not have published its PID yet.
+        let reservation_only = held
+            && crate::daemon::RuntimePaths::discover()
+                .and_then(|paths| crate::daemon::daemon_process_alive_at(&paths))
+                .is_ok_and(|present| !present);
+        if held && !reservation_only && Instant::now() < until {
+            pauses.pause(until);
+            continue;
+        }
+        return Err(if !starts_none {
+            io::Error::other(BridgeReplaced)
+        } else if held {
+            io::Error::new(
+                io::ErrorKind::WouldBlock,
+                DaemonTransitioning { reservation_only },
+            )
+        } else {
+            io::Error::new(io::ErrorKind::NotConnected, DaemonNotRunning)
+        });
+    }
 }
 
 fn relay_stdio(
@@ -2962,19 +3460,53 @@ pub fn shell() -> Option<&'static str> {
         .and_then(|context| context.shell.get())
         .map(String::as_str)
 }
+/// Returns the authenticated daemon connection opened by [`prepare_with`]
+/// for `socket` and `authority`, if one is still waiting in memory for this
+/// process. Handed out at most once and never written to disk.
+pub fn take_prepared_client(
+    socket: &Path,
+    authority: &crate::agent_execution::Authority,
+) -> Option<crate::control::ControlClient> {
+    primary_context()?.take_prepared_client(socket, authority)
+}
+
 pub fn prepare() -> io::Result<()> {
+    prepare_inner(crate::agent_execution::Authority::from_environment(), false)
+}
+/// [`prepare`] for a caller that has settled whose authority it acts with.
+/// Retains the authenticated connection in memory for one subsequent request
+/// via [`take_prepared_client`].
+pub fn prepare_with(authority: crate::agent_execution::Authority) -> io::Result<()> {
+    prepare_inner(authority, true)
+}
+
+fn prepare_inner(
+    authority: crate::agent_execution::Authority,
+    stash_client: bool,
+) -> io::Result<()> {
     if !is_remote() {
         return Ok(());
     }
-    match crate::device_service::request_refusable(crate::device_service::Operation::Home) {
-        Ok(crate::device_service::Reply::Home {
-            path,
-            shell,
-            environment,
-        }) => {
-            let _ = primary_context().unwrap().home.set(path);
-            let _ = primary_context().unwrap().environment.set(environment);
-            let _ = primary_context().unwrap().shell.set(shell);
+    match crate::device_service::request_refusable_client(
+        crate::device_service::Operation::Home,
+        authority.clone(),
+    ) {
+        Ok((
+            crate::device_service::Reply::Home {
+                path,
+                shell,
+                environment,
+            },
+            socket,
+            client,
+        )) => {
+            let context = primary_context().unwrap();
+            let _ = context.home.set(path);
+            let _ = context.environment.set(environment);
+            let _ = context.shell.set(shell);
+            if stash_client {
+                context.stash_prepared_client(socket, authority, client);
+            }
             Ok(())
         }
         Ok(_) => Err(io::Error::other(
@@ -3128,13 +3660,26 @@ fn lock_configuration(path: &Path) -> io::Result<crate::instance::OwnedLock> {
 
 fn synced_bindings(config: &LoadedConfiguration) -> DeviceBindings {
     let mut bindings = BTreeMap::new();
+    let mut unusable = BTreeMap::new();
     for saved in &config.document.devices {
-        if let Some(id) = saved.device_id {
-            bindings.insert(saved.device.name.clone(), id);
+        let name = &saved.device.name;
+        // Saving another device must not settle what is wrong with this one,
+        // so whatever is there for it stays.
+        let id = if saved.problem.is_some() {
+            if let Some(typed) = config.bindings.unusable.get(name) {
+                unusable.insert(name.clone(), typed.clone());
+            }
+            config.bindings.bindings.get(name).copied()
+        } else {
+            saved.device_id
+        };
+        if let Some(id) = id {
+            bindings.insert(name.clone(), id);
         }
     }
     DeviceBindings {
         bindings,
+        unusable,
         extra: config.bindings.extra.clone(),
     }
 }
@@ -3173,7 +3718,10 @@ fn encode_bindings_within_limit(bindings: &DeviceBindings) -> io::Result<Vec<u8>
 
 fn pending_bindings_bytes(config: &LoadedConfiguration) -> io::Result<Option<Vec<u8>>> {
     let next_bindings = synced_bindings(config);
-    if next_bindings.bindings == config.bindings.bindings {
+    // What can't be used is only ever kept or, with its device, dropped.
+    if next_bindings.bindings == config.bindings.bindings
+        && next_bindings.unusable.len() == config.bindings.unusable.len()
+    {
         return Ok(None);
     }
     encode_bindings_within_limit(&next_bindings).map(Some)
@@ -3253,6 +3801,8 @@ fn save_to_path(path: &Path, device: Device) -> io::Result<()> {
         .iter()
         .find(|saved| saved.device.name == device.name)
     {
+        // Whatever is being added, this is what keeps the name from working.
+        existing.refuse_problem()?;
         return if existing.connects_with(&device) {
             sync_bindings_file(path, &config)
         } else {
@@ -3266,6 +3816,8 @@ fn save_to_path(path: &Path, device: Device) -> io::Result<()> {
         device,
         carrier: None,
         device_id: None,
+        problem: None,
+        as_typed: None,
         extra: BTreeMap::new(),
     });
     config
@@ -3344,7 +3896,7 @@ fn write_devices(path: &Path, devices: Vec<SavedDevice>) -> io::Result<()> {
     if !bindings.is_empty() {
         let binding_bytes = encode_bindings_within_limit(&DeviceBindings {
             bindings,
-            extra: BTreeMap::new(),
+            ..DeviceBindings::default()
         })?;
         write_atomic(
             directory,

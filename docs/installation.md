@@ -90,9 +90,9 @@ again.
 
 For Debian and Ubuntu. APT installs the libraries cagents needs. The package
 doesn't update inside the app, and `apt upgrade` doesn't find new releases. **Settings →
-About** says when there is one: run the same command again to install it. If APT says
-the upgrade is deferred, finish your chats and terminals, run
-`cagents daemon stop --require-empty`, and try again.
+About** says when there is one: run the same command again to install it, then open
+cagents. Windows that were open close and open again with the new version, and your
+chats and terminals go on.
 
 ```sh
 (
@@ -315,36 +315,48 @@ copy to the Trash as well.
 
 ### In-app updates
 
-cagents looks for a new release when it starts, every six hours, and when you open
-About. When there is one, a notice appears above the workspace. Choosing it downloads
-the release, checks its [signature](releasing.md#signing), and shows what the update
-does to each running chat and terminal before anything is installed. Closing the notice
-keeps the update in the notices list.
+cagents looks for a new release every hour and soon after the computer wakes up. It
+downloads the release in the background, checks its [signature](releasing.md#signing)
+and tries it out on copies of your data. Once the new version can start at once, an
+**Update to 0.2.21** button appears at the right end of the header and in
+**Settings → About**. Pressing it is all there is to do.
 
-Terminals and Codex chats that support it keep running through an update. If other
-chats are working, choose **Update when idle** to let them finish, or **Update now** to
-stop them and resume them afterwards. Windows save and reopen. Unsaved files, unsent
-messages or work in progress on a repository hold the update until you deal with them.
+Chats and terminals carry on, also those of agents in the middle of their work. Open
+windows change to the new version by themselves and keep your drafts. One with unsaved
+text in a file does so once you have saved it. [Linked computers](devices.md) follow; one
+that is off does so when it's back.
 
-If an update fails, the notice says why and offers **Try again**, and About offers
-**Open update log**. A copy that can't update itself says so in About. For the Debian
-package, About also says when a new release is out and where to get it.
+If the new version doesn't work in its first minute, the one before it comes back by
+itself and a notice says why. To go back yourself, press **Back to 0.2.20** beside the
+version in About. It is there as long as cagents still has that version.
+
+About also says what keeps cagents from getting a new version ready, such as too little
+space on the disk, and when a copy can't update itself. For the Debian package, it says
+when a new release is out and where to get it.
 
 ### From the command line
 
 ```sh
-cagents daemon upgrade --version 0.2.19
+cagents update
 ```
 
-Name the [release](https://github.com/CarsonBurke/cagents/releases) you want. This
-shows the same review as the app, asks you to confirm, and waits until it is done.
-Agents that are working stop and carry on after the update; `--wait-for-idle` lets them
-finish first. `--yes` skips the question. Without `--version`, it finishes an update
-that is already downloaded.
+This updates to the newest release without asking, and waits until it is done. Agents
+that are working carry on after the update. To get another
+newer [release](https://github.com/CarsonBurke/cagents/releases), name it:
+`cagents update 0.2.21`. If an update already runs, the command waits for that one.
+`cagents update --back` returns to the version you had before.
+cagents 0.2.19 and older don't have this command; update them with
+`cagents daemon upgrade --version 0.2.20`.
 
-On Linux, running the installer again also updates. Your background service and
-terminals keep running. If the new version needs a new service, the installer says so
-and leaves the running one until you use `cagents daemon upgrade` or the update notice.
+An agent with **Full approvals** on this computer can run it too. The background
+service then does the update, so it goes on when the agent's own session stops for it.
+Other agents are refused.
+
+`cagents daemon upgrade --version 0.2.21` shows what happens to each chat and terminal
+first and asks you to confirm; `--wait-for-idle` lets agents that are working finish.
+
+On Linux, running the installer again also updates. If cagents is running, its windows
+close and open again, and your chats and terminals go on.
 
 On a Mac, the installer doesn't replace a running installation. Finish or close every
 chat and terminal, quit cagents, and stop the background service before you run it:
@@ -352,6 +364,43 @@ chat and terminal, quit cagents, and stop the background service before you run 
 ```sh
 "$HOME/.local/bin/cagents" --no-start daemon stop --require-empty
 ```
+
+If an earlier update was interrupted, for example because the computer restarted during
+it, the installer asks once whether to set it aside and go on. Your chats are kept, and
+agents that were cut off can be continued (Codex agents once you open cagents again).
+Any answer but `y` or `yes` changes nothing.
+Without a terminal to ask in, the installer changes nothing. To answer yes there, add
+`--set-aside-interrupted-update` at the end of the line that runs the installer, which is
+`sh "$download_dir/install.sh" --version "$version"` in the commands above and
+`install-macos.sh` on a Mac:
+
+```sh
+    sh "$download_dir/install.sh" --version "$version" --set-aside-interrupted-update
+```
+
+After a restart of the computer, the old version's background service can still hold the
+interrupted update. That service can't be stopped with `daemon stop`. The installer asks
+whether to end it, along with any Codex it started for your chats, so skip stopping the
+background service yourself. If Codex is in the middle of a turn, that turn is cut off.
+Commands that Codex started there, such as a dev server, usually end too. The installer asks this only in a terminal, also with
+`--set-aside-interrupted-update`: without one, it ends nothing and changes nothing.
+Quit cagents before you answer `y`, so that it doesn't start the service again.
+
+The installer doesn't ask about an interrupted update that the new version can finish
+itself. If the new version fails to, the installer says so; run it again with
+`--set-aside-interrupted-update`, which sets such an update aside too.
+
+The new version takes over agents that cagents kept running. For any other agent that
+could still be working in one of your chats, that option isn't enough: the installer asks
+you to restart the computer, or, if you already did, to end the program it names.
+If it can't tell whether a program is an agent in one of your chats, or if the check for
+running agents fails, it says so and changes nothing. When the check fails, it gives the
+reason and names no program. If you restarted the computer and are sure that no agent is
+still working in any of your chats, also add `--ignore-running-agents`: it covers both
+cases, but not an agent that is known to run one of your chats.
+
+If the installation fails after a yes, the interrupted update stays set aside, and
+running the installer again doesn't ask about it.
 
 ## Uninstall or purge
 
@@ -420,6 +469,9 @@ After a successful install or stage, cagents keeps the version served by
 process or the installation's runtime owner. A recovered or abandoned retry
 candidate can be removed after two weeks, once a standalone install has
 verified recovery is settled. Unrecognized files and directories are left alone.
+The background service removes the versions it prepared itself, which have more
+than the version in their folder's name. That includes the one you had, soon
+after you install or select another one this way, so you can't go back to it.
 
 To change which retained version `current` serves without applying it, add
 `--select VERSION` to `--stage-only`.
@@ -478,7 +530,7 @@ nothing.
 
 `--restart-daemon` saves and closes the windows, records the running sessions and
 replaces the daemon at once, interrupting agents that can't continue. Prefer the
-app or `cagents daemon upgrade`, which show you each session first.
+app or `cagents update`.
 [Daemon and upgrades](daemon.md#full-daemon-upgrades) describes it in full.
 
 | Option | Effect |

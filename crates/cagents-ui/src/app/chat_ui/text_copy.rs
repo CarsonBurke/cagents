@@ -28,7 +28,7 @@ const REFUSED_FOR: Duration = if cfg!(test) {
 
 /// The copy control a copy answers at.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub(super) enum CopyKey {
+pub enum CopyKey {
     /// An item's own Copy, in the row under it.
     #[cfg(test)]
     Item(String),
@@ -38,6 +38,8 @@ pub(super) enum CopyKey {
     Row(RowTarget, CopyPart),
     /// A failure card's Copy details.
     Failure(String),
+    /// A `/btw` side question card's Copy answer.
+    SideAnswer(String),
 }
 
 impl CopyKey {
@@ -76,7 +78,7 @@ impl CopyKey {
             Self::Item(id) | Self::Block(id, _) => {
                 id == &item.id && !runtime.colliding_row_ids.contains(id)
             }
-            Self::Failure(_) => false,
+            Self::Failure(_) | Self::SideAnswer(_) => false,
         }
     }
 }
@@ -114,13 +116,6 @@ impl Runtime {
         })
     }
 
-    /// What the last copy says at `key`, if it was made there.
-    pub(super) fn copy_feedback_at(&self, key: &CopyKey) -> Option<&CopyFeedback> {
-        self.copy_feedback
-            .as_ref()
-            .filter(|feedback| feedback.key == *key)
-    }
-
     /// What the Copy for item `id`, or for its `part`, shows.
     #[cfg(test)]
     pub(super) fn copy_state(&self, id: &str, part: Option<&CopyPart>) -> CopyState {
@@ -134,7 +129,7 @@ impl Runtime {
                     CopyKey::Row(_, copied) => copied == part.unwrap_or(&CopyPart::Text),
                     #[cfg(test)]
                     CopyKey::Item(_) | CopyKey::Block(..) => key.is(&item.id, part),
-                    CopyKey::Failure(_) => false,
+                    CopyKey::Failure(_) | CopyKey::SideAnswer(_) => false,
                 }
         })
     }
@@ -278,7 +273,7 @@ impl Request {
             .clone()
             .filter(|source| source.scope == self.source.scope)?;
         let prefix = match &self.part {
-            Some(part) => step_copy_prefix(part, &items[index].content)?,
+            Some(part) => step_copy_prefix(part, &items.get(index)?.content)?,
             None => String::new(),
         };
         Some(Self {
@@ -288,6 +283,27 @@ impl Request {
             retried: true,
             ..self.clone()
         })
+    }
+
+    /// Whether `snapshot` names this copy's sources without the items they are
+    /// for, as a chat that was hidden does until its transcript is read again.
+    fn awaits_items(&self, snapshot: &Snapshot) -> bool {
+        let sources = &snapshot.text_copy_sources;
+        match &self.source.scope {
+            chat::TextCopyScope::Conversation => {
+                snapshot.items.is_empty() && !sources.conversation.is_empty()
+            }
+            chat::TextCopyScope::Subagent { id } => {
+                snapshot
+                    .subagents
+                    .iter()
+                    .any(|agent| agent.id == *id && agent.items.is_empty())
+                    && sources
+                        .children
+                        .get(id)
+                        .is_some_and(|sources| !sources.is_empty())
+            }
+        }
     }
 
     fn snapshot_is_current(&self, snapshot: &Snapshot) -> bool {
@@ -459,16 +475,22 @@ impl Cagents {
                     return runtime.tell_copy(details, Some(DETAILS_CHANGED.into()));
                 }
                 let (plan, handle) = (request.plan.clone(), request.handle.clone());
-                Task::batch([
-                    request.intent.clone().write_text(
-                        text,
-                        move || plan.is_current(&handle.snapshot()),
-                        move |text| {
-                            Message::ChatUi(Action::FailureCopied(target, key, request, Ok(text)))
-                        },
-                    ),
-                    runtime.tell_copy(details, None),
-                ])
+                let intent = request.intent.clone();
+                intent.clone().write_text(
+                    text,
+                    move || plan.is_current(&handle.snapshot()),
+                    move |text| {
+                        Message::ChatUi(Action::FailureCopied(target, key, request, Ok(text)))
+                    },
+                    move |result| {
+                        Message::ChatUi(Action::TextWritten(
+                            intent.clone(),
+                            target,
+                            details.clone(),
+                            result,
+                        ))
+                    },
+                )
             }
             Err(error) => {
                 let refusal = if runtime.failure_plan_still_shown(&key, &request.plan)
@@ -573,11 +595,6 @@ impl Cagents {
             .is_err_and(|error| error == chat::TEXT_COPY_CHANGED);
         let key = CopyKey::Row(row.clone(), request.part.clone().unwrap_or(CopyPart::Text));
         if refused || !request.snapshot_is_current(&current_snapshot) {
-            // It may have been accepted once, before its write found the
-            // source changed.
-            if runtime.copy_feedback_at(&key).is_some() {
-                runtime.copy_feedback = None;
-            }
             return match request.reread(&current_snapshot, &row.id) {
                 Some(reread)
                     if !request.retried && !(refused && reread.source == request.source) =>
@@ -585,22 +602,23 @@ impl Cagents {
                     reread.read(target, row)
                 }
                 Some(_) => runtime.tell_copy(key, Some(chat::TEXT_COPY_CHANGED.into())),
+                // The step is still there to copy once the transcript is back.
+                None if request.awaits_items(&current_snapshot) => {
+                    runtime.tell_copy(key, Some(chat::TEXT_COPY_CHANGED.into()))
+                }
                 None => runtime.tell_copy(key, Some(UNAVAILABLE.into())),
             };
         }
         match result {
-            Ok(text) => Task::batch([
-                message_clipboard_write(target, row, request, text),
-                runtime.tell_copy(key, None),
-            ]),
+            Ok(text) => message_clipboard_write(target, row, request, text),
             Err(error) => runtime.tell_copy(key, Some(error)),
         }
     }
 }
 
 /// Checks the source when the task is polled and the copy order again when the
-/// shell writes. A source that changed after the read was accepted is read
-/// again as if the change had come first.
+/// shell writes, then reports the outcome. A source that changed after the read
+/// was accepted is read again as if the change had come first.
 fn message_clipboard_write(
     target: Target,
     row: RowTarget,
@@ -628,7 +646,16 @@ fn message_clipboard_write(
             prefix if text.is_empty() => prefix.to_owned(),
             prefix => format!("{prefix}\n\n{text}"),
         };
-        request.intent.write_literal(text)
+        let intent = request.intent;
+        let key = CopyKey::Row(row, request.part.unwrap_or(CopyPart::Text));
+        intent.write_reported(text).map(move |result| {
+            cosmic::Action::App(Message::ChatUi(Action::TextWritten(
+                intent.clone(),
+                target,
+                key.clone(),
+                result,
+            )))
+        })
     })
 }
 
@@ -1066,6 +1093,59 @@ mod tests {
         }
     }
 
+    /// A hidden chat drops its items and keeps their sources. A copy that
+    /// ends before the transcript is read again asks to be made again.
+    #[test]
+    fn a_copy_whose_step_changed_while_its_chat_was_evicted_says_to_copy_again() {
+        let _context = isolated_context();
+        for scope in scopes() {
+            let (mut app, target, handle, request) = copy_fixture(scope.clone());
+            publish(
+                &handle,
+                &scope,
+                Some((step("cargo build"), source(&scope, 2))),
+            );
+            let mut evicted = (*handle.snapshot()).clone();
+            evicted.evict_transcript();
+            evicted.generation += 1;
+            handle.publish_snapshot_for_test(evicted);
+            let task = app.finish_message_copy(
+                target,
+                "step".into(),
+                request,
+                Err(chat::TEXT_COPY_CHANGED.to_owned()),
+            );
+            assert_chat_copy_task_has_no_effects(task, &format!("{scope:?}"));
+            let runtime = app.chat_runtime_mut(target).unwrap();
+            assert_eq!(
+                copy_refusal(runtime),
+                Some(chat::TEXT_COPY_CHANGED),
+                "{scope:?}"
+            );
+        }
+    }
+
+    /// What Git printed stays on the clipboard when a chat copy asked for
+    /// before it finishes reading afterwards.
+    #[test]
+    fn copying_git_output_supersedes_a_chat_copy_still_being_read() {
+        let _context = isolated_context();
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let key = crate::app::tests::install_panel(&mut app);
+        app.source_control_model_mut(&key)
+            .unwrap()
+            .set_error(Some(sidebar::MutationProblem {
+                headline: "Couldn't push.".into(),
+                cause: "rejected".into(),
+                output: Some("everything Git printed".into()),
+                behind: false,
+            }));
+        let reading = Intent::begin();
+        let task = app.update(Message::Sidebar(SidebarAction::CopyGitOutput { key }));
+        assert!(!reading.is_current());
+        assert_eq!(written(task).as_deref(), Some("everything Git printed"));
+    }
+
     #[test]
     fn cross_surface_copy_invalidates_an_already_scheduled_chat_write() {
         use iced::futures::StreamExt;
@@ -1074,6 +1154,7 @@ mod tests {
             "old logical message".into(),
             || true,
             |_| unreachable!("the source is current"),
+            |_| unreachable!("a superseded copy is not written"),
         );
         let mut app = crate::app::tests::context_inspector_test_app(false);
         drop(app.update(Message::Repository(RepositoryAction::Clipboard {

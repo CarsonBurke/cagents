@@ -6,19 +6,27 @@
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use uuid::Uuid;
 
-use super::Registry;
+use super::{Registry, records::readable};
 use crate::{
     automations::{Automation, Firing, FiringState, PromptScope, When},
     candidates::{
         items::ItemRef,
-        steward::{Entry, MAX_AT_ONCE, Mode, Queue, State, Taker, name},
+        steward::{Entry, MAX_AT_ONCE, Mode, Queue, State, Taker, name, same_work},
     },
+    model::TerminalId,
 };
 
 /// Finished items are kept this long, and at most this many, so the queue
 /// says what became of what was marked without growing for good.
 const FINISHED_KEPT_MS: u64 = 30 * 24 * 60 * 60 * 1000;
 const FINISHED_KEPT: usize = 200;
+/// How long after its run a pull request is still looked for from the branch
+/// of an item that has none.
+const OPENED_WITHIN_MS: u64 = 24 * 60 * 60 * 1000;
+/// How long after its run another pull request may take the place of the one
+/// noted: GitHub is read every ten minutes while nobody looks. One opened later
+/// is other work, and what became of the run's own is kept.
+const REPLACED_WITHIN_MS: u64 = 15 * 60 * 1000;
 
 /// Schema 71. `attempt` names one try at an item: the run that gets it carries
 /// it, and an item queued again has another. A row with a `firing` and no
@@ -140,6 +148,16 @@ pub(crate) struct Waiting {
     pub(crate) mode: Mode,
 }
 
+/// What `item` holds: the item's names, beside who queued it where that was an
+/// agent. A daemon that doesn't know of agents reads the names alone.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Marked {
+    #[serde(flatten)]
+    item: ItemRef,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    queued_by: Option<TerminalId>,
+}
+
 struct Row {
     id: String,
     entry: Entry,
@@ -158,70 +176,101 @@ fn parse<T: serde::de::DeserializeOwned>(word: String) -> Result<T, String> {
         .map_err(|error| format!("The steward queue holds something unknown: {error}"))
 }
 
-/// Every row in the order a reader is given them: what runs, what waits, and
-/// what is finished, newest first.
+/// Every row that can be read, in the order a reader is given them: what runs,
+/// what waits, and what is finished, newest first.
 fn rows(db: &Connection) -> Result<Vec<Row>, String> {
-    db.prepare_cached(
-        "SELECT q.id, q.item, q.mode, q.state, q.queued_ms, q.finished_ms, q.note, q.attempt,
+    let rows = all_rows(db)?.into_iter();
+    Ok(rows
+        .filter_map(|stored| readable("automation_steward_queue", &stored.id, stored.row))
+        .collect())
+}
+
+/// A row, and what is known of it where it can't be read as a whole.
+struct Stored {
+    id: String,
+    item: String,
+    finished: bool,
+    row: Result<Row, String>,
+}
+
+/// Every row, those that can't be read too.
+fn all_rows(db: &Connection) -> Result<Vec<Stored>, String> {
+    let rows = db
+        .prepare_cached(
+            "SELECT q.id, q.item, q.mode, q.state, q.queued_ms, q.finished_ms, q.note, q.attempt,
                 q.firing, q.automation, json_extract(a.record, '$.definition.name'),
                 json_extract(f.record, '$.agent')
          FROM automation_steward_queue q
          LEFT JOIN automations a ON a.id = q.automation
          LEFT JOIN automation_firings f ON f.id = q.firing
          ORDER BY q.finished_ms IS NOT NULL, q.firing IS NULL, q.finished_ms DESC, q.position",
-    )
-    .and_then(|mut query| {
-        query
-            .query_map([], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    (row.get::<_, String>(2)?, row.get::<_, String>(3)?),
-                    (row.get::<_, u64>(4)?, row.get::<_, Option<u64>>(5)?),
-                    row.get::<_, Option<String>>(6)?,
-                    row.get::<_, String>(7)?,
-                    row.get::<_, Option<String>>(8)?,
-                    (
-                        row.get::<_, Option<String>>(9)?,
-                        row.get::<_, Option<String>>(10)?,
-                    ),
-                    row.get::<_, Option<String>>(11)?,
-                ))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()
-    })
-    .map_err(|error| error.to_string())?
-    .into_iter()
-    .map(
-        |(id, item, (mode, state), (queued, finished), note, attempt, firing, taker, agent)| {
-            let automation = match taker {
-                (Some(id), Some(name)) => Some(Taker {
-                    id: parse(id)?,
-                    name,
-                }),
-                _ => None,
-            };
-            Ok(Row {
-                entry: Entry {
-                    id: parse(id.clone())?,
-                    item: serde_json::from_str(&item).map_err(|error| {
+        )
+        .and_then(|mut query| {
+            query
+                .query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        (row.get::<_, String>(2)?, row.get::<_, String>(3)?),
+                        (row.get::<_, u64>(4)?, row.get::<_, Option<u64>>(5)?),
+                        row.get::<_, Option<String>>(6)?,
+                        row.get::<_, String>(7)?,
+                        row.get::<_, Option<String>>(8)?,
+                        (
+                            row.get::<_, Option<String>>(9)?,
+                            row.get::<_, Option<String>>(10)?,
+                        ),
+                        row.get::<_, Option<String>>(11)?,
+                    ))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()
+        })
+        .map_err(|error| error.to_string())?;
+    Ok(rows
+        .into_iter()
+        .map(
+            |(id, item, (mode, state), (queued, finished), note, attempt, firing, taker, agent)| {
+                let row = (|| -> Result<Row, String> {
+                    let automation = match taker {
+                        (Some(id), Some(name)) => Some(Taker {
+                            id: parse(id)?,
+                            name,
+                        }),
+                        _ => None,
+                    };
+                    let Marked {
+                        item: named,
+                        queued_by,
+                    } = serde_json::from_str(&item).map_err(|error| {
                         format!("An item of the steward queue can't be read: {error}")
-                    })?,
-                    mode: parse(mode)?,
-                    state: parse(state)?,
-                    queued_at_unix_ms: queued,
-                    finished_at_unix_ms: finished,
-                    automation,
-                    firing: firing.map(parse).transpose()?,
-                    agent: agent.map(parse).transpose()?,
-                    note,
-                },
-                id,
-                attempt: parse(attempt)?,
-            })
-        },
-    )
-    .collect()
+                    })?;
+                    Ok(Row {
+                        entry: Entry {
+                            id: parse(id.clone())?,
+                            item: named,
+                            mode: parse(mode)?,
+                            state: parse(state)?,
+                            queued_at_unix_ms: queued,
+                            queued_by,
+                            finished_at_unix_ms: finished,
+                            automation,
+                            firing: firing.map(parse).transpose()?,
+                            agent: agent.map(parse).transpose()?,
+                            note,
+                        },
+                        id: id.clone(),
+                        attempt: parse(attempt)?,
+                    })
+                })();
+                Stored {
+                    id,
+                    item,
+                    finished: finished.is_some(),
+                    row,
+                }
+            },
+        )
+        .collect())
 }
 
 fn next_position(tx: &Transaction<'_>) -> Result<i64, String> {
@@ -323,18 +372,20 @@ pub(super) fn settle(tx: &Connection, automation: &Automation) -> Result<(), Str
                 .collect::<rusqlite::Result<_>>()
         })
         .map_err(|error| error.to_string())?;
-    for (id, _, record) in rows {
-        let firing: Option<Firing> = record
-            .as_deref()
-            .map(serde_json::from_str)
-            .transpose()
-            .map_err(|error| error.to_string())?;
-        let standing = match &firing {
-            Some(firing) => Standing::of(
-                automation,
-                firing,
-                super::automations::run_said(tx, firing)?,
-            ),
+    for (id, firing, record) in rows {
+        let standing = match record {
+            Some(record) => {
+                let read = serde_json::from_str::<Firing>(&record);
+                // An item whose run can't be read goes on saying what it did.
+                let Some(firing) = readable("automation_firings", &firing, read) else {
+                    continue;
+                };
+                Standing::of(
+                    automation,
+                    &firing,
+                    super::automations::run_said(tx, &firing)?,
+                )
+            }
             None => Standing::Ended {
                 state: State::NeedsMe,
                 note: Some("Its run is no longer in the automation's history".into()),
@@ -385,8 +436,15 @@ enum Standing {
 impl Standing {
     /// `said` is how the last of what the run's agent said reads on a line.
     fn of(automation: &Automation, firing: &Firing, said: Option<String>) -> Self {
-        let note = firing.diagnostic.clone();
+        let note = firing.note().map(str::to_owned);
         let finished_ms = firing.finished_ms.unwrap_or(automation.updated_ms);
+        // That a run ended is no proof that it did what it was asked, so what
+        // its agent said is given as its own words.
+        let with_said = |why: Option<String>| {
+            let said = said.map(|said| format!("When its run ended, its agent said: “{said}”"));
+            let notes: Vec<_> = why.into_iter().chain(said).collect();
+            (!notes.is_empty()).then(|| notes.join(". "))
+        };
         let ended = |state, note| Self::Ended {
             state,
             note,
@@ -404,20 +462,24 @@ impl Standing {
                 state: State::NeedsMe,
                 note,
             },
-            // That it ended is no proof that it did what it was asked, so
-            // what its agent said is given as its own words.
+            FiringState::Succeeded if firing.awaits_subagents() => Self::Held {
+                state: State::Running,
+                note: None,
+            },
             FiringState::Succeeded => {
                 let stopped =
                     note.filter(|note| note.starts_with(crate::automations::STOPPED_WITH_IT));
-                let said = said.map(|said| format!("When its run ended, its agent said: “{said}”"));
-                let notes: Vec<_> = stopped.into_iter().chain(said).collect();
-                ended(State::Done, (!notes.is_empty()).then(|| notes.join(". ")))
+                ended(State::Done, with_said(stopped))
             }
+            // As in the run's history, a reason of its own says it alone: an
+            // error can be the last of what the agent said too.
             FiringState::Interrupted => ended(
                 State::NeedsMe,
-                Some(note.unwrap_or_else(|| {
-                    "Its run was cut off. See how far it came, then queue it again".into()
-                })),
+                note.or_else(|| {
+                    with_said(Some(
+                        "Its run was cut off. See how far it came, then queue it again".into(),
+                    ))
+                }),
             ),
             FiringState::Skipped | FiringState::Failed | FiringState::Cancelled => {
                 let unwanted = !automation.enabled
@@ -435,8 +497,8 @@ impl Standing {
                     }
                 } else {
                     let note = note.or_else(|| {
-                        (firing.state == FiringState::Cancelled)
-                            .then(|| "Its run was stopped".into())
+                        let stopped = firing.state == FiringState::Cancelled;
+                        with_said(stopped.then(|| "Its run was stopped".into()))
                     });
                     ended(State::Failed, note)
                 }
@@ -557,16 +619,32 @@ impl Registry {
             .collect())
     }
 
-    /// Queues `items` in this order; see
-    /// [`Request::Mark`](crate::candidates::steward::Request::Mark).
+    /// Queues `items` in this order for the person, or for the agent in the
+    /// session `by`; see [`Request::Mark`](crate::candidates::steward::Request::Mark).
     pub(crate) fn mark_for_steward(
         &mut self,
         items: &[ItemRef],
         mode: Mode,
+        by: Option<TerminalId>,
         now_ms: u64,
     ) -> Result<(), String> {
         self.change_steward_queue(|tx| {
-            let mut known = rows(tx)?;
+            let mut known = Vec::new();
+            for stored in all_rows(tx)? {
+                match stored.row {
+                    Ok(row) => known.push(row),
+                    Err(_) if stored.finished => {}
+                    // One that waits or runs may be of these, which a second
+                    // item of it would have run twice.
+                    Err(error) => {
+                        let another = serde_json::from_str::<ItemRef>(&stored.item)
+                            .is_ok_and(|other| !items.iter().any(|item| same_work(&other, item)));
+                        if !another {
+                            return Err(error);
+                        }
+                    }
+                }
+            }
             let mut changed = false;
             for item in items {
                 let found = known.iter().position(|row| row.entry.is(item));
@@ -576,6 +654,10 @@ impl Registry {
                         continue;
                     }
                     if row.entry.state == State::Queued {
+                        // Asking for the same again leaves it whose it was.
+                        if row.entry.mode != mode {
+                            row.entry.queued_by = by;
+                        }
                         row.entry.mode = mode;
                         // A run about to start on what it was before finds it
                         // gone, rather than merge what is no longer to be.
@@ -586,7 +668,7 @@ impl Registry {
                             params![
                                 row.id,
                                 word(mode)?,
-                                encode(item)?,
+                                encode(item, row.entry.queued_by)?,
                                 Uuid::new_v4().to_string()
                             ],
                         )
@@ -605,7 +687,7 @@ impl Registry {
                      VALUES (?1, ?2, ?3, ?4, 'queued', ?5, ?6)",
                     params![
                         id.to_string(),
-                        encode(item)?,
+                        encode(item, by)?,
                         word(mode)?,
                         next_position(tx)?,
                         now_ms,
@@ -621,6 +703,7 @@ impl Registry {
                         mode,
                         state: State::Queued,
                         queued_at_unix_ms: now_ms,
+                        queued_by: by,
                         finished_at_unix_ms: None,
                         automation: None,
                         firing: None,
@@ -778,13 +861,58 @@ impl Registry {
             .map_err(|error| error.to_string())
     }
 
+    /// The items marked without a pull request that a run has or had lately,
+    /// with the one [`steward_item_opened`] noted.
+    ///
+    /// [`steward_item_opened`]: Self::steward_item_opened
+    pub(crate) fn steward_items_to_note(
+        &self,
+        now_ms: u64,
+    ) -> Result<Vec<(Uuid, ItemRef)>, String> {
+        let items: Vec<(String, String)> = self
+            .db
+            .prepare_cached(
+                "SELECT id, item FROM automation_steward_queue
+                     WHERE firing IS NOT NULL
+                       AND ((json_extract(item, '$.pull_request') IS NULL
+                             AND (finished_ms IS NULL OR finished_ms >= ?1))
+                            OR (json_extract(item, '$.noted') IS NOT NULL
+                                AND (finished_ms IS NULL OR finished_ms >= ?2)))",
+            )
+            .and_then(|mut query| {
+                query
+                    .query_map(
+                        [OPENED_WITHIN_MS, REPLACED_WITHIN_MS]
+                            .map(|within| now_ms.saturating_sub(within)),
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )?
+                    .collect::<rusqlite::Result<_>>()
+            })
+            .map_err(|error| error.to_string())?;
+        let mut noted = Vec::new();
+        for (id, item) in items {
+            let item = serde_json::from_str::<ItemRef>(&item);
+            if let Some(item) = readable("automation_steward_queue", &id, item) {
+                noted.push((parse(id)?, item));
+            }
+        }
+        Ok(noted)
+    }
+
     /// Has an item marked by its branch, and since taken by a run, known by the
-    /// pull request opened from it as well.
+    /// pull request opened from it as well. `noted` in its record tells that
+    /// from one the person marked, which stays; another may take its place.
+    /// One that is in the queue by itself is left to its own item.
     pub(crate) fn steward_item_opened(&mut self, id: Uuid, address: &str) -> Result<(), String> {
         self.db
             .execute(
-                "UPDATE automation_steward_queue SET item = json_set(item, '$.pull_request', ?2)
-                     WHERE id = ?1 AND json_extract(item, '$.pull_request') IS NULL",
+                "UPDATE automation_steward_queue
+                     SET item = json_set(item, '$.pull_request', ?2, '$.noted', json('true'))
+                     WHERE id = ?1
+                       AND (json_extract(item, '$.pull_request') IS NULL
+                            OR json_extract(item, '$.noted') IS NOT NULL)
+                       AND NOT EXISTS(SELECT 1 FROM automation_steward_queue
+                           WHERE json_extract(item, '$.pull_request') = ?2)",
                 params![id.to_string(), address],
             )
             .map(drop)
@@ -868,6 +996,10 @@ fn delete(tx: &Transaction<'_>, id: &str) -> Result<(), String> {
         .map_err(|error| error.to_string())
 }
 
-fn encode(item: &ItemRef) -> Result<String, String> {
-    serde_json::to_string(item).map_err(|error| error.to_string())
+fn encode(item: &ItemRef, queued_by: Option<TerminalId>) -> Result<String, String> {
+    serde_json::to_string(&Marked {
+        item: item.clone(),
+        queued_by,
+    })
+    .map_err(|error| error.to_string())
 }

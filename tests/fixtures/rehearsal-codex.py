@@ -161,7 +161,7 @@ def scenario_class(peer, storage, listener):
                     or not {"thread", "child", "latest"} <= set(state)
                     or set(state) - {"thread", "child", "grandchild", "second", "latest",
                                      "child_latest", "second_latest", "child_turns", "earlier", "interrupting",
-                                     "model", "reasoning"}):
+                                     "model", "reasoning", "permissions", "goal", "goal_turns"}):
                 raise ValueError("invalid persisted rehearsal app-server state")
             model = state.get("model", "fixture-mini")
             reasoning = state.get("reasoning")
@@ -169,6 +169,14 @@ def scenario_class(peer, storage, listener):
                 raise ValueError("invalid persisted rehearsal model")
             if reasoning is not None and (not isinstance(reasoning, str) or not reasoning):
                 raise ValueError("invalid persisted rehearsal reasoning effort")
+            permissions = state.get("permissions", {})
+            # The peer keeps whichever of these a request named.
+            settings = {"approvalPolicy": str, "approvalsReviewer": str, "sandbox": dict,
+                        "activePermissionProfile": (dict, type(None))}
+            if not isinstance(permissions, dict) or not all(
+                    name in settings and isinstance(value, settings[name])
+                    for name, value in permissions.items()):
+                raise ValueError("invalid persisted rehearsal permissions")
             thread_path(state["thread"])
             thread_path(state["child"])
             for thread in ("grandchild", "second"):
@@ -187,6 +195,9 @@ def scenario_class(peer, storage, listener):
             earlier = state.get("earlier", [])
             if not isinstance(earlier, list) or not all(isinstance(turn, dict) for turn in earlier):
                 raise ValueError("invalid persisted rehearsal earlier turns")
+            goal, goal_turns = state.get("goal"), state.get("goal_turns", 0)
+            if (goal is not None and not isinstance(goal, dict)) or type(goal_turns) is not int:
+                raise ValueError("invalid persisted rehearsal goal")
             self.restore(state)
 
         def save(self):

@@ -170,6 +170,8 @@ pub(in crate::host) fn reopen_parked(
             registry,
             agent.id,
             Some((parked, pane.cloned())),
+            false,
+            OPENING_SAVED,
         )?;
         return super::resolve_upgrade(host, source).map(Some);
     }
@@ -198,6 +200,7 @@ pub(in crate::host) fn reopen_parked(
         parked: Some(parked),
         pane: Some(pane.clone()),
         managed: false,
+        patience: OPENING_SAVED,
     };
     let (_, published) = start_publishing(
         host,
@@ -212,6 +215,7 @@ pub(in crate::host) fn reopen_parked(
         None,
         Some(&reconnect),
         None,
+        None,
     )?
     .into_response(host)?;
     drop(published);
@@ -220,7 +224,13 @@ pub(in crate::host) fn reopen_parked(
 
 /// Resolve may reopen the exact registered conversation after a daemon loss.
 /// An unowned saved pane still has an attachment-only Resolve operation.
-pub(in crate::host) fn restore(host: &SharedHost, source: &Session) -> Result<bool, ProtocolError> {
+/// `patience` is how long its provider may take to open the conversation, by
+/// who waits for it.
+pub(in crate::host) fn restore(
+    host: &SharedHost,
+    source: &Session,
+    patience: Duration,
+) -> Result<bool, ProtocolError> {
     if source.launch.provider != Provider::Codex {
         return Ok(false);
     }
@@ -229,24 +239,73 @@ pub(in crate::host) fn restore(host: &SharedHost, source: &Session) -> Result<bo
     };
     let starts = agent_execution::start_gate(host, agent.id);
     let _starting = starts.lock().unwrap_or_else(|p| p.into_inner());
-    restore_under_start_gate(host, source, registry, agent.id)
+    restore_managed(host, source, registry, agent.id, None, false, patience)
 }
 
+/// Resume a finished run's conversation for a start from its saved transcript,
+/// under the agent that still holds it. The daemon that ran it is gone, so the
+/// agent moves to the new provider only once that has opened the thread.
+/// `None` leaves the start to the ordinary path.
+pub(super) fn resume_finished_run(
+    host: &SharedHost,
+    client: ClientId,
+    reader: &Session,
+) -> Result<Option<Session>, ProtocolError> {
+    if !reader.owns_codex_listener() {
+        return Ok(None);
+    }
+    let Some((registry, agent)) = binding(host, reader.id)? else {
+        return Ok(None);
+    };
+    // A managed prompt or resume already holds this gate.
+    let gate = (client != agent_execution::EXECUTION_CLIENT)
+        .then(|| agent_execution::start_gate(host, agent.id));
+    let _start = gate
+        .as_ref()
+        .map(|gate| gate.lock().unwrap_or_else(|p| p.into_inner()));
+    let finished = registry
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .finished_run_source(reader)
+        .map_err(retryable_unavailable)?;
+    let Some(mut finished) = finished.filter(|finished| finished.proof != reader.proof) else {
+        return Ok(None);
+    };
+    finished.native_continuity = chat::NativeContinuity::ReconnectOnly;
+    validate_proof(reader.proof.as_ref(), host.proof())?;
+    restore_managed(
+        host,
+        &finished,
+        registry,
+        agent.id,
+        None,
+        true,
+        OPENING_SAVED,
+    )?;
+    super::resolve_upgrade(host, &finished).map(Some)
+}
+
+/// [`restore`] for a prompt or a resume that waits for the conversation and
+/// already holds the agent's start gate.
 pub(in crate::host) fn restore_under_start_gate(
     host: &SharedHost,
     source: &Session,
     registry: SharedRegistry,
     agent: AgentId,
 ) -> Result<bool, ProtocolError> {
-    restore_managed(host, source, registry, agent, None)
+    restore_managed(host, source, registry, agent, None, false, OPENING_SAVED)
 }
 
+/// `over_transcript` has the provider replace the saved transcript this daemon
+/// may show of a finished run. Anything else leaves that standing.
 fn restore_managed(
     host: &SharedHost,
     source: &Session,
     registry: SharedRegistry,
     agent: AgentId,
     parked: Option<(CodexParkedProof, Option<PaneResumeOrigin>)>,
+    over_transcript: bool,
+    patience: Duration,
 ) -> Result<bool, ProtocolError> {
     let gate = agent_execution::agent_gate(host, agent);
     let _dispatch = gate.lock().unwrap_or_else(|p| p.into_inner());
@@ -259,7 +318,11 @@ fn restore_managed(
     // waited. Its exact alias is checked by resolve_upgrade.
     let proof = {
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
-        if state.chats.contains_key(&source.id) {
+        if state
+            .chats
+            .get(&source.id)
+            .is_some_and(|record| !(over_transcript && record.handle().is_read_only_history()))
+        {
             return Ok(true);
         }
         state.proof().clone()
@@ -267,6 +330,13 @@ fn restore_managed(
     let Some(HostedSession::Chat(previous)) = &agent.session else {
         return Err(unavailable("The agent no longer has this conversation"));
     };
+    let mut previous = previous.clone();
+    if over_transcript {
+        // The run ended and its provider with it, so none is left to rejoin,
+        // and another version of Codex may take the thread up.
+        previous.native_continuity = chat::NativeContinuity::ReconnectOnly;
+    }
+    let previous = &previous;
     let allowed = if parked.is_some() {
         !agent.closed && agent.console.is_none() && previous == source
     } else {
@@ -297,6 +367,7 @@ fn restore_managed(
         parked,
         pane,
         managed: true,
+        patience,
     };
     host.execution_startups()
         .insert(agent.id, (successor, context.clone()));
@@ -312,6 +383,7 @@ fn restore_managed(
         None,
         None,
         Some(&reconnect),
+        None,
         None,
     )
     .and_then(|started| started.into_response(host));
@@ -340,6 +412,25 @@ pub(super) struct Reconnect {
     pub(super) parked: Option<CodexParkedProof>,
     pub(super) pane: Option<PaneResumeOrigin>,
     managed: bool,
+    /// How long the provider may take to open the saved conversation.
+    pub(super) patience: Duration,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Lets a test meet a reconnect on its own thread as the wait for its
+    /// provider begins. Given the reconnect's patience, it returns what is
+    /// left of it, so that a test need not sleep through the rest.
+    pub(in crate::host) static CONFIRMING: std::cell::RefCell<Option<Box<dyn FnOnce(Duration) -> Duration>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(super) fn confirming(patience: Duration) -> Duration {
+    match CONFIRMING.take() {
+        Some(hook) => hook(patience),
+        None => patience,
+    }
 }
 
 impl Reconnect {

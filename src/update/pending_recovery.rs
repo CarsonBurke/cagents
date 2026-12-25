@@ -4,6 +4,7 @@ use super::*;
 use crate::{
     daemon::lease_handoff::LeaseHandoff,
     model::HostSessionProof,
+    upgrade::handoff::Phase,
     upgrade::recovery::{
         PendingRecovery, RetirementAcquisition, RetirementGuard, pending_retirement,
     },
@@ -57,7 +58,9 @@ pub(crate) fn run(
             "The serving background service is finishing the previous update. Your saved work was kept; retry after it finishes",
         ));
     };
-    let (pending, archived) = match PendingRecovery::inspect().map_err(invalid)? {
+    let explain = |error: String, phase| invalid(stuck::explain(error, phase, &cli, Locks::Held));
+    let inspected = PendingRecovery::inspect().map_err(|error| explain(error, Phase::Restoring))?;
+    let (pending, archived) = match inspected {
         Some(pending) => (pending, false),
         None => (
             PendingRecovery::inspect_archived(checkpoint, &daemon)
@@ -69,6 +72,13 @@ pub(crate) fn run(
         ),
     };
     let pending = match original_census {
+        // The refusal that named this command can also name a file that is gone.
+        Some(path) if matches!(path.try_exists(), Ok(false)) => {
+            return Err(explain(
+                "The original installer census is unavailable".into(),
+                Phase::Prepared,
+            ));
+        }
         Some(path) => pending.with_original_census(path).map_err(invalid)?,
         None => pending,
     };
@@ -492,7 +502,7 @@ fn report(receipt: &recovery::Receipt) -> String {
             paused_chats,
             ..
         } => format!(
-            "The target background service is Ready with {terminals} live terminals and {chats} live chats. Paused: {} terminals, {} chats; these remain available for explicit continuation, and their providers were not started.",
+            "The target background service is Ready with {terminals} live terminals and {chats} live chats. Paused: {} terminals, {} chats; these remain available for explicit continuation, and their providers were not started. Messages between sessions, scheduled runs, automations and the Work board stay off until this background service has been restarted once: run `cagents daemon restart`, which first says what it would interrupt.",
             paused_terminals.len(),
             paused_chats.len()
         ),
@@ -516,6 +526,7 @@ fn select_target(layout: &InstallLayout) -> Result<(), UpdateError> {
     {
         return Ok(());
     }
+    let _lock = crate::install_guard::leave_current(&layout.prefix, &layout.version_root)?;
     let relative = layout
         .version_root
         .strip_prefix(&layout.prefix)
@@ -546,6 +557,32 @@ fn reserve_worker_descriptor(worker: &File) -> Result<File, UpdateError> {
 
 #[cfg(all(test, not(any(feature = "host", feature = "ui"))))]
 mod tests {
+    /// The recovered daemon starts none of these by itself; see `recovery_only`
+    /// where the daemon starts.
+    #[test]
+    fn a_recovery_says_what_stays_off_until_a_restart() {
+        let receipt = serde_json::from_value(serde_json::json!({
+            "version": 1,
+            "transaction": "transaction",
+            "census_digest": "digest",
+            "outcome": {
+                "state": "usable",
+                "serving": crate::model::HostSessionProof {
+                    host_session_id: crate::model::HostSessionId::new("recovered"),
+                    boot_id: crate::model::BootId::new("boot"),
+                    host_incarnation: crate::model::HostIncarnation::new("recovered"),
+                },
+                "terminals": 2,
+                "chats": 1,
+            },
+        }))
+        .unwrap();
+        let message = super::report(&receipt);
+        assert!(message.contains("2 live terminals"), "{message}");
+        assert!(message.contains("scheduled runs"), "{message}");
+        assert!(message.contains("`cagents daemon restart`"), "{message}");
+    }
+
     #[test]
     fn an_archived_recovery_only_changes_its_own_incomplete_job() {
         use super::*;

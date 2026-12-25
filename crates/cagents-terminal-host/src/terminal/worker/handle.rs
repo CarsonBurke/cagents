@@ -42,6 +42,16 @@ impl TerminalHandle {
     pub fn holder_identity(&self) -> Option<&super::super::holder::Record> {
         self.inner.published.holder_identity.get()
     }
+    /// Whether the program in this terminal ran before this worker, so that
+    /// what was typed there earlier isn't known.
+    pub fn was_adopted(&self) -> bool {
+        self.inner.published.adopted.load(Ordering::Acquire)
+    }
+    /// Whether the terminal has been handed every input accepted for it. The
+    /// program in it may not have read it yet.
+    pub fn input_written(&self) -> bool {
+        self.inner.published.input_storage.is_free()
+    }
     /// Run this terminal's ordinary shutdown within `budget` instead of the
     /// product's. Set it before shutdown starts.
     #[cfg(test)]
@@ -211,10 +221,11 @@ impl TerminalHandle {
         // are low-volume metadata; an unbounded queue avoids either dropping a
         // terminal exit/error or deadlocking teardown behind the UI receiver.
         let (event_tx, event_rx) = crossbeam_channel::unbounded();
-        let published = Arc::new(PublishedState::new(
-            config.initially_visible,
-            Arc::new(wake),
-        ));
+        let mut published = PublishedState::new(config.initially_visible, Arc::new(wake));
+        if let Some(execution) = config.adoption.as_deref().and_then(typed::execution_behind) {
+            published.execution_instance = execution;
+        }
+        let published = Arc::new(published);
         // Cleanup capacity/service failure refuses before any actual worker,
         // holder or provider exists. A retired screen does not retain admission.
         let join_owner = joins::JoinOwner::new(
@@ -227,6 +238,9 @@ impl TerminalHandle {
         let (begin, admitted) = crossbeam_channel::bounded(1);
         published
             .startup_unresolved
+            .store(config.adoption.is_some(), Ordering::Release);
+        published
+            .adopted
             .store(config.adoption.is_some(), Ordering::Release);
         published
             .startup_parked
@@ -796,6 +810,13 @@ impl TerminalHandle {
         self.inner.published.completed_without_status.get()
     }
 
+    /// Published before completion for both status-bearing and status-less
+    /// exits so projections and SQLite publication observe the exit status
+    /// immediately on `is_completed()`.
+    pub fn completed_exit(&self) -> Option<&TerminalExit> {
+        self.inner.published.completed_exit.get()
+    }
+
     /// A status-less exit can still owe a read-only session cleanup check.
     /// This admits a recheck of the original worker, never a signal to jobs.
     pub fn observed_exit_without_status(&self) -> bool {
@@ -858,6 +879,8 @@ impl TerminalHandle {
         Arc::ptr_eq(&self.inner, &other.inner)
     }
 
+    /// Names what this terminal runs, alike for every daemon that takes it up
+    /// after this one.
     pub fn execution_instance(&self) -> uuid::Uuid {
         self.inner.published.execution_instance
     }
@@ -1061,12 +1084,107 @@ impl TerminalHandle {
         *current = Some(observer);
     }
 
-    pub fn input(&self, bytes: impl Into<Vec<u8>>) -> Result<(), TerminalSendError> {
-        let bytes = bytes.into();
-        if bytes == [3] {
-            return self.try_command(Command::Interrupt(None));
+    /// What this terminal runs, and what it knows of `writer`, which keeps no
+    /// input below `first`.
+    pub fn begin_typing(&self, writer: Uuid, first: u64) -> Result<TypingReply, TerminalSendError> {
+        let ledger = self.ledger()?;
+        Ok(TypingReply {
+            execution: ledger.execution(),
+            taken: true,
+            known: ledger.begin(writer, first)?,
+        })
+    }
+
+    /// The right to type the input of this number, unless it was taken before
+    /// or can't be yet.
+    pub fn claim_input(&self, number: InputNumber) -> Result<Claimed<'_>, TerminalSendError> {
+        self.ledger()?.claim(number)
+    }
+
+    pub fn type_in(
+        &self,
+        input: TypedInput,
+        claim: InputClaim<'_>,
+    ) -> Result<(), TerminalSendError> {
+        let interrupts = input.is_interrupt();
+        let typed = claim.typed.as_ref();
+        if interrupts && typed.is_some_and(|typed| typed.is_torn()) {
+            // The program may have it, and can take a second one as the wish
+            // to end it.
+            return Ok(());
         }
-        self.try_command(Command::Input(bytes))
+        let sent = self.try_numbered(self.typed_command(input), typed.cloned());
+        match typed {
+            Some(typed) if sent.is_err() => typed.refuse(),
+            Some(typed) if interrupts => typed.overtake(),
+            _ => {}
+        }
+        sent
+    }
+
+    /// What this terminal runs, and what it knows of `writer`.
+    pub fn typing(&self, writer: Uuid) -> Result<TypingReply, TerminalSendError> {
+        let ledger = self.ledger()?;
+        Ok(TypingReply {
+            execution: ledger.execution(),
+            taken: true,
+            known: ledger.known(writer),
+        })
+    }
+
+    fn ledger(&self) -> Result<&Arc<typed::Ledger>, TerminalSendError> {
+        self.inner
+            .published
+            .typed
+            .get()
+            .ok_or(TerminalSendError::Closed)
+    }
+
+    fn typed_command(&self, input: TypedInput) -> Command {
+        let interrupts = input.is_interrupt();
+        match input {
+            TypedInput::Bytes(_) if interrupts => Command::Interrupt(None),
+            TypedInput::Bytes(bytes) => Command::Input(bytes),
+            TypedInput::Paste { text, origin } => Command::Paste(text, origin),
+            TypedInput::Key(key) if interrupts => Command::Interrupt(Some(key)),
+            TypedInput::Key(mut key) => {
+                // Associated text belongs to a down/repeat, never to physical
+                // cleanup. Normalize before reserving or publishing the
+                // release admission.
+                if key.action == KeyAction::Release {
+                    key.text = None;
+                }
+                Command::Key(key)
+            }
+            TypedInput::Mouse(mouse) => Command::Mouse(mouse),
+            TypedInput::HeldKey(mut key) => {
+                key.action = KeyAction::Release;
+                key.text = None;
+                // A repeat since then is a press of this daemon's own.
+                if self.is_held(admission::Identity::key(&key)) {
+                    Command::Key(key)
+                } else {
+                    Command::OwedRelease(input_queue::Release::Key(key))
+                }
+            }
+            TypedInput::HeldButton(mut mouse) => {
+                mouse.action = MouseAction::Release;
+                match mouse.button {
+                    Some(button) if !self.is_held(admission::Identity::Mouse(button)) => {
+                        Command::OwedRelease(input_queue::Release::Mouse(mouse))
+                    }
+                    _ => Command::Mouse(mouse),
+                }
+            }
+        }
+    }
+
+    fn is_held(&self, identity: admission::Identity) -> bool {
+        self.inner.published.cleanup_pool.find(identity).is_some()
+    }
+
+    pub fn input(&self, bytes: impl Into<Vec<u8>>) -> Result<(), TerminalSendError> {
+        self.type_in(TypedInput::Bytes(bytes.into()), InputClaim::default())
     }
 
     pub fn paste(
@@ -1074,23 +1192,16 @@ impl TerminalHandle {
         text: impl Into<String>,
         origin: PasteOrigin,
     ) -> Result<(), TerminalSendError> {
-        self.try_command(Command::Paste(text.into(), origin))
+        let text = text.into();
+        self.type_in(TypedInput::Paste { text, origin }, InputClaim::default())
     }
 
-    pub fn key(&self, mut key: KeyInput) -> Result<(), TerminalSendError> {
-        // Associated text belongs to a down/repeat, never to physical cleanup.
-        // Normalize before reserving or publishing the release admission.
-        if key.action == KeyAction::Release {
-            key.text = None;
-        }
-        if matches!(key.action, KeyAction::Press | KeyAction::Repeat) && is_interrupt_key(&key) {
-            return self.try_command(Command::Interrupt(Some(key)));
-        }
-        self.try_command(Command::Key(key))
+    pub fn key(&self, key: KeyInput) -> Result<(), TerminalSendError> {
+        self.type_in(TypedInput::Key(key), InputClaim::default())
     }
 
     pub fn mouse(&self, mouse: MouseInput) -> Result<(), TerminalSendError> {
-        self.try_command(Command::Mouse(mouse))
+        self.type_in(TypedInput::Mouse(mouse), InputClaim::default())
     }
 
     pub fn focus(&self, focused: bool) -> Result<(), TerminalSendError> {
@@ -1617,10 +1728,19 @@ impl TerminalHandle {
                     if let Err(detail) = family.kill(deadline) {
                         return unconfirmed_with_processes(&child, detail);
                     }
-                    match family.wait_until(deadline) {
-                        Ok(true) => {}
-                        Ok(false) => return unconfirmed_with_processes(&child, unconfirmed()),
+                    let ended = match family.wait_until(deadline) {
+                        Ok(ended) => ended,
                         Err(detail) => return unconfirmed_with_processes(&child, detail),
+                    };
+                    match family.left_running(Instant::now()) {
+                        Ok(processes) if !processes.is_empty() => {
+                            return TerminalCloseResult::Unconfirmed {
+                                reason: close_processes::left_reason(&processes),
+                                processes,
+                            };
+                        }
+                        _ if ended => {}
+                        _ => return unconfirmed_with_processes(&child, unconfirmed()),
                     }
                     drop(family);
                     if let Err(detail) =
@@ -2003,6 +2123,14 @@ impl TerminalHandle {
     }
 
     pub(super) fn try_command(&self, command: Command) -> Result<(), TerminalSendError> {
+        self.try_numbered(command, None)
+    }
+
+    fn try_numbered(
+        &self,
+        command: Command,
+        typed: Option<Arc<typed::Typed>>,
+    ) -> Result<(), TerminalSendError> {
         if self.is_parked_for_update()
             || (self.startup_unresolved() && !matches!(command, Command::CloseChecked { .. }))
         {
@@ -2015,6 +2143,19 @@ impl TerminalHandle {
             .published
             .shutdown_requested
             .load(Ordering::Acquire)
+        {
+            return Err(TerminalSendError::Closed);
+        }
+        if self.inner.published.writer_failed.load(Ordering::Acquire)
+            && matches!(
+                command,
+                Command::Input(_)
+                    | Command::Paste(..)
+                    | Command::Key(_)
+                    | Command::Mouse(_)
+                    | Command::OwedRelease(_)
+                    | Command::Focus(_)
+            )
         {
             return Err(TerminalSendError::Closed);
         }
@@ -2034,6 +2175,7 @@ impl TerminalHandle {
                     | Command::Paste(..)
                     | Command::Key(_)
                     | Command::Mouse(_)
+                    | Command::OwedRelease(_)
                     | Command::Focus(_)
                     | Command::Resize(_)
                     | Command::Scroll(_)
@@ -2076,7 +2218,7 @@ impl TerminalHandle {
             return Err(TerminalSendError::Closed);
         }
         if let Command::Interrupt(key) = command {
-            return if published.request_interrupt(key) {
+            return if published.request_interrupt(key, typed) {
                 Ok(())
             } else {
                 Err(TerminalSendError::Closed)
@@ -2100,9 +2242,11 @@ impl TerminalHandle {
             // Settling sent the program every release it was owed, so an
             // update declined after this point resumes with those keys and
             // buttons already up. The view's own release then finds nothing
-            // to release and is dropped. That is the safer side: a key the
-            // program saw go up early costs at most a repeat, while one held
-            // across a handoff no view can release stays down for good.
+            // to release and is dropped, or goes to the next daemon, which
+            // can't know that and sends the program a second one. That is the
+            // safer side: a key the program saw go up early or twice costs at
+            // most a repeat, while one held across a handoff no view can
+            // release stays down for good.
             return Err(TerminalSendError::Closed);
         }
         if let Some((identity, KeyAction::Release)) = command_pair(&command) {
@@ -2119,6 +2263,13 @@ impl TerminalHandle {
                         releases.len() < admission::CLEANUP_LIMIT,
                         "each admitted press reserves its one cleanup slot"
                     );
+                    let command = match typed {
+                        Some(typed) => Command::Admitted {
+                            permit: published.priority_permit.numbered(Some(typed)),
+                            command: Box::new(command),
+                        },
+                        None => command,
+                    };
                     releases.push_back((claim, order.next_sequence(), command));
                     let _ = published.capture_tx.try_send(());
                 }
@@ -2146,10 +2297,6 @@ impl TerminalHandle {
         if order.handoff {
             return Err(TerminalSendError::Closed);
         }
-        let _input = matches!(
-            command,
-            Command::Input(_) | Command::Paste(..) | Command::Key(_) | Command::Mouse(_)
-        );
         let pair = command_pair(&command);
         let input_claim = match pair {
             Some((identity, KeyAction::Press)) => Some(
@@ -2179,7 +2326,11 @@ impl TerminalHandle {
         };
         let command = if matches!(
             command,
-            Command::Input(_) | Command::Paste(..) | Command::Key(_) | Command::Mouse(_)
+            Command::Input(_)
+                | Command::Paste(..)
+                | Command::Key(_)
+                | Command::Mouse(_)
+                | Command::OwedRelease(_)
         ) {
             Command::OrderedInput {
                 generation: order.generation,
@@ -2213,6 +2364,9 @@ impl TerminalHandle {
             .ok_or(TerminalSendError::Full)?;
         if let Some(storage) = storage {
             admission::Permit::attach_storage(&mut permit, storage);
+        }
+        if let Some(typed) = typed {
+            admission::Permit::attach_typed(&mut permit, typed);
         }
         self.inner.commands.send(Command::Admitted {
             permit,

@@ -3,7 +3,7 @@ use std::{collections::BTreeMap, path::Path};
 
 use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
 
-use super::{Entry, Left, State, Who};
+use super::{Entry, Left, Pick, State, Who};
 use crate::{chat::latest::Latest, model::TerminalId};
 
 const SCHEMA_VERSION: i32 = 2;
@@ -114,6 +114,16 @@ impl Store {
             tx.execute_batch("ALTER TABLE halted ADD COLUMN by_owner INTEGER NOT NULL DEFAULT 0;")
                 .map_err(failed)?;
         }
+        // Nor does this table. What those versions leave in it permits a chat a
+        // mode, and never gives it one.
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS picked_modes (
+                 conversation TEXT PRIMARY KEY NOT NULL,
+                 had TEXT,
+                 asked TEXT
+             ) WITHOUT ROWID;",
+        )
+        .map_err(failed)?;
         if version < SCHEMA_VERSION {
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)
                 .map_err(failed)?;
@@ -153,6 +163,7 @@ impl Store {
         let mut entries = BTreeMap::new();
         for row in rows {
             let (session, provider, conversation, state, commands, at) = row.map_err(failed)?;
+            let saw = |read| crate::host::try_out::saw("unfinished", &session, read);
             let failed = state == crate::chat::unfinished::FAILED;
             let settled = state == SETTLED;
             let state = match state.as_str() {
@@ -168,17 +179,22 @@ impl Store {
                 },
                 crate::chat::unfinished::CUT_OFF => State::Left(Left::CutOff),
                 crate::chat::unfinished::CRASHED => State::Left(Left::Crashed),
-                _ => continue,
+                _ => {
+                    saw(false);
+                    continue;
+                }
             };
-            let (Ok(session), Ok(provider), Ok(commands)) = (
+            let (Ok(id), Ok(provider), Ok(commands)) = (
                 session.parse(),
                 serde_json::from_str(&provider),
                 serde_json::from_str(&commands),
             ) else {
+                saw(false);
                 continue;
             };
+            saw(true);
             entries.insert(
-                session,
+                id,
                 Entry {
                     provider,
                     conversation,
@@ -202,12 +218,29 @@ impl Store {
         let rows = statement
             .query_map([], |row| {
                 let who = if row.get(1)? { Who::Owner } else { Who::Person };
-                Ok(row.get::<_, String>(0)?.parse().ok().map(|id| (id, who)))
+                let session: String = row.get(0)?;
+                let id = session.parse().ok();
+                crate::host::try_out::saw("halted", &session, id.is_some());
+                Ok(id.map(|id| (id, who)))
             })
             .map_err(failed)?;
         rows.filter_map(Result::transpose)
             .collect::<rusqlite::Result<_>>()
             .map_err(failed)
+    }
+
+    /// The permission modes somebody picked.
+    pub(super) fn load_picks(&mut self) -> Result<BTreeMap<String, Pick>, String> {
+        let mut statement = self
+            .0
+            .prepare("SELECT conversation, had, asked FROM picked_modes")
+            .map_err(failed)?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok((row.get(0)?, Pick::saved(row.get(1)?, row.get(2)?)))
+            })
+            .map_err(failed)?;
+        rows.collect::<rusqlite::Result<_>>().map_err(failed)
     }
 
     /// What each chat was last asked and last said.
@@ -242,20 +275,23 @@ impl Store {
         let mut all = Vec::new();
         for row in rows {
             let (session, latest) = row.map_err(failed)?;
-            if let Ok(session) = session.parse() {
-                all.push((session, latest));
+            let id = session.parse();
+            crate::host::try_out::saw("latest", &session, id.is_ok());
+            if let Ok(id) = id {
+                all.push((id, latest));
             }
         }
         Ok(all)
     }
 
     /// Remembers each chat as given, or forgets it, and who stopped each of
-    /// `halts`, if anyone did.
+    /// `halts`, if anyone did, and what was picked for each of `picks`.
     pub(super) fn write(
         &mut self,
         changes: &[(TerminalId, Option<Entry>)],
         halts: &[(TerminalId, Option<Who>)],
         latest: &[(TerminalId, Option<Latest>)],
+        picks: &[(String, Option<Pick>)],
         now: u64,
     ) -> Result<(), String> {
         let tx = self.0.transaction().map_err(failed)?;
@@ -267,6 +303,20 @@ impl Store {
                     params![session, *who == Who::Owner],
                 ),
                 None => tx.execute("DELETE FROM halted WHERE session = ?1", [session]),
+            }
+            .map_err(failed)?;
+        }
+        for (conversation, pick) in picks {
+            match pick.as_ref().map(Pick::to_save) {
+                Some((had, asked)) => tx.execute(
+                    "INSERT OR REPLACE INTO picked_modes (conversation, had, asked)
+                     VALUES (?1, ?2, ?3)",
+                    params![conversation, had, asked],
+                ),
+                None => tx.execute(
+                    "DELETE FROM picked_modes WHERE conversation = ?1",
+                    [conversation],
+                ),
             }
             .map_err(failed)?;
         }

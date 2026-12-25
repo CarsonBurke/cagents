@@ -89,7 +89,7 @@ fn chosen(launch: &LaunchRecipe, environment: impl Fn(&str) -> Option<String>) -
     };
     // A lifetime in the `env` of `.claude.json` needs no look: Claude Code
     // applies it over the inherited variable.
-    let Ok(mut files) = claude_permission_settings_files(&exact, &root, false) else {
+    let Ok(mut files) = claude_permission_settings_files(&exact, &root) else {
         return true;
     };
     // What the account's organization set, as Claude Code last fetched it.
@@ -156,7 +156,8 @@ fn decides(settings: &[u8]) -> bool {
         || settings.get("env").is_some_and(|variables| {
             DECIDING_VARIABLES
                 .iter()
-                .any(|name| variables.get(name).is_some())
+                // An empty one is set so that the project's doesn't count.
+                .any(|name| variables.get(name).is_some_and(|value| value != ""))
         })
 }
 
@@ -301,6 +302,11 @@ mod tests {
             ),
             (&["--settings", &theme], HOUR),
             (&["--settings", r#"{"theme":"dark"}"#], HOUR),
+            // Nothing goes elsewhere with these, which keep the project's out.
+            (
+                &["--settings", r#"{"env":{"ANTHROPIC_BASE_URL":""}}"#],
+                HOUR,
+            ),
             (&["--setting-sources", "short.json"], HOUR),
             (&["--settings"], HOUR),
         ] {

@@ -23,8 +23,10 @@ pub(super) struct State {
 
 #[derive(Clone, Copy)]
 enum Read {
-    /// Asked for at this time, and not answered yet.
-    Asked(Instant),
+    /// Asked for at this time, and not answered yet. `stale` is set when
+    /// [`State::wake`] arrives while this read is in flight, so its completion
+    /// skips resting and triggers an immediate reread.
+    Asked { at: Instant, stale: bool },
     /// Not asked for again before this time.
     Rests(Instant),
 }
@@ -36,10 +38,17 @@ impl State {
         self.left_out.remove(&project_id);
     }
 
-    /// Ends a project's rest, since what it holds is known to have changed.
+    /// Ends a project's rest, or marks an in-flight read stale so a fresh read
+    /// follows when it finishes, since what it holds is known to have changed.
     pub(super) fn wake(&mut self, project_id: ProjectId) {
-        if let Some(Read::Rests(_)) = self.projects.get(&project_id) {
-            self.projects.remove(&project_id);
+        match self.projects.get_mut(&project_id) {
+            Some(Read::Rests(_)) => {
+                self.projects.remove(&project_id);
+            }
+            Some(Read::Asked { stale, .. }) => {
+                *stale = true;
+            }
+            None => {}
         }
     }
 
@@ -55,7 +64,7 @@ impl State {
     /// are. `asked` is a read someone asked for, which doesn't wait.
     fn starts(&mut self, project_id: ProjectId, asked: bool, now: Instant) -> bool {
         let waits = match self.projects.get(&project_id) {
-            Some(Read::Asked(_)) => true,
+            Some(Read::Asked { .. }) => true,
             Some(Read::Rests(until)) => !asked && now < *until,
             None => false,
         };
@@ -66,17 +75,32 @@ impl State {
         if waits || outdated {
             return false;
         }
-        self.projects.insert(project_id, Read::Asked(now));
+        self.projects.insert(
+            project_id,
+            Read::Asked {
+                at: now,
+                stale: false,
+            },
+        );
         true
     }
 
-    fn finished(&mut self, project_id: ProjectId, outdated: bool, now: Instant) {
-        if let Some(read) = self.projects.get_mut(&project_id)
-            && let Read::Asked(at) = *read
-        {
-            *read = Read::Rests(now + now.saturating_duration_since(at) * REST);
-        }
+    /// Records the end of an in-flight read and returns whether another read
+    /// is owed immediately because [`Self::wake`] arrived while it ran.
+    fn finished(&mut self, project_id: ProjectId, outdated: bool, now: Instant) -> bool {
         self.outdated = outdated.then_some(now);
+        let Some(&Read::Asked { at, stale }) = self.projects.get(&project_id) else {
+            return false;
+        };
+        if stale {
+            self.projects.remove(&project_id);
+            return !outdated;
+        }
+        self.projects.insert(
+            project_id,
+            Read::Rests(now + now.saturating_duration_since(at) * REST),
+        );
+        false
     }
 }
 
@@ -91,7 +115,10 @@ impl Cagents {
         let Some(project) = self.sidebar_model.project(project_id) else {
             return Task::none();
         };
-        if project.kind != ProjectKind::Git || project.worktrees.is_empty() {
+        if project.kind != ProjectKind::Git
+            || project.worktrees.is_empty()
+            || self.project_ui.closed.contains(&project.repository)
+        {
             return Task::none();
         }
         let request = RepositoryRequest::Statuses {
@@ -131,19 +158,31 @@ impl Cagents {
         &mut self,
         project_id: ProjectId,
         result: Result<Vec<(PathBuf, StatusSnapshot)>, String>,
-    ) {
+    ) -> Task<Message> {
         let outdated =
             matches!(&result, Err(error) if cagents_source_control::predates_request(error));
-        self.device_ui
+        let reread = self
+            .device_ui
             .statuses
             .finished(project_id, outdated, Instant::now());
-        let statuses = match result {
-            Ok(statuses) => statuses,
+        match result {
+            Ok(statuses) => self.apply_device_statuses(project_id, statuses),
             Err(error) => {
                 tracing::debug!(%error, "a device's checkouts weren't read");
-                return;
             }
-        };
+        }
+        if reread {
+            self.read_device_statuses(project_id, false)
+        } else {
+            Task::none()
+        }
+    }
+
+    fn apply_device_statuses(
+        &mut self,
+        project_id: ProjectId,
+        statuses: Vec<(PathBuf, StatusSnapshot)>,
+    ) {
         // The Changes panel reads its own checkout sooner and in full.
         let panel = self
             .sidebar_model
@@ -232,9 +271,118 @@ mod tests {
         assert!(state.starts(project, false, start));
         state.wake(project);
         assert!(!state.starts(project, false, start), "still being read");
-        state.finished(project, false, start + Duration::from_secs(5));
+        assert!(
+            state.finished(project, false, start + Duration::from_secs(5)),
+            "a wake during an in-flight read requests an immediate reread"
+        );
+        assert!(state.starts(project, false, start + Duration::from_secs(5)));
+        assert!(!state.finished(project, false, start + Duration::from_secs(6)));
+        assert!(!state.starts(project, false, start + Duration::from_secs(7)));
         state.wake(project);
-        assert!(state.starts(project, false, start + Duration::from_secs(6)));
+        assert!(state.starts(project, false, start + Duration::from_secs(7)));
+    }
+
+    fn remote_project_app() -> (Cagents, ProjectId) {
+        let mut app = super::super::tests::context_inspector_test_app(false);
+        let project_id = ProjectId::new();
+        let key = ActiveWorktreeKey {
+            project_id,
+            worktree_id: crate::model::WorktreeId::new(),
+            canonical_path: PathBuf::from("/remote/repo"),
+        };
+        app.sidebar_model = SidebarModel::ready(
+            sidebar::SidebarMode::Expanded,
+            vec![sidebar::SidebarProject::new(
+                project_id,
+                crate::repository::RepositoryId::new(),
+                "Remote".into(),
+                PathBuf::from("/remote/repo/.git"),
+                vec![sidebar::test_support::panel_worktree(&key, "main")],
+                Vec::new(),
+            )],
+        );
+        (app, project_id)
+    }
+
+    #[test]
+    fn waking_during_an_in_flight_read_schedules_a_follow_up_read() {
+        let (mut app, project_id) = remote_project_app();
+        let initial = app.read_device_statuses(project_id, false);
+        assert!(initial.units() > 0);
+        // A mutation finishes while the earlier status read is still in flight.
+        app.device_ui.statuses.wake(project_id);
+        assert_eq!(app.read_device_statuses(project_id, false).units(), 0);
+        // When the stale read lands, it immediately schedules a fresh read.
+        let follow_up = app.device_statuses_read(project_id, Ok(Vec::new()));
+        assert!(
+            follow_up.units() > 0,
+            "completing a stale in-flight read must immediately schedule a fresh read"
+        );
+        // Without another wake, completing the follow-up rests normally.
+        assert_eq!(
+            app.device_statuses_read(project_id, Ok(Vec::new())).units(),
+            0
+        );
+    }
+
+    #[test]
+    fn waking_during_an_in_flight_read_that_fails_schedules_a_follow_up_read() {
+        let (mut app, project_id) = remote_project_app();
+        let initial = app.read_device_statuses(project_id, false);
+        assert!(initial.units() > 0);
+        // A mutation finishes while the earlier status read is still in flight.
+        app.device_ui.statuses.wake(project_id);
+        assert_eq!(app.read_device_statuses(project_id, false).units(), 0);
+        // If the stale read fails with a normal error, the pending reread still runs.
+        let follow_up = app.device_statuses_read(project_id, Err("temporary error".into()));
+        assert!(
+            follow_up.units() > 0,
+            "a stale in-flight read ending in a normal error must still schedule a fresh read"
+        );
+        // Without another wake, a subsequent error does not loop.
+        assert_eq!(
+            app.device_statuses_read(project_id, Err("still failing".into()))
+                .units(),
+            0,
+            "a non-stale error must not spin in a retry loop"
+        );
+    }
+
+    #[test]
+    fn non_stale_error_does_not_immediately_reread() {
+        let (mut app, project_id) = remote_project_app();
+        assert!(app.read_device_statuses(project_id, false).units() > 0);
+        assert_eq!(
+            app.device_statuses_read(project_id, Err("device disconnected".into()))
+                .units(),
+            0,
+            "an ordinary non-stale error must not immediately reread"
+        );
+    }
+
+    #[test]
+    fn stale_outdated_error_honors_backoff_instead_of_rereading() {
+        let (mut app, project_id) = remote_project_app();
+        assert!(app.read_device_statuses(project_id, false).units() > 0);
+        app.device_ui.statuses.wake(project_id);
+        let outdated = format!(
+            "{}: unknown variant `Statuses`",
+            cagents_source_control::UNREADABLE_REQUEST
+        );
+        assert_eq!(
+            app.device_statuses_read(project_id, Err(outdated)).units(),
+            0,
+            "a device that predates the request must honor outdated backoff instead of rereading"
+        );
+        assert_eq!(
+            app.read_device_statuses(project_id, false).units(),
+            0,
+            "background reads stay backed off while the device is marked outdated"
+        );
+        assert!(
+            app.read_device_statuses(project_id, true).units() > 0,
+            "an explicit refresh still bypasses outdated backoff"
+        );
     }
 
     #[test]
@@ -247,5 +395,10 @@ mod tests {
         assert!(!state.starts(other, false, start + Duration::from_secs(60)));
         assert!(state.starts(other, true, start + Duration::from_secs(60)));
         assert!(state.starts(one, false, start + OUTDATED_FOR));
+
+        // A wake during an outdated read still honors outdated backoff.
+        state.wake(one);
+        assert!(!state.finished(one, true, start + OUTDATED_FOR + Duration::from_secs(1)));
+        assert!(!state.starts(one, false, start + OUTDATED_FOR + Duration::from_secs(60)));
     }
 }

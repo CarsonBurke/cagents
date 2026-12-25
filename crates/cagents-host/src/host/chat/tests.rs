@@ -832,19 +832,16 @@ IFS= read -r finish < finish
         },
     };
     let (spec, adapter) = chat::protocol::create(&source.launch).unwrap();
-    let prepared = adapter
-        .provider_metadata()
-        .prepared_claude_identity()
-        .unwrap();
+    let prepared = chat::protocol::Prepared::of(&source.launch, adapter.as_ref()).unwrap();
     let weak = Arc::downgrade(&host);
     let owner = Arc::new(std::sync::OnceLock::new());
     let callback_owner = owner.clone();
     let handle = Handle::start_remote_owned(
         spec,
         source.clone(),
-        Some(prepared),
+        prepared,
         BTreeMap::new(),
-        None,
+        Vec::new(),
         move |update| {
             if let Some(instance) = callback_owner.get() {
                 changed_owned(&weak, id, *instance, update);
@@ -2784,6 +2781,164 @@ fn missing_claude_directory_restores_a_hosted_history_reader_without_authority()
     handle.close().unwrap();
 }
 
+/// All to one question, so its plan stays the one in hand.
+const LONG_ANSWERS: usize = 300;
+
+/// A saved Claude conversation too long to read at once, which wrote its plan
+/// before its first answer, and `last` after its newest answer.
+fn long_saved_claude(last: Option<Value>) -> (tempfile::TempDir, SharedHost, Session) {
+    use std::io::Write as _;
+
+    let (root, host, saved) = upgrade_fixture();
+    let registry =
+        crate::host::model::Registry::at(&root.path().join("long-chat-model.sqlite")).unwrap();
+    host.services()
+        .set_execution_registry(Some(Arc::new(std::sync::Mutex::new(registry))));
+    let cwd = root.path().join("deleted-project");
+    let config = root.path().join("claude-config");
+    let project: String = cwd
+        .to_str()
+        .unwrap()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
+    let mut session = saved.source;
+    let id = session.launch.session_id.clone().unwrap();
+    let transcript = config
+        .join("projects")
+        .join(project)
+        .join(format!("{id}.jsonl"));
+    std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+    let mut file = std::io::BufWriter::new(std::fs::File::create(&transcript).unwrap());
+    let mut parent = None;
+    let mut write = |uuid: String, mut record: Value| {
+        record["uuid"] = json!(uuid);
+        record["parentUuid"] = json!(parent.replace(uuid));
+        record["sessionId"] = json!(id);
+        writeln!(file, "{record}").unwrap();
+    };
+    // What a tool kept beside its result makes a transcript long, not its rows.
+    let kept = "x".repeat(24 * 1024);
+    write(
+        "ask".into(),
+        json!({"type":"user","message":{"role":"user","content":"Question"}}),
+    );
+    write(
+        "plan".into(),
+        json!({"type":"assistant","message":{"role":"assistant","content":[
+            {"type":"tool_use","id":"todo","name":"TodoWrite","input":{"todos":[
+                {"content":"Land the fix","status":"in_progress"}
+            ]}},
+            {"type":"tool_use","id":"build","name":"Bash","input":{"command":"make"}}
+        ]}}),
+    );
+    write(
+        "planned".into(),
+        json!({"type":"user","message":{"role":"user","content":[
+            {"type":"tool_result","tool_use_id":"todo","content":"Todos have been modified successfully."}
+        ]}}),
+    );
+    for turn in 0..LONG_ANSWERS {
+        write(
+            format!("answer-{turn}"),
+            json!({"type":"assistant","kept":[&kept, &kept, &kept],
+                "message":{"role":"assistant","content":[{"type":"text","text":format!("Answer {turn}")}]}}),
+        );
+    }
+    if let Some(last) = last {
+        write("last".into(), last);
+    }
+    drop(file);
+    let length = std::fs::metadata(&transcript).unwrap().len();
+    assert!(
+        chat::protocol::claude_history_endings(length)
+            .next()
+            .is_some(),
+        "{length} bytes are read at once"
+    );
+    session.launch.provider = Provider::Claude;
+    session.launch.recipe.program = "claude".into();
+    session.launch.recipe.working_directory = cwd;
+    session.launch.recipe.environment = BTreeMap::from([(
+        "CLAUDE_CONFIG_DIR".into(),
+        config.to_string_lossy().into_owned(),
+    )]);
+    session.proof = None;
+    (root, host, session)
+}
+
+/// Opens `session` as the Resume picker does.
+fn open_long_saved(host: &SharedHost, session: Session) -> (Handle, chat::Snapshot) {
+    let id = session.id;
+    let response = super::capacity::open_saved_history(host, 1, session).unwrap();
+    assert!(matches!(response, ServerResponse::ChatAttached { .. }));
+    let handle = host.lock().unwrap_or_else(|p| p.into_inner()).chats[&id]
+        .handle()
+        .clone();
+    handle.set_visible(true);
+    let opened = crate::test_timing::wait_for("the saved reader to apply its frame", || {
+        handle.snapshot(None).filter(|snapshot| snapshot.exited)
+    });
+    (handle, opened)
+}
+
+/// A saved Claude conversation too long to read at once opens on its newest
+/// messages, and paging back reads all of it.
+#[test]
+fn a_long_saved_claude_conversation_opens_from_its_end_and_pages_to_its_start() {
+    let (_root, host, session) = long_saved_claude(None);
+    let (handle, opened) = open_long_saved(&host, session);
+    let last = opened.items.last().unwrap();
+    assert!(
+        matches!(&last.content, chat::ItemContent::Text { text, .. } if text == &format!("Answer {}", LONG_ANSWERS - 1)),
+        "{last:?}"
+    );
+    assert!(opened.has_earlier);
+    assert!(
+        opened.plan.is_empty(),
+        "the plan is only in what was not read yet: {:?}",
+        opened.plan
+    );
+    let first = |snapshot: &chat::Snapshot| {
+        snapshot.items.first().is_some_and(|item| {
+            matches!(&item.content, chat::ItemContent::Text { text, .. } if text == "Question")
+        })
+    };
+    let error = opened.error.clone();
+    let mut snapshot = opened;
+    for _ in 0..LONG_ANSWERS {
+        if first(&snapshot) {
+            break;
+        }
+        handle.command(chat::Command::LoadEarlier).unwrap();
+        snapshot = crate::test_timing::wait_for("the earlier page", || {
+            handle
+                .snapshot(None)
+                .filter(|snapshot| !snapshot.history_loading)
+        });
+        assert_eq!(snapshot.error, error);
+    }
+    assert!(first(&snapshot), "{:?}", snapshot.items.first());
+    assert!(!snapshot.has_earlier);
+    assert_eq!(snapshot.plan.len(), 1);
+    handle.close().unwrap();
+}
+
+/// Its newest message answers a call from its start, so no end of it is
+/// enough to show that message.
+#[test]
+fn a_long_saved_claude_conversation_whose_end_needs_its_start_is_read_whole() {
+    let (_root, host, session) = long_saved_claude(Some(
+        json!({"type":"user","message":{"role":"user","content":[
+            {"type":"tool_result","tool_use_id":"build","content":"Built"}
+        ]}}),
+    ));
+    let (handle, opened) = open_long_saved(&host, session);
+    assert!(opened.has_earlier);
+    assert_eq!(opened.plan.len(), 1);
+    handle.close().unwrap();
+}
+
 #[test]
 fn distinct_recovery_candidates_share_one_conversation_spawn_claim() {
     let (_directory, host, saved) = upgrade_fixture();
@@ -2901,6 +3056,33 @@ fn muse_return_refuses_an_unrepresentable_live_mode_before_closing() {
         assert!(state.terminals.is_empty());
     }
     handle.close().unwrap();
+}
+
+#[test]
+fn a_return_whose_close_fails_leaves_an_ordinary_stopped_chat() {
+    let (host, chat_id, handle) = muse_return_actor(true);
+    let instance = host.lock().unwrap().chats[&chat_id].execution_instance();
+    // Without a registry this can't be saved, which fails the close once the
+    // provider has stopped.
+    crate::host::agent_execution::observed(
+        &host,
+        chat_id,
+        instance,
+        crate::model::RunId::new(),
+        crate::agent_execution::Update::Waiting,
+    );
+    let failure = process(&host, 1, ClientRequest::ChatReturnTerminal { chat_id }).unwrap_err();
+    assert!(
+        failure.message.contains("pending run observations"),
+        "{failure:?}"
+    );
+    assert!(handle.is_completed());
+    let state = host.lock().unwrap();
+    assert!(
+        !state.chats[&chat_id].returning_terminal(),
+        "the chat waits for a terminal that never comes, so nothing can start in it"
+    );
+    assert!(state.terminals.is_empty());
 }
 
 #[test]
@@ -4077,7 +4259,8 @@ fn legacy_codex_upgrade_publishes_issued_arguments_and_hydrates_the_exact_thread
                         ]}],"nextCursor":null}})
                 }
                 // The adapter reads Codex's effective configuration for where it compacts.
-                "config/read" => serde_json::json!({"config":{}}),
+                "config/read" => serde_json::json!({"config":{},"layers":[]}),
+                "thread/goal/get" => serde_json::json!({"goal":null}),
                 "model/list"
                 | "skills/list"
                 | "thread/list"

@@ -272,15 +272,28 @@ fn stage(path: &Path, bytes: &[u8]) -> std::io::Result<PathBuf> {
     }
 }
 
+/// Flushes directory entries in `folder` to disk so a rename or unlink inside
+/// it survives power loss.
+fn sync_folder(folder: &Path) -> std::io::Result<()> {
+    let target = if folder.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        folder
+    };
+    let directory = crate::fs_safety::Root::open_local(target)?;
+    crate::fs_safety::sync_directory(&directory)
+}
+
 /// Writes `bytes` to `path` in one step, as an editor saving it would, so
 /// nothing reading it sees half of them.
 fn write_whole(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let folder = path.parent().ok_or(std::io::ErrorKind::InvalidInput)?;
     let staged = stage(path, bytes)?;
-    let renamed = std::fs::rename(&staged, path);
-    if renamed.is_err() {
+    if let Err(error) = std::fs::rename(&staged, path) {
         let _ = std::fs::remove_file(&staged);
+        return Err(error);
     }
-    renamed
+    sync_folder(folder)
 }
 
 /// Replaces the copy's content with `bytes`, for the app showing it to read
@@ -343,6 +356,48 @@ pub fn replace_holding(
     swap_holding(copy, stage(copy, bytes)?, holds)
 }
 
+const SWAP1_PREFIX: &str = ".cagents-swap1-";
+const SWAP2_PREFIX: &str = ".cagents-swap2-";
+
+enum SwapTag {
+    Swap1 { new: String },
+    Swap2 { new: String, displaced: String },
+}
+
+fn is_lower_hex(value: &str, length: usize) -> bool {
+    value.len() == length
+        && value
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn parse_swap_tag(name: &str) -> Option<SwapTag> {
+    if let Some(rest) = name.strip_prefix(SWAP1_PREFIX) {
+        let (new, id) = rest.split_once('-')?;
+        if is_lower_hex(new, 64) && is_lower_hex(id, 32) {
+            return Some(SwapTag::Swap1 {
+                new: new.to_owned(),
+            });
+        }
+        return None;
+    }
+    if let Some(rest) = name.strip_prefix(SWAP2_PREFIX) {
+        let (new, rest) = rest.split_once('-')?;
+        let (displaced, id) = rest.split_once('-')?;
+        if is_lower_hex(new, 64)
+            && is_lower_hex(displaced, 64)
+            && new != displaced
+            && is_lower_hex(id, 32)
+        {
+            return Some(SwapTag::Swap2 {
+                new: new.to_owned(),
+                displaced: displaced.to_owned(),
+            });
+        }
+    }
+    None
+}
+
 /// [`replace_holding`] with what the file `fetched` holds, which this takes:
 /// it is on the copy's file system, and nothing else names it.
 pub fn replace_holding_with(
@@ -354,6 +409,7 @@ pub fn replace_holding_with(
     let folder = copy.parent().ok_or(std::io::ErrorKind::InvalidInput)?;
     let staged = folder.join(format!(".cagents-{}", uuid::Uuid::new_v4().simple()));
     std::fs::set_permissions(fetched, std::fs::Permissions::from_mode(0o600))?;
+    std::fs::File::open(fetched)?.sync_all()?;
     std::fs::rename(fetched, &staged)?;
     swap_holding(copy, staged, holds)
 }
@@ -365,6 +421,10 @@ fn swap_holding(
     staged: PathBuf,
     holds: impl Fn(&Content) -> bool,
 ) -> std::io::Result<Result<(), Content>> {
+    let Some(folder) = copy.parent() else {
+        let _ = std::fs::remove_file(&staged);
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    };
     let new = match Content::read(&staged) {
         Ok(new) => new,
         Err(error) => {
@@ -372,11 +432,29 @@ fn swap_holding(
             return Err(error);
         }
     };
-    let discard = |answer| {
+    let new_digest = new.digest();
+    let id = uuid::Uuid::new_v4().simple().to_string();
+    let swap1 = folder.join(format!("{SWAP1_PREFIX}{new_digest}-{id}"));
+    if let Err(error) = std::fs::rename(&staged, &swap1) {
         let _ = std::fs::remove_file(&staged);
+        return Err(error);
+    }
+    let discard = |path: &Path, answer| {
+        let _ = std::fs::remove_file(path);
+        if let Err(error) = sync_folder(folder) {
+            tracing::warn!(
+                folder = %folder.display(),
+                %error,
+                "could not sync a device file copy's folder"
+            );
+        }
         answer
     };
-    match exchange(&staged, copy) {
+    if let Err(error) = sync_folder(folder) {
+        let _ = std::fs::remove_file(&swap1);
+        return Err(error);
+    }
+    match exchange(&swap1, copy) {
         Ok(()) => {}
         // A file system that can't swap two files: look, then replace.
         Err(error)
@@ -387,42 +465,229 @@ fn swap_holding(
         {
             let now = match Content::read(copy) {
                 Ok(now) => now,
-                Err(error) => return discard(Err(error)),
+                Err(error) => return discard(&swap1, Err(error)),
             };
             if !holds(&now) {
-                return discard(Ok(Err(now)));
+                return discard(&swap1, Ok(Err(now)));
             }
-            return match std::fs::rename(&staged, copy) {
-                Ok(()) => Ok(Ok(())),
-                Err(error) => discard(Err(error)),
+            return match std::fs::rename(&swap1, copy) {
+                Ok(()) => sync_folder(folder).map(|()| Ok(())),
+                Err(error) => discard(&swap1, Err(error)),
             };
         }
-        Err(error) => return discard(Err(error)),
+        Err(error) => return discard(&swap1, Err(error)),
     }
-    // From here `staged` may hold the person's content: it stays on failure.
-    let kept = |error: std::io::Error| {
-        tracing::warn!(staged = %staged.display(), %error, "kept a device file copy's content beside it");
-        std::io::Error::new(
-            error.kind(),
-            format!(
-                "{error}; what the copy held is kept in {}",
-                staged.display()
-            ),
-        )
+    // From here the swap file may hold the person's content: it stays on failure.
+    let kept = |path: &Path| {
+        let path = path.to_owned();
+        move |error: std::io::Error| {
+            tracing::warn!(
+                staged = %path.display(),
+                %error,
+                "kept a device file copy's content beside it"
+            );
+            std::io::Error::new(
+                error.kind(),
+                format!("{error}; what the copy held is kept in {}", path.display()),
+            )
+        }
     };
-    let displaced = Content::read(&staged).map_err(kept)?;
+    let displaced = Content::read(&swap1).map_err(kept(&swap1))?;
     if holds(&displaced) {
-        return discard(Ok(Ok(())));
+        return discard(&swap1, Ok(Ok(())));
     }
-    exchange(&staged, copy).map_err(kept)?;
-    // `staged` now holds what the copy held after the first swap: `new`,
+    let displaced_digest = displaced.digest();
+    let swap2 = if displaced_digest == new_digest {
+        swap1
+    } else {
+        let swap2 = folder.join(format!(
+            "{SWAP2_PREFIX}{new_digest}-{displaced_digest}-{id}"
+        ));
+        std::fs::rename(&swap1, &swap2).map_err(kept(&swap1))?;
+        sync_folder(folder).map_err(kept(&swap2))?;
+        swap2
+    };
+    exchange(&swap2, copy).map_err(kept(&swap2))?;
+    // `swap2` now holds what the copy held after the first swap: `new`,
     // or a save made since, which is newer than `displaced` and goes back.
-    let since = Content::read(&staged).map_err(kept)?;
+    let since = Content::read(&swap2).map_err(kept(&swap2))?;
     if since == new {
-        return discard(Ok(Err(displaced)));
+        return discard(&swap2, Ok(Err(displaced)));
     }
-    exchange(&staged, copy).map_err(kept)?;
-    discard(Ok(Err(since)))
+    if since == displaced {
+        return discard(&swap2, Ok(Err(since)));
+    }
+    exchange(&swap2, copy).map_err(kept(&swap2))?;
+    discard(&swap2, Ok(Err(since)))
+}
+
+/// Completes or rolls back any interrupted [`swap_holding`] in `folder` so a
+/// newer save buried in a tagged swap file is restored to `copy` before the
+/// copy is inspected. Legacy untagged `.cagents-<uuid>` files are left alone.
+/// The caller holds `folder`'s lock.
+fn recover_swap(folder: &Path, copy: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(folder) else {
+        return false;
+    };
+    let mut tagged = Vec::new();
+    for entry in entries.flatten() {
+        if !entry.file_type().is_ok_and(|kind| kind.is_file()) {
+            continue;
+        }
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if let Some(tag) = parse_swap_tag(name_str) {
+            tagged.push((entry.path(), tag));
+        }
+    }
+    tagged.sort_by(|(left, _), (right, _)| left.cmp(right));
+    let mut all_resolved = true;
+    for (staged, tag) in tagged {
+        if !recover_swap_file(folder, copy, &staged, tag) {
+            all_resolved = false;
+        }
+    }
+    all_resolved
+}
+
+fn recover_swap_file(folder: &Path, copy: &Path, staged: &Path, tag: SwapTag) -> bool {
+    let Ok(staged_content) = Content::read(staged) else {
+        return false;
+    };
+    let staged_digest = staged_content.digest();
+    match tag {
+        SwapTag::Swap1 { new } => {
+            if staged_digest == new {
+                return discard_recovered(folder, staged);
+            }
+            let Ok(current) = Content::read(copy) else {
+                return false;
+            };
+            if current.digest() != new {
+                return discard_recovered(folder, staged);
+            }
+            // Promote to swap2 before exchanging so even a crash mid-recovery
+            // after a concurrent external save leaves enough context to keep
+            // that save.
+            let swap2 = folder.join(format!(
+                "{SWAP2_PREFIX}{new}-{staged_digest}-{}",
+                uuid::Uuid::new_v4().simple()
+            ));
+            if let Err(error) = std::fs::rename(staged, &swap2) {
+                tracing::warn!(
+                    staged = %staged.display(),
+                    %error,
+                    "could not tag an interrupted device file copy swap for recovery"
+                );
+                return false;
+            }
+            if let Err(error) = sync_folder(folder) {
+                tracing::warn!(
+                    folder = %folder.display(),
+                    %error,
+                    "could not sync a device file copy's folder during recovery"
+                );
+                return false;
+            }
+            restore_if_expected(folder, copy, &swap2, &new, &staged_digest)
+        }
+        SwapTag::Swap2 { new, displaced } => {
+            if staged_digest == new {
+                discard_recovered(folder, staged)
+            } else if staged_digest == displaced {
+                restore_if_expected(folder, copy, staged, &new, &displaced)
+            } else {
+                let Ok(current) = Content::read(copy) else {
+                    return false;
+                };
+                if current.digest() != displaced {
+                    return discard_recovered(folder, staged);
+                }
+                let swap2 = folder.join(format!(
+                    "{SWAP2_PREFIX}{displaced}-{staged_digest}-{}",
+                    uuid::Uuid::new_v4().simple()
+                ));
+                if let Err(error) = std::fs::rename(staged, &swap2) {
+                    tracing::warn!(
+                        staged = %staged.display(),
+                        %error,
+                        "could not tag an interrupted device file copy swap for recovery"
+                    );
+                    return false;
+                }
+                if let Err(error) = sync_folder(folder) {
+                    tracing::warn!(
+                        folder = %folder.display(),
+                        %error,
+                        "could not sync a device file copy's folder during recovery"
+                    );
+                    return false;
+                }
+                restore_if_expected(folder, copy, &swap2, &displaced, &staged_digest)
+            }
+        }
+    }
+}
+
+/// Atomically replaces `copy` with `staged` (whose digest is `restored_digest`)
+/// only while `copy` still holds `expected_in_copy`. Uses [`exchange`] so a
+/// save landing concurrently on `copy` is never clobbered.
+fn restore_if_expected(
+    folder: &Path,
+    copy: &Path,
+    staged: &Path,
+    expected_in_copy: &str,
+    restored_digest: &str,
+) -> bool {
+    let Ok(current) = Content::read(copy) else {
+        return false;
+    };
+    if current.digest() != expected_in_copy {
+        return discard_recovered(folder, staged);
+    }
+    if let Err(error) = exchange(staged, copy) {
+        tracing::warn!(
+            staged = %staged.display(),
+            %error,
+            "could not restore a device file copy from an interrupted swap"
+        );
+        return false;
+    }
+    let Ok(since) = Content::read(staged) else {
+        return false;
+    };
+    let since_digest = since.digest();
+    if since_digest != expected_in_copy
+        && since_digest != restored_digest
+        && let Err(error) = exchange(staged, copy)
+    {
+        tracing::warn!(
+            staged = %staged.display(),
+            %error,
+            "could not keep a concurrent save while recovering a device file copy"
+        );
+        return false;
+    }
+    discard_recovered(folder, staged)
+}
+
+fn discard_recovered(folder: &Path, staged: &Path) -> bool {
+    let removed = match std::fs::remove_file(staged) {
+        Ok(()) => true,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+        Err(_) => false,
+    };
+    if let Err(error) = sync_folder(folder) {
+        tracing::warn!(
+            folder = %folder.display(),
+            %error,
+            "could not sync a device file copy's folder after recovery"
+        );
+        return false;
+    }
+    removed
 }
 
 /// Keeps `record` in `folder`, a copy's, as what its device file now is.
@@ -455,7 +720,9 @@ fn copy_in(folder: &Path, record: &Record) -> PathBuf {
     folder.join(super::file_download::local_name(&record.path))
 }
 
-/// Whether `copy` holds something other than the base `record` gives it. Text
+/// Whether the device may hold something other than `copy` does: the copy isn't
+/// the base `record` gives it, or a save whose answer was lost may have left
+/// another version there, which a copy back at its base still replaces. Text
 /// is compared without reading an unbounded file; anything else is read whole
 /// unless it's still the file that was made writable.
 fn unsent(copy: &Path, record: &Record) -> Option<bool> {
@@ -470,6 +737,9 @@ fn unsent(copy: &Path, record: &Record) -> Option<bool> {
     let metadata = file.metadata().ok()?;
     if !metadata.is_file() {
         return None;
+    }
+    if !record.submitted.is_empty() {
+        return Some(true);
     }
     let base = match &record.base.content {
         Content::Text(text) => text,
@@ -600,6 +870,7 @@ impl Recovery {
                     continue;
                 }
                 let copy = copy_in(&folder, &record);
+                let swaps_resolved = recover_swap(&folder, &copy);
                 let Some(file) = fingerprint(&copy) else {
                     let _ = hold.unlock();
                     continue;
@@ -608,13 +879,15 @@ impl Recovery {
                     Some(true) => left.push(Left { copy, record, hold }),
                     Some(false) => {
                         let _ = hold.unlock();
-                        self.checked.insert(
-                            folder,
-                            CheckedCopy {
-                                record: record_stamp,
-                                clean_file: Some((copy, file)),
-                            },
-                        );
+                        if swaps_resolved {
+                            self.checked.insert(
+                                folder,
+                                CheckedCopy {
+                                    record: record_stamp,
+                                    clean_file: Some((copy, file)),
+                                },
+                            );
+                        }
                     }
                     None => {
                         let _ = hold.unlock();
@@ -654,7 +927,12 @@ pub enum Sent {
         durability: Option<String>,
     },
     Resend(Base),
+    /// The device refused it or was never asked: it holds nothing of this
+    /// save.
     Failed(String),
+    /// The device didn't say how it went, and what it holds since doesn't
+    /// tell: it may hold what was sent, now or in a moment.
+    Unconfirmed(String),
     /// Not sent: it isn't text the device's editor saves, and the device's
     /// cagents saves nothing else.
     Outdated,
@@ -684,17 +962,28 @@ pub enum Save {
 pub enum SaveFailure {
     /// See [`Sent::Outdated`].
     Outdated,
+    /// Nothing was written.
     Failed(String),
+    /// It may have been written.
+    Unanswered(String),
 }
 
-impl From<String> for SaveFailure {
-    fn from(message: String) -> Self {
-        Self::Failed(message)
+#[cfg(feature = "ui")]
+impl From<super::FileSaveFailure> for SaveFailure {
+    fn from(failure: super::FileSaveFailure) -> Self {
+        if failure.outcome_unknown {
+            Self::Unanswered(failure.message)
+        } else {
+            Self::Failed(failure.message)
+        }
     }
 }
 
-/// Records the submission before the write and reconciles an incomplete or
-/// missing reply with a fresh device revision. The caller holds the copy lock.
+/// Saves `content`, which `copy` holds, from `record`, as it was before this
+/// save. The submission is recorded before the write, an incomplete or missing
+/// reply is reconciled with a fresh device revision, and the submission stays
+/// recorded only while the device may still hold it. The caller holds the copy
+/// lock.
 pub fn send(
     copy: &Path,
     record: &Record,
@@ -709,8 +998,19 @@ pub fn send(
             tracing::warn!(%error, "could not record a device file copy's saves");
         }
     };
-    keep(record);
-    let rebase = |base: &Base| {
+    let digest = content.digest();
+    let mut submitting = record.clone();
+    if !submitting.submitted.contains(&digest) {
+        submitting.submitted.push(digest);
+    }
+    if let Err(error) = save_record(folder, &submitting) {
+        tracing::warn!(%error, "could not record a device file copy's submission");
+        return Sent::Failed(format!(
+            "Could not record the save locally before sending it: {error}"
+        ));
+    }
+    // Nothing sent since `base` can still be on the device.
+    let settle = |base: &Base| {
         keep(&Record {
             base: base.clone(),
             submitted: Vec::new(),
@@ -738,14 +1038,14 @@ pub fn send(
             sha256: content.digest(),
         },
     };
-    let (failure, durability) = match write(save) {
+    let (unsaved, durability) = match write(save) {
         Ok(saved) => {
             if let Some(revision) = saved.revision {
                 let base = Base {
                     content: content.clone(),
                     revision,
                 };
-                rebase(&base);
+                settle(&base);
                 return Sent::Saved {
                     base,
                     durability: saved.durability_error,
@@ -754,41 +1054,58 @@ pub fn send(
             let failure = saved.durability_error.clone().unwrap_or_else(|| {
                 "Could not confirm the revision after saving on the device.".into()
             });
-            (failure, saved.durability_error)
+            (Sent::Unconfirmed(failure), saved.durability_error)
         }
-        Err(SaveFailure::Outdated) => return Sent::Outdated,
-        Err(SaveFailure::Failed(failure)) => (failure, None),
+        Err(SaveFailure::Outdated) => {
+            keep(record);
+            return Sent::Outdated;
+        }
+        Err(SaveFailure::Failed(failure)) => (Sent::Failed(failure), None),
+        Err(SaveFailure::Unanswered(failure)) => (Sent::Unconfirmed(failure), None),
+    };
+    // Earlier submissions stay recorded: this save says nothing of them.
+    let unsaved = || {
+        if matches!(unsaved, Sent::Failed(_)) {
+            keep(record);
+        }
+        unsaved
     };
     let observed = match read(&record.root, &record.path) {
         Ok(Observed {
             content,
             revision: Some(revision),
         }) => Base { content, revision },
-        Ok(_) => return Sent::Failed(failure),
+        Ok(_) => return unsaved(),
         // Told apart from a refusal only once the file can't be read back.
         Err(_) => {
             return match gone(&record.root.join(&record.path), listed) {
-                Some(gone) => Sent::Gone(gone),
-                None => Sent::Failed(failure),
+                Some(gone) => {
+                    settle(&record.base);
+                    Sent::Gone(gone)
+                }
+                None => unsaved(),
             };
         }
     };
     match reconcile(
         &record.base,
         content,
-        |content| record.submitted.contains(&content.digest()),
+        |content| submitting.submitted.contains(&content.digest()),
         observed,
     ) {
         Outcome::Saved(base) => {
-            rebase(&base);
+            settle(&base);
             Sent::Saved { base, durability }
         }
         Outcome::Resend(base) => {
-            rebase(&base);
+            settle(&base);
             Sent::Resend(base)
         }
-        Outcome::Unsaved => Sent::Failed(failure),
-        Outcome::Conflict(base) => Sent::Conflict(base),
+        Outcome::Unsaved => unsaved(),
+        Outcome::Conflict(theirs) => {
+            settle(&record.base);
+            Sent::Conflict(theirs)
+        }
     }
 }
 
@@ -833,7 +1150,9 @@ pub enum Outcome {
     /// edit is written over it: only its revision changed, or it holds an
     /// earlier save of this copy whose answer was lost. Send again from it.
     Resend(Base),
-    /// The device file is still the base: the save didn't happen.
+    /// The device file is still the base: the save didn't happen, even one of
+    /// the base's own content, which would have given it a new revision. An
+    /// earlier save that went unanswered may still.
     Unsaved,
     /// Something else changed the device file.
     Conflict(Base),
@@ -848,15 +1167,11 @@ pub fn reconcile(
     submitted: impl Fn(&Content) -> bool,
     observed: Base,
 ) -> Outcome {
-    if observed.content == *sent {
+    if observed == *base {
+        Outcome::Unsaved
+    } else if observed.content == *sent {
         Outcome::Saved(observed)
-    } else if observed.content == base.content {
-        if observed.revision == base.revision {
-            Outcome::Unsaved
-        } else {
-            Outcome::Resend(observed)
-        }
-    } else if submitted(&observed.content) {
+    } else if observed.content == base.content || submitted(&observed.content) {
         Outcome::Resend(observed)
     } else {
         Outcome::Conflict(observed)
@@ -1194,7 +1509,7 @@ mod tests {
         let Save::Text(request) = save else {
             panic!("text goes through the editor");
         };
-        let Reply::Saved(saved) = execute(request)? else {
+        let Reply::Saved(saved) = execute(request).map_err(SaveFailure::Failed)? else {
             panic!("expected an editor save reply");
         };
         Ok(saved)
@@ -1283,6 +1598,8 @@ mod tests {
             if let Sent::Saved { base, .. } | Sent::Resend(base) = outcome {
                 persisted.base = base;
                 persisted.submitted.clear();
+            } else if matches!(case, ReplyCase::Conflict) {
+                persisted.submitted.clear();
             }
             assert_eq!(read_record(folder).unwrap(), persisted, "{case:?}");
             assert_eq!(std::fs::read_to_string(&copy).unwrap(), content);
@@ -1341,6 +1658,119 @@ mod tests {
         );
     }
 
+    /// A save whose answer was lost may have left its edit on the device, so
+    /// the copy is still unsent once the edit is undone, until something else
+    /// settles what the device holds. A refused save left nothing there.
+    #[test]
+    fn an_undone_copy_is_unsent_while_a_save_may_have_reached_the_device() {
+        let directory = tempfile::tempdir_in("/var/tmp").unwrap();
+        let copy = copy_in_new_folder(directory.path(), "original");
+        let folder = copy.parent().unwrap();
+        let at = revision(&copy);
+        let Editable { record, hold } = prepare(&copy, "fw16", Path::new("/w/notes.md"), |_, _| {
+            Ok(loaded("original", Some(at)))
+        })
+        .unwrap();
+        let away = |_: &Path, _: &Path| Err(ReadOnly::Unreadable("away".into()));
+        let save = |record: &Record, content: &str, failure: SaveFailure| {
+            send(
+                &copy,
+                record,
+                &content.into(),
+                |_| {
+                    let submitted = read_record(folder).unwrap().submitted;
+                    assert!(submitted.contains(&digest(content)), "recorded first");
+                    Err(failure)
+                },
+                away,
+                |_| None,
+            )
+        };
+
+        let refused = save(&record, "edit", SaveFailure::Failed("refused".into()));
+        assert_eq!(refused, Sent::Failed("refused".into()));
+        assert_eq!(read_record(folder).unwrap(), record);
+        assert_eq!(unsent(&copy, &record), Some(false));
+
+        let lost = save(&record, "edit", SaveFailure::Unanswered("lost".into()));
+        assert_eq!(lost, Sent::Unconfirmed("lost".into()));
+        let unanswered = read_record(folder).unwrap();
+        assert_eq!(unanswered.submitted, [digest("edit")]);
+        assert_eq!(unsent(&copy, &unanswered), Some(true));
+
+        // Sending the original back fails too: the edit may still be there.
+        let refused = save(
+            &unanswered,
+            "original",
+            SaveFailure::Failed("refused".into()),
+        );
+        assert_eq!(refused, Sent::Failed("refused".into()));
+        assert_eq!(read_record(folder).unwrap(), unanswered);
+
+        // So it may while the device's file is still the version the edit
+        // was sent over, though that holds the original.
+        let refused = send(
+            &copy,
+            &unanswered,
+            &"original".into(),
+            |_| Err(SaveFailure::Failed("refused".into())),
+            |_, _| Ok(loaded("original", Some(at))),
+            |_| None,
+        );
+        assert_eq!(refused, Sent::Failed("refused".into()));
+        assert_eq!(read_record(folder).unwrap(), unanswered);
+        drop(hold);
+    }
+
+    /// The edit a save left on the device without an answer is taken back
+    /// when the copy it was undone in is sent.
+    #[cfg(feature = "host")]
+    #[test]
+    fn an_undone_edit_leaves_a_device_that_never_answered_its_save() {
+        let device = tempfile::tempdir_in("/var/tmp").unwrap();
+        let path = device.path().join("notes.md");
+        std::fs::write(&path, "original").unwrap();
+        let cache = tempfile::tempdir_in("/var/tmp").unwrap();
+        let copy = copy_in_new_folder(cache.path(), "original");
+        let Editable { record, hold } = prepare(&copy, "fixture", &path, read_device).unwrap();
+        let folder = copy.parent().unwrap();
+        let lost = send(
+            &copy,
+            &record,
+            &"edit".into(),
+            |save| {
+                write_device(save)?;
+                Err(SaveFailure::Unanswered("lost".into()))
+            },
+            |_, _| Err(ReadOnly::Unreadable("away".into())),
+            |_| None,
+        );
+        assert_eq!(lost, Sent::Unconfirmed("lost".into()));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "edit");
+
+        let mut record = read_record(folder).unwrap();
+        let undo = |record: &Record| {
+            send(
+                &copy,
+                record,
+                &"original".into(),
+                write_device,
+                read_device,
+                |_| None,
+            )
+        };
+        let Sent::Resend(base) = undo(&record) else {
+            panic!("the device holds the edit this copy sent");
+        };
+        assert_eq!(base.content, "edit".into());
+        record.base = base;
+        record.submitted.clear();
+        assert!(matches!(undo(&record), Sent::Saved { .. }));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "original");
+        assert!(read_record(folder).unwrap().submitted.is_empty());
+        drop(hold);
+    }
+
     #[test]
     fn a_refused_or_unanswered_save_is_judged_by_the_device_file_after_it() {
         let directory = tempfile::tempdir_in("/var/tmp").unwrap();
@@ -1370,6 +1800,16 @@ mod tests {
             reconcile(&base, &"edit".into(), never, observed("base", later)),
             Outcome::Resend(observed("base", later)),
             "a change to its revision alone loses nothing"
+        );
+        let edit = |content: &Content| *content == "edit".into();
+        assert_eq!(
+            reconcile(&base, &"base".into(), edit, observed("base", at)),
+            Outcome::Unsaved,
+            "the edit it takes back can still be published over this version"
+        );
+        assert_eq!(
+            reconcile(&base, &"base".into(), edit, observed("base", later)),
+            Outcome::Saved(observed("base", later))
         );
         assert_eq!(
             reconcile(
@@ -1522,5 +1962,208 @@ mod tests {
             std::fs::read_dir(copy.parent().unwrap()).unwrap().count(),
             1
         );
+    }
+
+    #[test]
+    fn recovery_restores_an_interrupted_swap1_without_touching_legacy_temps() {
+        let directory = tempfile::tempdir_in("/var/tmp").unwrap();
+        let copy = copy_in_new_folder(directory.path(), "device version");
+        let folder = copy.parent().unwrap().to_owned();
+        let at = revision(&copy);
+        let owner = prepare(&copy, "fw16", Path::new("/w/notes.md"), |_, _| {
+            Ok(loaded("device version", Some(at)))
+        })
+        .unwrap();
+        drop(owner);
+        settled(|| hold(&folder).ok());
+
+        // Check that `swap_holding` names the staged file with the swap1 tag before Swap 1.
+        let saw_swap1_tag = std::cell::Cell::new(false);
+        let expected_prefix = format!("{SWAP1_PREFIX}{}-", digest("device version"));
+        assert_eq!(
+            replace_holding(&copy, b"device version", |_| {
+                saw_swap1_tag.set(std::fs::read_dir(&folder).unwrap().flatten().any(|entry| {
+                    entry
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with(&expected_prefix)
+                }));
+                true
+            })
+            .unwrap(),
+            Ok(())
+        );
+        assert!(saw_swap1_tag.get());
+
+        // Crashed right after Swap 1: `copy` holds the device version (matching base)
+        // while the user's newest edit is buried inside the swap1 temp file. A legacy
+        // untagged `.cagents-<uuid>` beside it must stay untouched.
+        let legacy = folder.join(format!(".cagents-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::write(&legacy, "legacy backup").unwrap();
+        let swap1 = folder.join(format!(
+            "{SWAP1_PREFIX}{}-{}",
+            digest("device version"),
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::write(&swap1, "newest edit").unwrap();
+
+        let claimed = settled(|| {
+            let left = left_in(directory.path(), "fw16");
+            (!left.is_empty()).then_some(left)
+        });
+        assert_eq!(claimed.len(), 1);
+        assert_eq!(claimed[0].copy, copy);
+        assert_eq!(std::fs::read_to_string(&copy).unwrap(), "newest edit");
+        assert!(!swap1.exists());
+        assert_eq!(std::fs::read_to_string(&legacy).unwrap(), "legacy backup");
+        drop(claimed);
+        settled(|| hold(&folder).ok());
+
+        // Crashed before Swap 1: swap1 still holds `new`, so `copy` keeps its local edit.
+        std::fs::write(&copy, "local edit").unwrap();
+        let swap1_before = folder.join(format!(
+            "{SWAP1_PREFIX}{}-{}",
+            digest("device version"),
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::write(&swap1_before, "device version").unwrap();
+        let claimed = settled(|| {
+            let left = left_in(directory.path(), "fw16");
+            (!left.is_empty()).then_some(left)
+        });
+        assert_eq!(std::fs::read_to_string(&copy).unwrap(), "local edit");
+        assert!(!swap1_before.exists());
+        drop(claimed);
+        settled(|| hold(&folder).ok());
+
+        // Crashed after Swap 1, and an external app saved a newer edit before recovery:
+        // that newer save stays and the older buried version is discarded.
+        std::fs::write(&copy, "after crash").unwrap();
+        let swap1_superseded = folder.join(format!(
+            "{SWAP1_PREFIX}{}-{}",
+            digest("device version"),
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::write(&swap1_superseded, "buried earlier").unwrap();
+        let claimed = settled(|| {
+            let left = left_in(directory.path(), "fw16");
+            (!left.is_empty()).then_some(left)
+        });
+        assert_eq!(std::fs::read_to_string(&copy).unwrap(), "after crash");
+        assert!(!swap1_superseded.exists());
+        assert_eq!(std::fs::read_to_string(&legacy).unwrap(), "legacy backup");
+        drop(claimed);
+    }
+
+    #[test]
+    fn recovery_restores_an_interrupted_swap2_buried_save() {
+        let directory = tempfile::tempdir_in("/var/tmp").unwrap();
+        let copy = copy_in_new_folder(directory.path(), "base");
+        let folder = copy.parent().unwrap().to_owned();
+        let at = revision(&copy);
+        let owner = prepare(&copy, "fw16", Path::new("/w/notes.md"), |_, _| {
+            Ok(loaded("base", Some(at)))
+        })
+        .unwrap();
+        drop(owner);
+        settled(|| hold(&folder).ok());
+
+        let new_digest = digest("device version");
+        let displaced_digest = digest("earlier edit");
+        let swap2_path = || {
+            folder.join(format!(
+                "{SWAP2_PREFIX}{new_digest}-{displaced_digest}-{}",
+                uuid::Uuid::new_v4().simple()
+            ))
+        };
+
+        // Crashed after Swap 2, before Swap 3: `copy` holds `displaced` and the
+        // concurrent save made during Swap 1..2 is buried in the swap2 temp file.
+        std::fs::write(&copy, "earlier edit").unwrap();
+        let swap2 = swap2_path();
+        std::fs::write(&swap2, "saved during").unwrap();
+        let claimed = settled(|| {
+            let left = left_in(directory.path(), "fw16");
+            (!left.is_empty()).then_some(left)
+        });
+        assert_eq!(claimed.len(), 1);
+        assert_eq!(std::fs::read_to_string(&copy).unwrap(), "saved during");
+        assert!(!swap2.exists());
+        drop(claimed);
+        settled(|| hold(&folder).ok());
+
+        // Crashed after Swap 2 with no concurrent save: swap2 holds `new`, so
+        // `copy` keeps `displaced` and swap2 is removed.
+        std::fs::write(&copy, "earlier edit").unwrap();
+        let swap2_clean = swap2_path();
+        std::fs::write(&swap2_clean, "device version").unwrap();
+        let claimed = settled(|| {
+            let left = left_in(directory.path(), "fw16");
+            (!left.is_empty()).then_some(left)
+        });
+        assert_eq!(std::fs::read_to_string(&copy).unwrap(), "earlier edit");
+        assert!(!swap2_clean.exists());
+        drop(claimed);
+        settled(|| hold(&folder).ok());
+
+        // Crashed after renaming to swap2, before Swap 2 ran: `copy` still holds `new`
+        // and swap2 holds `displaced`, so `displaced` is restored.
+        std::fs::write(&copy, "device version").unwrap();
+        let swap2_before = swap2_path();
+        std::fs::write(&swap2_before, "earlier edit").unwrap();
+        let claimed = settled(|| {
+            let left = left_in(directory.path(), "fw16");
+            (!left.is_empty()).then_some(left)
+        });
+        assert_eq!(std::fs::read_to_string(&copy).unwrap(), "earlier edit");
+        assert!(!swap2_before.exists());
+        drop(claimed);
+        settled(|| hold(&folder).ok());
+
+        // Crashed after Swap 2, and a newer save landed on `copy` before recovery:
+        // that newer save stays and the superseded swap2 file is removed.
+        std::fs::write(&copy, "saved after").unwrap();
+        let swap2_superseded = swap2_path();
+        std::fs::write(&swap2_superseded, "saved during").unwrap();
+        let claimed = settled(|| {
+            let left = left_in(directory.path(), "fw16");
+            (!left.is_empty()).then_some(left)
+        });
+        assert_eq!(std::fs::read_to_string(&copy).unwrap(), "saved after");
+        assert!(!swap2_superseded.exists());
+        drop(claimed);
+    }
+
+    #[test]
+    fn send_fails_without_writing_when_recording_the_submission_fails() {
+        let directory = tempfile::tempdir_in("/var/tmp").unwrap();
+        let copy = copy_in_new_folder(directory.path(), "original");
+        let folder = copy.parent().unwrap().to_owned();
+        let at = revision(&copy);
+        let Editable { record, hold } = prepare(&copy, "fw16", Path::new("/w/notes.md"), |_, _| {
+            Ok(loaded("original", Some(at)))
+        })
+        .unwrap();
+
+        // A directory at the record path makes pre-write `save_record` fail reliably.
+        let record_path = folder.join(RECORD);
+        std::fs::remove_file(&record_path).unwrap();
+        std::fs::create_dir(&record_path).unwrap();
+
+        let outcome = send(
+            &copy,
+            &record,
+            &"edit".into(),
+            |_| panic!("device must not be written before the submission is recorded"),
+            |_, _| panic!("device must not be read when nothing was sent"),
+            |_| panic!("device must not be listed when nothing was sent"),
+        );
+        assert!(matches!(outcome, Sent::Failed(_)), "{outcome:?}");
+        assert_eq!(
+            std::fs::read_dir(&folder).unwrap().count(),
+            2,
+            "no staged temp file stays behind"
+        );
+        drop(hold);
     }
 }

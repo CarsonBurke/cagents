@@ -21,7 +21,7 @@ use cosmic::{
 use crate::{
     agent::{ActivityState, standing::Standing},
     design::{self, space},
-    model::{HostSessionProof, TerminalId},
+    model::{DaemonRun, TerminalId},
     ui_controls::{
         Calendar, Close, Holds, Icon, icon_button, owned, placeholder, pointer_moves_focus,
         popover, popover_choice, popover_item,
@@ -155,10 +155,10 @@ impl Layout {
     }
 }
 
-/// A revision belongs to one daemon incarnation.
+/// A revision belongs to one run of the daemon.
 #[derive(Debug, Clone)]
 pub struct BoardVersion {
-    pub daemon: Arc<HostSessionProof>,
+    pub daemon: Arc<DaemonRun>,
     pub revision: u64,
 }
 
@@ -471,8 +471,8 @@ impl State {
     }
 
     /// Reconnects immediately if the last confirmed board came from a
-    /// different daemon incarnation than `bound`.
-    pub fn reconnect_if_daemon_changed(&mut self, bound: Option<&HostSessionProof>) {
+    /// different run of the daemon than `bound`.
+    pub fn reconnect_if_daemon_changed(&mut self, bound: Option<&DaemonRun>) {
         let daemon_changed = matches!(
             (&self.version, bound),
             (Some(version), Some(bound)) if version.daemon.as_ref() != bound
@@ -1606,6 +1606,7 @@ impl State {
                         // draws around a card, at either end of the lane.
                         .padding(design::with_vertical_rail(Padding::new(CARD_LIST_INSET))),
                     )
+                    .id(widget::Id::new(lane_id(column)))
                     .direction(iced::widget::scrollable::Direction::Vertical(
                         design::scrollbar(),
                     ))
@@ -1653,6 +1654,7 @@ impl State {
                         space::L,
                     ]))),
                 )
+                .id(widget::Id::new("work.list"))
                 .direction(iced::widget::scrollable::Direction::Vertical(
                     design::scrollbar(),
                 ))
@@ -2085,7 +2087,12 @@ impl State {
             1 => lead,
             _ => format!("{lead}; {}", members.description()),
         };
-        Some(crate::interaction::tooltip(
+        let tip = self.sessions_tip(item);
+        // The name says the first of them.
+        let others = tip
+            .split_once('\n')
+            .map_or_else(String::new, |(_, others)| others.to_owned());
+        Some(crate::interaction::tooltip_described(
             owned(
                 first.id,
                 widget::button::custom(mark)
@@ -2094,7 +2101,8 @@ impl State {
                     .padding([space::XXS, space::XS])
                     .on_press(Action::FocusSession(CardRef::of(item), first.id)),
             ),
-            self.sessions_tip(item),
+            tip,
+            others,
         ))
     }
 
@@ -2431,6 +2439,16 @@ fn lane_meaning(column: Column) -> &'static str {
         Column::InReview => "An open pull request that isn't a draft",
         Column::Landed => "Merged, with nothing left here beyond it",
         Column::Stale => "Nothing has happened here for days",
+    }
+}
+
+fn lane_id(column: Column) -> &'static str {
+    match column {
+        Column::Active => "work.lane.active",
+        Column::InProgress => "work.lane.in-progress",
+        Column::InReview => "work.lane.in-review",
+        Column::Landed => "work.lane.landed",
+        Column::Stale => "work.lane.stale",
     }
 }
 

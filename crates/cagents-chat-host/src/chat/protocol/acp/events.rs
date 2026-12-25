@@ -38,6 +38,18 @@ impl Acp {
                 match outcome {
                     Ok(result) => self.setting_applied(&setting, setter, result, step),
                     Err(error) => {
+                        if let Setting::Mode(mode) = &setting
+                            && self.stage == Stage::Ready
+                            && !self.activity.is_busy()
+                            && !self
+                                .settings
+                                .iter()
+                                .any(|later| matches!(later, Setting::Mode(_)))
+                            && crate::chat::protocol::refuses_for_good(error)
+                        {
+                            let mode = self.shown_mode(mode);
+                            step.events.push(Event::PermissionModeRefused(mode));
+                        }
                         let (what, value) = setting.choice();
                         let message =
                             if (self.profile.sign_in_required)(error) || no_allowance(error) {
@@ -348,7 +360,7 @@ impl Acp {
                         )
                     }
                     "allow_always" | "reject_always" => chat::ACP_LASTING_DESCRIPTION.into(),
-                    _ => String::new(),
+                    _ => chat::subject::UNKNOWN_ANSWER.into(),
                 },
             })
             .collect();
@@ -618,7 +630,7 @@ impl Acp {
 
     /// Notes that the call `id`, the parent's or a subagent's, will not run:
     /// the reader refused it, or its request was cancelled. A subagent it
-    /// would have started ends as `status`.
+    /// would have started never ran either.
     pub(super) fn declined(&mut self, id: &str, status: ToolStatus, events: &mut Vec<Event>) {
         if !self.subagents.declined(id) {
             self.calls.declined(id);
@@ -978,11 +990,15 @@ impl Acp {
         events: &mut Vec<Event>,
     ) {
         let content = &update["content"];
-        // A file the reader sent reads as that file, as an image does.
+        // A file the reader sent reads as that file, as an image does, also
+        // when the agent was given what it says.
+        let file = match content["type"].as_str() {
+            Some("resource_link") => content["uri"].as_str(),
+            Some("resource") => content["resource"]["uri"].as_str(),
+            _ => None,
+        };
         if role == Role::User
-            && content["type"] == "resource_link"
-            && let Some(path) = content["uri"]
-                .as_str()
+            && let Some(path) = file
                 .and_then(prompt::uri_path)
                 .filter(|path| path.starts_with('/'))
         {
@@ -994,10 +1010,24 @@ impl Acp {
         }
         let delta = match content["type"].as_str() {
             Some("text") => content["text"].as_str().map(str::to_owned),
-            Some("resource_link") => content["uri"]
-                .as_str()
-                .map(|uri| prompt::uri_path(uri).unwrap_or_else(|| uri.to_owned())),
-            Some("resource") => content["resource"]["text"].as_str().map(str::to_owned),
+            Some(kind @ ("resource" | "resource_link")) => {
+                let said = if kind == "resource" {
+                    content["resource"]["text"].as_str().map(str::to_owned)
+                } else {
+                    content["uri"]
+                        .as_str()
+                        .map(|uri| prompt::uri_path(uri).unwrap_or_else(|| uri.to_owned()))
+                };
+                if role == Role::User {
+                    // It isn't the reader's words, though it is in the middle
+                    // of their message.
+                    said.as_deref()
+                        .and_then(chat::quotation::words)
+                        .map(|text| format!("\n\n{text}\n\n"))
+                } else {
+                    said
+                }
+            }
             Some("image") => {
                 let (Some(mime), Some(data)) =
                     (content["mimeType"].as_str(), content["data"].as_str())
@@ -1039,6 +1069,13 @@ impl Acp {
                 && segment.voice == voice
                 && (message.is_none() || segment.message == message)
         });
+        if continues
+            && role == Role::User
+            && message.is_none()
+            && let Some(replay) = &mut self.replay
+        {
+            replay.may_begin_message();
+        }
         if !continues {
             let base = message.as_ref().map(|message| {
                 format!(

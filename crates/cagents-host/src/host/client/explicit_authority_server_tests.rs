@@ -10,7 +10,7 @@ use crate::{
         HostIncarnation, HostSessionId, LaunchRecipe, TerminalContinuity, TerminalId,
         TerminalSession,
     },
-    terminal::{TerminalEvent, TerminalHandle, TerminalSpawnOptions},
+    terminal::{TerminalEvent, TerminalHandle, TerminalSendError, TerminalSpawnOptions},
     terminal_ipc::TerminalCloseResult,
 };
 use cagents_terminal_client::HostedTerminalHandle;
@@ -401,6 +401,16 @@ fn adapter(
         |_| {},
     )
     .unwrap()
+}
+
+/// Types into a terminal whose attachment is about to be refused. It connects
+/// in the background, so the refusal may have closed it already.
+fn input_before_refusal(handle: &HostedTerminalHandle, input: &[u8]) {
+    let sent = handle.input(input);
+    assert!(
+        matches!(sent, Ok(()) | Err(TerminalSendError::Closed)),
+        "{sent:?}"
+    );
 }
 
 fn wait_error(handle: &HostedTerminalHandle) -> String {
@@ -843,10 +853,11 @@ fn hosted_socket_peer_needs_session_authority_for_user_scoped_requests() {
     server.finish();
 }
 
-/// An agent opens connections to the daemon as itself, and as if it were the
-/// person by leaving out who it is. Neither may merge, or ask about it.
+/// An agent whose approvals are limited opens connections to the daemon as
+/// itself, and as if it were the person by leaving out who it is. Neither may
+/// merge, or ask about it. An agent with Full approvals may, as itself.
 #[test]
-fn no_connection_an_agent_opens_can_merge_a_pull_request() {
+fn only_the_person_and_an_agent_with_full_approvals_can_merge_a_pull_request() {
     use crate::{
         github::merging::{Asked, Confirmed, MergeMessage, MergeMethod, Request},
         github_identity::{GitHubRepoKey, PullRequestKey},
@@ -891,7 +902,10 @@ fn no_connection_an_agent_opens_can_merge_a_pull_request() {
             assert_eq!(code, ProtocolErrorCode::PermissionDenied, "{message}");
             let (code, message) = refusal(&mut itself, request);
             assert_eq!(code, ProtocolErrorCode::PermissionDenied, "{message}");
-            assert!(message.contains("Only the person merges"), "{message}");
+            assert!(
+                message.contains("because its approvals are limited"),
+                "{message}"
+            );
         }
         fs::write("merging-checked", b"ok").unwrap();
         return;
@@ -917,12 +931,88 @@ fn no_connection_an_agent_opens_can_merge_a_pull_request() {
     wait_until("the agent is refused on each connection", || {
         marker.exists()
     });
-    // The person is let in, as far as the service this host doesn't run.
-    for request in &requests {
-        let (code, message) = refusal(&mut bootstrap, request);
-        assert_eq!(code, ProtocolErrorCode::Internal, "{message}");
-        assert!(message.contains("Work service"), "{message}");
+    let caller = full_caller(&root);
+    bootstrap.spawn(caller.clone(), Default::default()).unwrap();
+    let mut full = ControlClient::connect(&server.socket).unwrap();
+    full.authenticate(server.issued_authority(caller.id))
+        .unwrap();
+    // The person and the agent with Full approvals are let in, as far as the
+    // service this host doesn't run.
+    for client in [&mut bootstrap, &mut full] {
+        for request in &requests {
+            let (code, message) = refusal(client, request);
+            assert_eq!(code, ProtocolErrorCode::Internal, "{message}");
+            assert!(message.contains("Work service"), "{message}");
+        }
     }
+    drop(full);
+    drop(bootstrap);
+    server.finish();
+}
+
+/// An agent whose approvals are limited can't update cagents, whether it says
+/// who it is or not. One with Full approvals can.
+#[test]
+fn only_the_person_and_an_agent_with_full_approvals_can_update() {
+    use crate::{terminal_ipc::named::StartUpdateRequest, update::direct::Answer};
+
+    const SOCKET: &str = "CAGENTS_TEST_UPDATING_AGENT_SOCKET";
+    // Named, so that nobody asks the release server.
+    let start = |client: &mut ControlClient| {
+        client.start_update(StartUpdateRequest {
+            version: Some("9.8.7".into()),
+            back: false,
+        })
+    };
+    let name = thread::current().name().unwrap().to_owned();
+    if let Some(socket) = std::env::var_os(SOCKET) {
+        let mut unsaid = ControlClient::connect(Path::new(&socket)).unwrap();
+        let mut itself = ControlClient::connect(Path::new(&socket)).unwrap();
+        itself.authenticate(Authority::from_environment()).unwrap();
+        for client in [&mut unsaid, &mut itself] {
+            assert!(matches!(
+                start(client),
+                Err(ControlError::Remote {
+                    code: ProtocolErrorCode::PermissionDenied,
+                    ..
+                })
+            ));
+        }
+        fs::write("updating-checked", b"ok").unwrap();
+        return;
+    }
+
+    let Some(root) = crate::host::exit_drain_tests::private_runtime_case(&name, None) else {
+        return;
+    };
+    let (mut server, mut bootstrap) = PrivateServer::start(&root, false);
+    let mut agent = terminal(&root, "updating-agent");
+    agent.launch.program = std::env::current_exe().unwrap().to_str().unwrap().into();
+    agent.launch.arguments = vec!["--exact".into(), name, "--nocapture".into()];
+    agent
+        .launch
+        .environment
+        .insert(SOCKET.into(), server.socket.to_str().unwrap().into());
+    agent.continuity = TerminalContinuity::RelaunchAvailable {
+        recipe: agent.launch.clone(),
+        last_exit: None,
+    };
+    bootstrap.spawn(agent.clone(), Default::default()).unwrap();
+    let marker = agent.launch.working_directory.join("updating-checked");
+    wait_until("the agent is refused on each connection", || {
+        marker.exists()
+    });
+    let caller = full_caller(&root);
+    bootstrap.spawn(caller.clone(), Default::default()).unwrap();
+    let mut full = ControlClient::connect(&server.socket).unwrap();
+    full.authenticate(server.issued_authority(caller.id))
+        .unwrap();
+    // Both are let in, as far as a test program can update itself.
+    for client in [&mut bootstrap, &mut full] {
+        let answer = start(client).unwrap();
+        assert!(matches!(answer, Some(Answer::Failed(_))), "{answer:?}");
+    }
+    drop(full);
     drop(bootstrap);
     server.finish();
 }
@@ -986,9 +1076,7 @@ fn actual_server_refuses_foreign_input_and_reused_or_changed_original_sources_be
         .arguments
         .push("different-original-recipe".into());
     let mismatch = adapter(&server, changed, authority.clone());
-    mismatch
-        .input(b"MUST_NOT_REACH_CHANGED_SOURCE\n".to_vec())
-        .unwrap();
+    input_before_refusal(&mismatch, b"MUST_NOT_REACH_CHANGED_SOURCE\n");
     assert!(wait_error(&mismatch).contains("different original source"));
     assert!(mismatch.wait_until_attached(Duration::ZERO).is_err());
     mismatch.stop_for_test();
@@ -1006,7 +1094,7 @@ fn actual_server_refuses_foreign_input_and_reused_or_changed_original_sources_be
     let mut reused = terminal(&root, "forbidden-relaunch");
     reused.predecessor = Some(caller.id);
     let refused = adapter(&server, reused.clone(), authority);
-    refused.input(b"MUST_NOT_START\n".to_vec()).unwrap();
+    input_before_refusal(&refused, b"MUST_NOT_START\n");
     assert!(wait_error(&refused).contains("may start a new terminal but not relaunch one"));
     assert!(refused.wait_until_attached(Duration::ZERO).is_err());
     refused.stop_for_test();

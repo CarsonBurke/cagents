@@ -194,21 +194,29 @@ impl Cagents {
         }
     }
 
+    /// The question the page now in browser pane `card` waits on, if any.
+    fn current_question(&self, card: CardId) -> Option<&Question> {
+        let question = self.browser_clipboard.questions.get(&card)?;
+        matches!(
+            self.cards.get(&card),
+            Some(CardRuntime::Browser(browser))
+                if browser.handle.event_source_id() == question.source
+        )
+        .then_some(question)
+    }
+
+    /// Whether browser pane `card` shows the question.
+    pub(super) fn asks_for_clipboard(&self, card: CardId) -> bool {
+        self.current_question(card).is_some()
+    }
+
     /// The question under browser pane `card`'s toolbar, if its page asked
     /// one.
     pub(super) fn browser_clipboard_question<'a>(
         &'a self,
         card: CardId,
     ) -> Option<Element<'a, Message>> {
-        let question = self.browser_clipboard.questions.get(&card)?;
-        let current = matches!(
-            self.cards.get(&card),
-            Some(CardRuntime::Browser(browser))
-                if browser.handle.event_source_id() == question.source
-        );
-        if !current {
-            return None;
-        }
+        let question = self.current_question(card)?;
         let icon = widget::icon(Icon::Copy.handle()).size(design::ROW_ICON_SIZE);
         let allow = crate::ui_controls::button::primary("Allow")
             .id(card_control_id(card, "browser.clipboard-allow"))
@@ -261,6 +269,8 @@ mod tests {
                 address: BrowserAddress::location(&page),
                 typing: None,
                 address_error: false,
+                unverified: false,
+                cut_off: false,
                 cursor: None,
                 load_state: None,
                 title: None,
@@ -346,7 +356,7 @@ mod tests {
     }
 
     #[test]
-    fn a_refusal_a_new_document_or_a_newer_question_refuses_the_read() {
+    fn a_refusal_a_page_that_is_gone_or_a_newer_question_refuses_the_read() {
         let (mut app, card) = app_with_page();
         let request = ask(&mut app, card);
         drop(app.update(Message::BrowserClipboard(Action::Deny(card))));
@@ -356,10 +366,23 @@ mod tests {
         let request = ask(&mut app, card);
         drop(app.handle_browser_event(
             card,
-            BrowserEvent::DocumentStarted(crate::browser::DocumentArrival::Other),
+            BrowserEvent::DocumentStarted {
+                arrival: crate::browser::DocumentArrival::Other,
+                unverified: false,
+            },
         ));
         assert!(matches!(&answers(&app, card)[..], [(id, Err(_))] if *id == request));
         assert!(app.browser_clipboard_question(card).is_none());
+
+        // Its browser closes while the pane is out of view.
+        let request = ask(&mut app, card);
+        assert!(app.asks_for_clipboard(card));
+        drop(app.handle_browser_event(
+            card,
+            BrowserEvent::LifecycleChanged(crate::browser::BrowserLifecycle::Hibernated),
+        ));
+        assert!(matches!(&answers(&app, card)[..], [(id, Err(_))] if *id == request));
+        assert!(!app.asks_for_clipboard(card));
 
         let first = ask(&mut app, card);
         let old = number(&app, card);

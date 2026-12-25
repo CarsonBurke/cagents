@@ -40,6 +40,9 @@ const WATCHED: notify::EventKindMask = notify::EventKindMask::CREATE
 pub(super) struct EditedCopy {
     pub(super) copy: PathBuf,
     record: Record,
+    /// The save under way added the last digest `record` holds as submitted,
+    /// which is taken off again if the device certainly didn't take it.
+    newly_submitted: bool,
     name: String,
     /// Opened from the device dialog's Files, whose notices it reports to
     /// while the dialog is open.
@@ -70,6 +73,20 @@ pub(super) struct EditedCopy {
 }
 
 impl EditedCopy {
+    /// The copy holds what it was taken from again, while the device may hold
+    /// an edit whose save went unanswered.
+    fn undone(&self) -> bool {
+        !self.record.submitted.is_empty() && self.local.content() == Some(&self.record.base.content)
+    }
+
+    /// Forgets the submission of a save the device certainly didn't take. An
+    /// earlier one of the same content that went unanswered stays.
+    fn withdraw_submission(&mut self) {
+        if std::mem::take(&mut self.newly_submitted) {
+            self.record.submitted.pop();
+        }
+    }
+
     /// The device's version and this computer's of a copy in conflict, when
     /// both are text, which is all that compares.
     fn versions(&self) -> Option<(&str, &str)> {
@@ -224,7 +241,7 @@ pub struct Writable {
     pub(crate) hold: Arc<std::fs::File>,
 }
 
-fn folder(copy: &Path) -> &Path {
+pub(super) fn folder(copy: &Path) -> &Path {
     copy.parent().unwrap_or(copy)
 }
 
@@ -485,9 +502,7 @@ fn send(copy: &Path, record: &Record, content: &Content, progress: impl FnMut(u6
         record,
         content,
         |save| match save {
-            Save::Text(request) => {
-                request_editor_write(request).map_err(|failure| failure.message.into())
-            }
+            Save::Text(request) => request_editor_write(request).map_err(SaveFailure::from),
             Save::File {
                 root,
                 path,
@@ -497,6 +512,7 @@ fn send(copy: &Path, record: &Record, content: &Content, progress: impl FnMut(u6
                 .map_err(|failure| match failure {
                     file_replace::Failure::Outdated => SaveFailure::Outdated,
                     file_replace::Failure::Failed(message) => SaveFailure::Failed(message),
+                    file_replace::Failure::Unanswered(message) => SaveFailure::Unanswered(message),
                 }),
         },
         request_observed,
@@ -508,12 +524,20 @@ fn send(copy: &Path, record: &Record, content: &Content, progress: impl FnMut(u6
 /// copy still holds `chosen_against`, then records it as the copy's base. The
 /// copy is replaced first: a record ahead of its copy would send the edit it
 /// still holds over the version the person chose to keep.
-fn keep_device(copy: &Path, mut record: Record, chosen_against: Option<&Content>) -> Replaced {
+///
+/// `cancel` ends reading a version that isn't text, and leaves the copy as
+/// it is.
+fn keep_device(
+    copy: &Path,
+    mut record: Record,
+    chosen_against: Option<&Content>,
+    cancel: &CancellationToken,
+) -> Replaced {
     let holds = |held: &Content| Some(held) == chosen_against;
     let replaced = match &record.base.content {
         Content::Text(text) => copy_edits::replace_holding(copy, text.as_bytes(), holds)
             .map_err(|error| error.to_string()),
-        Content::File(_) => match fetch_device_version(&record) {
+        Content::File(_) => match fetch_device_version(&record, cancel) {
             Ok((fetched, base)) => {
                 record.base = base;
                 let replaced = copy_edits::replace_holding_with(copy, &fetched, holds)
@@ -543,12 +567,15 @@ fn keep_device(copy: &Path, mut record: Record, chosen_against: Option<&Content>
 /// Fetches the device file `record` names, which only its digest is known of,
 /// and the version that is: what the device holds now, which may be newer
 /// than the one the person chose to keep.
-fn fetch_device_version(record: &Record) -> Result<(PathBuf, Base), String> {
-    use crate::device_service::{copy_edits::Observed, file_download, request_observed};
-    let fetched = file_download::fetch(&record.root, &record.path, |_, _| {})?;
+fn fetch_device_version(
+    record: &Record,
+    cancel: &CancellationToken,
+) -> Result<(PathBuf, Base), String> {
+    use crate::device_service::{copy_edits::Observed, file_download, request_observed_unless};
+    let fetched = file_download::fetch(&record.root, &record.path, cancel, |_, _| {})?;
     let base = match (
         Content::read(&fetched),
-        request_observed(&record.root, &record.path),
+        request_observed_unless(&record.root, &record.path, cancel),
     ) {
         (
             Ok(held),
@@ -595,6 +622,7 @@ impl Cagents {
                 local: Change::Holds(writable.record.base.content.clone()),
                 local_discarded: false,
                 record: writable.record,
+                newly_submitted: false,
                 state: State::Idle,
                 dirty: false,
                 resends: 0,
@@ -743,8 +771,18 @@ impl Cagents {
                     ..
                 },
                 _,
-            ) => TransientNotice::error(Raised::Asked, format!("Couldn't save {name} to {device}. {kept}"))
-                .with_details(format!("{reason}\n{location}")),
+            ) => {
+                let left = if copy.undone() {
+                    format!("The edit you undid may still be on {device}.")
+                } else {
+                    kept.to_owned()
+                };
+                TransientNotice::error(
+                    Raised::Asked,
+                    format!("Couldn't save {name} to {device}. {left}"),
+                )
+                .with_details(format!("{reason}\n{location}"))
+            }
             _ => return None,
         })
     }
@@ -1051,8 +1089,10 @@ impl Cagents {
                 }
                 Task::none()
             }
+            // Nothing to send, unless an earlier save went unanswered: the
+            // device may hold what it sent, so the original goes over it.
             (state @ (State::Idle | State::Failed { .. }), Change::Holds(content))
-                if content == copy.record.base.content =>
+                if content == copy.record.base.content && copy.record.submitted.is_empty() =>
             {
                 copy.state = State::Idle;
                 copy.resends = 0;
@@ -1099,12 +1139,13 @@ impl Cagents {
         // again saves what the person chose to send.
         copy.record.set_aside = None;
         copy.local_discarded = false;
+        let record = copy.record.clone();
         let digest = content.digest();
-        if !copy.record.submitted.contains(&digest) {
+        copy.newly_submitted = !copy.record.submitted.contains(&digest);
+        if copy.newly_submitted {
             copy.record.submitted.push(digest);
         }
         let path = copy.copy.clone();
-        let record = copy.record.clone();
         let hold = Arc::clone(&copy.hold);
         use cosmic::iced::futures::SinkExt;
         cosmic::task::stream(cosmic::iced::stream::channel(
@@ -1121,7 +1162,7 @@ impl Cagents {
                     })
                     .await
                     .unwrap_or_else(|error| {
-                        (String::new().into(), Sent::Failed(error.to_string()))
+                        (String::new().into(), Sent::Unconfirmed(error.to_string()))
                     });
                     receiver.close();
                     sent
@@ -1204,6 +1245,9 @@ impl Cagents {
             return Task::none();
         }
         let device = copy.record.device.clone();
+        if matches!(sent, Sent::Failed(_) | Sent::Outdated) {
+            copy.withdraw_submission();
+        }
         match sent {
             Sent::Saved { base, durability } => {
                 copy.record.base = base;
@@ -1250,7 +1294,7 @@ impl Cagents {
             }
             // The app saved again meanwhile, so what was sent is no longer
             // what the copy holds, which the device refuses: that goes next.
-            Sent::Failed(_) if copy.dirty && copy.resends < MAX_RESENDS => {
+            Sent::Failed(_) | Sent::Unconfirmed(_) if copy.dirty && copy.resends < MAX_RESENDS => {
                 copy.resends += 1;
                 copy.state = State::Idle;
                 self.device_copy_not_sending(id);
@@ -1260,11 +1304,21 @@ impl Cagents {
                 let failed = self.device_copy_failed(id, Failure::Outdated);
                 Task::batch([failed, self.settle_device_copy(id)])
             }
-            Sent::Failed(reason) => {
+            Sent::Failed(reason) | Sent::Unconfirmed(reason) => {
                 copy.dirty = false;
                 self.device_copy_failed(id, Failure::Refused(reason))
             }
+            // The original, sent only to take back an edit the device turns
+            // out not to have: nothing is left to save or choose.
+            Sent::Gone(_) | Sent::Conflict(_) if content == copy.record.base.content => {
+                copy.record.submitted.clear();
+                copy.resends = 0;
+                copy.state = State::Idle;
+                self.device_copy_not_sending(id);
+                self.settle_device_copy(id)
+            }
             Sent::Gone(gone) => {
+                copy.record.submitted.clear();
                 let failed = self.device_copy_failed(id, Failure::Gone(gone));
                 Task::batch([failed, self.settle_device_copy(id)])
             }
@@ -1388,11 +1442,12 @@ impl Cagents {
         let chosen_against = copy.local.content().cloned();
         let path = copy.copy.clone();
         let hold = Arc::clone(&copy.hold);
+        let cancel = self.external_opens.copy_refreshes.token();
         Task::perform(
             async move {
                 tokio::task::spawn_blocking(move || {
                     let _hold = hold;
-                    keep_device(&path, record, chosen_against.as_ref())
+                    keep_device(&path, record, chosen_against.as_ref(), &cancel)
                 })
                 .await
                 .unwrap_or_else(|error| Replaced::Failed(error.to_string()))
@@ -2438,6 +2493,99 @@ pub(super) mod tests {
         // Saving it again in the app sends it again.
         changed(&mut app, id, "mine");
         assert_eq!(state(&app, id), State::Sending);
+    }
+
+    /// Undoing an edit whose save went unanswered sends the original, since
+    /// the device may hold the edit; the failure isn't taken back before that
+    /// is settled. An edit the device refused has nothing to take back.
+    #[test]
+    fn undoing_an_edit_whose_save_went_unanswered_takes_it_back_from_the_device() {
+        let test = writable("/remote/project", "first", "original");
+        let mut app = app();
+        let id = app.watch_device_copy(test.copy.clone(), test.writable.clone(), false);
+        let unanswered = || Sent::Unconfirmed("Lost the connection to the device".into());
+        let submitted = |app: &Cagents| {
+            app.external_opens.device_copies[&id]
+                .record
+                .submitted
+                .clone()
+        };
+
+        changed(&mut app, id, "mine");
+        sent(&mut app, id, "mine", Sent::Failed("refused".into()));
+        assert!(submitted(&app).is_empty());
+        changed(&mut app, id, "original");
+        assert_eq!(state(&app, id), State::Idle);
+        assert!(in_window(&app, id).is_none());
+
+        changed(&mut app, id, "mine");
+        sent(&mut app, id, "mine", unanswered());
+        assert!(
+            in_window(&app, id)
+                .unwrap()
+                .message
+                .ends_with("Your edits are kept in this computer's copy.")
+        );
+        // Refused when tried again, it may still be there from before.
+        drop(app.update(Message::DeviceCopy(Event::Retry(id))));
+        changed(&mut app, id, "mine");
+        assert_eq!(state(&app, id), State::Sending);
+        sent(&mut app, id, "mine", Sent::Failed("away".into()));
+        assert_eq!(submitted(&app), [copy_edits::digest("mine")]);
+
+        changed(&mut app, id, "original");
+        assert_eq!(state(&app, id), State::Sending);
+        sent(&mut app, id, "original", Sent::Failed("away".into()));
+        assert_eq!(
+            in_window(&app, id).unwrap().message,
+            "Couldn't save first to the device. The edit you undid may still be on the device."
+        );
+        assert_eq!(submitted(&app), [copy_edits::digest("mine")]);
+
+        // Saved once the device answers again.
+        changed(&mut app, id, "original");
+        assert_eq!(state(&app, id), State::Sending);
+        let base = Base {
+            content: "original".into(),
+            revision: other_revision(),
+        };
+        sent(
+            &mut app,
+            id,
+            "original",
+            Sent::Saved {
+                base,
+                durability: None,
+            },
+        );
+        assert_eq!(state(&app, id), State::Idle);
+        assert!(submitted(&app).is_empty());
+        changed(&mut app, id, "original");
+        assert_eq!(state(&app, id), State::Idle, "sent once");
+    }
+
+    /// The original, sent to take back an edit, asks nothing when the device
+    /// turns out to hold something else, or nothing at all.
+    #[test]
+    fn an_undone_edit_the_device_does_not_have_leaves_nothing_to_choose() {
+        let theirs = Base {
+            content: "theirs".into(),
+            revision: other_revision(),
+        };
+        for answer in [Sent::Conflict(theirs), Sent::Gone(Gone::File)] {
+            let test = writable("/remote/project", "first", "original");
+            let mut app = app();
+            let id = app.watch_device_copy(test.copy.clone(), test.writable.clone(), false);
+            changed(&mut app, id, "mine");
+            sent(&mut app, id, "mine", Sent::Unconfirmed("lost".into()));
+            changed(&mut app, id, "original");
+            assert_eq!(state(&app, id), State::Sending);
+            sent(&mut app, id, "original", answer);
+            assert_eq!(state(&app, id), State::Idle);
+            assert!(in_window(&app, id).is_none());
+            let copy = &app.external_opens.device_copies[&id];
+            assert!(copy.record.submitted.is_empty());
+        }
     }
 
     /// A save whose device file was deleted or renamed says so, rather than

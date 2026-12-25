@@ -79,11 +79,11 @@ export const features = {
     group: "Agents",
     icon: "devices",
     title: "Run coding agents on a remote machine over SSH · cagents",
-    description: "Connect cagents to a Linux server or a Mac over SSH. Terminals and agents run there and keep going when you disconnect, with no open ports.",
+    description: "Connect cagents to a Linux server or a Mac over SSH. Terminals and agents run there and can keep going when you disconnect, with no open ports.",
     screenshot: "devices",
     highlights: [
       "Ordinary SSH, with no open ports",
-      "Agents keep running when you disconnect",
+      "Agents can keep running when you disconnect",
       "The device's CPU, memory and disk in the status bar",
     ],
     docs: { href: `${DOCS}devices/`, label: "Set up a device" },
@@ -162,7 +162,7 @@ export const features = {
     group: "Code",
     icon: "editor",
     title: "Ceditor: a code editor beside your coding agents · cagents",
-    description: "Edit the files your agent is changing, with language servers, find and replace and editable diffs, or run Ceditor as a standalone editor on Linux.",
+    description: "Edit the files your agent is changing, with language servers, find and replace and diffs, or run Ceditor as a standalone editor on Linux.",
     screenshot: "editor",
     highlights: [
       "Autosaves, and never overwrites a file changed on disk",

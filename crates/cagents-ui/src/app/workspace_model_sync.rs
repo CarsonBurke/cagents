@@ -177,6 +177,8 @@ pub(super) struct ModelRequest {
     /// This `CreateChannel` asks which channel takes panes the window holds
     /// outside any channel. The daemon applies it only when it has none.
     pub(super) strip_channel: bool,
+    /// What the person loses if the window closes before this is answered.
+    unsent: Option<Arc<unsent_changes::UnsentChange>>,
     #[cfg(feature = "development")]
     fixture_unchanged_edge: bool,
 }
@@ -196,6 +198,7 @@ impl From<ModelEdit> for ModelRequest {
             waits_for_space: false,
             peer_presentation_retry: false,
             strip_channel: false,
+            unsent: None,
             #[cfg(feature = "development")]
             fixture_unchanged_edge: false,
         }
@@ -304,26 +307,40 @@ impl DeviceProjectPick {
 /// A receipt acquires fresh admission before it schedules additional work.
 pub(super) struct WorkspaceWriteAdmission(());
 
-pub(super) struct ModelPublisher(async_channel::Sender<ModelRequest>);
+pub(super) struct ModelPublisher {
+    requests: async_channel::Sender<ModelRequest>,
+    unsent: unsent_changes::UnsentChanges,
+}
 
 impl ModelPublisher {
     fn enqueue(
-        &self,
+        &mut self,
         _admission: &WorkspaceWriteAdmission,
         request: ModelRequest,
     ) -> Result<(), String> {
-        self.0.try_send(request).map_err(|error| error.to_string())
+        let unsent = request.unsent.as_ref().map(Arc::downgrade);
+        self.requests
+            .try_send(request)
+            .map_err(|error| error.to_string())?;
+        if let Some(change) = unsent {
+            self.unsent.queued(change);
+        }
+        Ok(())
     }
 
     #[cfg(test)]
     pub(super) fn len(&self) -> usize {
-        self.0.len()
+        self.requests.len()
     }
 }
 
 pub(super) fn model_channel() -> (ModelPublisher, async_channel::Receiver<ModelRequest>) {
     let (sender, requests) = async_channel::unbounded();
-    (ModelPublisher(sender), requests)
+    let publisher = ModelPublisher {
+        requests: sender,
+        unsent: Default::default(),
+    };
+    (publisher, requests)
 }
 
 /// Whether `edit`, first sent at `first`, may still be sent `now`. A clock
@@ -441,6 +458,12 @@ pub enum ModelUpdate {
         channel: ChannelId,
         error: String,
     },
+    /// A definitive refusal to delete a channel, with the registry's reason.
+    /// The window keeps the channel until its deletion is answered.
+    DeletionRefused {
+        channel: ChannelId,
+        error: String,
+    },
     /// Optional naming yielded after temporary admission pressure. The next
     /// real wake may retry this exact current candidate; this is not a timer.
     TitleDeferred(ModelEdit),
@@ -472,7 +495,7 @@ pub enum ModelUpdate {
     SavedCheckoutRefused {
         channel: ChannelId,
         attempt: uuid::Uuid,
-        error: String,
+        refusal: CheckoutRefusal,
     },
     ViewRefused {
         scope: crate::workspace_model::views::Scope,
@@ -944,11 +967,8 @@ fn daemon_connection_ended(error: &ControlError) -> bool {
     use std::io::ErrorKind;
 
     match error {
-        ControlError::ConnectionClosed
-        | ControlError::UnexpectedMessage {
-            expected: "a correlated response",
-            actual: "host_shutting_down",
-        } => true,
+        ControlError::NotSent(error) => daemon_connection_ended(error),
+        ControlError::ConnectionClosed => true,
         ControlError::Frame(FrameError::Io(error)) => matches!(
             error.kind(),
             ErrorKind::BrokenPipe
@@ -1772,7 +1792,13 @@ fn publish_with_mirror(
                             error: message.clone(),
                         });
                     }
-                    if let ModelEdit::CreateChannel { id, .. } = &request {
+                    if let ModelEdit::CreateChannel {
+                        id,
+                        repository,
+                        checkout,
+                        ..
+                    } = &request
+                    {
                         let update = match saved_checkout_attempt {
                             _ if publication.strip_channel => ModelUpdate::StripChannelAnswered {
                                 request: *id,
@@ -1781,7 +1807,11 @@ fn publish_with_mirror(
                             Some(attempt) => ModelUpdate::SavedCheckoutRefused {
                                 channel: *id,
                                 attempt,
-                                error: error.to_string(),
+                                refusal: checkout_refusal(
+                                    repository,
+                                    checkout.as_deref(),
+                                    error.to_string(),
+                                ),
                             },
                             None => ModelUpdate::ChannelCreationRefused {
                                 channel: *id,
@@ -1798,6 +1828,15 @@ fn publish_with_mirror(
                         // The window counts the channel as named until its
                         // rename is answered, and this is the only answer.
                         let _ = updates.send_blocking(ModelUpdate::RetitleRefused {
+                            channel: *id,
+                            error: message.clone(),
+                        });
+                    }
+                    if let (ModelEdit::DeleteChannel { id }, ControlError::Remote { message, .. }) =
+                        (&request, &error)
+                    {
+                        // The window keeps the channel until this answer.
+                        let _ = updates.send_blocking(ModelUpdate::DeletionRefused {
                             channel: *id,
                             error: message.clone(),
                         });
@@ -2227,6 +2266,25 @@ fn channels_absent_from_model(
 }
 
 mod app_sync;
+mod unsent_changes;
+pub(super) use unsent_changes::{CLOSE_TO_UPDATE, LeavingBy};
+
+/// Why `checkout` was refused with `error`, by what is at its path now. A
+/// missing worktree is accepted, so what is refused there is something else
+/// in its place, unless it still claims to be this worktree. Another device's
+/// files can't be looked at from here.
+fn checkout_refusal(repository: &Path, checkout: Option<&Path>, error: String) -> CheckoutRefusal {
+    let found = checkout.filter(|checkout| {
+        !crate::device::is_remote() && std::fs::symlink_metadata(checkout).is_ok()
+    });
+    match found {
+        Some(checkout) if !claims_worktree(repository, checkout) => CheckoutRefusal::Occupied,
+        _ => CheckoutRefusal::Failed {
+            error,
+            present: found.is_some(),
+        },
+    }
+}
 
 /// Whether `checkout` still claims to be one of `repository`'s linked
 /// worktrees, though the two no longer name each other: its `.git` file points

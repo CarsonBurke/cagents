@@ -147,6 +147,9 @@ pub(super) struct State {
     discovery_running: bool,
     /// Whether that read's last answer was that it couldn't be done.
     discovery_failed: bool,
+    /// What that read asked a device for.
+    #[cfg(test)]
+    device_read: Option<crate::device_service::Operation>,
     /// The installs whose tab is open in this window.
     installs: Vec<installs::Install>,
     /// Ordinary probes wait for the refocused window to read shared usage.
@@ -302,9 +305,19 @@ impl State {
         }
     }
 
+    /// Whether the startup read of the account registry is still running.
+    pub(in crate::app) fn reading_registry(&self) -> bool {
+        !self.registry_ready && self.discovery_running
+    }
+
     #[cfg(test)]
     pub(in crate::app) fn looking_for_test(&self) -> bool {
         self.discovery_running
+    }
+
+    #[cfg(test)]
+    pub(in crate::app) fn discovery_generation_for_test(&self) -> u64 {
+        self.discovery_generation
     }
 
     /// Answers the look under way: whether `provider` is installed.
@@ -493,6 +506,8 @@ impl State {
             discovery_generation: 0,
             discovery_running: false,
             discovery_failed: false,
+            #[cfg(test)]
+            device_read: None,
             installs: Vec::new(),
             focus_discovery_pending: false,
             discovery_manual: BTreeMap::new(),
@@ -773,6 +788,23 @@ impl State {
         several.then_some(position + 1)
     }
 
+    /// What keeps `account` from being used until it is signed in again.
+    fn sign_in_lapsed(&self, account: &AccountState) -> Option<SignInLapsed> {
+        if account
+            .usage()
+            .snapshot
+            .as_ref()
+            .is_some_and(|snapshot| snapshot.status == UsageStatus::NeedsLogin)
+        {
+            return Some(SignInLapsed::SignedOut);
+        }
+        matches!(
+            self.login_conflict(account),
+            Some(LoginConflict::Changed { .. })
+        )
+        .then_some(SignInLapsed::OtherLogin)
+    }
+
     /// Why `account` cannot be trusted to be the login it is listed as, if
     /// it cannot: each account is a home of its own holding a login of its
     /// own, and two rows that are one home, or one login, count one
@@ -1018,6 +1050,11 @@ impl State {
             .filter(|other| other.id != account.id && !other.account.is_brokered())
     }
 
+    /// Whether new work of `provider` goes to whichever account has room.
+    pub(super) fn chooses_automatically(&self, provider: Provider) -> bool {
+        self.registry.automatic(provider)
+    }
+
     /// Whether `provider` is in use, rather than turned off in the settings.
     pub(super) fn uses(&self, provider: Provider) -> bool {
         !self.turned_off.contains(&provider)
@@ -1158,13 +1195,16 @@ impl State {
     }
 
     /// Whether `account` can take no work for want of a sign-in, rather than
-    /// of usage.
+    /// of usage. One whose home was never created has none, and no reading
+    /// that says so.
     fn signed_out(&self, account: &AccountState, now: Millis) -> bool {
-        self.routing_blocked(&account.account, now)
-            && account
-                .probe
-                .snapshot()
-                .is_some_and(|snapshot| snapshot.status != UsageStatus::Limited)
+        match account.probe.snapshot() {
+            Some(snapshot) => {
+                snapshot.status != UsageStatus::Limited
+                    && self.routing_blocked(&account.account, now)
+            }
+            None => account.usage().absent_since.is_some(),
+        }
     }
 
     /// The account `provider` starts new work on outside a project at
@@ -1172,7 +1212,62 @@ impl State {
     /// moves to.
     fn new_work_account(&self, provider: Provider, now: Millis) -> Account {
         let chosen = self.chosen_account(provider);
-        self.automatic_alternate(&chosen, now).unwrap_or(chosen)
+        let missing = self
+            .account(&chosen.id())
+            .is_some_and(|account| self.signed_out(account, now));
+        let out = missing || self.routing_blocked(&chosen, now);
+        let gives_way = self.registry.automatic(provider)
+            && self
+                .account(&chosen.id())
+                .and_then(|account| account.usage().snapshot.as_ref())
+                .is_some_and(account::routing::only_when_chosen);
+        if !out && !gives_way {
+            return chosen;
+        }
+        self.available_alternate(&chosen, None, None, now)
+            .or_else(|| {
+                // With no plan left, new work starts where it may be billed,
+                // but tries one that may have room first.
+                let billed = if out {
+                    let other = self
+                        .alternate_accounts(&chosen, None)
+                        .find(|other| self.usage_available_for_routing(other, now))
+                        .or_else(|| {
+                            // A reset brings back a spent login, not a missing one.
+                            self.alternate_accounts(&chosen, None)
+                                .filter(|_| missing)
+                                .find(|other| self.can_be_billed(other))
+                        })?;
+                    other.account.clone()
+                } else {
+                    chosen.clone()
+                };
+                let plan = self.alternate_accounts(&chosen, None).find(|other| {
+                    let read = other.usage().snapshot.as_ref();
+                    // Nothing can start on one that was never set up.
+                    other.usage().present
+                        && self.login_conflict(other).is_none()
+                        && account::routing::may_have_room(&other.account, read, None, None, now)
+                });
+                Some(plan.map_or(billed, |plan| plan.account.clone()))
+            })
+            .unwrap_or(chosen)
+    }
+
+    /// Whether `candidate` was set up to run where each use may be billed, and
+    /// can do so.
+    fn can_be_billed(&self, candidate: &AccountState) -> bool {
+        let usage = candidate.usage();
+        usage.present
+            && self.login_conflict(candidate).is_none()
+            && usage.snapshot.as_ref().is_some_and(|snapshot| {
+                account::routing::can_be_billed(
+                    &self.registry,
+                    &candidate.account,
+                    snapshot,
+                    usage.identity.as_ref(),
+                )
+            })
     }
 
     /// The account chosen for `provider`'s new work outside a project,
@@ -1186,6 +1281,7 @@ impl State {
     /// The account automatic switching moves to from `current` at `now`,
     /// once `current` reports exhaustion. Alternatives need current
     /// successful quota evidence and a nonconflicting identity.
+    #[cfg(test)]
     fn automatic_alternate(&self, current: &Account, now: Millis) -> Option<Account> {
         self.routing_blocked(current, now)
             .then(|| self.available_alternate(current, None, None, now))
@@ -1279,7 +1375,7 @@ impl State {
             default.is_none()
                 && self.alternate_accounts(account, None).any(|alternate| {
                     self.account_offers(provider, &alternate.id, model, now) == Some(true)
-                        && self.usage_available_for_routing(alternate, now)
+                        && self.takes_routed_work(alternate, now)
                 })
         };
         (lacks(first) && !leaves()).then(|| first.clone())
@@ -1289,7 +1385,7 @@ impl State {
     /// list leaves out `model`.
     fn passed_over_for_model(&self, current: &Account, model: &str, now: Millis) -> bool {
         self.alternate_accounts(current, None).any(|alternate| {
-            self.usage_available_for_routing(alternate, now)
+            self.takes_routed_work(alternate, now)
                 && self.account_offers(current.provider, &alternate.id, model, now) == Some(false)
         })
     }
@@ -1337,6 +1433,16 @@ impl State {
                 .is_some_and(|snapshot| account::routing::available(snapshot, now))
     }
 
+    /// Whether work goes to `candidate` without the person choosing it.
+    fn takes_routed_work(&self, candidate: &AccountState, now: Millis) -> bool {
+        self.usage_available_for_routing(candidate, now)
+            && !candidate
+                .usage()
+                .snapshot
+                .as_ref()
+                .is_some_and(account::routing::only_when_chosen)
+    }
+
     /// The account work on `current` goes to: the one the background service
     /// would start a chat on, by the same ranking and what each account has
     /// left. It also counts the work running on each and how fast each one's
@@ -1350,7 +1456,7 @@ impl State {
     ) -> Option<Account> {
         let candidates: Vec<_> = self
             .alternates_offering(current, only, model, now)
-            .filter(|candidate| self.usage_available_for_routing(candidate, now))
+            .filter(|candidate| self.takes_routed_work(candidate, now))
             .collect();
         // Drawing a view asks this too, so one account isn't ranked.
         if let [only] = candidates.as_slice() {
@@ -1685,6 +1791,14 @@ enum LoginConflict {
     },
 }
 
+/// Why a listed account can't be used until it is signed in again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SignInLapsed {
+    SignedOut,
+    /// Its home is signed in to another login than the one it was added with.
+    OtherLogin,
+}
+
 /// What contradicts two rows reporting one login.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Contradiction {
@@ -1713,7 +1827,7 @@ impl LoginConflict {
                 format!("This is the same home as {with}, so both rows are one login.")
             }
             Self::SameLogin { with } => format!(
-                "Signed in to the same login as {with}. Both draw on one allowance. Use Archive duplicate in the extra home's menu to keep its files, or sign it in to another login."
+                "Signed in to the same login as {with}. Both share one usage limit. Use Archive duplicate in the extra home's menu to keep its files, or sign it in to another login."
             ),
             Self::Disputed { reported, other } => format!(
                 "Claude Code has two records of who this login is: one names {reported}, the other {other}. Only one is right, so these figures may be {other}'s. Sign in again to settle which login this is."
@@ -2029,6 +2143,9 @@ struct Login {
     phase: LoginPhase,
     /// How many times the home has been asked who it is signed in as.
     attempts: u32,
+    /// The terminal whose end the home was last asked about, if it ran. A
+    /// tab that runs another since was started over.
+    asked_of: Option<TerminalId>,
     /// Not before this is the home asked again.
     next_check: Millis,
     /// When the sign-in began, as the registry's pending entry records it.
@@ -2056,7 +2173,7 @@ struct Login {
 }
 
 /// How many times a sign-in's home is asked who it is signed in as before
-/// the question is left for the next start.
+/// the person is asked whether to try again.
 const LOGIN_ATTEMPTS: u32 = 3;
 /// How long after a failed question the home is asked again, per attempt.
 const LOGIN_RETRY: Millis = 5_000;
@@ -2077,6 +2194,15 @@ enum LoginPhase {
     Verifying,
     /// The answer is in; the home is being registered.
     Settling,
+    /// The terminal ended with nothing signed in, and its tab still offers to
+    /// try again. The pending entry stays for that until the tab closes:
+    /// without it, a second try that works would have nothing to save.
+    Unfinished,
+    /// The home could not say who signed in; it is asked again on request.
+    Unconfirmed,
+    /// The home is signed in, but saving the account failed; it is tried
+    /// again on request.
+    SaveFailed,
     /// Nothing signed in; the home's pending entry is being abandoned.
     Discarding,
     /// The home is signed in, and the daemon refused to save it before doing
@@ -2114,6 +2240,7 @@ impl Login {
             home,
             phase: LoginPhase::Waiting,
             attempts: 0,
+            asked_of: None,
             next_check: 0,
             started_at: now_ms(),
             recovered: false,
@@ -2123,6 +2250,15 @@ impl Login {
             discard_failures: 0,
             discard_cancelled_code: false,
         }
+    }
+
+    /// Follows the sign-in from the start again, with every attempt ahead.
+    fn wait_again(&mut self) {
+        self.phase = LoginPhase::Waiting;
+        self.attempts = 0;
+        self.next_check = 0;
+        self.after_busy = false;
+        self.refusal_noticed = false;
     }
 
     fn account(&self) -> Account {
@@ -2294,7 +2430,7 @@ pub enum Action {
         program: Result<(PathBuf, Option<std::ffi::OsString>), String>,
     },
     /// The registry was read again, as another window may have changed it.
-    RegistryLoaded(Result<Registry, String>),
+    RegistryLoaded(Result<Box<Registry>, String>),
     /// A change this window made to the registry was written, or was not.
     Saved {
         origin: RegistrySaveOrigin,
@@ -2333,6 +2469,8 @@ pub enum Action {
         left_out: Vec<String>,
     },
     LoginTick,
+    /// Asks once more who a sign-in signed in, and saves the account.
+    CheckLogin(uuid::Uuid),
     LoginCallbackBlocked(uuid::Uuid),
     /// A busy daemon refused to say who a sign-in's home is signed in as;
     /// nothing was asked of the home.
@@ -2436,6 +2574,7 @@ impl Action {
                 | Self::SignIn(_)
                 | Self::SignInWithCode(_)
                 | Self::CancelLogin(_)
+                | Self::CheckLogin(_)
                 | Self::UseReportedLogin { .. }
                 | Self::ResetStart(..)
                 | Self::ResetConfirm(_)
@@ -2465,6 +2604,7 @@ impl Action {
                 | Self::RelinkAntigravityHome(_)
                 | Self::LinkCommit
                 | Self::CancelLogin(_)
+                | Self::CheckLogin(_)
                 | Self::SetDefault(_)
                 | Self::SetAutomatic(_)
                 | Self::SetProjectDefault(_, _)
@@ -2567,6 +2707,22 @@ fn window_is_stale(snapshot: &UsageSnapshot, window: &UsageWindow, now: Millis) 
         || snapshot.window_has_reset(window, now)
 }
 
+/// When the figure of `window` is from, once it is too old to pass for
+/// current: `updated 40 minutes ago`.
+fn updated(snapshot: &UsageSnapshot, window: &UsageWindow, now: Millis) -> Option<String> {
+    window_is_stale(snapshot, window, now)
+        .then(|| crate::ui_controls::recorded_ms(snapshot.window_observed_at(window)))
+        .flatten()
+        .map(|observed| {
+            format!(
+                "updated {}",
+                crate::ui_controls::Calendar::at_unix_ms(now)
+                    .recent(observed)
+                    .in_sentence()
+            )
+        })
+}
+
 /// One account usage figure: its label and gauge always describe the same
 /// whole percentage, regardless of which display mode the reader chose.
 #[derive(Debug, Clone, PartialEq)]
@@ -2576,14 +2732,12 @@ struct UsageFigure {
 }
 
 fn usage_figure(used: f32, mode: AccountUsageDisplay) -> UsageFigure {
-    // Round toward caution: 42.4% used is shown as 43% used or 57% left.
-    // Float noise must not turn an exact 43% into 44% used. Providers can
-    // report over-cap consumption; only the remaining amount is capped.
-    // Gauge geometry already saturates at full for fractions above one.
-    let used = (used * 100.0 - 0.001).ceil().max(0.0);
+    // Providers can report over-cap consumption; only the remaining amount
+    // is capped. Gauge geometry already saturates at full for fractions
+    // above one.
     let (percent, suffix) = match mode {
-        AccountUsageDisplay::Left => ((100.0 - used).clamp(0.0, 100.0) as u32, "left"),
-        AccountUsageDisplay::Used => (used as u32, "used"),
+        AccountUsageDisplay::Left => (account::percent_left(used), "left"),
+        AccountUsageDisplay::Used => (account::percent_used(used), "used"),
     };
     UsageFigure {
         text: format!("{percent}% {suffix}"),
@@ -2738,16 +2892,19 @@ impl Chip {
 }
 
 /// What an account that is out of usage says wherever it is named: until
-/// when, where that is known. One with a limit of its own names when that
-/// limit resets; an account waits for every limit it has used up.
+/// when, where that is known.
 ///
-/// `shown` is the window its summary leads with.
+/// `shown` is the window its summary leads with, or one the reader chose for
+/// the bar. For a model's own, the time is when that model is back, which
+/// other limits can put off.
 fn out_of_usage(snapshot: &UsageSnapshot, shown: Option<&UsageWindow>, now: Millis) -> String {
     let back = match shown {
-        Some(window) if window.kind == account::WindowKind::Scoped => window.reset_ms(),
-        _ => account::routing::back_at(snapshot, now),
+        Some(window) if window.kind == account::WindowKind::Scoped => {
+            snapshot.model_back_at(window, now)
+        }
+        _ => snapshot.back_at(now),
     };
-    match back.filter(|at| *at > now) {
+    match back {
         Some(at) => format!(
             "Out of usage until {}",
             account::format_local_moment(unix_seconds(at), unix_seconds(now))
@@ -3066,7 +3223,9 @@ fn chip_with_window(
             tooltip: RichTip::new(format!("{name} is signed out. Sign in to see its usage.")),
         },
         UsageStatus::Unavailable => Chip {
-            text: if account.usage().identity.is_some() {
+            text: if snapshot.plan_unused() || snapshot.payer_unknown() {
+                snapshot.off_plan_label().into()
+            } else if account.usage().identity.is_some() {
                 "No usage reported".into()
             } else {
                 "Unavailable".into()
@@ -3091,7 +3250,7 @@ fn chip_with_window(
                 text: if account::reports_usage_limits(account.account.provider) {
                     out_of_usage(snapshot, window, now)
                 } else {
-                    "No allowance".into()
+                    "No usage available".into()
                 },
                 when: None,
                 usage_fraction: None,
@@ -3155,7 +3314,6 @@ fn chip_with_window(
                     }
                 };
             };
-            let stale = window_is_stale(snapshot, window, now);
             let figure = usage_figure(window.used, mode);
             let now_seconds = unix_seconds(now);
             let remaining = window
@@ -3167,17 +3325,7 @@ fn chip_with_window(
                         account::format_remaining(reset - now_seconds)
                     )
                 });
-            let as_of = stale
-                .then(|| crate::ui_controls::recorded_ms(snapshot.window_observed_at(window)))
-                .flatten()
-                .map(|observed| {
-                    format!(
-                        "updated {}",
-                        crate::ui_controls::Calendar::at_unix_ms(now)
-                            .recent(observed)
-                            .in_sentence()
-                    )
-                });
+            let as_of = updated(snapshot, window, now);
             // Out of usage already says until when.
             let (text, when) = if is_out(snapshot, Some(window), now) {
                 (out_of_usage(snapshot, Some(window), now), as_of.clone())
@@ -3408,8 +3556,8 @@ fn account_gauge(
     let now_seconds = unix_seconds(now);
     let lead = snapshot.lead_window(now);
     // As the status bar's chip reads it: a provider that says ordinary use is
-    // not allowed, or a limit with no window to show, is limited whatever
-    // the figures say. A window that could lead and has refilled since then
+    // not allowed, or a limit its windows don't show, is limited whatever the
+    // figures say. A window that could lead and has refilled since then
     // may have lifted either.
     let limited = snapshot.limited_beyond(lead, now);
     let old = lead.map_or_else(
@@ -3462,7 +3610,14 @@ fn account_gauge(
                 if group.count == 1 { "" } else { "s" }
             );
             let row = TipRow::new(label, group.count.to_string());
-            let expiry = account::resets::inventory_expiry(&group, now_seconds);
+            let parts: Vec<_> = [
+                account::resets::inventory_age(&group, now_seconds),
+                account::resets::inventory_expiry(&group, now_seconds),
+            ]
+            .into_iter()
+            .flatten()
+            .collect();
+            let expiry = (!parts.is_empty()).then(|| parts.join(" · "));
             match group.availability.qualifier(now_seconds) {
                 None => row.detail_maybe(expiry),
                 Some(qualifier) => {
@@ -3506,7 +3661,7 @@ fn account_gauge(
         if account::reports_usage_limits(account.account.provider) {
             out_of_usage(snapshot, lead, now)
         } else {
-            "No allowance".to_owned()
+            "No usage available".to_owned()
         }
     };
     let (fraction, mut label) = match lead {
@@ -3525,7 +3680,7 @@ fn account_gauge(
             "Usage refilled since last checked".to_owned(),
         ),
     };
-    if limited && lead.is_some() {
+    if lead.is_some() && is_out(snapshot, lead, now) {
         label = format!("{}, {label}", out());
     }
     if stale && lead.is_some() {
@@ -3939,12 +4094,17 @@ impl ProviderChoices {
             if listed && account.usage().present {
                 choices.present += 1;
             }
-            let mut detail = Vec::new();
-            if let Some(plan) = account.plan() {
-                detail.push(plan);
-            }
             let window = account.headline(state.now_ms);
             let snapshot = account.usage().snapshot.as_ref();
+            let off_plan = snapshot.filter(|snapshot| snapshot.plan_unused());
+            let mut detail = Vec::new();
+            if let Some(plan) = account.plan().filter(|_| off_plan.is_none()) {
+                detail.push(plan);
+            }
+            // Its login may still pay, so its figures stay.
+            if let Some(snapshot) = snapshot.filter(|snapshot| snapshot.payer_unknown()) {
+                detail.push(snapshot.off_plan_label().into());
+            }
             let limited =
                 snapshot.is_some_and(|snapshot| snapshot.limited_beyond(window, state.now_ms));
             let out = snapshot
@@ -3961,7 +4121,7 @@ impl ProviderChoices {
             });
             match (snapshot, window.zip(usage.as_ref())) {
                 _ if limited && !account::reports_usage_limits(provider) => {
-                    detail.push("No allowance".into())
+                    detail.push("No usage available".into())
                 }
                 _ if out.is_some() => detail.extend(out),
                 // Rows of different accounts may lead with different
@@ -3973,8 +4133,14 @@ impl ProviderChoices {
                 (Some(snapshot), None) if snapshot.status == UsageStatus::NeedsLogin => {
                     detail.push("Signed out".into())
                 }
-                _ => {}
+                _ => detail.extend(off_plan.map(|snapshot| snapshot.off_plan_label().to_owned())),
             }
+            // An old figure says its age, as the status bar's list does.
+            detail.extend(
+                snapshot
+                    .zip(window)
+                    .and_then(|(snapshot, window)| updated(snapshot, window, state.now_ms)),
+            );
             choices.accounts.push(Choice {
                 id: account.id.clone(),
                 label: state.display_name(account),
@@ -4139,6 +4305,17 @@ fn browser_login_available() -> Result<(), String> {
     account::login::check_callback_port()
 }
 
+/// Whether another sign-in, or another program, holds what Codex's browser
+/// sign-in needs, so that only a code can sign in now.
+fn browser_login_blocked() -> Result<bool, String> {
+    let path = crate::terminal::ipc::daemon_socket_path().map_err(|error| error.to_string())?;
+    match check_browser_login_host(&path) {
+        Ok(()) => Ok(account::login::check_callback_port().is_err()),
+        Err(error) if error == account::login::BUSY => Ok(true),
+        Err(error) => Err(error),
+    }
+}
+
 fn check_browser_login_host(path: &Path) -> Result<(), String> {
     // The daemon may not have started yet. Its atomic spawn reservation is
     // authoritative; this earlier check avoids creating a needless home.
@@ -4219,14 +4396,17 @@ fn sign_in_terminal(state: Option<&CardState>) -> Option<TerminalId> {
 /// Which of the sign-ins `watched`, each named with its terminal and the
 /// daemon session that terminal was hosted in, have ended by the daemon's
 /// account. A terminal the daemon hosts says so itself. One it does not
-/// has ended only if the daemon is still that session: a daemon started
-/// since may not have restored it yet.
+/// has ended only if the daemon still serves that session and has restored
+/// all of it.
 fn ended_on_host(
     watched: &[(uuid::Uuid, TerminalId, HostSessionProof)],
 ) -> Result<Vec<(uuid::Uuid, TerminalId)>, String> {
     let path = crate::terminal::ipc::daemon_socket_path().map_err(|error| error.to_string())?;
     let mut client =
         crate::control::ControlClient::connect(&path).map_err(|error| error.to_string())?;
+    // Asked first: what it restores meanwhile is then in the list.
+    let restored = client.startup_state().map_err(|error| error.to_string())?
+        == crate::terminal_ipc::StartupState::Ready;
     let hosted = client.list().map_err(|error| error.to_string())?;
     let session = client.proof().clone();
     Ok(watched
@@ -4237,7 +4417,7 @@ fn ended_on_host(
                 .find(|descriptor| descriptor.session.id == *terminal)
             {
                 Some(descriptor) => terminal_ended(&descriptor.session),
-                None => session == *proof,
+                None => restored && session == *proof,
             }
         })
         .map(|(key, terminal, _)| (*key, *terminal))

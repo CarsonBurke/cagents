@@ -322,7 +322,11 @@ fn merge_conflicts_expose_index_stages_and_conflict_kinds() {
             ours,
             theirs,
             worktree,
+            conflict,
         } => {
+            let conflict = conflict.expect("a conflict that can be resolved");
+            assert_eq!(conflict.ours, "main (this branch)");
+            assert_eq!(conflict.theirs, "theirs (being merged)");
             assert_eq!(text_side(&base), "base\n");
             assert_eq!(text_side(&ours), "ours\n");
             assert_eq!(text_side(&theirs), "theirs\n");
@@ -938,9 +942,9 @@ fn discarding_a_copy_keeps_the_sources_working_edits() {
 }
 
 /// A `pre-commit` hook can leave a process outside Git's process group holding
-/// the stdout and stderr the executor reads. The process group signalled at the
-/// deadline cannot reach it, so nothing will ever close those pipes — and the
-/// caller is holding this repository's mutation lock while it waits.
+/// the stdout and stderr the executor reads. Nothing will ever close those pipes,
+/// and the caller is holding this repository's mutation lock while it waits.
+/// The commit itself is over by then, so it isn't reported as late either.
 ///
 /// The failure mode being ruled out is a permanent hang, so this test's own
 /// patience is what fails: it never asserts that the command was fast, only
@@ -982,9 +986,9 @@ fn a_hook_that_backgrounds_a_pipe_holder_still_releases_the_mutation_lock() {
             message: "hooked".into(),
         })
         .expect("commit command")
-        // Long enough that the hook certainly ran and detached, short enough
-        // that the test does not sit through the production timeout.
-        .timeout(Duration::from_secs(2));
+        // Short enough that the test does not sit through the production
+        // timeout should Git itself hang.
+        .timeout(Duration::from_secs(20));
 
     let locks = Arc::new(MutationLocks::new());
     let common = fixture.work().join(".git");
@@ -1003,7 +1007,7 @@ fn a_hook_that_backgrounds_a_pipe_holder_still_releases_the_mutation_lock() {
     let kind = results
         .recv_timeout(Duration::from_secs(60))
         .expect("the commit never returned while a hook's child held its pipes");
-    assert_eq!(kind, Some(ProcessFailureKind::TimedOut));
+    assert_eq!(kind, None, "the commit was made");
     assert!(
         holder.is_file(),
         "the hook never launched its detached child, so the hazard was not exercised"
@@ -1532,6 +1536,44 @@ fn an_index_patch_changes_only_its_own_index_entry() {
         fixture.text(&["diff", "--cached", "--", "bystander.txt"]),
         ""
     );
+}
+
+/// Git leaves out line endings it converts itself, so a file it stores with LF
+/// and has on disk with CRLF differs only where its words do. One that would
+/// be stored with CRLF differs on every line, as `git diff` shows it.
+#[test]
+fn a_diff_leaves_out_line_endings_git_converts() {
+    let Some(fixture) = Fixture::new() else {
+        return;
+    };
+    fixture.write(".gitattributes", b"attribute.txt text eol=crlf\n");
+    for name in ["attribute.txt", "config.txt"] {
+        fixture.write(name, b"one\ntwo\n");
+    }
+    fixture.commit_all("initial");
+    let service = fixture.service();
+    let compared = |name: &str, disk: &str| {
+        fixture.write(name, disk.as_bytes());
+        let request = DiffRequest {
+            worktree: fixture.work(),
+            basis: DiffBasis::IndexToWorktree,
+            path: path(name),
+            old_path: None,
+        };
+        let content = service.diff(&request, &CancellationToken::new());
+        let DiffContent::Comparison { old, new, .. } = content.expect("diff") else {
+            panic!("expected a comparison");
+        };
+        assert_eq!(text_side(&new), disk);
+        text_side(&old).to_owned()
+    };
+    let (stored, converted) = ("one\ntwo\n", "one\r\ntwo\r\n");
+    assert_eq!(compared("attribute.txt", "one\r\n2\r\n"), converted);
+    assert_eq!(compared("attribute.txt", "one\n2\n"), stored);
+    for (setting, old) in [("false", stored), ("true", converted), ("input", converted)] {
+        fixture.git_in_work(&["config", "core.autocrlf", setting]);
+        assert_eq!(compared("config.txt", "one\r\n2\r\n"), old, "{setting}");
+    }
 }
 
 /// Staging a hunk records the working file's bytes. Where Git's clean
@@ -6836,6 +6878,19 @@ fn a_skip_that_would_throw_changes_away_is_refused() {
     );
     assert_eq!(read("h.txt"), b"an agent's edit\n");
     fixture.git_in_work(&["checkout", "--", "h.txt"]);
+    // Such as a notebook's output, which its filter keeps out of commits.
+    fixture.git_in_work(&["config", "filter.strip.clean", "sed /^out/d"]);
+    let info = fixture.work().join(".git/info");
+    fs::create_dir_all(&info).unwrap();
+    fs::write(info.join("attributes"), "h.txt filter=strip\n").unwrap();
+    fixture.write("h.txt", b"base\nout mine\n");
+    let refused = skip(OperationKind::Rebase);
+    assert!(
+        matches!(refused, MutationOutcome::NotApplied { .. }),
+        "{refused:?}"
+    );
+    assert_eq!(read("h.txt"), b"base\nout mine\n");
+    fixture.git_in_work(&["checkout", "--", "h.txt"]);
     fixture.write("untracked.txt", b"stays\n");
     // What a submodule has checked out stays as it is through a reset.
     commit_in_sub();
@@ -7245,13 +7300,9 @@ fn a_commit_published_from_a_single_branch_clone_is_followed() {
     );
 }
 
-/// A Continue that commits one step and stops at the next step's conflict
-/// has made progress, and says so rather than reporting a failure.
-#[test]
-fn a_continue_that_stops_at_the_next_conflict_is_progress() {
-    let Some(fixture) = Fixture::new() else {
-        return;
-    };
+/// `side`, checked out, with two commits that each conflict with `main`: the
+/// first in `f.txt`, the second in `g.txt`.
+fn two_conflicting_steps(fixture: &Fixture) {
     fixture.write("f.txt", b"base\n");
     fixture.write("g.txt", b"base\n");
     fixture.commit_all("base");
@@ -7265,6 +7316,16 @@ fn a_continue_that_stops_at_the_next_conflict_is_progress() {
     fixture.write("g.txt", b"main\n");
     fixture.commit_all("main");
     fixture.git_in_work(&["checkout", "--quiet", "side"]);
+}
+
+/// A Continue that commits one step and stops at the next step's conflict
+/// has made progress, and says so rather than reporting a failure.
+#[test]
+fn a_continue_that_stops_at_the_next_conflict_is_progress() {
+    let Some(fixture) = Fixture::new() else {
+        return;
+    };
+    two_conflicting_steps(&fixture);
     fixture.run_failing(&fixture.work(), &["rebase", "main"]);
     assert_eq!(operation(&fixture).and_then(|op| op.progress), Some((1, 2)));
     let before = fixture.head();
@@ -7289,6 +7350,86 @@ fn a_continue_that_stops_at_the_next_conflict_is_progress() {
     assert_eq!(next.kind, OperationKind::Rebase);
     assert_eq!(next.progress, Some((2, 2)));
     assert_eq!(next.message.as_deref(), Some("side two"));
+}
+
+/// With the stopped pick committed, Continue only applies the next one. HEAD
+/// stays where it was when that conflicts, and it is progress all the same.
+#[test]
+fn a_continue_after_a_committed_pick_that_conflicts_at_once_is_progress() {
+    let Some(fixture) = Fixture::new() else {
+        return;
+    };
+    two_conflicting_steps(&fixture);
+    fixture.git_in_work(&["checkout", "--quiet", "main"]);
+    fixture.run_failing(&fixture.work(), &["cherry-pick", "side~1", "side"]);
+    fixture.write("f.txt", b"resolved\n");
+    fixture.git_in_work(&["add", "f.txt"]);
+    fixture.git_in_work(&["commit", "--quiet", "--no-edit"]);
+    let before = fixture.head();
+
+    let continued = HistoryMutations::new(&fixture.service())
+        .continue_operation(
+            &fixture.work(),
+            OperationKind::CherryPick,
+            None,
+            None,
+            &CancellationToken::new(),
+        )
+        .expect("continue");
+    assert!(
+        matches!(continued, MutationOutcome::Applied { .. }),
+        "{continued:?}"
+    );
+    assert_eq!(fixture.head(), before);
+    let next = operation(&fixture).expect("stopped at the second pick");
+    assert!(next.pending_commit);
+    assert_eq!(next.subject.as_deref(), Some("side two"));
+}
+
+/// A rebase step resolved to nothing is dropped without a commit, so the next
+/// step's conflict comes with HEAD where it was.
+#[test]
+fn dropping_an_empty_step_before_a_conflict_is_progress() {
+    for skip in [true, false] {
+        let Some(fixture) = Fixture::new() else {
+            return;
+        };
+        two_conflicting_steps(&fixture);
+        fixture.run_failing(&fixture.work(), &["rebase", "main"]);
+        let before = fixture.head();
+        let service = fixture.service();
+        let history = HistoryMutations::new(&service);
+        let work = fixture.work();
+        let cancellation = CancellationToken::new();
+        let resume = || {
+            history
+                .continue_operation(&work, OperationKind::Rebase, None, None, &cancellation)
+                .expect("continue")
+        };
+        // Conflicts that are still there are why it can't go on.
+        let refused = resume();
+        assert!(
+            matches!(refused, MutationOutcome::NotApplied { .. }),
+            "{refused:?}"
+        );
+        assert_eq!(operation(&fixture).and_then(|op| op.progress), Some((1, 2)));
+
+        fixture.write("f.txt", b"main\n");
+        fixture.git_in_work(&["add", "f.txt"]);
+        let dropped = if skip {
+            history
+                .skip_operation(&work, OperationKind::Rebase, &cancellation)
+                .expect("skip")
+        } else {
+            resume()
+        };
+        assert!(
+            matches!(dropped, MutationOutcome::Applied { .. }),
+            "skip: {skip}, {dropped:?}"
+        );
+        assert_eq!(fixture.head(), before);
+        assert_eq!(operation(&fixture).and_then(|op| op.progress), Some((2, 2)));
+    }
 }
 
 /// A linked worktree keeps its operation state in its own administrative
