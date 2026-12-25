@@ -491,7 +491,9 @@ where
     run_from_with_staged_lookup(arguments, |executable, recover| {
         #[cfg(target_os = "macos")]
         let mut progress = |message: &str| {
-            let _ = writeln!(io::stderr().lock(), "{message}");
+            if human_output() {
+                let _ = writeln!(io::stderr().lock(), "{message}");
+            }
         };
         cagents::install_guard::staged_owner_bin(
             executable,
@@ -500,6 +502,21 @@ where
             Some(cagents::install_guard::ReadyLaunch::Terminal(&mut progress)),
         )
     })
+}
+
+/// Whether the command line asks for JSON output before any `--` separator.
+/// `--fields` implies `--json`, so its usage errors are JSON too.
+fn arguments_want_json(arguments: &[OsString]) -> bool {
+    arguments
+        .iter()
+        .skip(1)
+        .take_while(|argument| argument.as_os_str() != OsStr::new("--"))
+        .any(|argument| {
+            let argument = argument.as_os_str();
+            argument == OsStr::new("--json")
+                || argument == OsStr::new("--fields")
+                || argument.as_encoded_bytes().starts_with(b"--fields=")
+        })
 }
 
 fn run_from_with_staged_lookup<I, T>(
@@ -511,13 +528,7 @@ where
     T: Into<OsString> + Clone,
 {
     let arguments = arguments.into_iter().map(Into::into).collect::<Vec<_>>();
-    // `--fields` implies `--json`, so its usage errors are JSON too.
-    let wants_json = arguments.iter().any(|argument| {
-        let argument = argument.as_os_str();
-        argument == OsStr::new("--json")
-            || argument == OsStr::new("--fields")
-            || argument.as_encoded_bytes().starts_with(b"--fields=")
-    });
+    let wants_json = arguments_want_json(&arguments);
     if let Err(error) = cagents::daemon::lease_handoff::initialize_inherited_lease() {
         emit_error(wants_json, &AppError::new("daemon_startup", error));
         return ExitCode::FAILURE;
@@ -878,12 +889,12 @@ where
     // Local evidence must remain readable when a staged owner, backend, or
     // daemon cannot start. Do not select/prepare a device or follow a route.
     if matches!(cli.command, TopCommand::Diagnostics) {
-        if cli.global.device.is_some() {
+        if !local {
             emit_error(
                 cli.global.json,
                 &AppError::new(
                     "diagnostics_local_only",
-                    "Diagnostics inspect this device; omit --device",
+                    "Diagnostics inspect this device; omit --device or select local",
                 ),
             );
             return ExitCode::FAILURE;
@@ -2096,8 +2107,12 @@ fn execute_daemon(command: DaemonCommand) -> Result<CommandOutput, AppError> {
             let mut data = json!({ "instance": instance::NAME, "running": true, "socket": socket });
             // Installers discard a successful start's output, but a daemon that
             // came up without some retained conversations must still say so.
+            // Under --json, stdout already carries `upgrade_attention`, so
+            // stderr stays silent on success.
             if let Some((attention, warning)) = upgrade_attention() {
-                eprintln!("cagents: {warning}");
+                if human_output() {
+                    eprintln!("cagents: {warning}");
+                }
                 data["upgrade_attention"] = attention;
             }
             Ok(CommandOutput {
@@ -2753,11 +2768,9 @@ fn finish_daemon_stop(
                 return Ok(output);
             }
         };
-        if io::stderr().is_terminal() {
-            eprintln!(
-                "Shutdown accepted; waiting up to {} seconds for the background service to exit…",
-                timeout.as_secs()
-            );
+        if let Some(notice) = stop_wait_notice(human_output(), io::stderr().is_terminal(), timeout)
+        {
+            eprintln!("{notice}");
         }
         let stopped = target
             .wait(timeout)
@@ -2779,6 +2792,15 @@ fn finish_daemon_stop(
         );
     }
     Ok(output)
+}
+
+fn stop_wait_notice(human: bool, stderr_is_terminal: bool, timeout: Duration) -> Option<String> {
+    (human && stderr_is_terminal).then(|| {
+        format!(
+            "Shutdown accepted; waiting up to {} seconds for the background service to exit…",
+            timeout.as_secs()
+        )
+    })
 }
 
 fn shutdown_output(outcome: ShutdownOutcome) -> Result<CommandOutput, AppError> {
