@@ -846,7 +846,7 @@ fn accounts_both_versions_can_use_are_no_reason() {
     fs::write(&original, &saved).unwrap();
 
     accounts::try_out(config, &copies).unwrap();
-    let copy = copies.join("config/accounts.toml");
+    let copy = copy_in(&copies, "accounts.toml");
     assert!(fs::read_to_string(&copy).unwrap().contains("theirs"));
     accounts::try_back(config, &copies).unwrap();
     assert!(fs::read_to_string(&copy).unwrap().contains("theirs"));
@@ -864,7 +864,7 @@ fn accounts_both_versions_can_use_are_no_reason() {
 fn accounts_only_the_installed_version_can_use_are_a_reason() {
     let (_root, original, copies) = accounts_saved();
     let config = original.parent().unwrap();
-    let copy = copies.join("config/accounts.toml");
+    let copy = copy_in(&copies, "accounts.toml");
     let own = crate::version();
     mark(&copies, |_| {});
     let refused = || accounts::try_back(config, &copies).unwrap_err();
@@ -901,7 +901,7 @@ fn accounts_no_version_can_use_are_no_reason() {
     let config = original.parent().unwrap();
     renumber(&original);
     accounts::try_out(config, &copies).unwrap();
-    assert!(!copies.join("config/accounts.toml").exists());
+    assert!(!copy_in(&copies, "accounts.toml").exists());
     accounts::try_back(config, &copies).unwrap();
 }
 

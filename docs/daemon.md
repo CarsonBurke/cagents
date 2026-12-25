@@ -706,8 +706,7 @@ the room the databases take, and apart from the data directory. It holds:
 
 | Path | What |
 |------|------|
-| `DIR/data` | The copies, laid out as in the data directory |
-| `DIR/config` | `accounts.toml` as the version that tried it last saves it. It is missing if the new version can't read the accounts |
+| `DIR/data` | The copies, laid out as in the data directory, and `accounts.toml` from the settings as the version that tried it last saves it. That file is missing if the new version can't read the accounts |
 | `DIR/run` | Reserved for the runtime directory of a start on the copies |
 | `DIR/try-out.json` | Empty until the new version has tried the copies to the end; then its version, the databases it copied (`stores`), those of them it can't open (`unopened`), and the rows its lists leave out because it can't read them, by table and id (`left_out`) |
 

@@ -1,22 +1,22 @@
 //! The accounts. They are a file of text with the settings, not a database, and
 //! its [number](Store::try_out) only changes when a version saves it.
 //!
-//! The copy in `DIR/config` is there if the version that made it could read
-//! the original, and is then as that version saves it.
+//! The copy in DIR is there if the version that made it could read the
+//! original, and is then as that version saves it. It lies in `DIR/data`, since
+//! a [start](super) on the copies has its settings there too.
 
 use std::{fs, io, path::Path};
 
 use tempfile::TempDir;
 
-use super::{Marker, Refusal, no_place, passes, unreadable};
+use super::{DATA, Marker, Refusal, no_place, passes, unreadable};
 use crate::{account::registry::Store, secure_file};
 
-const CONFIG: &str = "config";
 const FILE: &str = "accounts.toml";
 
 /// Has this version save a copy of the accounts in `config`.
 pub(super) fn try_out(config: &Path, directory: &Path) -> Result<(), Refusal> {
-    match copy(config, &directory.join(CONFIG))? {
+    match copy(config, &directory.join(DATA))? {
         Ok(()) => Ok(()),
         // Only the installed version can tell whether it does.
         Err(error) => {
@@ -28,7 +28,7 @@ pub(super) fn try_out(config: &Path, directory: &Path) -> Result<(), Refusal> {
 
 /// Has this version save the copy another one left in `directory`.
 pub(super) fn try_back(config: &Path, directory: &Path) -> Result<(), Refusal> {
-    let copies = directory.join(CONFIG);
+    let copies = directory.join(DATA);
     let left = copies.join(FILE).try_exists().map_err(unreadable)?;
     let error = if left {
         match save(&copies)? {
