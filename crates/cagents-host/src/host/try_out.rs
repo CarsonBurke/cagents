@@ -11,9 +11,12 @@
 //! asked `cagentsd --try-out DIR --back` of the same copies: it opens what the
 //! new one left there, reads it, and writes to further copies of it.
 //!
+//! Each of the two then [starts a service](start) on the copies, twice, and
+//! asks it what a window asks first.
+//!
 //! `DIR/try-out.json` is the [`Marker`] that says how far the copies are, and
-//! `DIR/run` is kept free for the runtime directory of a start on them. Nothing
-//! here deletes what is in DIR: that is for whoever asked.
+//! `DIR/run` the runtime directory of those services. The rest of DIR is for
+//! whoever asked to delete.
 //!
 //! Both judge the version and not the files. A damaged database is repaired by
 //! the next start of any version, so it is left out, unless it is the one
@@ -40,6 +43,8 @@ use rusqlite::{
 use serde::{Deserialize, Serialize};
 use tempfile::{NamedTempFile, TempDir};
 use uuid::Uuid;
+
+mod start;
 
 use super::{
     candidates, damaged::quoted, model, notifications, prepare_workspace, schedules, unfinished,
@@ -388,17 +393,24 @@ impl Store {
 /// Tries this version on copies of this installation's databases in `directory`,
 /// which is empty.
 pub fn try_out(directory: &Path) -> Outcome {
-    end_with_whoever_asked();
-    let directory = directory.to_owned();
-    within(LIMIT, move || try_out_in(&data_directory()?, &directory))
+    try_with(directory, try_out_in)
 }
 
 /// Tries this version on the copies in `directory` as another version left
 /// them.
 pub fn try_back(directory: &Path) -> Outcome {
+    try_with(directory, try_back_in)
+}
+
+fn try_with(directory: &Path, databases: fn(&Path, &Path) -> Tried) -> Outcome {
     end_with_whoever_asked();
     let directory = directory.to_owned();
-    within(LIMIT, move || try_back_in(&data_directory()?, &directory))
+    within(LIMIT, move || {
+        let layouts = databases(&data_directory()?, &directory)?;
+        let directory = directory.canonicalize().map_err(unreadable)?;
+        start::Start::OWN.twice(&directory)?;
+        Ok(layouts)
+    })
 }
 
 /// Ends this process once nobody waits for its answer. Whoever asked keeps its
