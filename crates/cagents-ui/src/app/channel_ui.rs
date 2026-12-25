@@ -4131,6 +4131,7 @@ impl Cagents {
             .set_channel_selected(self.durable.active_channel.is_some());
         self.sync_failures();
         self.mark_usage_waits();
+        self.mark_stopping();
         self.refresh_attention_projection();
         let window_facts = self.window_facts();
         let registry = self.workspace_model.identity;

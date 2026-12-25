@@ -557,6 +557,7 @@ impl SidebarState {
             || self.failures.contains_key(&card)
             || self.approval_requests.contains(&card)
             || self.usage_waits.contains(&card)
+            || self.stopping.contains(&card)
             || self.agent_activity.contains_key(&card)
         {
             self.change_attention(card, |state| {
@@ -565,6 +566,7 @@ impl SidebarState {
                 state.failures.remove(&card);
                 state.approval_requests.remove(&card);
                 state.usage_waits.remove(&card);
+                state.stopping.remove(&card);
                 state.agent_activity.remove(&card);
             });
         }
@@ -758,6 +760,7 @@ impl SidebarState {
             limited: entry.is_some_and(|entry| entry.limited)
                 || self.usage_waits.contains(&card)
                     && activity != Some(crate::agent::ActivityState::Working),
+            stopping: self.stopping.contains(&card),
             ..Evidence::default()
         }
     }
@@ -886,6 +889,24 @@ impl SidebarState {
             });
         }
         !changed.is_empty()
+    }
+
+    /// Replaces the cards whose agent was asked to stop the turn it works on.
+    pub fn set_stopping(&mut self, cards: BTreeSet<CardId>) {
+        let changed: Vec<_> = self
+            .stopping
+            .symmetric_difference(&cards)
+            .copied()
+            .collect();
+        for card in changed {
+            self.change_attention(card, |state| {
+                if cards.contains(&card) {
+                    state.stopping.insert(card);
+                } else {
+                    state.stopping.remove(&card);
+                }
+            });
+        }
     }
 
     /// Whether a usage limit stops `card`'s agent. A pane reporting no

@@ -574,6 +574,11 @@ mod tests {
         drop(app.handle_chat_ui(Action::Interrupt(target)));
         assert_eq!(status(&app), chat::TURN_STOPPING);
         assert_eq!(standing(&app), Standing::Stopping, "as the pane says");
+        let counted = |app: &mut Cagents| {
+            app.refresh_sidebar_channels();
+            app.sidebar_state.card_attention(card).description()
+        };
+        assert_eq!(counted(&mut app), "1 agent stopping", "as its row says");
         settle(&mut app, card, Ok(()));
         assert_eq!(status(&app), chat::TURN_STOPPING);
         assert_eq!(
@@ -587,6 +592,7 @@ mod tests {
             snapshot.turn_generation = 5;
         });
         assert_ne!(status(&app), chat::TURN_STOPPING);
+        assert_eq!(counted(&mut app), "1 agent working");
         // An agent started again counts from the beginning, and its turn with
         // the same number was never told to stop.
         publish(&mut app, target, &handle, |snapshot| snapshot.busy = false);

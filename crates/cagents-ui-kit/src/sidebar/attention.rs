@@ -238,6 +238,8 @@ pub enum Concern {
 pub struct Summary {
     pub unread: usize,
     pub working: usize,
+    /// Those of `working` whose turn was asked to stop.
+    pub stopping: usize,
     /// Conversations whose last run went wrong, however; `crashed` and
     /// `cut_off` count those that did not simply fail.
     pub failed: usize,
@@ -269,6 +271,7 @@ impl Summary {
         Self {
             unread: usize::from(unread),
             working: usize::from(working),
+            stopping: 0,
             failed: usize::from(concern == Some(Concern::Failed)),
             crashed: 0,
             cut_off: 0,
@@ -286,9 +289,18 @@ impl Summary {
     /// A card of which `evidence` is known, with its unread news.
     pub fn of(evidence: Evidence, unread: bool, concern: Option<Concern>) -> Self {
         Self::card(evidence.activity, unread, concern)
+            .stopping(evidence.stopping)
             .failing(evidence.failure)
             .limited(evidence.limited)
             .requesting(evidence.requesting)
+    }
+
+    /// A card whose turn was asked to stop. It works until that turn ends.
+    pub fn stopping(mut self, stopping: bool) -> Self {
+        if stopping {
+            self.stopping = self.working;
+        }
+        self
     }
 
     /// A card whose last run went wrong and was not dealt with since, read or
@@ -325,6 +337,7 @@ impl Summary {
     pub fn limited(mut self, limited: bool) -> Self {
         if limited {
             self.working = 0;
+            self.stopping = 0;
             self.background = 0;
             self.left_running = 0;
             self.failed = 0;
@@ -409,6 +422,7 @@ impl Summary {
     pub fn without_work(self) -> Self {
         Self {
             working: 0,
+            stopping: 0,
             background: 0,
             left_running: 0,
             ..self
@@ -448,6 +462,7 @@ impl Summary {
     pub fn union(&mut self, other: Self) {
         self.unread = self.unread.max(other.unread);
         self.working = self.working.max(other.working);
+        self.stopping = self.stopping.max(other.stopping).min(self.working);
         self.failed = self.failed.max(other.failed);
         // As the kinds of wait below: one failure is told one way.
         self.crashed = self.crashed.max(other.crashed).min(self.failed);
@@ -476,6 +491,7 @@ impl Summary {
     pub fn add(&mut self, other: Self) {
         self.unread += other.unread;
         self.working += other.working;
+        self.stopping += other.stopping;
         self.failed += other.failed;
         self.crashed += other.crashed;
         self.cut_off += other.cut_off;
@@ -494,6 +510,7 @@ impl Summary {
     /// wait and of failure stay a part of those left, so one `other` names
     /// without its kind is not said again by its kind.
     pub(super) fn without(self, other: Self) -> Self {
+        let working = self.working.saturating_sub(other.working);
         let waiting = self.waiting.saturating_sub(other.waiting);
         let approval = self.approval.saturating_sub(other.approval).min(waiting);
         let plan = self.plan.saturating_sub(other.plan).min(waiting - approval);
@@ -502,7 +519,8 @@ impl Summary {
         let background = self.background.saturating_sub(other.background);
         Self {
             unread: self.unread.saturating_sub(other.unread),
-            working: self.working.saturating_sub(other.working),
+            working,
+            stopping: self.stopping.saturating_sub(other.stopping).min(working),
             failed,
             crashed,
             cut_off: self
@@ -529,6 +547,7 @@ impl Summary {
     pub(super) fn remove(&mut self, other: Self) {
         self.unread -= other.unread;
         self.working -= other.working;
+        self.stopping -= other.stopping;
         self.failed -= other.failed;
         self.crashed -= other.crashed;
         self.cut_off -= other.cut_off;
@@ -540,6 +559,16 @@ impl Summary {
         self.limited -= other.limited;
         self.background -= other.background;
         self.left_running -= other.left_running;
+    }
+
+    /// What the mark of `state` says where it stands for this summary alone.
+    /// One that is stopping has the mark of work, but is not called working.
+    pub fn label(self, state: State) -> &'static str {
+        if state == State::Working && self.stopping != 0 && self.stopping == self.working {
+            Standing::Stopping.words()
+        } else {
+            state.look().label
+        }
     }
 
     /// The summary in words, each count with its noun, so it reads on its
@@ -595,8 +624,16 @@ impl Summary {
                 "with unread updates of unknown outcome",
             ));
         }
-        if self.working != 0 {
-            parts.push(agents(self.working, State::Working));
+        let working = self.working.saturating_sub(self.stopping);
+        if working != 0 {
+            parts.push(agents(working, State::Working));
+        }
+        if self.stopping != 0 {
+            parts.push(counted(
+                self.stopping,
+                "agent",
+                &Standing::Stopping.in_sentence(),
+            ));
         }
         if self.unread != 0 {
             let plural = if self.unread == 1 { "" } else { "s" };
@@ -736,6 +773,30 @@ mod tests {
             ..Summary::default()
         };
         assert_eq!(one.without(unnamed), Summary::default());
+    }
+
+    /// One that is stopping still works, and is counted apart from those
+    /// nobody stopped.
+    #[test]
+    fn a_stopping_agent_is_work_under_its_own_name() {
+        let working = Summary::card(Some(ActivityState::Working), false, None);
+        let stopping = working.stopping(true);
+        assert_eq!(stopping.state(), Some(State::Working));
+        assert_eq!(stopping.in_progress(), 1);
+        assert_eq!(stopping.without_work(), Summary::default());
+        let idle = Summary::card(Some(ActivityState::Idle), false, None);
+        assert_eq!(idle.stopping(true), idle, "that stop is over");
+        let mut channel = stopping;
+        channel.add(working);
+        assert_eq!(channel.description(), "1 agent working, 1 agent stopping");
+        assert_eq!(channel.label(State::Working), "Working");
+        assert_eq!(channel.without(stopping), working);
+        assert_eq!(channel.without(working), stopping);
+        channel.remove(working);
+        assert_eq!(channel, stopping);
+        // Two panes of one conversation, of which one was told of the stop.
+        channel.union(working);
+        assert_eq!(channel.description(), "1 agent stopping");
     }
 
     /// Finished and unread is news, not something the person has to do.
@@ -1097,18 +1158,31 @@ mod tests {
                 for (limited, requesting) in
                     [(false, false), (false, true), (true, false), (true, true)]
                 {
-                    let evidence = Evidence {
-                        activity,
-                        requesting,
-                        failure,
-                        limited,
-                        ..Evidence::default()
-                    };
-                    assert_eq!(
-                        State::of_standing(evidence.standing()),
-                        Summary::of(evidence, false, None).state(),
-                        "{evidence:?}"
-                    );
+                    for stopping in [false, true] {
+                        let evidence = Evidence {
+                            activity,
+                            requesting,
+                            failure,
+                            limited,
+                            stopping,
+                            ..Evidence::default()
+                        };
+                        let standing = evidence.standing();
+                        let summary = Summary::of(evidence, false, None);
+                        assert_eq!(
+                            State::of_standing(standing),
+                            summary.state(),
+                            "{evidence:?}"
+                        );
+                        if matches!(standing, Standing::Working | Standing::Stopping) {
+                            assert_eq!(summary.label(State::Working), standing.words());
+                            assert_eq!(
+                                summary.description(),
+                                format!("1 agent {}", standing.in_sentence()),
+                                "{evidence:?}"
+                            );
+                        }
+                    }
                 }
             }
         }

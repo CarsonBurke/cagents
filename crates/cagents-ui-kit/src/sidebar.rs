@@ -4233,6 +4233,8 @@ pub struct SidebarState {
     /// The background service keeps the wait, so it outlasts the process that
     /// met the limit.
     usage_waits: BTreeSet<CardId>,
+    /// Cards whose agent was asked to stop the turn it works on.
+    stopping: BTreeSet<CardId>,
     agent_activity: BTreeMap<CardId, PaneActivity>,
     decisions: DecisionSummary,
     /// Whether the pointer is over the list, as the list last heard. Outside
