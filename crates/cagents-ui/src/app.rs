@@ -2684,6 +2684,14 @@ impl Application for Cagents {
             Some(refresh) => Task::batch([task, refresh]),
             None => task,
         };
+        // Any handler can end what a started chat waits for.
+        let task = match (self.dispatching == 0)
+            .then(|| self.offer_held_starts())
+            .flatten()
+        {
+            Some(starts) => Task::batch([task, starts]),
+            None => task,
+        };
         // A scroll too brings a dialog into view, or takes it out.
         #[cfg(target_os = "linux")]
         self.reconcile_browser_dialogs();

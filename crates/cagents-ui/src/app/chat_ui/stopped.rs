@@ -348,10 +348,17 @@ impl Runtime {
         }
         if unresumable {
             return Stopped {
-                guidance: format!(
-                    "The saved chat did not load. {}",
-                    blocked_recovery::FRESH_EXPLANATION
-                ),
+                guidance: if snapshot.items.is_empty() {
+                    format!(
+                        "The saved chat did not load. {}",
+                        blocked_recovery::FRESH_EXPLANATION
+                    )
+                } else {
+                    format!(
+                        "{provider} couldn't continue this chat. {}",
+                        blocked_recovery::FRESH_EXPLANATION
+                    )
+                },
                 primary: Some(("Try again", Press::Reconnect, enabled)),
                 secondary: Some(("Start a new chat", Press::StartFresh, enabled)),
                 primary_labels: &[],
@@ -563,6 +570,20 @@ impl Runtime {
                     .into(),
             ));
         }
+        if fresh_available && self.disconnected {
+            return Some((
+                SendRefusal::ConversationUnavailable,
+                if self.snapshot.items.is_empty() {
+                    "The saved chat did not load, so it can't take messages. Start a new chat above to take your message along."
+                        .into()
+                } else {
+                    format!(
+                        "{} couldn't continue this chat, so it can't take messages. Start a new chat above to take your message along.",
+                        self.session.launch.provider.label()
+                    )
+                },
+            ));
+        }
         if self.can_send_after_idle_resume()
             || self.sends_by_reconnecting()
             || self.sends_by_resuming_saved()
@@ -616,7 +637,11 @@ impl Runtime {
             && self.snapshot.read_only_reason.is_none()
             && self.session.launch.session_id.is_some()
             && self.queued.is_none()
-            && self.followups.is_empty()
+            // Those written while it connects go with the next one.
+            && self
+                .followups
+                .iter()
+                .all(|followup| followup.until_connected)
             // Reading further back in the saved conversation holds up nothing.
             && self.commands.only_reads_history()
     }

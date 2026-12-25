@@ -330,6 +330,11 @@ impl Cagents {
                 } else {
                     let target = runtime.target;
                     let session = runtime.session.clone();
+                    // Nobody asked for one that this window never connected
+                    // to and only went back to as it opened.
+                    let restoring = runtime.handle().is_none()
+                        && runtime.connect == saved_view::Connect::Unasked
+                        && session.launch.opens_saved_history();
                     // An agent's pane rejoins the agent the daemon restored,
                     // and starts nothing beside it (see `reattach`).
                     if self.chat_awaiting_admission(card) {
@@ -341,6 +346,15 @@ impl Cagents {
                         // Nothing is left for a later release to retry.
                         self.chat_ui.blocked_starts.remove(&card);
                         self.chat_connection_lost(card, Instant::now())
+                    } else if restoring
+                        && self.chat_retry_intent(card, &session) == chat::Intent::Restore
+                    {
+                        self.chat_ui.blocked_starts.remove(&card);
+                        if let Some(runtime) = self.chat_runtime_mut(target) {
+                            runtime.error = None;
+                            runtime.connect = saved_view::Connect::Restoring;
+                        }
+                        self.start_chat(card, session, chat::Intent::Restore, None, false)
                     } else {
                         self.handle_chat_ui_inner(Action::Reconnect(target))
                     });

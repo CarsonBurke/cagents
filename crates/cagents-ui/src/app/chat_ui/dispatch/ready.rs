@@ -432,7 +432,9 @@ impl Cagents {
                     let read_as = resumed_source
                         .as_ref()
                         .map_or(session.id, |source| source.id);
-                    let kept_place = runtime.place_to_keep(read_as).filter(|_| visible);
+                    let kept_place = runtime
+                        .place_to_keep(read_as, &snapshot)
+                        .filter(|_| visible);
                     keeps_place = kept_place.is_some();
                     runtime.preparation.clear();
                     runtime.forget_local_presentations();
@@ -727,6 +729,11 @@ impl Cagents {
                     self.note_cancelled_account_send(target);
                 }
                 let confirmed = (confirmed_idle_resume || confirmed_reconnect) && !disconnected;
+                if !confirmed {
+                    self.end_idle_resume(target);
+                } else if let Some(runtime) = self.chat_card_runtime_mut(target) {
+                    runtime.followups_connected();
+                }
                 let mut idle_resume_action = None;
                 if let Some(runtime) = self.chat_card_runtime_mut(target)
                     && let Some(&(attempted, _)) = runtime.idle_resume.as_ref()
@@ -1101,7 +1108,13 @@ impl Cagents {
                     runtime.resume_failed =
                         attempt.intent == chat::Intent::Resume && runtime.resumes_in_place();
                     runtime.set_disconnected(!runtime.resume_failed);
-                    runtime.connect.fail();
+                    if failure.recovery == chat::Recovery::Fresh {
+                        // Connecting again wouldn't help, so the pane's line
+                        // offers a new chat instead.
+                        runtime.connect = saved_view::Connect::default();
+                    } else {
+                        runtime.connect.fail();
+                    }
                     runtime.retry_saved_view();
                     self.end_idle_resume(target);
                     self.observe_agent_activity_for_card(target.card, None);
