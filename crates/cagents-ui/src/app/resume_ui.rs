@@ -97,6 +97,8 @@ pub(super) struct State {
     results: crate::interaction::ListScroll,
     /// The row the reader chose. With no choice, highlight the best match.
     selected: Option<usize>,
+    /// The conversation listed first, and since when.
+    top: Option<(CardId, std::time::Instant)>,
     /// The chosen conversation's last reply, parsed for its preview.
     preview: Option<view::Preview>,
     /// What earlier openings read, so reopening reads only what changed.
@@ -1394,6 +1396,7 @@ impl Cagents {
         state.listening.clear();
         state.rows.clear();
         state.visible.clear();
+        state.top = None;
         state.seeds = Arc::from([]);
         state.seed_accounts.clear();
         state.seed_homes.clear();
@@ -2376,6 +2379,7 @@ impl Cagents {
             state.visible.insert(at, row);
             state.selected = Some(at);
         }
+        state.note_top();
     }
 
     /// The agents being asked for their conversations, named for the header.
@@ -2451,6 +2455,7 @@ impl Cagents {
         );
         state.visible = visible;
         state.counts = counts;
+        state.note_top();
     }
 
     /// Whether `entry` is open where this window can't go to it, so that

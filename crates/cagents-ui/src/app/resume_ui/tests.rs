@@ -3833,6 +3833,8 @@ fn hears(app: &mut Cagents, heard: Vec<Heard>, reading: bool) {
         failed: false,
     };
     let question = app.resume_ui.listening.question();
+    // As if the list had been looked at since the last answer.
+    app.resume_ui.top = None;
     let _ = app.update_resume(Action::Heard(question, Ok(messages)));
 }
 
@@ -3980,7 +3982,7 @@ fn an_answer_ranks_the_chats_around_the_one_highlighted() {
 fn a_chat_read_later_leaves_the_highlighted_one_on_top() {
     let directory = tempfile::tempdir().unwrap();
     let mut app = searching(directory.path(), &["Port a rewrite"]);
-    app.resume_ui.seeds = vec![saved(directory.path()).session];
+    app.resume_ui.seeds = Arc::from([saved(directory.path()).session]);
     app.resume_ui.seed_accounts = vec![String::new()];
     let generation = app.resume_ui.generation;
     let read = |app: &mut Cagents, title: &str, at| {
@@ -4004,16 +4006,19 @@ fn a_chat_read_later_leaves_the_highlighted_one_on_top() {
     read(&mut app, "Claude's settings", 200);
     assert_eq!(listed(&app), ["Claude's settings", "Port a rewrite"]);
 
+    // One just listed has not been looked at, whenever they typed.
     app.resume_ui.listening.typed = None;
+    app.resume_ui.top.as_mut().unwrap().1 = Instant::now() + std::time::Duration::from_secs(60);
     read(&mut app, "Claude", 300);
+    assert_eq!(listed(&app)[0], "Claude");
+
+    app.resume_ui.top = None;
+    read(&mut app, "Claude 5", 400);
     assert_eq!(
         listed(&app),
-        ["Claude's settings", "Claude", "Port a rewrite"]
+        ["Claude", "Claude 5", "Claude's settings", "Port a rewrite"]
     );
-    assert_eq!(
-        app.resume_ui.selected_row().unwrap().title,
-        "Claude's settings"
-    );
+    assert_eq!(app.resume_ui.selected_row().unwrap().title, "Claude");
 }
 
 /// What was found stays listed while the daemon can't be asked.

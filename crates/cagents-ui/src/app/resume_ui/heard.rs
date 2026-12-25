@@ -186,6 +186,14 @@ impl Listening {
 }
 
 impl State {
+    /// Notes since when the first row is the one listed first.
+    pub(super) fn note_top(&mut self) {
+        let top = self.row_at(0).map(|row| row.card);
+        if self.top.map(|(card, _)| card) != top {
+            self.top = top.map(|card| (card, Instant::now()));
+        }
+    }
+
     /// Before a search finds more: once the reader can have looked at the
     /// list, the row they see highlighted is their choice, the one Enter
     /// opens, unless it only has the letters of what they typed. Until then
@@ -196,10 +204,9 @@ impl State {
             return;
         }
         let listening = &self.listening;
-        let unread = listening.answered != query.text()
-            && listening
-                .typed
-                .is_some_and(|typed| typed.elapsed() < UNREAD);
+        let recent = |since: Instant| since.elapsed() < UNREAD;
+        let unread = self.top.is_some_and(|(_, since)| recent(since))
+            || listening.answered != query.text() && listening.typed.is_some_and(recent);
         if !unread
             && self.selected_row().is_some_and(|row| {
                 query.fit_told(&row.keys, listening.told(row, &query)) != Some(Fit::Loose)
