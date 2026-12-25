@@ -537,7 +537,8 @@ def checkout_commit(repository, sha, name="main-build-sentinel"):
             raise RuntimeError(f"sentinel checkout is dirty: {checkout}\n" + "\n".join(dirty))
         git(checkout, "checkout", "--detach", "--no-overwrite-ignore", sha)
     else:
-        git(repository, "worktree", "add", "--detach", str(checkout), sha)
+        # Forced, in case it was deleted without telling Git.
+        git(repository, "worktree", "add", "--force", "--detach", str(checkout), sha)
     return checkout
 
 
@@ -2090,8 +2091,8 @@ def newest_watcher(repository):
                     pass  # Run main as last fetched; git said why.
             tip = git(repository, "rev-parse", "--verify", "origin/main^{commit}")
             if not (runner / ".git").exists():
-                git(repository, "worktree", "prune")
-                git(repository, "worktree", "add", "--quiet", "--detach", str(runner), tip)
+                # Forced, in case it was deleted without telling Git.
+                git(repository, "worktree", "add", "--quiet", "--force", "--detach", str(runner), tip)
             elif git(runner, "rev-parse", "HEAD") != tip:
                 git(runner, "checkout", "--quiet", "--force", "--detach", tip)
             # Not atomic: another run may take the lock between these and move

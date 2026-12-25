@@ -3498,9 +3498,23 @@ class HandOverTests(unittest.TestCase):
     def test_a_removed_runner_is_checked_out_again(self):
         _, lock = self.watcher()
         lock.close()
-        subprocess.run(["rm", "-rf", str(self.runner)], check=True)
+        theirs = self.repo / ".worktrees/theirs"
+        self.git("worktree", "add", "-q", "--detach", str(theirs), cwd=self.repo)
+        subprocess.run(["rm", "-rf", str(self.runner), str(theirs)], check=True)
         script, _ = self.watcher()
         self.assertIn("first", script.read_text())
+        # Its record may hold the only trace of somebody's staged work.
+        self.assertIn(str(theirs), self.git("worktree", "list", cwd=self.repo))
+
+    def test_a_removed_checkout_is_made_again(self):
+        head = self.git("rev-parse", "HEAD", cwd=self.repo)
+        checkout = sentinel.checkout_commit(self.repo, head)
+        theirs = self.repo / ".worktrees/theirs"
+        self.git("worktree", "add", "-q", "--detach", str(theirs), cwd=self.repo)
+        subprocess.run(["rm", "-rf", str(checkout), str(theirs)], check=True)
+        self.assertEqual(sentinel.checkout_commit(self.repo, head), checkout)
+        self.assertEqual(self.git("rev-parse", "HEAD", cwd=checkout), head)
+        self.assertIn(str(theirs), self.git("worktree", "list", cwd=self.repo))
 
     def test_a_running_watcher_keeps_its_copy_in_place(self):
         self.watcher()
