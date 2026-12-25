@@ -101,9 +101,9 @@ pub(super) struct Turn {
     /// nothing said between them: a command ran after that group's edits,
     /// so it stands beneath their cards.
     continues: bool,
-    /// Whether the agent is writing a command after this group's edits, and
-    /// what is written does not yet say whether its row belongs with them or
-    /// beneath their cards. It has no row until that is known.
+    /// Whether the agent is still writing a command after this group's edits.
+    /// It has no row until it is whole and says whether that belongs with
+    /// them or beneath their cards.
     pub(super) writing: bool,
     /// A failure anywhere in the group, or its last resolved state otherwise.
     /// Collapsing the group must not hide a failed step behind later success.
@@ -735,36 +735,8 @@ fn stands_beneath(edit: &Item, command: &Item) -> bool {
 }
 
 /// Whether the shell command `item` does more than read, search or list, as
-/// a test does. `None` while that is not known: the agent is still writing
-/// it, as it may be when `newest`, and what it wrote so far may yet become
-/// either.
-fn runs_something<'c>(item: &Item, newest: bool, presented: &impl Presented<'c>) -> Option<bool> {
-    let ItemContent::Command {
-        command,
-        label,
-        output,
-        status: ToolStatus::Running,
-        ..
-    } = &item.content
-    else {
-        return Some(reads_as_run(item, presented));
-    };
-    // Claude's description of a command follows it, so a command with one,
-    // or with output, is whole.
-    let whole = !newest
-        || !presented.working()
-        || !label.is_empty()
-        || !output.is_empty()
-        || !(command.trim().is_empty() || presented.commands_arrive_in_parts());
-    if whole {
-        Some(reads_as_run(item, presented))
-    } else {
-        command_reading::surely_runs(command).then_some(true)
-    }
-}
-
-/// Whether the whole shell command `item` reads as one that ran something.
-fn reads_as_run<'c>(item: &Item, presented: &impl Presented<'c>) -> bool {
+/// a test does.
+fn runs_something<'c>(item: &Item, presented: &impl Presented<'c>) -> bool {
     match (&item.content, presented.reading(item)) {
         (_, Some(reading)) => reading.kind == Kind::Run,
         (ItemContent::Command { command, .. }, None) => {
@@ -924,8 +896,8 @@ enum Open {
 /// drawn as cards beneath its other steps, and a test in that group would
 /// read as having run before the edit it tested. Reads, searches and more
 /// edits stay in the edit's group, so ordinary editing is not cut up. While
-/// the agent writes a command that could yet be either, it is left out, so
-/// that its row is first drawn where it stays.
+/// the agent writes a command after an edit, it is left out, so that its row
+/// is first drawn where it stays.
 ///
 /// The item that closes a group is the last item *in* that group rather than
 /// the first item of the next one, because that is the order the view draws:
@@ -1092,22 +1064,15 @@ pub(super) fn group<'c, T: Borrow<Item>>(
                         .iter()
                         .any(|step| stands_beneath(items[step.index].borrow(), item))
             });
-        let follows_edit = if after_edit {
-            // The reader is asked about a command only once it is whole.
-            let newest = index + 1 == items.len() && !asked;
-            match runs_something(item, newest, &presented) {
-                Some(runs) => runs,
-                // The newest item, so nothing after it is left out too.
-                None => {
-                    if let Some(turn) = turns.last_mut() {
-                        turn.writing = true;
-                    }
-                    break;
-                }
+        // Until it is whole it may yet be either a read, which stays with
+        // the edits, or a run, which goes beneath them.
+        if after_edit && presented.being_written(item) {
+            if let Some(turn) = turns.last_mut() {
+                turn.writing = true;
             }
-        } else {
-            false
-        };
+            continue;
+        }
+        let follows_edit = after_edit && runs_something(item, &presented);
         thinking_in = None;
         if !renders(&item.content) {
             if matches!(item.content, ItemContent::Text { thinking: true, .. }) {
@@ -1880,9 +1845,8 @@ pub(super) trait Presented<'c> {
     fn working(&self) -> bool {
         false
     }
-    /// Whether a command is listed as soon as the agent begins to write it,
-    /// and grows as it does, rather than only once it is whole.
-    fn commands_arrive_in_parts(&self) -> bool {
+    /// Whether the agent is still writing the shell command `item`.
+    fn being_written(&self, _item: &Item) -> bool {
         false
     }
     /// Whether the exchange whose fold is stored under `key` was already

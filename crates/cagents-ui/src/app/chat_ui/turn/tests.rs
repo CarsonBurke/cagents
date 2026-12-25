@@ -2846,110 +2846,105 @@ impl<'c> Presented<'c> for Writing {
     fn working(&self) -> bool {
         true
     }
-    fn commands_arrive_in_parts(&self) -> bool {
-        true
+    fn being_written(&self, item: &Item) -> bool {
+        item.being_written()
     }
 }
 
-/// The group that draws `item`, a command after an edit: 0 is the edit's
-/// own, 1 the one beneath its card, and `None` where it has no row yet.
-fn place<'c>(item: Item, presented: impl Presented<'c>) -> Option<usize> {
-    let items = [
-        text("u1", Role::User, Phase::Final, false),
-        edited("e1", ToolStatus::Succeeded),
-        item,
-    ];
-    let turns = group(&items, &unasked(), presented);
-    let place = turns.iter().position(|turn| steps(turn).contains(&2));
-    let last = turns.last().expect("a group");
-    assert_eq!(last.writing, place.is_none(), "{turns:#?}");
-    assert!(last.live, "the agent is at work there");
-    place
+/// The command `line` as Claude's adapter lists it before it is whole.
+fn unfinished(id: &str, line: &str) -> Item {
+    let mut item = shell(id, line, ToolStatus::Running);
+    if let ItemContent::Command {
+        working_directory, ..
+    } = &mut item.content
+    {
+        working_directory.clear();
+    }
+    item
 }
 
-/// Claude's commands arrive a few characters at a time, then a description.
-/// A row is drawn once where it belongs is known, and stays there.
+/// Whatever Claude has written of a command, a read or a test, it is drawn
+/// once it is whole and never moves: not as it runs, nor once it ends. No
+/// description is needed, so a long `make` has its row while it runs.
 #[test]
 fn a_command_being_written_is_drawn_once_where_it_stays() {
-    for (line, drawn_from, stays) in [
-        // A read, once Claude starts to describe it.
-        ("cd /project && sed -n 1,80p src/a.rs", None, 0),
-        ("echo '--- a; b'; cat a.rs 2>&1 | wc -l", None, 0),
-        // A test, once its program is known.
-        ("cargo test 'a b'", Some("cargo "), 1),
-        (
-            "cd /project && cargo test",
-            Some("cd /project && cargo "),
-            1,
-        ),
-        // One that only starts by looking.
-        (
-            "echo '== tests'; cargo test",
-            Some("echo '== tests'; cargo "),
-            1,
-        ),
-        ("cat a.rs && cargo test", Some("cat a.rs && cargo "), 1),
-        (
-            "cat > t.py <<'EOF'\nprint(1)\nEOF\npython t.py",
-            Some("cat > t.py <<'EOF'\n"),
-            1,
-        ),
-        // One whose program ends with the line.
-        ("make", None, 1),
+    let prompt = || text("u1", Role::User, Phase::Final, false);
+    let groups = |item: Item| {
+        let items = [prompt(), edited("e1", ToolStatus::Succeeded), item];
+        let turns = group(&items, &unasked(), Writing);
+        let last = turns.last().expect("a group");
+        assert!(last.live, "the agent is at work there");
+        (last.writing, turns.iter().map(steps).collect::<Vec<_>>())
+    };
+    let with_edit = vec![vec![1, 2]];
+    let beneath = vec![vec![1], vec![2]];
+    for (line, stays) in [
+        ("cd /project && \\\ngrep -n foo src", &with_edit),
+        ("2>/dev/null cat a.rs", &with_edit),
+        ("make", &beneath),
+        ("cat a.rs && cargo test", &beneath),
+        ("cat > t.py <<'EOF'\nprint(1)\nEOF\npython t.py", &beneath),
     ] {
         for end in 0..=line.len() {
-            let written = &line[..end];
-            let drawn = drawn_from.is_some_and(|from: &str| written.starts_with(from));
             assert_eq!(
-                place(shell("c1", written, ToolStatus::Running), Writing),
-                drawn.then_some(stays),
-                "{written}"
+                groups(unfinished("c1", &line[..end])),
+                (true, vec![vec![1]]),
+                "{line}: {end}"
             );
         }
-        for described in ["R", "Run it"] {
-            let whole = launched("c1", line, described, ToolStatus::Running);
-            assert_eq!(place(whole, Writing), Some(stays), "{line}");
-        }
-        for status in [ToolStatus::Succeeded, ToolStatus::Failed] {
-            assert_eq!(
-                place(shell("c1", line, status), Writing),
-                Some(stays),
-                "{line}"
-            );
+        for status in [
+            ToolStatus::Running,
+            ToolStatus::Succeeded,
+            ToolStatus::Failed,
+            ToolStatus::Stopped,
+        ] {
+            let whole = groups(shell("c1", line, status));
+            assert_eq!(whole, (false, stays.clone()), "{line}: {status:?}");
         }
     }
 }
 
-/// Claude need not describe a command. Its output, or a question about it,
-/// says it is whole as well.
+/// A message sent while Claude writes a command neither places the command
+/// early nor moves it once it is whole.
 #[test]
-fn output_or_a_question_shows_a_command_is_whole() {
-    let mut read = shell("c1", "cat a.rs", ToolStatus::Running);
-    assert_eq!(place(read.clone(), Writing), None);
-    let items = [
+fn a_message_sent_meanwhile_leaves_a_command_being_written_out() {
+    let groups = |item: Item| {
+        let items = [
+            text("u1", Role::User, Phase::Final, false),
+            edited("e1", ToolStatus::Succeeded),
+            item,
+            text("u2", Role::User, Phase::Final, false),
+        ];
+        group(&items, &unasked(), Writing)
+            .iter()
+            .map(|turn| (turn.prompt.clone(), steps(turn)))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        groups(unfinished("c1", "cat a.rs")),
+        [(vec![0], vec![1]), (vec![3], vec![])]
+    );
+    assert_eq!(
+        groups(shell("c1", "cat a.rs", ToolStatus::Running)),
+        [(vec![0], vec![1, 2]), (vec![3], vec![])]
+    );
+}
+
+/// Only a command after an edit waits for its row, and only while the agent
+/// is at work.
+#[test]
+fn a_command_being_written_has_its_row_where_its_place_is_known() {
+    let first = [
+        text("u1", Role::User, Phase::Final, false),
+        unfinished("c1", "car"),
+    ];
+    assert_eq!(steps(&group(&first, &unasked(), Writing)[0]), [1]);
+    let left = [
         text("u1", Role::User, Phase::Final, false),
         edited("e1", ToolStatus::Succeeded),
-        read.clone(),
+        unfinished("c1", "car"),
     ];
-    let turns = group(&items, &HashSet::from(["c1".to_owned()]), Writing);
-    assert_eq!(steps(&turns[0]), [1, 2]);
-    if let ItemContent::Command { output, .. } = &mut read.content {
-        *output = "fn a() {}".into();
-    }
-    assert_eq!(place(read, Writing), Some(0));
-}
-
-/// Other agents send a command whole, so it is placed as it arrives.
-#[test]
-fn a_command_sent_whole_is_placed_at_once() {
-    for (line, stays) in [
-        ("sed -n 1,80p a.rs", 0),
-        ("cat a.rs && cargo test", 1),
-        ("echo '== tests'; cargo test", 1),
-    ] {
-        let sent = shell("c1", line, ToolStatus::Running);
-        assert_eq!(place(sent, Working), Some(stays), "{line}");
-    }
+    assert_eq!(grouped(&left).len(), 2);
 }
 
 /// An agent can ask for an edit and a command at once. How the edit then

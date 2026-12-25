@@ -1031,7 +1031,13 @@ impl Claude {
                                     } else {
                                         String::new()
                                     };
-                                    command_content(String::new(), command, String::new(), action)
+                                    // With no directory it would read as still being written.
+                                    command_content(
+                                        String::new(),
+                                        command,
+                                        self.cwd.to_string_lossy().into_owned(),
+                                        action,
+                                    )
                                 }
                                 Some(ToolKind::Changes) => ItemContent::Changes {
                                     changes: Vec::new(),

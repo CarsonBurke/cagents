@@ -9058,7 +9058,11 @@ fn a_streaming_tool_call_keeps_its_verb_while_its_input_arrives() {
     let command = |command: &str, label: &str, action| ItemContent::Command {
         label: label.into(),
         command: command.into(),
-        working_directory: "/workspace".into(),
+        // Where a shell command runs is said once it is whole.
+        working_directory: match action {
+            CommandAction::Run => String::new(),
+            _ => "/workspace".into(),
+        },
         action,
         status: ToolStatus::Running,
         exit_code: None,
@@ -9090,22 +9094,6 @@ fn a_streaming_tool_call_keeps_its_verb_while_its_input_arrives() {
                 command("", "", CommandAction::Run),
                 command("git st", "", CommandAction::Run),
                 command("git status", "", CommandAction::Run),
-                command("git status", "Show status", CommandAction::Run),
-            ],
-        ),
-        // One described first shows that only once the command is whole.
-        (
-            "Bash",
-            vec![
-                "",
-                "{\"description\":\"Show status\",\"comm",
-                "and\":\"git st",
-                "atus\"}",
-            ],
-            vec![
-                command("", "", CommandAction::Run),
-                command("", "", CommandAction::Run),
-                command("git st", "", CommandAction::Run),
                 command("git status", "Show status", CommandAction::Run),
             ],
         ),
@@ -9167,14 +9155,24 @@ fn a_streaming_tool_call_keeps_its_verb_while_its_input_arrives() {
                 .unwrap(),
         );
         // A call already shown as what it is has nothing left to say
-        // when its input ends; an edit, which could not say what it
-        // would do, says it now.
+        // when its input ends, but for a shell command, which says where it
+        // runs; an edit, which could not say what it would do, says it now.
         match (name, &stopped[..]) {
+            ("Bash", [content]) => {
+                let mut whole = command("git status", "Show status", CommandAction::Run);
+                if let ItemContent::Command {
+                    working_directory, ..
+                } = &mut whole
+                {
+                    *working_directory = "/workspace".into();
+                }
+                assert_eq!(*content, whole);
+            }
             ("Edit", [ItemContent::Changes { changes, .. }]) => assert_eq!(changes.len(), 1),
             ("mcp__linear__get_issue", [content]) => {
                 assert_eq!(*content, tool(r#"{"id":"ENG-1"}"#));
             }
-            (_, []) if name != "Edit" => {}
+            (_, []) if !matches!(name, "Bash" | "Edit") => {}
             (_, stopped) => panic!("{name} stopped as {stopped:?}"),
         }
     }

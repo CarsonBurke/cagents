@@ -3083,6 +3083,8 @@ pub enum ItemContent {
         /// falls back to `command`.
         label: String,
         command: String,
+        /// Where it runs, or empty where that is not known, as while the
+        /// agent still writes the command; see [`Item::being_written`].
         working_directory: String,
         action: CommandAction,
         status: ToolStatus,
@@ -3643,6 +3645,25 @@ impl Item {
                     ..
                 } | ItemContent::Image { steered: true, .. }
             )
+    }
+
+    /// Whether this is a shell command Claude is still writing, so that what
+    /// it does may yet change. Claude's adapter says where a command runs
+    /// only once it is whole. Other providers send commands whole, some
+    /// without saying where they run, so this is only to be asked of
+    /// Claude's. A daemon from before this never says a command is being
+    /// written.
+    pub fn being_written(&self) -> bool {
+        matches!(
+            &self.content,
+            ItemContent::Command {
+                action: CommandAction::Run,
+                status: ToolStatus::Running,
+                working_directory,
+                output,
+                ..
+            } if working_directory.is_empty() && output.is_empty()
+        )
     }
 
     /// Whether this is a message the reader wrote, or an image they sent

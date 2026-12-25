@@ -18911,9 +18911,9 @@ fn flat_single_step_with_thought_carries_open_state_when_second_step_arrives() {
     assert!(runtime.item_expanded("c1"));
 }
 
-/// A command Claude is still writing after an edit has no row until its
-/// place is known. The closing line says work is under way meanwhile, and
-/// leaves that to the row once there is one.
+/// A command Claude is still writing after an edit has no row until it is
+/// whole. The closing line says work is under way meanwhile, and leaves that
+/// to the row once there is one.
 #[test]
 fn the_closing_line_spins_for_a_command_with_no_row_yet() {
     let item = |id: &str, content| chat::Item {
@@ -18937,7 +18937,7 @@ fn the_closing_line_spins_for_a_command_with_no_row_yet() {
         },
     );
     let (mut runtime, handle) = frame_cost::live_runtime(&[edit]);
-    for (written, groups) in [("", 1), ("cd src && car", 1), ("cd src && cargo t", 2)] {
+    for (written, directory, groups) in [("", "", 1), ("mak", "", 1), ("make", "/project", 2)] {
         let mut snapshot = (*handle.snapshot()).clone();
         snapshot.generation += 1;
         snapshot.busy = true;
@@ -18947,7 +18947,7 @@ fn the_closing_line_spins_for_a_command_with_no_row_yet() {
             ItemContent::Command {
                 label: String::new(),
                 command: written.into(),
-                working_directory: "/project".into(),
+                working_directory: directory.into(),
                 action: chat::CommandAction::Run,
                 status: chat::ToolStatus::Running,
                 exit_code: None,

@@ -317,16 +317,7 @@ fn streamed(item: &Item, input: &StreamedInput, cwd: &Path) -> Item {
         }
         ToolProjection::Raw => return item.clone(),
     };
-    let content = match tool_content(name, input.value(), cwd) {
-        // A shell command is described only once it is whole, whichever
-        // Claude wrote first: the transcript takes one with a description
-        // to be all of the command.
-        ItemContent::Command { command, .. } if input.is_writing("command") => command_content(
-            String::new(),
-            command,
-            cwd.to_string_lossy().into_owned(),
-            action,
-        ),
+    let mut content = match tool_content(name, input.value(), cwd) {
         content @ ItemContent::Command { .. } => content,
         _ => command_content(
             String::new(),
@@ -335,6 +326,16 @@ fn streamed(item: &Item, input: &StreamedInput, cwd: &Path) -> Item {
             action,
         ),
     };
+    // Where a shell command runs is said once it is whole, when its block
+    // stops or its assistant frame arrives; see `Item::being_written`.
+    if let ItemContent::Command {
+        action: CommandAction::Run,
+        working_directory,
+        ..
+    } = &mut content
+    {
+        working_directory.clear();
+    }
     shown(content)
 }
 

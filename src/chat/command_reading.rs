@@ -49,86 +49,12 @@ pub enum Kind {
 /// `command` as a reader would describe it.
 pub fn read(command: &str) -> Reading {
     let (directory, shown) = strip_leading_cd(command.trim());
-    let kind = shell::commands(shown)
-        .and_then(|simples| classify(&simples))
-        .unwrap_or(Kind::Run);
+    let kind = shell::commands(shown).map_or(Kind::Run, |simples| classify(&simples));
     Reading {
         directory,
         shown: shown.to_owned(),
         kind,
     }
-}
-
-/// Whether a line still being written is already known to run something,
-/// whatever follows. Each answer rests on a part of the line that is whole,
-/// so once true it stays true as the line grows, and [`read`] then says the
-/// same of the whole line.
-pub fn surely_runs(line: &str) -> bool {
-    runs_first(line)
-        || line
-            .char_indices()
-            .filter(|(_, mark)| matches!(mark, ';' | '&' | '|' | '\n'))
-            .any(|(at, mark)| runs_by(&line[..at], mark, &line[at + 1..]))
-}
-
-/// Whether what a line says up to `mark` ran something, or what starts just
-/// after it does.
-fn runs_by(before: &str, mark: char, after: &str) -> bool {
-    // An escaped mark is part of a word, and `2>&1` or `>|` a redirection.
-    if before.ends_with(['\\', '>', '<']) {
-        return false;
-    }
-    // Nothing in a comment runs until its line ends.
-    let written = before.rsplit('\n').next().unwrap_or_default();
-    if mark != '\n' && written.split_whitespace().any(|word| word.starts_with('#')) {
-        return false;
-    }
-    // Inside a quote, the line up to here does not lex.
-    let (_, shown) = strip_leading_cd(before.trim());
-    let Some(simples) = shell::commands(shown) else {
-        return false;
-    };
-    if classify(&simples) == Some(Kind::Run) {
-        return true;
-    }
-    // What reads a pipe may only trim it, and a heredoc's lines are not
-    // commands.
-    let before = before.trim_end();
-    let piped = match mark {
-        '|' => !after.starts_with('|') && !before.ends_with('|'),
-        _ => before.ends_with('|') && !before.ends_with("||"),
-    };
-    !piped
-        && !before.contains("<<")
-        && runs_first(after.trim_start_matches([';', '&', '|', ' ', '\t', '\n']))
-}
-
-/// Whether the first program `line` names is written out and always runs
-/// something, rather than one that may only look, print or set up, or a
-/// shell whose script says what it does.
-fn runs_first(line: &str) -> bool {
-    // A word that nothing ends yet may still grow.
-    let whole = |text| word(text).filter(|(_, after)| !after.is_empty());
-    let (_, mut rest) = strip_leading_cd(line.trim_start());
-    while let Some((first, after)) = whole(rest) {
-        let after = after.trim_start_matches([' ', '\t']);
-        if shell::is_assignment(&first) {
-            rest = after;
-            continue;
-        }
-        let second = |looks: &str| whole(after).is_some_and(|(second, _)| second != looks);
-        return match first.rsplit('/').next().unwrap_or_default() {
-            "" | "cd" | "pushd" | "popd" | "echo" | "printf" | "true" | ":" | "export" | "set"
-            | "sh" | "bash" | "zsh" | "dash" | "ksh" | "cat" | "bat" | "batcat" | "less"
-            | "more" | "head" | "tail" | "nl" | "rg" | "grep" | "egrep" | "fgrep" | "ag"
-            | "ack" | "ls" | "tree" | "eza" | "exa" | "find" | "fd" | "fdfind" => false,
-            // `sed` prints with `-n` and otherwise edits.
-            "sed" => second("-n"),
-            "git" => second("grep"),
-            program => !program.starts_with('#'),
-        };
-    }
-    false
 }
 
 /// The directory a line's leading `cd DIR &&` or `cd DIR;` moves to, and
@@ -225,8 +151,7 @@ enum Part {
     Run,
 }
 
-/// What `simples` did together; `None` where they only set up or printed.
-fn classify(simples: &[Simple]) -> Option<Kind> {
+fn classify(simples: &[Simple]) -> Kind {
     let mut read = Vec::<String>::new();
     let mut search = None;
     let mut listed = None;
@@ -240,7 +165,7 @@ fn classify(simples: &[Simple]) -> Option<Kind> {
             || simple.argv.iter().any(|word| shell::substitutes(word))
             || (at > 0 && matches!(program(simple), "cd" | "pushd" | "popd"))
         {
-            return Some(Kind::Run);
+            return Kind::Run;
         }
         let part = if simple.stdin == Stdin::Pipe {
             // Reading another command's output through a pipe only trims
@@ -255,8 +180,8 @@ fn classify(simples: &[Simple]) -> Option<Kind> {
         match part {
             Part::Setup => continue,
             // One that may not have run says nothing the line surely did.
-            _ if simple.guarded => return Some(Kind::Run),
-            Part::Run => return Some(Kind::Run),
+            _ if simple.guarded => return Kind::Run,
+            Part::Run => return Kind::Run,
             Part::Read(files) => {
                 for file in files {
                     if !read.contains(&file) {
@@ -266,13 +191,13 @@ fn classify(simples: &[Simple]) -> Option<Kind> {
             }
             Part::Search { query, path } => {
                 if search.is_some() {
-                    return Some(Kind::Run);
+                    return Kind::Run;
                 }
                 search = Some((query, path));
             }
             Part::List(path) => {
                 if listed.is_some() {
-                    return Some(Kind::Run);
+                    return Kind::Run;
                 }
                 listed = Some(path);
             }
@@ -281,15 +206,12 @@ fn classify(simples: &[Simple]) -> Option<Kind> {
     }
     // Exploring of more than one kind, as `ls && cat a`, is told as the
     // command it was rather than as half of what it did.
-    if parts == 0 {
-        return None;
-    }
-    Some(match (read.is_empty(), search, listed) {
+    match (read.is_empty(), search, listed) {
         (false, None, None) => Kind::Read(read),
         (true, Some((query, path)), None) => Kind::Search { query, path },
         (true, None, Some(path)) if parts == 1 => Kind::List(path),
         _ => Kind::Run,
-    })
+    }
 }
 
 /// The program `simple` runs, by its name rather than its path.
@@ -703,59 +625,6 @@ mod tests {
         assert_eq!(kind("cat"), Kind::Run);
         assert_eq!(kind("cat - < a.rs"), Kind::Run);
         assert_eq!(kind("cat > a.rs"), Kind::Run);
-    }
-
-    /// Every prefix of a line that only looks leaves open what it does, and
-    /// once a prefix runs something so does every longer one, and the whole.
-    #[test]
-    fn a_line_being_written_runs_once_it_surely_does() {
-        let first = |line: &str| {
-            let ends: Vec<usize> = line
-                .char_indices()
-                .map(|(at, _)| at)
-                .chain([line.len()])
-                .collect();
-            let first = ends.iter().position(|&end| surely_runs(&line[..end]))?;
-            assert!(
-                ends[first..].iter().all(|&end| surely_runs(&line[..end])),
-                "{line}"
-            );
-            assert_eq!(kind(line), Kind::Run, "{line}");
-            Some(line[..ends[first]].to_owned())
-        };
-        for line in [
-            "cat a.rs",
-            "cd /home/me/repo && sed -n 1,80p a.rs",
-            "echo '--- a; b'; cat a.rs 2>&1 | wc -l",
-            "cat a.rs 2>/dev/null; cat b.rs",
-            "LC_ALL=C rg -n 'a|b;c' src | sort -u",
-            "grep -rn a\\|b src |\n sort -u",
-            "git grep fn_name",
-            "bash -lc 'cat a.rs'",
-            "# Read it; then go on\ncat a.rs",
-            "find crates -name '*.rs'",
-            "ls",
-        ] {
-            assert_ne!(kind(line), Kind::Run, "{line}");
-            assert_eq!(first(line), None, "{line}");
-        }
-        for (line, from) in [
-            ("cargo test 'a b' && ls", "cargo "),
-            (
-                "cd crates && RUST_LOG=debug cargo test",
-                "cd crates && RUST_LOG=debug cargo ",
-            ),
-            ("echo '== tests'; cargo test", "echo '== tests'; cargo "),
-            ("cat a.rs && cargo test \"x y\"", "cat a.rs && cargo "),
-            (
-                "cat > t.py <<'EOF'\nx = 'a\nEOF\npython t.py",
-                "cat > t.py <<'EOF'\n",
-            ),
-            ("sed -i s/a/b/ a.rs", "sed -i "),
-            ("git diff --stat", "git diff "),
-        ] {
-            assert_eq!(first(line).as_deref(), Some(from), "{line}");
-        }
     }
 
     #[test]

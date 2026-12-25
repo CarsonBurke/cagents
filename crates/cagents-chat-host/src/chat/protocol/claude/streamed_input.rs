@@ -196,11 +196,6 @@ impl StreamedInput {
         &self.value
     }
 
-    /// Whether the string member `name` is still arriving.
-    pub(super) fn is_writing(&self, name: &str) -> bool {
-        self.at == At::StringValue && self.key == name
-    }
-
     /// Set the member being read, once the object has opened.
     fn insert(&mut self, value: Value) {
         if let Value::Object(members) = &mut self.value {
