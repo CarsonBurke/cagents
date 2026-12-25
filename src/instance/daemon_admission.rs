@@ -67,8 +67,8 @@ impl ProcessIdentity {
     }
 }
 
-/// A window of another version may say more in it than this one knows.
 #[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 struct WindowCapability {
     format: u8,
     protocol: u16,
@@ -172,16 +172,11 @@ fn compatible_window(window: &VerifiedWindow) -> io::Result<()> {
             "live window protocol capability does not belong to its current owner",
         ));
     }
-    // A newer window speaks this service's protocol to it, which is how it goes
-    // on after going back to this version.
-    let (oldest, newest) = (
-        crate::terminal_ipc::OLDEST_PROTOCOL,
-        crate::terminal_ipc::PROTOCOL_VERSION,
-    );
-    if capability.protocol < oldest {
+    if capability.protocol != crate::terminal_ipc::PROTOCOL_VERSION {
         return Err(io::Error::other(format!(
-            "live window requires background service protocol {}; this background service provides {oldest} to {newest}; finish the reviewed window handoff first",
+            "live window requires background service protocol {}; this background service provides {}; finish the reviewed window handoff first",
             capability.protocol,
+            crate::terminal_ipc::PROTOCOL_VERSION,
         )));
     }
     Ok(())
@@ -1086,7 +1081,7 @@ mod tests {
     }
 
     #[test]
-    fn live_capability_requires_current_owner_and_a_protocol_in_common() {
+    fn live_capability_requires_current_owner_and_matching_protocol() {
         let runtime = tempfile::tempdir().unwrap();
         let mut lease = owned_lock(
             &runtime.path().join(slot_lock_name(PRIMARY_WINDOW)),
@@ -1100,21 +1095,6 @@ mod tests {
             protocol: crate::terminal_ipc::PROTOCOL_VERSION + 1,
             owner: ProcessIdentity::read(process::id()).unwrap(),
         };
-        replace_capability(&lease, &capability);
-        assert!(
-            admit_windows(runtime.path()).is_ok(),
-            "a newer window speaks the protocol of the service it finds"
-        );
-        let mut newer = serde_json::to_value(&capability).unwrap();
-        newer["oldest_protocol"] = crate::terminal_ipc::PROTOCOL_VERSION.into();
-        let bytes = serde_json::to_vec(&newer).unwrap();
-        lease.set_len(0).unwrap();
-        lease.write_all_at(&bytes, 0).unwrap();
-        assert!(
-            admit_windows(runtime.path()).is_ok(),
-            "a newer window may say more"
-        );
-        capability.protocol = crate::terminal_ipc::OLDEST_PROTOCOL - 1;
         replace_capability(&lease, &capability);
         assert!(
             admit_windows(runtime.path())

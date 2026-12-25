@@ -1044,10 +1044,8 @@ is waiting therefore still opens the update progress window. A standalone
 editor does not wait: while a daemon is starting it opens without its folders
 and says they cannot be opened safely yet.
 
-A window newer than the daemon doesn't refuse startup: it speaks the daemon's
-protocol, as it does after going back to the previous version. A window whose
-protocol the daemon doesn't serve any more, or an older one without this
-capability, does, before socket or daemon state changes. Close that window through the
+An incompatible window, or an older window without this capability, refuses
+startup before socket or daemon state changes. Close that window through the
 reviewed handoff before starting the replacement. Unlocked stale lease records
 do not block startup. Public staged-owner routing and explicit reviewed update
 handoffs keep their existing ownership checks; admission does not stop windows
