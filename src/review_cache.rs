@@ -140,6 +140,13 @@ pub struct Drafts {
     /// What is written in the comment box beneath the description.
     #[serde(default)]
     pub comment: String,
+    /// The account `summary` was written as, unless it was saved before that
+    /// was kept.
+    #[serde(default)]
+    pub summary_by: Option<String>,
+    /// The same of `comment`.
+    #[serde(default)]
+    pub comment_by: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -625,6 +632,8 @@ mod tests {
                 unknown: None,
                 sent: None,
                 comment: "a".repeat(length),
+                summary_by: None,
+                comment_by: None,
             });
             snapshot.validate()
         };
@@ -842,6 +851,8 @@ mod draft_durability_tests {
                 unknown: None,
                 sent: None,
                 comment: text.into(),
+                summary_by: None,
+                comment_by: None,
             });
             snapshot.drafts_changed = true;
             snapshot.drafts_owner = Some(owner.into());
@@ -877,6 +888,8 @@ mod draft_durability_tests {
             unknown: Some("unresolved receipt".into()),
             sent: None,
             comment: String::new(),
+            summary_by: None,
+            comment_by: None,
         });
         draft.drafts_changed = true;
         store.save(&draft, &cache::WriteOrder::fixture(1)).unwrap();
@@ -914,6 +927,8 @@ pub fn assert_draft_protection(store: &dyn Store) {
             unknown: Some("unresolved receipt".into()),
             sent: None,
             comment: String::new(),
+            summary_by: None,
+            comment_by: None,
         });
         snapshot.drafts_changed = true;
         snapshot.drafts_owner = Some(owner.into());

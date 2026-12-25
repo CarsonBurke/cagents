@@ -80,6 +80,36 @@ use super::{
 };
 use visual::VisualResources;
 
+pub const ADOPT_TERMINAL_BEFORE_COMMIT: &str = "adopt_terminal_before_commit";
+
+#[cfg(debug_assertions)]
+static TORTURE_FAULT_HOOK: OnceLock<fn(&str)> = OnceLock::new();
+
+#[cfg(debug_assertions)]
+pub fn set_torture_fault_hook(hook: fn(&str)) {
+    let _ = TORTURE_FAULT_HOOK.set(hook);
+}
+
+#[cfg(not(debug_assertions))]
+#[inline(always)]
+pub fn set_torture_fault_hook(_hook: fn(&str)) {}
+
+#[cfg(debug_assertions)]
+fn hit_torture_fault_with(hook: Option<fn(&str)>, cond: bool, instant: &str) {
+    if cond && let Some(hook) = hook {
+        hook(instant);
+    }
+}
+
+#[cfg(debug_assertions)]
+pub(super) fn hit_torture_fault_if(cond: bool, instant: &str) {
+    hit_torture_fault_with(TORTURE_FAULT_HOOK.get().copied(), cond, instant);
+}
+
+#[cfg(not(debug_assertions))]
+#[inline(always)]
+pub(super) fn hit_torture_fault_if(_cond: bool, _instant: &str) {}
+
 #[derive(Debug, thiserror::Error)]
 pub enum TerminalStartError {
     #[error("terminal worker failed to start: {0}")]
@@ -391,7 +421,11 @@ impl UpgradeSnapshot {
 
     pub fn stop(&mut self) -> Result<(), String> {
         self.family
-            .kill(std::time::Instant::now() + std::time::Duration::from_secs(10))
+            .kill(std::time::Instant::now() + std::time::Duration::from_secs(10))?;
+        if self.family.has_unstoppable() {
+            return Err("Could not close a terminal process of another user".into());
+        }
+        Ok(())
     }
 }
 
@@ -820,6 +854,8 @@ struct PublishedState {
     /// An adopted original has not proved its startup commit. Its raw prefix
     /// and parked reader remain on the original worker until explicit Close.
     startup_unresolved: AtomicBool,
+    /// The program ran before this worker, under another one.
+    adopted: AtomicBool,
     /// An installed update still holds the promotion ticket. Even checked
     /// Close cannot act on the original before the ticket is released.
     startup_parked: AtomicBool,
@@ -985,6 +1021,7 @@ impl PublishedState {
             #[cfg(target_os = "macos")]
             completed_screen_cached: AtomicBool::new(false),
             startup_unresolved: AtomicBool::new(false),
+            adopted: AtomicBool::new(false),
             startup_parked: AtomicBool::new(false),
             startup_diagnostic: Mutex::new(None),
             #[cfg(any(test, feature = "test-support"))]
@@ -1588,6 +1625,17 @@ impl RenderStreamFixture {
     /// Reports the agent the worker would observe in the foreground.
     pub fn set_agent_activity(&self, activity: Option<crate::agent::Activity>) {
         self.handle.inner.published.set_agent_activity(activity);
+    }
+
+    /// Reports when the terminal last received output.
+    pub fn set_activity(&self, activity: Option<TerminalOutputActivity>) {
+        *self
+            .handle
+            .inner
+            .published
+            .activity
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = activity;
     }
 
     pub fn acknowledged_generation(&self) -> u64 {
@@ -2799,12 +2847,17 @@ fn encode_key_input(
         .set_action(map_key_action(input.action, report_events))
         .set_key(map_key(key))
         .set_mods(map_modifiers(input.modifiers))
+        .set_consumed_mods(modifiers_typed(input.modifiers))
         .set_utf8(input.text);
     if let Some(codepoint) = unshifted_codepoint {
         event.set_unshifted_codepoint(codepoint);
     }
 
-    encoder.set_options_from_terminal(terminal);
+    // The window has settled what a Mac's Option was: Alt here is Alt, on
+    // whichever system this device and the window run.
+    encoder
+        .set_options_from_terminal(terminal)
+        .set_option_as_alt(true);
     let mut encoded = Vec::with_capacity(capacity);
     encoder.encode_to_vec(&event, &mut encoded)?;
     // Legacy shells cannot distinguish Ctrl+Backspace's BS from Ctrl+H.
@@ -3038,6 +3091,17 @@ fn map_modifiers(input: KeyModifiers) -> key::Mods {
     output
 }
 
+/// The modifiers that only chose which character a key typed.
+///
+/// Shift did for `!` and `A`: a program using the kitty protocol reads those
+/// as text, and only a chord as a key, unless it asks for every key.
+fn modifiers_typed(input: KeyModifiers) -> key::Mods {
+    let mut output = key::Mods::empty();
+    let chord = input.control || input.alt || input.super_key;
+    output.set(key::Mods::SHIFT, input.shift && !chord);
+    output
+}
+
 fn map_mouse_action(action: MouseAction) -> mouse::Action {
     match action {
         MouseAction::Press => mouse::Action::Press,
@@ -3109,3 +3173,29 @@ fn is_invisible_format(c: char) -> bool {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(all(test, debug_assertions))]
+mod torture_fault_tests {
+    use std::cell::RefCell;
+
+    use super::{ADOPT_TERMINAL_BEFORE_COMMIT, hit_torture_fault_with};
+
+    #[test]
+    fn hit_torture_fault_with_dispatches_only_when_hook_and_condition_hold() {
+        thread_local! {
+            static SEEN: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+        }
+        fn record(instant: &str) {
+            SEEN.with(|seen| seen.borrow_mut().push(instant.to_owned()));
+        }
+
+        SEEN.with(|seen| seen.borrow_mut().clear());
+        hit_torture_fault_with(None, false, ADOPT_TERMINAL_BEFORE_COMMIT);
+        hit_torture_fault_with(None, true, ADOPT_TERMINAL_BEFORE_COMMIT);
+        hit_torture_fault_with(Some(record), false, ADOPT_TERMINAL_BEFORE_COMMIT);
+        SEEN.with(|seen| assert!(seen.borrow().is_empty()));
+
+        hit_torture_fault_with(Some(record), true, ADOPT_TERMINAL_BEFORE_COMMIT);
+        SEEN.with(|seen| assert_eq!(*seen.borrow(), vec![ADOPT_TERMINAL_BEFORE_COMMIT]));
+    }
+}

@@ -15,6 +15,10 @@ copy and run. Choose **Trust commands** once you have read them; they run in a
 terminal in the new worktree. Until you do, only the files are copied. **Skip
 setup** leaves both out for that worktree.
 
+A worktree made from a phone, or created or recreated in a device's window by a
+form without that section, gets the files but not the commands. Run them there
+with `cagents work setup run`.
+
 The Worktrees pane shows how it went on the worktree's row while that terminal is
 open: **Setting up**, **Setup finished** or **Setup failed**. Choose it to go to
 the terminal.
@@ -43,11 +47,12 @@ cagents work setup prepare .worktrees/my-feature --skip
   main checkout (whether run from the main checkout or a worktree).
 - `cagents work setup trust` writes the approved SHA-256 fingerprint to local
   Git config (`cagents.worktreeSetupTrust`). Pass `--fingerprint` from `show` to
-  guard against edits between review and approval. Hosted agent sessions are
-  refused so an agent cannot grant trust on your behalf.
+  guard against edits between review and approval. An agent with **Full
+  approvals** on this computer can approve too, and the background service's log
+  says which agent did. Other agents are refused.
 - `cagents work setup untrust` removes `cagents.worktreeSetupTrust` from local
-  Git config so future setup runs require explicit re-approval. Hosted agent
-  sessions are refused.
+  Git config so future setup runs require explicit re-approval. The same agents
+  may do it.
 - `cagents work setup prepare <WORKTREE>` copies approved untracked files safely
   with permission and ACL preservation and outputs the prepared shell recipe
   without running repository commands implicitly. Without trust it copies the

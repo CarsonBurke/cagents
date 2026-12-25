@@ -21,13 +21,19 @@ fn conflict_marker_scan_finds_block_edges_only() {
     assert!(scan(
         b"a\n<<<<<<< HEAD\nours\n=======\ntheirs\n>>>>>>> side\n"
     ));
+    assert!(scan(
+        b"a\n<<<<<<< HEAD\nours\n||||||| base\nold\n=======\ntheirs\n>>>>>>> side\n"
+    ));
+    assert!(scan(b"<<<<<<<\tHEAD\nours\n"));
     assert!(scan(b"<<<<<<< HEAD\r\nours\r\n"));
     assert!(scan(b"x\n>>>>>>> side"));
     assert!(scan(b"x\n<<<<<<<\n"));
     assert!(scan(b"x\n>>>>>>>"));
+    assert!(!scan(b"clean text\nwith no markers\n"));
     assert!(!scan(b"Title\n=======\n"));
     assert!(!scan(b"<<<<<<<< eight\n"));
     assert!(!scan(b"  <<<<<<< indented\n"));
+    assert!(!scan(b"\t>>>>>>> indented\n"));
     assert!(!scan(b"<<<<<<"));
     assert!(!scan(b""));
     // Git merges a file holding NUL as binary and writes no markers.
@@ -976,6 +982,88 @@ mod git_contracts {
                 .arguments
                 .contains(&OsString::from("--untracked-files=no"))
         );
+    }
+
+    #[test]
+    fn status_summary_counts_untracked_files_without_descending_into_untracked_dirs() {
+        struct TooManyNormalUntracked;
+
+        impl ProcessExecutor for TooManyNormalUntracked {
+            fn execute(
+                &self,
+                command: &CommandSpec,
+                cancellation: &CancellationToken,
+            ) -> Result<ProcessOutput, ProcessFailure> {
+                if command
+                    .arguments
+                    .iter()
+                    .any(|argument| argument == "--untracked-files=normal")
+                {
+                    return Err(ProcessFailure {
+                        kind: ProcessFailureKind::OutputLimit,
+                        program: command.program.clone(),
+                        exit_code: None,
+                        signal: None,
+                        stdout: Vec::new(),
+                        stderr: Vec::new(),
+                        message: "too much".into(),
+                        started: true,
+                    });
+                }
+                IsolatedExecutor.execute(command, cancellation)
+            }
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        git(root, &["init", "-b", "main"]);
+        fs::write(root.join("tracked.txt"), "one\n").unwrap();
+        fs::write(root.join(".gitignore"), "ignored.txt\nignored-dir/\n").unwrap();
+        git(root, &["add", "tracked.txt", ".gitignore"]);
+        git(root, &["commit", "-m", "initial"]);
+
+        fs::write(root.join("auth.py"), "def check(): pass\n").unwrap();
+        fs::create_dir_all(root.join("nested")).unwrap();
+        fs::write(root.join("nested/a.py"), "a\n").unwrap();
+        fs::write(root.join("nested/b.py"), "b\n").unwrap();
+        fs::write(root.join("ignored.txt"), "skip\n").unwrap();
+        fs::create_dir_all(root.join("ignored-dir")).unwrap();
+        fs::write(root.join("ignored-dir/skip.txt"), "skip\n").unwrap();
+
+        let command = service().status_summary_command(root);
+        assert!(
+            command
+                .arguments
+                .contains(&OsString::from("--untracked-files=normal"))
+        );
+        assert!(
+            !command
+                .arguments
+                .contains(&OsString::from("--untracked-files=all"))
+        );
+
+        let status = service()
+            .status_summary(root, &CancellationToken::new())
+            .unwrap();
+        assert!(!status.untracked_omitted);
+        assert!(!status.untracked_overflow);
+        assert!(status.entries.is_empty());
+        assert!(status.dirty.is_dirty());
+        assert_eq!(status.dirty.staged, 0);
+        assert_eq!(status.dirty.unstaged, 0);
+        assert_eq!(status.dirty.submodule, 0);
+        // `auth.py` and the collapsed `nested/` directory; ignored entries are excluded.
+        assert_eq!(status.dirty.untracked, 2);
+
+        fs::write(root.join("tracked.txt"), "two\n").unwrap();
+        let limited = RepositoryService::new("git", Arc::new(TooManyNormalUntracked));
+        let fallback = limited
+            .status_summary(root, &CancellationToken::new())
+            .unwrap();
+        assert!(fallback.untracked_omitted && fallback.untracked_overflow);
+        assert!(fallback.entries.is_empty());
+        assert_eq!(fallback.dirty.unstaged, 1);
+        assert_eq!(fallback.dirty.untracked, 0);
     }
 
     #[test]
@@ -2344,7 +2432,7 @@ fn refs_and_remotes_retain_full_names() {
     );
 
     let remotes = parse_remote_config(
-        b"remote.origin.url\nssh://git@example.invalid/repo.git\0remote.origin.fetch\n+refs/heads/*\0remote.with.dots.pushurl\nhttps://example.invalid/other.git\0remote.origin.gh-resolved\nbase\0remote.stray.gh-resolved\nbase\0",
+        b"remote.origin.url\nssh://git@example.invalid/repo.git\0remote.origin.fetch\n+refs/heads/*\0remote.with.dots.pushurl\nhttps://example.invalid/other.git\0remote.origin.gh-resolved\nbase\0remote.stray.gh-resolved\nbase\0includeif.gitdir:/x\xff/.path\nother\0",
     )
     .unwrap();
     assert_eq!(remotes.len(), 2);
@@ -2880,6 +2968,91 @@ fn discard_index_guard_releases_through_its_open_directory_after_a_move() {
     );
 }
 
+/// Git and other programs keep their locks, and so does a running cagents.
+#[test]
+fn only_a_lock_that_a_killed_cagents_left_is_taken_over() {
+    let directory = tempfile::tempdir().unwrap();
+    let index = directory.path().join("index");
+    let lock = directory.path().join("index.lock");
+
+    let running = GitFileLock::acquire(&index).unwrap();
+    assert!(GitFileLock::acquire(&index).is_err());
+    running.check().unwrap();
+    let ours = fs::read_to_string(&lock).unwrap();
+    running.leave_behind();
+    let next = GitFileLock::acquire(&index).unwrap();
+    next.check().unwrap();
+    drop(next);
+    assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 0);
+
+    // The last one is what another computer on the same disk writes.
+    let start = ours.strip_prefix("cagents ").unwrap();
+    for others in [
+        String::new(),
+        "1234\n".into(),
+        format!("{ours}more"),
+        format!("cagents {}", start.replace(|c: char| c != '\n', "0")),
+    ] {
+        fs::write(&lock, &others).unwrap();
+        assert!(GitFileLock::acquire(&index).is_err(), "{others:?}");
+        assert_eq!(fs::read_to_string(&lock).unwrap(), others);
+    }
+}
+
+#[test]
+fn a_git_command_that_was_given_a_lock_keeps_it_after_a_kill() {
+    use std::io::Write as _;
+
+    let directory = tempfile::tempdir().unwrap();
+    let index = directory.path().join("index");
+    let held = GitFileLock::acquire(&index).unwrap();
+    let file = held.file.clone();
+    let mut command = std::process::Command::new("/bin/sh");
+    command
+        .args(["-c", "read line"])
+        .stdin(std::process::Stdio::piped());
+    // A duplicate descriptor shares the lock as an inherited one does.
+    command.stdout(file.try_clone().unwrap());
+    let mut git = command.spawn().unwrap();
+    drop(command);
+    // The kill closes this process's descriptors and unlinks nothing.
+    let mut held = held;
+    held.active = false;
+    drop((held, file));
+    assert!(GitFileLock::acquire(&index).is_err());
+
+    git.stdin.take().unwrap().write_all(b"done\n").unwrap();
+    git.wait().unwrap();
+    // A program that another test is starting may have the file for a moment.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while let Err(error) = GitFileLock::acquire(&index) {
+        assert!(std::time::Instant::now() < deadline, "{error}");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn a_locked_file_stays_locked_when_it_is_replaced() {
+    use std::io::Write as _;
+
+    let directory = tempfile::tempdir().unwrap();
+    let index = directory.path().join("index");
+    let lock = GitFileLock::acquire(&index).unwrap();
+    let mut unused = lock.replacement().unwrap();
+    unused.file.write_all(b"unused").unwrap();
+    drop(unused);
+    assert!(!index.exists());
+
+    let mut new = lock.replacement().unwrap();
+    new.file.write_all(b"new").unwrap();
+    new.publish().unwrap();
+    assert_eq!(fs::read(&index).unwrap(), b"new");
+    lock.check().unwrap();
+    assert!(GitFileLock::acquire(&index).is_err());
+    drop(lock);
+    assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
+}
+
 #[test]
 fn discard_index_guard_releases_owned_lock_during_unwind() {
     let directory = tempfile::tempdir().unwrap();
@@ -3273,6 +3446,10 @@ fn a_review_here_lets_its_fetch_run_longer() {
         };
         assert!(refused.is_err());
         let commands = service.executor.commands.lock().unwrap();
+        let fetch = &commands.last().unwrap().arguments;
+        for argument in ["fetch", "--no-auto-maintenance"] {
+            assert!(fetch.iter().any(|given| given == argument), "{fetch:?}");
+        }
         commands
             .iter()
             .map(|command| command.timeout.unwrap())
@@ -4057,12 +4234,17 @@ fn an_unmerged_path_reports_its_index_stages_rather_than_an_added_file() {
         oid(2),
         oid(3)
     );
-    let service = fake_service(vec![
-        success(stages.as_bytes()),
+    let mut answers = vec![success(stages.as_bytes())];
+    if cfg!(any(feature = "ui", feature = "host")) {
+        // Not knowing what the merge is doing hides no side of it.
+        answers.push(exit(128, b""));
+    }
+    answers.extend([
         success(format!("{} blob 5\nbase\n\n", oid(1)).as_bytes()),
         success(format!("{} blob 5\nours\n\n", oid(2)).as_bytes()),
         success(format!("{} blob 7\ntheirs\n\n", oid(3)).as_bytes()),
     ]);
+    let service = fake_service(answers);
     let content = service
         .diff(
             &DiffRequest {
@@ -4081,7 +4263,9 @@ fn an_unmerged_path_reports_its_index_stages_rather_than_an_added_file() {
             ours,
             theirs,
             worktree: working,
+            conflict,
         } => {
+            assert_eq!(conflict, None);
             assert_eq!(base.text(), Some("base\n"));
             assert_eq!(ours.text(), Some("ours\n"));
             assert_eq!(theirs.text(), Some("theirs\n"));

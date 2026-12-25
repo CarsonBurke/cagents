@@ -38,6 +38,8 @@ pub(super) struct Dialog {
     delete_worktrees: bool,
     /// Whether the daemon was asked what deleting them would lose.
     checked: bool,
+    /// Ends the checks of its worktrees with the dialog.
+    _checks: Vec<iced::task::Handle>,
 }
 
 #[derive(Debug)]
@@ -115,6 +117,7 @@ impl Cagents {
             members,
             delete_worktrees: false,
             checked: false,
+            _checks: Vec::new(),
         };
         self.candidates_selection_ui.dialog = Some(dialog);
         self.focus_candidates_dismissal()
@@ -183,7 +186,7 @@ impl Cagents {
             .collect()
     }
 
-    fn check_dismissal(&mut self, dialog: &Dialog) -> Task<Message> {
+    fn check_dismissal(&mut self, dialog: &mut Dialog) -> Task<Message> {
         let worktrees = dialog
             .worktrees()
             .map(|(project, worktree, _)| (project, worktree))
@@ -193,7 +196,10 @@ impl Cagents {
             .iter()
             .map(|member| member.id)
             .collect::<Vec<_>>();
-        self.check_worktree_deletions(worktrees, &worktree_deletion::Cause::Dismissal(dismissing))
+        let (check, checks) = self
+            .check_worktree_deletions(worktrees, &worktree_deletion::Cause::Dismissal(dismissing));
+        dialog._checks = checks;
+        check
     }
 
     /// Whether a worktree's review is still due or refused, so there is
@@ -215,7 +221,7 @@ impl Cagents {
                 dialog.delete_worktrees = delete;
                 let check = if delete && !dialog.checked {
                     dialog.checked = true;
-                    self.check_dismissal(&dialog)
+                    self.check_dismissal(&mut dialog)
                 } else {
                     Task::none()
                 };
@@ -224,7 +230,7 @@ impl Cagents {
             }
             Action::CheckAgain => {
                 let focus = iced::widget::operation::focus(close_focus_id());
-                let check = self.check_dismissal(&dialog);
+                let check = self.check_dismissal(&mut dialog);
                 self.candidates_selection_ui.dialog = Some(dialog);
                 Task::batch([focus.map(cosmic::Action::App), check])
             }

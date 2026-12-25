@@ -7,6 +7,13 @@ pub(super) mod transport;
 #[cfg(test)]
 mod tests;
 
+/// Why an agent's pane can't be brought forward here.
+pub(super) const PLACE_UNKNOWN: &str =
+    "cagents can't tell which channel or worktree this agent's pane is in.";
+pub(super) const PROJECT_NOT_LOADED: &str = "The agent's project and channel are not loaded in this window. Open the project, then try again.";
+pub(super) const WORKTREE_NOT_LOADED: &str =
+    "The agent's worktree view is not loaded in this window. Open its project, then try again.";
+
 #[derive(Clone, Copy)]
 struct HistoryOpen {
     firing: uuid::Uuid,
@@ -344,7 +351,7 @@ impl Cagents {
         }
         let (path, _) = crate::document_link::file_position(link);
         if path.starts_with("~/") || std::path::Path::new(path).is_absolute() {
-            return self.open_clicked_document_link_from(self.placement_anchor(), None, link);
+            return self.open_clicked_document_link_from(None, None, link);
         }
         let refusal = if url::Url::parse(path).is_ok() {
             "Only web links and files can be opened from here.".to_owned()
@@ -470,7 +477,14 @@ impl Cagents {
         if !listed.is_empty() {
             self.acknowledge_listed_failures(&listed);
         }
-        match effect {
+        let restores_draft_dialog_focus = was_draft_dialog
+            && !self.automation_ui.draft_dialog_open()
+            && !self.modal_covers(ModalLayer::AutomationDraft)
+            && !matches!(
+                effect,
+                Some(Effect::ReviewProposal { .. } | Effect::OpenRun(_))
+            );
+        let task = match effect {
             None if self.automation_ui.question().is_some()
                 && self.automation_ui.question() != was_asking =>
             {
@@ -490,23 +504,17 @@ impl Cagents {
                 .map(cosmic::Action::App),
                 None => Task::none(),
             },
-            None if !was_draft_dialog && self.automation_ui.draft_dialog_open() => {
+            None if !was_draft_dialog
+                && self.automation_ui.draft_dialog_open()
+                && !self.modal_covers(ModalLayer::AutomationDraft) =>
+            {
                 iced::widget::operation::focus(crate::automation_ui::draft_dialog_focus_id())
                     .map(cosmic::Action::App)
             }
             // A new automation begins with its instructions, and what was
             // pressed into them is typed on from there.
-            None if wrote_placeholder
-                || (starts_new
-                    && self.automation_ui.has_draft()
-                    && !self.automation_ui.draft_dialog_open()) =>
-            {
-                iced::widget::operation::focus(crate::automation_ui::draft_editor_focus_id())
-                    .map(cosmic::Action::App)
-            }
-            None if was_draft_dialog
-                && self.automation_ui.has_draft()
-                && !self.automation_ui.draft_dialog_open() =>
+            None if !self.modal_is_open()
+                && (wrote_placeholder || (starts_new && self.automation_ui.has_draft())) =>
             {
                 iced::widget::operation::focus(crate::automation_ui::draft_editor_focus_id())
                     .map(cosmic::Action::App)
@@ -651,42 +659,50 @@ impl Cagents {
                     revision,
                 })
             }
+        };
+        if restores_draft_dialog_focus {
+            let focus = if self.modal_is_open() || !self.automation_ui.has_draft() {
+                self.focus_after_dialog()
+            } else {
+                iced::widget::operation::focus(crate::automation_ui::draft_editor_focus_id())
+                    .map(cosmic::Action::App)
+            };
+            Task::batch([focus, task])
+        } else {
+            task
         }
     }
 
     /// Brings forward managed `agent`'s own pane, `CardId::from_uuid` of its
     /// ID, in the channel or worktree view it was placed in, adopting it into
-    /// that view when this window has not shown it yet. `None` when this
-    /// window cannot show it, with a notice saying why that ends in `remains`.
+    /// that view when this window has not shown it yet. A chat closed here
+    /// reopens. `None` when this window cannot show it, with a notice saying
+    /// why that ends in `remains`.
     pub(super) fn open_agent_pane(
         &mut self,
         agent: &crate::agent_execution::Agent,
         remains: &str,
     ) -> Option<Task<Message>> {
-        if self
-            .card_state(CardId::from_uuid(agent.id.as_uuid()))
-            .is_some_and(|card| !card.existence.is_open())
+        let card = CardId::from_uuid(agent.id.as_uuid());
+        // One a save only left out is shown again like one never shown.
+        if let Some(closed) = self
+            .closed_pane(card)
+            .filter(|closed| !cagents_window_store::chat_may_return(closed))
+            .cloned()
         {
-            self.status = Some(TransientNotice::warning(
-                Raised::Asked,
-                format!("This agent's pane was closed in this window.{remains}"),
-            ));
-            return None;
+            return self.reopen_closed_chat(&closed, remains);
         }
+        let shown = self
+            .card_state(card)
+            .is_some_and(|state| state.existence.is_open());
         let Some(placement) = self.workspace_model.agent_view_scope(agent).cloned() else {
             self.status = Some(TransientNotice::warning(
                 Raised::Asked,
-                format!(
-                    "cagents can't tell which channel or worktree this agent's pane is in.{remains}"
-                ),
+                format!("{PLACE_UNKNOWN}{remains}"),
             ));
             return None;
         };
-        if self
-            .card_state(CardId::from_uuid(agent.id.as_uuid()))
-            .is_none()
-            && self.refuse_workspace_write()
-        {
+        if !shown && self.refuse_workspace_write() {
             return None;
         }
         let selected = match &placement {
@@ -697,10 +713,7 @@ impl Cagents {
                     .iter()
                     .find(|channel| channel.id == *id)
                 else {
-                    self.status = Some(TransientNotice::error(
-                        Raised::Asked,
-                        "The agent's project and channel are not loaded in this window. Open the project, then try again.",
-                    ));
+                    self.status = Some(TransientNotice::error(Raised::Asked, PROJECT_NOT_LOADED));
                     return None;
                 };
                 self.sidebar_model.project(channel.project_id)?;
@@ -710,17 +723,14 @@ impl Cagents {
                 if self.project_ui.deleting_directory(path)
                     || self.worktree_view_scope(path).as_ref() != Some(&placement)
                 {
-                    self.status = Some(TransientNotice::error(
-                        Raised::Asked,
-                        "The agent's worktree view is not loaded in this window. Open its project, then try again.",
-                    ));
+                    self.status = Some(TransientNotice::error(Raised::Asked, WORKTREE_NOT_LOADED));
                     return None;
                 }
                 self.navigate_to_worktree(path.clone(), false)
             }
         };
         let adopted = self.adopt_execution_agent(agent).unwrap_or_else(Task::none);
-        let focus = self.dispatch(Message::FocusCard(CardId::from_uuid(agent.id.as_uuid())));
+        let focus = self.dispatch(Message::FocusCard(card));
         Some(Task::batch([adopted, selected, focus]))
     }
 }

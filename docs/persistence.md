@@ -106,7 +106,7 @@ pane JSON, in `pending_chat_admissions`, and in `.final` receipts.
 | Closed-pane history (resume, reopen, identity fences) | daemon | yes | `workspace-model.sqlite3` |
 | Chat drafts and draft attachments | daemon | yes | `workspace-model.sqlite3` |
 | Feedback on candidates, what was typed for saved commands and commit messages, until sent (`unsent_text`) | window | no | window store |
-| Filed candidates, and what the person did with the Work board's items: comments, last look | daemon | yes | `candidates.sqlite3` |
+| Filed candidates, comments on the Work board's items, and when the person last looked at them | daemon | yes | `candidates.sqlite3` |
 | What every conversation used: counts by quarter of an hour, model, directory and account | daemon | yes | `usage.sqlite3` |
 | What was said in every conversation the providers keep, for searching | daemon | yes | `messages.sqlite3`, in the cache directory |
 | Which chats are at work, what stopped ones left unfinished, whose last turn failed, and which of those the person marked as done | daemon | yes | `chats.sqlite3` |
@@ -152,11 +152,11 @@ a hundredth of the transcripts.
   One only counts as deleted while the nearest folder left of its path is on the
   file system it was on, so a disk that isn't mounted loses nothing.
 - The daemon's `cagents-messages` thread is its only writer. It runs only once
-  a window asks (`Request::Messages`), at idle priority, the latest
-  conversations first, in steps of about 16 MiB, and ends when nothing is left
-  to read. The place reached is saved with the messages before it, so later
-  reads take only what was added. A transcript that was replaced, or written to
-  without growing, is read again from its start.
+  a window or a phone asks (`Request::Messages`, `Request::Search`), at idle
+  priority, the latest conversations first, in steps of about 16 MiB, and ends
+  when nothing is left to read. The place reached is saved with the messages
+  before it, so later reads take only what was added. A transcript that was
+  replaced, or written to without growing, is read again from its start.
 - A search looks through every message rather than keeping an index of words,
   so any part of a word is found, as in the rest of the picker. It answers
   with what has been read so far, and says how far that is. One search runs at a
@@ -460,6 +460,51 @@ Drafts are written through the daemon (`EditDraft { pane, revision, text,
 attachments }`), debounced in the window per pane and applied with a revision
 check, so a stale window cannot overwrite a newer draft from another window.
 
+### A damaged window database is replaced
+
+SQLite refuses a database with a damaged page, and a window that can't open its
+own could neither show its panes nor save. When such a window is opened,
+its rows are copied to a new database, those on damaged pages left out, and the
+window says so. The damaged file stays beside it as `sessions.sqlite3.damaged`
+(`.damaged-2` and so on for later ones, eight at most); nothing deletes it, and
+while it is there no transcript is removed as orphaned, since only that file may
+name its terminal. A window that is open when a save meets a damaged page
+notes it, and is repaired when it is next opened. A failure that may pass, such
+as a full disk, leaves everything as it was. So does a start that may only open
+a window saved already (`ExistingOnly`), as while an update is undone.
+
+### A damaged daemon registry is replaced
+
+The daemon does the same with `workspace-model.sqlite3`. It looks when the
+registry can't be opened, and at the start after a check found damage; that
+check reads the whole file once, a minute after each start. A start that belongs
+to an update or its way back leaves the file as it is.
+
+What only an index lacks costs nothing. When rows are lost, the registry gets a
+new identity, so each window offers what it has open instead of closing what
+the registry no longer names. Rows that refer to a lost one go, except that a
+channel's lost project comes back under its folder's name. Nothing may run
+twice:
+
+- if rows about agents, runs or messages are lost, every unfinished run ends as
+  interrupted. If they are runs, messages that waited for an agent aren't sent
+  any more, since it may have them;
+- if rows about automations are lost, they are also turned off, since what
+  they already did can't be told.
+
+The daemon leaves `workspace-model.sqlite3.repaired` with what was lost and
+where the damaged file is kept. The first window on this computer to join takes
+it and tells the person.
+
+`chats.sqlite3`, `schedules.sqlite3`, `work.sqlite3` and `agent-attention.sqlite3`
+are repaired the same way, each on its own, and only the log says so. An
+update doesn't put that off. Without the rows that say what an agent was told of
+its pull request, no agent counts as handed one, so none is told twice. If some
+of what was read from transcripts is lost, it is read again for the
+conversations that a session names; the others lose their links to pull
+requests. What can't be told is which chats a person had stopped and which
+alerts were already shown, if those rows are lost.
+
 ## Conversation history retention
 
 Claude and Codex own their transcript and rollout files. Cagents resolves them
@@ -591,13 +636,16 @@ a trusted reference from its label alone.
 
 Worktree creation is journaled: a versioned request and an exclusive mutation
 identity are recorded before any directory or Git effects, and progress stays
-visible through validation, base resolution, Git, and reconciliation.
-**Cancel** requests termination once; it does not promise rollback. After a
-restart, journal records are rehydrated without replaying commands, and process
-leases, Git locks, checkout identity, and completion evidence are checked. Only
-a proven **NotCreated** outcome permits a fresh attempt; **OutcomeUnknown**
-requires manual inspection. The Git ownership lock is held through the durable
-Created commit, and a failure to release it is reported rather than hidden.
+visible through validation, base resolution, Git, and reconciliation. **Cancel**
+requests termination once; it does not promise rollback. After a restart,
+journal records are rehydrated without replaying commands, and process leases,
+the branch's Git lock, checkout identity, and completion evidence are checked.
+Only a proven **NotCreated** outcome permits a fresh attempt. When a checkout
+failed or was cancelled, Git removes its folder and keeps the branch it made;
+the message says so, and creating the worktree again uses that branch.
+**OutcomeUnknown** requires manual inspection. The Git ownership lock is held
+through the durable Created commit, and a failure to release it is reported
+rather than hidden.
 
 ## Provider history index
 
@@ -675,9 +723,8 @@ needed for an update, rollback, startup retry, or reconnect.
 
 Migration runs once in the daemon on the first start of the version that ships
 stage 5, when the update flow has closed every window (the existing full
-upgrade path requires this), and inside one transaction. A backup copy of
-every input store is written with `VACUUM INTO` under
-`backups/persistence-<timestamp>/` first.
+upgrade path requires this), and inside one transaction. No backup copy is made
+of the input stores; they are left as they were.
 
 Inputs: the daemon's views and tombstones, `channels`, `projects`,
 `closed_projects`, and the window stores of this device returned by
@@ -726,9 +773,37 @@ stores, so an old copy can never feed a later upgrade or seed.
 
 ## Compatibility and rollback
 
-- The daemon schema changes in stages 3 and 5 are new `user_version`s. The
-  daemon compares the store's whole layout with the one it expects, so an
-  older daemon refuses the migrated store outright. Restoring the pre-migration
+- `user_version` is the oldest schema that may use the store, not the newest
+  that did. From schema 73 on (0.2.20) a daemon needs everything it knows to be
+  there exactly as it knows it, and leaves alone what stands on other tables. A
+  release that only adds tables leaves the number as it is, and it and the
+  release before it take turns on one store, with nothing to convert.
+  `schema/additions.rs` lists the added tables and the rules for one:
+  - It refers to an earlier table only with `ON DELETE CASCADE` or `SET NULL`,
+    since an older daemon deletes rows there without knowing of it. No column,
+    index or trigger is added to an earlier table: older daemons refuse the
+    store, and on a `STRICT` table a new column also has SQLite check every row
+    (`ADD COLUMN` on `agent_runs` took 0.5 s with a cold cache, 6 s with ten
+    times the runs, where eight new tables take under a millisecond).
+  - A missing row means "not known". An older daemon adds none.
+  - A row about something an older daemon can change names the revision it is
+    about.
+  - A run or an agent that an older daemon would get wrong without the table has
+    a row in `holds`: its ID, and the name of the feature it needs. A daemon that
+    doesn't know that feature leaves the run in its agent's queue, where it can
+    be cancelled, and starts nothing behind it.
+  - `last_opened` names the build that opened the store last, so that one that
+    finds another there can look again at what may have changed since.
+  - `schema/published.txt` records every definition. A test refuses one that
+    changed or went, since the release before needs it.
+- Raise the number only for a step that changes, drops or rewrites what earlier
+  releases use, in the transaction of its first change. That takes the store from
+  every release that doesn't know the new number, so split it: one release stops
+  needing the old shape and accepts both numbers, and a later one makes the
+  change.
+- Up to schema 72 every change was a new number, and a daemon compares the
+  store's whole layout with the one it expects, so an older daemon refuses the
+  migrated store outright. Restoring the pre-migration
   backup is not a rollback: it discards every daemon write since, including
   native actor ownerships and retirements that running helpers depend on.
   Each schema stage therefore ships a converter back to the previous layout
@@ -768,7 +843,8 @@ stores, so an old copy can never feed a later upgrade or seed.
   without its files.
 - Schema 69 marks runs that were cut off with their process
   (`agent_run_limits.cut`) and those someone asked to stop
-  (`agent_runs.stop_asked`), and keeps the permission mode an agent had when
+  (`agent_runs.stop_asked`: 1 where someone did, 2 for a run under way at the
+  upgrade, of which that isn't known), and keeps the permission mode an agent had when
   last at work, or that a person chose for it since. An older daemon would carry such a run on as one a usage limit stopped,
   so the 69 → 68 step ends each still waiting as interrupted.
 - Schema 70 adds `automation_sign_in_waits`, the automation runs that wait for
@@ -784,6 +860,30 @@ stores, so an old copy can never feed a later upgrade or seed.
   in order, with how each came out and the run that took it. The 71 → 70 step
   drops the table and removes the automations it triggers, which an older
   daemon can't read.
+- Schema 72 keeps an agent's sandbox setting (`agent_policies.sandbox`):
+  whether every launch of it starts in its provider's sandbox, as the agent
+  that started it on the same computer does. `NULL` is an agent an earlier
+  version accepted, or one whose setting couldn't be told when it was
+  accepted. Its next launch works the setting out from the agents and terminals
+  that led to it, and keeps it unless the Work board, which knows the agents a
+  person gave their task, couldn't be read. An older daemon drops unknown
+  fields from the agent records it saves, but never saves a request again, so
+  the 72 → 71 step moves the setting into the agent's first request, from
+  which the upgrade takes it back. `agent_policies.within_lead` keeps whether
+  an agent on the same computer started it, whose permission mode then bounds
+  its first start. The 72 → 71 step drops it, and `NULL` counts as started by
+  an agent unless the Work board says a person gave it its task, or its record
+  names no permission mode, as earlier versions always gave one to an agent
+  that another started. Its sandbox setting is worked out by the same rule. The
+  step ends a prompt not yet sent to an agent without a session as cancelled,
+  with the reason and the prompt's text, up to 4,000 characters, where `within_lead` is
+  set or the agent is an Antigravity one that is to start in the sandbox. Only
+  the run's result says so.
+- Schema 73 changes nothing the store has. It says that tables may stand beside
+  the ones a daemon knows. The 73 → 72 step drops all of those, whichever release
+  added them, and ends what `holds` keeps waiting, with what waits behind it in
+  the same agent's queue: a prompt not yet sent as cancelled, with the reason and
+  its text, and a run waiting to go on after an update as interrupted.
 - An added field needs no step: a reader skips it. An automation's
   `account_chosen`, whether someone chose the account it names, is absent from
   definitions saved before it was kept, and an older daemon drops it from those
@@ -797,6 +897,19 @@ stores, so an old copy can never feed a later upgrade or seed.
   `chat::Request::subject` is stored only in JSON (settled permission prompts,
   final chat snapshots), and its `Command::RevisePlan` is never stored, so 325
   reads a store 326 wrote.
+- What agents with Full approvals write in `candidates.sqlite3` needs no step
+  either; that store stays at version 1. `candidate_feedback_agents` holds the
+  lineage and session of the agent that sent a feedback event, and
+  `item_comments.by_session` the session whose words a comment has. Without
+  them, both are the person's. A daemon from before them ignores both, so after
+  going back a release:
+  - An agent's feedback reads as the person's. Where it didn't arrive, the app
+    offers "Try again", which posts the agent's words as the person's own prompt.
+  - A comment of an agent's that is reworded keeps that agent's session. It
+    isn't shown there, but the comment reads as the agent's again after the
+    next update, with words the person wrote.
+  - A steward queue item's `queued_by`, in its JSON, is skipped, and dropped
+    when a waiting item is marked again. The item then reads as the person's.
 - The wire changes (scope revisions on edits, `ReadWorkspaceView`, draft
   edits) bump `PROTOCOL_VERSION`. Window and daemon versions are a matched set,
   so the in-app update performs a full daemon upgrade, with its existing

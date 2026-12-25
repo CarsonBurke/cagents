@@ -41,10 +41,7 @@ fn source_label(source: &str) -> &str {
 
 pub(super) fn retry_draft(denial: &chat::PermissionDenial) -> Option<String> {
     let input = denial.tool_input.as_ref()?;
-    Some(format!(
-        "I authorize retrying this exact {} action with the following input:\n{}\nRetry this action; if a permission rule or safety check still blocks it, explain which one.",
-        denial.tool_name, input,
-    ))
+    Some(chat::quotation::retry(&denial.tool_name, input))
 }
 
 /// What the agent was blocked from, for the footer. A permission it asks for
@@ -60,8 +57,12 @@ pub(super) fn notice(snapshot: &Snapshot) -> Option<String> {
     }
 }
 
-fn page_control_id(card: CardId, page: Page) -> widget::Id {
+pub(super) fn page_control_id(card: CardId, page: Page) -> widget::Id {
     card_control_id(card, &format!("chat-permission-page-{page:?}"))
+}
+
+pub(super) fn mode_control_id(card: CardId, mode: &str) -> widget::Id {
+    card_control_id(card, &format!("chat-permission-mode-{mode}"))
 }
 
 fn denial_control_id(card: CardId, tool: &str, retry: bool) -> widget::Id {
@@ -118,11 +119,54 @@ impl Runtime {
                         .capabilities
                         .permission_modes
                         .iter()
-                        .map(|mode| card_control_id(card, &format!("chat-permission-mode-{mode}"))),
+                        .map(|mode| mode_control_id(card, mode)),
                 );
             }
         }
         controls
+    }
+
+    /// Where the keyboard lands in `ring` when no permission mode in `ring`
+    /// is currently active: the first actionable control in the order the
+    /// popover shows them, so a pending approval, then a blocked-tool action,
+    /// then the first enabled permission mode.
+    /// Returns `None` when only popover chrome (such as Close or Make default)
+    /// is enabled, leaving the caller to fall back to the start of `ring`.
+    pub(super) fn first_permission_choice(&self, ring: &[widget::Id]) -> Option<usize> {
+        let card = self.target.card;
+        for request in self
+            .snapshot
+            .requests
+            .iter()
+            .filter(|request| request.kind == chat::RequestKind::Approval)
+        {
+            let request_card = self.request_cards.get(&request.id);
+            for choice in view::ordered_answers(request) {
+                let id = view::answer_control_id(self.target, request_card, choice);
+                if let Some(index) = ring.iter().position(|control| *control == id) {
+                    return Some(index);
+                }
+            }
+        }
+        for denial in self.snapshot.permission_denials.iter().rev() {
+            for retry in [true, false] {
+                if retry && denial.tool_input.is_none() {
+                    continue;
+                }
+                let id = denial_control_id(card, &denial.tool_use_id, retry);
+                if let Some(index) = ring.iter().position(|control| *control == id) {
+                    return Some(index);
+                }
+            }
+        }
+        self.snapshot
+            .capabilities
+            .permission_modes
+            .iter()
+            .find_map(|mode| {
+                let id = mode_control_id(card, mode);
+                ring.iter().position(|control| *control == id)
+            })
     }
     /// The conversation's permissions popover. `prompt_answering` says
     /// which automation answers its approvals, as the transcript's prompts
@@ -191,6 +235,8 @@ impl Runtime {
             // count pill when approvals or blocks need attention) so opening
             // permissions never shows a `Blocked` tab over `Permission mode`.
             let mode_count = (blocked_count > 0).then(|| Cow::Owned(blocked_count.to_string()));
+            // Told to assistive technology rather than in tooltips, which
+            // would be drawn over the choices beneath the tabs.
             content.push(crate::ui_controls::segmented_full_width(
                 [
                     (
@@ -212,7 +258,7 @@ impl Runtime {
                     let selected = self.permissions_form.page == page;
                     crate::ui_controls::Segment::new(label, selected)
                         .count_maybe(count)
-                        .tooltip(description)
+                        .description(description)
                         .id(page_control_id(target.card, page))
                         .on_press(action(Action::PermissionPage(target, page)))
                 })
@@ -231,22 +277,29 @@ impl Runtime {
             .collect();
         for request in approvals {
             content.push(
-                view::RequestCard {
-                    card: self.request_cards.get(&request.id),
-                    available: enabled,
-                    settling: self.request_cards.settling(),
-                    surface: view::RequestSurface::Permissions,
-                    prompt_answering: prompt_answering
-                        .as_ref()
-                        .and_then(|review| review.note(&request.id)),
-                    directory: self.working_directory(),
-                    files: self.patch_place(),
-                    width,
-                    ceiling: view::REQUEST_CEILING,
-                    theme: self.syntax_theme,
-                    ..view::RequestCard::new(target, self.answer_context(), request, &self.answers)
-                }
-                .view(),
+                self.with_keys_resting(
+                    view::RequestCard {
+                        card: self.request_cards.get(&request.id),
+                        available: enabled,
+                        settling: self.request_cards.settling(),
+                        surface: view::RequestSurface::Permissions,
+                        prompt_answering: prompt_answering
+                            .as_ref()
+                            .and_then(|review| review.note(&request.id)),
+                        directory: self.working_directory(),
+                        files: self.patch_place(),
+                        width,
+                        ceiling: view::REQUEST_CEILING,
+                        theme: self.syntax_theme,
+                        ..view::RequestCard::new(
+                            target,
+                            self.answer_context(),
+                            request,
+                            &self.answers,
+                        )
+                    }
+                    .view(),
+                ),
             );
         }
         self.denial_inputs.borrow_mut().retain(|id, _| {
@@ -262,7 +315,7 @@ impl Runtime {
                     tool_title::Title::unread(&denial.tool_name).label
                 ))
                 .into(),
-                view::body(if denial.reason.is_empty() {
+                view::copied_body(if denial.reason.is_empty() {
                     format!(
                         "{} did not provide a denial reason.",
                         self.session.launch.provider.label()
@@ -280,10 +333,12 @@ impl Runtime {
                     // component fill of the surface it sits on.
                     widget::container(crate::interaction::overflow_fade_y(
                         widget::scrollable(
-                            widget::container(view::body(
+                            widget::container(view::copied_body(
                                 self.denial_input(&denial.tool_use_id, input).to_string(),
                             ))
-                            .padding(design::with_vertical_rail(iced::Padding::ZERO)),
+                            .padding(design::with_vertical_rail(
+                                iced::Padding::new(view::FOCUS_RING_ROOM),
+                            )),
                         )
                         .direction(iced::widget::scrollable::Direction::Vertical(
                             design::scrollbar(),
@@ -370,10 +425,7 @@ impl Runtime {
                     self.session.launch.provider,
                     mode,
                 ))
-                .id(card_control_id(
-                    target.card,
-                    &format!("chat-permission-mode-{mode}"),
-                ))
+                .id(mode_control_id(target.card, mode))
                 .selected(current)
                 .on_press_maybe(
                     (enabled && !waits_for_turn)
@@ -413,9 +465,47 @@ impl Runtime {
             .clone()
     }
 
+    /// What stands in the permission settings' place while Claude hasn't
+    /// reported them. Opening the picker asks a running chat for them, but
+    /// starts no chat that rests: that is for the person to press.
+    fn unloaded_permission_settings(&self, enabled: bool) -> Vec<Element<'_, Message>> {
+        let target = self.target;
+        let loading = self.commands.permission_settings_coming()
+            || matches!(
+                &self.idle_resume,
+                Some((_, IdleResumeAction::Command(command)))
+                    if commands::reports_permission_settings(command)
+            );
+        let loadable = loading || (enabled && self.snapshot.read_only_reason.is_none());
+        let state = if !loadable {
+            "Permission settings can be loaded once this chat is running."
+        } else if self.provider_stopped() {
+            "Permission settings aren't loaded. Loading them starts Claude again, as a message would."
+        } else {
+            "Permission settings aren't loaded."
+        };
+        let mut content = vec![design::caption(state).width(Length::Fill).into()];
+        if loadable {
+            content.push(
+                crate::ui_controls::button::secondary("Load settings")
+                    .instead("Loading…", loading)
+                    .id(card_control_id(target.card, "chat-permission-load"))
+                    .on_press_maybe(
+                        (!loading)
+                            .then(|| action(Action::Command(target, Command::RefreshPermissions))),
+                    )
+                    .into(),
+            );
+        }
+        content
+    }
+
     fn permission_settings_view(&self, enabled: bool) -> Vec<Element<'_, Message>> {
         let target = self.target;
         let form = &self.permissions_form;
+        let Some(settings) = &self.snapshot.permissions else {
+            return self.unloaded_permission_settings(enabled);
+        };
         // Read again whenever the picker opens and whenever the window is
         // returned to while it is open, as after editing a settings file.
         let mut content = vec![
@@ -423,10 +513,6 @@ impl Runtime {
                 .width(Length::Fill)
                 .into(),
         ];
-        let Some(settings) = &self.snapshot.permissions else {
-            content.push(design::caption("Permission settings have not loaded.").into());
-            return content;
-        };
         if form.page == Page::Rules {
             content.push(design::caption("Rules request Allow, Ask or Deny for matching tools. Deny and Ask take precedence; Auto may still review shell commands.").into());
             content.push(crate::ui_controls::segmented_compact(
@@ -475,11 +561,12 @@ impl Runtime {
             for rule in &settings.rules {
                 let mut row = vec![
                     widget::column::with_children(vec![
-                        view::body(format!("{} · {}", rule.behavior.as_str(), rule.rule)),
+                        view::copied_body(format!("{} · {}", rule.behavior.as_str(), rule.rule)),
                         design::caption(source_label(&rule.source))
                             .class(cosmic::theme::Text::Custom(design::muted_text))
                             .into(),
                     ])
+                    .padding([0.0, view::FOCUS_RING_ROOM])
                     .width(Length::Fill)
                     .into(),
                 ];
@@ -543,11 +630,12 @@ impl Runtime {
             for entry in &settings.environment {
                 let mut row = vec![
                     widget::column::with_children(vec![
-                        view::body(entry.text.as_str()),
+                        view::copied_body(entry.text.as_str()),
                         design::caption(source_label(&entry.source))
                             .class(cosmic::theme::Text::Custom(design::muted_text))
                             .into(),
                     ])
+                    .padding([0.0, view::FOCUS_RING_ROOM])
                     .width(Length::Fill)
                     .into(),
                 ];
@@ -635,7 +723,6 @@ fn permissions_surface(
         440.0,
         space::XXS,
     ))
-    .id(card_control_id(card, "chat-permissions-surface"))
     .width(crate::ui_controls::scrolling_width(
         width.clamp(1.0, design::PERMISSIONS_POPOVER_WIDTH),
     ))
@@ -645,6 +732,41 @@ fn permissions_surface(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The scroll area around each text cuts off what is drawn outside its
+    /// content, and a focus ring stands off the text.
+    #[test]
+    fn the_focus_ring_around_what_is_copied_by_key_is_whole() {
+        use super::super::test_support::text_rings;
+
+        let (mut runtime, _handle) = view::tests::furnished_runtime();
+        let snapshot = Arc::make_mut(&mut runtime.snapshot);
+        snapshot.permission_denials.push(denial());
+        snapshot.permissions = Some(chat::PermissionSettings {
+            rules: vec![chat::PermissionRule {
+                behavior: chat::PermissionBehavior::Allow,
+                rule: "Bash(npm test)".into(),
+                source: "userSettings".into(),
+            }],
+            environment: vec![chat::PermissionEnvironment {
+                text: "Source control: github.com/my-org".into(),
+                source: "userSettings".into(),
+            }],
+        });
+        // A block's reason and input, a rule and a fact about the setup.
+        for (page, texts) in [(Page::Blocked, 2), (Page::Rules, 1), (Page::Environment, 1)] {
+            runtime.permissions_form.page = page;
+            let mut element = runtime.permissions_view(true, 520.0, None, None);
+            let rings = text_rings(&mut element, iced::Size::new(520.0, 2000.0));
+            assert_eq!(rings.len(), texts, "{page:?}: {rings:?}");
+            for (ring, content) in rings {
+                assert!(
+                    ring.is_within(&content),
+                    "{page:?}: {ring:?} in {content:?}"
+                );
+            }
+        }
+    }
 
     fn denial() -> chat::PermissionDenial {
         chat::PermissionDenial {
@@ -663,6 +785,11 @@ mod tests {
         let draft = retry_draft(&blocked).unwrap();
         assert!(draft.contains("git push origin topic"));
         assert!(draft.starts_with("I authorize retrying this exact Bash action"));
+        assert!(
+            chat::asked::Message::new(0, &draft)
+                .quoted
+                .contains("git push")
+        );
         blocked.tool_input = None;
         assert_eq!(retry_draft(&blocked), None);
     }

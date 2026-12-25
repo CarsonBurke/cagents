@@ -54,6 +54,7 @@ fn until(until_ms: Option<u64>) -> Option<WaitsFor> {
         account: None,
         until_ms,
         seen_ms: HOUR,
+        closed: Vec::new(),
     })
 }
 

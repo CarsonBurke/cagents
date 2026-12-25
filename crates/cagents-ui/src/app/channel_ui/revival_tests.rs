@@ -578,12 +578,7 @@ fn shortcut_and_picker_preserve_manual_pane_names_after_retirement() {
                 assert_eq!(inserted.title, "Explain the parser");
                 assert!(fixture.app.settings_persistence.save_generation > before_settings);
                 assert_eq!(
-                    fixture
-                        .app
-                        .capture_settings_save()
-                        .unwrap()
-                        .view
-                        .user_titles[&resumed.id],
+                    fixture.app.capture_window_view().user_titles[&resumed.id],
                     "Parser recovery"
                 );
             }

@@ -152,7 +152,7 @@ fn target(target: Target, workspace: Option<String>) -> Result<(String, Option<S
                 target
                     .id
                     .as_deref()
-                    .ok_or_else(|| error("Specify an issue or --current"))?,
+                    .ok_or_else(|| error("Name an issue, such as ENG-123, or use --current for the one linked to this worktree"))?,
             )
             .map_err(convert)?,
             workspace,
@@ -281,7 +281,12 @@ fn resolve_references(
                 .enumerate()
                 .map(|(i, r)| match &explicit[i] {
                     Some(id) => Ok(id.clone()),
-                    None => unique(std::mem::take(&mut matches[i]), r),
+                    None => unique(
+                        std::mem::take(&mut matches[i]),
+                        r,
+                        field,
+                        client.workspace(),
+                    ),
                 })
                 .collect();
         }
@@ -291,9 +296,10 @@ fn resolve_references(
         }
         cursor = Some(next);
     }
-    Err(error(
-        "Metadata pagination exceeded the safety limit; use a UUID",
-    ))
+    Err(error(format!(
+        "Linear has too many entries to search by name; use the ID from `{}`",
+        listing_command(client.workspace(), metadata_listing(field).1)
+    )))
 }
 
 fn metadata_query(
@@ -409,15 +415,50 @@ fn resolve_labels(
         |node| label_eligible(node, &teams),
     )
 }
-fn unique(mut ids: Vec<String>, reference: &str) -> Result<String, AppError> {
+
+/// What an entry of the metadata `field` is called, and what lists them.
+fn metadata_listing(field: &str) -> (&'static str, &'static str) {
+    match field {
+        "teams" => ("team", "team list"),
+        "workflowStates" => ("workflow state", "team states TEAM"),
+        "issueLabels" => ("label", "team labels TEAM"),
+        "users" => ("user", "team members TEAM"),
+        _ => ("project", "project list"),
+    }
+}
+
+/// The `cagents linear` command `listing` in the workspace being used.
+fn listing_command(workspace: Option<&str>, listing: &str) -> String {
+    let program = super::format::program();
+    match workspace {
+        Some(name) => format!("{program} linear --workspace {name} {listing}"),
+        None => format!("{program} linear {listing}"),
+    }
+}
+
+/// The one ID among `ids`, the matches for `reference` in the metadata
+/// `field` of `workspace`, or how to find the right one.
+fn unique(
+    mut ids: Vec<String>,
+    reference: &str,
+    field: &str,
+    workspace: Option<&str>,
+) -> Result<String, AppError> {
     ids.sort();
     ids.dedup();
     match ids.len() {
         1 => Ok(ids.remove(0)),
-        0 => Err(error(format!(
-            "No exact match for {reference:?}; use a UUID"
+        0 => {
+            let (what, listing) = metadata_listing(field);
+            Err(error(format!(
+                "No Linear {what} is named {reference:?}; `{}` lists them",
+                listing_command(workspace, listing)
+            )))
+        }
+        _ => Err(error(format!(
+            "{reference:?} matches {}; use one of those IDs",
+            ids.join(", ")
         ))),
-        _ => Err(error(format!("Ambiguous name {reference:?}; use a UUID"))),
     }
 }
 fn team(client: &Client, name: &str) -> Result<String, AppError> {
@@ -479,13 +520,8 @@ fn field_value(
             },
         ),
         Field::Priority => {
-            let p = value
-                .parse::<u8>()
-                .map_err(|_| error("Priority must be 0 through 4"))?;
-            if p > 4 {
-                return Err(error("Priority must be 0 through 4"));
-            }
-            ("priority", json!(p))
+            let priority = priority(value).map_err(error)?;
+            ("priority", json!(priority))
         }
         Field::Estimate => (
             "estimate",
@@ -545,22 +581,27 @@ fn validate_date(value: &str) -> Result<(), AppError> {
     }
     Ok(())
 }
+const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
+
 fn body(path: &PathBuf) -> Result<String, AppError> {
-    let mut reader: Box<dyn Read> = if super::standard_input(path) {
-        Box::new(std::io::stdin())
+    if super::standard_input(path) {
+        read_body(std::io::stdin().lock())
     } else {
-        Box::new(std::fs::File::open(path).map_err(|e| AppError::new("linear_body", e))?)
-    };
-    let mut text = String::new();
+        let file = std::fs::File::open(path).map_err(|e| AppError::new("linear_body", e))?;
+        read_body(file)
+    }
+}
+
+fn read_body(reader: impl Read) -> Result<String, AppError> {
+    let mut bytes = Vec::new();
     reader
-        .by_ref()
-        .take(2 * 1024 * 1024 + 1)
-        .read_to_string(&mut text)
+        .take(MAX_BODY_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
         .map_err(|e| AppError::new("linear_body", e))?;
-    if text.len() > 2 * 1024 * 1024 {
+    if bytes.len() > MAX_BODY_BYTES {
         return Err(error("Body exceeds 2 MiB"));
     }
-    Ok(text)
+    String::from_utf8(bytes).map_err(|e| AppError::new("linear_body", e))
 }
 fn update(client: &Client, id: &str, input: Value) -> Result<Value, AppError> {
     let query = format!(
@@ -1063,7 +1104,10 @@ fn save_issue(save: Save, mut workspace: Option<String>) -> Result<Value, AppErr
     } else if let Some(i) = &current {
         string(&i["team"], "id")?
     } else {
-        return Err(error("Creating an issue requires --team"));
+        return Err(error(format!(
+            "Creating an issue requires --team; `{}` lists them",
+            listing_command(c.workspace(), metadata_listing("teams").1)
+        )));
     };
     let mut input = json!({});
     if let Some(title) = save.title {
@@ -1308,10 +1352,44 @@ mod tests {
         assert!(visit_label_team(&mut teams, "too-deep").is_err());
     }
     #[test]
+    fn a_priority_goes_by_its_name_or_number() {
+        for (given, expected) in [
+            ("Urgent", 1),
+            ("high", 2),
+            ("medium", 3),
+            ("0", 0),
+            ("4", 4),
+        ] {
+            assert_eq!(priority(given).unwrap(), expected);
+        }
+        for wrong in ["5", "-1", "asap", ""] {
+            assert!(priority(wrong).is_err(), "{wrong}");
+        }
+    }
+
+    #[test]
     fn names_require_unique_ids() {
-        assert_eq!(unique(vec!["a".into(), "a".into()], "x").unwrap(), "a");
-        assert!(unique(vec![], "x").is_err());
-        assert!(unique(vec!["a".into(), "b".into()], "x").is_err());
+        assert_eq!(
+            unique(vec!["a".into(), "a".into()], "x", "teams", None).unwrap(),
+            "a"
+        );
+        let missing = unique(vec![], "Doing", "workflowStates", Some("ACME")).unwrap_err();
+        assert!(
+            missing
+                .message
+                .starts_with("No Linear workflow state is named \"Doing\"; `")
+                && missing
+                    .message
+                    .ends_with(" linear --workspace ACME team states TEAM` lists them"),
+            "{}",
+            missing.message
+        );
+        assert_eq!(
+            unique(vec!["b".into(), "a".into()], "x", "teams", None)
+                .unwrap_err()
+                .message,
+            "\"x\" matches a, b; use one of those IDs"
+        );
     }
     #[test]
     fn false_mutations_are_errors() {
@@ -1410,6 +1488,38 @@ mod tests {
         assert_eq!(target.id.as_deref(), Some("ENG-1"));
         assert!(labels.is_empty());
     }
+    #[test]
+    fn body_limit_rejects_oversized_multibyte_utf8_as_size_error() {
+        for (prefix_len, suffix) in [
+            (MAX_BODY_BYTES - 1, "😀"),
+            (MAX_BODY_BYTES - 2, "😀"),
+            (MAX_BODY_BYTES - 1, "€"),
+            (MAX_BODY_BYTES, "😀"),
+        ] {
+            let mut input = vec![b'a'; prefix_len];
+            input.extend_from_slice(suffix.as_bytes());
+            assert!(input.len() > MAX_BODY_BYTES);
+            let err = read_body(input.as_slice()).unwrap_err();
+            assert_eq!(err.kind, "linear_input");
+            assert_eq!(err.message, "Body exceeds 2 MiB");
+        }
+    }
+
+    #[test]
+    fn body_accepts_exact_limit_and_rejects_invalid_utf8_within_limit() {
+        let mut exact = vec![b'a'; MAX_BODY_BYTES - 4];
+        exact.extend_from_slice("😀".as_bytes());
+        assert_eq!(exact.len(), MAX_BODY_BYTES);
+        let text = read_body(exact.as_slice()).unwrap();
+        assert_eq!(text.len(), MAX_BODY_BYTES);
+        assert!(text.ends_with('😀'));
+
+        let invalid = [b'o', b'k', 0xff, 0xfe];
+        let err = read_body(invalid.as_slice()).unwrap_err();
+        assert_eq!(err.kind, "linear_body");
+        assert!(err.message.contains("utf-8"), "{}", err.message);
+    }
+
     #[test]
     fn command_tree_is_consistent() {
         use clap::CommandFactory;

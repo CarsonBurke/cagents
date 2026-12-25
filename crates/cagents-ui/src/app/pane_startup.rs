@@ -556,6 +556,7 @@ impl Cagents {
                 // commands, which could otherwise mask a permanent failure
                 // as a closed visibility channel.
                 self.cards.insert(card, CardRuntime::Terminal(handle));
+                tasks.push(self.terminal_returned(card, requested && started.spawned));
                 tasks.push(self.drain_terminal(card, 0));
                 if self.ended_terminal(card).is_some() {
                     if let Some(CardRuntime::Terminal(handle)) = self.cards.get(&card) {
@@ -844,7 +845,9 @@ impl Cagents {
         {
             return Task::none();
         }
-        let scope = self.new_pane_view(&key.canonical_path);
+        let Some(scope) = self.new_pane_view(&key.canonical_path) else {
+            return Task::none();
+        };
         let (card, open) = self.add_repository_card(
             key.project_id,
             key.canonical_path.clone(),
@@ -910,7 +913,9 @@ impl Cagents {
         {
             return Task::none();
         }
-        let scope = self.new_pane_view(&launch.working_directory);
+        let Some(scope) = self.new_pane_view(&launch.working_directory) else {
+            return Task::none();
+        };
         let id = self.new_terminal_id();
         Task::batch([
             scope,
@@ -1008,6 +1013,28 @@ impl Cagents {
         ])
     }
 
+    /// Opens a terminal titled `title` that runs what `recipe` makes of the
+    /// person's shell, in the home folder of the computer this window works
+    /// on: any other could belong to a project, which would take the pane.
+    pub(super) fn open_script_terminal(
+        &mut self,
+        title: String,
+        recipe: impl FnOnce(LaunchRecipe) -> LaunchRecipe,
+    ) -> Result<Task<Message>, String> {
+        let home = if crate::device::is_remote() {
+            crate::device::home().cloned()
+        } else {
+            std::env::var_os("HOME").map(PathBuf::from)
+        }
+        .ok_or("The home folder isn't known")?;
+        let mut shell = LaunchRecipe::shell(home).map_err(|error| error.to_string())?;
+        if let Some(program) = crate::device::shell() {
+            shell.program = program.to_owned();
+        }
+        let session = fresh_terminal_session(recipe(shell));
+        Ok(self.insert_filed_terminal_card(session, None, None, Some(title)))
+    }
+
     pub(super) fn clone_focused_pane(&mut self) -> Task<Message> {
         if self.workspace_inputs_blocked() || self.focused_repository_is_saving() {
             return Task::none();
@@ -1033,12 +1060,12 @@ impl Cagents {
 
     pub(super) fn duplicate_pane(&mut self, source: CardState) -> Task<Message> {
         if let CardKind::Terminal(session) = &source.kind
-            && crate::account::install::installs(&session.launch).is_some()
+            && runs_errand(&session.launch)
         {
-            // It would download and run the installer's script once more.
+            // It would run the installer once more, or clone over the first.
             self.status = Some(TransientNotice::warning(
                 Raised::Asked,
-                "An install can't be duplicated. Try again from its own tab.",
+                "An install or a clone can't be duplicated. Try again from its own tab.",
             ));
             return Task::none();
         }
@@ -1099,7 +1126,8 @@ impl Cagents {
         let save_title = user_title.is_some();
         let mut card = source;
         card.id = CardId::new();
-        // A split starts with its inspector as the pane it came from had it.
+        // A split starts with its inspector as the user left it in the pane
+        // it came from.
         self.pane_inspectors.inherit(source_id, card.id);
         card.existence = Existence::Open;
         card.generation = self.durable.generation;
@@ -1324,6 +1352,7 @@ impl Cagents {
             attended: false,
             from_candidates: None,
             asking_about: Vec::new(),
+            opened_file: None,
         }
     }
 
@@ -1460,38 +1489,220 @@ impl Cagents {
             && !self.project_elsewhere(project)
     }
 
-    /// The open pane `repository`'s pull requests are reviewed in.
+    /// Whether `card` is an open, usable pull request pane for `repository`.
+    fn usable_pull_requests_card(&self, card: &CardState, repository: &Path) -> bool {
+        card.existence.is_open()
+            && !self.closes_out_of_sight(card.id)
+            && !self.shared_views.quarantined.contains(&card.id)
+            && !self.card_elsewhere(card.id)
+            && matches!(&card.kind, CardKind::PullRequests(view) if view.repository == repository)
+    }
+
+    /// Whether `card` is already reviewing pull request `number` of `repository`.
+    fn pull_request_card_shows(&self, card: &CardState, repository: &Path, number: u64) -> bool {
+        if !self.usable_pull_requests_card(card, repository) {
+            return false;
+        }
+        match self.cards.get(&card.id) {
+            Some(CardRuntime::PullRequests(pane)) => {
+                pane.review.is_on(number) || pane.pending_number == Some(number)
+            }
+            _ => matches!(
+                &card.kind,
+                CardKind::PullRequests(view) if view.selected_number == Some(number)
+            ),
+        }
+    }
+
+    /// The open pane `repository`'s pull requests are reviewed in, in the
+    /// current strip.
     pub(super) fn pull_requests_card(&self, repository: &Path) -> Option<CardId> {
         (self.durable.cards.iter())
             .find(|card| {
-                card.existence.is_open()
-                    && self.workspace.card(card.id).is_some()
-                    && matches!(&card.kind, CardKind::PullRequests(view) if view.repository == repository)
+                self.workspace.card(card.id).is_some()
+                    && self.usable_pull_requests_card(card, repository)
             })
             .map(|card| card.id)
     }
 
-    /// Shows a pull request in the review pane for its project: the open
-    /// pull request card for that repository in this workspace, or a new one.
-    /// It opens on its description, or with `changes` on its first file not
-    /// viewed yet.
+    /// The open pane in the current strip already reviewing pull request
+    /// `number` of `repository`.
+    fn pull_requests_card_showing_in_workspace(
+        &self,
+        repository: &Path,
+        number: u64,
+    ) -> Option<CardId> {
+        (self.durable.cards.iter())
+            .find(|card| {
+                self.workspace.card(card.id).is_some()
+                    && self.pull_request_card_shows(card, repository, number)
+            })
+            .map(|card| card.id)
+    }
+
+    /// The open pane in the current strip for `repository`, preferring one
+    /// already reviewing `number`.
+    pub(super) fn pull_requests_card_for(&self, repository: &Path, number: u64) -> Option<CardId> {
+        self.pull_requests_card_showing_in_workspace(repository, number)
+            .or_else(|| self.pull_requests_card(repository))
+    }
+
+    /// A channel holding `card` that this window can switch to.
+    fn pull_requests_card_channel(&self, card: CardId) -> Option<crate::model::ChannelId> {
+        channels_holding(&self.durable.channels, card)
+            .find(|channel| {
+                !self.channel_ui.is_deleting(channel.id)
+                    && self
+                        .channel_directory(channel.id)
+                        .is_some_and(|dir| self.deleting_worktree_reason(&dir).is_none())
+            })
+            .map(|channel| channel.id)
+    }
+
+    /// Whether an off-strip pull request pane can be revealed instead of
+    /// spawning another pane in the current strip.
+    ///
+    /// Panes in a channel (and panes outside Workspace slots, or reached from a
+    /// channel) are revealed so jumping to an agent chat in another channel and
+    /// clicking back on the pull request returns to the existing review. Legacy
+    /// unchanneled worktrees keep explicit opens scoped to the active worktree.
+    fn can_reveal_pull_requests_card(&self, card: &CardState) -> bool {
+        if channels_holding(&self.durable.channels, card.id)
+            .next()
+            .is_some()
+        {
+            return self.pull_requests_card_channel(card.id).is_some();
+        }
+        if !self.slots_shown() && self.durable.active_channel.is_none() {
+            return false;
+        }
+        if self.slots_shown() {
+            return self
+                .unchanneled_card_worktree(card)
+                .is_none_or(|owner| self.deleting_worktree_reason(owner).is_none());
+        }
+        self.unchanneled_card_worktree(card)
+            .is_some_and(|owner| self.deleting_worktree_reason(owner).is_none())
+    }
+
+    /// An open pane elsewhere in this window already reviewing pull request
+    /// `number` of `repository`, when returning to it should reveal that pane
+    /// rather than opening a duplicate.
+    fn open_pull_requests_card_elsewhere(&self, repository: &Path, number: u64) -> Option<CardId> {
+        (self.durable.cards.iter())
+            .find(|card| {
+                self.workspace.card(card.id).is_none()
+                    && self.pull_request_card_shows(card, repository, number)
+                    && self.can_reveal_pull_requests_card(card)
+            })
+            .map(|card| card.id)
+    }
+
+    /// Switches to the channel or worktree (or places in a Workspace slot) that
+    /// holds the open pull request pane `card`, returning whether `card` is now
+    /// in the current strip.
+    fn reveal_pull_requests_card(&mut self, card: CardId) -> (bool, Task<Message>) {
+        if self.workspace.card(card).is_some() {
+            return (true, Task::none());
+        }
+        if channels_holding(&self.durable.channels, card)
+            .next()
+            .is_some()
+        {
+            let Some(channel) = self.pull_requests_card_channel(card) else {
+                return (false, Task::none());
+            };
+            if self.slots_shown() {
+                self.arrive_in_slots(slots::Arrival::Card(card));
+                let scope = self.navigate_to_channel(channel);
+                let settled = self.settle_slots_arrival();
+                return (
+                    self.workspace.card(card).is_some(),
+                    Task::batch([scope, settled]),
+                );
+            }
+            let scope = self.navigate_to_channel(channel);
+            let revealed =
+                self.durable.active_channel == Some(channel) && self.workspace.card(card).is_some();
+            return (revealed, scope);
+        }
+        let owner = self
+            .card_state(card)
+            .and_then(|state| self.unchanneled_card_worktree(state))
+            .map(Path::to_path_buf);
+        if self.slots_shown() {
+            if let Some(owner) = owner {
+                if self.deleting_worktree_reason(&owner).is_some() {
+                    return (false, Task::none());
+                }
+                self.arrive_in_slots(slots::Arrival::Card(card));
+                let (selected, scope) = self.navigate_to_worktree_checked(owner, false);
+                if !selected {
+                    self.slots_ui.arrival = None;
+                    return (false, scope);
+                }
+                let settled = self.settle_slots_arrival();
+                return (
+                    self.workspace.card(card).is_some(),
+                    Task::batch([scope, settled]),
+                );
+            }
+            let opened = self.open_in_slot(card).unwrap_or_else(Task::none);
+            return (self.workspace.card(card).is_some(), opened);
+        }
+        let Some(owner) = owner else {
+            return (false, Task::none());
+        };
+        let (selected, scope) = self.navigate_to_worktree_checked(owner, false);
+        (selected && self.workspace.card(card).is_some(), scope)
+    }
+
+    /// Shows a pull request in the review pane for its project: an existing
+    /// open review pane for that pull request (in this strip or another
+    /// channel), another open pull request card for that repository in this
+    /// strip, or a new one. It opens on its description, or with `changes` on
+    /// its first file not viewed yet.
     pub(super) fn review_pull_request(
         &mut self,
         project: ProjectId,
         number: u64,
         changes: bool,
     ) -> Task<Message> {
-        self.review_pull_request_from(None, project, number, changes)
+        self.open_pull_request_review(None, project, number, changes, true)
+    }
+
+    /// [`Self::review_pull_request`], staying in the current channel or strip
+    /// rather than revealing an open review pane in another channel.
+    pub(super) fn review_pull_request_in_current_strip(
+        &mut self,
+        list: Option<CardId>,
+        project: ProjectId,
+        number: u64,
+        changes: bool,
+    ) -> Task<Message> {
+        self.open_pull_request_review(list, project, number, changes, false)
     }
 
     /// [`Self::review_pull_request`], with the keyboard staying in `list`, the
-    /// pane it was opened from, where both panes are in view.
+    /// pane it was opened from, where both panes are in view. When `list` is
+    /// given, the review stays in the current channel beside it.
     pub(super) fn review_pull_request_from(
         &mut self,
         list: Option<CardId>,
         project: ProjectId,
         number: u64,
         changes: bool,
+    ) -> Task<Message> {
+        self.open_pull_request_review(list, project, number, changes, list.is_none())
+    }
+
+    fn open_pull_request_review(
+        &mut self,
+        list: Option<CardId>,
+        project: ProjectId,
+        number: u64,
+        changes: bool,
+        reveal_elsewhere: bool,
     ) -> Task<Message> {
         // A review runs this computer's gh and Git in the project's checkout.
         if self.refuse_project_elsewhere(project) {
@@ -1505,10 +1716,26 @@ impl Cagents {
         else {
             return Task::none();
         };
-        let (card, created) = match self.pull_requests_card(&repository) {
-            Some(card) => (card, Task::none()),
-            None => self.add_pull_requests_card(repository),
-        };
+        let (card, created) =
+            if let Some(card) = self.pull_requests_card_showing_in_workspace(&repository, number) {
+                (card, Task::none())
+            } else if reveal_elsewhere
+                && let Some(existing) = self.open_pull_requests_card_elsewhere(&repository, number)
+            {
+                let (revealed, scope) = self.reveal_pull_requests_card(existing);
+                if revealed {
+                    (existing, scope)
+                } else if let Some(card) = self.pull_requests_card(&repository) {
+                    (card, scope)
+                } else {
+                    let (card, created) = self.add_pull_requests_card(repository);
+                    (card, Task::batch([scope, created]))
+                }
+            } else if let Some(card) = self.pull_requests_card(&repository) {
+                (card, Task::none())
+            } else {
+                self.add_pull_requests_card(repository)
+            };
         let focus = cosmic::task::message(match list {
             Some(list) => Message::ShowBeside { card, list },
             None => Message::FocusCard(card),
@@ -1716,14 +1943,17 @@ impl Cagents {
             && opener.is_none_or(|opener| {
                 self.workspace.focused() == Some(opener) && !self.workspace_inputs_blocked()
             });
-        let scope = self
-            .active_workspace
-            .clone()
-            // A worktree's own strip takes no new pane, not even the window
-            // of a page in it, which then opens in the channel.
-            .filter(|_| shown)
-            .and_then(|active| self.open_checkout_channel_for_new_pane(&active))
-            .unwrap_or_else(Task::none);
+        // A worktree's own strip takes no new pane, not even the window of a
+        // page in it, which then opens in the channel.
+        let place = match self.active_workspace.clone().filter(|_| shown) {
+            Some(active) => self.open_checkout_channel_for_new_pane(&active),
+            None => channel_ui::NewPanePlace::Shown,
+        };
+        let scope = match place {
+            channel_ui::NewPanePlace::Shown => Task::none(),
+            channel_ui::NewPanePlace::Channel(scope) => scope,
+            channel_ui::NewPanePlace::Refused => return Task::none(),
+        };
         let card_id = CardId::new();
         let browser_id = BrowserId::new();
         let session = BrowserSession {

@@ -395,7 +395,8 @@ fn capacity_hint_start(message: &str) -> Option<usize> {
     (!detail.contains('`') && detail.ends_with("don't count.")).then_some(heading.len())
 }
 
-/// `word` quoted for a POSIX shell when it needs to be.
+/// `word` quoted for a shell when it needs to be, which a `~` that shortens
+/// a path doesn't.
 pub(super) fn shell_word(word: &str) -> String {
     if !word.is_empty()
         && word
@@ -404,7 +405,7 @@ pub(super) fn shell_word(word: &str) -> String {
     {
         word.to_owned()
     } else {
-        format!("'{}'", word.replace('\'', r"'\''"))
+        cagents::process::shell_quote(word)
     }
 }
 
@@ -682,6 +683,24 @@ mod tests {
             location_in(Path::new("/srv/x"), None, Some(Path::new("relative"))),
             "/srv/x"
         );
+    }
+
+    #[test]
+    fn project_locations_strip_only_a_dot_git_component_and_shorten_home() {
+        let home = Some(Path::new("/home/me"));
+        let shown = |repository: &str| {
+            location_in(
+                cagents::workspace_model::primary_checkout(Path::new(repository)),
+                None,
+                home,
+            )
+        };
+        assert_eq!(shown("/tmp/atlas/.git"), "/tmp/atlas");
+        assert_eq!(shown("/home/me/atlas/.git"), "~/atlas");
+        assert_eq!(shown("/tmp/atlas.git"), "/tmp/atlas.git");
+        assert_eq!(shown("/home/me/atlas.git"), "~/atlas.git");
+        assert_eq!(shown("/tmp/nongit"), "/tmp/nongit");
+        assert_eq!(shown("/home/me/nongit"), "~/nongit");
     }
 
     #[test]

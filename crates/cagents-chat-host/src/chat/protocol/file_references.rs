@@ -6,11 +6,10 @@
 //! tools. Every driver words that sentence the same way, so reading the
 //! conversation back turns it into the attachment it was rather than prose
 //! the reader never typed.
+use crate::chat::quotation::ATTACHED_FILE as PREFIX;
 use crate::chat::{ImageReference, Item, ItemContent, Role};
 use std::io::{BufRead, Read, Seek};
 use std::path::{Path, PathBuf};
-
-const PREFIX: &str = "Attached file (read this exact path): ";
 
 /// `path`, made absolute against `cwd`, the agent's working directory.
 pub(super) fn absolute(cwd: &Path, path: &Path) -> PathBuf {
@@ -40,6 +39,16 @@ pub(super) fn image_extension_mime(extension: &str) -> Option<&'static str> {
         "webp" => Some("image/webp"),
         _ => None,
     }
+}
+
+/// What the inline images of one message to an agent may come to, encoded, so
+/// that the frame it goes in, bounded by the runtime at 32 MiB, has room for
+/// the rest. Those past it go by path.
+pub(super) const MAX_INLINE_IMAGES: usize = 28 * 1024 * 1024;
+
+/// The largest file whose base64 fits in `room` bytes.
+pub(super) fn encodes_within(room: usize) -> u64 {
+    (room / 4 * 3) as u64
 }
 
 /// Reads an image file at `path` for inline transmission when its size is at
@@ -205,6 +214,8 @@ pub(super) mod tests {
             "Attached file (read this exact path): \"/home/u/Downloads/10Gmail121226B (2) (1).xlsx\""
         );
         assert_eq!(super::path(&caption).as_deref(), path.to_str());
+        // Beneath a message, it is known not to be its words.
+        assert!(crate::chat::captions::names_files(&caption));
         // A quote or newline in a name can't end the sentence early.
         let odd = Path::new("/tmp/a \"b\"\nc.bin");
         assert_eq!(super::path(&caption_of(odd)).as_deref(), odd.to_str());

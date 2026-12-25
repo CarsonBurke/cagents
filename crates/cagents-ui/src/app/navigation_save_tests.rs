@@ -67,12 +67,7 @@ fn revealing_a_pane_saves_the_unfolded_sidebar_with_the_window_view() {
         app.settings_persistence.save_generation > generation,
         "the view is saved"
     );
-    assert!(
-        !app.capture_settings_save()
-            .unwrap()
-            .view
-            .projects_sidebar_collapsed
-    );
+    assert!(!app.capture_window_view().projects_sidebar_collapsed);
     assert_eq!(persists(), saved, "revealing a row changes no workspace");
 }
 
@@ -96,8 +91,8 @@ async fn sidebar_navigation_and_camera_checkpoint_without_saving_settings() {
     app.workspace = Cagents::rebuild_workspace(&app.durable);
     app.workspace.resize_viewport(450.0);
     app.session = Some(session);
-    let old_settings = app.capture_settings_save().unwrap();
-    let old_sidebar = serde_json::to_value(&old_settings.view.sidebar).unwrap();
+    let old_view = app.capture_window_view_save().unwrap();
+    let old_sidebar = serde_json::to_value(&old_view.view.sidebar).unwrap();
     let settings_generation = app.settings_persistence.save_generation;
     app.settings_write_blocked = true;
 
@@ -167,9 +162,9 @@ async fn sidebar_navigation_and_camera_checkpoint_without_saving_settings() {
     );
     assert_eq!(restored.worktree_offsets, expected.worktree_offsets);
 
-    // Older settings work can still commit the preferences it captured.
-    // Its older navigation must not replace the view the checkpoint wrote.
-    old_settings.run().unwrap();
+    // A save captured earlier and written later must not replace the view the
+    // checkpoint wrote.
+    old_view.write().unwrap();
     assert_eq!(
         store.load_window_view().unwrap().as_deref(),
         Some(saved.as_str())
@@ -430,4 +425,259 @@ fn dragging_the_projects_sidebar_shut_saves_it_when_the_drag_ends() {
     drop(app.update(Message::ChromeUi(chrome_ui::Action::ToggleProjects)));
     assert!(!app.chrome_ui.projects_collapsed);
     assert_eq!(app.settings.sidebar_width, 300.0);
+}
+
+/// The settings file and the window's store fail on their own: a store that
+/// refuses the layout costs the layout alone.
+#[test]
+fn a_setting_is_saved_while_the_windows_store_refuses_its_layout() {
+    let directory = tempfile::tempdir().unwrap();
+    let database = directory.path().join("window.sqlite3");
+    let (session, _) = SessionRuntime::open(
+        database.clone(),
+        crate::model::BootId::new("setting-without-layout"),
+    )
+    .unwrap();
+    let store = session.operation_store();
+    let mut app = context_inspector_test_app(false);
+    let path = writable_settings(&mut app, directory.path());
+    app.session = Some(session);
+    rusqlite::Connection::open(&database)
+        .unwrap()
+        .execute_batch("CREATE TRIGGER refuse_layout BEFORE INSERT ON metadata WHEN NEW.key = 'window_view_v1' BEGIN SELECT RAISE(ABORT, 'fixture refused the layout'); END;")
+        .unwrap();
+
+    let task = app.apply_setting_input(SettingsField::TerminalFontSize, "18".into());
+    settle_settings_task(&mut app, task);
+
+    assert!(store.load_window_view().unwrap().is_none());
+    assert_eq!(settings::load(&path).unwrap().terminal_font_size, 18.0);
+    assert!(app.settings_ui.save_error.is_none());
+}
+
+/// What the person has seen is the window's own to remember, whatever has
+/// become of settings.toml.
+#[tokio::test]
+async fn a_seen_notice_is_remembered_while_the_settings_file_cannot_be_read() {
+    let directory = tempfile::tempdir().unwrap();
+    let (session, _) = SessionRuntime::open(
+        directory.path().join("window.sqlite3"),
+        crate::model::BootId::new("notice-without-settings"),
+    )
+    .unwrap();
+    let store = session.operation_store();
+    let mut app = context_inspector_test_app(false);
+    writable_settings(&mut app, directory.path());
+    app.settings_write_blocked = true;
+    app.session = Some(session);
+    let reading = device_load_ui::tests::reading;
+
+    drop(app.update(Message::DeviceLoad(reading(10, 20, 95))));
+    let entry = app.notices.recent().next().unwrap().id;
+    for (message, seen) in [
+        (Message::DismissNotice(entry), true),
+        // There is room again, so it is news the next time.
+        (Message::DeviceLoad(reading(10, 20, 50)), false),
+    ] {
+        let mut messages =
+            iced::runtime::task::into_stream(app.update(message)).expect("the view is saved");
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let iced::runtime::Action::Output(cosmic::Action::App(
+                    Message::WindowViewSaved(result),
+                )) = messages.next().await.expect("the view is saved")
+                {
+                    return result.unwrap();
+                }
+            }
+        })
+        .await
+        .unwrap();
+        let view: WindowView =
+            serde_json::from_str(&store.load_window_view().unwrap().unwrap()).unwrap();
+        assert_eq!(view.saw_disk_is_full, seen);
+    }
+}
+
+/// Asks `app` to get ready for an update, and returns its answer.
+async fn prepare_update(app: &mut Cagents) -> String {
+    let (response, answer) = std::sync::mpsc::sync_channel(1);
+    let task = app.update(Message::UiUpdate(instance::UiUpdateRequest {
+        action: instance::UiUpdateAction::Prepare,
+        response,
+    }));
+    let mut messages = iced::runtime::task::into_stream(task).unwrap();
+    while let Some(action) = messages.next().await {
+        if let iced::runtime::Action::Output(cosmic::Action::App(
+            message @ Message::UiUpdateFlushed { .. },
+        )) = action
+        {
+            drop(app.update(message));
+            break;
+        }
+    }
+    answer.try_recv().unwrap()
+}
+
+/// Settings that can't be written keep neither an update nor a new window
+/// from having this window's panes on disk.
+#[tokio::test]
+async fn an_update_prepares_a_window_whose_settings_file_cannot_be_read() {
+    let directory = tempfile::tempdir().unwrap();
+    let (session, _) = SessionRuntime::open(
+        directory.path().join("window.sqlite3"),
+        crate::model::BootId::new("update-without-settings"),
+    )
+    .unwrap();
+    let store = session.operation_store();
+    let mut app = context_inspector_test_app(true);
+    let path = writable_settings(&mut app, directory.path());
+    let unreadable = b"[unclosed";
+    std::fs::write(&path, unreadable).unwrap();
+    app.settings_write_blocked = true;
+    app.session = Some(session);
+
+    assert_eq!(prepare_update(&mut app).await, "ok");
+    assert!(app.window_exit.update_prepared);
+    assert!(
+        store
+            .load_workspace(app.durable.id, None)
+            .unwrap()
+            .is_some()
+    );
+    assert!(store.load_window_view().unwrap().is_some());
+    assert_eq!(std::fs::read(&path).unwrap(), unreadable);
+}
+
+/// The update starts the window again from settings.toml, so it waits for a
+/// setting changed here that isn't in there.
+#[tokio::test]
+async fn an_update_waits_for_a_changed_setting_that_could_not_be_saved() {
+    let directory = tempfile::tempdir().unwrap();
+    let (session, _) = SessionRuntime::open(
+        directory.path().join("window.sqlite3"),
+        crate::model::BootId::new("update-with-unsaved-setting"),
+    )
+    .unwrap();
+    let mut app = context_inspector_test_app(true);
+    let path = writable_settings(&mut app, directory.path());
+    app.session = Some(session);
+    // Nothing can be written where a directory is.
+    std::fs::create_dir(&path).unwrap();
+    // What the person did not set holds nothing up.
+    app.settings.palette_recents = vec!["command:open_settings".into()];
+    app.settings.sidebar_width += 20.0;
+    assert_eq!(prepare_update(&mut app).await, "ok");
+    app.window_exit.cancel_update_prepare();
+
+    drop(app.apply_setting_input(SettingsField::TerminalFontSize, "18".into()));
+    let answer = prepare_update(&mut app).await;
+    assert!(
+        answer.starts_with("error: ") && answer.contains("setting you changed"),
+        "{answer}"
+    );
+    assert!(!app.window_exit.update_prepared);
+    // The update asks again for a while, then goes back to its review, which
+    // leaves the cause to this window.
+    assert!(app.notice_stands(NoticeKey::UpdateWaiting));
+    assert!(!app.notice_stands(NoticeKey::UpdatePreparation));
+    let (response, _answer) = std::sync::mpsc::sync_channel(1);
+    drop(app.update(Message::UiUpdate(instance::UiUpdateRequest {
+        action: instance::UiUpdateAction::Cancel,
+        response,
+    })));
+    assert!(!app.notice_stands(NoticeKey::UpdateWaiting));
+    assert!(app.notice_stands(NoticeKey::UpdatePreparation));
+
+    std::fs::remove_dir(&path).unwrap();
+    assert_eq!(prepare_update(&mut app).await, "ok");
+    assert_eq!(settings::load(&path).unwrap().terminal_font_size, 18.0);
+}
+
+/// Somebody can keep settings.toml read-only, so an update waits only for
+/// what is changed in Settings. A choice made anywhere else isn't worth
+/// going without updates.
+#[tokio::test]
+async fn an_update_does_not_wait_for_a_choice_made_outside_settings() {
+    let directory = tempfile::tempdir().unwrap();
+    let (session, _) = SessionRuntime::open(
+        directory.path().join("window.sqlite3"),
+        crate::model::BootId::new("update-with-unsaved-choices"),
+    )
+    .unwrap();
+    let mut app = context_inspector_test_app(true);
+    let path = writable_settings(&mut app, directory.path());
+    app.session = Some(session);
+    // Nothing can be written where a directory is.
+    std::fs::create_dir(&path).unwrap();
+
+    drop(app.update(Message::AccountUi(account_ui::Action::History(
+        crate::agent::Provider::Claude,
+    ))));
+    assert_ne!(
+        app.settings.usage_history,
+        app.settings_persistence.base.usage_history
+    );
+    app.settings.usage_history_days = 7;
+    app.settings.expand_description_sections = !app.settings.expand_description_sections;
+    app.settings.candidates_pull_request_filter = settings::PullRequestFilter::Without;
+    app.settings.work_pull_request_filter = settings::PullRequestFilter::With;
+    assert_eq!(prepare_update(&mut app).await, "ok");
+    app.window_exit.cancel_update_prepare();
+
+    let wraps = app.settings.editor_wrap_lines;
+    drop(app.apply_setting_input(SettingsField::EditorWrapLines, (!wraps).to_string()));
+    let answer = prepare_update(&mut app).await;
+    assert!(
+        answer.starts_with("error: ") && answer.contains("setting you changed"),
+        "{answer}"
+    );
+
+    drop(app.apply_setting_input(SettingsField::EditorWrapLines, wraps.to_string()));
+    assert_eq!(prepare_update(&mut app).await, "ok");
+}
+
+/// A default for new chats that can't be saved holds an update until it is
+/// removed again, though the choice it was made of stays the one last used.
+#[tokio::test]
+async fn an_update_waits_for_an_unsaved_default_until_it_is_removed() {
+    use chat_ui::{Action, DefaultPart, tests::draft_chat_for_provider};
+
+    let directory = tempfile::tempdir().unwrap();
+    let (session, _) = SessionRuntime::open(
+        directory.path().join("window.sqlite3"),
+        crate::model::BootId::new("update-with-unsaved-default"),
+    )
+    .unwrap();
+    let mut app = context_inspector_test_app(false);
+    let path = writable_settings(&mut app, directory.path());
+    app.session = Some(session);
+    // Nothing can be written where a directory is.
+    std::fs::create_dir(&path).unwrap();
+    let provider = crate::agent::Provider::Claude;
+    let card = draft_chat_for_provider(&mut app, provider);
+    let target = chat_ui::tests::chat_runtime_mut(&mut app, card).target;
+    drop(app.update(Message::ChatUi(Action::DraftModel(
+        target,
+        provider,
+        Some("default-model".into()),
+    ))));
+
+    drop(app.update(Message::ChatUi(Action::MakeDefault(
+        target,
+        DefaultPart::Model,
+    ))));
+    assert!(app.new_chat_defaults().sets_start());
+    let answer = prepare_update(&mut app).await;
+    assert!(
+        answer.starts_with("error: ") && answer.contains("setting you changed"),
+        "{answer}"
+    );
+
+    drop(app.update(Message::ChatUi(Action::RemoveDefault(
+        target,
+        DefaultPart::Model,
+    ))));
+    assert!(!app.new_chat_defaults().are_set());
+    assert_eq!(prepare_update(&mut app).await, "ok");
 }
