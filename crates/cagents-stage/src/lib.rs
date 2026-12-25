@@ -472,14 +472,17 @@ impl Stager<'_> {
                 .find(|it| it.version == version)
                 .map(|it| format!("cagents {version} was taken back: {}", it.reason))
         };
-        // Check what is already known on disk before asking the network, so an
-        // offline computer or slow response cannot let a withdrawn version take
-        // over.
-        if let Some(reason) = withdrawn_reason(&self.install.state()) {
-            return Ok(Some(reason));
-        }
         let mut patience = Patience::none();
-        let state = self.read_status(&mut patience)?;
+        let state = match self.read_status(&mut patience) {
+            Ok(state) => state,
+            Err(error) => {
+                // While offline, honor what an earlier look already recorded.
+                if let Some(reason) = withdrawn_reason(&self.install.state()) {
+                    return Ok(Some(reason));
+                }
+                return Err(error);
+            }
+        };
         if let Some(reason) = withdrawn_reason(&state) {
             return Ok(Some(reason));
         }
