@@ -490,6 +490,12 @@ fn an_agent_opens_and_closes_its_own_browser_panes_until_the_person_takes_one_ov
                 repository: project.clone(),
             },
         },
+        ClientRequest::ApplyWorkspaceEdit {
+            edit: ModelEdit::CloseConfirmedProject {
+                repository: project.clone(),
+                channels: [home, elsewhere].into(),
+            },
+        },
     ] {
         for client in [AGENT, OTHER] {
             super::terminals::admit(&host, client, &request).unwrap();

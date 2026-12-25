@@ -513,10 +513,10 @@ fn closed_before(
     pane.ok_or_else(|| unknown(browser))
 }
 
-/// Validates that `origin`, acting for `lineage`, is authorized to close `browser` right now,
-/// returning its current URL only when authorized (never disclosing another
-/// session's or person's pane URL) so a sandboxed close prompt only appears
-/// for panes the caller may close.
+/// Validates that `origin`, acting for `lineage`, is authorized to close
+/// `browser` right now, returning its current URL only when authorized (never
+/// disclosing another session's or person's pane URL) so a sandboxed close
+/// prompt only appears for panes the caller may close.
 pub(in crate::host) fn preflight_agent_close(
     host: &SharedHost,
     origin: ClientId,

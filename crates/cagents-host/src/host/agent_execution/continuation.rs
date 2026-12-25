@@ -2983,8 +2983,8 @@ pub(in crate::host) fn closed_wherever(
 }
 
 /// The move of `agent`'s conversation that is to close the agent once it
-/// arrives, for a close by whoever may close it to wait for. One that is already over has
-/// closed it.
+/// arrives, for whoever may close it to wait for. One that is already over
+/// has closed it.
 pub(in crate::host) fn closes_on_arrival(
     host: &SharedHost,
     authority: &Authority,

@@ -3143,7 +3143,7 @@ fn plain_chat(
 }
 
 /// Tells the owner of `runs` that `by`, an agent that doesn't own them, is
-/// stopping them, or with `None` that it couldn't.
+/// stopping them, or with `None` that it was refused.
 fn note_stopped_by(host: &SharedHost, runs: &[RunId], by: Option<Lineage>) {
     let noted = registry(host).and_then(|registry| {
         let mut registry = registry.lock().unwrap_or_else(|p| p.into_inner());
@@ -4068,14 +4068,10 @@ fn close_with_condition(
     interrupted: Option<RunId>,
 ) -> Result<Agent, String> {
     let answerer = Answerer::of(host, authority)?;
-    let (agent, runs, ended) = {
+    let (agent, ended) = {
         let registry = registry(host)?;
         let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
-        (
-            registry.agent(id)?,
-            registry.unfinished_agent_runs(id)?,
-            registry.agent_process_ended(id)?,
-        )
+        (registry.agent(id)?, registry.agent_process_ended(id)?)
     };
     if !answerer.may_answer(&agent) {
         return Err(answerer.refusal("This caller does not own the agent"));
@@ -4094,21 +4090,15 @@ fn close_with_condition(
     {
         return Err(super::chat::SCHEDULED_AGENT.into());
     }
-    let Some(by) = answerer.stranger_to(&agent) else {
-        return close_owned(host, &agent.origin, id, interrupted);
-    };
-    terminals::attribute(
-        by,
-        "agent close",
-        agent.session.as_ref().map(HostedSession::id),
-    );
-    let runs: Vec<_> = runs.into_iter().map(|run| run.id).collect();
-    note_stopped_by(host, &runs, Some(by));
-    let closed = close_owned(host, &agent.origin, id, interrupted);
-    if closed.is_err() {
-        note_stopped_by(host, &runs, None);
+    let stranger = answerer.stranger_to(&agent);
+    if let Some(by) = stranger {
+        terminals::attribute(
+            by,
+            "agent close",
+            agent.session.as_ref().map(HostedSession::id),
+        );
     }
-    closed
+    close_as(host, &agent.origin, id, interrupted, stranger)
 }
 
 /// Closes an agent `origin` owns, as its owner's own close would, whatever
@@ -4119,6 +4109,19 @@ pub(super) fn close_owned(
     origin: &Origin,
     id: AgentId,
     interrupted: Option<RunId>,
+) -> Result<Agent, String> {
+    close_as(host, origin, id, interrupted, None)
+}
+
+/// [`close_owned`], at the word of `stranger` where an agent that doesn't own
+/// it closes it. Its runs say so from just before anything of it is stopped,
+/// and still do if the close then fails, since it may have stopped them.
+fn close_as(
+    host: &SharedHost,
+    origin: &Origin,
+    id: AgentId,
+    interrupted: Option<RunId>,
+    stranger: Option<Lineage>,
 ) -> Result<Agent, String> {
     let origin = origin.clone();
     let gate = agent_gate(host, id);
@@ -4136,6 +4139,18 @@ pub(super) fn close_owned(
             }
         }
         agent
+    };
+    let note_closer = || {
+        let Some(by) = stranger else {
+            return Ok(());
+        };
+        let unfinished = registry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .unfinished_agent_runs(id)?;
+        let runs: Vec<_> = unfinished.into_iter().map(|run| run.id).collect();
+        note_stopped_by(host, &runs, Some(by));
+        Ok::<_, String>(())
     };
     let close_unpublished_startup = || {
         if let Some(HostedSession::Chat(session)) = agent.session.as_ref()
@@ -4179,6 +4194,9 @@ pub(super) fn close_owned(
         // on under the next account, and ends once it is there.
         let moves =
             continuation::closed_wherever(host, session.id).map_err(|error| error.message)?;
+        if moves == continuation::Elsewhere::ClosesThere {
+            note_closer()?;
+        }
         return Err(if moves == continuation::Elsewhere::ClosesThere {
             "The agent's conversation is changing accounts and closes once it has. If the agent is still open after that, close it again."
         } else {
@@ -4213,6 +4231,7 @@ pub(super) fn close_owned(
                         .map_err(|error| error.message)?
                 };
                 if let Some(target) = hosted {
+                    note_closer()?;
                     // Its process can end long before this has closed it.
                     super::unfinished::ask_agent_to_stop(host, session.id, true);
                     super::chat::close_captured(host, target).map_err(|error| {
@@ -4220,6 +4239,7 @@ pub(super) fn close_owned(
                         error.message
                     })?;
                 } else if super::chat::retained_actor::has_local_startup(host, session.id) {
+                    note_closer()?;
                     super::chat::close_retained_native(host, session)?;
                 } else if lost_with_earlier_boot(host, &agent, pending.as_ref()) {
                     // A changed kernel boot proves that process is gone, even
@@ -4245,6 +4265,7 @@ pub(super) fn close_owned(
                                     .into(),
                             );
                         }
+                        note_closer()?;
                         match super::chat::retained_actor::reconcile_startup_cleanup(
                             host, &context,
                         )? {
@@ -4270,6 +4291,7 @@ pub(super) fn close_owned(
                         // Only the holder's exact receipt releases ownership,
                         // or, for an owner that died without one, proof that
                         // nothing of it can still run.
+                        note_closer()?;
                         super::chat::close_retained_native(host, session)?;
                     } else {
                         // A lost actor is not proof that its process has exited.
@@ -4290,6 +4312,7 @@ pub(super) fn close_owned(
     // No dispatch can race this proof: it uses this same per-agent gate and
     // revalidates the durable open/accepted record before creating any child.
     // That includes every prompt still waiting behind the current run.
+    note_closer()?;
     keep_cut_turn_of(host, &registry, id);
     let mut store = registry.lock().unwrap_or_else(|p| p.into_inner());
     for current in store.unfinished_agent_runs(id)? {
@@ -4860,6 +4883,11 @@ fn control(
     };
     let gate = agent_gate(host, id);
     let mut dispatch = gate.lock().unwrap_or_else(|p| p.into_inner());
+    // Waiting for the gate can take long enough for its approvals to change.
+    let answerer = Answerer::of(host, authority)?;
+    if plain.is_some() && !answerer.reaches_any() {
+        return Err(answerer.refusal("This caller does not own the chat"));
+    }
     let taken_over = plain.is_none()
         && registry(host)?
             .lock()
@@ -5057,9 +5085,10 @@ fn control(
                         })?;
                         let stop = super::unfinished::stopping(host, chat, handle, || {
                             handle.interrupt_owned(Some(active), including_subagents)
-                        })
-                        .map_err(String::from);
-                        let ended_turn = match stop {
+                        });
+                        // Only a refused stop surely stopped nothing.
+                        let refused = matches!(stop, Err(chat::runtime::Rejection::Refused(_)));
+                        let ended_turn = match stop.map_err(String::from) {
                             // A dispatcher claimed the run to carry on an
                             // update's stopped turn, and has yet to send
                             // anything: it finds the turn forgone, and
@@ -5074,7 +5103,7 @@ fn control(
                                 false
                             }
                             stop => {
-                                if stop.is_err() && stranger.is_some() {
+                                if refused && stranger.is_some() {
                                     note_stopped_by(host, &[active], None);
                                 }
                                 stop.map_err(stopped)?;
@@ -5224,6 +5253,8 @@ fn control(
 }
 
 /// What [`control`] acts on.
+// One exists per request, on its stack.
+#[allow(clippy::large_enum_variant)]
 enum Target {
     Agent(Agent, Run),
     /// A conversation no agent record is of; see [`plain_chat`].
