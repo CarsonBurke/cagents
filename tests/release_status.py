@@ -7,7 +7,6 @@ are made for the tests, and ssh-keygen is the real one.
 import base64
 import hashlib
 import json
-import os
 import re
 import shutil
 import subprocess
