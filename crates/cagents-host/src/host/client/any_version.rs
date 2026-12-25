@@ -108,13 +108,15 @@ pub(super) fn serve<F: FnOnce() -> Peer>(
                     ..none
                 }
             }
-            WORK | STOP | PREPARE | UPDATE | WINDOW_FAILED if peer.requires_session_authority => Answer {
-                refused: Some(Refused::because(
-                    Refused::CALLER,
-                    "An agent's own programs can't ask for this; use the cagents command",
-                )),
-                ..none
-            },
+            WORK | STOP | PREPARE | UPDATE | WINDOW_FAILED if peer.requires_session_authority => {
+                Answer {
+                    refused: Some(Refused::because(
+                        Refused::CALLER,
+                        "An agent's own programs can't ask for this; use the cagents command",
+                    )),
+                    ..none
+                }
+            }
             WORK => Answer {
                 work: Some(work(host)),
                 ..none
