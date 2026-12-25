@@ -434,7 +434,8 @@ impl Whole {
     fn listed_after(&self, at: u64) -> Option<u64> {
         self.listed[..self.newer_than(at)].last().copied()
     }
-    /// Searches for the same query again, keeping the reader's match.
+    /// Searches for the same query again, keeping the reader's match and the
+    /// way to it.
     pub(super) fn restart(&mut self) {
         let current = self
             .current
@@ -447,6 +448,7 @@ impl Whole {
             asked: self.asked,
             current: current.as_ref().map(|(at, _)| *at),
             hits: current.into_iter().collect(),
+            arriving: self.arriving.map(|(at, _)| (at, 0)),
             again: self.again.take(),
             last: self.last,
             pause: self.pause,
@@ -526,14 +528,23 @@ impl Whole {
             ..Self::default()
         };
     }
-    /// The reader moved on by themselves.
+    /// The reader moved on by themselves. A match that is gone still gives way
+    /// to its neighbour.
     pub(super) fn stay(&mut self) {
-        self.want = None;
+        self.want = self.want.filter(|want| *want == Want::Nearest);
         self.arriving = None;
         self.unreached = false;
         self.origin = None;
         if let Some(again) = &mut self.again {
             again.want = None;
+        }
+    }
+    /// Keeps the count and the current match up to date for a reader who moved
+    /// on by themselves, and takes them nowhere.
+    pub(super) fn stay_put(&mut self) {
+        self.stay();
+        if self.go().is_some() {
+            self.origin = None;
         }
     }
     /// Takes the place of the item the reader was at before the search first

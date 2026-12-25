@@ -138,7 +138,7 @@ impl Runtime {
             // Rows that are no longer drawn hear no pointer leave them, so
             // the hold the pointer took on them ends here instead.
             self.agents_hold = None;
-            self.find_navigation.cancel_all();
+            self.find_navigation.hide();
             self.preparation.clear_local();
             self.forget_local_presentations();
         }

@@ -63,7 +63,8 @@ pub(super) struct State {
     /// How much of the transcript's height the list of matches took when it
     /// was last seen to it that the match the reader is at is clear of it.
     covers: f32,
-    /// Whether the reader moved on from the match they were last brought to.
+    /// Whether the reader has moved on by themselves since they last asked for
+    /// a match. Find brings them nowhere until they ask again.
     moved: Arc<AtomicBool>,
     /// See [`State::moves`].
     moves: Arc<AtomicU64>,
@@ -147,6 +148,20 @@ impl State {
     /// Counts one more of [`Self::moves`].
     pub(super) fn reader_moved(&self) {
         self.moves.fetch_add(1, Ordering::AcqRel);
+    }
+    /// The reader asks for a match, from wherever they have moved to since.
+    fn asked(&mut self) {
+        if self.moved.swap(false, Ordering::AcqRel) {
+            self.whole.stay();
+        }
+    }
+    /// The transcript is no longer drawn. A reader on the way to a match is
+    /// brought there once it is again.
+    pub(super) fn hide(&mut self) {
+        if self.under_way() {
+            self.whole.return_to_match();
+        }
+        self.cancel_all();
     }
     /// Nothing is looked for any more. A reader who was going to no match goes
     /// on to wherever else they are going.
@@ -489,7 +504,6 @@ impl Cagents {
         runtime.scroll_memory.cancel_history_wheel();
         runtime.find_navigation.cancel_navigation();
         runtime.find_navigation.reader_moved();
-        (runtime.find_navigation.moved).store(false, Ordering::Release);
         let intent = runtime.find_navigation.guard();
         let expiry = intent.clone();
         let (deadline, handle) = cosmic::task::future(async move {
@@ -827,6 +841,7 @@ impl Cagents {
         let Some(runtime) = self.chat_runtime_mut(target) else {
             return Task::none();
         };
+        runtime.find_navigation.asked();
         runtime.refresh_find();
         // Where no list offers matches in commands and output, going on is
         // the only way to them.
@@ -853,6 +868,7 @@ impl Cagents {
         let Some(runtime) = self.chat_runtime_mut(target) else {
             return Task::none();
         };
+        runtime.find_navigation.asked();
         // With no match listed, the last line is the only one there is.
         let whole = &runtime.find_navigation.whole;
         let listed = runtime.find_list_open() && whole.len() > 0;
@@ -871,6 +887,7 @@ impl Cagents {
         let Some(runtime) = self.chat_runtime_mut(target) else {
             return Task::none();
         };
+        runtime.find_navigation.asked();
         runtime.refresh_find();
         runtime.find_navigation.list = List::Taken;
         runtime.find_navigation.whole.choose(item);
@@ -1129,12 +1146,22 @@ impl Cagents {
             })
     }
     /// Goes to the match the reader wants, bringing the window to it first
-    /// where it is not loaded. What they see stays until it is.
+    /// where it is not loaded. What they see stays until it is. One whose
+    /// transcript isn't drawn goes once it is, and one who has moved on since
+    /// they asked stays where they are.
     fn go_to_match(&mut self, target: Target) -> Task<Message> {
-        let Some(runtime) = self.chat_runtime_mut(target) else {
+        let Some(runtime) = self
+            .chat_runtime_mut(target)
+            .filter(|runtime| runtime.is_visible() && !runtime.presentation_evicted)
+        else {
             return Task::none();
         };
+        let moved = runtime.find_navigation.moved.load(Ordering::Acquire);
         let whole = &mut runtime.find_navigation.whole;
+        if moved {
+            whole.stay_put();
+            return Task::none();
+        }
         let Some(at) = whole.go().or_else(|| whole.arriving()) else {
             return Task::none();
         };
@@ -1924,6 +1951,7 @@ impl Runtime {
     /// Has everything searched for `query` anew.
     fn search_for(&mut self, query: String) {
         self.find_navigation.reader_moved();
+        self.find_navigation.asked();
         self.find_navigation.cancel_all();
         self.restore_find_disclosures();
         if query.is_empty() {
@@ -2876,7 +2904,12 @@ impl Cagents {
     /// Searches again for what a search left out.
     pub(super) fn try_whole_find_again(&mut self, target: Target) -> Task<Message> {
         if let Some(runtime) = self.chat_runtime_mut(target) {
-            runtime.find_navigation.whole.try_again();
+            let navigation = &mut runtime.find_navigation;
+            // They ask for the match they weren't brought to.
+            if navigation.whole.unreached() {
+                navigation.moved.store(false, Ordering::Release);
+            }
+            navigation.whole.try_again();
         }
         self.follow_whole_find(target)
     }
