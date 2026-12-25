@@ -2061,6 +2061,12 @@ fn answer_a_finished_codex_run(continuity: chat::NativeContinuity) {
     process(
         &host,
         WINDOW,
+        ClientRequest::ChatAttach { session: running },
+    )
+    .expect("the window that read the run follows it");
+    process(
+        &host,
+        WINDOW,
         ClientRequest::ChatClose { chat_id: source.id },
     )
     .unwrap();
