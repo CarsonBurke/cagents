@@ -233,7 +233,7 @@ enum ReopenStage {
     Failed,
     /// Another pane opened the conversation meanwhile, so this one closes
     /// as though it had never been put in place: it is not recorded as
-    /// closed, and leaves the kept draft where it was.
+    /// closed, and what was kept goes to that pane instead.
     Superseded,
 }
 
@@ -257,7 +257,7 @@ struct Row {
     /// What its transcript says, once read.
     summary: Option<Arc<scan::Summary>>,
     bytes: Option<u64>,
-    /// What it had not sent when it closed, which reopening it puts back.
+    /// What was not sent when it closed, which going back to it puts back.
     unsent: Option<unsent::Unsent>,
     keys: Keys,
     /// What makes it the conversation it is, for one cagents saved, so a
@@ -388,6 +388,16 @@ impl Row {
     fn never_started(&self) -> bool {
         matches!(&self.source, Source::Saved(entry)
             if entry.session.launch.session_id.is_none())
+    }
+
+    /// Whether choosing it copies its unsent words, as the chat is open in
+    /// another window and they are kept in this one.
+    fn copies_unsent_words(&self) -> bool {
+        self.elsewhere
+            && self
+                .unsent
+                .as_ref()
+                .is_some_and(|unsent| !unsent.messages.is_empty())
     }
 
     fn model(&self) -> Option<&str> {
@@ -1815,10 +1825,17 @@ impl Cagents {
         };
         let gone = "This chat can no longer be resumed.";
         let never_started = row.never_started();
+        let missing = self.resume_ui.missing.contains(&row.directory);
         let Some(entry) = self.resume_row_entry(row) else {
             self.resume_error(gone);
             return Task::none();
         };
+        // This window can't go to that chat, but it has the words.
+        if self.open_outside_window(&entry)
+            && let Some(copied) = self.copy_unsent_words(&entry)
+        {
+            return copied;
+        }
         // An agent not known to have stopped may still send what waited, and
         // a stopped one's queue may have gone back in another window, so the
         // paths below settle those first.
@@ -1835,8 +1852,7 @@ impl Cagents {
             }
             return self.resume_saved_conversation(entry);
         }
-        let read_history = entry.session.launch.reads_history_once_gone()
-            && self.resume_ui.missing.contains(&row.directory);
+        let read_history = entry.session.launch.reads_history_once_gone() && missing;
         self.resume_saved_conversation_with_intent(entry, read_history)
     }
 
@@ -2036,7 +2052,9 @@ impl Cagents {
                 let asked_from = self.resume_ui.asked_from;
                 let mut rows = Vec::with_capacity(entries.len());
                 for (entry, identity) in entries {
-                    if Some(entry.card) == asked_from {
+                    // Where the person already is, unless a pane they closed
+                    // left something for it: going to it brings that back.
+                    if Some(entry.card) == asked_from && self.unsent_work(&entry).is_none() {
                         self.resume_ui.hidden = Some(identity);
                         continue;
                     }
@@ -2064,7 +2082,6 @@ impl Cagents {
                         row.index();
                     }
                     if let Source::Saved(entry) = &row.source
-                        && !row.open
                         && let Some(unsent) = self.unsent_work(entry)
                     {
                         // Nothing else tells chats never started apart.
@@ -3147,11 +3164,6 @@ impl Cagents {
             return task;
         }
         self.close_resume();
-        // While the workspace reopens, its saved copy may yet replace this
-        // one and bring the kept text back: it stays kept until then.
-        if self.workspace_write_held() {
-            return task;
-        }
         Task::batch([task, self.return_kept_text(card)])
     }
 
@@ -3304,16 +3316,21 @@ impl Cagents {
             .keys()
             .filter_map(|origin| self.direct_queue_release(*origin))
             .collect::<Vec<_>>();
+        let mut written = Task::none();
         if let Some(account) = account
             && self.restore_attested_reopened_queues(card, recipient, account)
         {
             self.persist();
+            // What was written beside those messages waited for them.
+            if self.workspace.focused() == Some(card) {
+                written = self.return_kept_text(card);
+            }
         }
-        Task::batch(
-            releases
-                .into_iter()
-                .map(|release| self.release_saved_direct_queue(card, Some(release))),
-        )
+        let released = releases
+            .into_iter()
+            .map(|release| self.release_saved_direct_queue(card, Some(release)))
+            .collect::<Vec<_>>();
+        Task::batch(released.into_iter().chain([written]))
     }
 
     /// Puts the pane of a conversation the service must prepare in place at
@@ -3734,13 +3751,18 @@ impl Cagents {
         }
         // Showing the other pane may leave this strip, which then can no
         // longer take this pane's close from its widget.
-        let (_, reveal) = self.reveal_conversation_card(existing, session);
+        let (revealed, reveal) = self.reveal_conversation_card(existing, session);
+        let written = if revealed {
+            self.return_kept_text(existing)
+        } else {
+            Task::none()
+        };
         let close = if self.workspace.order().any(|id| id == card) {
             self.close_card_unasked(card)
         } else {
             self.retire_offstrip_card(card)
         };
-        Task::batch([reveal, close])
+        Task::batch([reveal, written, close])
     }
 
     /// Starts the prepared `session` in the pane put in place for it, which

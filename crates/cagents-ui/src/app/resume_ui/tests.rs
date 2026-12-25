@@ -2326,6 +2326,7 @@ fn preparation_rechecks_a_conversation_opened_while_waiting() {
         closed_at_unix_ms: unix_millis(),
         ..Default::default()
     };
+    closed_with(&mut app, &entry, "");
     Arc::make_mut(&mut app.durable)
         .kept_chat_drafts
         .insert(source, kept);
@@ -2363,7 +2364,7 @@ fn preparation_rechecks_a_conversation_opened_while_waiting() {
     assert!(!app.chat_start_began(card));
     assert!(!app.chat_close_owned(existing));
     // The placeholder was never the conversation's pane: there is nothing
-    // of it to reopen, and the kept draft stays where it was.
+    // of it to reopen, and it keeps no draft of its own.
     assert!(
         app.recently_closed
             .iter()
@@ -2393,18 +2394,17 @@ fn preparation_rechecks_a_conversation_opened_while_waiting() {
     )));
     drop(app.update(Message::CommitClose(repeated)));
     assert_eq!(app.chat_waiting_to_save(existing).messages, [still_held]);
+    // The person asked for this chat, so what they had not sent in it is in
+    // the pane they were taken to, once and in the order it was written.
     assert_eq!(
         app.chat_composer_text(existing).unwrap().trim(),
-        "Held text\nAlready working here"
+        "Unsent question\nHeld text\nAlready working here"
     );
     assert_eq!(
         app.persistent_workspace().chat_draft_attachments[&existing],
         unseen.attachments
     );
-    assert_eq!(
-        app.durable.kept_chat_drafts[&source].text,
-        "Unsent question"
-    );
+    assert!(app.durable.kept_chat_drafts[&source].text.is_empty());
 }
 
 #[test]
@@ -4889,12 +4889,64 @@ fn unsent_text_stays_kept_while_the_agent_of_a_gone_folder_would_not_stop() {
     app.active_workspace = Some(here);
 
     list_kept(&mut app);
+    assert_eq!(row_label(&app, card), Some("Unsent message"));
+    let shown = picker_texts(&mut app, 1100.0).join("\n");
+    assert!(
+        shown.contains("opens read-only. Its unsent message stays kept."),
+        "{shown}"
+    );
+    assert!(!shown.contains("opens in a new chat"), "{shown}");
+
     drop(app.update_resume(Action::Resume(card)));
-    assert!(app.kept_chat_entry(card).is_some());
+    let reader = app.workspace.focused().unwrap();
+    assert_ne!(reader, card);
+    assert!(
+        app.durable.local_only_cards.contains(&reader),
+        "it opened to read"
+    );
+    assert_eq!(app.held_chat_draft(reader), None);
+    assert_eq!(app.durable.kept_chat_drafts[&card].text, "Only once");
+}
+
+/// What the picker says on screen in a window `width` wide.
+fn picker_texts(app: &mut Cagents, width: f32) -> Vec<String> {
+    (app.window_geometry.width, app.window_geometry.height) = (width, 900.0);
+    super::super::chat_ui::tests::texts(
+        app.resume_dialog().expect("the picker is open"),
+        iced::Size::new(width, 900.0),
+    )
+}
+
+fn count_of(shown: &[String], said: &str) -> usize {
+    shown.iter().filter(|text| text.contains(said)).count()
+}
+
+/// The row says that a message was not sent, and the preview, or the lines
+/// under a narrow list, shows the message without saying either again.
+#[test]
+fn an_unsent_message_is_said_once_beside_its_row() {
+    let directory = tempfile::tempdir().unwrap();
+    for (entry, wide, narrow, new_chat) in [
+        // Listed by how its message begins, with all of it in the preview.
+        (never_started(directory.path()), 2, 1, 1),
+        (saved(directory.path()), 1, 1, 0),
+    ] {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        closed_with(&mut app, &entry, "Plan the garden\nthen the shed");
+        list_kept(&mut app);
+        let shown = picker_texts(&mut app, 1100.0);
+        assert_eq!(count_of(&shown, "Unsent message"), 1, "{shown:?}");
+        assert_eq!(count_of(&shown, "Plan the garden"), wide, "{shown:?}");
+        assert_eq!(count_of(&shown, "then the shed"), 1, "{shown:?}");
+        assert_eq!(count_of(&shown, "New chat"), new_chat, "{shown:?}");
+        let shown = picker_texts(&mut app, 600.0);
+        assert_eq!(count_of(&shown, "Unsent message"), 1, "{shown:?}");
+        assert_eq!(count_of(&shown, "Plan the garden"), narrow, "{shown:?}");
+    }
 }
 
 #[test]
-fn unsent_text_past_its_time_or_of_a_chat_open_again_is_not_offered() {
+fn unsent_text_past_its_time_is_not_offered() {
     let directory = tempfile::tempdir().unwrap();
     let mut app = crate::app::tests::context_inspector_test_app(false);
     let old = never_started(directory.path());
@@ -4904,24 +4956,112 @@ fn unsent_text_past_its_time_or_of_a_chat_open_again_is_not_offered() {
         .get_mut(&old.card)
         .unwrap()
         .closed_at_unix_ms = unix_millis() - crate::model::KeptChatDraft::RETENTION_MS - 1;
-    let entry = saved(directory.path());
-    closed_with(&mut app, &entry, "Waits for its chat to close");
-    let open = CardId::new();
-    let durable = Arc::make_mut(&mut app.durable);
-    durable.cards.push(CardState {
-        id: open,
-        generation: durable.generation,
-        title: entry.title.clone(),
-        width_fraction: 0.5,
-        existence: Existence::Open,
-        kind: CardKind::Chat(entry.session.clone()),
-    });
 
     list_kept(&mut app);
-    assert_eq!(app.resume_ui.rows.len(), 1);
-    assert_eq!(app.resume_ui.rows[0].card, open);
-    assert_eq!(row_label(&app, open), Some("Open"));
-    assert!(app.kept_chat_entry(entry.card).is_some(), "still kept");
+    assert!(app.resume_ui.rows.is_empty());
+}
+
+/// What was written in a pane closed here is found on the row of the pane
+/// that has the chat now, even where `/resume` was typed in that one, and
+/// going there brings it back.
+#[test]
+fn unsent_text_of_a_chat_open_again_is_found_on_its_row() {
+    use super::super::chat_ui::tests::live_chat_in;
+
+    let directory = tempfile::tempdir().unwrap();
+    for asked_there in [false, true] {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let id = Some("f0e49307-af96-4edd-b23f-60b185fe4fea");
+        let open = live_chat_in(&mut app, Provider::Claude, directory.path(), id);
+        let mut entry = SavedConversation {
+            session: saved_chat(&app, open).unwrap(),
+            ..saved(directory.path())
+        };
+        let here = SavedConversation {
+            card: open,
+            open: true,
+            ..entry.clone()
+        };
+        entry.session.id = TerminalId::new();
+        closed_with(&mut app, &entry, "Ask about the zeppelin invoice");
+
+        if asked_there {
+            app.resume_ui.open = true;
+            app.resume_ui.asked_from = Some(open);
+            let generation = app.resume_ui.generation;
+            list(&mut app, generation, vec![here]);
+        } else {
+            list_kept(&mut app);
+        }
+        assert_eq!(app.resume_ui.rows.len(), 1);
+        assert_eq!(row_label(&app, open), Some("Unsent message"));
+        let _ = app.update_resume(Action::Query("zeppelin".into()));
+        assert_eq!(app.resume_ui.visible.len(), 1);
+
+        let panes = app.workspace.order().count();
+        drop(app.update_resume(Action::Resume(open)));
+        assert_eq!(app.workspace.order().count(), panes);
+        assert_eq!(
+            app.chat_composer_text(open).unwrap().trim(),
+            "Ask about the zeppelin invoice"
+        );
+        assert!(app.kept_chat_entry(entry.card).is_none());
+    }
+}
+
+/// This window can't go to a chat another one has open, but it has the words
+/// written for it here: choosing the chat copies them, and they stay kept.
+#[test]
+fn unsent_text_of_a_chat_open_in_another_window_is_found_and_copied() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let earlier = saved(directory.path());
+    closed_with(&mut app, &earlier, "Ask about the zeppelin\nand its price");
+    let later = SavedConversation {
+        card: CardId::new(),
+        ..earlier.clone()
+    };
+    closed_with(&mut app, &later, "Then the shed");
+    Arc::make_mut(&mut app.durable)
+        .kept_chat_drafts
+        .get_mut(&earlier.card)
+        .unwrap()
+        .closed_at_unix_ms -= 60_000;
+    let before = app.durable.kept_chat_drafts.clone();
+    let there = SavedConversation {
+        card: CardId::new(),
+        open: true,
+        ..earlier.clone()
+    };
+    app.resume_ui.open = true;
+    let generation = app.resume_ui.generation;
+    list(&mut app, generation, vec![there.clone()]);
+    assert_eq!(row_label(&app, there.card), Some("Unsent message"));
+    let shown = picker_texts(&mut app, 1100.0);
+    assert_eq!(count_of(&shown, "Choose it to copy this message."), 1);
+    let _ = app.update_resume(Action::Query("zeppelin".into()));
+    assert_eq!(app.resume_ui.visible.len(), 1);
+
+    let panes = app.workspace.order().count();
+    let task = app.update_resume(Action::Resume(there.card));
+    let mut actions = cosmic::iced::runtime::task::into_stream(task).unwrap();
+    let action = cosmic::iced::futures::executor::block_on(actions.next());
+    let Some(iced::runtime::Action::Clipboard(iced::runtime::clipboard::Action::Write {
+        contents,
+        ..
+    })) = action
+    else {
+        panic!("the words are copied");
+    };
+    assert_eq!(
+        contents,
+        "Ask about the zeppelin\nand its price\nThen the shed"
+    );
+    assert_eq!(app.durable.kept_chat_drafts, before);
+    assert_eq!(app.workspace.order().count(), panes);
+    assert!(!app.resume_ui.open);
+    let said = &app.status.as_ref().unwrap().message;
+    assert!(said.contains("its unsent message was copied"), "{said}");
 }
 
 #[test]
@@ -4959,6 +5099,6 @@ fn unsent_work_counts_the_queue_and_files_and_says_when_it_may_have_gone() {
         .chain(&work.words)
         .map(String::len)
         .sum();
-    assert!(kept < 20_000, "the preview and search hold {kept} bytes");
+    assert!(kept < 4_000, "the preview and search hold {kept} bytes");
     assert!(unsent::Unsent::of(&Default::default(), false).is_none());
 }

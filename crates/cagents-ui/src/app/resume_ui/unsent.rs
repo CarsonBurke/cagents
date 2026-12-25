@@ -11,12 +11,13 @@ use crate::model::KeptChatDraft;
 const SHOWN_CHARS: usize = 2_000;
 /// The most messages, and the most files, it names.
 const SHOWN_ITEMS: usize = 20;
-/// The most of a draft a search looks in.
-const SEARCHED_CHARS: usize = 16 * 1024;
+/// The most of it a search looks in, as of what a transcript's messages
+/// asked: each row in view is looked through again whenever it is drawn.
+const SEARCHED_CHARS: usize = 1_500;
 /// The most of a message's first line that names a chat never started.
 const TITLE_CHARS: usize = 120;
 
-/// The unsent work of one closed chat, no more of it than the picker needs.
+/// The unsent work of one conversation, no more of it than the picker needs.
 /// It holds the reader's private words, so it has no `Debug` that could put
 /// them in a log.
 pub(super) struct Unsent {
@@ -48,6 +49,13 @@ fn files(draft: &KeptChatDraft, returned: bool) -> impl Iterator<Item = &chat::A
         .chain(&draft.attachments)
 }
 
+/// Whether the conversation may have received some of `draft` as it closed.
+fn in_doubt(draft: &KeptChatDraft, returned: bool) -> bool {
+    // A queue nobody saw the end of may have been sent.
+    let queue = !returned && draft.confirmed_waiting.is_none() && !draft.waiting.is_empty();
+    draft.sending || !draft.unconfirmed.is_empty() || queue
+}
+
 /// Whether `draft` has been kept for as long as one is, so it is let go.
 pub(super) fn expired(draft: &KeptChatDraft) -> bool {
     unix_millis().saturating_sub(draft.closed_at_unix_ms) > KeptChatDraft::RETENTION_MS
@@ -56,12 +64,21 @@ pub(super) fn expired(draft: &KeptChatDraft) -> bool {
 impl Unsent {
     /// What `draft` holds, or `None` for no words and no file.
     pub(super) fn of(draft: &KeptChatDraft, returned: bool) -> Option<Self> {
+        Self::of_all(&[draft], returned)
+    }
+
+    /// The same of several drafts of one conversation, oldest first.
+    fn of_all(drafts: &[&KeptChatDraft], returned: bool) -> Option<Self> {
+        let written = || {
+            drafts
+                .iter()
+                .flat_map(move |draft| messages(draft, returned))
+        };
         let begins = |text: &str| text.chars().take(SHOWN_CHARS).collect::<String>();
-        let shown: Vec<_> = messages(draft, returned)
-            .take(SHOWN_ITEMS)
-            .map(begins)
-            .collect();
-        let files: Vec<_> = files(draft, returned)
+        let shown: Vec<_> = written().take(SHOWN_ITEMS).map(begins).collect();
+        let files: Vec<_> = drafts
+            .iter()
+            .flat_map(|draft| files(draft, returned))
             .take(SHOWN_ITEMS)
             .map(chat::Attachment::label)
             .collect();
@@ -70,11 +87,7 @@ impl Unsent {
         }
         let mut left = SEARCHED_CHARS;
         let mut words = Vec::new();
-        for text in files
-            .iter()
-            .map(String::as_str)
-            .chain(messages(draft, returned))
-        {
+        for text in files.iter().map(String::as_str).chain(written()) {
             if left == 0 {
                 break;
             }
@@ -82,14 +95,11 @@ impl Unsent {
             left -= text.chars().count();
             words.push(text);
         }
-        // A queue nobody saw the end of may have been sent.
-        let queue_in_doubt =
-            !returned && draft.confirmed_waiting.is_none() && !draft.waiting.is_empty();
         Some(Self {
             messages: shown,
             files,
             words,
-            doubtful: draft.sending || !draft.unconfirmed.is_empty() || queue_in_doubt,
+            doubtful: drafts.iter().any(|draft| in_doubt(draft, returned)),
         })
     }
 
@@ -148,13 +158,81 @@ impl Cagents {
         self.conversation_holder(&entry.session, true).is_none()
     }
 
-    /// What the row of the closed chat `entry` says it had not sent.
+    /// What the row of the chat `entry` says was not sent: what it kept when
+    /// it closed, or, where it is open again, what panes closed here still
+    /// keep for it. The queue of one of those doesn't come back to an open
+    /// chat, so it isn't offered there.
     pub(super) fn unsent_work(&self, entry: &SavedConversation) -> Option<Unsent> {
+        if entry.open {
+            return Unsent::of_all(&self.kept_for_open_chat(entry), true);
+        }
         if !self.offers_unsent_work(entry) {
             return None;
         }
         let draft = self.durable.kept_chat_drafts.get(&entry.card)?;
         Unsent::of(draft, self.kept_queue_returned(entry.card, draft))
+    }
+
+    /// The drafts panes closed here keep for the open chat `entry`, oldest
+    /// first.
+    fn kept_for_open_chat(&self, entry: &SavedConversation) -> Vec<&KeptChatDraft> {
+        let mut kept = if self.open_outside_window(entry) {
+            self.kept_text_of(&entry.session)
+        } else {
+            self.existing_conversation_card(&entry.session, None)
+                .map_or_else(Vec::new, |card| self.kept_text_for(card))
+        };
+        kept.sort_unstable();
+        kept.iter()
+            .filter_map(|(_, card)| self.durable.kept_chat_drafts.get(card))
+            .collect()
+    }
+
+    /// Copies the words kept here for the chat `entry`, which another window
+    /// has open, so the person can go on with them there. They stay kept: a
+    /// copy is easily lost. `None` where no words are kept.
+    pub(super) fn copy_unsent_words(&mut self, entry: &SavedConversation) -> Option<Task<Message>> {
+        let kept = self.kept_for_open_chat(entry);
+        let words: Vec<_> = kept
+            .iter()
+            .flat_map(|draft| messages(draft, true))
+            .collect();
+        if words.is_empty() {
+            return None;
+        }
+        let words = words.join("\n");
+        let mut said = "This chat is open in another window, so its unsent message was copied. Paste it there.".to_owned();
+        if kept.iter().any(|draft| files(draft, true).next().is_some()) {
+            said.push_str(" Its files stay kept here.");
+        }
+        if kept.iter().any(|draft| in_doubt(draft, true)) {
+            said.push_str(" It may have been sent already, so check the chat first.");
+        }
+        let copied = self.handle_chat_ui(chat_ui::Action::CopyLiteral(words));
+        self.close_resume();
+        self.status = Some(TransientNotice::success(Raised::Asked, said));
+        Some(copied)
+    }
+
+    /// What opening the closed chat of `row`, whose folder is gone, does with
+    /// its unsent message while its agent isn't known to have stopped. Until
+    /// then the message can't go to a new chat, as the agent may yet send
+    /// what waited.
+    pub(super) fn unsent_while_agent_runs(&self, row: &Row) -> Option<&'static str> {
+        let Source::Saved(entry) = &row.source else {
+            return None;
+        };
+        if row.unsent.is_none()
+            || self.recoverable_queued_draft(entry).is_some()
+            || !self.has_background_close(&entry.session)
+        {
+            return None;
+        }
+        Some(if entry.session.launch.reads_history_once_gone() {
+            "Its folder no longer exists, so it opens read-only. Its unsent message stays kept."
+        } else {
+            "Its folder no longer exists, but its agent hasn't stopped yet."
+        })
     }
 
     /// The open pane that holds the conversation of `session`, or is being

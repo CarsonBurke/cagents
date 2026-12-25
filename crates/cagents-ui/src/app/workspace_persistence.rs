@@ -793,7 +793,7 @@ impl Cagents {
         let focus = Task::batch([arrived, self.focus_workspace_card(id)]);
         // Attention belongs to the native parent. Reveal its transcript before
         // acknowledging it, but only after navigation has actually succeeded.
-        let (transcript, read) = if self.workspace.focused() == Some(id) {
+        let (transcript, read, written) = if self.workspace.focused() == Some(id) {
             self.input_focus.hover_focus = None;
             let parent = match self.cards.get(&id) {
                 Some(CardRuntime::Chat(runtime)) => Some(runtime.target),
@@ -802,11 +802,14 @@ impl Cagents {
             let transcript = parent.map_or_else(Task::none, |target| {
                 self.handle_chat_ui(chat_ui::Action::SelectSubagent(target, None))
             });
-            (transcript, self.mark_cards_read(vec![id]))
+            // What was written for it in a pane since closed comes with it, by
+            // whichever way the person goes back.
+            let written = self.return_kept_text(id);
+            (transcript, self.mark_cards_read(vec![id]), written)
         } else {
-            (Task::none(), Task::none())
+            (Task::none(), Task::none(), Task::none())
         };
-        Task::batch([scope, focus, transcript, read])
+        Task::batch([scope, focus, transcript, read, written])
     }
 
     /// The user has read `card`'s update.

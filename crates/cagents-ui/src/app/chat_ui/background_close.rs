@@ -2458,15 +2458,15 @@ impl Cagents {
         let existing = waiting.or_else(|| self.existing_refused_actor_pane(&session));
         if let Some(card) = existing {
             let (revealed, task) = self.reveal_conversation_card(card, &session);
-            if revealed {
-                self.close_resume();
-                if !held && waiting.is_none() {
-                    self.take_close_failure(id);
-                }
-            } else {
+            if !revealed {
                 self.report_conversation_scope_refusal();
+                return task;
             }
-            return task;
+            self.close_resume();
+            if !held && waiting.is_none() {
+                self.take_close_failure(id);
+            }
+            return Task::batch([task, self.return_kept_text(card)]);
         }
         if held {
             self.refuse_workspace_write();
@@ -4552,6 +4552,39 @@ mod tests {
             Some(reason)
         );
         assert!(app.chat_ui.refusals_to_show.is_empty());
+    }
+
+    /// Going from the refusal's notice to a pane that has the conversation
+    /// brings along what was not sent as the other closed.
+    #[test]
+    fn a_refused_close_brings_its_unsent_text_to_the_pane_it_goes_to() {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let directory = tempfile::tempdir().unwrap();
+        let existing = super::super::tests::live_chat_in(
+            &mut app,
+            Provider::Codex,
+            directory.path(),
+            Some("another"),
+        );
+        let (closed, target, source) = closing_chat(&mut app, directory.path());
+        let refused = Err("Stop was refused in the fixture.".into());
+        drop(app.update(Message::ChatUi(Action::Retired(target, refused))));
+        app.card_state_mut(existing).unwrap().kind = CardKind::Chat(source.clone());
+        Arc::make_mut(&mut app.durable).kept_chat_drafts.insert(
+            closed,
+            crate::model::KeptChatDraft {
+                text: "Only once".into(),
+                closed_at_unix_ms: crate::app::unix_millis(),
+                ..Default::default()
+            },
+        );
+
+        drop(app.reopen_refused_close(source.id));
+        assert_eq!(
+            app.chat_composer_text(existing).unwrap().trim(),
+            "Only once"
+        );
+        assert!(!app.durable.kept_chat_drafts.contains_key(&closed));
     }
 
     #[test]

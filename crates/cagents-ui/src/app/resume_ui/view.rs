@@ -420,7 +420,7 @@ impl Cagents {
         let content = self.resume_row_content(row, now, search);
         let button = widget::button::custom(content)
             .id(row_id(row.card))
-            .name(format!("Resume {}", row.title))
+            .name(choosing_name(row))
             .selected(selected)
             .class(sidebar::navigation_row_style(selected))
             .padding(0)
@@ -456,7 +456,7 @@ impl Cagents {
             .map(|row| {
                 widget::button::custom(self.resume_row_content(row, now, None))
                     .id(widget::Id::new(format!("start.resume.{}", row.card)))
-                    .name(format!("Resume {}", row.title))
+                    .name(choosing_name(row))
                     .class(sidebar::navigation_row_style(false))
                     .padding(0)
                     .width(Length::Fill)
@@ -560,12 +560,14 @@ impl Cagents {
         &'static str,
         fn(&cosmic::Theme) -> iced::widget::text::Style,
     )> {
-        if row.elsewhere {
+        // First, as it is what sets the chat apart from others open again; the
+        // preview says where it is open.
+        if let Some(unsent) = &row.unsent {
+            Some((unsent.label(), design::accent_text))
+        } else if row.elsewhere {
             Some(("Open elsewhere", design::warning_text))
         } else if row.open {
             Some(("Open", design::accent_text))
-        } else if let Some(unsent) = &row.unsent {
-            Some((unsent.label(), design::accent_text))
         } else if self.resume_ui.missing.contains(&row.directory) {
             Some(("Folder missing", design::warning_text))
         } else if row.held {
@@ -584,17 +586,34 @@ impl Cagents {
     ) -> Option<(String, fn(&cosmic::Theme) -> iced::widget::text::Style)> {
         if row.elsewhere {
             return Some((
-                "Open in another window. Continue it there.".to_owned(),
+                if row.copies_unsent_words() {
+                    "Open in another window. Choose it to copy this message."
+                } else if row.unsent.is_some() {
+                    "Open in another window. Close it there to get these files here."
+                } else {
+                    "Open in another window. Continue it there."
+                }
+                .to_owned(),
                 design::warning_text,
             ));
         }
         if row.open {
             return Some((
-                "Already open. Resuming switches to it.".to_owned(),
+                if row.unsent.is_some() {
+                    "Already open. Resuming brings this message to it."
+                } else {
+                    "Already open. Resuming switches to it."
+                }
+                .to_owned(),
                 design::accent_text,
             ));
         }
-        resume_warning(row, now, self.resume_ui.missing.contains(&row.directory))
+        let missing = self.resume_ui.missing.contains(&row.directory);
+        missing
+            .then(|| self.unsent_while_agent_runs(row))
+            .flatten()
+            .map(str::to_owned)
+            .or_else(|| resume_warning(row, now, missing))
             .map(|text| (text, design::warning_text as fn(&_) -> _))
     }
 
@@ -616,11 +635,18 @@ impl Cagents {
                 .into()
         }));
         // The unsent message takes the place of one line of the last exchange,
-        // so there are as many as the panel keeps room for.
-        let unsent: Option<Element<'a, Message>> = row.unsent.as_ref().and_then(|unsent| {
-            let text = format!("{}: {}", unsent.label(), unsent.beginning()?);
-            Some(FadeText::caption(text).width(Length::Fill).into())
-        });
+        // so there are as many as the panel keeps room for. A chat never
+        // started has it as its title, just above.
+        let unsent: Option<Element<'a, Message>> = row
+            .unsent
+            .as_ref()
+            .and_then(unsent::Unsent::beginning)
+            .filter(|beginning| *beginning != row.title)
+            .map(|beginning| {
+                FadeText::caption(format!("Wrote: {beginning}"))
+                    .width(Length::Fill)
+                    .into()
+            });
         lines.extend(unsent.into_iter().chain(resume_exchange(row)).take(2));
         widget::column::with_children(lines)
             .spacing(space::XXS)
@@ -729,8 +755,20 @@ impl Cagents {
 
     fn resume_preview_heading<'a>(&'a self, row: &'a Row, now: i64) -> Element<'a, Message> {
         let muted = cosmic::theme::Text::Custom(design::muted_text);
+        // A chat never started is listed by what the preview shows in full
+        // just below.
+        let named_by_message = row
+            .unsent
+            .as_ref()
+            .and_then(unsent::Unsent::beginning)
+            .is_some_and(|beginning| row.never_started() && beginning == row.title);
+        let title = if named_by_message {
+            crate::workspace_model::NEW_CHAT
+        } else {
+            row.title.as_str()
+        };
         let mut lines: Vec<Element<'a, Message>> = vec![
-            FadeText::heading(&row.title).lines(2).into(),
+            FadeText::heading(title).lines(2).into(),
             FadeText::caption(resume_identity(row).join(" · "))
                 .width(Length::Fill)
                 .into(),
@@ -775,14 +813,21 @@ impl Cagents {
         let Some(unsent) = &row.unsent else {
             return self.resume_conversation(row);
         };
-        let mut parts = vec![unsent_card(unsent)];
-        if !row.never_started() {
-            parts.push(self.resume_conversation(row));
+        if row.never_started() {
+            return unsent_text(unsent);
         }
-        widget::column::with_children(parts)
-            .spacing(space::M)
-            .width(Length::Fill)
-            .into()
+        widget::column::with_children(vec![
+            // The row says that it was not sent. This tells it from the
+            // conversation below it.
+            design::caption("You wrote")
+                .class(cosmic::theme::Text::Custom(design::muted_text))
+                .into(),
+            unsent_text(unsent),
+            self.resume_conversation(row),
+        ])
+        .spacing(space::M)
+        .width(Length::Fill)
+        .into()
     }
 
     /// How the conversation went, as its pane shows it: the reader's first
@@ -902,9 +947,10 @@ impl Cagents {
             // nothing to choose or resume, and without places to look Tab
             // has nowhere to go.
             let listed = !state.visible.is_empty();
+            let copies = state.selected_row().is_some_and(Row::copies_unsent_words);
             let hints: [(&[&str], &str, bool); 4] = [
                 (&["Up", "Down"], "choose", listed),
-                (&["Enter"], "resume", listed),
+                (&["Enter"], if copies { "copy" } else { "resume" }, listed),
                 (&["Tab"], "where to look", state.scope.is_some()),
                 (&["Escape"], "close", true),
             ];
@@ -1039,18 +1085,27 @@ fn bubble(text: FadeText<'_>) -> Element<'_, Message> {
     .into()
 }
 
-/// What a chat had not sent, set apart from what was said in it.
-fn unsent_card(unsent: &unsent::Unsent) -> Element<'_, Message> {
-    let mut parts: Vec<Element<'_, Message>> = vec![
-        design::caption(unsent.label())
-            .class(cosmic::theme::Text::Custom(design::accent_text))
-            .into(),
-    ];
-    parts.extend(unsent.messages.iter().map(|text| {
-        crate::ui_controls::fade_text(text.as_str())
-            .lines(UNSENT_LINES)
-            .into()
-    }));
+/// What pressing the row of a chat does, for a reader who hears it.
+fn choosing_name(row: &Row) -> String {
+    if row.copies_unsent_words() {
+        format!("Copy the unsent message of {}", row.title)
+    } else {
+        format!("Resume {}", row.title)
+    }
+}
+
+/// What a chat had not sent: its messages, then the names of its files.
+fn unsent_text(unsent: &unsent::Unsent) -> Element<'_, Message> {
+    let mut parts: Vec<Element<'_, Message>> = unsent
+        .messages
+        .iter()
+        .map(|text| {
+            crate::ui_controls::fade_text(text.as_str())
+                .lines(UNSENT_LINES)
+                .width(Length::Fill)
+                .into()
+        })
+        .collect();
     if !unsent.files.is_empty() {
         parts.push(
             FadeText::caption(unsent.files.join(", "))
@@ -1059,15 +1114,10 @@ fn unsent_card(unsent: &unsent::Unsent) -> Element<'_, Message> {
                 .into(),
         );
     }
-    widget::container(
-        widget::column::with_children(parts)
-            .spacing(space::S)
-            .width(Length::Fill),
-    )
-    .class(design::surface(None, [design::RADIUS_M; 4], true))
-    .padding([space::S, space::M])
-    .width(Length::Fill)
-    .into()
+    widget::column::with_children(parts)
+        .spacing(space::S)
+        .width(Length::Fill)
+        .into()
 }
 
 /// What may stop a conversation that is not open here from resuming as
@@ -1120,7 +1170,7 @@ fn resume_facts(row: &Row, now: i64) -> Vec<String> {
     }
     facts.extend(row.bytes.map(chat::approximate_size));
     if row.updated_at_unix_ms > 0 {
-        let what = if row.unsent.is_some() {
+        let what = if row.unsent.is_some() && !row.open {
             "closed"
         } else {
             "active"
