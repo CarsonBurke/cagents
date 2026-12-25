@@ -11,6 +11,19 @@ pub(super) struct OpenedByPage {
     pub(super) background: bool,
     /// The window it has open already. Without one, its address opens afresh.
     pub(super) window: Option<crate::browser::PageWindow>,
+    /// The address didn't lead where it means when that window went there, so
+    /// the window goes again.
+    pub(super) again: bool,
+}
+
+/// An address made to lead to the computer it means.
+pub(super) struct Carried {
+    pub(super) url: Url,
+    /// Whether the address as it was given didn't lead there until now.
+    #[cfg(target_os = "linux")]
+    pub(super) late: bool,
+    /// Carries the device's port, where it has one, while the window is open.
+    pub(super) task: Task<Message>,
 }
 
 impl Cagents {
@@ -1548,7 +1561,9 @@ impl Cagents {
         if url.scheme() == "file" {
             return self.open_document_link(self.placement_anchor(), url.as_str());
         }
-        let Some((url, carried)) = self.carry_device_port(url) else {
+        let Some(Carried { url, task, .. }) =
+            self.carry_device_port(url, crate::device::loopback::open)
+        else {
             return Task::none();
         };
         let open = match destination {
@@ -1558,20 +1573,51 @@ impl Cagents {
                 cosmic::task::future(async move { Message::ExternalLinkOpened(opened.await) })
             }
         };
-        Task::batch([carried, open])
+        Task::batch([task, open])
     }
 
-    /// Makes a link to `localhost` in a device's window reach that device,
-    /// where it was written, rather than this computer. Answers what to open
-    /// and the task that carries it there while the window is open, or
-    /// `None` once it has said why that can't be.
-    fn carry_device_port(&mut self, url: Url) -> Option<(Url, Task<Message>)> {
+    /// Opens `url`, chosen on a page a browser pane shows.
+    pub(super) fn open_page_link(
+        &mut self,
+        url: Url,
+        destination: LinkOpenDestination,
+    ) -> Task<Message> {
+        let Some(Carried { url, task, .. }) =
+            self.carry_device_port(url, crate::device::loopback::open_shown)
+        else {
+            return Task::none();
+        };
+        let open = match destination {
+            LinkOpenDestination::IntegratedBrowser => self.add_browser(url),
+            LinkOpenDestination::SystemDefault => self.open_external_url(url),
+        };
+        Task::batch([task, open])
+    }
+
+    /// Makes a `localhost` address in a device's window reach that device
+    /// rather than this computer, with `open` for where the address comes
+    /// from: [`loopback::open`] for one written on the device, or
+    /// [`loopback::open_shown`] for one from a browser here. Answers `None`
+    /// once it has said why that can't be.
+    ///
+    /// [`loopback::open`]: crate::device::loopback::open
+    /// [`loopback::open_shown`]: crate::device::loopback::open_shown
+    pub(super) fn carry_device_port(
+        &mut self,
+        url: Url,
+        open: fn(&crate::device::Device, &Url) -> std::io::Result<crate::device::loopback::Opened>,
+    ) -> Option<Carried> {
         use crate::device::loopback;
 
         let Some(device) = crate::device::selected().filter(|_| loopback::is_loopback(&url)) else {
-            return Some((url, Task::none()));
+            return Some(Carried {
+                url,
+                #[cfg(target_os = "linux")]
+                late: false,
+                task: Task::none(),
+            });
         };
-        let opened = match loopback::open(device, &url) {
+        let opened = match open(device, &url) {
             Ok(opened) => opened,
             Err(error) => {
                 self.status = Some(TransientNotice::failure(
@@ -1591,10 +1637,14 @@ impl Cagents {
                 ),
             ));
         }
-        let carry = opened.carry.map_or_else(Task::none, |carry| {
-            cosmic::iced::Task::future(carry).discard()
-        });
-        Some((opened.url, carry))
+        Some(Carried {
+            #[cfg(target_os = "linux")]
+            late: opened.carry.is_some() || opened.url != url,
+            url: opened.url,
+            task: opened.carry.map_or_else(Task::none, |carry| {
+                cosmic::iced::Task::future(carry).discard()
+            }),
+        })
     }
 
     pub(super) fn open_clicked_link(&mut self, url: Url) -> Task<Message> {
@@ -1698,8 +1748,9 @@ impl Cagents {
         if self.refuse_workspace_write() {
             return Task::none();
         }
-        let (opener, background, window) = page.map_or((None, false, None), |page| {
-            (Some(page.opener), page.background, page.window)
+        let (opener, background, window, again) = page.map_or((None, false, None, false), |page| {
+            let again = page.again && page.window.is_some();
+            (Some(page.opener), page.background, page.window, again)
         });
         // The page's pane closed meanwhile, and its window goes with it.
         if opener.is_some_and(|opener| {
@@ -1755,6 +1806,9 @@ impl Cagents {
             ) {
                 Ok(mut runtime) => {
                     runtime.opener = opener;
+                    if again && let Err(error) = runtime.handle.navigate(url.clone()) {
+                        tracing::warn!(?card_id, %error, "a page's window can't go to the device's port");
+                    }
                     self.cards
                         .insert(card_id, CardRuntime::Browser(Box::new(runtime)));
                 }
