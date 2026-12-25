@@ -1825,10 +1825,10 @@ mod tests {
 
         // Narrow 236px composer content width (260px pane minus padding).
         let narrow = lay_out(236.0);
-        let [narrow_label, narrow_again, narrow_discard] = &narrow.children()[..] else {
+        let [narrow_label, narrow_again, narrow_discard] = narrow.children() else {
             panic!("expected label, Send again, Discard: {narrow:?}");
         };
-        let [_, narrow_caption] = &narrow_label.children()[..] else {
+        let [_, narrow_caption] = narrow_label.children() else {
             panic!("expected icon and caption: {narrow_label:?}");
         };
         let narrow_label = narrow_label.bounds();
@@ -1864,7 +1864,7 @@ mod tests {
 
         // Wide 600px composer: warning and buttons stay inline on one row.
         let wide = lay_out(600.0);
-        let [wide_label, wide_again, wide_discard] = &wide.children()[..] else {
+        let [wide_label, wide_again, wide_discard] = wide.children() else {
             panic!("expected label, Send again, Discard: {wide:?}");
         };
         let wide_label = wide_label.bounds();

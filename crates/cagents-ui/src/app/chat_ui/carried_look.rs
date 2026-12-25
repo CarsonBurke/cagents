@@ -319,7 +319,8 @@ impl Runtime {
         }
         // A request that still waits has just been taken to come after the
         // newest message, as nothing said where it came.
-        if (self.asked.iter()).all(|request| look.asked.contains(request)) {
+        if !self.asked.is_empty() && (self.asked.iter()).all(|request| look.asked.contains(request))
+        {
             self.asked_after.clear();
         }
         self.asked_after.extend(look.asked_after.drain(..));

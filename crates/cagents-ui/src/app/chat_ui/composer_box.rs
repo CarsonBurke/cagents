@@ -79,6 +79,13 @@ impl State {
         self.shown
     }
 
+    /// Whether the box has taken the keyboard from the window behind it.
+    /// False while [`Keyboard::Asking`] is still reading which control behind
+    /// the box had focus so closing can return there.
+    pub(in crate::app) fn holds_keyboard(&self) -> bool {
+        self.shown_card().is_some() && matches!(self.keyboard, Keyboard::Moving | Keyboard::Here)
+    }
+
     /// The card the box shows.
     pub(in crate::app) fn shown_card(&self) -> Option<CardId> {
         self.draft

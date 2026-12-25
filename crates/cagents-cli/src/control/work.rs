@@ -723,6 +723,10 @@ fn remove(
     context: &ServiceRequestContext,
 ) -> Result<CommandOutput, AppError> {
     let mut daemon = Daemon::connect_to_remove(&arguments, context)?;
+    let named = arguments
+        .project
+        .as_ref()
+        .map(|project| project.display().to_string());
     let scope = daemon.scope(arguments.project)?;
     let item = item_argument(arguments.item.expect("clap requires one without --landed"));
     let request = Request::RemovalPlan {
@@ -792,7 +796,9 @@ fn remove(
         delete_branch: arguments.delete_branch,
     }));
     let Response::Removed(removed) =
-        Daemon::connect(context, true)?.send_with(request, REMOVE_TIMEOUT, unanswered)?
+        Daemon::connect(context, true)?.send_with(request, REMOVE_TIMEOUT, |error| {
+            unanswered(error, named.as_deref())
+        })?
     else {
         return Err(AppError::new("work", "Unexpected Work board response"));
     };
@@ -803,15 +809,23 @@ fn remove(
     })
 }
 
+/// `--project` as a hint appends it to a command: `=` before a value starting
+/// with `-` so clap does not read a flag, shell-quoted when needed.
+fn format_project(value: &str) -> String {
+    let separator = if value.starts_with('-') { '=' } else { ' ' };
+    format!(" --project{separator}{}", super::format::shell_word(value))
+}
+
 /// A removal's failed request. Without an answer it may still be running.
-fn unanswered(error: ControlError) -> AppError {
+fn unanswered(error: ControlError, project: Option<&str>) -> AppError {
     match error {
         error if error.may_have_been_carried_out() => {
             let program = super::format::program();
+            let project = project.map(format_project).unwrap_or_default();
             AppError::new(
                 "work_removal_unanswered",
                 format!(
-                    "{error}. The removal may still finish. Check `{program} work list` and look for saved changes in `{program} work snapshots`."
+                    "{error}. The removal may still finish. Check `{program} work list{project}` and look for saved changes in `{program} work snapshots{project}`."
                 ),
             )
         }
@@ -827,8 +841,7 @@ fn snapshots(
     let mut daemon = Daemon::connect(context, false)?;
     let mut again = format!("{} work snapshots", super::format::program());
     if let Some(project) = &project {
-        again.push_str(" --project ");
-        again.push_str(&super::format::shell_word(&project.display().to_string()));
+        again.push_str(&format_project(&project.display().to_string()));
     }
     let request = Request::Snapshots {
         scope: daemon.scope(project)?,
@@ -1621,10 +1634,6 @@ fn board_human(board: &Board, listing: &Listing<'_>, now_ms: u64) -> String {
             None => format!("(project {name})"),
         });
     }
-    let format_project = |value: &str| {
-        let separator = if value.starts_with('-') { '=' } else { ' ' };
-        format!(" --project{separator}{}", super::format::shell_word(value))
-    };
     let program = listing.program;
     let projects = match (listing.project, listing.all) {
         (Some(project), _) => format_project(project),

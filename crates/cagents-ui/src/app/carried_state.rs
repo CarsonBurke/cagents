@@ -27,6 +27,7 @@ const FACETS: &[&str] = &[
     typed::UNSENT,
     typed::UNSENT_ASIDE,
     window::VIEW,
+    window::STRIP,
     places::PLACES,
     looks::PLACES,
     looks::LOOK,
@@ -80,6 +81,7 @@ pub(super) struct State {
     /// What [`Cagents::window_view_stamp`] was when the window's view was last
     /// handed over.
     view: Option<u64>,
+    strip: Option<window::Strip>,
     /// Where the lists and the keyboard were, until they are there again.
     places: crate::interaction::OwedPlaces,
     #[cfg(test)]
