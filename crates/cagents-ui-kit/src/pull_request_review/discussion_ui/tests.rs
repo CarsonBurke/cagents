@@ -2971,7 +2971,9 @@ async fn a_refused_edit_keeps_its_text_and_takes_the_comment_as_it_is_now() {
         assert!(api.updates.lock().unwrap().is_empty());
     }
 
+    state.discussion.drafts_saved = true;
     read_discussion(&mut state, changed);
+    assert!(state.drafts_need_save(), "with the comment it now changes");
     assert!(state.discussion.expanded.contains("thread"));
     save_comment(&mut state).await;
     assert_eq!(

@@ -1309,6 +1309,8 @@ impl State {
                             composer.outdated = false;
                             // A resolved one hides what there is to read.
                             self.discussion.expanded.insert(thread);
+                            // Else it would be refused once more after a restart.
+                            self.mark_draft_cache_dirty();
                         }
                         if self.edit_arrived() {
                             let opener = self.writing_opener();
