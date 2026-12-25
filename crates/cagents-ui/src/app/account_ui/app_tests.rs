@@ -834,7 +834,11 @@ fn offstrip_close_requires_original_source_but_allows_its_legitimate_exit() {
                 };
                 current.launch.arguments.push("changed-command".into());
             }
-            "kind" => state.kind = CardKind::Settings,
+            "kind" => {
+                state.kind = CardKind::Settings;
+                // Open settings read the projects' trust once.
+                drop(app.refresh_project_trust_answers());
+            }
             "closed" => {
                 state.existence = Existence::Closed {
                     tombstone: crate::model::Tombstone {
@@ -1184,6 +1188,26 @@ fn the_bar_toggles_its_popover_and_escape_closes_it_first() {
     assert!(app.account_key_event(&escape()).is_none());
 }
 
+/// Pressed again, the bar's control closes its popover and keeps the
+/// keyboard (#9081).
+#[test]
+fn closing_the_accounts_popover_by_its_control_keeps_the_keyboard_there() {
+    use crate::app::tests::Keyboard;
+    use cosmic::iced::keyboard::key::Named;
+    let mut app = context_inspector_test_app(false);
+    app.settings.show_status_bar = true;
+    let id = signed_out(&mut app);
+    // Opening it asks the provider for its usage: nothing here does.
+    drop(app.update(Message::AccountUi(Action::Popover(Some(id)))));
+    let mut keyboard = Keyboard::new(&mut app);
+    let control = widget::Id::new(BAR_CONTROL_ID);
+    assert!(keyboard.app.accounts_popup_is_open());
+    keyboard.focus(&control);
+    keyboard.press(Named::Enter);
+    assert!(!keyboard.app.accounts_popup_is_open());
+    assert_eq!(keyboard.focused(), Some(control));
+}
+
 /// The accounts popup is a chrome popup: the one popup open at a time,
 /// which a press beyond it or another popup closes, and which closes
 /// once no account is left to show.
@@ -1360,6 +1384,8 @@ fn stale_account_home_replies_cannot_update_or_open_a_replacement() {
     app.account_ui.preparing_logins.insert(owner);
     let now = app.account_ui.now_ms;
     let cards = app.durable.cards.len();
+    app.status = None;
+    app.notices.clear();
     let _ = app.update(stale_probe);
     assert_eq!(app.account_ui.now_ms, now);
     assert!(
@@ -1377,7 +1403,7 @@ fn stale_account_home_replies_cannot_update_or_open_a_replacement() {
         device: false,
         program: Err("stale failure".into()),
     }));
-    assert!(app.status.is_none());
+    assert_eq!(crate::app::tests::last_notice(&app), None);
     assert_eq!(app.durable.cards.len(), cards);
     assert!(app.account_sign_in_running(&original));
     assert!(app.account_ui.preparing_logins.contains(&owner));
@@ -1388,7 +1414,7 @@ fn stale_account_home_replies_cannot_update_or_open_a_replacement() {
         old_owner,
         Err("stale remote failure".into()),
     )));
-    assert!(app.status.is_none());
+    assert_eq!(crate::app::tests::last_notice(&app), None);
     assert_eq!(app.durable.cards.len(), cards);
 }
 
@@ -2155,6 +2181,72 @@ async fn an_account_added_from_a_terminal_joins_the_accounts_on_show() {
         drop(app.update(loaded));
         assert!(added(&app));
     }
+}
+
+/// The same for a device, whose list no tick reads: coming back to the pane
+/// from the terminal reads it, though every figure is fresh.
+#[test]
+fn a_devices_accounts_are_read_again_as_their_pane_comes_into_view() {
+    const CHILD: &str = "CAGENTS_TEST_DEVICE_ACCOUNTS_SHOWN";
+    if std::env::var_os(CHILD).is_none() {
+        let directory = tempfile::tempdir().unwrap();
+        let (_, module) = module_path!().split_once("::").unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                &format!(
+                    "{module}::a_devices_accounts_are_read_again_as_their_pane_comes_into_view"
+                ),
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("HOME", directory.path())
+            .env("XDG_CONFIG_HOME", directory.path().join("config"))
+            .env("XDG_DATA_HOME", directory.path().join("data"))
+            .env("XDG_STATE_HOME", directory.path().join("state"))
+            .env("XDG_CACHE_HOME", directory.path().join("cache"))
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+    let mut app = context_inspector_test_app(false);
+    // Nothing is due for a check of its own.
+    app.account_ui.accounts.clear();
+    app.account_ui.registry_ready = false;
+    let read = app.account_ui.discovery_generation;
+    drop(app.accounts_pane_shown_again());
+    assert_eq!(app.account_ui.discovery_generation, read);
+
+    let configuration = crate::device::configuration_path().unwrap();
+    std::fs::create_dir_all(configuration.parent().unwrap()).unwrap();
+    std::fs::write(
+        configuration,
+        br#"{"devices":[{"name":"fixture","host":"fixture.invalid"}]}"#,
+    )
+    .unwrap();
+    // Selection is configuration-only, and the read itself is dropped: no SSH
+    // is started.
+    crate::device::select(Some("fixture")).unwrap();
+    drop(app.accounts_pane_shown_again());
+    assert_ne!(app.account_ui.discovery_generation, read);
+    // Coming back while the accounts are being looked for replaces that read,
+    // so it must ask for no less: only this one looks for the agents anew.
+    let refresh = Some(crate::device_service::Operation::AccountsRefresh);
+    drop(app.locate_accounts());
+    assert_eq!(app.account_ui.device_read, refresh);
+    let read = app.account_ui.discovery_generation;
+    drop(app.accounts_pane_shown_again());
+    assert_ne!(app.account_ui.discovery_generation, read);
+    assert_eq!(app.account_ui.device_read, refresh);
+    let read = app.account_ui.discovery_generation;
+    drop(app.update(Message::AccountUi(Action::Tick)));
+    assert_eq!(app.account_ui.discovery_generation, read);
 }
 
 #[test]
@@ -5418,6 +5510,66 @@ fn a_busy_refusal_of_a_removal_keeps_the_account() {
         "{:?}",
         notice_messages(&app)
     );
+}
+
+/// The actions of an account go as its removal begins, and hand the keyboard
+/// to the row beside it, which has it still once the account is gone.
+#[test]
+fn a_removal_hands_the_keyboard_to_the_account_beside_it() {
+    use crate::app::tests::Keyboard;
+    let mut app = context_inspector_test_app(false);
+    for key in [25, 26, 27] {
+        app.account_ui.add_managed_fixture(Provider::Codex, key);
+    }
+    let rows = table::row_ids_for_test(&app.account_ui, Provider::Codex);
+    let [first, second, third] = &rows[..] else {
+        panic!("the accounts added are listed");
+    };
+    drop(app.update(Message::AccountUi(Action::OpenPane)));
+    drop(app.workspace.resize_viewport(1600.0));
+    let mut keyboard = Keyboard::new(&mut app);
+    for (removed, beside) in [(second, third), (third, first)] {
+        keyboard.focus(&table::menu_id(removed));
+        drop(
+            keyboard
+                .app
+                .remove_account_via(removed.clone(), |_| unreachable!("the task isn't run")),
+        );
+        assert_eq!(keyboard.focused(), Some(table::menu_id(beside)));
+    }
+    let mut remaining = keyboard.app.account_ui.registry.clone();
+    let key = keyboard
+        .app
+        .account_ui
+        .account(third)
+        .and_then(|state| state.account.registry_key())
+        .expect("a managed account");
+    remaining.unregister(key).unwrap();
+    drop(keyboard.app.update(Message::AccountUi(Action::Removed {
+        id: third.clone(),
+        result: Ok(Box::new((remaining, None))),
+    })));
+    assert_eq!(keyboard.focused(), Some(table::menu_id(first)));
+}
+
+/// A row that goes, as the last account is removed, hands the keyboard to Add
+/// account rather than leaving it nowhere.
+#[test]
+fn a_removed_account_hands_the_keyboard_to_add_account() {
+    use crate::app::tests::Keyboard;
+    let mut app = context_inspector_test_app(false);
+    let account = app.account_ui.add_managed_fixture(Provider::Codex, 24);
+    let mut remaining = app.account_ui.registry.clone();
+    remaining.unregister(uuid::Uuid::from_u128(24)).unwrap();
+    drop(app.update(Message::AccountUi(Action::OpenPane)));
+    drop(app.workspace.resize_viewport(1600.0));
+    let mut keyboard = Keyboard::new(&mut app);
+    keyboard.focus(&table::menu_id(&account));
+    drop(keyboard.app.update(Message::AccountUi(Action::Removed {
+        id: account,
+        result: Ok(Box::new((remaining, None))),
+    })));
+    assert_eq!(keyboard.focused(), Some(table::add_id()));
 }
 
 #[test]
@@ -10374,6 +10526,47 @@ fn cancelling_an_existing_home_returns_the_keyboard_to_add_account() {
     keyboard.update(Message::AccountUi(Action::LinkStart(Provider::Codex)));
     assert_eq!(keyboard.focused(), Some(table::link_id()));
     keyboard.update(Message::AccountUi(Action::LinkCancel));
+    assert!(keyboard.app.account_ui.table.link.is_none());
+    assert_eq!(keyboard.focused(), Some(table::add_id()));
+}
+
+/// Escape in the pane's rename or link form returns the keyboard to the
+/// control that opened it, as Cancel does, and closes a menu before a rename.
+/// A pane typed in beside it keeps the keyboard.
+#[test]
+fn escape_in_an_account_form_returns_the_keyboard() {
+    use crate::app::tests::{Keyboard, task_focuses};
+    use cosmic::iced::keyboard::key::Named;
+    let mut app = context_inspector_test_app(false);
+    let account = app.account_ui.add_managed_fixture(Provider::Codex, 23);
+    drop(app.update(Message::AccountUi(Action::OpenPane)));
+    drop(app.workspace.resize_viewport(1600.0));
+
+    app.account_ui.table.menu = Some(account.clone());
+    app.account_ui.table.rename = Some((account.clone(), "Work".into()));
+    drop(app.account_key_event(&escape()));
+    assert_eq!(app.account_ui.table.menu, None);
+    assert!(app.account_ui.table.rename.is_some());
+    let task = app
+        .account_key_event(&escape())
+        .expect("a rename answers Escape");
+    assert_eq!(app.account_ui.table.rename, None);
+    assert_eq!(
+        task_focuses(task, &table::menu_id(&account)),
+        (false, true),
+        "the pane typed in keeps the keyboard"
+    );
+
+    let mut keyboard = Keyboard::new(&mut app);
+    keyboard.update(Message::AccountUi(Action::Rename(account.clone())));
+    assert_eq!(keyboard.focused(), Some(table::rename_id()));
+    keyboard.press(Named::Escape);
+    assert_eq!(keyboard.app.account_ui.table.rename, None);
+    assert_eq!(keyboard.focused(), Some(table::menu_id(&account)));
+
+    keyboard.update(Message::AccountUi(Action::LinkStart(Provider::Codex)));
+    assert_eq!(keyboard.focused(), Some(table::link_id()));
+    keyboard.press(Named::Escape);
     assert!(keyboard.app.account_ui.table.link.is_none());
     assert_eq!(keyboard.focused(), Some(table::add_id()));
 }

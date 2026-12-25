@@ -2271,7 +2271,7 @@ fn channels_absent_from_model(
 
 mod app_sync;
 mod unsent_changes;
-pub(super) use unsent_changes::LeavingBy;
+pub(super) use unsent_changes::{CLOSE_TO_UPDATE, LeavingBy};
 
 /// Why `checkout` was refused with `error`, by what is at its path now. A
 /// missing worktree is accepted, so what is refused there is something else

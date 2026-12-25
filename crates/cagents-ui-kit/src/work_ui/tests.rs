@@ -94,11 +94,13 @@ fn board(items: Vec<Item>) -> Arc<Board> {
 
 fn version(revision: u64) -> BoardVersion {
     BoardVersion {
-        daemon: Arc::new(HostSessionProof {
-            host_session_id: crate::model::HostSessionId::from("board-test"),
-            boot_id: crate::model::BootId::from("board-test"),
-            host_incarnation: crate::model::HostIncarnation::from("board-test"),
-        }),
+        daemon: Arc::new(crate::model::DaemonRun::from(
+            crate::model::HostSessionProof {
+                host_session_id: crate::model::HostSessionId::from("board-test"),
+                boot_id: crate::model::BootId::from("board-test"),
+                host_incarnation: crate::model::HostIncarnation::from("board-test"),
+            },
+        )),
         revision,
     }
 }
@@ -460,7 +462,7 @@ fn an_older_board_never_replaces_a_newer_one() {
         ["new"]
     );
     let mut restarted = version(1);
-    Arc::make_mut(&mut restarted.daemon).host_incarnation = "new daemon".into();
+    Arc::make_mut(&mut restarted.daemon).turn = Some(crate::model::DaemonTurn::FIRST);
     state.update(Action::Watched(
         state.watch_generation(),
         Watch::Board {
@@ -1486,10 +1488,16 @@ fn a_card_says_that_its_agent_stopped() {
         ..session(id, Some(Provider::Claude), state)
     };
     let failed = agent(1, ActivityState::Idle, Standing::Failed(Failure::Crashed));
+    let left_running = agent(
+        8,
+        ActivityState::LeftRunning,
+        Standing::Failed(Failure::Failed),
+    );
     let limited = agent(2, ActivityState::Working, Standing::Limited);
     let working = agent(3, ActivityState::Working, Standing::Working);
     for (session, words) in [
         (&failed, "Crashed"),
+        (&left_running, "Failed"),
         (&limited, "Out of usage"),
         (&working, "Working"),
         (

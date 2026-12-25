@@ -154,15 +154,27 @@ fn ended_terminal(session: &crate::model::TerminalSession) -> bool {
 /// Whether a saved terminal had an agent in it that may still be there.
 pub(in crate::host) fn may_hold_agent(session: &crate::model::TerminalSession) -> bool {
     !ended_terminal(session)
+        && !matches!(
+            session.continuity,
+            crate::model::TerminalContinuity::Failed { .. }
+        )
         && (session.resume_hint.is_some()
-            || crate::agent::Provider::recognize_launch(&session.launch).is_some())
+            || crate::agent::Provider::recognize_launch(&session.launch).is_some()
+            || crate::agent_execution::console_agent(&session.launch).is_some())
+}
+
+/// A terminal left of a channel's first chat, as a title suggestion found it.
+pub(in crate::host) struct LeadingTerminal {
+    pub session: crate::model::TerminalSession,
+    /// Whether an open console agent record can name this terminal on its own.
+    pub console_named: bool,
 }
 
 /// The first chat of a channel, as a title suggestion found it.
 pub(in crate::host) struct TitleConversation {
     pub chat: crate::chat::Session,
     /// The terminals left of it, whose agents name the channel first.
-    pub leading: Vec<crate::model::TerminalSession>,
+    pub leading: Vec<LeadingTerminal>,
     /// Whether the channel shows a name.
     pub titled: bool,
 }
@@ -608,7 +620,7 @@ fn transfer_agent(
     destination: &Scope,
     recorder: &mut Recorder,
 ) -> Result<(), String> {
-    if let Some(mut agent) = pane_agent(db, pane)? {
+    if let Some(agent) = pane_agent(db, pane)? {
         if !current_agent_process(&agent, pane) && !reads_ended_run(db, &agent, pane)? {
             return Err("The agent pane changed process; refresh before moving it".into());
         }
@@ -621,20 +633,7 @@ fn transfer_agent(
         if matches!(pane.kind, crate::model::CardKind::Chat(_)) {
             super::automations::detach_automation_chat(db, &agent)?;
         }
-        agent.placement = destination.clone();
-        // Keep a daemon stop's `process_end` marker, which lives only in the
-        // stored record: moving a stopped card must not make it unclosable.
-        db.execute(
-            "UPDATE agents SET record=CASE WHEN json_extract(record,'$.process_end') IS NULL THEN ?2
-                 ELSE json_set(?2,'$.process_end',json_extract(record,'$.process_end')) END
-             WHERE id=?1",
-            params![
-                agent.id.to_string(),
-                serde_json::to_string(&agent).map_err(|error| error.to_string())?
-            ],
-        )
-        .map_err(|error| error.to_string())?;
-        recorder.agents.push(agent.id);
+        place_agent(db, agent, destination, recorder)?;
     }
     Ok(())
 }
@@ -660,6 +659,28 @@ pub(super) fn browser_pane(title: &str) -> crate::workspace_model::views::Pane {
     }
 }
 
+fn place_agent(
+    db: &Connection,
+    mut agent: crate::agent_execution::Agent,
+    destination: &Scope,
+    recorder: &mut Recorder,
+) -> Result<(), String> {
+    agent.placement = destination.clone();
+    // Keep a daemon stop's `process_end` marker, which lives only in the
+    // stored record: moving a stopped card must not make it unclosable.
+    db.execute(
+        "UPDATE agents SET record=CASE WHEN json_extract(record,'$.process_end') IS NULL THEN ?2
+             ELSE json_set(?2,'$.process_end',json_extract(record,'$.process_end')) END
+         WHERE id=?1",
+        params![
+            agent.id.to_string(),
+            serde_json::to_string(&agent).map_err(|error| error.to_string())?
+        ],
+    )
+    .map_err(|error| error.to_string())?;
+    recorder.agents.push(agent.id);
+    Ok(())
+}
 /// A channel whose view was emptied by closing its only pane, as nearly every
 /// view in a long-lived store is.
 #[cfg(test)]
@@ -921,6 +942,7 @@ pub(super) fn apply_with_chat_source(
     let stored = view.clone();
     let mut changed = false;
     let mut deferred_target = None;
+    let mut followed = Vec::new();
     match edit {
         ModelEdit::SeedView { panes, closed, .. } => {
             // Migration is additive, including old independent windows. Closed
@@ -932,6 +954,8 @@ pub(super) fn apply_with_chat_source(
                 }
             }
             for pane in panes {
+                let reopened = foreign_proof::reopened_agent_pane(transaction, pane, serving)?;
+                let pane = reopened.as_ref().map_or(pane, |(pane, _)| pane);
                 if automation_pane_hidden(transaction, pane.id)? {
                     // A restarted window can still have the pane in its
                     // local store. Acknowledge the exact stale presentation
@@ -960,10 +984,24 @@ pub(super) fn apply_with_chat_source(
                 {
                     continue;
                 }
-                changed |= view.apply(&Change::Insert {
+                // It stays with the window that has it. The channel's other
+                // panes don't wait for it.
+                if let Some(serving) = serving
+                    && !view.panes.iter().any(|existing| existing.id == pane.id)
+                    && foreign_proof::unvouched_chat(transaction, pane, serving)?
+                {
+                    tracing::warn!(
+                        pane = %pane.id,
+                        "left a chat out of its view: it has another daemon's proof"
+                    );
+                    continue;
+                }
+                let inserted = view.apply(&Change::Insert {
                     pane: pane.clone(),
                     before: None,
                 })?;
+                followed.extend(reopened.filter(|_| inserted));
+                changed |= inserted;
             }
         }
         ModelEdit::ChangeView {
@@ -1037,6 +1075,16 @@ pub(super) fn apply_with_chat_source(
                     }
                 }
                 Change::Insert { pane, .. } | Change::InsertIfEmpty { pane } => {
+                    let reopened = foreign_proof::reopened_agent_pane(transaction, pane, serving)?;
+                    let moved = reopened.clone().map(|(pane, _)| match change {
+                        Change::Insert { before, .. } => Change::Insert {
+                            pane,
+                            before: *before,
+                        },
+                        _ => Change::InsertIfEmpty { pane },
+                    });
+                    let change = moved.as_ref().unwrap_or(change);
+                    let pane = reopened.as_ref().map_or(pane, |(pane, _)| pane);
                     if let Some(reason) = refusal(transaction, scope, change)? {
                         return Err(EditError::ChangeRefused(reason));
                     }
@@ -1052,7 +1100,9 @@ pub(super) fn apply_with_chat_source(
                                     .into(),
                             ));
                         }
-                        view.apply(change)?
+                        let inserted = view.apply(change)?;
+                        followed.extend(reopened.filter(|_| inserted));
+                        inserted
                     }
                 }
                 Change::Update { before, pane }
@@ -1190,16 +1240,14 @@ pub(super) fn apply_with_chat_source(
         // Check the resulting view so ignored writes and edits to an existing
         // foreign pane's presentation still follow the normal store rules.
         for pane in &view.panes {
-            if let crate::model::CardKind::Chat(chat) = &pane.kind
-                && let Some(proof) = chat.proof.as_ref()
-                && proof != serving
-                && !stored.panes.iter().any(|prior| {
-                    prior.id == pane.id
-                        && matches!(&prior.kind,
-                        crate::model::CardKind::Chat(old)
-                            if old.id == chat.id && old.proof.as_ref() == Some(proof))
-                })
-            {
+            let refused = match stored.panes.iter().find(|prior| prior.id == pane.id) {
+                None => foreign_proof::unvouched_chat(transaction, pane, serving)?,
+                Some(prior) => matches!(&pane.kind, crate::model::CardKind::Chat(chat)
+                    if chat.proof.as_ref().is_some_and(|proof| proof != serving)
+                        && !matches!(&prior.kind, crate::model::CardKind::Chat(old)
+                            if old.id == chat.id && old.proof == chat.proof)),
+            };
+            if refused {
                 return Err(EditError::ForeignChatProof);
             }
         }
@@ -1214,6 +1262,19 @@ pub(super) fn apply_with_chat_source(
         // Remove/SeedView record closure intent while applying it. Transfers
         // retire their source placement without closing its identity.
         write_from(transaction, &stored, &view, recorder)?;
+        for (pane, previous) in followed {
+            let crate::model::CardKind::Chat(current) = pane.kind else {
+                continue;
+            };
+            // Lets the window keep what it has for the pane it wrote.
+            if current.id != previous {
+                resumed_pane::record_succession(transaction, pane.id, previous, current.id, true)?;
+            }
+            // The edit names the pane as it was asked for, so subscribers
+            // have to read the view rather than apply it.
+            recorder.chat_transfer_source =
+                Some(Box::new(ChatTransferSource { previous, current }));
+        }
         if let ModelEdit::ChangeView {
             change: Change::UpdateTerminalSource { pane, worker, .. },
             ..
@@ -1278,8 +1339,13 @@ impl Registry {
         }
         let leading = view
             .leading_terminals()
-            .map(|(_, session)| session.clone())
-            .collect();
+            .map(|(_, session)| {
+                Ok::<_, String>(LeadingTerminal {
+                    console_named: super::chat_names::console_agent_title(db, session)?.is_some(),
+                    session: session.clone(),
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
         let chat = view
             .panes
             .into_iter()
@@ -1336,25 +1402,6 @@ impl Registry {
         let view = store::read_stored(&snapshot, scope)?;
         snapshot.commit().map_err(|error| error.to_string())?;
         Ok((view, sequence))
-    }
-
-    /// Every pane of `repository`'s worktrees and channels, which closing
-    /// the project would remove, read from one WAL snapshot.
-    pub(in crate::host) fn project_panes(
-        &self,
-        repository: &std::path::Path,
-    ) -> Result<Vec<crate::workspace_model::views::Pane>, String> {
-        self.in_read_snapshot(|| {
-            let mut panes = Vec::new();
-            for scope in store::project_scopes(&self.db, repository_key(repository)?)? {
-                panes.extend(
-                    store::read_stored(&self.db, &scope)?
-                        .into_iter()
-                        .flat_map(|view| view.panes),
-                );
-            }
-            Ok(panes)
-        })
     }
 
     pub(in crate::host) fn chat_placement(
@@ -1857,7 +1904,56 @@ pub(super) fn record_channel_removal(
     channel: ChannelId,
     recorder: &mut Recorder,
 ) -> Result<(), String> {
-    record_scope_removal(db, &Scope::Channel(channel), recorder, true)
+    record_scope_removal(db, &Scope::Channel(channel), recorder, true)?;
+    rehome_shown_agents(db, channel, recorder)
+}
+
+/// Moves each agent of `channel` whose conversation is open in another view
+/// to that view. Reopening a closed chat gives it a new pane, which can be
+/// anywhere, and leaves its agent placed where it started; without that place
+/// it would count as put away and take no more work. An automation's agent is
+/// given a place by its next run.
+fn rehome_shown_agents(
+    db: &Connection,
+    channel: ChannelId,
+    recorder: &mut Recorder,
+) -> Result<(), String> {
+    use crate::agent_execution::{Agent, Origin};
+    let agents = db
+        .prepare_cached(
+            "SELECT record FROM agents
+             WHERE closed = 0 AND json_extract(record, '$.placement.Channel') = ?1",
+        )
+        .and_then(|mut statement| {
+            statement
+                .query_map([channel.to_string()], |row| row.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()
+        })
+        .map_err(|error| error.to_string())?;
+    for record in agents {
+        let agent: Agent = super::execution::decode(&record)?;
+        let Some(session) = &agent.session else {
+            continue;
+        };
+        if matches!(agent.origin, Origin::Automation { .. }) {
+            continue;
+        }
+        let mut destination = None;
+        for card in store::chat_placement(db, session.id())?.panes {
+            if let Some(scope) = owner(db, card)?
+                && scope != Scope::Channel(channel)
+                && super::execution::require_placement(db, &scope, &agent.spec.target.repository)
+                    .is_ok()
+            {
+                destination = Some(scope);
+                break;
+            }
+        }
+        if let Some(destination) = destination {
+            place_agent(db, agent, &destination, recorder)?;
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn record_project_removal(

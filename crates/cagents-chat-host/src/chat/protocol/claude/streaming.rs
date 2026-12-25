@@ -348,7 +348,7 @@ fn streamed(item: &Item, input: &StreamedInput, cwd: &Path) -> Item {
         }
         ToolProjection::Raw => return item.clone(),
     };
-    let content = match tool_content(name, input.value(), cwd) {
+    let mut content = match tool_content(name, input.value(), cwd) {
         content @ ItemContent::Command { .. } => content,
         _ => command_content(
             String::new(),
@@ -357,6 +357,16 @@ fn streamed(item: &Item, input: &StreamedInput, cwd: &Path) -> Item {
             action,
         ),
     };
+    // Where a shell command runs is said once it is whole, when its block
+    // stops or its assistant frame arrives; see `Item::being_written`.
+    if let ItemContent::Command {
+        action: CommandAction::Run,
+        working_directory,
+        ..
+    } = &mut content
+    {
+        working_directory.clear();
+    }
     shown(content)
 }
 

@@ -15,7 +15,7 @@ use crate::repository::{
     CancellationToken, DiffBasis, DiffContent, DiffRequest, RepoPath, RepositoryService,
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DiffMode {
     Inline,
     Split,
@@ -2330,6 +2330,15 @@ impl DiffModel {
         .flatten()
     }
 
+    /// Whether both sides are the same, so that there is no change at all, not
+    /// even one that isn't shown.
+    pub fn sides_match(&self) -> bool {
+        self.hunks.is_empty()
+            && self.before == self.after
+            && self.absent[0] == self.absent[1]
+            && self.executable[0] == self.executable[1]
+    }
+
     /// Whether the comparison creates or deletes the file, so that its one
     /// hunk is the whole file and is staged, unstaged or reverted as one.
     pub fn changes_existence(&self) -> bool {
@@ -2441,28 +2450,48 @@ impl DiffModel {
     /// change to the line stays in view. Past the end it is the last row,
     /// and the top when the new side has no lines. `None` without rows.
     pub fn row_at_new_line(&self, mode: DiffMode, line: u32) -> Option<usize> {
-        fn row(lines: &[Option<u32>], line: u32) -> Option<usize> {
-            if lines.is_empty() {
-                return None;
-            }
-            let Some(at) = lines
-                .iter()
-                .position(|new| new.is_some_and(|new| new >= line))
-            else {
-                return Some(if lines.iter().any(Option::is_some) {
-                    lines.len() - 1
-                } else {
-                    0
-                });
-            };
-            let deleted = lines[..at].iter().rev().take_while(|new| new.is_none());
-            Some(at - deleted.count())
-        }
-        let lines: Vec<Option<u32>> = match mode {
-            DiffMode::Inline => self.inline_rows.iter().map(|row| row.new_line).collect(),
-            DiffMode::Split => self.split_rows.iter().map(|row| row.new_line).collect(),
+        let at = self.exact_row_at_new_line(mode, line)?;
+        let new_line = |row: usize| match mode {
+            DiffMode::Inline => self.inline_rows[row].new_line,
+            DiffMode::Split => self.split_rows[row].new_line,
         };
-        row(&lines, line)
+        if new_line(at).is_none_or(|new| new < line) {
+            return Some(at);
+        }
+        let deleted = (0..at)
+            .rev()
+            .take_while(|&row| new_line(row).is_none())
+            .count();
+        Some(at - deleted)
+    }
+
+    /// The logical row that shows new-side source `line` itself, or the first
+    /// one after it, without stepping back over deleted rows above it. Past
+    /// the end it is the last row, and the top when the new side has no lines.
+    /// `None` without rows.
+    pub fn exact_row_at_new_line(&self, mode: DiffMode, line: u32) -> Option<usize> {
+        let shows = |new: Option<u32>| new.is_some_and(|new| new >= line);
+        let (found, has_new) = match mode {
+            DiffMode::Inline => (
+                self.inline_rows.iter().position(|row| shows(row.new_line)),
+                self.inline_rows.iter().any(|row| row.new_line.is_some()),
+            ),
+            DiffMode::Split => (
+                self.split_rows.iter().position(|row| shows(row.new_line)),
+                self.split_rows.iter().any(|row| row.new_line.is_some()),
+            ),
+        };
+        if let Some(at) = found {
+            return Some(at);
+        }
+        let count = self.row_count(mode);
+        if count == 0 {
+            None
+        } else if has_new {
+            Some(count - 1)
+        } else {
+            Some(0)
+        }
     }
 
     /// The logical row that shows old-side source `line`, or the first one

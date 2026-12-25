@@ -11,7 +11,11 @@ use std::{
 use crate::notifications::{Evidence, Kind};
 
 const MAX_FILES: usize = 4096;
-const MAX_LINE: usize = 256 * 1024;
+/// Codex's boundary records are small; a longer line is content.
+const MAX_CODEX_LINE: usize = 256 * 1024;
+/// A Claude prompt holds its pasted pictures, so the record that begins a
+/// turn can be as large as a request to the model.
+const MAX_CLAUDE_LINE: usize = 32 * 1024 * 1024;
 const MAX_READ: u64 = 8 * 1024 * 1024;
 const SCHEDULE_LOOKBACK: u64 = 256 * 1024;
 /// How Claude Code records its menu for a reached usage limit. It asks the
@@ -24,13 +28,25 @@ pub(super) enum Format {
     Claude,
 }
 
+impl Format {
+    /// A longer record is skipped unread.
+    fn max_line(self) -> usize {
+        match self {
+            Self::Codex => MAX_CODEX_LINE,
+            Self::Claude => MAX_CLAUDE_LINE,
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Edges {
     pub started: bool,
     pub claude_transcript: Option<(u64, u64)>,
     pub claude_baseline: bool,
+    /// Whether this read holds a record that begins a Claude turn: what the
+    /// person sent, or what Claude Code started a turn with by itself.
     pub claude_input: bool,
-    /// Whether this read's completion follows its latest root Claude input.
+    /// Whether this read's completion follows its latest such record.
     /// The live census still decides whether a turn started.
     pub claude_ordered_notice: bool,
     /// Whether Claude went on, or the user stopped it, so that an error read
@@ -180,7 +196,7 @@ impl Tails {
                     segment
                 };
                 if !cursor.skipping {
-                    if cursor.partial.len() + content.len() > MAX_LINE {
+                    if cursor.partial.len() + content.len() > format.max_line() {
                         cursor.partial.clear();
                         cursor.skipping = true;
                     } else {
@@ -190,7 +206,9 @@ impl Tails {
                 if complete {
                     if !cursor.skipping {
                         match boundary(&cursor.partial, format, claude_session) {
-                            Some(Boundary::ClaudeScheduled(at)) => {
+                            Some(Boundary::ClaudeInput {
+                                scheduled_at: Some(at),
+                            }) if cursor.baseline_partial => {
                                 cursor.last_scheduled_at = Some(at);
                             }
                             _ if cursor.baseline_partial => {}
@@ -200,7 +218,9 @@ impl Tails {
                                 // not come back after the next turn cleared it.
                                 edges.notice = None;
                             }
-                            Some(Boundary::ClaudeInput) => {
+                            Some(Boundary::ClaudeInput { scheduled_at }) => {
+                                cursor.last_scheduled_at =
+                                    scheduled_at.or(cursor.last_scheduled_at);
                                 edges.claude_input = true;
                                 edges.claude_ordered_notice = false;
                             }
@@ -240,10 +260,10 @@ impl Tails {
 }
 
 fn main_codex_rollout(file: &File) -> io::Result<Option<bool>> {
-    let mut bytes = vec![0; MAX_LINE];
+    let mut bytes = vec![0; MAX_CODEX_LINE];
     let read = file.read_at(&mut bytes, 0)?;
     let Some(end) = bytes[..read].iter().position(|byte| *byte == b'\n') else {
-        return Ok((read == MAX_LINE).then_some(false));
+        return Ok((read == MAX_CODEX_LINE).then_some(false));
     };
     let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes[..end]) else {
         return Ok(Some(false));
@@ -256,8 +276,7 @@ fn main_codex_rollout(file: &File) -> io::Result<Option<bool>> {
 
 enum Boundary {
     Started,
-    ClaudeInput,
-    ClaudeScheduled(u64),
+    ClaudeInput { scheduled_at: Option<u64> },
     ClaudeWentOn,
     Outcome(Kind, Option<String>),
 }
@@ -273,7 +292,7 @@ fn boundary(line: &[u8], format: Format, claude_session: Option<&str>) -> Option
     };
     if !markers
         .iter()
-        .any(|marker| line.windows(marker.len()).any(|bytes| bytes == *marker))
+        .any(|marker| memchr::memmem::find(line, marker).is_some())
     {
         return None;
     }
@@ -293,19 +312,20 @@ fn boundary(line: &[u8], format: Format, claude_session: Option<&str>) -> Option
             Some(Boundary::Outcome(kind, None))
         }
         Format::Claude if value["type"] == "user" => {
-            if let Some(at) = claude_session.and_then(|session| scheduled_run(&value, session)) {
-                Some(Boundary::ClaudeScheduled(at))
-            } else if value["isSidechain"] != true
-                && crate::agent::claude::stop_record(&value["message"])
-            {
+            use crate::agent::claude::{begins_turn, root_input, stop_record};
+            let message = &value["message"];
+            if value["isSidechain"] != true && stop_record(message) {
                 Some(Boundary::ClaudeWentOn)
-            } else if value["message"]["content"]
+            } else if message["content"]
                 .as_str()
                 .is_some_and(|text| text.starts_with("<command-") && text.contains(LIMIT_MENU))
             {
                 None
             } else {
-                crate::agent::claude::root_input(&value).then_some(Boundary::ClaudeInput)
+                let scheduled_at =
+                    claude_session.and_then(|session| scheduled_run(&value, session));
+                (scheduled_at.is_some() || root_input(&value) || begins_turn(&value))
+                    .then_some(Boundary::ClaudeInput { scheduled_at })
             }
         }
         Format::Claude if value["type"] == "assistant" && value["isSidechain"] != true => {
@@ -429,7 +449,7 @@ mod tests {
         assert!(!resumed.claude_input);
         let update = tails.read_claude(&file, (1, 1), false, session).unwrap();
         assert!(update.is_none());
-        assert!(!update.claude_input);
+        assert!(update.claude_input);
         assert_eq!(update.last_scheduled_at, Some(1_796_791_140_910));
 
         write!(
@@ -448,6 +468,40 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn claude_prompts_with_pasted_pictures_order_the_result_that_follows() {
+        // The larger one takes more than one read to reach its end.
+        for (picture, reads) in [(300 * 1024, 1), (MAX_READ as usize, 2)] {
+            let file = tempfile::tempfile().unwrap();
+            let mut tails = Tails::default();
+            let mut read = || tails.read_claude(&file, (1, 1), false, "session").unwrap();
+            assert!(read().is_none());
+            let prompt = serde_json::json!({
+                "type": "user", "uuid": "prompt", "message": {"role": "user", "content": [
+                    {"type": "image", "source": {
+                        "type": "base64", "media_type": "image/png", "data": "A".repeat(picture)
+                    }},
+                    {"type": "text", "text": "What is wrong here?"}
+                ]}
+            });
+            let result = serde_json::json!({
+                "type": "assistant", "uuid": "result", "message": {"stop_reason": "end_turn"}
+            });
+            (&file)
+                .write_all(format!("{prompt}\n{result}\n").as_bytes())
+                .unwrap();
+            for _ in 1..reads {
+                let partial = read();
+                assert!(!partial.claude_input);
+                assert!(partial.is_none());
+            }
+            let edges = read();
+            assert!(edges.claude_input);
+            assert!(edges.claude_ordered_notice);
+            assert_eq!(edges.notice.unwrap().key, "claude:result");
+        }
     }
 
     #[test]

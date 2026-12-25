@@ -322,7 +322,11 @@ fn merge_conflicts_expose_index_stages_and_conflict_kinds() {
             ours,
             theirs,
             worktree,
+            conflict,
         } => {
+            let conflict = conflict.expect("a conflict that can be resolved");
+            assert_eq!(conflict.ours, "main (this branch)");
+            assert_eq!(conflict.theirs, "theirs (being merged)");
             assert_eq!(text_side(&base), "base\n");
             assert_eq!(text_side(&ours), "ours\n");
             assert_eq!(text_side(&theirs), "theirs\n");
@@ -1532,6 +1536,44 @@ fn an_index_patch_changes_only_its_own_index_entry() {
         fixture.text(&["diff", "--cached", "--", "bystander.txt"]),
         ""
     );
+}
+
+/// Git leaves out line endings it converts itself, so a file it stores with LF
+/// and has on disk with CRLF differs only where its words do. One that would
+/// be stored with CRLF differs on every line, as `git diff` shows it.
+#[test]
+fn a_diff_leaves_out_line_endings_git_converts() {
+    let Some(fixture) = Fixture::new() else {
+        return;
+    };
+    fixture.write(".gitattributes", b"attribute.txt text eol=crlf\n");
+    for name in ["attribute.txt", "config.txt"] {
+        fixture.write(name, b"one\ntwo\n");
+    }
+    fixture.commit_all("initial");
+    let service = fixture.service();
+    let compared = |name: &str, disk: &str| {
+        fixture.write(name, disk.as_bytes());
+        let request = DiffRequest {
+            worktree: fixture.work(),
+            basis: DiffBasis::IndexToWorktree,
+            path: path(name),
+            old_path: None,
+        };
+        let content = service.diff(&request, &CancellationToken::new());
+        let DiffContent::Comparison { old, new, .. } = content.expect("diff") else {
+            panic!("expected a comparison");
+        };
+        assert_eq!(text_side(&new), disk);
+        text_side(&old).to_owned()
+    };
+    let (stored, converted) = ("one\ntwo\n", "one\r\ntwo\r\n");
+    assert_eq!(compared("attribute.txt", "one\r\n2\r\n"), converted);
+    assert_eq!(compared("attribute.txt", "one\n2\n"), stored);
+    for (setting, old) in [("false", stored), ("true", converted), ("input", converted)] {
+        fixture.git_in_work(&["config", "core.autocrlf", setting]);
+        assert_eq!(compared("config.txt", "one\r\n2\r\n"), old, "{setting}");
+    }
 }
 
 /// Staging a hunk records the working file's bytes. Where Git's clean

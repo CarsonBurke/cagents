@@ -1415,10 +1415,22 @@ fn the_account_gauge_lists_available_limit_resets_and_needs_figures() {
         unused_limit_hold: None,
         restriction: None,
         claude_usage: None,
+        read_at: None,
     }];
+    let mut kept = usage.clone();
     let gauge = account_gauge(&state_with(Some(usage)), NOW, AccountUsageDisplay::Left).unwrap();
     assert!(
         gauge.text().lines().any(|line| line == "Weekly resets: 2"),
+        "{}",
+        gauge.text()
+    );
+    // Kept from an earlier check, it says when that was.
+    kept.resets[0].read_at = Some(NOW - 120_000);
+    let gauge = account_gauge(&state_with(Some(kept)), NOW, AccountUsageDisplay::Left).unwrap();
+    let read = account::format_local_moment(unix_seconds(NOW - 120_000), now);
+    let expected = format!("Weekly resets: 2, last checked {read}");
+    assert!(
+        gauge.text().lines().any(|line| line == expected),
         "{}",
         gauge.text()
     );
@@ -1451,6 +1463,7 @@ fn the_account_gauge_says_why_a_reset_cannot_be_spent_and_when_it_expires() {
         unused_limit_hold: None,
         restriction: Some(account::resets::ResetRestriction::Paused),
         claude_usage: None,
+        read_at: None,
     };
     let held = account::resets::UsageReset {
         id: "held".into(),
@@ -1815,10 +1828,10 @@ fn a_chip_takes_the_warning_or_error_tone_as_its_account_runs_out() {
 
 #[test]
 fn a_limit_without_a_window_reads_as_limited_not_unlimited() {
-    // Muse reports a login with no subscription allowance this way.
+    // Muse reports a login with no subscription usage this way.
     let mut limited = snapshot(Vec::new(), NOW);
     limited.status = UsageStatus::Limited;
-    limited.detail = Some("This Muse login has no subscription allowance".into());
+    limited.detail = Some("This Muse login has no subscription usage".into());
     let summary = chip(
         &state_with(Some(limited)),
         "Muse",
@@ -1829,7 +1842,7 @@ fn a_limit_without_a_window_reads_as_limited_not_unlimited() {
     assert_eq!(summary.tone, ChipTone::Attention);
     assert_eq!(
         summary.tooltip.plain(),
-        "This Muse login has no subscription allowance"
+        "This Muse login has no subscription usage"
     );
 
     let unlimited = chip(
@@ -1840,7 +1853,7 @@ fn a_limit_without_a_window_reads_as_limited_not_unlimited() {
     );
     assert_eq!(unlimited.text, "No limits");
 
-    // As Muse's own account shows it: a login with no allowance at all,
+    // As Muse's own account shows it: a login with no subscription usage at all,
     // not a limit that will reset, and a check that failed before any
     // answer, which its popover offers Sign in for.
     let mut muse = AccountState::new(Account::system(Provider::Muse));
@@ -1850,7 +1863,20 @@ fn a_limit_without_a_window_reads_as_limited_not_unlimited() {
     muse.usage_for_test().snapshot = Some(limited);
     assert_eq!(
         chip(&muse, "Muse", NOW, AccountUsageDisplay::Left).text,
-        "No allowance"
+        "No usage available"
+    );
+    assert_eq!(
+        account_gauge(&muse, NOW, AccountUsageDisplay::Left)
+            .unwrap()
+            .label,
+        "No usage available"
+    );
+    assert_eq!(
+        LoginConflict::SameLogin {
+            with: "Work".into()
+        }
+        .detail(),
+        "Signed in to the same login as Work. Both share one usage limit. Use Archive duplicate in the extra home's menu to keep its files, or sign it in to another login."
     );
     muse.usage_for_test().snapshot = None;
     muse.usage_for_test().failure = Some("Muse did not answer within 30 seconds".into());

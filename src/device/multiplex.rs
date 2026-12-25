@@ -11,14 +11,26 @@
 //! answers with the same receipts, so the window classifies a failure as
 //! before. A device whose cagents predates this keeps the per-connection
 //! bridge (#5654).
+//!
+//! The device side passes bytes and reads none of them, so it serves whatever
+//! version of cagents runs at either end. An update of the device ends the
+//! streams whose daemon ended, and leaves the session: the next stream reaches
+//! the daemon that took over. Once another cagents is installed, the bridge
+//! hands the session with its open streams on to it ([`carry`]). Only where it
+//! couldn't yet, and no daemon listens, does the session end, so that the
+//! installed version starts one.
 use super::shared_ssh::{Admission, DIAL_POLL, Plan};
 use super::*;
+use crate::descriptor::transient_accept_error;
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     fs::File,
     io::{Read, Write},
     sync::mpsc,
 };
+
+mod carry;
+pub(super) use carry::serve_stdio;
 
 /// The one version both sides speak; a device answering another is told
 /// nothing it cannot read, and the window keeps the per-connection bridge.
@@ -129,8 +141,10 @@ pub(super) enum Refusal {
     Transitioning {
         reservation_only: bool,
     },
-    /// The device's cagents was replaced since this session started; a new
-    /// session runs the new one.
+    /// The device's cagents was replaced since this session started, and a new
+    /// session runs the new one. 0.2.19 and older say it whenever that is so,
+    /// newer ones only where no daemon listens and they would have to start
+    /// one.
     Stale,
     Failed(String),
 }
@@ -155,8 +169,8 @@ impl Refusal {
         }
     }
 
-    fn decode(payload: &[u8]) -> io::Result<Self> {
-        Ok(match payload.first() {
+    fn decode(payload: &[u8]) -> Self {
+        match payload.first() {
             Some(1) => Self::Absent,
             Some(2) => Self::Transitioning {
                 reservation_only: false,
@@ -166,8 +180,9 @@ impl Refusal {
             },
             Some(4) => Self::Stale,
             Some(5) => Self::Failed(String::from_utf8_lossy(&payload[1..]).into_owned()),
-            _ => return Err(protocol("an unknown refusal")),
-        })
+            // A later version's. Only this stream is lost to it.
+            _ => Self::Failed("it gave a reason this cagents does not know".into()),
+        }
     }
 
     /// What the window records for a stream the device refused, as it did
@@ -230,29 +245,40 @@ impl Decoder {
         self.buffer.extend_from_slice(bytes);
     }
 
+    /// The next whole frame. One of a kind this version doesn't know is
+    /// passed over, so that a later version can say more.
     fn next(&mut self) -> io::Result<Option<Frame>> {
-        let available = &self.buffer[self.start..];
-        if available.len() < HEADER {
-            self.compact();
-            return Ok(None);
+        loop {
+            let available = &self.buffer[self.start..];
+            if available.len() < HEADER {
+                self.compact();
+                return Ok(None);
+            }
+            let kind = Kind::from_u8(available[0]);
+            let stream = u32::from_be_bytes(available[1..5].try_into().unwrap());
+            let length = u32::from_be_bytes(available[5..9].try_into().unwrap()) as usize;
+            if length > MAX_PAYLOAD {
+                return Err(protocol("a frame larger than allowed"));
+            }
+            if available.len() < HEADER + length {
+                self.compact();
+                return Ok(None);
+            }
+            let payload = available[HEADER..HEADER + length].to_vec();
+            self.start += HEADER + length;
+            if let Some(kind) = kind {
+                return Ok(Some(Frame {
+                    kind,
+                    stream,
+                    payload,
+                }));
+            }
         }
-        let kind = Kind::from_u8(available[0]).ok_or_else(|| protocol("an unknown frame"))?;
-        let stream = u32::from_be_bytes(available[1..5].try_into().unwrap());
-        let length = u32::from_be_bytes(available[5..9].try_into().unwrap()) as usize;
-        if length > MAX_PAYLOAD {
-            return Err(protocol("a frame larger than allowed"));
-        }
-        if available.len() < HEADER + length {
-            self.compact();
-            return Ok(None);
-        }
-        let payload = available[HEADER..HEADER + length].to_vec();
-        self.start += HEADER + length;
-        Ok(Some(Frame {
-            kind,
-            stream,
-            payload,
-        }))
+    }
+
+    /// What arrived of a frame that isn't whole yet.
+    fn rest(&self) -> &[u8] {
+        &self.buffer[self.start..]
     }
 
     fn compact(&mut self) {
@@ -312,6 +338,8 @@ struct Relay {
     /// The other side ended: the socket's write side closes once `inbound`
     /// is written.
     peer_done: bool,
+    /// Nothing more is written to the socket: the other side ended, or the
+    /// socket's own end was closed.
     write_done: bool,
 }
 
@@ -349,10 +377,11 @@ impl Relay {
     /// What to poll for this stream. `poll` reports a hang-up whatever is
     /// asked, so a socket wanting nothing is left out until it does, except
     /// once its read side has ended, when a hang-up is how the far end
-    /// closing it entirely is seen.
+    /// closing it entirely is seen. After that the other side's frames are
+    /// all there is to wait for.
     fn pollfd(&self, outbound: &Outbound) -> libc::pollfd {
         let events = self.events(outbound);
-        let watched = events != 0 || self.read_done;
+        let watched = events != 0 || self.read_done && !self.write_done;
         pollfd(if watched { self.socket.as_raw_fd() } else { -1 }, events)
     }
 
@@ -404,6 +433,11 @@ impl Relay {
                     self.credit -= count;
                     outbound.push(Kind::Data, stream, &buffer[..count]);
                 }
+                // Closed with something unread. What it wrote came first.
+                Err(error) if error.kind() == io::ErrorKind::ConnectionReset => {
+                    self.read_done = true;
+                    outbound.push(Kind::Eof, stream, &[]);
+                }
                 Err(error)
                     if matches!(
                         error.kind(),
@@ -412,18 +446,29 @@ impl Relay {
                 Err(error) => return Err(error),
             }
         }
-        self.write_ready(stream, outbound)?;
-        if self.read_done && !self.write_done && revents & (libc::POLLHUP | libc::POLLERR) != 0 {
-            // Closed entirely at this end: nothing more can be written to it,
-            // so the other side's half ends too.
-            outbound.push(Kind::Close, stream, &[0]);
-            return Ok(true);
+        if self.read_done && revents & (libc::POLLHUP | libc::POLLERR) != 0 {
+            // Closed entirely at this end: nothing more can be written to it.
+            self.write_done = true;
         }
-        Ok(self.read_done && self.write_done)
+        self.write_ready(stream, outbound)?;
+        Ok(self.over(stream, outbound))
+    }
+
+    /// Whether the stream is over. The other side hears of it if it could
+    /// still take it for open, but only once it has written all it was sent:
+    /// from then on it reads nothing more there, and a service that can't get
+    /// rid of what it says may never read the rest.
+    fn over(&self, stream: u32, outbound: &mut Outbound) -> bool {
+        let written = self.credit == WINDOW;
+        let over = self.read_done && self.write_done && (self.peer_done || written);
+        if over && !self.peer_done {
+            outbound.push(Kind::Close, stream, &[0]);
+        }
+        over
     }
 
     fn write_ready(&mut self, stream: u32, outbound: &mut Outbound) -> io::Result<()> {
-        while !self.inbound.is_empty() {
+        while !self.inbound.is_empty() && !self.write_done {
             let (front, _) = self.inbound.as_slices();
             match (&self.socket).write(front) {
                 Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
@@ -433,8 +478,27 @@ impl Relay {
                 }
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                // Its end was closed. What was written there before is still
+                // read, and only then is the stream over: a service that is
+                // replaced says so last.
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::BrokenPipe
+                            | io::ErrorKind::ConnectionReset
+                            | io::ErrorKind::NotConnected
+                    ) =>
+                {
+                    self.write_done = true;
+                }
                 Err(error) => return Err(error),
             }
+        }
+        if self.write_done {
+            // Nobody takes this any more. It counts as taken, or the other
+            // side could wait for room before it takes the rest.
+            self.consumed += self.inbound.len();
+            self.inbound.clear();
         }
         if self.consumed >= WINDOW / 4 || (self.inbound.is_empty() && self.consumed > 0) {
             outbound.push(Kind::Credit, stream, &(self.consumed as u32).to_be_bytes());
@@ -492,7 +556,7 @@ impl Relay {
             }
             _ => return Err(protocol("an unexpected stream frame")),
         }
-        Ok(self.read_done && self.write_done)
+        Ok(self.over(stream, outbound))
     }
 }
 
@@ -575,12 +639,14 @@ fn hello() -> Vec<u8> {
 
 fn check_hello(frame: &Frame) -> io::Result<()> {
     if frame.kind != Kind::Hello
-        || frame.payload.len() != HELLO.len() + 2
+        || frame.payload.len() < HELLO.len() + 2
         || &frame.payload[..HELLO.len()] != HELLO
     {
         return Err(protocol("the other side did not say hello"));
     }
-    let version = u16::from_be_bytes(frame.payload[HELLO.len()..].try_into().unwrap());
+    // What a later version may add after its number is passed over.
+    let number = HELLO.len()..HELLO.len() + 2;
+    let version = u16::from_be_bytes(frame.payload[number].try_into().unwrap());
     if version != VERSION {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
@@ -620,50 +686,97 @@ impl Heard {
     }
 }
 
-/// Serves one session on stdin and stdout until this computer's side ends
-/// it, or is gone without having done so. `open` connects one stream to the
-/// daemon, and may wait for it to start; `stale` says whether the installed
-/// cagents is no longer this one.
-pub(super) fn serve(
+/// The device's end of a session: everything one `cagents` has to know to go
+/// on where another stopped.
+struct Bridged {
     input: File,
     output: File,
-    open: Arc<dyn Fn() -> Result<UnixStream, Refusal> + Send + Sync>,
-    stale: impl Fn() -> bool,
-) -> io::Result<()> {
-    serve_by(input, output, open, stale, Instant::now)
+    decoder: Decoder,
+    outbound: Outbound,
+    relays: HashMap<u32, Relay>,
+    greeted: bool,
+    /// Whether the window pings; see [`Heard`].
+    pings: bool,
+}
+
+impl Bridged {
+    fn new(input: File, output: File) -> Self {
+        let mut outbound = Outbound::default();
+        outbound.push(Kind::Hello, 0, &hello());
+        Self {
+            input,
+            output,
+            decoder: Decoder::default(),
+            outbound,
+            relays: HashMap::new(),
+            greeted: false,
+            pings: false,
+        }
+    }
+}
+
+type Open = Arc<dyn Fn() -> Result<UnixStream, Refusal> + Send + Sync>;
+
+/// Serves one session until this computer's side ends it, or is gone without
+/// having done so. `open` connects one stream to the daemon, and may wait for
+/// it to start. Returns the session with its open streams as soon as
+/// `replaced`, asked now and then, says that another cagents is to go on with
+/// it.
+fn serve(
+    session: Bridged,
+    open: Open,
+    replaced: impl FnMut() -> bool,
+) -> io::Result<Option<Bridged>> {
+    serve_by(session, open, replaced, Instant::now)
 }
 
 /// [`serve`], by the time `clock` tells.
 fn serve_by(
-    mut input: File,
-    mut output: File,
-    open: Arc<dyn Fn() -> Result<UnixStream, Refusal> + Send + Sync>,
-    stale: impl Fn() -> bool,
+    session: Bridged,
+    open: Open,
+    mut replaced: impl FnMut() -> bool,
     clock: impl Fn() -> Instant,
-) -> io::Result<()> {
+) -> io::Result<Option<Bridged>> {
+    let Bridged {
+        mut input,
+        mut output,
+        mut decoder,
+        mut outbound,
+        mut relays,
+        mut greeted,
+        pings,
+    } = session;
     nonblocking(&input)?;
     nonblocking(&output)?;
     let (wake_reader, wake_writer) = UnixStream::pair()?;
     wake_reader.set_nonblocking(true)?;
     let (opened_sender, opened) = mpsc::channel::<(u32, Result<UnixStream, Refusal>)>();
-    let mut decoder = Decoder::default();
-    let mut outbound = Outbound::default();
-    outbound.push(Kind::Hello, 0, &hello());
-    let mut greeted = false;
-    let mut relays: HashMap<u32, Relay> = HashMap::new();
     // Streams being opened, and those the window gave up on meanwhile.
     let mut opening: HashSet<u32> = HashSet::new();
     let mut abandoned: HashSet<u32> = HashSet::new();
-    let mut gone_away = false;
+    let mut hand_on = false;
     let mut input_done = false;
     let mut heard = Heard {
         last: clock(),
-        pings: false,
+        pings,
     };
     loop {
         outbound.flush(&mut output)?;
         if input_done && outbound.bytes.is_empty() {
-            return Ok(());
+            return Ok(None);
+        }
+        // Whoever goes on can't wait for what a thread of this one opens, and
+        // isn't given more to send than a session usually holds.
+        if hand_on && greeted && !input_done && opening.is_empty() && !outbound.full() {
+            return Ok(Some(Bridged {
+                input,
+                output,
+                decoder,
+                outbound,
+                relays,
+                greeted,
+                pings: heard.pings,
+            }));
         }
         let ids = relays.keys().copied().collect::<Vec<_>>();
         let mut descriptors = vec![
@@ -691,7 +804,7 @@ fn serve_by(
             && outbound.bytes.is_empty()
         {
             // This computer stopped reading: the session is over.
-            return Ok(());
+            return Ok(None);
         }
         if descriptors[0].revents != 0 {
             let filled = fill(&mut input, &mut decoder)?;
@@ -703,7 +816,7 @@ fn serve_by(
                         // The window read this side's hello too, and keeps a
                         // stream per connection; nothing more is said.
                         Err(error) if error.kind() == io::ErrorKind::Unsupported => {
-                            return Ok(());
+                            return Ok(None);
                         }
                         result => result?,
                     }
@@ -716,15 +829,6 @@ fn serve_by(
                             return Err(protocol("a stream opened twice"));
                         }
                         abandoned.remove(&frame.stream);
-                        if stale() {
-                            opening.remove(&frame.stream);
-                            outbound.push(Kind::Refused, frame.stream, &Refusal::Stale.encode());
-                            if !gone_away {
-                                gone_away = true;
-                                outbound.push(Kind::GoAway, 0, &[]);
-                            }
-                            continue;
-                        }
                         let (open, sender, wake, stream) = (
                             open.clone(),
                             opened_sender.clone(),
@@ -751,6 +855,10 @@ fn serve_by(
                     Kind::Ping => {
                         heard.pings = true;
                         outbound.push(Kind::Pong, 0, &frame.payload);
+                        // Often enough for a session with streams, which is
+                        // the only one worth handing on. Said once, it holds
+                        // until what is being opened is open.
+                        hand_on = hand_on || replaced();
                     }
                     Kind::Data | Kind::Credit | Kind::Eof | Kind::Close => {
                         if let Some(relay) = relays.get_mut(&frame.stream) {
@@ -777,7 +885,7 @@ fn serve_by(
             .gone_at(relays.values().any(Relay::shared))
             .is_some_and(|at| clock() >= at)
         {
-            return Ok(());
+            return Ok(None);
         }
         if descriptors[2].revents != 0 {
             let mut drained = [0u8; 64];
@@ -794,7 +902,12 @@ fn serve_by(
                         relays.insert(stream, relay);
                         outbound.push(Kind::Opened, stream, &[]);
                     }
-                    Err(refusal) => outbound.push(Kind::Refused, stream, &refusal.encode()),
+                    Err(refusal) => {
+                        outbound.push(Kind::Refused, stream, &refusal.encode());
+                        if refusal == Refusal::Stale {
+                            outbound.push(Kind::GoAway, 0, &[]);
+                        }
+                    }
                 }
             }
         }
@@ -810,61 +923,6 @@ fn serve_by(
             }
         }
     }
-}
-
-/// The device side's session, from `cagents daemon bridge --multiplex`.
-pub fn serve_stdio() -> io::Result<()> {
-    bridge_preflight()?;
-    // The command the window runs, as it would find it now: an upgrade that
-    // repoints a link to a new version is seen as well as one that replaces
-    // the file.
-    let executable = invoked_executable().map_or_else(std::env::current_exe, Ok)?;
-    let identity = |path: &Path| {
-        use std::os::unix::fs::MetadataExt;
-        fs::metadata(path).map(|metadata| (metadata.dev(), metadata.ino()))
-    };
-    let installed = identity(&executable)?;
-    let input = File::from(io::stdin().as_fd().try_clone_to_owned()?);
-    // stdout carries frames only; nothing else in this process writes it.
-    let output = File::from(io::stdout().as_fd().try_clone_to_owned()?);
-    serve(
-        input,
-        output,
-        Arc::new(|| {
-            connect_bridged_daemon().map_err(|error| {
-                if daemon_absent(&error) {
-                    Refusal::Absent
-                } else if let Some(transition) = error
-                    .get_ref()
-                    .and_then(|cause| cause.downcast_ref::<DaemonTransitioning>())
-                {
-                    Refusal::Transitioning {
-                        reservation_only: transition.reservation_only,
-                    }
-                } else {
-                    Refusal::Failed(error.to_string())
-                }
-            })
-        }),
-        move || identity(&executable).map_or(true, |current| current != installed),
-    )
-}
-
-/// Where the name this process was started by leads: the path given, or the
-/// first match on `PATH` as the login shell found it.
-fn invoked_executable() -> Option<PathBuf> {
-    let invoked = PathBuf::from(std::env::args_os().next()?);
-    if invoked.components().count() > 1 {
-        return Some(invoked);
-    }
-    std::env::split_paths(&std::env::var_os("PATH")?)
-        .map(|directory| directory.join(&invoked))
-        .find(|candidate| {
-            use std::os::unix::fs::PermissionsExt;
-            fs::metadata(candidate).is_ok_and(|metadata| {
-                metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
-            })
-        })
 }
 
 // ---------------------------------------------------------------------------
@@ -1026,7 +1084,7 @@ impl Session {
                     }
                 }
                 Kind::Refused => {
-                    let refusal = Refusal::decode(&frame.payload)?;
+                    let refusal = Refusal::decode(&frame.payload);
                     let waiting = self
                         .waiting
                         .remove(&id)
@@ -1575,47 +1633,50 @@ fn run_noticing(
                 if start_after.is_some_and(|after| now < after) {
                     break;
                 }
-                let plan = match transport.carrier.admit(
-                    &transport.device,
-                    transport.no_start,
-                    admitting_since,
-                ) {
-                    Admission::Start(plan) => {
-                        admitting_since = None;
-                        plan
-                    }
-                    Admission::Wait => {
-                        admitting_since.get_or_insert_with(std::time::SystemTime::now);
-                        start_after = Some(now + DIAL_POLL);
-                        break;
-                    }
-                    Admission::Down(reason) => {
-                        // Found down by a recent dial, here or in another
-                        // process: say so at once rather than dial again.
-                        admitting_since = None;
-                        replace = false;
-                        replace_after = Some(now + REPLACE_RETRY);
-                        let failure = StreamFailure {
-                            unreachable: Some(reason),
-                            ..StreamFailure::default()
-                        };
-                        let carrier = transport.carrier.diagnostics();
-                        for waiting in queued.drain(..) {
-                            let _ = waiting.status.dial_failure_carrier.set(carrier);
-                            *waiting
-                                .status
-                                .failure
-                                .lock()
-                                .unwrap_or_else(|p| p.into_inner()) = failure.clone();
-                            waiting
-                                .status
-                                .awaiting
-                                .store(false, std::sync::atomic::Ordering::Release);
-                            let _ = waiting.socket.shutdown(std::net::Shutdown::Both);
+                // A probe for a silent session when nothing new is waiting is
+                // unattended even on a bridge that may start the daemon.
+                let unattended = transport.no_start || queued.is_empty();
+                let plan =
+                    match transport
+                        .carrier
+                        .admit(&transport.device, unattended, admitting_since)
+                    {
+                        Admission::Start(plan) => {
+                            admitting_since = None;
+                            plan
                         }
-                        break;
-                    }
-                };
+                        Admission::Wait => {
+                            admitting_since.get_or_insert_with(std::time::SystemTime::now);
+                            start_after = Some(now + DIAL_POLL);
+                            break;
+                        }
+                        Admission::Down(reason) => {
+                            // Found down by a recent dial, here or in another
+                            // process: say so at once rather than dial again.
+                            admitting_since = None;
+                            replace = false;
+                            replace_after = Some(now + REPLACE_RETRY);
+                            let failure = StreamFailure {
+                                unreachable: Some(reason),
+                                ..StreamFailure::default()
+                            };
+                            let carrier = transport.carrier.diagnostics();
+                            for waiting in queued.drain(..) {
+                                let _ = waiting.status.dial_failure_carrier.set(carrier);
+                                *waiting
+                                    .status
+                                    .failure
+                                    .lock()
+                                    .unwrap_or_else(|p| p.into_inner()) = failure.clone();
+                                waiting
+                                    .status
+                                    .awaiting
+                                    .store(false, std::sync::atomic::Ordering::Release);
+                                let _ = waiting.socket.shutdown(std::net::Shutdown::Both);
+                            }
+                            break;
+                        }
+                    };
                 replace = false;
                 let retry = if woken.take().is_some() {
                     WAKE_RETRY
@@ -1894,5 +1955,5 @@ fn session_backoff(failures: u32) -> Duration {
         .min(Duration::from_secs(1))
 }
 
-#[cfg(all(test, not(any(feature = "host", feature = "ui"))))]
+#[cfg(test)]
 mod tests;

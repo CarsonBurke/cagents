@@ -788,7 +788,14 @@ pub(super) fn apply_projected_event(
             }
         }
         Event::PromptSuggestionCleared => state.prompt_suggestion = None,
-        Event::Composer { text } => state.composer = Some(text),
+        Event::Composer { text, returned } => {
+            state.composer = Some(text);
+            state.returned_draft = returned;
+        }
+        Event::ComposerCleared => {
+            state.composer = None;
+            state.returned_draft = None;
+        }
         Event::OpenUrl { url, instructions } => state.open_url = Some((url, instructions)),
         Event::Error { message, fatal } => {
             state.error = Some(message);

@@ -35,6 +35,12 @@ fn wait_until(mut ready: impl FnMut() -> bool) {
 
 impl Fixture {
     fn at_work() -> Self {
+        Self::at_work_noticing(|| {})
+    }
+
+    /// As [`Self::at_work`], doing `noticed` before the daemon hears of anything
+    /// its provider does.
+    fn at_work_noticing(noticed: impl Fn() + Send + Sync + 'static) -> Self {
         let directory = tempfile::tempdir().unwrap();
         let host = completion_wake_host();
         let (unfinished, writer) = Unfinished::at(&directory.path().join("chats.sqlite3")).unwrap();
@@ -42,6 +48,7 @@ impl Fixture {
         let id = TerminalId::new();
         let weak = Arc::downgrade(&host);
         let (handle, launch) = direct_completion_actor(AT_WORK, directory.path(), move |update| {
+            noticed();
             changed(&weak, id, update);
         });
         completion_wake_record(&host, id, uuid::Uuid::new_v4(), handle.clone(), launch);
@@ -529,26 +536,20 @@ fn a_stop_that_was_refused_was_none() {
     );
 }
 
-/// What becomes of a helper is its coordinator's to say, until that one stops.
-#[test]
-fn a_crashed_helper_shows_once_the_chat_that_started_it_is_at_rest() {
+/// A registry in which the chat of `fixture` is that of an agent `parent`
+/// started, and the run it was started for.
+fn started_by(
+    fixture: &Fixture,
+    parent: TerminalId,
+) -> (crate::host::model::Registry, crate::model::RunId) {
     use crate::{
         agent_execution::{
             Destination, HostedSession, Lineage, Origin, Spec, Submit, Surface, Target,
         },
-        host::{
-            model::Registry,
-            unfinished::{activity, commands},
-        },
+        host::model::Registry,
         workspace_model::ModelEdit,
     };
 
-    let fixture = Fixture::at_work();
-    let helper = fixture.host.lock().unwrap().chats[&fixture.id].session();
-    let coordinator = Session {
-        id: TerminalId::new(),
-        ..helper.clone()
-    };
     let directory = fixture.directory.path().to_owned();
     let mut registry = Registry::at(&directory.join("registry.sqlite3")).unwrap();
     registry
@@ -561,7 +562,7 @@ fn a_crashed_helper_shows_once_the_chat_that_started_it_is_at_rest() {
     let started = registry
         .submit_agent(
             &Origin::Child {
-                parent: Lineage(coordinator.id),
+                parent: Lineage(parent),
             },
             &Submit {
                 name: None,
@@ -584,10 +585,26 @@ fn a_crashed_helper_shows_once_the_chat_that_started_it_is_at_rest() {
             1,
         )
         .unwrap();
+    let helper = fixture.host.lock().unwrap().chats[&fixture.id].session();
     assert!(registry.claim_agent_dispatch(&started, 1).unwrap());
     registry
         .bind_agent(started.agent.id, None, HostedSession::Chat(helper))
         .unwrap();
+    (registry, started.run.id)
+}
+
+/// What becomes of a helper is its coordinator's to say, until that one stops.
+#[test]
+fn a_crashed_helper_shows_once_the_chat_that_started_it_is_at_rest() {
+    use crate::host::unfinished::{activity, commands};
+
+    let fixture = Fixture::at_work();
+    let helper = fixture.host.lock().unwrap().chats[&fixture.id].session();
+    let coordinator = Session {
+        id: TerminalId::new(),
+        ..helper
+    };
+    let (registry, _) = started_by(&fixture, coordinator.id);
     fixture
         .host
         .services()
@@ -652,6 +669,126 @@ fn closing_a_chat_at_work_leaves_nothing() {
     close_captured(&fixture.host, target).unwrap();
     assert!(!fixture.host.lock().unwrap().chats.contains_key(&fixture.id));
     assert_eq!(fixture.left(), []);
+}
+
+/// The daemon can be killed as soon as the provider has ended, and the next one
+/// doesn't take the chat for one that was cut off, nor sets it to work.
+#[test]
+fn a_stop_or_a_close_is_on_disk_before_the_provider_ends_by_it() {
+    use crate::host::unfinished::tests::{on_a_busy_disk, on_disk};
+
+    // The chats stopped and at work on disk, each time the daemon heard of the
+    // provider while `act` ended it.
+    let seen_from = |act: fn(&Fixture)| {
+        let watched = Arc::new(Mutex::new((
+            None::<(std::path::PathBuf, Handle)>,
+            Vec::new(),
+        )));
+        let fixture = {
+            let watched = Arc::clone(&watched);
+            Fixture::at_work_noticing(move || {
+                let (ending, seen) = &mut *watched.lock().unwrap();
+                if let Some((path, handle)) = ending
+                    && handle.is_ending()
+                {
+                    seen.push((on_disk(path, "halted"), on_disk(path, "unfinished")));
+                }
+            })
+        };
+        fixture.unfinished.keep();
+        let path = fixture.directory.path().join("chats.sqlite3");
+        assert_eq!(on_disk(&path, "unfinished"), 1);
+        on_a_busy_disk(&path, || {
+            watched.lock().unwrap().0 = Some((path.clone(), fixture.handle.clone()));
+            act(&fixture);
+        });
+        wait_until(|| fixture.handle.is_completed());
+        fixture.handle.close().unwrap();
+        let mut watched = watched.lock().unwrap();
+        watched.0 = None;
+        std::mem::take(&mut watched.1)
+    };
+    let stopped = seen_from(|fixture: &Fixture| {
+        attached_command(&fixture.host, 1, fixture.id, Command::Interrupt).unwrap();
+    });
+    assert!(!stopped.is_empty());
+    assert!(stopped.iter().all(|seen| *seen == (1, 0)), "{stopped:?}");
+    let closed = seen_from(|fixture: &Fixture| {
+        let target = {
+            let state = fixture.host.lock().unwrap();
+            CloseTarget::from_record(&state.chats[&fixture.id])
+        };
+        close_captured(&fixture.host, target).unwrap();
+    });
+    assert!(!closed.is_empty());
+    assert!(closed.iter().all(|seen| *seen == (0, 0)), "{closed:?}");
+}
+
+/// An agent whose pane was closed doesn't go on in a daemon that starts before
+/// the close is through: that it was asked to stop is saved before its run ends.
+#[test]
+fn an_agent_closed_at_work_was_asked_to_stop_before_its_run_ended() {
+    use crate::agent_execution::Update;
+
+    let asked_at_the_end = |close: fn(&SharedHost, CloseTarget)| -> Vec<bool> {
+        let fixture = Fixture::at_work();
+        let (mut registry, run) = started_by(&fixture, TerminalId::new());
+        let revision = registry.agent_run(run).unwrap().revision;
+        let provider_key = "turn".into();
+        registry
+            .update_agent_run(run, revision, Update::Started { provider_key }, 2)
+            .unwrap();
+        let services = fixture.host.services();
+        services.set_execution_registry(Some(Arc::new(Mutex::new(registry))));
+        let other =
+            rusqlite::Connection::open(fixture.directory.path().join("registry.sqlite3")).unwrap();
+        other
+            .execute_batch(
+                "CREATE TABLE ended(stop_asked INTEGER);
+                 CREATE TRIGGER ends AFTER UPDATE OF state ON agent_runs
+                 WHEN OLD.state = 'running' AND NEW.state != 'running' BEGIN
+                     INSERT INTO ended VALUES (OLD.stop_asked);
+                 END;",
+            )
+            .unwrap();
+        let target = {
+            let state = fixture.host.lock().unwrap();
+            CloseTarget::from_record(&state.chats[&fixture.id])
+        };
+        close(&fixture.host, target);
+        other
+            .prepare("SELECT stop_asked FROM ended")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    };
+    let pane = |host: &SharedHost, target: CloseTarget| {
+        let source = target.source.clone();
+        background_close::stop(host, &source, Some(target)).unwrap();
+    };
+    assert_eq!(asked_at_the_end(pane), [true]);
+    // One that cagents closes for itself is nobody's word.
+    let itself = |host: &SharedHost, target: CloseTarget| {
+        close_captured(host, target).unwrap();
+    };
+    assert_eq!(asked_at_the_end(itself), [false]);
+}
+
+/// A close can fail once the provider has ended, and the chat be resumed where
+/// it was. A daemon lost after that cuts it off like any other.
+#[test]
+fn a_chat_resumed_after_its_close_failed_can_be_cut_off() {
+    use crate::host::unfinished::{closing, tests::on_disk};
+
+    let fixture = Fixture::at_work();
+    let path = fixture.directory.path().join("chats.sqlite3");
+    closing(&fixture.host, fixture.id, true);
+    assert_eq!(on_disk(&path, "unfinished"), 0);
+    fixture.host.lock().unwrap().chat_added(fixture.id);
+    fixture.unfinished.keep();
+    assert_eq!(on_disk(&path, "unfinished"), 1);
 }
 
 /// What the next daemon finds after this one exits by `exit`.

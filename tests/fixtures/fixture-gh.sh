@@ -46,7 +46,7 @@
 #   home/.config/fixture-forge-issues.json  An array of issues, each with
 #       number, url (https://github.com/OWNER/NAME/issues/N), title, state
 #       (OPEN or CLOSED) and updatedAt, and optionally stateReason
-#       (COMPLETED, NOT_PLANNED or DUPLICATE) and author.login. A lookup by
+#       (COMPLETED, NOT_PLANNED or DUPLICATE), author.login and body. A lookup by
 #       number answers a number no pull request is seeded with as its issue.
 #       fixtureClosedBy says what closed a CLOSED one: the number of a seeded
 #       pull request or a commit's SHA; without it, a person did. An open seed
@@ -922,6 +922,7 @@ api() {
     include=false method= endpoint= query= number= cursor= fields=false owner= name= limit=50
     mutation= variables= slug= node= review_path= branches= numbers= merge_head= merge_method= merge_title= merge_body=
     search_open= search_all= search_text= open_cursor= open_limit=50 all_limit=100 if_none_match=
+    projection=.
     while [ "$#" -gt 0 ]; do
         case $1 in
             -i | --include) include=true ;;
@@ -933,7 +934,8 @@ api() {
                     [Ii][Ff]-[Nn]one-[Mm]atch:*) if_none_match=$(printf '%s' "${1#*:}" | sed 's/^ *//') ;;
                 esac
                 ;;
-            --hostname | --input | -q | --jq | -t | --template | --cache) need "$#" "$1"; shift ;;
+            -q | --jq) need "$#" "$1"; shift; projection=$1 ;;
+            --hostname | --input | -t | --template | --cache) need "$#" "$1"; shift ;;
             -f | --raw-field | -F | --field)
                 need "$#" "$1"
                 shift
@@ -1143,6 +1145,40 @@ api() {
                 printf '%s\n' "$answer"
                 case $answer in *'"errors":'*) exit 1 ;; esac
                 ;;
+            'query CagentsPrStatus('*)
+                # On-demand pull request status for `cagents gh pr-status`:
+                # a seeded pull request with its head commit's check rollup, or
+                # GitHub's NOT_FOUND error when no seed matches.
+                check_seed
+                case ${number:-} in
+                    '' | *[!0-9]*) review_not_found ;;
+                esac
+                found=$(seeded "$owner/$name" | jq -c --argjson number "$number" \
+                    'first(.[] | select(.number == $number)) // empty')
+                [ -n "$found" ] || review_not_found
+                ! "$include" || headers '200 OK' graphql
+                printf '%s\n' "$found" | jq -c "$checks_jq"'
+                    (.headRefOid // "0000000000000000000000000000000000000000") as $oid
+                    | {data: {rateLimit: {cost: 1}, repository: {pullRequest: {
+                        number,
+                        title,
+                        url,
+                        state,
+                        isDraft: (.isDraft // false),
+                        headRefName,
+                        headRefOid: $oid,
+                        baseRefName,
+                        mergeable: (.mergeable // (if .state == "OPEN" then "MERGEABLE" else "UNKNOWN" end)),
+                        mergeStateStatus: (if .state == "OPEN" then merge_state else (.mergeStateStatus // "UNKNOWN") end),
+                        reviewDecision: (.reviewDecision // null),
+                        updatedAt,
+                        commits: {nodes: [{commit: {
+                            oid: $oid,
+                            statusCheckRollup: (if (.statusCheckRollup // [] | length) == 0 then null
+                                else .statusCheckRollup | {state: aggregate, contexts: (contexts(0) | del(.totalCount))} end)
+                        }}]}
+                    }}}}'
+                ;;
             'query CagentsPullRequestsByNumber('*)
                 # As releases before CagentsNumbered ask: pull requests a
                 # conversation named, each seed under its alias; a number no
@@ -1338,6 +1374,38 @@ api() {
         GET:repos/*/releases | GET:repos/*/releases\?*)
             ! "$include" || headers '200 OK' core
             printf '[]\n'
+            ;;
+        GET:repos/*/*/pulls/* | GET:repos/*/*/issues/*)
+            # One pull request or issue, as a saved command reads what it runs
+            # on; see command_context.rs. The issues endpoint answers for pull requests too.
+            slug=${endpoint#repos/}
+            number=${slug##*/}
+            slug=${slug%/*}
+            kind=${slug##*/}
+            slug=${slug%/*}
+            case $number in '' | *[!0-9]*) rest_not_found ;; esac
+            check_seed
+            item=$(seeded "$slug" | jq -c --argjson number "$number" --arg kind "$kind" '
+                map(select(.number == $number)) | .[0] // empty
+                | (.url | split("/") | .[3:5] | join("/")) as $base
+                | {number, title, body: (.body // null), html_url: .url, updated_at: .updatedAt,
+                    state: (if .state == "OPEN" then "open" else "closed" end)}
+                    + if $kind == "issues" then {pull_request: {html_url: .url}} else {
+                        merged: (.state == "MERGED"), draft: (.isDraft // false),
+                        mergeable: null, mergeable_state: "unknown",
+                        head: {ref: .headRefName, sha: .headRefOid,
+                            repo: {full_name: "\(.headRepositoryOwner.login)/\(.headRepository.name)"}},
+                        base: {ref: .baseRefName, repo: {full_name: $base}}} end')
+            if [ -z "$item" ] && [ "$kind" = issues ]; then
+                found_issues=$(seeded_issues "$slug")
+                item=$(printf '%s\n' "$found_issues" | jq -c --argjson number "$number" '
+                    map(select(.number == $number)) | .[0] // empty
+                    | {number, title, body: (.body // null), html_url: .url, updated_at: .updatedAt,
+                        state: (.state | ascii_downcase)}')
+            fi
+            [ -n "$item" ] || rest_not_found
+            ! "$include" || headers '200 OK' core
+            printf '%s\n' "$item" | jq -c "$projection"
             ;;
         POST:repos/*/pulls/*/comments)
             slug=${endpoint#repos/}

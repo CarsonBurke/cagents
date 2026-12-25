@@ -343,6 +343,12 @@ impl Names {
         let Some(branch) = branch else {
             return names;
         };
+        // A pull request whose head repository is unknown (such as one from a
+        // deleted fork) cannot safely match a local branch or remote push by
+        // branch name alone.
+        if number.is_some() && head.is_none() {
+            return names;
+        }
         let remotes = snapshot
             .into_iter()
             .flat_map(|snapshot| snapshot.remotes.iter().chain([&snapshot.repository]))
@@ -388,7 +394,8 @@ impl Names {
                     .filter(move |earlier| earlier.number < number)
             })
             .filter(|earlier| {
-                earlier.head_ref_name == branch && earlier.head_repository_key().as_ref() == head
+                earlier.head_ref_name == branch
+                    && head.is_some_and(|repository| earlier.belongs_to_head(repository))
             })
             .filter(|earlier| {
                 earlier.merged_at.is_some() || Some(earlier.head_ref_oid.as_str()) != head_oid

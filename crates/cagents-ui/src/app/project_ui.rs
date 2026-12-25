@@ -439,7 +439,7 @@ impl State {
     }
 
     /// Whether the deletion of `worktree` is under way.
-    fn is_deleting(&self, worktree: WorktreeId) -> bool {
+    pub(super) fn is_deleting(&self, worktree: WorktreeId) -> bool {
         self.deletions
             .get(&worktree)
             .is_some_and(|deletion| deletion.failure.is_none())
@@ -844,10 +844,11 @@ impl Cagents {
         {
             changed |= !std::mem::replace(&mut self.device_ui.disk_notice.seen, true);
         }
-        if changed && self.session.is_some() && !self.settings_write_blocked {
-            return self.save_settings_task(false);
+        if changed {
+            self.save_window_view_task()
+        } else {
+            Task::none()
         }
-        Task::none()
     }
 
     pub(super) fn selected_project_removal_blocker(&self, project: ProjectId) -> Option<String> {
@@ -1371,7 +1372,7 @@ impl Cagents {
         self.project_ui.close_started.remove(&id);
         self.project_ui.close_in_flight.remove(&id);
         self.project_ui.close_failed.remove(&id);
-        self.project_ui.close_requested_here.remove(&id);
+        let requested_here = self.project_ui.close_requested_here.remove(&id);
         self.project_ui.close_cancellations.remove(&id);
         self.project_ui.close_generation.remove(&id);
         self.project_ui.close_registry_channels.remove(&id);
@@ -1426,9 +1427,9 @@ impl Cagents {
             })
             .map(|card| card.id)
             .collect::<Vec<_>>();
-        let mut kept = super::chat_ui::KeptWork::default();
+        let mut kept = Vec::new();
         for card in cards {
-            kept = kept.max(self.keep_unsent_on_close(card));
+            kept.push((card, self.keep_unsent_on_close(card)));
             self.chat_discard(card);
             self.teardown_removed_card(card);
             if let Some(state) = self.card_state_mut(card) {
@@ -1436,13 +1437,15 @@ impl Cagents {
             }
             Arc::make_mut(&mut self.durable).card_scopes.remove(&card);
         }
-        self.report_kept_chat_work(kept);
+        self.report_kept_chat_work(&kept);
         let active_here = self.durable.channels.iter().any(|channel| {
             channel.project_id == id && self.durable.active_channel == Some(channel.id)
         }) || self
             .active_workspace
             .as_deref()
             .is_some_and(|active| scope.contains(active));
+        let leaving = self.sidebar_rows_of_project(id);
+        let beside = self.sidebar_row_beside(&leaving);
         self.sidebar_model.projects.remove(index);
         self.teardown_project_runtime(id);
         self.sync_review_request_tracking();
@@ -1500,8 +1503,21 @@ impl Cagents {
         self.refresh_sidebar_channels();
         let worktree_owners = self.refresh_sidebar_worktree_panes();
         self.persist();
+        // The heading had the keyboard while the project's sessions closed.
+        // Where that brought another pane to the front, the pane takes it.
+        let keyboard = if !requested_here || (active_here && self.workspace.focused().is_some()) {
+            Task::none()
+        } else if beside.is_some() {
+            Self::hand_on_from_sidebar_rows(leaving, beside)
+        } else if crate::interaction::pointer_pressed_last() {
+            Task::none()
+        } else {
+            workspace_widget::focus_if_unheld(widget::Id::new(TOOLBAR_FOCUS_ID))
+                .map(cosmic::Action::App)
+        };
         Task::batch([
             select,
+            keyboard,
             worktree_owners,
             self.lifecycle_sweep(),
             self.sync_chrome(),
@@ -2241,8 +2257,13 @@ impl Cagents {
                 // Confirmed is registered: the row reports the deletion from
                 // here, so the dialog has nothing left to say.
                 self.project_ui.dialog = None;
-                let deletion = self.start_worktree_deletion(target, consent);
-                return Task::batch([deletion, self.project_dialog_closed()]);
+                let (deletion, next) = self.delete_worktree_from_its_row(target, consent);
+                return Task::batch([
+                    deletion,
+                    self.focus_after_dialog().chain(next),
+                    self.lifecycle_sweep(),
+                    self.sync_chrome(),
+                ]);
             }
             Action::RetryDelete(id) => {
                 let Some(deletion) = self.project_ui.deletions.get(&id) else {
@@ -2363,9 +2384,9 @@ impl Cagents {
                         // The daemon has already closed every terminal and chat in
                         // the directory, so their cards are tombstoned here without
                         // a second close request: dropping a runtime only detaches.
-                        let mut kept = super::chat_ui::KeptWork::default();
+                        let mut kept = Vec::new();
                         for &id in &ids {
-                            kept = kept.max(self.keep_unsent_on_close(id));
+                            kept.push((id, self.keep_unsent_on_close(id)));
                             self.chat_discard(id);
                             self.teardown_removed_card(id);
                             if let Some(card) = self.card_state_mut(id) {
@@ -2470,7 +2491,7 @@ impl Cagents {
                             self.resolve_notice(NoticeKey::WorktreesDeleted);
                         }
                         self.status = Some(self.offer_worktree_restore(notice, saved));
-                        self.report_kept_chat_work(kept);
+                        self.report_kept_chat_work(&kept);
                         let refresh = self.repository_load_task(
                             target.repository,
                             Some(target.project),
@@ -2554,6 +2575,55 @@ impl Cagents {
         let focus =
             iced::widget::operation::focus(self.project_dialog_focus()).map(cosmic::Action::App);
         Task::batch([focus, check.unwrap_or_else(Task::none)])
+    }
+
+    /// Starts a deletion asked for on the worktree's row, and takes the
+    /// keyboard on to the row beside it, as deleting a channel does: nothing
+    /// is left to do on one that is going. Leaving the worktree that is shown
+    /// takes it to the pane shown instead.
+    fn delete_worktree_from_its_row(
+        &mut self,
+        target: Target,
+        consent: Consent,
+    ) -> (Task<Message>, Task<Message>) {
+        let Some(worktree) = target.worktree else {
+            return (Task::none(), Task::none());
+        };
+        self.leave_worktree_row(target.project, worktree, |app| {
+            app.start_worktree_deletion(target, consent)
+        })
+    }
+
+    /// Tries a failed deletion again from the worktree's row in the sidebar.
+    /// The button that does goes with the failure, so the keyboard goes on as
+    /// in [`Self::delete_worktree_from_its_row`].
+    pub(super) fn retry_deletion_from_its_row(
+        &mut self,
+        project: ProjectId,
+        worktree: WorktreeId,
+    ) -> (Task<Message>, Task<Message>) {
+        self.leave_worktree_row(project, worktree, |app| {
+            app.handle_project_action(Action::RetryDelete(worktree))
+        })
+    }
+
+    /// Runs `start`, and if `worktree` is being deleted after it, takes the
+    /// keyboard from its row in the sidebar to the one beside it.
+    fn leave_worktree_row(
+        &mut self,
+        project: ProjectId,
+        worktree: WorktreeId,
+        start: impl FnOnce(&mut Self) -> Task<Message>,
+    ) -> (Task<Message>, Task<Message>) {
+        let row = crate::sidebar::SelectionRow::Worktree(project, worktree);
+        let beside = self.sidebar_row_beside(&[row]);
+        let shown = (self.durable.active_channel, self.active_workspace.clone());
+        let started = start(self);
+        let moved = shown != (self.durable.active_channel, self.active_workspace.clone())
+            && self.workspace.focused().is_some();
+        let leaves = self.project_ui.is_deleting(worktree) && !moved;
+        let next = Self::hand_on_from_sidebar_rows([row], beside.filter(|_| leaves));
+        (started, next)
     }
 
     /// Registers a confirmed deletion on its row and starts it.

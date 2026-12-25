@@ -65,6 +65,11 @@ pub fn isolated_test_inner(name: &str, ignored: bool) -> bool {
     true
 }
 
+/// Gives the comparison's text the keyboard, as pressing Tab to it would.
+pub fn hold_diff_keyboard(runtime: &RepositoryRuntime) {
+    crate::text_selection::document::Document::set_keyboard(runtime, true);
+}
+
 /// Answers the comparison `runtime` is waiting on with one of two texts, as
 /// its worker would.
 pub fn finish_comparison(runtime: &mut RepositoryRuntime, before: &str, after: &str) {
@@ -74,6 +79,13 @@ pub fn finish_comparison(runtime: &mut RepositoryRuntime, before: &str, after: &
         new_label: "Head".into(),
     };
     runtime.set_diff_state(runtime.diff_basis.clone(), DiffState::ready(comparison));
+}
+
+/// Answers the comparison `runtime` is waiting on with why it couldn't be
+/// read.
+pub fn fail_comparison(runtime: &mut RepositoryRuntime, why: &str) {
+    let failed = DiffState::ready(RenderedDiff::Error(why.into()));
+    runtime.set_diff_state(runtime.diff_basis.clone(), failed);
 }
 
 /// Scrolls the comparison so that new-side `line` is the first row, as the
@@ -113,6 +125,15 @@ pub fn top_line(runtime: &RepositoryRuntime) -> Option<u32> {
 /// Which of the comparison's changes the reader is at, from zero.
 pub fn current_change(runtime: &RepositoryRuntime) -> usize {
     runtime.diff_change
+}
+
+/// The diff font size and laid-out row height currently applied to `runtime`.
+pub fn diff_font_and_row_height(runtime: &RepositoryRuntime) -> (f32, f32) {
+    let typography = runtime.diff_typography();
+    let row_height = runtime
+        .diff_layout()
+        .map_or(typography.line_height, |layout| layout.row_height());
+    (typography.size, row_height)
 }
 
 #[derive(Debug)]
