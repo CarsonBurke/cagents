@@ -1257,12 +1257,15 @@ impl RemoteActor {
         result: Result<ClosePublication, String>,
         require_exact: bool,
     ) -> Result<(), String> {
-        let (snapshot, resident) = match result {
+        let ((snapshot, newest), resident) = match result {
             #[cfg(target_os = "macos")]
             Ok(publication) if require_exact && !publication.detached_cleanup_proved => {
                 return Err("Retained actor did not prove detached provider cleanup".into());
             }
-            Ok(publication) => (publication.snapshot, Some(publication.resident)),
+            Ok(publication) => (
+                (publication.snapshot, publication.newest),
+                Some(publication.resident),
+            ),
             Err(error) => {
                 if !final_snapshot::close_proved_with_scope(
                     &self.0.identity,
@@ -1278,7 +1281,7 @@ impl RemoteActor {
         };
         // Publish the final cursors and stop fence atomically with respect to
         // observer/refresh notifications; no stale live response can intervene.
-        self.publish_closed_inner(snapshot, resident);
+        self.publish_closed_inner(snapshot, newest, resident);
         (self.0.notify)(Update::RetainedOutcomes);
         Ok(())
     }

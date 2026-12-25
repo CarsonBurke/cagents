@@ -280,14 +280,35 @@ impl RemoteActor {
             self.received(&mut snapshot);
             return Ok(snapshot);
         }
-        // What a helper that has ended, or predates this read, can give is
-        // the window its readers share, which may end before the newest
-        // messages.
+        if let Some(mut snapshot) = self.final_newest() {
+            self.received(&mut snapshot);
+            return Ok(snapshot);
+        }
+        // What a helper that predates this read, or did when it ended, can
+        // give is the window its readers share, which may end before the
+        // newest messages.
         self.snapshot(None)
             .filter(|snapshot| !snapshot.has_later)
             .ok_or_else(|| {
                 ReadFailure::from("The conversation's newest messages cannot be read".to_owned())
             })
+    }
+    /// The final snapshot with the newest messages, where those were published
+    /// apart from it.
+    fn final_newest(&self) -> Option<Snapshot> {
+        let last = self
+            .0
+            .final_snapshot
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()?;
+        let newest = self
+            .0
+            .final_newest
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()?;
+        Some(newest.shown_in(&last))
     }
     /// Make a read-only request until it is answered or `deadline` passes.
     /// `attempt` keeps the helper's refusal, which is returned at once, apart

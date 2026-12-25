@@ -34,6 +34,8 @@ pub(super) struct Server {
     pub(super) socket_identity: (u64, u64),
     pub(super) _directory: Option<Arc<File>>,
     pub(super) closed_snapshot: Option<Arc<Snapshot>>,
+    /// The newest messages, published beside it where it ends before them.
+    pub(super) closed_newest: Option<Arc<final_snapshot::Newest>>,
     pub(super) published_exit_queue: Option<[u8; 32]>,
     pub(super) session_stopping: bool,
     // A successful ownership handoff fences authorizing commands from the old
@@ -281,6 +283,7 @@ impl Server {
                 socket_identity,
                 _directory: directory,
                 closed_snapshot: None,
+                closed_newest: None,
                 retirement_published: false,
                 published_exit_queue: None,
                 session_stopping: false,
@@ -1616,24 +1619,43 @@ impl Server {
         Ok(digest)
     }
 
+    /// What the closed actor leaves: the window its readers share, and the
+    /// newest messages where that ends before them.
+    pub(super) fn final_windows(
+        &self,
+    ) -> Result<(Snapshot, Option<final_snapshot::Newest>), String> {
+        if let Some(snapshot) = &self.closed_snapshot {
+            return Ok((
+                snapshot.as_ref().clone(),
+                self.closed_newest.as_deref().cloned(),
+            ));
+        }
+        let mut snapshot = self
+            .actor
+            .snapshot(None)
+            .ok_or("The actor has no final publication")?;
+        if let Some(loss) = self
+            .journal
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .continuity_loss()?
+        {
+            snapshot.error = Some(loss.reason.clone());
+        }
+        let newest = snapshot
+            .has_later
+            .then(|| self.actor.newest())
+            .transpose()
+            .unwrap_or_else(|error| {
+                tracing::warn!(%error, "could not read the newest messages of a chat that ended");
+                None
+            })
+            .map(final_snapshot::Newest::of);
+        Ok((snapshot, newest))
+    }
+
     pub(super) fn publish_close(&mut self) -> Result<ClosePublication, String> {
-        let snapshot = if let Some(snapshot) = &self.closed_snapshot {
-            snapshot.as_ref().clone()
-        } else {
-            let mut snapshot = self
-                .actor
-                .snapshot(None)
-                .ok_or("The actor has no final publication")?;
-            if let Some(loss) = self
-                .journal
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .continuity_loss()?
-            {
-                snapshot.error = Some(loss.reason.clone());
-            }
-            snapshot
-        };
+        let (snapshot, newest) = self.final_windows()?;
         self.remember_publication(snapshot.session_id.as_deref(), &snapshot.native_continuity)?;
         // A closing actor may be adopted by a new authenticated daemon before
         // its last semantic ACK. Refresh receipt authority without changing
@@ -1645,7 +1667,7 @@ impl Server {
         {
             self.publish_exit_queue(recovery)?;
         }
-        final_snapshot::save(
+        let newest = final_snapshot::save(
             self.installed,
             &self.identity,
             &self.proof,
@@ -1655,6 +1677,7 @@ impl Server {
             self.actor.launch_account_scope(),
             self.actor.confirmed_session_id().as_deref(),
             &snapshot,
+            newest,
             self.published_exit_queue,
             recovery.as_deref() == Some(snapshot.queued_messages.as_slice()),
             self.actor.stopped_claude_settings(),
@@ -1662,8 +1685,10 @@ impl Server {
             self.actor.detached_cleanup_proved(),
         )?;
         self.closed_snapshot = Some(Arc::new(snapshot.clone()));
+        self.closed_newest = newest.clone().map(Arc::new);
         Ok(ClosePublication {
             snapshot,
+            newest,
             resident: self.resident()?,
             #[cfg(target_os = "macos")]
             detached_cleanup_proved: self.actor.detached_cleanup_proved(),

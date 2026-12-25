@@ -714,6 +714,7 @@ pub(super) fn resident_server(body: Option<String>) -> (Server, tempfile::TempDi
             socket_identity: (metadata.dev(), metadata.ino()),
             _directory: None,
             closed_snapshot: None,
+            closed_newest: None,
             retirement_published: false,
             published_exit_queue: None,
             session_stopping: false,
@@ -3115,7 +3116,7 @@ fn acknowledged_install_cannot_be_reversed_by_an_inflight_precommit_observation(
         exited: true,
         ..Default::default()
     };
-    actor.publish_closed_inner(final_snapshot.clone(), Some(before));
+    actor.publish_closed_inner(final_snapshot.clone(), None, Some(before));
     assert!(actor.state().completed);
     assert!(actor.state().installed);
     assert_eq!(actor.state().native_continuity, installed.native_continuity);
@@ -3159,6 +3160,7 @@ fn retained_active_model_status_rejects_equal_clock_stale_revisions() {
             exited: true,
             ..Snapshot::default()
         },
+        None,
         Some(older),
     );
     let closed = actor.state();
@@ -3479,6 +3481,7 @@ fn a_closed_refresh_overtaken_by_a_newer_one_is_stale_not_a_failure() {
             exited: true,
             ..Default::default()
         },
+        None,
         Some(newer.clone()),
     );
     // Current, yet it contradicts the acknowledged installation.
@@ -4172,6 +4175,48 @@ fn the_newest_messages_are_read_from_a_helper_whose_window_is_elsewhere() {
         .latest();
     let newest = served.actor.newest().unwrap();
     assert_eq!(newest.items.last().unwrap().id, "message-299");
+}
+/// What a helper leaves holds the newest messages beside the window its
+/// readers share, which keeps its place.
+#[test]
+fn the_newest_messages_are_read_after_the_helper_ended_with_its_window_elsewhere() {
+    for published in [true, false] {
+        let served = helper_shown_elsewhere();
+        let (last, newest) = {
+            let fixture = served.fixture.lock().unwrap();
+            fixture.server.actor.close().unwrap();
+            fixture.server.final_windows().unwrap()
+        };
+        assert!(last.has_later);
+        let left = last.items.clone();
+        assert!(newest.is_some());
+        // As it leaves the helper; an older one leaves no such field.
+        let newest = serde_json::from_value(json!(newest.filter(|_| published))).unwrap();
+        served.actor.publish_closed_inner(last, newest, None);
+        assert_eq!(served.actor.snapshot(None).unwrap().items, left);
+        let read = served.actor.newest();
+        if published {
+            let read = read.unwrap();
+            assert_eq!(read.items.last().unwrap().id, "message-299");
+            assert_eq!(read.items.len(), 128);
+            assert!(read.has_earlier && !read.has_later);
+            assert_eq!(read.history.before, 172);
+            assert!(read.exited);
+        } else {
+            assert!(!read.unwrap_err().transient);
+        }
+    }
+}
+/// At the end already, the window its readers share is published alone.
+#[test]
+fn a_helper_that_ended_at_the_newest_messages_publishes_them_once() {
+    let served = helper_shown_elsewhere();
+    let fixture = served.fixture.lock().unwrap();
+    fixture.server.actor.0.store.lock().unwrap().latest();
+    fixture.server.actor.close().unwrap();
+    let (last, newest) = fixture.server.final_windows().unwrap();
+    assert_eq!(last.items.last().unwrap().id, "message-299");
+    assert!(newest.is_none());
 }
 #[test]
 fn replacement_proxy_reclaims_an_orphaned_unknown_receipt() {

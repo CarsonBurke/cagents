@@ -519,6 +519,10 @@ pub struct ActorInspection {
 #[derive(Serialize, Deserialize)]
 struct ClosePublication {
     snapshot: Snapshot,
+    /// The newest messages, where the window in `snapshot` ends before them.
+    /// Absent from an older helper.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    newest: Option<final_snapshot::Newest>,
     resident: Resident,
     #[cfg(target_os = "macos")]
     #[serde(default)]
@@ -665,6 +669,9 @@ struct Remote {
     state: Mutex<Arc<Resident>>,
     publication: Mutex<()>,
     final_snapshot: Mutex<Option<Arc<Snapshot>>>,
+    /// The newest messages, where the final snapshot's window ends before
+    /// them and they were published. Set before the snapshot is.
+    final_newest: Mutex<Option<Arc<final_snapshot::Newest>>>,
     environment: Mutex<crate::terminal_ipc::ChatExecutionEnvironment>,
     launch_account_scope: Result<crate::account::scope::LaunchAccountScope, String>,
     recovery_environment: BTreeMap<String, String>,
@@ -1058,6 +1065,7 @@ impl RemoteActor {
             state: Mutex::new(Arc::new(resident)),
             publication: Mutex::new(()),
             final_snapshot: Mutex::new(None),
+            final_newest: Mutex::new(None),
             environment: Mutex::new(crate::terminal_ipc::ChatExecutionEnvironment(
                 Default::default(),
             )),
@@ -2031,6 +2039,7 @@ impl RemoteActor {
             state: Mutex::new(Arc::new(attached.resident)),
             publication: Mutex::new(()),
             final_snapshot: Mutex::new(None),
+            final_newest: Mutex::new(None),
             environment: Mutex::new(attached.execution_environment),
             launch_account_scope: attached.launch_account_scope,
             recovery_environment: attached.recovery_environment,
@@ -2443,11 +2452,21 @@ impl RemoteActor {
     }
     #[cfg(test)]
     fn publish_closed(&self, snapshot: Snapshot) {
-        self.publish_closed_inner(snapshot, None);
+        self.publish_closed_inner(snapshot, None, None);
     }
-    fn publish_closed_inner(&self, snapshot: Snapshot, resident: Option<Resident>) {
+    fn publish_closed_inner(
+        &self,
+        snapshot: Snapshot,
+        newest: Option<final_snapshot::Newest>,
+        resident: Option<Resident>,
+    ) {
         let snapshot_parked = snapshot.provider_parked;
         let _publication = self.0.publication.lock().unwrap_or_else(|p| p.into_inner());
+        *self
+            .0
+            .final_newest
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = newest.map(Arc::new);
         *self
             .0
             .final_snapshot
