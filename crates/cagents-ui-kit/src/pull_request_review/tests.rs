@@ -2658,7 +2658,10 @@ fn a_file_changed_since_it_was_viewed_says_so_until_marked_again() {
     };
     let one = Some("1 file changed since you viewed it".to_owned());
     assert_eq!(state.updated_notice(), one);
-    assert_eq!(marked(&state), ["Review b.rs, changed since you viewed it"]);
+    assert_eq!(
+        marked(&state),
+        ["Review b.rs, modified, 1 line added, changed since you viewed it"]
+    );
 
     // Refused, it is still to be looked at again.
     for (outcome, notice) in [
