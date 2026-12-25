@@ -190,10 +190,11 @@ fn invalid_value(detail: &str, typed: &str, noun: &str) -> String {
     }
 }
 
-/// A message ending as a sentence does.
+/// A message ending as a sentence does. The last of several lines is a command
+/// to run, which a full stop would change.
 pub(super) fn punctuated(message: &str) -> String {
     let mut message = message.trim().to_owned();
-    if !message.is_empty() && !message.ends_with(['.', '!', '?']) {
+    if !message.is_empty() && !message.contains('\n') && !message.ends_with(['.', '!', '?']) {
         message.push('.');
     }
     message
@@ -2408,6 +2409,13 @@ mod tests {
 
         let _ = app.update(Message::Sidebar(SidebarAction::EditWorktreeOperation(id)));
         assert_eq!(dialog(&app).repository, checkout);
+    }
+
+    #[test]
+    fn a_command_that_ends_a_refusal_is_shown_as_it_is_to_be_run() {
+        let refusal = Refusal::Other("Run this, then try again:\ntouch /mnt/disk".into());
+        let shown = WorktreeInputError::from_resolution(&refusal, &WorktreeDraft::branch("main"));
+        assert_eq!(shown.message.lines().last(), Some("touch /mnt/disk"));
     }
 
     #[test]

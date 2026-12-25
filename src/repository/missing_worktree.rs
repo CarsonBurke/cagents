@@ -222,16 +222,17 @@ impl MissingWorktree {
             )
         })?;
         // Until its deletion or restore ends, its files are only set aside, and
-        // the lock is what leads them back.
-        if record
-            .lock
-            .reason
-            .as_deref()
-            .is_some_and(|reason| reason.starts_with("cagents is "))
-        {
+        // the lock is what leads them back. The ID in brackets tells it from a
+        // reason somebody gave.
+        if record.lock.reason.as_deref().is_some_and(|reason| {
+            reason.starts_with("cagents is deleting this worktree (")
+                || reason.starts_with("cagents is restoring this worktree (")
+        }) {
             return Err(format!(
                 "cagents is still deleting or restoring the worktree at {place}. Try again in a \
-                 moment. {elsewhere}"
+                 moment. If it still says so after a few minutes and the app still lists that \
+                 worktree, choose Delete worktree… for it: that finishes the job or says what to \
+                 do. {elsewhere}"
             ));
         }
         // The window may show a project of another computer.
@@ -243,7 +244,8 @@ impl MissingWorktree {
             return Err(format!(
                 "{gone}, but it is locked, as one is whose disk isn't always connected. \
                  {elsewhere}\n\n\
-                 If you deleted the folder, run this in the project, then try again:\n\
+                 If you deleted the folder, or its disk is gone for good, run this in the \
+                 project, then try again:\n\
                  git worktree unlock {quoted}"
             ));
         }
@@ -276,7 +278,8 @@ impl MissingWorktree {
             return Err(format!(
                 "{gone}, but {left} hasn't changed since the worktree was made, so it may \
                  not have been deleted. If it is on a disk that isn't connected, connect the \
-                 disk first. {elsewhere}\n\nIf you deleted the folder, run this, then try again:\n\
+                 disk first. {elsewhere}\n\nIf you deleted the folder, or its disk is gone for \
+                 good, run this, then try again:\n\
                  touch {touched}",
                 left = left.display(),
                 touched = self::quoted(&left),
@@ -461,17 +464,19 @@ fn holds_submodules(admin: &Path) -> io::Result<bool> {
 
 /// How to keep `commits`, which nothing but a worktree's own log leads to.
 fn keep_commits(commits: &[String]) -> String {
-    let (them, names) = if commits.len() == 1 {
-        ("it", "")
-    } else {
-        ("them", " with a NAME of its own for each")
-    };
-    let commands = commits
-        .iter()
-        .map(|commit| format!("git branch NAME {commit}"))
-        .collect::<Vec<_>>()
-        .join("\n");
-    format!("To keep {them}, run this in the project{names}, then try again:\n{commands}")
+    match commits {
+        [] => String::new(),
+        [commit] => format!(
+            "To keep it, run this in the project, then try again:\ngit branch NAME {commit}"
+        ),
+        // There can be dozens. One commit on top of them all keeps them, with
+        // whichever tree.
+        [first, ..] => format!(
+            "To keep them, all on one new branch, run this in the project, then try again:\n\
+             git branch NAME \"$(git commit-tree -m 'Kept commits' -p {parents} '{first}^{{tree}}')\"",
+            parents = commits.join(" -p "),
+        ),
+    }
 }
 
 fn quoted(path: &Path) -> String {
