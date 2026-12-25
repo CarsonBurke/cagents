@@ -13,6 +13,8 @@ permissions:
 env:
   RUSTUP_TOOLCHAIN: 1.93.0
   RUSTUP_AUTO_INSTALL: "0"
+  # They call themselves 0.2.20 and 0.2.21, as a release does: an installed one tries that out.
+  CAGENTS_BUILD_METADATA_SUPPLIED: "1"
   # One more trusted key, for made-up releases only; these programs are never published.
   CAGENTS_UPDATE_REHEARSAL_KEYS: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHNy1/x0tIZcazIUAVLrZ4EWbiteFIYwi3NvlIUlIyOB"
 
