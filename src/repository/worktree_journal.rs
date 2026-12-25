@@ -1323,14 +1323,22 @@ impl<E: ProcessExecutor> RepositoryService<E> {
             &journal.detail,
             journal.effects_started,
         );
-        let residual = match self.reconcile_worktree(&journal.request, &CancellationToken::new()) {
-            Ok(residual) => residual,
-            Err(error) => {
-                journal.state = WorktreeOperationState::OutcomeUnknown;
-                journal.detail = format!("Read-only reconciliation failed: {error}");
-                return;
-            }
-        };
+        let mut residual =
+            match self.reconcile_worktree(&journal.request, &CancellationToken::new()) {
+                Ok(residual) => residual,
+                Err(error) => {
+                    journal.state = WorktreeOperationState::OutcomeUnknown;
+                    journal.detail = format!("Read-only reconciliation failed: {error}");
+                    return;
+                }
+            };
+        // Git's record of the missing worktree this one was to replace, which
+        // stays until Git takes it over. Its own is locked from the start.
+        if journal.request.replaces_missing {
+            residual
+                .registered_worktree
+                .take_if(|worktree| missing_registration(worktree, &journal.request.destination));
+        }
         // Canonical paths and the .git backlink must agree, not just the list entry.
         let owned = residual
             .registered_worktree
@@ -1410,7 +1418,7 @@ impl<E: ProcessExecutor> RepositoryService<E> {
             }
             if residual.branch_exists && journal.existing_branch_oid.is_none() {
                 journal.detail = format!(
-                    "The branch {} was left without a worktree. Create the worktree again to use that branch.{}",
+                    "The branch {} was left without a worktree. Create the worktree again, with the base left empty, to use that branch.{}",
                     journal.request.branch.as_str(),
                     failure_reason(journal)
                 );

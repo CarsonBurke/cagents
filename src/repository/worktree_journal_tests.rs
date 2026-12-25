@@ -584,6 +584,46 @@ fn a_worktree_deleted_without_git_can_be_created_again_where_it_was() {
     assert!(destination.join("tracked.txt").is_file());
 }
 
+/// Creating a missing worktree again, cancelled before Git took its record
+/// over, made nothing, and doesn't stand in the way of the next try.
+#[test]
+fn a_cancelled_try_at_a_missing_worktree_can_be_repeated() {
+    let mut fixture = Fixture::new();
+    fixture.resolve(fixture.input("foo"));
+    let report = fixture.run(&CancellationToken::new());
+    assert_eq!(report.state, WorktreeOperationState::Created, "{report:?}");
+    let destination = fixture.request.destination.clone();
+    fs::remove_dir_all(&destination).unwrap();
+
+    let again = |fixture: &Fixture| {
+        let mut again = fixture.input("foo");
+        again.destination = destination.display().to_string();
+        again
+    };
+    fixture.resolve(again(&fixture));
+    assert!(fixture.request.replaces_missing);
+    let service = RepositoryService::new("git", Arc::new(CancelAtGit { after_exit: false }));
+    let (sender, _) = async_channel::bounded(8);
+    let report = service.create_worktree_journaled(
+        &fixture.store,
+        &fixture.request,
+        7,
+        &CancellationToken::new(),
+        &sender,
+    );
+    assert_eq!(
+        report.state,
+        WorktreeOperationState::NotCreated,
+        "{report:?}"
+    );
+    assert!(!destination.exists());
+
+    fixture.resolve(again(&fixture));
+    let report = fixture.run(&CancellationToken::new());
+    assert_eq!(report.state, WorktreeOperationState::Created, "{report:?}");
+    assert!(destination.join("tracked.txt").is_file());
+}
+
 /// Git keeps a worktree's detached HEAD and its index apart from its folder,
 /// and creating it again would drop both. It is refused until they are kept
 /// as the refusal says, with the project's own hooks on and in a folder whose
