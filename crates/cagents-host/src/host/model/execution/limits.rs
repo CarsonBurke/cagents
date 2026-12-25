@@ -799,8 +799,19 @@ impl Registry {
         run: RunId,
         now_ms: u64,
     ) -> Result<bool, String> {
+        self.end_held_run(run, None, now_ms)
+    }
+
+    /// As [`Self::give_up_held_run`], saying `why` it can't go on where nobody
+    /// put its agent away.
+    pub(in crate::host) fn end_held_run(
+        &mut self,
+        run: RunId,
+        why: Option<&str>,
+        now_ms: u64,
+    ) -> Result<bool, String> {
         let agent = read_agent(&self.db, super::read_agent_run(&self.db, run)?.agent)?;
-        let put_away = self.how_put_away(&agent)?;
+        let put_away = self.how_put_away(&agent)?.or(why);
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)

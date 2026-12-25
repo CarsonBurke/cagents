@@ -4522,7 +4522,8 @@ enum Settler {
     /// again.
     Lost { requeue: bool },
     /// The person closed the agent or what it was in while the run waited to
-    /// go on, as its diagnostic says. That ended it, whatever it waited for.
+    /// go on, or archived its account, as its diagnostic says. That ended it,
+    /// whatever it waited for.
     PutAway,
 }
 

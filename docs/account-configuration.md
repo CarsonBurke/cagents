@@ -366,6 +366,13 @@ Chats that waited start a few seconds apart, and one that runs out again waits
 for the new reset. After the daemon ended without the computer restarting, a
 chat whose earlier process may still run goes on once you open it.
 
+A chat or agent can wait for an account that you archive meanwhile. If you
+archived it as a duplicate, the chat goes on under the entry you kept, since
+that is the same login, even if you had chosen the account for it. If you
+removed the account, the chat goes on under another account it may use and says
+that the old one was archived. Where it may use no other, it stops waiting, and
+an agent's or automation's run fails and says why.
+
 An agent's run goes on the same way and stays the same run, so whoever waits
 for it gets its real result, hours later if need be. It fails with the limit
 that stopped it when limits have stopped it five times, each within ten minutes

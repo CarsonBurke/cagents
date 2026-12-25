@@ -360,6 +360,15 @@ impl AutomationWait {
 }
 
 impl LimitWait {
+    /// The account whose usage and sign-in the conversation waits for: its own,
+    /// or the one that was kept where its own was archived as a duplicate. The
+    /// `original` process, while it runs, keeps the login it has.
+    pub(super) fn stands_on(&self, accounts: &AccountSelection, original: bool) -> Option<Account> {
+        let own = accounts.known(self.session.launch.provider, self.on.as_ref()?)?;
+        let kept = (!original).then(|| accounts.kept_for(&own)).flatten();
+        Some(kept.unwrap_or(own))
+    }
+
     /// Whether what stopped an automation's run on `own` has passed. `None`
     /// where the usage of that account decides, as for any conversation.
     pub(super) fn passed(
@@ -486,7 +495,7 @@ impl Attempt<'_> {
     /// have changed since it was stopped: an account signed in again may be
     /// out of usage.
     pub(super) fn note_cause(&mut self) -> Result<(), String> {
-        let Some(automation) = &mut self.wait.automation else {
+        let Some(automation) = self.wait.automation else {
             return Ok(());
         };
         let provider = self.wait.session.launch.provider;
@@ -497,19 +506,21 @@ impl Attempt<'_> {
         );
         let stops = self
             .wait
-            .on
-            .as_ref()
-            .and_then(|on| accounts.account(provider, on))
+            .stands_on(&accounts, self.begin.original)
             .and_then(|own| {
+                if accounts.is_removed(&own) {
+                    // It waits for the usage of the others now, not for a sign-in.
+                    return Some(Cause::Usage);
+                }
                 accounts.stops(&own, model.as_deref(), self.wait.kept.reasoning.as_deref())
             });
         if let Some(cause) = stops
             && cause != automation.cause
         {
-            *automation = AutomationWait {
+            self.wait.automation = Some(AutomationWait {
                 cause,
                 again_ms: None,
-            };
+            });
         }
         Ok(())
     }
@@ -521,24 +532,20 @@ impl Attempt<'_> {
         };
         let provider = self.wait.session.launch.provider;
         let said = AccountSelection::installation().map(|accounts| {
-            let own = self
-                .wait
-                .on
-                .as_ref()
-                .and_then(|on| accounts.label_of(provider, on));
+            let own = self.wait.stands_on(&accounts, self.begin.original);
             AccountWait {
                 why: Stop {
                     cause: automation.cause,
                     provider,
-                    name: own,
+                    name: own.as_ref().and_then(|own| accounts.label(own)),
                     every: !waits.own,
                     until: until(waits.until_ms, &Calendar::now()),
                 }
                 .waiting(Run::Stopped),
-                sign_in: self
-                    .wait
-                    .on
-                    .clone()
+                sign_in: own
+                    .as_ref()
+                    .map(Account::id)
+                    .or_else(|| self.wait.on.clone())
                     .filter(|_| automation.cause == Cause::SignIn),
             }
         });

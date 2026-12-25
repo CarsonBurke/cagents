@@ -100,6 +100,7 @@ fn a_wait_keeps_what_its_move_is_to_say() {
             from: None,
             left: Cause::Usage,
             back_ms: Some(2 * HOUR),
+            archived: false,
         },
         why: "Continue.".into(),
         ended: 1,

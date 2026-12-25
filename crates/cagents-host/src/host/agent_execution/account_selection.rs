@@ -6,13 +6,13 @@ use std::{
 
 use crate::{
     account::{
-        Account, AccountId,
+        Account, AccountId, Identity,
         cache::{Cache, RoutingEntry},
         capacity, forecasts,
         home::Homes,
         observations::{CatalogObservation, passed_over},
         probe,
-        registry::{Registry, Store, released_sign_in},
+        registry::{ArchiveState, Registered, Registry, Store, released_sign_in},
         reported_limits::ReportedLimits,
         routing::{self, AdmissionBlock, Hold, Proposal, Reach},
         workload,
@@ -1052,19 +1052,74 @@ impl AccountSelection {
         self.of(provider).find(|account| account.id() == *id)
     }
 
+    /// `provider`'s accounts with the archived ones, which stopped work can
+    /// still be on.
+    fn ever_of(&self, provider: Provider) -> impl Iterator<Item = Account> {
+        self.registry
+            .all_accounts(self.homes.as_ref())
+            .into_iter()
+            .filter(move |account| account.provider == provider)
+    }
+
+    /// As [`Self::account`], also where that one was archived since.
+    pub(in crate::host) fn known(&self, provider: Provider, id: &AccountId) -> Option<Account> {
+        self.ever_of(provider).find(|account| account.id() == *id)
+    }
+
+    /// Whether `account` was removed, or is being removed: nothing starts on
+    /// it again. A duplicate that was archived still takes what it had.
+    pub(in crate::host) fn is_removed(&self, account: &Account) -> bool {
+        let state = account
+            .registry_key()
+            .and_then(|key| self.registry.archive_state(key));
+        matches!(
+            state,
+            Some(ArchiveState::SignOutPending | ArchiveState::SignedOut)
+        )
+    }
+
+    /// The account with the same login that was kept where `account` was
+    /// archived as a duplicate.
+    pub(in crate::host) fn kept_for(&self, account: &Account) -> Option<Account> {
+        let state = self.registry.archive_state(account.registry_key()?);
+        if state != Some(ArchiveState::Duplicate) {
+            return None;
+        }
+        let login = self.login(account)?;
+        self.of(account.provider)
+            .filter(|other| !other.is_brokered())
+            .find(|other| {
+                self.login(other)
+                    .is_some_and(|other| other.same_login(&login))
+            })
+    }
+
+    /// Whose login `account` has. Only a reading says that of the system's.
+    fn login(&self, account: &Account) -> Option<Identity> {
+        account
+            .registry_key()
+            .and_then(|key| self.registry.find(key))
+            .map(Registered::identity)
+            .filter(|login| login.email.is_some())
+            .or_else(|| self.reading(account)?.identity().cloned())
+    }
+
     /// The account whose home `launch` opens its provider in, also while no
-    /// process runs it.
+    /// process runs it or the account was archived.
     pub(in crate::host) fn bound(&self, launch: &crate::chat::Launch) -> Option<Account> {
         let recipe = &launch.recipe;
-        self.of(launch.provider).find(|account| {
+        let binds = |account: &Account| {
             let mut bound = recipe.clone();
             account.bind_home(&mut bound).is_ok() && bound == *recipe
-        })
+        };
+        self.of(launch.provider)
+            .find(binds)
+            .or_else(|| self.ever_of(launch.provider).find(binds))
     }
 
     /// The name the reader gave the account `id`, if any.
     pub(in crate::host) fn label_of(&self, provider: Provider, id: &AccountId) -> Option<&str> {
-        self.registry.label(&self.account(provider, id)?)
+        self.registry.label(&self.known(provider, id)?)
     }
 
     /// Whether `account` was read since `since_ms` and takes this work now.
@@ -1858,6 +1913,40 @@ pub(in crate::host) mod tests {
         );
         assert_eq!(reads(Some(accounts.now - 2 * hour)), other);
         assert_eq!(reads(Some(accounts.now - hour / 2)), None);
+    }
+
+    /// Work that stopped on an account before it was archived still has it, and
+    /// nothing new does.
+    #[test]
+    fn stopped_work_finds_its_account_once_that_is_archived() {
+        if isolated("stopped_work_finds_its_account_once_that_is_archived").is_none() {
+            return;
+        }
+        let accounts = Accounts::new();
+        let Accounts { default, other, .. } = &accounts;
+        let key = |account: &Account| account.registry_key().unwrap();
+        let id = default.id();
+        let provider = Accounts::PROVIDER;
+        accounts.edit(|registry| {
+            registry.set_label(default, Some("Personal".into()));
+            let login = registry.find(key(other)).unwrap().identity();
+            assert!(registry.adopt_identity(key(default), &login));
+            assert!(registry.archive_duplicate(key(default), other));
+        });
+        let selection = AccountSelection::installation().unwrap();
+        assert_eq!(selection.account(provider, &id), None);
+        assert_eq!(selection.known(provider, &id).as_ref(), Some(default));
+        assert_eq!(selection.label_of(provider, &id), Some("Personal"));
+        assert_eq!(selection.kept_for(default).as_ref(), Some(other));
+        assert_eq!(selection.kept_for(other), None);
+        assert!(!selection.is_removed(default));
+
+        accounts.edit(|registry| registry.record_sign_out_pending(key(default)));
+        let selection = AccountSelection::installation().unwrap();
+        assert_eq!(selection.known(provider, &id).as_ref(), Some(default));
+        assert_eq!(selection.kept_for(default), None);
+        assert!(selection.is_removed(default));
+        assert!(!selection.is_removed(other));
     }
 
     /// An automation held for its ChatGPT login doesn't go on by itself on an

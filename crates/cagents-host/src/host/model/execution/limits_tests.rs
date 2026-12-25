@@ -425,6 +425,32 @@ fn a_waiting_run_whose_channel_is_deleted_says_so() {
     );
 }
 
+/// One that can't go on for another reason says that one, unless the person
+/// put its agent away.
+#[test]
+fn a_waiting_run_that_can_not_go_on_says_why() {
+    const WHY: &str = "Its account was archived";
+    let ended = |delete: bool| {
+        let (mut registry, _directory, spawn) = fixture();
+        let (head, _) = stopped_at_limit(&mut registry, &spawn, 5);
+        if delete {
+            let channel = head.agent.channel().unwrap();
+            registry
+                .apply(&crate::workspace_model::ModelEdit::DeleteChannel { id: channel })
+                .unwrap();
+        }
+        assert!(registry.end_held_run(head.run.id, Some(WHY), 6).unwrap());
+        let ended = registry.agent_run(head.run.id).unwrap();
+        assert_eq!(ended.state, State::Failed);
+        ended.result.diagnostic.unwrap()
+    };
+    assert_eq!(ended(false), WHY);
+    assert_eq!(
+        ended(true),
+        "Its channel was deleted while it waited to go on"
+    );
+}
+
 /// The owner's interrupt ends the wait, before anything was sent and after.
 #[test]
 fn an_interrupt_ends_a_run_a_limit_stopped() {

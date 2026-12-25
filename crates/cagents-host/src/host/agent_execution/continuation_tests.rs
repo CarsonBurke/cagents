@@ -24,6 +24,7 @@ use crate::{
             background_close::{Journal, WriteRetry},
         },
         client::process_request,
+        model::AutomationWait,
     },
     model::{AgentId, LaunchRecipe},
     terminal_ipc::{
@@ -544,6 +545,18 @@ impl Limited {
             self.scan();
         }
         assert_eq!(self.prompts().len(), 2, "it is asked once");
+    }
+
+    /// The person has the default account's entry archived as a duplicate of
+    /// the other one, which has the same login.
+    fn archive_duplicate(&self) {
+        let Accounts { default, other, .. } = &self.accounts;
+        let key = |account: &Account| account.registry_key().unwrap();
+        self.accounts.edit(|registry| {
+            let login = registry.find(key(other)).unwrap().identity();
+            assert!(registry.adopt_identity(key(default), &login));
+            assert!(registry.archive_duplicate(key(default), other));
+        });
     }
 
     /// Several looks at it later, the conversation was asked nothing.
@@ -1464,6 +1477,55 @@ fn a_wait_outlives_a_reboot_and_is_asked_once() {
     chat.assert_goes_on_where_it_is();
     let handle = chat.handle(chat.running()[0].0);
     assert_eq!(handle.permission_mode().as_deref(), Some("plan"));
+}
+
+/// The entry that was kept has the same login, so a conversation that waits
+/// for its own account goes on under it.
+#[test]
+fn a_wait_on_a_duplicate_goes_on_under_the_entry_that_was_kept() {
+    if isolated("host::agent_execution::continuation::tests::a_wait_on_a_duplicate_goes_on_under_the_entry_that_was_kept").is_some() {
+        return;
+    }
+    let chat = Limited::waiting_over_a_reboot(&[]);
+    chat.archive_duplicate();
+    // Read since the limit, as its own account's usage would have to be.
+    let kept = &chat.accounts.other;
+    chat.accounts
+        .reported(kept, UsageStatus::Ok, 0.05, 0.0, now() + 1);
+    chat.look_now();
+    eventually("the conversation being asked to go on", || {
+        chat.scan();
+        chat.prompts().len() == 2
+    });
+    chat.assert_moved();
+    let asked = &chat.prompts()[1];
+    assert!(
+        asked.contains("Continued on Work. Personal was archived."),
+        "{asked}"
+    );
+    eventually("the wait ending", || {
+        chat.scan();
+        chat.wait().is_none()
+    });
+}
+
+/// It has no other account to go on under, and nothing starts on its own.
+#[test]
+fn a_wait_on_a_removed_account_ends_where_no_other_is_allowed() {
+    if isolated("host::agent_execution::continuation::tests::a_wait_on_a_removed_account_ends_where_no_other_is_allowed").is_some() {
+        return;
+    }
+    let chat = Limited::waiting_over_a_reboot(&[]);
+    let removed = chat.accounts.default.registry_key().unwrap();
+    chat.accounts
+        .edit(|registry| registry.record_sign_out_pending(removed));
+    chat.look_now();
+    eventually("the wait ending", || {
+        chat.scan();
+        chat.wait().is_none()
+    });
+    assert_eq!(chat.running(), []);
+    assert_eq!(chat.prompts().len(), 1);
 }
 
 /// What the person sent just before its process ended came instead of what the
@@ -3661,6 +3723,13 @@ impl LimitedAgent {
         interrupt(&self.chat.host, self.agent);
     }
 
+    /// The person removes the account its conversation has.
+    fn remove_account(&self) {
+        let accounts = &self.chat.accounts;
+        let key = accounts.default.registry_key().unwrap();
+        accounts.edit(|registry| registry.record_sign_out_pending(key));
+    }
+
     /// When a listing says the agent can work again.
     fn limited_until(&self) -> Option<i64> {
         let listing = super::super::directory::sessions(
@@ -4896,6 +4965,77 @@ fn an_agents_run_that_waits_outlives_a_reboot() {
     assert!(prompts[2].contains(chat::CARRY_ON), "{prompts:?}");
 }
 
+/// Nothing starts under the account it waited for, which was removed while no
+/// process had it. An automation's run would wait for a sign-in there that
+/// never comes.
+#[test]
+fn an_agents_run_leaves_an_account_removed_while_it_waited() {
+    if isolated("host::agent_execution::continuation::tests::an_agents_run_leaves_an_account_removed_while_it_waited").is_some() {
+        return;
+    }
+    let mut agent = LimitedAgent::new(|accounts, _| {
+        accounts.keep(&accounts.other, UsageStatus::Limited, 1.0);
+    });
+    let run = agent.waiting_run();
+    agent.chat.reboot();
+    agent.chat.scan();
+    agent.chat.change_wait(|wait| {
+        wait.automation = Some(AutomationWait {
+            cause: Cause::SignIn,
+            again_ms: None,
+        });
+    });
+    let starts = agent.chat.starts(&agent.chat.accounts.default);
+    agent.remove_account();
+    let accounts = &agent.chat.accounts;
+    accounts.keep(&accounts.other, UsageStatus::Ok, 0.0);
+    agent.chat.look_now();
+    agent.chat.scan();
+    let ended = run_ended(&agent.chat.host, run);
+    assert_eq!(ended.state, RunState::Succeeded, "{ended:?}");
+    agent.chat.assert_moved();
+    assert_eq!(agent.chat.starts(&agent.chat.accounts.default), starts);
+    let prompts = agent.chat.prompts();
+    let [_, _, on] = prompts.as_slice() else {
+        panic!("it is asked once: {prompts:?}");
+    };
+    assert!(
+        on.contains("Continued on Work. Personal was archived."),
+        "{on}"
+    );
+}
+
+/// Its owner is told why, rather than left to wait for a run that never goes
+/// on.
+#[test]
+fn an_agents_run_ends_where_its_only_account_was_removed() {
+    if isolated("host::agent_execution::continuation::tests::an_agents_run_ends_where_its_only_account_was_removed").is_some() {
+        return;
+    }
+    let mut agent = LimitedAgent::new(|accounts, request| {
+        let Destination::New(spec) = &mut request.destination else {
+            unreachable!()
+        };
+        spec.account = Some(accounts.default.id());
+    });
+    let run = agent.waiting_run();
+    agent.chat.reboot();
+    agent.chat.scan();
+    assert!(agent.is_held(run));
+    agent.remove_account();
+    agent.chat.look_now();
+    agent.chat.scan();
+    let ended = run_ended(&agent.chat.host, run);
+    assert_eq!(ended.state, RunState::Failed, "{ended:?}");
+    assert_eq!(ended.result.diagnostic.as_deref(), Some(ACCOUNT_REMOVED));
+    eventually("the wait ending", || {
+        agent.chat.scan();
+        agent.chat.wait().is_none()
+    });
+    assert_eq!(agent.chat.running(), []);
+    assert_eq!(agent.chat.prompts().len(), 2);
+}
+
 /// Taking back the prompt that carries a run on, as a Stop does while its
 /// provider gets ready, doesn't make a run that already worked one that was
 /// never sent.
@@ -5374,10 +5514,20 @@ fn the_notice_names_accounts_only_as_the_reader_does() {
         from: Some("Personal".into()),
         left: Cause::Usage,
         back_ms: None,
+        archived: false,
     };
     assert_eq!(
         moved.notice(&calendar),
         "Continued on Work. Personal is out."
+    );
+    let archived = Moved {
+        archived: true,
+        back_ms: Some(now() + 48 * 3_600_000),
+        ..moved.clone()
+    };
+    assert_eq!(
+        archived.notice(&calendar),
+        "Continued on Work. Personal was archived."
     );
     let back = |at| Moved {
         back_ms: Some(at),

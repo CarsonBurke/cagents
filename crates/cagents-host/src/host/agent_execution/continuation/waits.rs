@@ -17,11 +17,11 @@
 //! ends the wait: each changes the row only as they last read it.
 
 use super::{
-    ATTEMPTS, Asked, Attempt, Continuations, FOLLOW_UP_FIRST, Kept, LONGEST_RETRY, Lineage,
-    MODE_NOT_SAVED, NEAR_RESET, Outcome, RECENT, RECHECK, RETRY, RUN_ATTEMPTS, Registry,
-    SETTINGS_ON_THE_WAY, SETTLING, SharedHost, State, Stop, Turn, Who,
-    account_selection::AccountSelection, after, conversation_of, give_up, lineage_of, mailbox, now,
-    owed_modes, resume, runtime, sooner, unfinished, with_registry,
+    ATTEMPTS, Asked, Attempt, Continuations, EXECUTION_CLIENT, FOLLOW_UP_FIRST, Kept,
+    LONGEST_RETRY, Lineage, MODE_NOT_SAVED, NEAR_RESET, Outcome, RECENT, RECHECK, RETRY,
+    RUN_ATTEMPTS, Registry, SETTINGS_ON_THE_WAY, SETTLING, SharedHost, State, Stop, Turn, Who,
+    account_selection::AccountSelection, after, consoles, conversation_of, give_up, lineage_of,
+    mailbox, now, owed_modes, resume, runtime, sooner, unfinished, with_registry,
 };
 use crate::{
     account::AccountId,
@@ -35,7 +35,7 @@ use crate::{
     },
     model::{AgentId, RunId, TerminalId},
     terminal_ipc::{
-        ProtocolError, ProtocolErrorCode,
+        ClientRequest, ProtocolError, ProtocolErrorCode, ServerResponse,
         named::{LimitWaitChange, LimitWaitState, LimitWaitView, LimitWaits, LimitWaitsReply},
     },
     update::in_flight::ResumePoint,
@@ -571,7 +571,7 @@ impl Continuations {
             && !limited
             && here
             && waits.until_ms.is_none_or(|until| after(now, GRACE) < until);
-        if lifted || sooner_than_known(host, wait, here)? {
+        if lifted || sooner_than_known(host, wait, original, here)? {
             return Ok(Ok(false));
         }
         let look = after(now, RECHECK);
@@ -1009,16 +1009,8 @@ impl Attempt<'_> {
                 .chat_presentation()
                 .availability_and_handle(from)
                 .is_some_and(|(availability, _)| availability == Availability::Running);
-        if !runs && !self.begin.pressed {
-            match went_on(&self.wait, &source.launch, None) {
-                Some(true) => return Err(Outcome::after(After::Over).into()),
-                None if self.wait.unsaid.is_some()
-                    || self.continuations.has_failed(self.wait.lineage) => {}
-                None if self.wait.run.is_none() => {
-                    return Err(Outcome::after(After::Unsure).into());
-                }
-                _ => {}
-            }
+        if !runs {
+            self.still_stopped(&source.launch)?;
         }
         // Neither the person nor mail begins a turn in the mode it was launched
         // with, from before it can be reached, and what the person chose since
@@ -1107,6 +1099,87 @@ impl Attempt<'_> {
                 Err(Outcome::refused().into())
             }
         }
+    }
+
+    /// Whether the conversation, which has no process, is where the limit
+    /// stopped it, so far as its history in `launch` tells. What comes of the
+    /// attempt where it isn't.
+    pub(super) fn still_stopped(&self, launch: &Launch) -> Result<(), Box<Outcome>> {
+        if self.begin.pressed {
+            return Ok(());
+        }
+        match went_on(&self.wait, launch, None) {
+            Some(true) => Err(Outcome::after(After::Over).into()),
+            None if self.wait.unsaid.is_some()
+                || self.continuations.has_failed(self.wait.lineage) =>
+            {
+                Ok(())
+            }
+            None if self.wait.run.is_none() => Err(Outcome::after(After::Unsure).into()),
+            _ => Ok(()),
+        }
+    }
+
+    /// Opens the conversation, last in `source`, as `replacement` under another
+    /// account. Its own was removed, and nothing opens it there any more.
+    /// `None` where something else is opening it.
+    pub(super) fn open_elsewhere(
+        &self,
+        source: &Session,
+        replacement: Session,
+    ) -> Result<Option<Session>, String> {
+        let host = self.host;
+        let registry = super::registry(host)?;
+        let agent = registry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .lineage_agent(self.wait.lineage)?
+            .filter(|agent| !agent.closed)
+            .map(|agent| agent.id);
+        let gate = agent.map(|agent| super::super::start_gate(host, agent));
+        let _start = match gate.as_ref().map(|gate| gate.try_lock()) {
+            Some(Ok(start)) => Some(start),
+            Some(Err(_)) => return Ok(None),
+            None => None,
+        };
+        // An account isn't removed while a process has it, so one still here
+        // is one nobody can account for.
+        if crate::host::chat::has_native_owner(source).map_err(|error| error.message)? {
+            return Err("its last provider may still run".into());
+        }
+        let alone = consoles::drop_ended(host, &registry, source)?;
+        let source = alone.unwrap_or_else(|| source.clone());
+        crate::account::handoff::stage(&source, &replacement)?.commit_after_close()?;
+        let response = crate::host::chat::recover_account(
+            host,
+            EXECUTION_CLIENT,
+            source,
+            replacement,
+            None,
+            Default::default(),
+        )
+        .map_err(|error| error.message)?;
+        let ServerResponse::ChatAttached { session, .. } = response else {
+            return Err("the daemon did not attach the moved conversation".into());
+        };
+        let follows = match agent {
+            Some(agent) => with_registry(host, |registry| registry.agent(agent))?
+                .session
+                .is_some_and(|bound| bound.id() == session.id),
+            None => true,
+        };
+        if !follows {
+            // Nothing else asked for this process; leave nothing running.
+            let _ = crate::host::chat::process(
+                host,
+                EXECUTION_CLIENT,
+                ClientRequest::ChatClose {
+                    chat_id: session.id,
+                },
+            );
+            return Err("the moved conversation did not take over its agent".into());
+        }
+        Ok(Some(session))
     }
 
     /// Opens the conversation again, as its next message would. `None` where
@@ -1290,8 +1363,14 @@ fn went_on(wait: &LimitWait, launch: &Launch, snapshot: Option<&Snapshot>) -> Op
 
 /// Whether what is known of the accounts now lets `wait` go on before what it
 /// waits for, on its own one only where that is `here` to be asked, or says
-/// when that is where it wasn't known.
-fn sooner_than_known(host: &SharedHost, wait: &LimitWait, here: bool) -> Result<bool, String> {
+/// when that is where it wasn't known. `original` is whether the process that
+/// was stopped still runs.
+fn sooner_than_known(
+    host: &SharedHost,
+    wait: &LimitWait,
+    original: bool,
+    here: bool,
+) -> Result<bool, String> {
     let Some(waits) = &wait.waits_for else {
         return Ok(true);
     };
@@ -1299,22 +1378,25 @@ fn sooner_than_known(host: &SharedHost, wait: &LimitWait, here: bool) -> Result<
     let accounts = AccountSelection::current(host)?.unattended(wait.run.is_some());
     let model = super::super::settings::normalize_recorded_model(provider, wait.kept.model.clone());
     let (model, effort) = (model.as_deref(), wait.kept.reasoning.as_deref());
-    if let Some(own) = wait
-        .on
-        .as_ref()
-        .and_then(|on| accounts.account(provider, on))
-        && (wait.unsaid_on(wait.on.as_ref()).is_some() && accounts.may_take(&own, model, effort)
+    let own = wait.stands_on(&accounts, original);
+    let removed = own.as_ref().is_some_and(|own| accounts.is_removed(own));
+    if removed && (waits.own || waits.account == wait.on) {
+        // It was to go on there, and now goes elsewhere or ends.
+        return Ok(true);
+    }
+    if let Some(own) = own.as_ref().filter(|_| !removed)
+        && (wait.unsaid_on(Some(&own.id())).is_some() && accounts.may_take(own, model, effort)
             || wait
-                .passed(&accounts, Some(&own), model, effort)
-                .unwrap_or_else(|| here && accounts.has_room(&own, wait.stopped_ms, model, effort))
+                .passed(&accounts, Some(own), model, effort)
+                .unwrap_or_else(|| here && accounts.has_room(own, wait.stopped_ms, model, effort))
             || waits.until_ms.is_none()
                 && accounts
-                    .back(&own, model, effort)
+                    .back(own, model, effort)
                     .is_some_and(|back| back > accounts.now()))
     {
         return Ok(true);
     }
-    let Some(on) = &wait.on else {
+    let Some(on) = own.map(|own| own.id()).or_else(|| wait.on.clone()) else {
         return Ok(false);
     };
     // Close to the reset, an agent isn't moved by an old reading alone.
@@ -1329,7 +1411,7 @@ fn sooner_than_known(host: &SharedHost, wait: &LimitWait, here: bool) -> Result<
         &accounts,
         wait.lineage,
         &wait.session,
-        on,
+        &on,
         (model, effort),
         |other| waits.closed.contains(&other.id()),
     )

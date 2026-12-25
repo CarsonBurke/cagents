@@ -74,6 +74,9 @@ pub(in crate::host) use automation::{Routed, route};
 use waits::{After, Begin, Followed};
 pub(in crate::host) use waits::{choosing_mode, plan, settings_chosen, waits_for_usage};
 
+/// What a run says that was to go on under an account that is gone.
+const ACCOUNT_REMOVED: &str =
+    "Its account was archived while it waited to go on, and it may use no other";
 /// How old a stop may be and still be carried on where nobody was told that
 /// it will be. After longer, starting work again by itself would surprise the
 /// person more than it helps them.
@@ -1308,6 +1311,19 @@ struct Choice {
     /// The capacity it was chosen by, unless the person chose it.
     score: Option<CapacityScore>,
     reservation: account_selection::ReservationGuard,
+    leaves: Leaves,
+}
+
+/// What became of the account a conversation leaves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Leaves {
+    Listed,
+    /// It was archived as a duplicate of the one the conversation goes on
+    /// under, which has the same login. So that is no other account to anyone
+    /// who chose where the conversation stays.
+    Duplicate,
+    /// It was removed, so that nothing starts under it.
+    Removed,
 }
 
 /// The permission mode a conversation is owed while it has no process.
@@ -1322,7 +1338,14 @@ enum Go {
     Elsewhere(Choice),
     /// Under the account it has.
     Here,
-    Nowhere(WaitsFor),
+    Nowhere {
+        waits_for: WaitsFor,
+        /// Whether its own account was removed, so that it can't be asked
+        /// there all the same.
+        removed: bool,
+    },
+    /// Its account was removed, and it may use no other.
+    Ends,
 }
 
 impl Kept {
@@ -1478,9 +1501,18 @@ impl<'a> Attempt<'a> {
             return Outcome::after(After::Over);
         }
         let go = match go {
-            Go::Nowhere(waits_for) => {
+            Go::Ends => {
+                tracing::info!(%chat, "a limited conversation ends: its account was removed and it may use no other");
+                if let Some(run) = self.wait.run {
+                    change(self.host, run, |registry| {
+                        registry.end_held_run(run, Some(ACCOUNT_REMOVED), now())
+                    });
+                }
+                return Outcome::after(After::Over);
+            }
+            Go::Nowhere { waits_for, removed } => {
                 self.wait.waits_for = Some(waits_for);
-                if !self.begin.pressed {
+                if removed || !self.begin.pressed {
                     return match self.note_cause().and_then(|()| self.save()) {
                         Ok(true) => {
                             self.say();
@@ -1501,6 +1533,14 @@ impl<'a> Attempt<'a> {
         if let Some(outcome) = self.waits_for_slot().or_else(|| self.lacks_channel()) {
             return outcome;
         }
+        let go = match go {
+            // Nothing opens it under the account it had, not even to move it.
+            Go::Elsewhere(choice) if choice.leaves == Leaves::Removed => {
+                self.shows_automation();
+                return self.move_to(&source, None, choice, &kept);
+            }
+            go => go,
+        };
         if !self.begin.original {
             let (session, handle, shown) = match self.open_as_it_was(open.take(), &kept) {
                 Ok(opened) => opened,
@@ -1514,8 +1554,8 @@ impl<'a> Attempt<'a> {
         };
         self.shows_automation();
         match go {
-            Go::Elsewhere(choice) => self.move_to(&source, &original, choice, &kept),
-            Go::Here | Go::Nowhere(_) => {
+            Go::Elsewhere(choice) => self.move_to(&source, Some(&original), choice, &kept),
+            Go::Here | Go::Nowhere { .. } | Go::Ends => {
                 // One opened again since the computer restarted has none.
                 consoles::open(self.host, source.id, self.wait.run);
                 self.ask_here(&source, &kept)
@@ -1529,6 +1569,10 @@ impl<'a> Attempt<'a> {
     /// once more for each reset that has passed since. One that could not be
     /// read is used by what an old reading showed, unless a reset is near. One
     /// it just failed to move to is tried again only where no other has room.
+    ///
+    /// Its account can have been archived while it had no process. Where that
+    /// was as a duplicate, the entry kept for the same login takes its place.
+    /// Where it was removed, only the others count.
     fn choose(
         &self,
         source: &chat::Session,
@@ -1554,16 +1598,33 @@ impl<'a> Attempt<'a> {
         let mut closed = None;
         loop {
             let accounts = AccountSelection::current(self.host)?.unattended(unattended);
-            let current = match handle {
+            let on = match handle {
                 Some(_) => accounts.running(self.host, source),
                 None => self
                     .wait
                     .on
                     .as_ref()
-                    .and_then(|on| accounts.account(provider, on)),
+                    .and_then(|on| accounts.known(provider, on)),
             };
-            if self.has_room_here(&accounts, current.as_ref(), handle, model, effort) {
-                return Ok(Go::Here);
+            let removed = handle.is_none() && on.as_ref().is_some_and(|on| accounts.is_removed(on));
+            let kept_entry = on
+                .as_ref()
+                .filter(|_| !self.begin.original)
+                .and_then(|on| accounts.kept_for(on));
+            let current = kept_entry.clone().or_else(|| on.clone());
+            if !removed && self.has_room_here(&accounts, current.as_ref(), handle, model, effort) {
+                // Where it can't go to that entry, its own still takes it.
+                let onto = kept_entry
+                    .filter(|entry| {
+                        !failed.contains(&entry.id())
+                            && self
+                                .closed_to(source, std::slice::from_ref(entry), &found_closed)
+                                .is_empty()
+                    })
+                    .zip(on);
+                return Ok(onto.map_or(Go::Here, |(entry, on)| {
+                    Go::Elsewhere(self.onto_kept(&accounts, &on, entry))
+                }));
             }
             let (mut others, barred) = current
                 .as_ref()
@@ -1575,6 +1636,9 @@ impl<'a> Attempt<'a> {
             // One under an account cagents doesn't know has nothing to move
             // away from.
             let own = others.is_empty();
+            if removed && own {
+                return Ok(Go::Ends);
+            }
             let limit = self.begin.limit.as_ref();
             let automation = self.wait.automation;
             let own_back = automation
@@ -1586,7 +1650,7 @@ impl<'a> Attempt<'a> {
                         .map(|at| at.saturating_mul(1000))
                 })
                 .or_else(|| accounts.back(current.as_ref()?, model, effort))
-                .filter(|at| *at > accounts.now());
+                .filter(|at| !removed && *at > accounts.now());
             let mut left = with_registry(self.host, |registry| {
                 registry.accounts_left(self.wait.lineage, accounts.now())
             })?;
@@ -1613,9 +1677,12 @@ impl<'a> Attempt<'a> {
                 } = account_selection::take(self.host, &work, unattended).ok()?;
                 let moved = Moved {
                     to: accounts.label(&account).map(str::to_owned),
-                    from: accounts.label(current).map(str::to_owned),
+                    from: accounts
+                        .label(on.as_ref().unwrap_or(current))
+                        .map(str::to_owned),
                     left: automation.map_or(Cause::Usage, |automation| automation.cause),
                     back_ms: own_back,
+                    archived: removed,
                 };
                 let old = account
                     .cache_key()
@@ -1626,6 +1693,11 @@ impl<'a> Attempt<'a> {
                     moved: moved.into(),
                     score,
                     reservation,
+                    leaves: if removed {
+                        Leaves::Removed
+                    } else {
+                        Leaves::Listed
+                    },
                 };
                 Some((choice, old))
             };
@@ -1642,7 +1714,7 @@ impl<'a> Attempt<'a> {
                     .flatten();
                 let here = current
                     .as_ref()
-                    .filter(|_| self.begin.reread || own_back.is_none())
+                    .filter(|_| !removed && (self.begin.reread || own_back.is_none()))
                     .and_then(|current| match automation {
                         Some(automation) if automation.cause == Cause::SignIn => {
                             accounts.prepare_login_refresh(self.host, current, self.wait.stopped_ms)
@@ -1702,7 +1774,7 @@ impl<'a> Attempt<'a> {
                 || (None, current.as_ref().filter(|_| own).map(Account::id)),
                 |(at, account)| (Some(at), account),
             );
-            return Ok(Go::Nowhere(WaitsFor {
+            let waits_for = WaitsFor {
                 own,
                 account,
                 until_ms,
@@ -1713,7 +1785,36 @@ impl<'a> Attempt<'a> {
                     refreshed.or(seen).unwrap_or(accounts.now())
                 },
                 closed: closed.clone(),
-            }));
+            };
+            return Ok(Go::Nowhere { waits_for, removed });
+        }
+    }
+
+    /// Goes on under `entry`, kept for the login of the account `on` that the
+    /// conversation has. That login has room, so nothing else is asked of it.
+    fn onto_kept(&self, accounts: &AccountSelection, on: &Account, entry: Account) -> Choice {
+        let automation = self.wait.automation;
+        let moved = Moved {
+            to: accounts.label(&entry).map(str::to_owned),
+            from: accounts.label(on).map(str::to_owned),
+            left: automation.map_or(Cause::Usage, |automation| automation.cause),
+            back_ms: None,
+            archived: true,
+        };
+        let reservations = Arc::clone(self.host.account_reservations());
+        let reservation = account_selection::Routing::lock(&reservations).reserve(
+            &entry,
+            accounts.proposal().autonomous,
+            accounts.now(),
+            None,
+        );
+        Choice {
+            account: entry,
+            left: on.id(),
+            moved: moved.into(),
+            score: None,
+            reservation,
+            leaves: Leaves::Duplicate,
         }
     }
 
@@ -1769,6 +1870,7 @@ impl<'a> Attempt<'a> {
                 from: accounts.label(current).map(str::to_owned),
                 left: pick.left,
                 back_ms: back,
+                archived: false,
             };
             let reservation = routing.reserve(
                 &account,
@@ -1782,6 +1884,7 @@ impl<'a> Attempt<'a> {
                 moved: moved.into(),
                 score: None,
                 reservation,
+                leaves: Leaves::Listed,
             }
         })?;
         Ok(found.ok())
@@ -1858,7 +1961,9 @@ impl<'a> Attempt<'a> {
             return super::current_chat_limit(self.wait.session.launch.provider, handle).is_none();
         }
         let reset = self.wait.waits_for.as_ref().is_some_and(|waits| {
-            (waits.own || waits.account == current.map(Account::id))
+            (waits.own
+                || waits.account == current.map(Account::id)
+                || waits.account.is_some() && waits.account == self.wait.on)
                 && waits.until_ms.is_some_and(|until| until <= accounts.now())
         });
         match current {
@@ -1870,12 +1975,13 @@ impl<'a> Attempt<'a> {
         }
     }
 
-    /// Closes the conversation's process and opens it again under `choice`,
-    /// then asks it to go on.
+    /// Closes the `original` process of the conversation, unless its account
+    /// was removed and it has none, and opens it again under `choice`. Then
+    /// asks it to go on.
     fn move_to(
         &mut self,
         source: &chat::Session,
-        original: &runtime::Handle,
+        original: Option<&runtime::Handle>,
         choice: Choice,
         kept: &Kept,
     ) -> Outcome {
@@ -1887,7 +1993,9 @@ impl<'a> Attempt<'a> {
         if pick.is_some() && account_selection::reach(self.host, source) != Ok(Reach::Anywhere) {
             // It stays where the person put it, as it did where it was.
             Hold::Pinned.record(&mut replacement.launch.recipe);
-        } else if Hold::recorded(&replacement.launch.recipe).is_none() {
+        } else if choice.leaves != Leaves::Duplicate
+            && Hold::recorded(&replacement.launch.recipe).is_none()
+        {
             // Its account told that nobody had chosen one. The next can't.
             Hold::Preferred.record(&mut replacement.launch.recipe);
         }
@@ -1901,7 +2009,9 @@ impl<'a> Attempt<'a> {
         }
         match picked {
             Some(Cause::SignIn) => {
-                if !self.end_subagents(source.launch.provider, original) {
+                if let Some(original) = original
+                    && !self.end_subagents(source.launch.provider, original)
+                {
                     return Outcome::refused();
                 }
             }
@@ -1920,7 +2030,9 @@ impl<'a> Attempt<'a> {
                 }
             }
         }
-        let ended_commands = original.background_tasks().unwrap_or(0);
+        let ended_commands = original
+            .and_then(runtime::Handle::background_tasks)
+            .unwrap_or(0);
         let successor = replacement.id;
         // A window says again what it holds once it shows the next process,
         // which it can from before this has it.
@@ -1936,7 +2048,11 @@ impl<'a> Attempt<'a> {
             moving.source = chat;
             moving.successor = Some(successor);
         }
-        let started = match self.recover(source, original, replacement, &choice.account, kept) {
+        let started = match original {
+            Some(original) => self.recover(source, original, replacement, &choice, kept),
+            None => self.recover_removed(source, replacement, &choice.account, kept),
+        };
+        let started = match started {
             Ok(started) => started,
             Err(outcome) => {
                 // Where it stays, it has its console back.
@@ -1998,7 +2114,9 @@ impl<'a> Attempt<'a> {
         }
         let why = match picked {
             Some(Cause::SignIn) => chat::CONTINUE_SIGNED_OUT,
-            _ if self.wait.waits_for_usage() => chat::CONTINUE_ON_ACCOUNT,
+            _ if choice.leaves == Leaves::Listed && self.wait.waits_for_usage() => {
+                chat::CONTINUE_ON_ACCOUNT
+            }
             _ => chat::CONTINUE_ELSEWHERE,
         };
         let unsaid = Unsaid {
@@ -2126,15 +2244,68 @@ impl<'a> Attempt<'a> {
         }
     }
 
-    fn recover(
+    /// Whether the conversation, last in `source`, may still go to `account`.
+    /// Someone can have chosen one for it, or for its project, while this was
+    /// found.
+    fn may_reach(&self, source: &chat::Session, account: &Account) -> Result<(), Box<Outcome>> {
+        match account_selection::reach(self.host, source) {
+            Ok(reach) if reach.allows(account) => Ok(()),
+            Ok(_) => Err(Outcome::after(After::Look).into()),
+            Err(error) => {
+                tracing::warn!(chat = %self.chat, %error, "cannot tell whether a limited conversation may still move");
+                Err(Outcome::refused().into())
+            }
+        }
+    }
+
+    /// As [`Self::recover`], where the account of `source` was removed. Its
+    /// last process ended before that.
+    fn recover_removed(
         &mut self,
         source: &chat::Session,
-        original: &runtime::Handle,
         replacement: chat::Session,
         account: &Account,
         kept: &Kept,
     ) -> Result<chat::Session, Box<Outcome>> {
         let chat = self.chat;
+        self.still_stopped(&source.launch)?;
+        let conversation = conversation_of(source);
+        self.hold_mode(&conversation)?;
+        if self.ended() || self.wrote() {
+            return Err(Outcome::after(After::Over).into());
+        }
+        self.may_reach(source, account)?;
+        let owing = match self.owe(&conversation, kept) {
+            Ok(owing) => owing,
+            Err(error) => {
+                tracing::warn!(%chat, %error, "a limited conversation stays stopped: its permission mode could not be saved");
+                return Err(Outcome::refused().into());
+            }
+        };
+        let opened = mailbox::with_control(self.host, || self.open_elsewhere(source, replacement));
+        let outcome = match opened {
+            Some(Ok(Some(session))) => return Ok(session),
+            None | Some(Ok(None)) => Outcome::after(After::Look),
+            Some(Err(error)) => {
+                tracing::warn!(%chat, %error, "a limited conversation whose account was removed could not be opened under another");
+                Outcome::refused()
+            }
+        };
+        self.owe_as_before(&conversation, owing);
+        Err(outcome.into())
+    }
+
+    fn recover(
+        &mut self,
+        source: &chat::Session,
+        original: &runtime::Handle,
+        replacement: chat::Session,
+        choice: &Choice,
+        kept: &Kept,
+    ) -> Result<chat::Session, Box<Outcome>> {
+        let chat = self.chat;
+        // The same login is no other account than the one it holds to.
+        let chosen = self.begin.pick.is_some() || choice.leaves == Leaves::Duplicate;
         let gate = Arc::clone(
             &self
                 .host
@@ -2174,17 +2345,8 @@ impl<'a> Attempt<'a> {
         if !at_rest(&snapshot) {
             return Err(Outcome::after(After::Look).into());
         }
-        if self.begin.pick.is_none() {
-            // Someone can have chosen an account for it, or for its project,
-            // while this one was found.
-            match account_selection::reach(self.host, source) {
-                Ok(reach) if reach.allows(account) => {}
-                Ok(_) => return Err(Outcome::after(After::Look).into()),
-                Err(error) => {
-                    tracing::warn!(%chat, %error, "cannot tell whether a limited conversation may still move");
-                    return Err(Outcome::refused().into());
-                }
-            }
+        if !chosen {
+            self.may_reach(source, &choice.account)?;
         }
         // Called under the control gate's own lock, where the registry can't be
         // read. A held run that ended without its conversation is left alone
@@ -2229,7 +2391,7 @@ impl<'a> Attempt<'a> {
                 shared: Some(shared),
                 until: Instant::now() + PATIENCE,
                 withdrawn: &withdrawn,
-                chosen: self.begin.pick.is_some(),
+                chosen,
             }),
             // As for any conversation the daemon opens by itself. The original's
             // names the account it leaves.
@@ -3802,6 +3964,9 @@ impl Moved {
     fn notice(&self, calendar: &Calendar) -> String {
         let to = self.to.as_deref().unwrap_or("another account");
         let from = self.from.as_deref().unwrap_or("The last one");
+        if self.archived {
+            return format!("Continued on {to}. {from} was archived.");
+        }
         match self.left {
             Cause::Usage => {}
             Cause::SignIn => return format!("Continued on {to}. {from} is signed out."),

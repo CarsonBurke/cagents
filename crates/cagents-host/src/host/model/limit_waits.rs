@@ -142,6 +142,9 @@ pub(in crate::host) struct Moved {
     pub left: Cause,
     /// When that one is back, where that is known.
     pub back_ms: Option<u64>,
+    /// Whether it left that one because the person archived it.
+    #[serde(default)]
+    pub archived: bool,
 }
 
 /// What an automation's run waits for, which can be more than usage.
