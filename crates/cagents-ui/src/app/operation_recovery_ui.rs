@@ -60,7 +60,6 @@ impl Cagents {
                 .width(Length::Fill)
                 .into(),
             action,
-            false,
         )
     }
 

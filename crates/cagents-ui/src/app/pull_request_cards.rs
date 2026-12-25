@@ -435,7 +435,7 @@ impl Cagents {
         if let Some(ask) = applied.ask_agent {
             tasks.push(self.ask_agent_about(card, ask));
         }
-        if let Some(said) = applied.marks_refused {
+        if let Some(said) = applied.refused {
             self.status = Some(TransientNotice::warning(Raised::Asked, said));
         }
         if !observed_reads.is_empty() {
@@ -1345,6 +1345,58 @@ mod tests {
         send(&mut app, Action::ShowDescription(7));
         assert_eq!(app.focused_repository_card_with_find(), None);
         assert_eq!(app.focused_findable_repository_card(), None);
+    }
+
+    /// The keys and the toolbar both go on from a file's last change to the next
+    /// file, and holding the key stops at the file's end.
+    #[test]
+    fn a_step_past_a_files_changes_goes_to_the_next_file_under_review() {
+        use super::super::tests::KeyPress;
+
+        let (mut app, _) = pull_request_test_app(&[7]);
+        let card = open_review(&mut app);
+        app.workspace.focus(card).unwrap();
+        let read = |app: &mut Cagents| {
+            let Some(CardRuntime::PullRequests(open)) = app.cards.get_mut(&card) else {
+                panic!("a pull request pane");
+            };
+            repository_widget::test_support::finish_comparison(&mut open.runtime, "old\n", "new\n");
+        };
+        let press = |character: &str, repeat: bool| {
+            KeyPress::character(character)
+                .modifiers(keyboard::Modifiers::ALT)
+                .repeat(repeat)
+                .message(false)
+        };
+        let shown = |app: &Cagents| {
+            let path = pane(app, card).review.selected()?;
+            Some(path.display().into_owned())
+        };
+        let action = Action::SelectFile(RepoPath::parse("a.rs").unwrap());
+        drop(app.update(Message::PullRequestReview { card, action }));
+        read(&mut app);
+        let button = |forward| {
+            Message::Repository(if forward {
+                RepositoryAction::NextChange { card }
+            } else {
+                RepositoryAction::PreviousChange { card }
+            })
+        };
+        for (message, shows) in [
+            (press("j", true), "a.rs"),
+            (press("j", false), "b.rs"),
+            (press("k", true), "b.rs"),
+            (press("k", false), "a.rs"),
+            (button(true), "b.rs"),
+            (button(false), "a.rs"),
+        ] {
+            let before = shown(&app);
+            drop(app.update(message));
+            assert_eq!(shown(&app).as_deref(), Some(shows));
+            if shown(&app) != before {
+                read(&mut app);
+            }
+        }
     }
 
     /// What a refresh brings under a pane left open is read once the person

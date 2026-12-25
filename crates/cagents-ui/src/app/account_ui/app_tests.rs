@@ -7540,9 +7540,92 @@ fn offstrip_sign_in_transport_failure_answers_cancel_only() {
     }
 }
 
+/// A change made to accounts that have changed on the device since is made
+/// to those it has now, once, and undoes nothing there. One refused for
+/// anything else is not sent again.
+#[test]
+fn a_change_to_a_devices_accounts_is_made_to_those_it_has_now() {
+    use crate::device_service::{Operation, Reply};
+    use std::cell::Cell;
+
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::at(directory.path());
+    let (theirs, mine) = (
+        Account::system(Provider::Codex),
+        Account::system(Provider::Claude),
+    );
+    let seen = store.load().unwrap();
+    let updates = Cell::new(0);
+    let refuses = Cell::new(false);
+    let request = |operation| {
+        let failed = |error: std::io::Error| RequestError::Failed(error.to_string());
+        let now = store.load().map_err(failed)?;
+        match operation {
+            Operation::AccountsRead => {
+                let snapshot = accounts_snapshot(now, BTreeMap::new());
+                Ok(Reply::Accounts(serde_json::to_value(snapshot).unwrap()))
+            }
+            Operation::AccountsUpdate {
+                expected_revision,
+                registry,
+            } => {
+                updates.set(updates.get() + 1);
+                if refuses.get() || expected_revision != now.revision() {
+                    return Err(RequestError::Failed("not saved".into()));
+                }
+                let proposed: Registry = serde_json::from_value(registry).unwrap();
+                let (saved, ()) = store
+                    .update(|registry| *registry = proposed)
+                    .map_err(failed)?;
+                Ok(Reply::AccountRegistry(serde_json::to_value(saved).unwrap()))
+            }
+            _ => unreachable!(),
+        }
+    };
+    let change = |registry: &mut Registry| registry.set_label(&mine, Some("Work".into()));
+
+    store
+        .update(|registry| registry.set_label(&theirs, Some("Home".into())))
+        .unwrap();
+    let saved = actions::save_on_device(seen, change, request).unwrap();
+    assert_eq!(updates.get(), 2);
+    assert_eq!(saved.label(&mine), Some("Work"));
+    assert_eq!(saved.label(&theirs), Some("Home"));
+    assert_eq!(saved, store.load().unwrap());
+
+    refuses.set(true);
+    assert_eq!(
+        actions::save_on_device(saved, change, request).unwrap_err(),
+        RequestError::Failed("not saved".into())
+    );
+    assert_eq!(updates.get(), 3);
+}
+
+fn accounts_snapshot(
+    registry: Registry,
+    installed: BTreeMap<Provider, bool>,
+) -> crate::device_service::AccountSnapshot {
+    crate::device_service::AccountSnapshot {
+        registry,
+        homes: None,
+        system_homes: BTreeMap::new(),
+        entries: BTreeMap::new(),
+        cache_keys: BTreeMap::new(),
+        catalogs: BTreeMap::new(),
+        account_catalogs: BTreeMap::new(),
+        installed,
+        antigravity_bypass_accounts: Default::default(),
+        supports_antigravity_resume_policy: true,
+        new_agents: None,
+        signed_out: Default::default(),
+        turned_off: Default::default(),
+        proven: Default::default(),
+    }
+}
+
 #[test]
 fn device_discovery_updates_cached_presence_before_releasing_manual_usage() {
-    use crate::device_service::{AccountSnapshot, Operation};
+    use crate::device_service::Operation;
 
     let mut app = context_inspector_test_app(false);
     app.refresh_ui.focused = true;
@@ -7569,21 +7652,11 @@ fn device_discovery_updates_cached_presence_before_releasing_manual_usage() {
 
     drop(app.load_device_accounts(Operation::AccountsRefresh));
     let generation = app.account_ui.discovery_generation;
-    let snapshot = |installed| AccountSnapshot {
-        registry: Registry::default(),
-        homes: None,
-        system_homes: BTreeMap::new(),
-        entries: BTreeMap::new(),
-        cache_keys: BTreeMap::new(),
-        catalogs: BTreeMap::new(),
-        account_catalogs: BTreeMap::new(),
-        installed: BTreeMap::from([(provider, installed), (Provider::Claude, true)]),
-        antigravity_bypass_accounts: Default::default(),
-        supports_antigravity_resume_policy: true,
-        new_agents: None,
-        signed_out: Default::default(),
-        turned_off: Default::default(),
-        proven: Default::default(),
+    let snapshot = |installed| {
+        accounts_snapshot(
+            Registry::default(),
+            BTreeMap::from([(provider, installed), (Provider::Claude, true)]),
+        )
     };
     drop(app.update(Message::AccountUi(Action::RemoteLoaded(
         generation.wrapping_sub(1),
