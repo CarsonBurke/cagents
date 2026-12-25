@@ -622,11 +622,55 @@ fn last_words(report: &str) -> Vec<String> {
 
 /// The last of `lines` that can say why a provider ended.
 fn last_said(lines: impl Iterator<Item = String>) -> Vec<String> {
-    let mut lines: Vec<_> = lines
-        .filter_map(|line| said_line(&line).map(str::to_owned))
-        .collect();
-    lines.drain(..lines.len().saturating_sub(LAST_LINES));
-    lines
+    let mut kept = Vec::new();
+    let mut in_backtrace = false;
+    for line in lines {
+        let trimmed = line.trim();
+        if trimmed.eq_ignore_ascii_case("stack backtrace:") {
+            in_backtrace = true;
+            continue;
+        }
+        if in_backtrace {
+            if is_backtrace_continuation(trimmed) {
+                continue;
+            }
+            in_backtrace = false;
+        }
+        if let Some(said) = said_line(trimmed) {
+            kept.push(said.to_owned());
+        }
+    }
+    kept.drain(..kept.len().saturating_sub(LAST_LINES));
+    kept
+}
+
+/// Whether `line` (already trimmed) continues a Rust `stack backtrace:` block.
+fn is_backtrace_continuation(line: &str) -> bool {
+    !line.contains(char::is_alphanumeric)
+        || line.starts_with("at ")
+        || line.split_once(": ").is_some_and(|(frame, rest)| {
+            !frame.is_empty() && frame.bytes().all(|byte| byte.is_ascii_digit()) && !rest.is_empty()
+        })
+}
+
+/// Whether `line` (already trimmed) is only a runtime version banner.
+fn is_runtime_version(line: &str) -> bool {
+    line.starts_with("Node.js v")
+        || line.starts_with("Bun v")
+        || line
+            .strip_prefix("Deno ")
+            .map(|rest| rest.strip_prefix('v').unwrap_or(rest))
+            .is_some_and(|version| {
+                version.starts_with(|c: char| c.is_ascii_digit())
+                    && version.contains('.')
+                    && !version.contains(char::is_whitespace)
+            })
+}
+
+/// Whether `line` (already trimmed) is a bare URL with no explanation.
+fn is_standalone_url(line: &str) -> bool {
+    (line.starts_with("https://") || line.starts_with("http://"))
+        && !line.contains(char::is_whitespace)
 }
 
 /// Why a provider ended, by the `lines` it printed as errors: one bounded
@@ -637,14 +681,15 @@ pub fn printed_reason(lines: impl Iterator<Item = String>) -> Option<String> {
 
 /// What a printed line says, without the time and level a log leads it with.
 /// `None` for one that gives no reason: a log line below an error, a stack
-/// frame, a hint about traces, the runtime's version, or a line without words.
+/// frame, a hint about traces, a bare URL, the runtime's version, or a line
+/// without words.
 fn said_line(line: &str) -> Option<&str> {
     let line = line.trim();
     if !line.contains(char::is_alphanumeric)
         || line.starts_with("at ")
         || line.starts_with("note: ")
-        || line.starts_with("Node.js v")
-        || line.starts_with("Bun v")
+        || is_runtime_version(line)
+        || is_standalone_url(line)
     {
         return None;
     }
@@ -3128,10 +3173,34 @@ mod tests {
                 "thread 'main' panicked at src/main.rs:1:2:\nindex out of bounds\nstack backtrace:\n   1: core::panicking::panic_fmt\n   2: core::panic::location\nnote: Some details are omitted",
                 "index out of bounds",
             ),
+            // A full Rust backtrace past the tail window must not crowd out the panic.
+            (
+                "thread 'main' panicked at src/main.rs:1:2:\nindex out of bounds\nstack backtrace:\n   0: std::panicking::begin_panic_handler\n             at /rustc/abc/library/std/src/panicking.rs:665:5\n   1: core::panicking::panic_fmt\n   2: core::panicking::panic_bounds_check\n   3: app::run\n   4: app::serve\n   5: app::main\n   6: std::rt::lang_start\n   7: main\n   8: __libc_start_main\n   9: _start\nnote: Some details are omitted, run with `RUST_BACKTRACE=full` for a verbose backtrace.",
+                "index out of bounds",
+            ),
+            (
+                "Error: failed to read config\n\nStack backtrace:\n   0: anyhow::error::from\n   1: a\n   2: b\n   3: c\n   4: d\n   5: e\n   6: f\n   7: g\n   8: h\n   9: _start",
+                "Error: failed to read config",
+            ),
+            (
+                "thread 'main' panicked at src/main.rs:1:2:\nfirst panic\nstack backtrace:\n   0: foo::bar\n   1: _start\nfatal runtime error: aborting",
+                "fatal runtime error: aborting",
+            ),
             // Claude Code's runtime closes with its own version.
             ("it can't go on\n\nBun v1.5.0 (Linux x64)", "it can't go on"),
+            ("it can't go on\n\nDeno v2.1.4", "it can't go on"),
+            ("it can't go on\n\nDeno 2.1.4", "it can't go on"),
+            ("Deno 2.1.4 failed to start", "Deno 2.1.4 failed to start"),
             (
-                "Bun v1.5.0 (6a65ecb61) Linux x64\npanic(main thread): Segmentation fault at address 0x0\noh no: Bun has crashed",
+                "it can't go on\n\nhttps://bun.report/1.5.0/example",
+                "it can't go on",
+            ),
+            (
+                "https://example.invalid returned 500",
+                "https://example.invalid returned 500",
+            ),
+            (
+                "Bun v1.5.0 (6a65ecb61) Linux x64\npanic(main thread): Segmentation fault at address 0x0\noh no: Bun has crashed\n\nTo send a redacted crash report:\n   https://bun.report/1.5.0/example",
                 "panic(main thread): Segmentation fault at address 0x0",
             ),
         ] {

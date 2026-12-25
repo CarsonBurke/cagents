@@ -254,6 +254,7 @@ fn summary_row(
     projects: &[ModelProject],
     stopped: &[AgentLost],
     going: &[(AgentId, String)],
+    exits: &[(AgentId, String)],
     taken_over: bool,
     detail: Detail,
 ) -> Value {
@@ -277,7 +278,7 @@ fn summary_row(
         .put("state", word(summary.state))
         .put("taken_over", taken_over)
         .put("run", summary.run)
-        .put("exit", exit_note(summary, stopped))
+        .put("exit", exit_note(summary, stopped, exits))
         .put("stopped", stopped_note(summary, stopped))
         .put("background", going_note(summary, going))
         .put(
@@ -305,6 +306,7 @@ fn list_human(
     projects: &[ModelProject],
     stopped: &[AgentLost],
     going: &[(AgentId, String)],
+    exits: &[(AgentId, String)],
     program: &str,
 ) -> String {
     use super::format;
@@ -344,7 +346,7 @@ fn list_human(
                 handles.name(summary.agent.id),
                 summary.agent.name.clone().unwrap_or_default(),
                 summary.agent.spec.provider.executable().into(),
-                match exit_note(summary, stopped) {
+                match exit_note(summary, stopped, exits) {
                     Some(exit) => {
                         format!("{} ({})", state_label(summary.state), format::plain(exit))
                     }
@@ -484,10 +486,37 @@ fn stopped_note<'a>(summary: &Summary, stopped: &'a [AgentLost]) -> Option<&'a s
 
 /// How the provider of `summary` ended, where that failed its run, as
 /// `agent status` says it.
-fn exit_note<'a>(summary: &Summary, stopped: &'a [AgentLost]) -> Option<&'a str> {
+fn exit_note<'a>(
+    summary: &Summary,
+    stopped: &'a [AgentLost],
+    exits: &'a [(AgentId, String)],
+) -> Option<&'a str> {
+    if summary.state != State::Failed {
+        return None;
+    }
     loss(summary, stopped)
-        .filter(|_| summary.state == State::Failed)
         .and_then(|lost| lost.exit.as_deref())
+        .or_else(|| {
+            exits
+                .iter()
+                .find(|(agent, _)| *agent == summary.agent.id)
+                .map(|(_, exit)| exit.as_str())
+        })
+}
+
+/// How the provider of `status` ended, when it is still the failed `run`
+/// listed for the agent and its diagnostic names a provider exit.
+fn failed_exit(status: &ObservedStatus, run: RunId) -> Option<String> {
+    if status.run.id != run || status.run.state != State::Failed {
+        return None;
+    }
+    status
+        .run
+        .result
+        .diagnostic
+        .as_deref()
+        .and_then(ProviderExit::said_in)
+        .map(|exit| exit.to_string())
 }
 
 fn loss<'a>(summary: &Summary, stopped: &'a [AgentLost]) -> Option<&'a AgentLost> {
@@ -2419,11 +2448,29 @@ pub(super) fn execute_with_context(
                     Some((agent, super::sessions::left_going(member, now)?))
                 })
                 .collect();
+            // A failed run whose crash was already settled, or happened before
+            // the chat reported work, is absent from `stopped`; its own status
+            // still carries how its provider ended.
+            let exits: Vec<(AgentId, String)> = summaries
+                .iter()
+                .filter(|summary| {
+                    summary.state == State::Failed && exit_note(summary, &stopped, &[]).is_none()
+                })
+                .filter_map(|summary| {
+                    let status = session
+                        .call(Operation::Status(summary.agent.id))
+                        .and_then(status_reply)
+                        .ok()?;
+                    let exit = failed_exit(&status, summary.run)?;
+                    Some((summary.agent.id, exit))
+                })
+                .collect();
             let mut human = list_human(
                 &summaries,
                 &projects,
                 &stopped,
                 &going,
+                &exits,
                 &super::format::program(),
             );
             if unknown {
@@ -2456,7 +2503,9 @@ pub(super) fn execute_with_context(
                 .iter()
                 .map(|summary| {
                     let taken_over = taken_over.contains(&summary.agent.id);
-                    summary_row(summary, &projects, &stopped, &going, taken_over, detail)
+                    summary_row(
+                        summary, &projects, &stopped, &going, &exits, taken_over, detail,
+                    )
                 })
                 .collect();
             let mut data = match detail {

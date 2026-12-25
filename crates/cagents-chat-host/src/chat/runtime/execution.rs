@@ -695,6 +695,14 @@ mod tests {
             Some("Error: it failed"),
             "a version is no reason"
         );
+        assert_eq!(
+            last_error_line(
+                b"thread 'main' panicked at src/main.rs:1:2:\nboom\nstack backtrace:\n  0: a\n  1: b\n  2: c\n  3: d\n  4: e\n  5: f\n  6: g\n  7: h\n  8: i\n  9: _start\n"
+            )
+            .as_deref(),
+            Some("boom"),
+            "a long backtrace does not crowd out the reason"
+        );
         let mut cut = vec![b'a'; STDERR_KEPT];
         assert_eq!(last_error_line(&cut), None, "its start is gone");
         cut.splice(STDERR_KEPT - 10.., *b"\nit failed");
