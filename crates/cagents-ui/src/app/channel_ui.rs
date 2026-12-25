@@ -155,11 +155,14 @@ impl From<crate::terminal::HostedTerminalStartError> for ChatCloseConnectError {
     }
 }
 
-/// Whether `error`, from connecting, means only that the daemon is slow or
-/// went away meanwhile. One of another version, or that turns this window
-/// away, answers the same however often it is asked.
+/// Whether `error`, from connecting or a request, means only that the daemon
+/// is slow, or goes or went away meanwhile. One of another version, or that
+/// turns this window away, answers the same however often it is asked.
 fn unanswered(error: &crate::control::ControlError) -> bool {
     use crate::{control::ControlError as E, terminal::ipc::FrameError};
+    if daemon_leaves(error) {
+        return true;
+    }
     match error {
         E::Connect(error) => error.kind() != std::io::ErrorKind::PermissionDenied,
         E::ReplyTimeout { .. } | E::ConnectionClosed | E::Frame(FrameError::Io(_)) => true,
@@ -167,6 +170,18 @@ fn unanswered(error: &crate::control::ControlError) -> bool {
         E::Remote { retryable, .. } | E::ConnectionRejected { retryable, .. } => *retryable,
         _ => false,
     }
+}
+
+/// Whether `error` is the answer of a daemon that is stopping or updating. It
+/// did nothing and refuses the request for good, but the next daemon takes it.
+pub(super) fn daemon_leaves(error: &crate::control::ControlError) -> bool {
+    use crate::{control::ControlError as E, terminal::ipc::ProtocolErrorCode};
+    let (E::Remote { code, message, .. } | E::ConnectionRejected { code, message, .. }) = error
+    else {
+        return false;
+    };
+    *code == ProtocolErrorCode::DaemonShutdownCommitted
+        || crate::control::is_daemon_stopping(*code, message)
 }
 
 const CHAT_REPLACED: &str = "Another chat runs in its place, so nothing was stopped.";
