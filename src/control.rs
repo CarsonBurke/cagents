@@ -2292,6 +2292,7 @@ impl ControlClient {
 
     /// Capture a listed chat's transcript immediately before acting on it.
     /// This can recover source history, so it must never be used for polling.
+    /// The answer names a conversation that `session` doesn't.
     pub fn capture_chat_snapshot(
         &mut self,
         session: crate::chat::Session,
@@ -2304,7 +2305,7 @@ impl ControlClient {
             Ok(ServerResponse::ChatAttached {
                 session: attached,
                 snapshot,
-            }) if attached == session => Ok(snapshot),
+            }) if is_asked_chat(&attached, &session) => Ok(snapshot),
             Ok(response) => Err(unexpected_response(
                 "the reviewed chat's history",
                 &response,
@@ -4813,6 +4814,17 @@ pub fn is_timeout_error(error: &ControlError) -> bool {
         ),
         _ => false,
     }
+}
+
+/// Whether `attached` is the chat that was `asked` for. Its service can know
+/// what the conversation is called where the request didn't.
+fn is_asked_chat(attached: &crate::chat::Session, asked: &crate::chat::Session) -> bool {
+    if asked.launch.session_id.is_some() {
+        return attached == asked;
+    }
+    let mut unnamed = attached.clone();
+    unnamed.launch.session_id = None;
+    &unnamed == asked
 }
 
 fn terminal_attachment_timed_out(error: &ControlError, deadline: Instant) -> bool {

@@ -5057,6 +5057,77 @@ fn late_identity_confirmation_keeps_a_stopped_agent_stopped() {
     assert!(registry.agent_process_ended(codex.agent).unwrap());
 }
 
+/// 0.2.19 saves no name for an Oh My Pi conversation that no window shows, but
+/// tells it to the update that kills it.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_agent_is_given_the_name_a_killed_daemon_kept_to_itself() {
+    use crate::{
+        chat::{NativeContinuity, Session},
+        model::CardId,
+        update::EndedName,
+        workspace_model::views::Scope,
+    };
+    let bound = |chat: &Session| {
+        let (mut registry, directory, request) = fixture();
+        let accepted = registry.submit_agent(&Origin::User, &request, 1).unwrap();
+        let (agent, source) = (accepted.agent.id, HostedSession::Chat(chat.clone()));
+        registry.bind_agent(agent, None, source.clone()).unwrap();
+        registry.register_agent_authority(&source).unwrap();
+        let pane = CardId::from_uuid(agent.as_uuid());
+        registry
+            .apply(&ModelEdit::SeedView {
+                scope: Scope::Channel(accepted.agent.channel().unwrap()),
+                panes: vec![chat_pane(pane, chat)],
+                closed: vec![],
+            })
+            .unwrap();
+        (registry, directory, agent, pane)
+    };
+    let HostedSession::Chat(mut unnamed) = source() else {
+        unreachable!()
+    };
+    unnamed.launch.provider = Provider::Omp;
+    unnamed.launch.session_id = None;
+    let (first, later) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+    let ended = |chat, provider, conversation: uuid::Uuid| EndedName {
+        chat,
+        provider,
+        conversation: conversation.to_string(),
+    };
+    let known = ended(unnamed.id, Provider::Omp, first);
+
+    let (mut registry, _directory, agent, pane) = bound(&unnamed);
+    let saved = |registry: &Registry| registry.agent(agent).unwrap().session;
+    for other in [
+        ended(TerminalId::new(), Provider::Omp, first),
+        ended(unnamed.id, Provider::Claude, first),
+    ] {
+        assert!(!registry.name_ended_conversation(&other).unwrap());
+    }
+    assert_eq!(saved(&registry), Some(HostedSession::Chat(unnamed.clone())));
+    let mut named = unnamed.clone();
+    named.launch.session_id = Some(first.to_string());
+    assert!(registry.name_ended_conversation(&known).unwrap());
+    // One that is saved stays.
+    let later = ended(unnamed.id, Provider::Omp, later);
+    assert!(!registry.name_ended_conversation(&later).unwrap());
+    assert_eq!(saved(&registry), Some(HostedSession::Chat(named.clone())));
+    // A window opens the chat from its pane.
+    assert_eq!(
+        saved_chat_pane(&registry, pane),
+        (named, Some(first.to_string()))
+    );
+
+    // A helper that lives on is known by what it was started with.
+    unnamed.native_continuity = NativeContinuity::RetainedClaudeActor { protocol: 2 };
+    let (mut registry, _directory, agent, pane) = bound(&unnamed);
+    assert!(!registry.name_ended_conversation(&known).unwrap());
+    let kept = registry.agent(agent).unwrap().session;
+    assert_eq!(kept, Some(HostedSession::Chat(unnamed.clone())));
+    assert_eq!(saved_chat_pane(&registry, pane), (unnamed, None));
+}
+
 /// A Claude conversation can be cleared or replaced under the same process,
 /// so a write dropping a Claude pane's ID stands, and neither the pane nor
 /// its agent's record gives the ID back.

@@ -464,10 +464,10 @@ pub(super) fn settle_reopened_model(
 }
 
 /// Has every chat of the service an update killed keep the permission mode it
-/// had there, and the agents whose turns ended with it go on with them. `note`
-/// is where the update wrote both down. Nothing has opened a chat again yet, or
-/// sent it anything. Chats that nothing else has the windows offer to resume are
-/// shown as cut off.
+/// had there, its agents open again in their conversations, and those whose
+/// turns ended with it go on with them. `note` is where the update wrote it all
+/// down. Nothing has opened a chat again yet, or sent it anything. Chats that
+/// nothing else has the windows offer to resume are shown as cut off.
 #[cfg(target_os = "linux")]
 pub(super) fn continue_ended(host: &SharedHost, note: &std::path::Path) -> Result<(), String> {
     let hosted = crate::update::Hosted::read(note)
@@ -475,7 +475,7 @@ pub(super) fn continue_ended(host: &SharedHost, note: &std::path::Path) -> Resul
     if let Err(error) = agent_execution::continuation::owe_modes_had(host, &hosted.modes) {
         tracing::warn!(%error, "cannot save the permission modes chats had before the update");
     }
-    if hosted.ended.is_empty() {
+    if hosted.ended.is_empty() && hosted.names.is_empty() {
         return Ok(());
     }
     if !hosted.offered
@@ -487,6 +487,11 @@ pub(super) fn continue_ended(host: &SharedHost, note: &std::path::Path) -> Resul
     }
     let registry = agent_execution::registry(host)?;
     let mut registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+    for ended in &hosted.names {
+        if let Err(error) = registry.name_ended_conversation(ended) {
+            tracing::warn!(%error, chat = %ended.chat, "an agent that ended with the service before may not open again");
+        }
+    }
     let now_ms = crate::chat::now_ms().unwrap_or(0);
     for chat in hosted.ended {
         if let Err(error) = registry.continue_ended_agent(chat.id(), chat.permission_mode(), now_ms)
