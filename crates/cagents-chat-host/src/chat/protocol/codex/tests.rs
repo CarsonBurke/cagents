@@ -10552,6 +10552,25 @@ fn changing_model_never_sends_control_to_a_turn_codex_has_not_started() {
 }
 
 #[test]
+fn a_message_for_a_turn_codex_is_not_running_still_goes() {
+    let steer = || Command::Prompt {
+        text: "and the docs".into(),
+        attachments: vec![],
+        mode: PromptMode::Steer,
+    };
+    // The turn it was written for has ended: it starts the next one.
+    let mut idle = adapter();
+    let sent = idle.command(steer()).unwrap();
+    assert_eq!(sent.writes[0]["method"], "turn/start");
+    // Codex has yet to name the turn just begun: it waits for the next one.
+    assert_eq!(idle.turn(), None);
+    let sent = idle.command(steer()).unwrap();
+    assert_eq!(sent.writes[0]["method"], "thread/queue/add");
+    idle.queue_available = false;
+    assert!(idle.command(steer()).is_err());
+}
+
+#[test]
 fn a_courier_steer_is_delivered_once_codex_takes_it_and_refused_quietly_otherwise() {
     let steer = |adapter: &mut Codex| {
         adapter

@@ -589,15 +589,24 @@ impl Codex {
             return Err("This Codex thread does not advertise direct input support".into());
         }
         let input = self.input(text, attachments.clone())?;
-        match mode {
+        let mode = match mode {
             PromptMode::Send if self.activity.is_busy() => {
                 return Err("A Codex turn is active; explicitly steer or queue instead".into());
             }
+            // Written for a turn that has just ended, it starts the next one.
+            PromptMode::Steer if !self.activity.is_busy() => PromptMode::Send,
+            // Codex has yet to name the turn a steered message must target.
             PromptMode::Steer if self.turn().is_none() => {
-                return Err("There is no known active Codex turn to steer".into());
+                if !self.queue_available {
+                    return Err(
+                        "Codex is still starting this turn; send the message again in a moment."
+                            .into(),
+                    );
+                }
+                PromptMode::Queue
             }
-            _ => {}
-        }
+            mode => mode,
+        };
         for attachment in &attachments {
             crate::chat::attachment_assets::retain(attachment)?;
         }
