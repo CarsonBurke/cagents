@@ -50,6 +50,7 @@ pub mod file_download;
 pub mod file_replace;
 pub mod file_upload;
 pub mod image_upload;
+#[cfg(any(feature = "ui", feature = "host"))]
 pub mod repository_change;
 pub mod stored_image;
 pub mod worktree_removal;
