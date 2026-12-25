@@ -5,9 +5,10 @@ use crate::{
     agent::Provider,
     agent_execution::{ProviderEvent, ProviderExit, State, Update as RunUpdate},
     chat::{
+        Event,
         failure::{self, Failure, FailureKind},
         native_holder::fixture_recovery,
-        protocol::{Adapter, Event, ExecutionContext, ProcessSpec, TransportSpec},
+        protocol::{Adapter, ExecutionContext, ProcessSpec, TransportSpec},
         runtime::{NativeOwnership, Update, native_exit_report, with_printed_errors},
     },
     model::RunId,
