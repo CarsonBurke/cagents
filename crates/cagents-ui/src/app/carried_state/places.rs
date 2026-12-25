@@ -263,8 +263,9 @@ mod tests {
             .expect("next program's places");
         assert!(!missed);
         assert_eq!(places.scrolled.get(INSPECTOR), Some(&300.0));
-        // `CarriedState::later` is `changes + 1` when no foreign facets exist.
-        assert_eq!(on_disk.later(), Some(next_changes + 1));
+        let reopened = State::open(&store, workspace);
+        assert_eq!(reopened.store.as_ref().unwrap().changes(), next_changes);
+        drop(reopened);
 
         // If the handover fails and the old window takes back carried state,
         // the scroll that happened while standing still reaches disk.
