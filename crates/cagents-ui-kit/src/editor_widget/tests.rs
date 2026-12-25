@@ -4080,6 +4080,101 @@ fn modified_deletions_reach_as_far_as_the_platforms_text_fields() {
     } else {
         assert_eq!(line, None);
     }
+
+    let focused = |named, modifiers| KeyPress {
+        key: keyboard::Key::Named(named),
+        modified_key: keyboard::Key::Named(named),
+        physical_key: keyboard::key::Physical::Unidentified(
+            keyboard::key::NativeCode::Unidentified,
+        ),
+        modifiers,
+        text: None,
+        status: Status::Focused { is_hovered: false },
+        repeat: false,
+        composing: false,
+    };
+
+    // macOS: Option deletes a word, Command deletes to the line boundary,
+    // Caps Lock does not interfere, and an existing selection deletes only itself.
+    assert_eq!(
+        deletion_for::<()>(&focused(Named::Backspace, Modifiers::ALT), false, true),
+        Some(Binding::Sequence(vec![
+            Binding::Select(Motion::WordLeft),
+            Binding::Backspace,
+        ])),
+    );
+    assert_eq!(
+        deletion_for::<()>(&focused(Named::Backspace, Modifiers::ALT), true, true),
+        Some(Binding::Backspace),
+    );
+    assert_eq!(
+        deletion_for::<()>(&focused(Named::Delete, Modifiers::ALT), false, true),
+        Some(Binding::Sequence(vec![
+            Binding::Select(Motion::WordRight),
+            Binding::Delete,
+        ])),
+    );
+    assert_eq!(
+        deletion_for::<()>(&focused(Named::Backspace, Modifiers::LOGO), false, true),
+        Some(Binding::Sequence(vec![
+            Binding::Select(Motion::Home),
+            Binding::Backspace,
+        ])),
+    );
+    assert_eq!(
+        deletion_for::<()>(
+            &focused(Named::Backspace, Modifiers::LOGO | Modifiers::CAPS_LOCK),
+            false,
+            true,
+        ),
+        Some(Binding::Sequence(vec![
+            Binding::Select(Motion::Home),
+            Binding::Backspace,
+        ])),
+    );
+    assert_eq!(
+        deletion_for::<()>(&focused(Named::Delete, Modifiers::LOGO), false, true),
+        Some(Binding::Sequence(vec![
+            Binding::Select(Motion::End),
+            Binding::Delete,
+        ])),
+    );
+    assert_eq!(
+        deletion_for::<()>(&focused(Named::Backspace, Modifiers::CTRL), false, true),
+        None,
+    );
+    assert_eq!(
+        deletion_for::<()>(
+            &focused(Named::Backspace, Modifiers::ALT | Modifiers::SHIFT),
+            false,
+            true,
+        ),
+        None,
+    );
+
+    // Non-macOS: Control deletes a word; Logo/Alt do not.
+    assert_eq!(
+        deletion_for::<()>(&focused(Named::Backspace, Modifiers::CTRL), false, false),
+        Some(Binding::Sequence(vec![
+            Binding::Select(Motion::WordLeft),
+            Binding::Backspace,
+        ])),
+    );
+    assert_eq!(
+        deletion_for::<()>(&focused(Named::Delete, Modifiers::CTRL), false, false),
+        Some(Binding::Sequence(vec![
+            Binding::Select(Motion::WordRight),
+            Binding::Delete,
+        ])),
+    );
+    assert_eq!(
+        deletion_for::<()>(&focused(Named::Backspace, Modifiers::LOGO), false, false),
+        None,
+    );
+    assert_eq!(
+        deletion_for::<()>(&focused(Named::Backspace, Modifiers::ALT), false, false),
+        None,
+    );
 }
 
 #[test]
