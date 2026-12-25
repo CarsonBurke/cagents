@@ -7,7 +7,8 @@
 //!
 //! Not every provider outlives it. What such a chat was doing is noted before
 //! the kill: the new service has the agents among them go on, and the windows
-//! offer to resume the others.
+//! offer to resume the others. The permission mode of every chat that ends is
+//! noted too, also of one at rest, and the chat goes on in it.
 //!
 //! 0.2.19 couldn't open its registry again once this version has. A copy made
 //! between the two brings it back when this version doesn't start here.
@@ -18,6 +19,11 @@
 use super::installed::{DAEMON_BINARY, UI_BINARY};
 use super::*;
 use crate::{
+    agent::Provider,
+    chat::{
+        launch_permission::{PermissionPreview, recipe_permission_mode},
+        permission_mode::same_mode,
+    },
     daemon::{RuntimePaths, lease_handoff::LeaseHandoff, standby::Parked},
     install_guard::CurrentExchange,
     instance::{UiUpdateGuard, WindowDisplay, WindowDisplays},
@@ -100,11 +106,15 @@ pub(super) fn forget(job: &str) {
 
 /// What a killed service hosted.
 #[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Hosted {
     /// How many sessions it had, if it could say.
     sessions: Option<u32>,
     /// The conversations at work that ended with it.
     pub ended: Vec<EndedChat>,
+    /// The permission mode of each conversation that ended with it, also of
+    /// one at rest.
+    pub modes: Vec<EndedMode>,
     /// Whether the update's record has the windows offer to resume them.
     pub offered: bool,
 }
@@ -116,6 +126,20 @@ pub struct EndedChat {
     /// The provider's name for it, if it had one.
     pub conversation: Option<String>,
     permission_mode: Option<String>,
+}
+
+/// The permission mode a conversation had last. It says nothing of whether that
+/// was at work.
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+pub struct EndedMode {
+    pub chat: TerminalId,
+    pub provider: Provider,
+    /// The provider's name for the conversation, if it had one.
+    pub conversation: Option<String>,
+    pub mode: String,
+    /// Whether it was launched in this mode, which its next process then has
+    /// anyway.
+    pub as_launched: bool,
 }
 
 impl EndedChat {
@@ -144,30 +168,162 @@ impl Hosted {
     /// kill. The windows saved the messages their providers hadn't taken yet,
     /// and give them back.
     fn observe(&mut self, paths: &RuntimePaths) -> Result<(), UpdateError> {
-        let mut service = source::Client::connect(&paths.socket)
-            .map_err(|error| invalid(error.to_string()))?
-            .with_busy_patience(source::BusyPatience::shared_for(NOTE_WAIT));
-        let impact = service.upgrade_impact(impact::Policy::Interrupt)?;
-        self.sessions = Some(impact.sessions.len().try_into().unwrap_or(u32::MAX));
-        let chats = service.list_chats()?;
-        for session in impact.sessions {
-            if session.kind != impact::SessionKind::NativeChat
-                || session.disposition == impact::Disposition::Continues
+        let mut asked = Asked::of(paths)?;
+        let service = &mut asked.service;
+        let impact = service.upgrade_impact(impact::Policy::Interrupt);
+        if let Ok(impact) = &impact {
+            self.sessions = Some(impact.sessions.len().try_into().unwrap_or(u32::MAX));
+        }
+        let listed = service.list_chats()?;
+        // The ones whose conversations keep their modes.
+        let mut keep = Vec::new();
+        // Their modes count also where the impact can't be had.
+        for chat in &listed {
+            let session = impact
+                .iter()
+                .flat_map(|impact| &impact.sessions)
+                .find(|session| {
+                    session.kind == impact::SessionKind::NativeChat && session.id == chat.id
+                });
+            if session.is_some_and(|session| session.disposition == impact::Disposition::Continues)
+            {
+                keep.push(chat.clone());
+                continue;
+            }
+            match asked.about(chat) {
+                Some(snapshot) => {
+                    let title = session.map(|session| session.title.clone());
+                    if self.note(title, chat, &snapshot) {
+                        keep.push(chat.clone());
+                    }
+                }
+                None => eprintln!("The service didn't say what one of its chats is doing"),
+            }
+        }
+        // It leaves out the ones whose provider it stopped while they were
+        // idle, but still knows their modes.
+        let saved = asked.service.saved_chats().unwrap_or_else(|error| {
+            eprintln!("Could not see which chats are at rest: {error}");
+            Vec::new()
+        });
+        let until = Instant::now() + NOTE_WAIT;
+        for chat in saved {
+            // An earlier chat of a conversation can have had another mode.
+            if listed.iter().any(|it| it.id == chat.id)
+                || keep.iter().any(|it| is_same_conversation(it, &chat))
             {
                 continue;
             }
-            let Some(chat) = chats.iter().find(|chat| chat.id == session.id) else {
-                continue;
-            };
-            match service.capture_chat_snapshot(chat.clone()) {
-                Ok(snapshot) => {
-                    self.ended
-                        .extend(EndedChat::observe(session.title, chat, &snapshot));
-                }
-                Err(error) => eprintln!("Could not see what a chat is doing: {error}"),
+            if Instant::now() >= until {
+                eprintln!("Not every chat at rest said its permission mode in time");
+                break;
+            }
+            if let Some(snapshot) = asked.about(&chat)
+                && self.note(None, &chat, &snapshot)
+            {
+                keep.push(chat);
             }
         }
-        Ok(())
+        impact.map(drop)
+    }
+
+    /// Notes what `snapshot` shows of `chat`, which ends with the service. The
+    /// service names its `title` where it has something to lose. False if that
+    /// doesn't show its mode.
+    pub fn note(
+        &mut self,
+        title: Option<String>,
+        chat: &crate::chat::Session,
+        snapshot: &crate::chat::Snapshot,
+    ) -> bool {
+        self.ended
+            .extend(title.and_then(|title| EndedChat::observe(title, chat, snapshot)));
+        let mode = EndedMode::observe(chat, snapshot);
+        let is_shown = mode.is_some();
+        self.modes.extend(mode);
+        is_shown
+    }
+}
+
+/// The running service, asked about one chat after the other.
+struct Asked<'a> {
+    paths: &'a RuntimePaths,
+    service: source::Client,
+    /// How long answers that don't come may still hold up the update.
+    patience: Duration,
+}
+
+impl<'a> Asked<'a> {
+    fn of(paths: &'a RuntimePaths) -> Result<Self, UpdateError> {
+        Ok(Self {
+            paths,
+            service: Self::connect(paths)?,
+            patience: NOTE_WAIT,
+        })
+    }
+
+    fn connect(paths: &RuntimePaths) -> Result<source::Client, UpdateError> {
+        Ok(source::Client::connect(&paths.socket)
+            .map_err(|error| invalid(error.to_string()))?
+            .with_busy_patience(source::BusyPatience::shared_for(NOTE_WAIT)))
+    }
+
+    /// What it shows of `chat`, if it has anything of it.
+    fn about(&mut self, chat: &crate::chat::Session) -> Option<crate::chat::Snapshot> {
+        if self.patience.is_zero() {
+            return None;
+        }
+        let asked = Instant::now();
+        let error = match self.service.shown_chat(chat.clone()) {
+            Ok(shown) => return shown,
+            Err(error) => error,
+        };
+        eprintln!("Could not see what a chat is doing: {error}");
+        self.patience = match Self::connect(self.paths) {
+            Ok(service) => {
+                self.service = service;
+                self.patience.saturating_sub(asked.elapsed())
+            }
+            Err(_) => Duration::ZERO,
+        };
+        None
+    }
+}
+
+/// Whether both are the same conversation, which can be open more than once.
+fn is_same_conversation(one: &crate::chat::Session, other: &crate::chat::Session) -> bool {
+    let (it, that) = (&one.launch, &other.launch);
+    let has_name = it.session_id.is_some();
+    one.id == other.id
+        || (has_name && it.provider == that.provider && it.session_id == that.session_id)
+}
+
+/// The permission mode a chat is to go on in, once its provider has said which
+/// it has. Before that, a chat shows its launch's or the provider's own, as a
+/// reader of its saved history does.
+fn mode_had(snapshot: &crate::chat::Snapshot) -> Option<&str> {
+    let had_provider = snapshot.turn_generation > 0 || snapshot.provider_parked;
+    let is_known = snapshot.read_only_reason.is_none()
+        && (snapshot.ready || (snapshot.exited && had_provider));
+    snapshot.permission_mode_ahead().filter(|_| is_known)
+}
+
+impl EndedMode {
+    fn observe(chat: &crate::chat::Session, snapshot: &crate::chat::Snapshot) -> Option<Self> {
+        let provider = chat.launch.provider;
+        let mode = mode_had(snapshot)?;
+        let as_launched = match recipe_permission_mode(&chat.launch.recipe, provider) {
+            PermissionPreview::Known(Some(launched)) => same_mode(provider, &launched, mode),
+            _ => false,
+        };
+        let conversation = chat.launch.session_id.as_ref();
+        Some(Self {
+            chat: chat.id,
+            provider,
+            conversation: conversation.or(snapshot.session_id.as_ref()).cloned(),
+            mode: mode.to_owned(),
+            as_launched,
+        })
     }
 }
 
@@ -194,7 +350,7 @@ impl EndedChat {
             },
             provider: chat.launch.provider,
             conversation: chat.launch.session_id.clone(),
-            permission_mode: snapshot.permission_mode.clone(),
+            permission_mode: mode_had(snapshot).map(str::to_owned),
         })
     }
 }
@@ -1191,6 +1347,7 @@ mod tests {
         .unwrap();
         let at_work = crate::chat::Snapshot {
             session_id: Some("thread".into()),
+            ready: true,
             busy: true,
             permission_mode: Some("plan".into()),
             ..Default::default()
@@ -1207,16 +1364,20 @@ mod tests {
 
         let data = tempfile::tempdir().unwrap();
         let kept = Kept::beside(data.path().to_owned(), JOB);
-        assert!(Hosted::read(&kept.hosted()).unwrap().ended.is_empty());
+        let nothing = Hosted::read(&kept.hosted()).unwrap();
+        assert!(nothing.ended.is_empty() && nothing.modes.is_empty());
         kept.begin(Path::new("/prefix/versions/0.2.19")).unwrap();
-        let hosted = Hosted {
+        let mut hosted = Hosted {
             sessions: Some(3),
-            ended: observe(&at_work).into_iter().collect(),
             offered: true,
+            ..Hosted::default()
         };
+        hosted.note(Some("Fix the build".into()), &chat, &at_work);
         kept.note_hosted(&hosted).unwrap();
         let hosted = Hosted::read(&kept.hosted()).unwrap();
         assert!(hosted.offered);
+        assert_eq!(hosted.sessions, Some(3));
+        assert_eq!(hosted.modes, [mode_of(&chat, "plan", false)]);
         let [ended] = &hosted.ended[..] else {
             panic!("one chat was at work");
         };
@@ -1225,5 +1386,137 @@ mod tests {
         assert!(ended.outcome.work.turn);
         assert!(ended.outcome.lost());
         assert_eq!(ended.outcome.label, "Fix the build");
+    }
+
+    fn mode_of(chat: &crate::chat::Session, mode: &str, as_launched: bool) -> EndedMode {
+        EndedMode {
+            chat: chat.id,
+            provider: chat.launch.provider,
+            conversation: chat.launch.session_id.clone(),
+            mode: mode.into(),
+            as_launched,
+        }
+    }
+
+    /// Two accounts can each have a chat of one conversation. The note names
+    /// one mode for both, so it has to be the one of the chat that runs.
+    #[test]
+    fn chats_of_one_conversation_are_told_by_its_name() {
+        let chat = |provider: Provider, conversation: Option<&str>| -> crate::chat::Session {
+            serde_json::from_value(serde_json::json!({
+                "id": TerminalId::new(),
+                "launch": {
+                    "provider": provider,
+                    "recipe": {
+                        "program": "agent",
+                        "arguments": [],
+                        "working_directory": "/repo",
+                        "environment": {},
+                    },
+                    "session_id": conversation,
+                },
+            }))
+            .unwrap()
+        };
+        let runs = chat(Provider::Claude, Some("one"));
+        assert!(is_same_conversation(
+            &runs,
+            &chat(Provider::Claude, Some("one"))
+        ));
+        assert!(!is_same_conversation(
+            &runs,
+            &chat(Provider::Claude, Some("two"))
+        ));
+        assert!(!is_same_conversation(
+            &runs,
+            &chat(Provider::Codex, Some("one"))
+        ));
+        let unnamed = chat(Provider::Claude, None);
+        assert!(is_same_conversation(&unnamed, &unnamed.clone()));
+        assert!(!is_same_conversation(
+            &unnamed,
+            &chat(Provider::Claude, None)
+        ));
+    }
+
+    /// It must not go on by itself, but keeps its mode.
+    #[test]
+    fn a_chat_at_rest_is_noted_only_with_its_permission_mode() {
+        let mut chat: crate::chat::Session = serde_json::from_value(serde_json::json!({
+            "id": TerminalId::new(),
+            "launch": {
+                "provider": "Codex",
+                "recipe": {
+                    "program": "codex",
+                    "arguments": ["--ask-for-approval", "never", "--sandbox", "danger-full-access"],
+                    "working_directory": "/repo",
+                    "environment": {},
+                },
+                "session_id": "thread",
+            },
+        }))
+        .unwrap();
+        let noted = |chat: &crate::chat::Session, snapshot: crate::chat::Snapshot| {
+            let mut hosted = Hosted::default();
+            hosted.note(None, chat, &snapshot);
+            assert!(hosted.ended.is_empty());
+            hosted.modes
+        };
+        let at_rest = |mode: Option<&str>| crate::chat::Snapshot {
+            ready: true,
+            permission_mode: mode.map(str::to_owned),
+            ..Default::default()
+        };
+        let narrower = noted(&chat, at_rest(Some("workspaceWrite")));
+        assert_eq!(narrower, [mode_of(&chat, "workspaceWrite", false)]);
+        let launched = noted(&chat, at_rest(Some("yolo")));
+        assert_eq!(launched, [mode_of(&chat, "yolo", true)]);
+        assert!(noted(&chat, at_rest(None)).is_empty());
+
+        // The one chosen for its next turn is the one it goes on in.
+        let next = crate::chat::Snapshot {
+            next_permission_mode: Some("readOnly".into()),
+            ..at_rest(Some("yolo"))
+        };
+        assert_eq!(noted(&chat, next), [mode_of(&chat, "readOnly", false)]);
+
+        // One that hasn't started doesn't say which it had. One whose provider
+        // ended after that does.
+        let starting = |mode| crate::chat::Snapshot {
+            ready: false,
+            ..at_rest(Some(mode))
+        };
+        assert!(noted(&chat, starting("yolo")).is_empty());
+        assert!(noted(&chat, starting("readOnly")).is_empty());
+        let refused = crate::chat::Snapshot {
+            exited: true,
+            ..starting("readOnly")
+        };
+        assert!(noted(&chat, refused).is_empty());
+        let ended = crate::chat::Snapshot {
+            exited: true,
+            turn_generation: 1,
+            ..starting("yolo")
+        };
+        assert_eq!(noted(&chat, ended), [mode_of(&chat, "yolo", true)]);
+
+        // Nor does one whose idle provider was stopped need a turn. A reader of
+        // the saved history had no provider.
+        let parked = crate::chat::Snapshot {
+            exited: true,
+            provider_parked: true,
+            ..starting("readOnly")
+        };
+        let kept = [mode_of(&chat, "readOnly", false)];
+        assert_eq!(noted(&chat, parked.clone()), kept);
+        let history = crate::chat::Snapshot {
+            read_only_reason: Some("Finished".into()),
+            ..parked
+        };
+        assert!(noted(&chat, history).is_empty());
+
+        chat.launch.session_id = None;
+        let unnamed = noted(&chat, at_rest(Some("readOnly")));
+        assert_eq!(unnamed, [mode_of(&chat, "readOnly", false)]);
     }
 }

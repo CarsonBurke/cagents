@@ -104,6 +104,16 @@ fn opens_device_window(command: &Command) -> bool {
         .is_some_and(|device| device != "local")
 }
 
+/// Whether the window `command` opens starts the background service if none
+/// runs. One on a device never does, nor one an update opens again.
+fn may_start_daemon(command: &Command) -> bool {
+    !crate::device::is_remote()
+        && !opens_device_window(command)
+        && !command
+            .get_args()
+            .any(|argument| argument == instance::RESTORE_EXISTING_ONLY_ARGUMENT)
+}
+
 /// The development runner's foreground UI writes to this file. Its other
 /// windows reopen it in append mode while stdout remains the startup protocol.
 fn ui_launch_stderr(command: &Command) -> Stdio {
@@ -144,6 +154,11 @@ pub fn spawn_ui_process(command: &mut Command) -> io::Result<Option<String>> {
     // What the child opens decides, not what this process selected: a device
     // window opened from this computer reaches its device all the same.
     let mut timeout = ui_launch_timeout(opens_device_window(command))?;
+    // It says itself why the service didn't start, unless it is ended first.
+    if may_start_daemon(command) {
+        timeout =
+            timeout.max(crate::terminal::LAUNCHED_DAEMON_TIMEOUT + UI_LAUNCH_HANDSHAKE_TIMEOUT);
+    }
     // The window finishes that first, and says so.
     if crate::update::package_upgrade_waits() {
         timeout += crate::update::PACKAGE_UPGRADE_LIMIT;
@@ -840,5 +855,11 @@ mod tests {
         let mut chosen = Command::new("cagents-ui");
         chosen.args(["--device", "local", "--window", "work"]);
         assert!(!opens_device_window(&chosen));
+        assert!(may_start_daemon(&local));
+        assert!(may_start_daemon(&chosen));
+        assert!(!may_start_daemon(&window));
+        // An update that opens windows again goes back if they don't come up.
+        local.arg(instance::RESTORE_EXISTING_ONLY_ARGUMENT);
+        assert!(!may_start_daemon(&local));
     }
 }

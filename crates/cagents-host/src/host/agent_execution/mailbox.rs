@@ -1869,28 +1869,9 @@ fn resolve(
 ) -> Result<Option<Lineage>, String> {
     let handle = handle.trim().to_ascii_lowercase();
     let id_match = resolve_id(registry, live, lineage_of, &handle)?;
-    // Agent names cannot be whole UUIDs.
-    if handle.len() == 36 && uuid::Uuid::parse_str(&handle).is_ok() {
+    let named = super::named_agent::lookup(registry, &handle)?;
+    let Some(agent) = super::named_agent::resolve(&named, Some(origin), &handle)? else {
         return Ok(id_match);
-    }
-
-    let named = registry.agents_named(&handle)?;
-    let agent = match named.as_slice() {
-        [] => return Ok(id_match),
-        [agent] => agent,
-        _ => match named.iter().find(|agent| &agent.origin == origin) {
-            Some(owned) => owned,
-            None => {
-                let ids = named
-                    .iter()
-                    .map(|agent| agent.id.to_string())
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                return Err(format!(
-                    "Agent name {handle:?} is ambiguous. Use an agent ID from {ids}"
-                ));
-            }
-        },
     };
     let Some(session) = &agent.session else {
         return Err(format!(

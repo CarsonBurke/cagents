@@ -82,7 +82,7 @@ mod takeover;
 pub use recovery::TargetRecoveryRequired;
 #[cfg(target_os = "linux")]
 pub use takeover::{
-    Hosted, PACKAGE_UPGRADE_LIMIT, finish_package_upgrade, package_upgrade_waits,
+    EndedMode, Hosted, PACKAGE_UPGRADE_LIMIT, finish_package_upgrade, package_upgrade_waits,
     run_package_upgrade, take_over,
 };
 /// Only Linux has package managers that put a version over a running one.

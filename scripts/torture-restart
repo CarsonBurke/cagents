@@ -1618,6 +1618,8 @@ class TortureRun:
                 )
             self.verify_terminal_snapshot(name, kill_index=0)
 
+        self.before_chats()
+
         def spawn(item):
             idx, cname, ikey, prompt = item
             command = (
@@ -1700,6 +1702,9 @@ class TortureRun:
             self._seed_full_features(ch_main)
 
         self.snapshot_scopes()
+
+    def before_chats(self):
+        """What has to be there when the first chat starts."""
 
     def _seed_full_features(self, ch_main):
         """Seed Milestone 2 features: channel/pane saves, scheduled automation, and chat cron."""

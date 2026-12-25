@@ -412,18 +412,10 @@ fn page(
 }
 
 fn named_agents(host: &SharedHost, handle: &str) -> Result<Vec<Agent>, String> {
-    let trimmed = handle.trim();
-    if trimmed.is_empty() || trimmed == "parent" {
+    if handle.trim() == "parent" {
         return Ok(Vec::new());
     }
-    let handle = trimmed.to_ascii_lowercase();
-    if handle.len() == 36 && uuid::Uuid::parse_str(&handle).is_ok() {
-        return Ok(Vec::new());
-    }
-    super::registry(host)?
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .agents_named(&handle)
+    super::named_agent::lookup_in_host(host, handle)
 }
 
 /// The one session `handle` names, as `cagents send` resolves a recipient:
@@ -462,7 +454,7 @@ fn resolve(
         };
     }
     let handle = handle.trim().to_ascii_lowercase();
-    let named_agent = super::resume::named_agent(named_agents, origin, &handle)?;
+    let named_agent = super::named_agent::resolve(named_agents, origin, &handle)?;
     if named_agent.is_none() && handle.len() < MIN_ID_PREFIX {
         return Err(format!(
             "Name the session by at least {MIN_ID_PREFIX} characters of its ID"
@@ -621,13 +613,11 @@ fn add_saved_consoles(
             bindings.extend(store.open_agent_bindings_with_id_prefix(&prefix)?);
         }
     }
-    if !(prefix.len() == 36 && uuid::Uuid::parse_str(&prefix).is_ok()) {
-        for agent in store.agents_named(&prefix)? {
-            if let Some(session) = &agent.session {
-                let id = session.id();
-                let lineage = store.session_lineage(id)?.unwrap_or(Lineage(id));
-                bindings.push((id, lineage));
-            }
+    for agent in super::named_agent::lookup(&store, &prefix)? {
+        if let Some(session) = &agent.session {
+            let id = session.id();
+            let lineage = store.session_lineage(id)?.unwrap_or(Lineage(id));
+            bindings.push((id, lineage));
         }
     }
     bindings.sort_unstable();
@@ -2896,6 +2886,39 @@ mod tests {
             first_session
         );
 
+        // Two open agents with the same name owned by the caller are also
+        // ambiguous rather than resolved to whichever came first.
+        let owned_dup_a = named_agent_record(
+            first_agent_id,
+            Some("reviewer"),
+            parent_a.clone(),
+            Some(first_session),
+        );
+        let owned_dup_b = named_agent_record(
+            second_agent_id,
+            Some("reviewer"),
+            parent_a.clone(),
+            Some(second_session),
+        );
+        let owned_ambiguous = resolve(
+            &listed,
+            &HashMap::new(),
+            &HashSet::new(),
+            &[owned_dup_a, owned_dup_b],
+            Some(&parent_a),
+            "reviewer",
+        )
+        .unwrap_err();
+        assert!(owned_ambiguous.contains("ambiguous"), "{owned_ambiguous}");
+        assert!(
+            owned_ambiguous.contains(first_agent_id),
+            "{owned_ambiguous}"
+        );
+        assert!(
+            owned_ambiguous.contains(second_agent_id),
+            "{owned_ambiguous}"
+        );
+
         // An agent name matching another session's ID prefix is refused.
         let colliding = named_agent_record(
             first_agent_id,
@@ -3001,6 +3024,12 @@ mod tests {
         assert!(consoles.is_empty());
         assert_eq!(listed.sessions.len(), 1);
         assert_eq!(listed.saved.get(&id), Some(&launch));
+        assert!(named_agents(&host, "parent").unwrap().is_empty());
+        assert!(
+            named_agents(&host, &agent_id.to_string())
+                .unwrap()
+                .is_empty()
+        );
         let named = named_agents(&host, "writer2").unwrap();
         let found = resolve(
             &listed,
