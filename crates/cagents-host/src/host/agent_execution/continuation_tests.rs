@@ -11565,20 +11565,26 @@ fn a_mode_changed_while_the_one_before_is_saved_is_there_in_the_next() {
         owed_mode(&chat.host, id, &handle).is_none() && modes.get(&conversation).is_none()
     });
     chat.courier = None;
-    let saving = modes.hold(&conversation, CONFIRM).unwrap();
-    chat.takes_mode_unseen("acceptEdits");
-    std::thread::scope(|scope| {
-        let stopping = scope.spawn(|| crate::host::finish_chat_shutdown(&chat.host));
-        std::thread::sleep(POLL);
-        drop(saving);
-        stopping.join().unwrap().unwrap();
-    });
-    let registry = Registry::at(&chat.root.join("registry.sqlite3")).unwrap();
-    let saved = registry.owed_modes().unwrap();
-    assert_eq!(
-        saved.get(&conversation).map(String::as_str),
-        Some("acceptEdits")
-    );
+    // Its process goes on through an update, and ends when cagents stops.
+    for (mode, stops) in [("acceptEdits", false), ("plan", true)] {
+        let saving = modes.hold(&conversation, CONFIRM).unwrap();
+        chat.takes_mode_unseen(mode);
+        std::thread::scope(|scope| {
+            let ending = scope.spawn(|| {
+                if stops {
+                    crate::host::finish_chat_shutdown(&chat.host)
+                } else {
+                    last_looks(&chat.host, &[id], CONFIRM)
+                }
+            });
+            std::thread::sleep(POLL);
+            drop(saving);
+            ending.join().unwrap().unwrap();
+        });
+        let registry = Registry::at(&chat.root.join("registry.sqlite3")).unwrap();
+        let saved = registry.owed_modes().unwrap();
+        assert_eq!(saved.get(&conversation).map(String::as_str), Some(mode));
+    }
 }
 
 /// So is what is saved of an agent, which its next run starts in.

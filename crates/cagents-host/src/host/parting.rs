@@ -56,8 +56,8 @@ const POLITE: Duration = Duration::from_secs(1);
 const INSISTING: Duration = Duration::from_millis(1500);
 /// How long input, answers and records on their way may take to arrive.
 const ARRIVING: Duration = Duration::from_millis(300);
-/// How much of that a chat's permission mode that is just being saved may take,
-/// so that what the chat changed to since is saved in the rest.
+/// How much of that saving a chat's permission mode may still take, so that
+/// what the chat changed to since is saved in the rest.
 const SAVING: Duration = Duration::from_millis(100);
 const LOOK_AGAIN: Duration = Duration::from_millis(2);
 

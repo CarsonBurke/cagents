@@ -3498,9 +3498,8 @@ fn finish_chat_shutdown(host: &SharedHost) -> Result<(), String> {
         )
     };
     // The next daemon opens each with the permission mode it has now.
-    for (session, _, _) in &chats {
-        agent_execution::continuation::very_last_look(host, session.id);
-    }
+    let ids: Vec<_> = chats.iter().map(|(session, _, _)| session.id).collect();
+    agent_execution::continuation::last_looks_at_exit(host, &ids);
     agent_execution::continuation::owe_ended_modes(host, &chats);
     if !upgrading && let Some(registry) = host.services().execution_registry() {
         registry
