@@ -957,7 +957,13 @@ fn write_request(
                 request,
             },
         )
-        .map_err(|e| e.to_string())?;
+        .map_err(|error| match error {
+            // Found before any of it was written.
+            ipc::FrameError::InvalidLength { .. } | ipc::FrameError::Allocation { .. } => {
+                super::failure::delivery::OVERSIZED_INPUT.into()
+            }
+            error => error.to_string(),
+        })?;
     if let Some(visible) = visibility {
         *announced = visible;
         if visible {
@@ -3409,7 +3415,7 @@ impl ClientHandle {
         drop(place);
         let result = sent
             .map_err(|error| {
-                if uncertain {
+                if uncertain && error != super::failure::delivery::OVERSIZED_INPUT {
                     super::failure::delivery::LOST_DELIVERY_OUTCOME.into()
                 } else {
                     StartFailure::from(error)
