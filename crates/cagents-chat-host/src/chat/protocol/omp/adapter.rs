@@ -1178,7 +1178,9 @@ impl Adapter for Omp {
                         if kind == "message_start" && message["attribution"] != "agent" {
                             self.read_steer(&said, &mut step);
                         }
-                    } else if self.read_follow_up(&said, kind == "message_end", &mut step) {
+                    } else if message["attribution"] != "agent"
+                        && self.read_follow_up(&said, kind == "message_end", &mut step)
+                    {
                         step.follow_ups
                             .extend(items.iter().map(|item| item.id.clone()));
                     }

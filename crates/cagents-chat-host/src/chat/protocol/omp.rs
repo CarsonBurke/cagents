@@ -1177,6 +1177,10 @@ impl Omp {
             })
             .or_else(|| queued.iter().position(|queued| queued.says(words)))
         else {
+            // It may be one of them, in words OMP made of it.
+            for queued in &mut self.follow_ups {
+                queued.unclear |= !ended && queued.stop.is_some();
+            }
             return false;
         };
         let Some(mut message) = self.follow_ups.remove(at) else {

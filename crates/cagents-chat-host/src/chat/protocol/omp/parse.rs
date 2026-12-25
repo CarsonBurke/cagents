@@ -58,10 +58,9 @@ pub(super) fn match_returned(
         let free = |at: &usize| !matched.contains(&Some(*at)) && handed[*at].says(said);
         let at = held.iter().copied().find(free).or_else(|| {
             (0..handed.len())
-                .filter(|at| {
-                    let overtaken = handed[*at].stop.as_ref();
-                    overtaken.is_some_and(|overtaken| overtaken.sequence == stop)
-                })
+                // The Stop it names may be a later one, sent before this
+                // one's answer.
+                .filter(|at| handed[*at].stop.is_some() && handed[*at].sequence < stop)
                 .find(free)
         });
         matched.push(at);

@@ -8304,6 +8304,66 @@ fn a_queued_message_the_stop_overtook_is_not_lost() {
     }
 }
 
+/// Read in other words, it can't be told from one Oh My Pi dropped.
+#[test]
+fn a_queued_message_the_stop_overtook_and_read_in_other_words_is_not_confirmed() {
+    for restores in [false, true] {
+        for (attribution, result) in [("user", unconfirmed()), ("agent", stopped_before_it())] {
+            let mut adapter = working_adapter();
+            if restores {
+                observe_queue(&mut adapter, queues(&[], &[]));
+            }
+            let (queued, _) = hand(&mut adapter, "Then the tests", PromptMode::Queue);
+            let stop = adapter.interrupt_by_reader().unwrap();
+            adapter
+                .receive(if restores {
+                    restored(&stop.writes[0], &[], &[])
+                } else {
+                    abort_reply(&stop.writes[0])
+                })
+                .unwrap();
+            adapter.receive(answer(&queued, None)).unwrap();
+            let mut read = reads("Tests, expanded", false);
+            read["message"]["attribution"] = attribution.into();
+            let read = adapter.receive(read).unwrap();
+            assert!(settled(&read, &queued).is_none());
+            let known = state(&mut adapter, &read, &queues(&[], &[]));
+            assert_eq!(settled(&known, &queued), result, "{restores} {attribution}");
+            assert!(adapter.follow_ups.is_empty());
+        }
+    }
+}
+
+/// The first of two quick Stops returns a message the second one also
+/// overtook. It is given back once.
+#[test]
+fn a_message_two_stops_overtook_comes_back_once() {
+    for mode in [PromptMode::Steer, PromptMode::Queue] {
+        let mut adapter = working_adapter();
+        observe_queue(&mut adapter, queues(&[], &[]));
+        let (sent, _) = hand(&mut adapter, "Check the docs", mode);
+        let first = adapter.interrupt_by_reader().unwrap();
+        let second = adapter.interrupt_by_reader().unwrap();
+        let listed = &["Check the docs"][..];
+        let (steering, follow_ups) = if mode == PromptMode::Steer {
+            (listed, &[][..])
+        } else {
+            (&[][..], listed)
+        };
+        let returned = adapter
+            .receive(restored(&first.writes[0], steering, follow_ups))
+            .unwrap();
+        assert_eq!(settled(&returned, &sent), stopped_before_it(), "{mode:?}");
+        assert!(shown(&returned).is_empty(), "{mode:?}");
+        for frame in [restored(&second.writes[0], &[], &[]), answer(&sent, None)] {
+            let step = adapter.receive(frame).unwrap();
+            assert!(settled(&step, &sent).is_none(), "{mode:?}");
+            assert!(shown(&step).is_empty(), "{mode:?}");
+        }
+        assert!(adapter.steers.is_empty() && adapter.follow_ups.is_empty());
+    }
+}
+
 /// One read under other words leaves the queue with the state that no longer
 /// lists it, so it doesn't keep other agents from stopping the turn.
 #[test]
