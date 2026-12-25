@@ -216,7 +216,7 @@ report the current activity alongside the saved run. Their JSON includes a
 
 `wait` returns once every handle has settled or is waiting for input, or with `--any` once one has. An agent handle waits for its standing run and checks the live turn. An explicit run ID waits for that run's recorded outcome. `--wait` on spawn or send does the same for the run just accepted. Both are bounded by `--timeout` seconds (60 by default) and report the last known state when it passes; a waiting run is polled until then, so one answered meanwhile is not reported stale.
 
-Waiting commands outlast the background service. When an update, a crash or `cagents daemon restart` replaces it, `agent wait`, `agent spawn --wait`, `agent send --wait`, `ask`, `reply --wait`, `inbox --wait`, `command run --wait`, `automation propose --wait`, `automation proposal --wait`, `terminal wait` and `transcript --follow` go on with the one that takes over, still bounded by their timeout. They never start it on this computer, and give up once none has answered for five minutes, or at once when the new one no longer speaks their protocol.
+Waiting commands outlast the background service. When an update, a crash or `cagents daemon restart` replaces it, `agent wait`, `agent spawn --wait`, `agent send --wait`, `ask`, `reply --wait`, `inbox --wait`, `command run --wait`, `automation propose --wait`, `automation proposal --wait`, `terminal wait` and `transcript --follow` go on with the one that takes over, still bounded by their timeout. They never start it on this computer, and give up once none has answered for five minutes, or at once when the new one no longer speaks their protocol. `send`, `ask` and `reply` also look for the service that takes over, for 90 seconds, and leave their message once even if the first had already kept it. Where that can't be told, as with an older service, the error says the message may or may not have been sent. `agent spawn`, `agent send` and `command run`, `create` and `edit` in a session look for it as long, and their key does the work once.
 
 Waiting commands use exit code **0** for success, **3** for timeout, **4** for failed, cancelled or interrupted work, and **5** for input, approval or an arrived message requiring attention. General errors remain **1** and usage errors **2**. This applies to `agent wait`, `agent spawn --wait`, `agent send --wait`, and `automation propose --wait` / `automation proposal --wait` (pending at the deadline is 3; declined is 4). `terminal wait` timeout also returns 3. An uncompleted wait never returns success. With `--any`, the first ready run in polling order determines the outcome. With all handles, failure outranks input/approval, which outranks timeout, which outranks success. Results retain each run's individual outcome.
 
@@ -238,10 +238,34 @@ An agent that was cut off in the middle of a turn, because the daemon or the
 computer stopped, goes on by itself once cagents runs again, as the same run.
 cagents reopens its conversation with the permission mode it had, tells it that
 it was cut off, and asks it to find out what it had already done before it does
-anything again. Prompts queued behind the run still follow it. A run cut off
-more than three times, each within a day of the last, doesn't go on, nor does
-one of an automation, one whose prompt may never have reached the provider, one
-you had asked to stop, or one of an agent you took over by writing to it.
+anything again. Prompts queued behind the run still follow it.
+
+cagents never prompts an idle or finished agent, or a chat of your own, by
+itself. Only a run that was handed over with `cagents agent` or an automation
+and isn't finished goes on, since whoever handed it over may be waiting for it.
+A chat of yours that was cut off says so and waits: one press on its card, or
+your next message, [goes on with it](user-guide.md#a-chat-that-was-cut-off).
+
+You can tell that nobody asked for it. Where a run went on, the conversation
+says that cagents did that by itself, at what time, and which attempt it is, and
+so does `agent status`, as the diagnostic of the run. To stop it, press Stop in
+the conversation, or run `cagents agent interrupt AGENT`, which also works before
+it has gone on. It then stays stopped, whatever happens to cagents or the
+computer.
+
+These runs don't go on by themselves:
+
+- one cut off more than three times, each within a day of the last
+- one under which the computer went down, without being shut down, twice within
+  a day, because its work may be what brings the computer down. After the first
+  time the agent is told of that too
+- one whose prompt may never have reached the provider
+- one you had asked to stop
+- one of an agent you took over by writing to it
+- one of an automation that was paused, changed or removed since
+
+After a restart they go on one after another, a few seconds apart, so that a
+computer that has just started doesn't open every conversation at once.
 
 If a daemon restart loses proof of a prompt's outcome and the run can't go on,
 as when its conversation can't be reopened or its earlier process may still be

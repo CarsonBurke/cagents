@@ -15426,6 +15426,7 @@ fn vcs_notifications_do_not_interrupt_pending_permission_controls() {
             .all(|event| matches!(event, Event::Session { .. }))
             && quiet.writes.is_empty()
     );
+    assert!(adapter.mode_pending());
     let mode = adapter
         .receive(reply(
             change.writes[0]["request_id"].as_str().unwrap(),
@@ -15437,6 +15438,7 @@ fn vcs_notifications_do_not_interrupt_pending_permission_controls() {
             |event| matches!(event, Event::PermissionMode(Some(mode)) if mode == "acceptEdits")
         )
     );
+    assert!(!adapter.mode_pending());
     let approved = adapter
         .command(Command::Answer {
             request_id: "approve-edit".into(),
