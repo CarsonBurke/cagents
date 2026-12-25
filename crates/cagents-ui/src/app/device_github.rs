@@ -350,7 +350,7 @@ impl Cagents {
     /// Gives each of a project's checkout rows the repository its branch
     /// pushes to and the pull request of that branch, as the device last
     /// read them.
-    fn show_device_github(&mut self, project_id: ProjectId) {
+    pub(super) fn show_device_github(&mut self, project_id: ProjectId) {
         let Some(state) = self.device_github.projects.get(&project_id) else {
             return;
         };

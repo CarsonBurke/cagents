@@ -244,6 +244,8 @@ fn escape_in_the_composer_closes_the_image_before_interrupting() {
             );
         }
         assert!(shown(&app, target).is_none(), "busy {busy}");
+        // The next is one of its own, not the first pressed twice.
+        chat_runtime(&app, card).composer_rests.set(None);
 
         let (messages, captured) =
             key_control(app.chat_view(card), composer, key_press(Named::Escape));
@@ -257,6 +259,32 @@ fn escape_in_the_composer_closes_the_image_before_interrupting() {
             assert!(!captured && messages.is_empty(), "{messages:?}");
         }
     }
+}
+
+/// The Escape that closed the image, pressed twice, doesn't stop the turn.
+#[test]
+fn an_escape_that_closed_an_image_stops_nothing_pressed_again() {
+    use crate::app::tests::Keyboard;
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let (card, target, _) = viewing(&mut app);
+    Arc::make_mut(&mut app.chat_runtime_mut(target).unwrap().snapshot).busy = true;
+    drop(app.workspace.resize_viewport(1600.0));
+    let composer = card_control_id(card, "chat-composer");
+    let mut window = Keyboard::new(&mut app);
+    let asks_for_a_stop = |window: &mut Keyboard<'_>| {
+        let (messages, _) = window.deliver(Named::Escape);
+        messages
+            .iter()
+            .any(|message| matches!(message, Message::ChatUi(Action::Interrupt(..))))
+    };
+    window.focus(&composer);
+    window.press(Named::Escape);
+    assert!(shown(window.app, target).is_none());
+    assert_eq!(window.focused(), Some(composer));
+    assert!(!asks_for_a_stop(&mut window), "it closed the image");
+
+    chat_runtime(window.app, card).composer_rests.set(None);
+    assert!(asks_for_a_stop(&mut window), "the next is one of its own");
 }
 
 #[test]
@@ -1904,11 +1932,71 @@ fn enter_held_on_close_leaves_the_draft_unsent() {
     }
     assert_eq!(chat_runtime(&app, card).composer.text(), "Ship it");
     window.key(release);
+    // Pressed twice it would do nothing: this one comes later.
+    chat_runtime(&app, card).composer_rests.set(None);
     let (messages, _) = window.key(enter().event());
     assert!(
         sends(&messages),
         "the composer's own Enter sends: {messages:?}"
     );
+}
+
+/// A key that closes an image, pressed twice, sends no draft from the message
+/// box the keyboard goes to. After a click the next key is one of its own.
+#[test]
+fn a_key_that_closes_an_image_twice_sends_no_draft() {
+    use crate::app::tests::Keyboard;
+    for clicked in [false, true] {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        app.settings.chat_enter_sends = true;
+        let (card, target) = viewing_one(&mut app);
+        app.chat_runtime_mut(target)
+            .unwrap()
+            .replace_draft(text_editor::Content::with_text("Half a message"));
+        let composer = card_control_id(card, "chat-composer");
+        let mut window = Keyboard::new(&mut app);
+        if clicked {
+            window.click(&composer);
+        }
+        window.focus(&viewer_focus(card));
+        // As the viewer says before the next frame.
+        window.update(Message::ChatUi(Action::ImageKeyboard(
+            target,
+            Some(ViewerFocus::Command),
+        )));
+        if clicked {
+            window.update(Message::ChatUi(Action::CloseImage(ViewerHost::Pane(
+                target,
+            ))));
+        } else {
+            let next = || iced::widget::operation::focus_next().map(cosmic::Action::App);
+            let (messages, heard) = (0..16)
+                .find_map(|_| {
+                    window.run(next());
+                    let (messages, heard) = window.deliver(Named::Enter);
+                    let closes = |message: &Message| {
+                        matches!(message, Message::ChatUi(Action::CloseImage(..)))
+                    };
+                    messages.iter().any(closes).then_some((messages, heard))
+                })
+                .expect("Tab reaches Close");
+            for message in messages.into_iter().chain([heard]) {
+                window.update(message);
+            }
+        }
+        assert!(window.app.image_viewer(ViewerHost::Pane(target)).is_none());
+        assert_eq!(window.focused(), Some(composer));
+        let rests = chat_runtime(window.app, card).composer_keys_rest();
+        assert_eq!(rests, !clicked);
+        if clicked {
+            continue;
+        }
+
+        window.press(Named::Enter);
+        let runtime = chat_runtime(window.app, card);
+        assert_eq!(runtime.composer.text().trim_end(), "Half a message");
+        assert!(runtime.queued.is_none());
+    }
 }
 
 /// A held Tab that reaches the composer moves on past it, as through any
@@ -1990,7 +2078,7 @@ fn escape_on_a_request_closes_the_image_over_it_first() {
         .serial;
     let escape = |app: &mut Cagents| {
         let (messages, captured) = key_control(
-            app.chat_view(card),
+            crate::interaction::notes_input(app.chat_view(card)),
             card_answer_id(target, serial, "decline"),
             key_press(Named::Escape),
         );
@@ -2004,10 +2092,9 @@ fn escape_on_a_request_closes_the_image_over_it_first() {
     escape(&mut app);
     assert!(chat_runtime(&app, card).commands.is_idle());
 
-    app.chat_runtime_mut(target)
-        .unwrap()
-        .request_cards
-        .settle(Duration::ZERO);
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    runtime.composer_rests.set(None);
+    runtime.request_cards.settle(Duration::ZERO);
     escape(&mut app);
     assert!(!chat_runtime(&app, card).commands.is_idle());
 }

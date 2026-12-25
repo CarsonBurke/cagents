@@ -44,6 +44,45 @@ const REPLACED_GRACE: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 
 /// How long after one attempt to reach the device around a silent session
 /// the next may follow, until SSH itself gives the silent one up.
 const REPLACE_RETRY: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 5 });
+/// How long the device goes without a byte from a window that has streams
+/// before it takes the window for gone.
+///
+/// Longer than any silence a window comes back from. The last ping before a
+/// link stalls can be [`PING_INTERVAL`] old. SSH at the window rides out a
+/// stall of up to [`SSH_GIVES_UP`], and TCP, which doubles its wait after each
+/// try, can take as long again to send what the stall held up. The rest is
+/// for timers that run late.
+const WINDOW_GONE: Duration = PING_INTERVAL
+    .saturating_add(SSH_GIVES_UP.saturating_mul(2))
+    .saturating_add(Duration::from_secs(20));
+
+/// How long this computer has to have slept for its links to be asked at
+/// once whether they still carry anything, and how often a loop with
+/// connections looks. A shorter sleep than this a link outlives.
+const SLEPT: Duration = if cfg!(test) {
+    Duration::from_millis(100)
+} else {
+    Duration::from_secs(5)
+};
+/// How long a session has to answer that before new connections use
+/// another. Shorter than [`PING_DEADLINE`], since a sleep is what most often
+/// takes a link without a word and someone is likely waiting. A round trip
+/// is well under a second on any link worth using, and one that is late only
+/// has a second session tried: what the first carries stays on it.
+const WAKE_DEADLINE: Duration = if cfg!(test) {
+    Duration::from_millis(200)
+} else {
+    Duration::from_secs(3)
+};
+/// How long after the first attempt after a wake the second may follow, as
+/// when the network takes a few seconds to return. Those after it wait
+/// [`REPLACE_RETRY`] again. Just past the shortest time a failed dial holds
+/// others back.
+const WAKE_RETRY: Duration = if cfg!(test) {
+    Duration::from_millis(300)
+} else {
+    Duration::from_millis(2500)
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -325,6 +364,13 @@ impl Relay {
         Ok(())
     }
 
+    /// Whether the other side still counts this stream among its own. Once
+    /// both ends are done it may not, though some of what it sent is yet to be
+    /// written here.
+    fn shared(&self) -> bool {
+        !(self.read_done && self.peer_done)
+    }
+
     /// Moves what is ready between the socket and the session.
     fn pump(&mut self, stream: u32, revents: libc::c_short, outbound: &mut Outbound) -> Pumped {
         match self.pump_io(stream, revents, outbound) {
@@ -547,14 +593,53 @@ fn check_hello(frame: &Frame) -> io::Result<()> {
 // ---------------------------------------------------------------------------
 // The device side: `cagents daemon bridge --multiplex`.
 
+/// When the device last heard from the window, by which it tells one that is
+/// gone from one with nothing to say. A computer that goes to sleep or loses
+/// its network ends nothing, and sshd may keep its session for hours, during
+/// which the daemon would take the person to be there still.
+struct Heard {
+    last: Instant,
+    /// Whether the window pings. One that never has may rightly be silent.
+    pings: bool,
+}
+
+impl Heard {
+    /// Takes in what one read of the session found. Any bytes count, even
+    /// part of a frame: a long upload over a slow link can hold a ping up.
+    fn note(&mut self, received: bool, now: Instant) {
+        if received {
+            self.last = now;
+        }
+    }
+
+    /// When the window is to be taken for gone if nothing more comes from it.
+    /// It pings only while it has `streams`, so without them its silence says
+    /// nothing.
+    fn gone_at(&self, streams: bool) -> Option<Instant> {
+        (self.pings && streams).then(|| self.last + WINDOW_GONE)
+    }
+}
+
 /// Serves one session on stdin and stdout until this computer's side ends
-/// it. `open` connects one stream to the daemon, and may wait for it to
-/// start; `stale` says whether the installed cagents is no longer this one.
+/// it, or is gone without having done so. `open` connects one stream to the
+/// daemon, and may wait for it to start; `stale` says whether the installed
+/// cagents is no longer this one.
 pub(super) fn serve(
+    input: File,
+    output: File,
+    open: Arc<dyn Fn() -> Result<UnixStream, Refusal> + Send + Sync>,
+    stale: impl Fn() -> bool,
+) -> io::Result<()> {
+    serve_by(input, output, open, stale, Instant::now)
+}
+
+/// [`serve`], by the time `clock` tells.
+fn serve_by(
     mut input: File,
     mut output: File,
     open: Arc<dyn Fn() -> Result<UnixStream, Refusal> + Send + Sync>,
     stale: impl Fn() -> bool,
+    clock: impl Fn() -> Instant,
 ) -> io::Result<()> {
     nonblocking(&input)?;
     nonblocking(&output)?;
@@ -571,6 +656,10 @@ pub(super) fn serve(
     let mut abandoned: HashSet<u32> = HashSet::new();
     let mut gone_away = false;
     let mut input_done = false;
+    let mut heard = Heard {
+        last: clock(),
+        pings: false,
+    };
     loop {
         outbound.flush(&mut output)?;
         if input_done && outbound.bytes.is_empty() {
@@ -593,7 +682,11 @@ pub(super) fn serve(
             pollfd(wake_reader.as_raw_fd(), libc::POLLIN),
         ];
         descriptors.extend(ids.iter().map(|id| relays[id].pollfd(&outbound)));
-        poll(&mut descriptors, None)?;
+        let gone_at = heard.gone_at(relays.values().any(Relay::shared));
+        poll(
+            &mut descriptors,
+            gone_at.map(|at| at.saturating_duration_since(clock())),
+        )?;
         if descriptors[1].revents & (libc::POLLERR | libc::POLLHUP) != 0
             && outbound.bytes.is_empty()
         {
@@ -601,7 +694,9 @@ pub(super) fn serve(
             return Ok(());
         }
         if descriptors[0].revents != 0 {
-            input_done = fill(&mut input, &mut decoder)?.ended;
+            let filled = fill(&mut input, &mut decoder)?;
+            input_done = filled.ended;
+            heard.note(filled.received, clock());
             while let Some(frame) = decoder.next()? {
                 if !greeted {
                     match check_hello(&frame) {
@@ -653,7 +748,10 @@ pub(super) fn serve(
                             );
                         }
                     }
-                    Kind::Ping => outbound.push(Kind::Pong, 0, &frame.payload),
+                    Kind::Ping => {
+                        heard.pings = true;
+                        outbound.push(Kind::Pong, 0, &frame.payload);
+                    }
                     Kind::Data | Kind::Credit | Kind::Eof | Kind::Close => {
                         if let Some(relay) = relays.get_mut(&frame.stream) {
                             if relay.apply(&frame, frame.stream, &mut outbound)? {
@@ -671,6 +769,15 @@ pub(super) fn serve(
                 relays.clear();
                 continue;
             }
+        }
+        // Only after reading, so that what arrived while this was held up
+        // counts. The streams end as when the window ends the session, but
+        // what is left to send waits for nobody.
+        if heard
+            .gone_at(relays.values().any(Relay::shared))
+            .is_some_and(|at| clock() >= at)
+        {
+            return Ok(());
         }
         if descriptors[2].revents != 0 {
             let mut drained = [0u8; 64];
@@ -776,6 +883,15 @@ struct Connected {
     status: Arc<StreamStatus>,
 }
 
+/// A question whether the device still answers.
+#[derive(Clone, Copy)]
+struct Ping {
+    token: u64,
+    sent: Instant,
+    /// How long the device has to say anything at all.
+    within: Duration,
+}
+
 struct Session {
     link: Link,
     decoder: Decoder,
@@ -791,7 +907,7 @@ struct Session {
     /// Streams this session was asked to open and that went to another
     /// when it stopped answering; what it says of them later is moot.
     moved: HashSet<u32>,
-    ping: Option<(u64, Instant)>,
+    ping: Option<Ping>,
     next_ping: Instant,
     /// When the device last sent anything.
     heard: Instant,
@@ -958,7 +1074,7 @@ impl Session {
                 Kind::Pong => {
                     if self
                         .ping
-                        .is_some_and(|(token, _)| frame.payload == token.to_be_bytes())
+                        .is_some_and(|ping| frame.payload == ping.token.to_be_bytes())
                     {
                         self.ping = None;
                     }
@@ -987,12 +1103,13 @@ impl Session {
     /// With `prove` the session is asked at once, even without streams: a
     /// silent one lets go of its own only if the device answers here.
     fn keepalive(&mut self, now: Instant, token: u64, prove: bool) -> Vec<Waiting> {
-        if let Some((_, sent)) = self.ping
-            && now >= sent + PING_DEADLINE
+        if let Some(ping) = self.ping
+            && self.answer_by().is_some_and(|by| now >= by)
             && !self.retiring
         {
+            let waited = now.saturating_duration_since(ping.sent);
             tracing::warn!(
-                "the device did not answer within {PING_DEADLINE:?}; new connections use another session"
+                "the device did not answer within {waited:?}; new connections use another session"
             );
             return self.abandon();
         }
@@ -1006,11 +1123,46 @@ impl Session {
             && self.ping.is_none()
             && (prove || (now >= self.next_ping && !self.idle()))
         {
-            self.outbound.push(Kind::Ping, 0, &token.to_be_bytes());
-            self.ping = Some((token, now));
-            self.next_ping = now + PING_INTERVAL;
+            self.ask(now, token, PING_DEADLINE);
         }
         Vec::new()
+    }
+
+    fn ask(&mut self, now: Instant, token: u64, within: Duration) {
+        self.outbound.push(Kind::Ping, 0, &token.to_be_bytes());
+        self.ping = Some(Ping {
+            token,
+            sent: now,
+            within,
+        });
+        self.next_ping = now + PING_INTERVAL;
+    }
+
+    /// Asks at once whether the link outlived this computer's sleep, in
+    /// place of any question from before, whose time ran out unseen. One
+    /// that takes no new streams still carries those it has, so it is asked
+    /// too, but not once it has been silent for too long: asking again would
+    /// only give it longer. One yet to reach the device has its own limit.
+    fn woke(&mut self, now: Instant, token: u64) {
+        let given_up = self.retiring && self.silent(now);
+        if self.greeting == Greeting::Accepted && !given_up {
+            self.ask(now, token, WAKE_DEADLINE);
+        }
+    }
+
+    /// By when the device must answer the ping under way for new connections
+    /// to go on using this session. Anything it has sent since says the
+    /// link is alive, if slow, so it then has the whole of [`PING_DEADLINE`].
+    fn answer_by(&self) -> Option<Instant> {
+        self.ping.map(|ping| ping.sent + self.patience(ping))
+    }
+
+    fn patience(&self, ping: Ping) -> Duration {
+        if self.heard > ping.sent {
+            PING_DEADLINE
+        } else {
+            ping.within
+        }
     }
 
     /// By when the session must reach the device, while it has yet to and
@@ -1055,13 +1207,17 @@ impl Session {
     /// long to take one frame up looks silent too.
     fn silent_at(&self) -> Option<Instant> {
         self.ping
-            .map(|(_, sent)| sent.max(self.heard) + PING_DEADLINE)
+            .map(|ping| ping.sent.max(self.heard) + self.patience(ping))
+    }
+
+    fn silent(&self, now: Instant) -> bool {
+        self.silent_at().is_some_and(|at| now >= at)
     }
 
     /// Whether this retired session has connections that the device no
     /// longer answers.
     fn strands(&self, now: Instant) -> bool {
-        self.retiring && !self.connected.is_empty() && self.silent_at().is_some_and(|at| now >= at)
+        self.retiring && !self.connected.is_empty() && self.silent(now)
     }
 
     /// Notes whether the device answers on one of the `newer` sessions since
@@ -1190,13 +1346,103 @@ fn end_connected(connected: Connected, failure: Option<&StreamFailure>) {
     let _ = connected.relay.socket.shutdown(std::net::Shutdown::Both);
 }
 
+/// Wakes a loop that waits in `poll` as soon as this computer does.
+///
+/// The time `poll` waits stops with the computer, so a loop would otherwise
+/// sit out the rest of its wait after a wake. Linux has timers on the clock
+/// that doesn't stop, and one due during a sleep fires on waking. Elsewhere
+/// the loop's own wait is cut to the same length instead.
+struct WakeTimer {
+    timer: Option<File>,
+    armed: bool,
+}
+
+impl WakeTimer {
+    fn new() -> Self {
+        Self {
+            timer: Self::create(),
+            armed: false,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn create() -> Option<File> {
+        use std::os::fd::FromRawFd;
+        // SAFETY: takes scalars only.
+        let timer = unsafe {
+            libc::timerfd_create(libc::CLOCK_BOOTTIME, libc::TFD_CLOEXEC | libc::TFD_NONBLOCK)
+        };
+        // SAFETY: the call returned a new descriptor that nothing else owns.
+        (timer >= 0).then(|| unsafe { File::from_raw_fd(timer) })
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn create() -> Option<File> {
+        None
+    }
+
+    /// Has the timer fire once [`SLEPT`] has passed, asleep or not, unless
+    /// it is already to. Returns whether there is such a timer.
+    #[cfg(target_os = "linux")]
+    fn arm(&mut self) -> bool {
+        let Some(timer) = &self.timer else {
+            return false;
+        };
+        if !self.armed {
+            // SAFETY: all zeros is a valid itimerspec, of a timer that is off.
+            let mut due: libc::itimerspec = unsafe { std::mem::zeroed() };
+            due.it_value.tv_sec = SLEPT.as_secs() as _;
+            due.it_value.tv_nsec = SLEPT.subsec_nanos() as _;
+            // SAFETY: the descriptor is this timer's, `due` is initialized,
+            // and a null old value is allowed.
+            self.armed =
+                unsafe { libc::timerfd_settime(timer.as_raw_fd(), 0, &due, std::ptr::null_mut()) }
+                    == 0;
+        }
+        self.armed
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn arm(&mut self) -> bool {
+        false
+    }
+
+    fn pollfd(&self) -> libc::pollfd {
+        pollfd(
+            self.timer
+                .as_ref()
+                .filter(|_| self.armed)
+                .map_or(-1, AsRawFd::as_raw_fd),
+            libc::POLLIN,
+        )
+    }
+
+    fn fired(&mut self) {
+        if let Some(timer) = &mut self.timer {
+            let _ = timer.read(&mut [0; 8]);
+        }
+        self.armed = false;
+    }
+}
+
 /// The window's side of a transport: accepts daemon connections on
 /// `listener` and carries them over sessions the carrier starts, or over
 /// per-connection streams while the device has no multiplexing.
 pub(super) fn run(
     listener: UnixListener,
     transport: Arc<Transport>,
+    accept: impl FnMut(&UnixListener) -> io::Result<(UnixStream, std::os::unix::net::SocketAddr)>,
+) {
+    let mut watch = crate::process::clock::SleepWatch::new(SLEPT);
+    run_noticing(listener, transport, accept, move || watch.slept());
+}
+
+/// [`run`], told by `slept` how long this computer slept since it last asked.
+fn run_noticing(
+    listener: UnixListener,
+    transport: Arc<Transport>,
     mut accept: impl FnMut(&UnixListener) -> io::Result<(UnixStream, std::os::unix::net::SocketAddr)>,
+    mut slept: impl FnMut() -> Option<Duration>,
 ) {
     let mut sessions: Vec<Session> = Vec::new();
     let mut ending: Vec<Ending> = Vec::new();
@@ -1217,6 +1463,10 @@ pub(super) fn run(
     // When the device may next be tried for the sake of connections on a
     // session that stopped answering.
     let mut replace_after: Option<Instant> = None;
+    let mut wake_timer = WakeTimer::new();
+    // When this computer woke, until an attempt to replace a session or word
+    // from the device: the next such attempt is the first since the wake.
+    let mut woken: Option<Instant> = None;
 
     let forward_legacy = |legacy: &mut Vec<thread::JoinHandle<()>>, stream: UnixStream| {
         let owned = transport.clone();
@@ -1236,6 +1486,25 @@ pub(super) fn run(
 
     while !transport.cancelled.is_cancelled() {
         let now = Instant::now();
+        // One look for the whole link, whatever number of panes ride it.
+        if let Some(slept) = slept() {
+            tracing::info!(
+                device = transport.device.name,
+                ?slept,
+                "this computer slept; checking its connection to the device"
+            );
+            for session in &mut sessions {
+                session.woke(now, next_token);
+                next_token += 1;
+            }
+            // An attempt from before says nothing of the network now.
+            replace_after = None;
+            woken = Some(now);
+        }
+        // The link outlived the sleep, so one that fails later did not end in it.
+        if woken.is_some_and(|woke| sessions.iter().any(|session| session.heard > woke)) {
+            woken = None;
+        }
         legacy.retain(|worker| !worker.is_finished());
         if unsupported_until.is_some_and(|until| now >= until) {
             unsupported_until = None;
@@ -1348,7 +1617,12 @@ pub(super) fn run(
                     }
                 };
                 replace = false;
-                replace_after = Some(now + REPLACE_RETRY);
+                let retry = if woken.take().is_some() {
+                    WAKE_RETRY
+                } else {
+                    REPLACE_RETRY
+                };
+                replace_after = Some(now + retry);
                 match Session::start(&transport, plan) {
                     Ok(session) => sessions.push(session),
                     Err(start) => {
@@ -1385,6 +1659,10 @@ pub(super) fn run(
             let _ = session.outbound.flush(&mut session.link.input);
         }
 
+        // Only a session with connections has anyone waiting on a wake.
+        let carrying = sessions.iter().any(|session| !session.idle());
+        let timed = carrying && wake_timer.arm();
+
         // Build what to wait for.
         let mut descriptors = vec![
             pollfd(
@@ -1396,7 +1674,9 @@ pub(super) fn run(
                 libc::POLLIN,
             ),
             pollfd(transport.cancelled.reader.as_raw_fd(), libc::POLLIN),
+            wake_timer.pollfd(),
         ];
+        let fixed = descriptors.len();
         let mut layout: Vec<(usize, Slot)> = Vec::new();
         for (index, session) in sessions.iter().enumerate() {
             descriptors.push(pollfd(
@@ -1438,7 +1718,7 @@ pub(super) fn run(
                     .filter_map(|session| match session.ping {
                         None => Some(session.next_ping),
                         Some(_) if session.retiring => session.silent_at().filter(|&at| at > now),
-                        Some((_, sent)) => Some(sent + PING_DEADLINE),
+                        Some(_) => session.answer_by(),
                     }),
             )
             // A session that has yet to reach the device, by when it must.
@@ -1450,6 +1730,7 @@ pub(super) fn run(
             )
             // An outlived session, by when it lets its connections go.
             .chain(sessions.iter().filter_map(Session::lets_go_at))
+            .chain((carrying && !timed).then(|| now + SLEPT))
             // Recheck carriers that are still settling shortly.
             .chain(
                 ending
@@ -1472,6 +1753,10 @@ pub(super) fn run(
             break;
         }
 
+        if descriptors[2].revents != 0 {
+            wake_timer.fired();
+        }
+
         // New connections.
         if descriptors[0].revents != 0 {
             loop {
@@ -1479,6 +1764,8 @@ pub(super) fn run(
                     Ok((stream, _)) => {
                         accept_backoff = Duration::ZERO;
                         accept_after = None;
+                        #[cfg(feature = "ui")]
+                        crate::diagnostics::ui_trace_log::device_connection();
                         if unsupported_until.is_some() {
                             forward_legacy(&mut legacy, stream);
                             continue;
@@ -1516,7 +1803,7 @@ pub(super) fn run(
         // Session pipes and streams.
         let mut ended = HashSet::new();
         for (position, (index, slot)) in layout.iter().enumerate() {
-            let revents = descriptors[2 + position].revents;
+            let revents = descriptors[fixed + position].revents;
             if revents == 0 || ended.contains(index) {
                 continue;
             }

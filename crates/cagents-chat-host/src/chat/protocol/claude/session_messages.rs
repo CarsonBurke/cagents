@@ -263,6 +263,14 @@ impl Claude {
                 .map(Some)
             })
             .collect::<Result<Vec<_>, String>>()?;
+        // The latest results are read for first: how the last commands ended
+        // matters most.
+        self.saved_outputs.begin();
+        for (record, message) in records.iter().zip(&messages).rev() {
+            if message.is_some() {
+                self.read_saved_outputs(&record.frame);
+            }
+        }
         let mut step = Step::default();
         let mut marked = None;
         for (index, (record, message)) in records.iter().zip(messages).enumerate() {
@@ -318,8 +326,23 @@ impl Claude {
             && self.recovered_tail_base(carrier).is_none();
         self.retract(&frame["supersedes"], step)?;
         let message = PreparedMessage::prepare(frame, carrier, None, history, &mut HashMap::new())?;
+        // Saved history is read for ahead, latest results first.
+        if !history {
+            self.saved_outputs.begin();
+            self.read_saved_outputs(frame);
+        }
         self.apply_message(message, step, history, fresh_live_carrier);
         Ok(())
+    }
+    /// Reads the outputs `frame`'s results say Claude Code saved, for
+    /// [`Self::apply_message`] to show.
+    pub(super) fn read_saved_outputs(&mut self, frame: &Value) {
+        // A transcript and the wire spell the conversation's ID differently.
+        let session = frame["sessionId"]
+            .as_str()
+            .or_else(|| frame["session_id"].as_str())
+            .or(self.session_id.as_deref());
+        self.saved_outputs.read(frame, session);
     }
     pub(super) fn apply_message(
         &mut self,
@@ -453,6 +476,10 @@ impl Claude {
                 waiting: Some(false),
                 detail: Some(String::new()),
             });
+        }
+        if child.is_none() && fresh_assistant_output && frame["isSynthetic"] != true {
+            // A request sent again without streaming answers with no start.
+            self.discard_abandoned(step);
         }
         if child.is_none()
             && fresh_assistant_output
@@ -732,6 +759,8 @@ impl Claude {
                 match block_type {
                     "" => self.warn_unknown("content", "<untyped>"),
                     "text" | "thinking" | "redacted_thinking" => {
+                        self.streams
+                            .carried(child.unwrap_or(""), &format!("{id}:{index}"));
                         let text = match block_type {
                             "redacted_thinking" => "[Redacted thinking]",
                             "thinking" => string(block, "thinking"),
@@ -1031,7 +1060,13 @@ impl Claude {
                                     } else {
                                         String::new()
                                     };
-                                    command_content(String::new(), command, String::new(), action)
+                                    // With no directory it would read as still being written.
+                                    command_content(
+                                        String::new(),
+                                        command,
+                                        self.cwd.to_string_lossy().into_owned(),
+                                        action,
+                                    )
                                 }
                                 Some(ToolKind::Changes) => ItemContent::Changes {
                                     changes: Vec::new(),
@@ -1067,7 +1102,10 @@ impl Claude {
                                 ItemContent::Tool { output, .. } => output.clone(),
                                 _ => String::new(),
                             });
-                        let text = content_text(&block["content"]);
+                        let text = self
+                            .saved_outputs
+                            .take(carrier, string(block, "tool_use_id"))
+                            .unwrap_or_else(|| content_text(&block["content"]));
                         let proposed = matches!(
                             &item.content,
                             ItemContent::Tool { name, .. } if name == plan::TOOL
@@ -1180,6 +1218,19 @@ impl Claude {
                             } else {
                                 item.content.status().unwrap_or(ToolStatus::Running)
                             };
+                            // Claude Code refused the call, as it does one
+                            // past its limit of agents at once: a launch that
+                            // failed with nothing from its agent started none.
+                            // A transcript says so by other means; see
+                            // [`History::refused_launches`].
+                            let refused = !history
+                                && child.is_none()
+                                && !launched
+                                && ended.is_none()
+                                && matches!(status, ToolStatus::Failed | ToolStatus::Denied)
+                                && matches!(&item.content, ItemContent::Tool { output, .. }
+                                    if agent_address(structured, output).is_none())
+                                && !self.agent_started(&tool_id);
                             if child.is_none() && status != ToolStatus::Running {
                                 self.background_agents.remove(&tool_id);
                                 if was_background
@@ -1200,7 +1251,13 @@ impl Claude {
                                 || (!superseded
                                     && (self.represented_agent(&tool_id)
                                         || (ended.is_none() && (!pre_clear_agent || launched))));
-                            if show_subagent {
+                            if refused {
+                                self.refused_agents.insert(tool_id.clone());
+                                self.set_represented_status(&tool_id, status);
+                                step.events.push(Event::SubagentRetired {
+                                    id: tool_id.clone(),
+                                });
+                            } else if show_subagent {
                                 let (sub_kind, sub_description, sub_model) = if child.is_none()
                                     && !self.represented_agent(&tool_id)
                                 {

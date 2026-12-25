@@ -354,10 +354,10 @@ impl Standing {
 }
 
 /// The checks of a pull request's head that haven't passed, each by its last
-/// run, as they stand against merging, and the failed ones as GitHub has them.
-/// One GitHub's own verdict passes over, such as an earlier run of a
-/// check since repeated, doesn't count. `None` when the answer lacks the
-/// checks or their verdict, which is not the same as having none.
+/// run for each event, as they stand against merging, and the failed runs as
+/// GitHub has them. One GitHub's own verdict passes over, such as an earlier
+/// run of a check since repeated, doesn't count. `None` when the answer lacks
+/// the checks or their verdict, which is not the same as having none.
 fn unpassed(pull_request: &serde_json::Value) -> Option<(Vec<Against>, Vec<PullRequestCheck>)> {
     if pull_request
         .pointer("/commits/nodes/0/commit/statusCheckRollup")?
@@ -379,22 +379,17 @@ fn unpassed(pull_request: &serde_json::Value) -> Option<(Vec<Against>, Vec<PullR
         .as_str()
         .and_then(|url| Url::parse(url).ok())
         .unwrap_or_else(|| Url::parse("https://github.com").expect("an address"));
-    let mut last: BTreeMap<(String, String), PullRequestCheck> = BTreeMap::new();
     let checks = decode_value::<Vec<PullRequestCheckRollup>>(&row["statusCheckRollup"])
         .unwrap_or_default()
         .iter()
         .map(|check| check.summary(&link))
         .collect();
-    for check in without_replaced(checks) {
-        let name = (check.workflow.clone(), check.name.clone());
-        // GitHub writes every time in UTC, so their text orders them.
-        if (last.get(&name)).is_none_or(|earlier| earlier.started_at <= check.started_at) {
-            last.insert(name, check);
-        }
-    }
+    // GitHub writes every time in UTC, so their text orders them.
+    let last =
+        PullRequestCheck::newest_runs(without_replaced(checks), |check| check.started_at.clone());
     let mut against: Vec<Against> = Vec::new();
     let mut failed = Vec::new();
-    for check in last.into_values() {
+    for check in last {
         let unpassed = match check.work_state() {
             Some(CheckState::Failed | CheckState::Cancelled) => {
                 let name = check.name.clone();
@@ -404,7 +399,8 @@ fn unpassed(pull_request: &serde_json::Value) -> Option<(Vec<Against>, Vec<PullR
             Some(CheckState::Pending) => Against::RunningCheck(check.name),
             _ => continue,
         };
-        // Two workflows can have a check of the same name.
+        // Two workflows can have a check of the same name, and one can run it
+        // for two events.
         if !against.contains(&unpassed) {
             against.push(unpassed);
         }
