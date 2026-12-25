@@ -1990,6 +1990,10 @@ exec /usr/bin/python3 -I "{}" "$@" 2>>"$CAGENTS_TOOL_ROWS_FIXTURE_ROOT/codex.std
     /// killed it left no record, and an older helper's may allow more than the
     /// person has allowed since.
     #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+    )]
     fn an_antigravity_chat_told_to_ask_still_asks_after_its_helper_was_killed() {
         use agent_execution::tests::{acp_mode, eventually};
 

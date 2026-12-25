@@ -437,6 +437,10 @@ fn an_agent_of_an_earlier_version_without_a_recorded_lead_says_why_it_is_sandbox
 
 /// A helper keeps the chat, so it has to be given the notice.
 #[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+)]
 fn an_agent_with_a_helper_says_why_it_is_sandboxed() {
     if isolated_retained() {
         return;

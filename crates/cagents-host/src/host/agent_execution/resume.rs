@@ -648,20 +648,21 @@ pub(super) fn retry_refused_initial_prompt(
     origin: &Origin,
     chat_id: TerminalId,
 ) -> Result<(), String> {
-    let Some(session) = super::super::chat::reopened_unnamed_login(host, chat_id) else {
+    let waits = || -> Result<bool, String> {
         let store = registry.lock().unwrap_or_else(|p| p.into_inner());
-        let waits = store
+        Ok(store
             .agent_for_session(chat_id)?
             .filter(|agent| !agent.closed && &agent.origin == origin)
             .map(|agent| refused_initial_prompt(&store, &agent))
             .transpose()?
             .flatten()
-            .is_some();
-        return if waits {
-            Err("The reopened conversation can't take its original prompt".into())
-        } else {
-            Ok(())
-        };
+            .is_some())
+    };
+    let session = match super::super::chat::reopened_unnamed_login(host, chat_id) {
+        Some(session) => session,
+        None if !waits()? => return Ok(()),
+        None => reopened_once_named(host, chat_id)
+            .ok_or("The reopened conversation can't take its original prompt")?,
     };
     let retry = {
         let store = registry.lock().unwrap_or_else(|p| p.into_inner());
@@ -694,6 +695,31 @@ pub(super) fn retry_refused_initial_prompt(
         let _ = decision.map_err(|failure| super::unstarted(host, &accepted, failure))?;
     }
     Ok(())
+}
+
+/// A conversation counts as ready a moment before the name its provider gave
+/// it is known here, and only a named one can take its first prompt.
+fn reopened_once_named(host: &SharedHost, chat_id: TerminalId) -> Option<Session> {
+    const NAMED: Duration = Duration::from_secs(2);
+    let until = Instant::now() + NAMED;
+    loop {
+        if let Some(session) = super::super::chat::reopened_unnamed_login(host, chat_id) {
+            return Some(session);
+        }
+        let starts = host
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .chats
+            .get(&chat_id)
+            .is_some_and(|record| {
+                let handle = record.handle();
+                !handle.is_completed() && handle.failure().is_none()
+            });
+        if !starts || Instant::now() >= until {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
 
 /// Sends the person's first prompt to their agent once `started`, which a
