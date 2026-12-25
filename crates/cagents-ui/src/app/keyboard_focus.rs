@@ -47,6 +47,9 @@ pub(super) struct State {
     /// control that had it went as they opened: the opener of the menu an
     /// item of which asked for the dialog, or what the palette opened over.
     dialog_opener: Option<widget::Id>,
+    /// What is shown now follows from work that has finished rather than from
+    /// a choice; see [`Cagents::unasked`].
+    unasked: bool,
 }
 
 /// How many hand-overs to one pane are kept to end. One that ran long ago
@@ -246,6 +249,27 @@ impl Cagents {
         focus
     }
 
+    /// Runs `change`, which shows a channel, worktree or pane that nobody asked
+    /// for just now, as when a project has been read or a worktree's deletion
+    /// is done. A control that has the keyboard keeps it, whichever pane ends
+    /// up in front: what is being typed in the sidebar must not go on in a
+    /// chat. The pane in front has it only where nothing in the window does,
+    /// as when the pane that had it is gone.
+    pub(super) fn unasked(
+        &mut self,
+        change: impl FnOnce(&mut Self) -> Task<Message>,
+    ) -> Task<Message> {
+        let outer = std::mem::replace(&mut self.input_focus.unasked, true);
+        let task = change(self);
+        self.input_focus.unasked = outer;
+        task
+    }
+
+    /// Whether what is shown now was not asked for; see [`Self::unasked`].
+    pub(super) fn shows_unasked(&self) -> bool {
+        self.input_focus.unasked
+    }
+
     /// Gives the keyboard to the focused pane's own control: a chat's message
     /// input, a terminal, an editor. Every path that focuses a pane hands the
     /// keyboard over through here or through the pointer and window variants
@@ -258,6 +282,9 @@ impl Cagents {
     /// [`Self::settle_owed_keyboard`] pays it when the input appears, unless
     /// the person chose another control in between.
     pub(super) fn focus_pane_keyboard(&mut self, card: CardId) -> Task<Message> {
+        if self.shows_unasked() {
+            return self.focus_pane_keyboard_on_activation();
+        }
         let claim = self.claim_automation_pane(card);
         self.type_in_page(card);
         self.input_focus.keyboard_owed = self.owes_chat_input(card).then_some(card);
@@ -266,8 +293,15 @@ impl Cagents {
             *offscreen_keyboard = None;
             self.handoff_pane_keyboard(card, widget::Id::new(TOOLBAR_FOCUS_ID))
         } else {
-            iced::widget::operation::focus(self.pane_control_for_keys(card))
-                .map(cosmic::Action::App)
+            let entered = if self.pane_opens_on_its_controls(card) {
+                workspace_widget::focus_first_within(
+                    self.card_container_id(card),
+                    self.card_keyboard_focus(card),
+                )
+            } else {
+                iced::widget::operation::focus(self.pane_control_for_keys(card))
+            };
+            entered.map(cosmic::Action::App)
         };
         let focus = self.hand_over_to_pane(card, focus);
         Task::batch([claim, focus])
@@ -304,6 +338,28 @@ impl Cagents {
             workspace_widget::focus_after_loading(placeholder, self.pane_control_for_keys(card))
                 .map(cosmic::Action::App);
         Task::batch([claim, focus])
+    }
+
+    /// Whether a key that leads to `card` goes on to the first control in it.
+    /// It is a page of controls, with nothing to type into that is its own, so
+    /// its tab would have the keyboard, from where Tab leads to the other tabs
+    /// first. After the pointer the tab does have it, which rings nothing.
+    ///
+    /// The candidates' list takes it from the tab once it is read: see
+    /// [`Self::hand_keyboard_to_candidates`].
+    fn pane_opens_on_its_controls(&self, card: CardId) -> bool {
+        !crate::interaction::pointer_pressed_last()
+            && self.candidates_row_for_keys(card).is_none()
+            && match self.cards.get(&card) {
+                Some(CardRuntime::Work) => {
+                    !(self.candidates_enabled() && self.work_ui.shows_candidates())
+                }
+                Some(CardRuntime::PullRequests(_)) => true,
+                Some(CardRuntime::Automations) => !self.automation_pane_needs_open(card),
+                Some(CardRuntime::Accounts) => true,
+                _ => false,
+            }
+            && self.card_keyboard_focus(card) == self.card_header_widget_id(card)
     }
 
     /// Browser pane `card`'s page takes the typing, not a control over it.
@@ -396,8 +452,24 @@ impl Cagents {
         self.hand_over_to_pane(card, focus)
     }
 
+    /// The keyboard after a step between panes that led back to `previous`,
+    /// the pane it left: a control in the pane keeps what is being typed into
+    /// it, and the pane takes the keyboard from anything outside it.
+    pub(super) fn stayed_on_pane(&mut self, previous: Option<CardId>) -> Task<Message> {
+        let Some(card) = previous.filter(|card| self.workspace.focused() == Some(*card)) else {
+            return Task::none();
+        };
+        self.input_focus.keyboard_owed = self.owes_chat_input(card).then_some(card);
+        workspace_widget::focus_card_if_outside(
+            workspace_widget::card_widget_id(card),
+            self.card_keyboard_focus(card),
+        )
+        .map(cosmic::Action::App)
+    }
+
     /// The keyboard after the window is activated: the focused pane's own
-    /// control, unless some control kept focus while the window was away.
+    /// control, unless some control kept focus while the window was away. So
+    /// it is after a change nobody asked for; see [`Self::unasked`].
     pub(super) fn focus_pane_keyboard_on_activation(&mut self) -> Task<Message> {
         let Some(card) = self.workspace.focused() else {
             return Task::none();
@@ -482,7 +554,9 @@ impl Cagents {
                 || widget::Id::new(TOOLBAR_FOCUS_ID),
                 |card| self.card_keyboard_focus(card),
             );
-            if control != fallback {
+            // A page of controls was left at its tab, not at the first of them.
+            if control != fallback || pane.is_some_and(|card| self.pane_opens_on_its_controls(card))
+            {
                 return workspace_widget::focus_or(control, fallback).map(cosmic::Action::App);
             }
         }
@@ -904,17 +978,17 @@ impl Cagents {
                     .iter()
                     .any(|card| card.id == id && card.existence.is_open())
             });
-            if let Some(id) = self
-                .tab_history
-                .step(&available, self.workspace.focused(), backwards)
-                && let Ok(update) = self.workspace.focus(id)
+            let previous = self.workspace.focused();
+            if let Some(id) = self.tab_history.step(&available, previous, backwards)
+                && let Ok(update) = self.workspace.step_to(id)
             {
+                let task = self.apply_viewport(update, true, DurableChange::None);
                 return (
-                    self.apply_viewport(update, true, DurableChange::None),
+                    Task::batch([task, self.stayed_on_pane(previous)]),
                     Projection::Full,
                 );
             }
-            // No other pane to step to: only the history's cycle changed.
+            // No pane to step to: only the history's cycle changed.
             return (Task::none(), Projection::Unchanged);
         }
         if let Some(answer) = self.chrome_key_event(&event) {
@@ -1148,7 +1222,20 @@ impl Cagents {
         {
             return (self.dispatch(message), Projection::Full);
         }
-        if !captured && let Some(task) = self.chat_scroll_key(&event) {
+        // A pane's one-line fields, such as Find's, capture every key they are
+        // given, those they do nothing with too.
+        let in_field_of_pane = || {
+            chat_ui::own_message_key(&event).is_some()
+                && !self.input_focus.input_trace.keyboard(&event).in_field()
+                && !workspace_widget::is_global_shortcut_press(
+                    &event,
+                    &self.settings.keyboard_shortcuts,
+                    self.pressed_pane(&event),
+                )
+        };
+        if (!captured || in_field_of_pane())
+            && let Some(task) = self.chat_scroll_key(&event)
+        {
             return (task, Projection::Full);
         }
         // The arrows walk the candidates, Space selects one and Enter opens
@@ -1213,6 +1300,18 @@ impl Cagents {
             }
             Some(workspace_widget::GlobalShortcut::QuickChat) => {
                 (self.open_quick_chat(), self.palette_projection())
+            }
+            // Held down it would go on through files nobody has read.
+            Some(
+                command @ (workspace_widget::GlobalShortcut::ReviewNextChange
+                | workspace_widget::GlobalShortcut::ReviewPreviousChange),
+            ) if matches!(event, keyboard::Event::KeyPressed { repeat: true, .. })
+                && self.workspace.focused().is_some_and(|card| {
+                    let forward = command == workspace_widget::GlobalShortcut::ReviewNextChange;
+                    self.goes_past_changes(card, forward)
+                }) =>
+            {
+                (Task::none(), Projection::Unchanged)
             }
             Some(command) => {
                 let modifiers = match event {

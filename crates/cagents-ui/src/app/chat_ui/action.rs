@@ -454,6 +454,8 @@ pub enum Action {
     /// Keyboard to the pane's image viewer, as sending from its composer
     /// hands it back.
     FocusImage(Target),
+    /// What in the pane's image viewer has the keyboard now, if anything.
+    ImageKeyboard(Target, Option<images::ViewerFocus>),
     CloseImage(images::ViewerHost),
     /// The image dialog closing on its own Escape, which the window then
     /// leaves alone rather than also closing what it returns to.
@@ -626,8 +628,19 @@ pub enum Action {
         find_navigation::whole::Ask,
         Option<Result<Option<Box<chat::find::Found>>, String>>,
     ),
+    /// Goes on toward the turn that filed a candidate, by the ticket of the
+    /// press that asked, with what the daemon said of where it is.
+    SeekFiledTurn(u64, Option<Result<Option<Box<chat::find::Found>>, String>>),
     /// The first and last item on screen, where a search starts from.
     FindFrom(Target, Option<(String, String)>),
+    /// Where the person's own message beyond the loaded window is, by the
+    /// reader's intent it was looked for with.
+    OwnMessage(
+        Target,
+        u64,
+        chat::find::Side,
+        Result<Option<Box<chat::find::Found>>, String>,
+    ),
     FindTryAgain(Target),
     FindHighlight(Target, u64),
     FindHighlighted(
@@ -638,6 +651,10 @@ pub enum Action {
     ),
     SelectionRequested(Target, Option<selection::CopyRequest>),
     SelectionPrepared(Target, selection::Prepared),
+    /// Copies what is selected in the transcript, or quotes it in the message.
+    TakeSelection(Target, selection::Purpose),
+    /// Puts words of the conversation in the message, to write about.
+    QuoteWords(Target, String),
     FindResume(Target, find_navigation::Intent),
     FindExpired(Target, find_navigation::Intent),
     FindIndexed(
@@ -744,6 +761,9 @@ pub enum Action {
     /// A key that must not answer a request or act in its place: one held
     /// down, pressed with others, or pressed again right after it did.
     RequestKeyIgnored,
+    /// A control that had the keyboard went and the composer has it, which
+    /// ignores a second press of the same key until it hears it is time.
+    ComposerRests,
     Choice(Target, String, String, String),
     Answer(Box<AnswerSubmission>),
     /// Turns answering its prompts off, or back on, for the conversation
@@ -894,6 +914,7 @@ impl Action {
             | Self::FindGroups(target, ..)
             | Self::FindWhole(target, ..)
             | Self::FindFrom(target, ..)
+            | Self::OwnMessage(target, ..)
             | Self::FindRoomChanged(target, ..)
             | Self::FindRoomSettled(target)
             | Self::FindHighlight(target, ..)
@@ -915,6 +936,7 @@ impl Action {
             | Self::CompletionMove(target, ..)
             | Self::DropHover(target, ..)
             | Self::ClearCopied(target, ..)
+            | Self::ImageKeyboard(target, _)
             // A wheel turn over the viewer reports its zoom at input rate.
             | Self::ImageZoomed(images::ViewerHost::Pane(target), _) => {
                 Some(LocalScope::Card(target.card))
@@ -930,7 +952,10 @@ impl Action {
             | Self::ChatCloseAcknowledgementsFinished { .. }
             | Self::RetryChatCloseAcknowledgements(..)
             | Self::UpdateRecoveryAnswered(..)
-            | Self::UpdateRecoveryDue => {
+            | Self::UpdateRecoveryDue
+            // Each step only looks whether the turn is there yet, or scrolls to
+            // it.
+            | Self::SeekFiledTurn(..) => {
                 Some(LocalScope::Visible)
             }
             _ => None,
@@ -1133,6 +1158,7 @@ impl Action {
             Self::Figure(..) => "Figure",
             Self::ThumbnailLoaded(..) => "ThumbnailLoaded",
             Self::FocusImage(..) => "FocusImage",
+            Self::ImageKeyboard(..) => "ImageKeyboard",
             Self::CloseImage(..) => "CloseImage",
             Self::EscapeImageDialog => "EscapeImageDialog",
             Self::ImageNext(..) => "ImageNext",
@@ -1200,12 +1226,16 @@ impl Action {
             Self::FindRetry(..) => "FindRetry",
             Self::FindGroups(..) => "FindGroups",
             Self::FindWhole(..) => "FindWhole",
+            Self::SeekFiledTurn(..) => "SeekFiledTurn",
             Self::FindFrom(..) => "FindFrom",
+            Self::OwnMessage(..) => "OwnMessage",
             Self::FindTryAgain(..) => "FindTryAgain",
             Self::FindHighlight(..) => "FindHighlight",
             Self::FindHighlighted(..) => "FindHighlighted",
             Self::SelectionRequested(..) => "SelectionRequested",
             Self::SelectionPrepared(..) => "SelectionPrepared",
+            Self::TakeSelection(..) => "TakeSelection",
+            Self::QuoteWords(..) => "QuoteWords",
             Self::FindResume(..) => "FindResume",
             Self::FindExpired(..) => "FindExpired",
             Self::FindIndexed(..) => "FindIndexed",
@@ -1255,6 +1285,7 @@ impl Action {
             Self::RevealRequestAnswer(..) => "RevealRequestAnswer",
             Self::LinkCardClosed(..) => "LinkCardClosed",
             Self::RequestKeyIgnored => "RequestKeyIgnored",
+            Self::ComposerRests => "ComposerRests",
             Self::Choice(..) => "Choice",
             Self::Answer(..) => "Answer",
             Self::PromptAnswering(..) => "PromptAnswering",
@@ -1314,7 +1345,9 @@ impl Action {
                 | Self::FindAvailable
                 | Self::FindGroups(..)
                 | Self::FindWhole(..)
+                | Self::SeekFiledTurn(..)
                 | Self::FindFrom(..)
+                | Self::OwnMessage(..)
                 // The sensor reports a size once.
                 | Self::FindRoomChanged(..)
                 | Self::FindRoomSettled(..)
@@ -1430,8 +1463,10 @@ impl Action {
                 // A read finishing is no input, so it lands in any viewer.
                 | Self::ViewerLoaded(..)
                 | Self::ResumeImageViewer(..)
-                // Nor is the canvas reporting what it draws.
+                // Nor is the canvas reporting what it draws, or the viewer
+                // that the keyboard came or went.
                 | Self::ImageZoomed(..)
+                | Self::ImageKeyboard(..)
                 | Self::ImageCopied(..)
                 | Self::ImageWritten(..)
                 | Self::TextWritten(..)
@@ -1535,6 +1570,7 @@ impl Action {
             | Self::Dropped(target, _)
             | Self::RemoveAttachment(target, ..)
             | Self::Quote(target, _)
+            | Self::QuoteWords(target, _)
             | Self::RemoveQuote(target, ..)
             | Self::ComposerUndo(target, _)
             | Self::TakeBackQueued(target, _)
@@ -1567,6 +1603,39 @@ impl Action {
             | Self::ModelQuery(target, _)
             | Self::AccountQuery(target, _)
             | Self::ModelRail(target, _) => Some(*target),
+            Self::Answer(submission) => Some(submission.target),
+            _ => None,
+        }
+    }
+
+    /// The chat whose draft the person changes with this, or whose request
+    /// they answer.
+    pub(super) fn writes_or_answers(&self) -> Option<Target> {
+        match self {
+            Self::Composer(target, action) if action.is_edit() => Some(*target),
+            Self::ComposerUndo(target, _)
+            | Self::HistoryOlder(target)
+            | Self::HistoryNewer(target)
+            | Self::AppendProviderDraft(target)
+            | Self::AcceptSuggestion(target, _)
+            | Self::Complete(target, _, _)
+            | Self::Attach(target)
+            | Self::Paste(target)
+            | Self::Dropped(target, _)
+            | Self::RemoveAttachment(target, ..)
+            | Self::Quote(target, _)
+            | Self::RemoveQuote(target, ..)
+            | Self::Field(target, _, _, _)
+            | Self::Choice(target, _, _, _)
+            | Self::DenialNote(target, _, _)
+            | Self::CloseDenialNote(target, _)
+            | Self::RefuseRequest(target, _)
+            | Self::AskForChangesWithDraft(target)
+            | Self::ComposerName(target, _)
+            | Self::TakeBackQueued(target, _)
+            | Self::TakeBackAllQueued(target)
+            | Self::Dictate(target)
+            | Self::DictationDiscard(target) => Some(*target),
             Self::Answer(submission) => Some(submission.target),
             _ => None,
         }

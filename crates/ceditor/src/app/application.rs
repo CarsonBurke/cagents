@@ -21,14 +21,47 @@ impl Application for Editor {
         // place that happens: doing it again from a navigation-state save went
         // through the shared settings writer, which migrated settings.toml as
         // a side effect of reading it.
-        let (settings, mut notice, settings_writable) = match settings::load(&flags.settings_path) {
-            Ok(settings) => (settings, None, true),
-            Err(error) => (AppSettings::default(), Some(error.to_string()), false),
+        let mut notice = None;
+        let mut owns_session = flags.owns_session;
+        let (settings, settings_writable) = match settings::load(&flags.settings_path) {
+            Ok(settings) => (settings, true),
+            Err(error) => {
+                // Settings that don't parse leave their folder fit to keep
+                // the tabs in. A path that was refused does not.
+                let refused = matches!(
+                    error,
+                    settings::SettingsError::Io(_) | settings::SettingsError::DirectoryUnavailable
+                );
+                add_notice(&mut notice, error.to_string());
+                if refused && owns_session {
+                    owns_session = false;
+                    add_notice(
+                        &mut notice,
+                        "Until this is fixed, ceditor doesn't reopen or save tabs. The tabs already saved are kept.".into(),
+                    );
+                }
+                (AppSettings::default(), false)
+            }
         };
-        let owns_session = flags.owns_session;
         let mut saved_session = crate::preferences::load_session(&flags.settings_path)
             .unwrap_or_else(|error| {
-                notice = Some(error);
+                add_notice(&mut notice, error.to_string());
+                if owns_session {
+                    let kept = matches!(error, crate::preferences::SessionError::Invalid(_))
+                        .then(|| crate::preferences::set_aside_session(&flags.settings_path).ok())
+                        .flatten();
+                    owns_session = kept.is_some();
+                    add_notice(
+                        &mut notice,
+                        match kept {
+                            Some(kept) => format!(
+                                "The saved tabs couldn't be reopened. The file that lists them is kept as {}.",
+                                kept.display()
+                            ),
+                            None => "The saved tabs couldn't be reopened. The file that lists them is left as it is, so tabs opened in this window won't be saved.".into(),
+                        },
+                    );
+                }
                 crate::preferences::Session::default()
             });
         if !owns_session {
@@ -38,29 +71,21 @@ impl Application for Editor {
             saved_session.paths.clear();
             saved_session.languages.clear();
             saved_session.active = None;
-        } else if settings_writable
-            && let Some(directory) = untitled_directory(&flags.settings_path)
-        {
+        } else if let Some(directory) = untitled_directory(&flags.settings_path) {
             migrate_untitled_names(&directory, &mut saved_session.paths);
         }
         if let Some(launch_notice) = flags.launch_notice {
-            notice = Some(match notice.take() {
-                Some(previous) => format!("{previous}\n{launch_notice}"),
-                None => launch_notice,
-            });
+            add_notice(&mut notice, launch_notice);
         }
         let language_server_assistance =
             crate::preferences::load_language_server_assistance(&flags.settings_path)
                 .unwrap_or_else(|error| {
-                    notice = Some(error);
+                    add_notice(&mut notice, error);
                     false
                 });
         let shortcuts =
             crate::preferences::load_shortcuts(&flags.settings_path).unwrap_or_else(|error| {
-                notice = Some(match notice.take() {
-                    Some(previous) => format!("{previous}\n{error}"),
-                    None => error,
-                });
+                add_notice(&mut notice, error);
                 crate::preferences::EditorShortcuts::default()
             });
         let shortcut_draft = shortcuts.clone();
@@ -74,13 +99,10 @@ impl Application for Editor {
                     language: None,
                     view: None,
                 }),
-                Err(error) => {
-                    let error = format!("Could not open the current directory: {error}");
-                    notice = Some(match notice {
-                        Some(previous) => format!("{previous}\n{error}"),
-                        None => error,
-                    });
-                }
+                Err(error) => add_notice(
+                    &mut notice,
+                    format!("Could not open the current directory: {error}"),
+                ),
             }
         }
         let protection_paths = startup_paths
@@ -88,10 +110,20 @@ impl Application for Editor {
             .map(|start| start.path.clone())
             .chain(targets.iter().map(|target| target.path.clone()))
             .collect::<Vec<_>>();
-        if let Err(error) =
-            cagents::worktree_cleanup::complete_standalone_editor_protection(&protection_paths)
-        {
-            notice = Some(format!("Cannot safely open editor folders yet: {error}"));
+        if let Err(error) = (flags.protect_folders)(&protection_paths) {
+            add_notice(
+                &mut notice,
+                format!(
+                    "No tabs were opened, because ceditor couldn't protect their folders from worktree cleanup: {error}"
+                ),
+            );
+            if owns_session {
+                owns_session = false;
+                add_notice(
+                    &mut notice,
+                    "The saved tabs are kept and reopen next time. Tabs opened in this window won't be saved.".into(),
+                );
+            }
             startup_paths.clear();
             targets.clear();
         }
@@ -128,6 +160,7 @@ impl Application for Editor {
             quick_open: None,
             quick_open_generation: 0,
             notice,
+            sourced_notices: BTreeMap::new(),
             clipboard_read_failed: false,
             clipboard_copy: 0,
             notices_open: false,
@@ -180,11 +213,11 @@ impl Application for Editor {
                 if flags.notification_window.is_some()
                     && let Err(error) = observer.start()
                 {
-                    app.notice = Some(error);
+                    app.push_notice(error);
                 }
                 app.notifications.observer = observer;
             }
-            Err(error) => app.notice = Some(format!("Review activation unavailable: {error}")),
+            Err(error) => app.push_notice(format!("Review activation unavailable: {error}")),
         }
         let mut tasks = vec![
             app.notifications
@@ -196,6 +229,10 @@ impl Application for Editor {
             app.lsp_next(),
             app.load_checkout_journal(),
         ];
+        if !cagents::device::is_remote() {
+            // So that the first commit needn't wait for it.
+            std::thread::spawn(cagents::account::probe::ask_shell);
+        }
         tasks.push(app.sync_window_title());
         tasks.push(app.next_launch_request());
         // What the command line named opens after the saved tabs, beside
@@ -238,10 +275,7 @@ impl Application for Editor {
             self.retain_repository_operation(action);
         }
         if let Some(notice) = cagents::diagnostics::take_notice() {
-            self.notice = Some(match self.notice.take() {
-                Some(previous) => format!("{previous}\n{notice}"),
-                None => notice.to_owned(),
-            });
+            self.push_notice(notice.to_owned());
         }
         self.tab_history.observe(self.active);
         let had_notices = self.has_notices();
@@ -539,7 +573,7 @@ impl Application for Editor {
                         Ok(opened) if !self.exiting => opened,
                         Ok(_) => return Task::none(),
                         Err(error) => {
-                            self.notice = Some(error);
+                            self.push_notice(error);
                             return Task::none();
                         }
                     };
@@ -576,7 +610,7 @@ impl Application for Editor {
                 }
                 Message::Chosen(_, Ok(None)) => Task::none(),
                 Message::Chosen(_, Err(error)) | Message::Opened(_, Err(error)) => {
-                    self.notice = Some(error);
+                    self.push_notice(error);
                     Task::none()
                 }
                 Message::SessionOpened(epoch, opened, launched) => {
@@ -673,7 +707,7 @@ impl Application for Editor {
                             if let OpenOrigin::History(direction, _) = origin {
                                 self.history.discard(direction);
                             }
-                            self.notice = Some(error);
+                            self.push_notice(error);
                         }
                     }
                     self.resume_pending_files()
@@ -704,7 +738,7 @@ impl Application for Editor {
                 Message::CloseTab(id) => self.request_close(id),
                 Message::CloseWindow => {
                     if self.note_operation_recovery_close_blocked() {
-                        self.notice = Some("A file change hasn’t finished, so this window stays open. What it needs is at the top of the window.".into());
+                        self.push_notice("A file change hasn’t finished, so this window stays open. What it needs is at the top of the window.".into());
                         return Task::none();
                     }
                     if self
@@ -712,8 +746,9 @@ impl Application for Editor {
                         .as_ref()
                         .is_some_and(|dialog| dialog.busy())
                     {
-                        self.notice =
-                            Some("Cancel or finish the worktree operation before closing.".into());
+                        self.push_notice(
+                            "Cancel or finish the worktree operation before closing.".into(),
+                        );
                         return Task::none();
                     }
                     if let Some(reason) = self
@@ -721,7 +756,7 @@ impl Application for Editor {
                         .iter()
                         .find_map(|tab| tab.review.restart_blocker())
                     {
-                        self.notice = Some(reason.to_owned());
+                        self.push_notice(reason.to_owned());
                         return Task::none();
                     }
                     // Shutdown removes runtime tabs to honor dirty-buffer guards;
@@ -745,7 +780,7 @@ impl Application for Editor {
                     }
                     task
                 }
-                Message::SaveClose => {
+                action @ (Message::SaveClose | Message::OverwriteClose) => {
                     let Some(card) = self.closing.filter(|id| {
                         self.tab(*id)
                             .is_some_and(|tab| tab.runtime.can_save() || self.saves_as(tab))
@@ -776,7 +811,7 @@ impl Application for Editor {
                     self.close_confirmed = true;
                     self.update(Message::Repository(RepositoryAction::Save {
                         card,
-                        overwrite: false,
+                        overwrite: matches!(action, Message::OverwriteClose),
                     }))
                 }
                 Message::DiscardClose => {
@@ -917,6 +952,23 @@ impl Application for Editor {
                     {
                         return Task::none();
                     }
+                    // Past a file's last change in a review is the next file.
+                    let step = match &action {
+                        RepositoryAction::NextChange { .. } => {
+                            Some((true, pull_request_review::Action::NextChange))
+                        }
+                        RepositoryAction::PreviousChange { .. } => {
+                            Some((false, pull_request_review::Action::PreviousChange))
+                        }
+                        _ => None,
+                    };
+                    if let Some((forward, step)) = step
+                        && self
+                            .tab(id)
+                            .is_some_and(|tab| tab.review.goes_past_changes(&tab.runtime, forward))
+                    {
+                        return self.handle_review(id, step);
+                    }
                     if matches!(
                         &action,
                         RepositoryAction::Clipboard {
@@ -975,7 +1027,20 @@ impl Application for Editor {
                         return self.stage(id, stage);
                     }
                     if let RepositoryAction::StageHunk { hunk, stage, .. } = &action {
-                        return self.stage_hunk(id, hunk, *stage);
+                        let staging = self
+                            .tab(id)
+                            .and_then(|tab| tab.runtime.hunk_staging(hunk, *stage));
+                        return self.stage_part(id, staging, *stage);
+                    }
+                    if let RepositoryAction::StageLines { lines, stage, .. } = &action {
+                        let staging = self
+                            .tab(id)
+                            .and_then(|tab| tab.runtime.line_staging(lines, *stage));
+                        return self.stage_part(id, staging, *stage);
+                    }
+                    if let RepositoryAction::LinesRefused { reason, .. } = action {
+                        self.push_notice(format!("{reason}."));
+                        return Task::none();
                     }
                     if let RepositoryAction::RefreshFiles { .. } = action {
                         return self.refresh(id);
@@ -1017,7 +1082,7 @@ impl Application for Editor {
                                 });
                             }
                             Err(error) => {
-                                self.notice = Some(error);
+                                self.push_notice(error);
                                 return Task::none();
                             }
                         };
@@ -1271,6 +1336,20 @@ impl Application for Editor {
                             })
                         {
                             tasks.push(self.request_close(id));
+                        } else if self.close_confirmed
+                            && self.closing == Some(id)
+                            && self.tab(id).is_some_and(|tab| {
+                                !tab.runtime.is_saving() && tab.runtime.blocks_navigation()
+                            })
+                        {
+                            // The save was refused or failed: ask afresh.
+                            self.close_confirmed = false;
+                            if let Some(focus) = self.close_prompt_focus(id) {
+                                tasks.push(
+                                    iced::widget::operation::focus(widget::Id::new(focus))
+                                        .map(cosmic::Action::App),
+                                );
+                            }
                         } else if self.closing.is_none() {
                             if let Some(tab) = self.tab_mut(id) {
                                 tasks.push(repository_task(tab.runtime.refresh_visible(id)));
@@ -1287,6 +1366,47 @@ impl Application for Editor {
                     if self.modal_open() && !action.answers_confirmation() {
                         return Task::none();
                     }
+                    let action = match action {
+                        SidebarAction::SelectChanges {
+                            key,
+                            area,
+                            path,
+                            gesture,
+                            open,
+                        } => {
+                            if let Some(tab) = self.active.and_then(|id| self.tab_mut(id))
+                                && let Some(source) = tab.sidebar.source_control.as_ref()
+                                && source.key == key
+                                && let Some(picked) = tab.navigation.select_changes(
+                                    source,
+                                    area,
+                                    &path,
+                                    gesture,
+                                    open.as_ref(),
+                                )
+                            {
+                                tab.navigation.pick_changes(picked);
+                            }
+                            return sidebar::focus_picked_row(None, &key, area, &path, gesture)
+                                .map(cosmic::Action::App);
+                        }
+                        action @ (SidebarAction::ChangeGroup { .. }
+                        | SidebarAction::ChangePicked { .. }) => {
+                            let resolved =
+                                self.active.and_then(|id| self.tab(id)).and_then(|tab| {
+                                    sidebar::resolve_group_command(
+                                        &tab.navigation,
+                                        tab.sidebar.source_control.as_ref()?,
+                                        &action,
+                                    )
+                                });
+                            let Some(resolved) = resolved else {
+                                return Task::none();
+                            };
+                            resolved
+                        }
+                        action => action,
+                    };
                     if let Some(id) = self.active {
                         match &action {
                             SidebarAction::OpenChange { key, path, area }
@@ -1481,7 +1601,7 @@ impl Application for Editor {
                                     cagents::repository::selection_pathspecs(&request.tracked);
                                 paths.extend(request.untracked.iter().cloned());
                                 let result = tokio::task::spawn_blocking(move || {
-                                    Index::new(&RepositoryService::system("git"))
+                                    Index::new(&changing_git())
                                         .discard_undoably(&request, &CancellationToken::default())
                                 })
                                 .await
@@ -1574,7 +1694,7 @@ impl Application for Editor {
                             cosmic::task::future(async move {
                                 let submitted = message.clone();
                                 let result = tokio::task::spawn_blocking(move || {
-                                    let service = RepositoryService::system("git");
+                                    let service = changing_git();
                                     HistoryMutations::new(&service).commit_shown(
                                         &CommitRequest { worktree, message },
                                         amend,
@@ -1621,7 +1741,7 @@ impl Application for Editor {
                             };
                             cosmic::task::future(async move {
                                 let result = tokio::task::spawn_blocking(move || {
-                                    RepositoryService::system("git").push(
+                                    changing_git().push(
                                         &PushRequest {
                                             worktree,
                                             branch,
@@ -1639,9 +1759,10 @@ impl Application for Editor {
                         SidebarAction::FileCommand { path, command, .. } => match command {
                             FileCommand::RevealInFileManager => {
                                 if cagents::device::is_remote() {
-                                    self.notice = Some(
-                                        "This computer's file manager can't show files on another computer."
-                                            .into(),
+                                    self.set_notice(
+                                        NoticeSource::FileReveal,
+                                        Some("This computer's file manager can't show files on another computer."
+                                            .into()),
                                     );
                                     return Task::none();
                                 }
@@ -1813,6 +1934,7 @@ impl Application for Editor {
                                     let mut source = SourceControlModel::ready(key, &snapshot);
                                     source.set_mutation(tab.mutation);
                                     tab.navigation.adopt_operation_message(&source);
+                                    tab.navigation.retain_picked_changes(&source);
                                     tab.sidebar.source_control = Some(source);
                                 }
                                 // A remote added or retargeted since the last
@@ -1823,6 +1945,7 @@ impl Application for Editor {
                                     .set_source(review_source(&root, Some(&snapshot)))
                                     .map(move |action| Message::PullRequestReview(id, action))
                                     .map(cosmic::Action::App);
+                                self.set_notice(NoticeSource::Repository(root), None);
                                 let sidebar_focus =
                                     self.settle_pending_sidebar_focus(id, true, None, true, false);
                                 return Task::batch([
@@ -1833,7 +1956,8 @@ impl Application for Editor {
                                 ]);
                             }
                             Err(error) => {
-                                self.notice = Some(error);
+                                let root = tab.runtime.descriptor.worktree.clone();
+                                self.announce(NoticeSource::Repository(root), error);
                                 return self
                                     .settle_pending_sidebar_focus(id, true, None, true, true);
                             }
@@ -1980,6 +2104,7 @@ impl Application for Editor {
                     self.settings = AppSettings::default();
                     self.shortcuts = crate::preferences::EditorShortcuts::default();
                     self.shortcut_draft = self.shortcuts.clone();
+                    self.set_notice(NoticeSource::Shortcut, None);
                     for tab in &mut self.tabs {
                         tab.runtime.set_auto_save(self.settings.editor_auto_save);
                         tab.runtime.set_auto_close(self.settings.editor_auto_close);
@@ -2021,6 +2146,7 @@ impl Application for Editor {
                     self.shortcut_draft.set(action, value);
                     match self.shortcut_draft.validate() {
                         Ok(()) => {
+                            self.set_notice(NoticeSource::Shortcut, None);
                             self.shortcuts = self.shortcut_draft.clone();
                             if self.settings_writable {
                                 let shortcuts = self.shortcuts.clone();
@@ -2029,7 +2155,7 @@ impl Application for Editor {
                                 );
                             }
                         }
-                        Err(error) => self.notice = Some(error),
+                        Err(error) => self.set_notice(NoticeSource::Shortcut, Some(error)),
                     }
                     Task::none()
                 }
@@ -2156,26 +2282,31 @@ impl Application for Editor {
                         .map(move |result| cosmic::Action::App(Message::ImageWritten(copy, result)))
                 }
                 Message::ImageWritten(_, result) => {
-                    self.notice = Some(match result {
+                    let notice = match result {
                         Ok(()) => "Copied image".into(),
                         Err(error) => cagents_ui_kit::image_clipboard::not_copied("image", error),
-                    });
+                    };
+                    self.set_notice(NoticeSource::ImageCopy, Some(notice));
                     Task::none()
                 }
                 Message::ImageEncoded(_, Err(error)) => {
-                    self.notice = Some(format!("Could not copy the image: {error}"));
+                    self.set_notice(
+                        NoticeSource::ImageCopy,
+                        Some(format!("Could not copy the image: {error}")),
+                    );
                     Task::none()
                 }
                 Message::FileRevealed(result) => {
-                    self.notice = Some(match result {
+                    let notice = match result {
                         Ok(outcome) => outcome.notice().to_owned(),
                         Err(error) => error,
-                    });
+                    };
+                    self.set_notice(NoticeSource::FileReveal, Some(notice));
                     Task::none()
                 }
                 Message::SettingsSaved(result) => {
                     if let Err(error) = result {
-                        self.notice = Some(error);
+                        self.push_notice(error);
                     }
                     Task::none()
                 }
@@ -2201,7 +2332,11 @@ impl Application for Editor {
                 Message::CloseNotices => self.close_notices(),
                 Message::DismissNotices(opener) => self.dismiss_notices(opener),
                 Message::Dismiss => {
+                    self.dismiss_requested_review();
                     self.notice = None;
+                    for notice in self.sourced_notices.values_mut() {
+                        notice.dismissed = true;
+                    }
                     for tab in &mut self.tabs {
                         tab.lsp_error = None;
                     }
@@ -2282,7 +2417,7 @@ impl Application for Editor {
                     // buffer has moved past; jumping would land the caret on a
                     // line the diagnostic never named.
                     if !self.diagnostics_are_current(id) {
-                        self.notice = Some(
+                        self.push_notice(
                             "these diagnostics describe an earlier version of the file".into(),
                         );
                         return Task::none();
@@ -2602,6 +2737,7 @@ impl Application for Editor {
                 Some(trailing),
                 &self.shortcuts.chords(),
                 self.shortcuts.tab_focus(self.tab_moves_focus),
+                [false, true].map(|forward| tab.review.goes_past_changes(&tab.runtime, forward)),
                 Message::Repository,
             ) {
                 editor.push(toolbar);
@@ -2872,6 +3008,13 @@ impl Application for Editor {
             let tab = self.tab(id)?;
             let untitled_note = self.tab_is_untitled(tab) && self.untitled_has_content(id);
             let deleted = tab.deleted && tab.runtime.blocks_navigation();
+            let overwrites = self.closing_overwrites(tab);
+            let newer = tab.runtime.newer_on_disk().filter(|_| overwrites);
+            let notice: Option<std::borrow::Cow<'_, str>> = match (newer, tab.runtime.save_error())
+            {
+                (Some(newer), Some(error)) => Some(format!("{newer} {error}").into()),
+                (newer, error) => newer.or(error).map(Into::into),
+            };
             let ready =
                 !tab.runtime.blocks_navigation() && tab.mutation.is_none() && !untitled_note;
             let mut controls = vec![
@@ -2905,10 +3048,20 @@ impl Application for Editor {
                         } else if deleted {
                             "Save as…"
                         } else {
-                            "Save and close"
+                            tab.runtime.closing_save().label()
                         })
-                        .id(widget::Id::new("ceditor.close.save"))
-                        .on_press(Message::SaveClose)
+                        // Its own control, so that a second Enter meant for
+                        // Save doesn't press what takes its place.
+                        .id(widget::Id::new(if overwrites {
+                            "ceditor.close.overwrite"
+                        } else {
+                            "ceditor.close.save"
+                        }))
+                        .on_press(if overwrites {
+                            Message::OverwriteClose
+                        } else {
+                            Message::SaveClose
+                        })
                         .into(),
                     );
                 }
@@ -2922,11 +3075,13 @@ impl Application for Editor {
                             "Keep your unsaved edits?"
                         } else if ready {
                             "Close tab?"
+                        } else if overwrites {
+                            "Overwrite the file on disk?"
                         } else {
                             "Finish saving before closing"
                         })
                         .into(),
-                        widget::text::body(tab.runtime.save_error().unwrap_or(
+                        widget::text::body(notice.unwrap_or_else(|| {
                             if tab.mutation.is_some() {
                                 "A Git operation is still running."
                             } else if untitled_note {
@@ -2937,8 +3092,9 @@ impl Application for Editor {
                                 "The tab is ready to close."
                             } else {
                                 "This file has unsaved changes or an unfinished save."
-                            },
-                        ))
+                            }
+                            .into()
+                        }))
                         .into(),
                         widget::row::with_children(controls).spacing(8).into(),
                     ])

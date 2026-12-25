@@ -1093,15 +1093,17 @@ fn captured_terminal_copy_key_does_not_cancel_its_own_reply() {
     let _context = isolated_context();
     let (mut app, card, mut peer) = fixture();
     let mut renderer = crate::ui_controls::accessibility_probe::headless_renderer();
-    let mut ui = UserInterface::build(
-        TerminalWidget::new(peer.handle.clone())
+    let handle = peer.handle.clone();
+    let terminal = |select_all_request| {
+        TerminalWidget::new(handle.clone())
             .model_focused(true)
-            .select_all_request(1)
-            .on_copy(move |range| terminal_ui::copy_selection(card, range)),
-        Size::new(500.0, 500.0),
-        Cache::new(),
-        &mut renderer,
-    );
+            .select_all_request(select_all_request)
+            .on_copy(move |range| terminal_ui::copy_selection(card, range))
+    };
+    let size = Size::new(500.0, 500.0);
+    // Only a request made while the terminal is mounted selects.
+    let mounted = UserInterface::build(terminal(0), size, Cache::new(), &mut renderer).into_cache();
+    let mut ui = UserInterface::build(terminal(1), size, mounted, &mut renderer);
     let event = keyboard::Event::KeyPressed {
         key: keyboard::Key::Character("c".into()),
         modified_key: keyboard::Key::Character("C".into()),

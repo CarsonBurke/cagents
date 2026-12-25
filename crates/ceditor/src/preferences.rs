@@ -304,13 +304,60 @@ impl Session {
     }
 }
 
-pub fn load_session(settings: &Path) -> Result<Session, String> {
+/// Why the saved session couldn't be loaded, for a person to read.
+#[derive(Debug)]
+pub enum SessionError {
+    /// The file couldn't be read, and may hold a good session.
+    Unreadable(String),
+    /// What the file holds isn't a session.
+    Invalid(String),
+}
+
+impl std::fmt::Display for SessionError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (Self::Unreadable(message) | Self::Invalid(message)) = self;
+        formatter.write_str(message)
+    }
+}
+
+pub fn load_session(settings: &Path) -> Result<Session, SessionError> {
     let path = settings.with_file_name("session.json");
     match std::fs::File::open(&path) {
-        Ok(file) => serde_json::from_reader(file.take(4 * 1024 * 1024))
-            .map_err(|error| format!("{}: {error}", path.display())),
+        Ok(file) => serde_json::from_reader(file.take(4 * 1024 * 1024)).map_err(|error| {
+            let message = format!("{}: {error}", path.display());
+            if error.is_io() {
+                SessionError::Unreadable(message)
+            } else {
+                SessionError::Invalid(message)
+            }
+        }),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Session::default()),
-        Err(error) => Err(format!("{}: {error}", path.display())),
+        Err(error) => Err(SessionError::Unreadable(format!(
+            "{}: {error}",
+            path.display()
+        ))),
+    }
+}
+
+/// Moves a session file that isn't a session out of the way of the next
+/// save, and returns where it is kept. No file already there is replaced.
+pub fn set_aside_session(settings: &Path) -> std::io::Result<PathBuf> {
+    let path = settings.with_file_name("session.json");
+    let mut copy = 1;
+    loop {
+        let kept = settings.with_file_name(match copy {
+            1 => "session.unreadable.json".to_owned(),
+            _ => format!("session.unreadable-{copy}.json"),
+        });
+        // Unlike a rename, a hard link refuses an existing name.
+        match std::fs::hard_link(&path, &kept) {
+            Ok(()) => {
+                std::fs::remove_file(&path)?;
+                return Ok(kept);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => copy += 1,
+            Err(error) => return Err(error),
+        }
     }
 }
 

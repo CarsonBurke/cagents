@@ -224,26 +224,33 @@ impl Cagents {
             (Some((_, 0)), _) => format!("Looking for chats{place}…"),
             (Some((read, total)), _) => format!("Reading {read} of {total} transcripts{place}…"),
             (None, Some(agents)) => format!("Asking {agents}{place}…"),
-            (None, None) => match state.visible.len() {
-                1 => format!("1 chat{place}"),
-                count => format!("{count} chats{place}"),
-            },
+            (None, None) => {
+                let found = match state.visible.len() {
+                    1 => format!("1 chat{place}"),
+                    count => format!("{count} chats{place}"),
+                };
+                // Said while it may change what the search finds.
+                match state.listening.progress() {
+                    Some(progress) if !state.query.trim().is_empty() => {
+                        format!("{found}, {progress}")
+                    }
+                    _ => found,
+                }
+            }
         };
         let chosen = state.selected_row();
-        let search = crate::ui_controls::field::search(
-            "Search titles, prompts, replies, branches…",
-            &state.query,
-        )
-        .id(focus_id())
-        .on_input(|query| Message::ResumeConversation(Action::Query(query)))
-        .on_submit_maybe(
-            chosen
-                .is_some_and(|row| self.resume_row_admitted(row))
-                .then_some(|_| Message::ResumeConversation(Action::Submit)),
-        )
-        // Focus stays in the field while the keys move the selection, so
-        // the field names the chosen conversation to a screen reader.
-        .combobox(listbox_id(), chosen.map(|row| row_id(row.card)));
+        let search =
+            crate::ui_controls::field::search("Search titles, messages, branches…", &state.query)
+                .id(focus_id())
+                .on_input(|query| Message::ResumeConversation(Action::Query(query)))
+                .on_submit_maybe(
+                    chosen
+                        .is_some_and(|row| self.resume_row_admitted(row))
+                        .then_some(|_| Message::ResumeConversation(Action::Submit)),
+                )
+                // Focus stays in the field while the keys move the selection, so
+                // the field names the chosen conversation to a screen reader.
+                .combobox(listbox_id(), chosen.map(|row| row_id(row.card)));
         let mut header = widget::column::with_children(vec![
             widget::row::with_children(vec![
                 design::title("Resume chat").width(Length::Fill).into(),
@@ -479,7 +486,7 @@ impl Cagents {
         let about = passage.unwrap_or_else(|| row.place.clone());
         let (title_marks, about_marks) = match search {
             // Its title or place has only the letters.
-            Some(search) if search.query.fit(&row.keys) == Some(Fit::Loose) => {
+            Some(search) if search.fit(row) == Some(Fit::Loose) => {
                 let title = highlighted_ranges(&row.title, search.text, 0);
                 let place = if title.is_empty() {
                     highlighted_ranges(&about, search.text, 0)
@@ -610,6 +617,37 @@ impl Cagents {
             .into()
     }
 
+    /// Why nothing is listed. Nothing is said to be missing while chats are
+    /// still being read.
+    pub(super) fn resume_empty_reason(&self) -> String {
+        let state = &self.resume_ui;
+        let looking = state.indexing.is_some() || !state.asking.is_empty();
+        let query = state.query.trim();
+        if state.rows.is_empty() && looking {
+            "Looking for chats…".to_owned()
+        } else if state.rows.is_empty() && state.withdrawn.is_some() {
+            "No other chats to resume.".to_owned()
+        } else if state.rows.is_empty() && state.error.is_some() {
+            // The footer says why; "none yet" would deny what it reports.
+            "No chats could be listed.".to_owned()
+        } else if state.rows.is_empty() {
+            "No chats yet. Chats with your agents appear here once they have started.".to_owned()
+        } else if !query.is_empty() && (looking || state.listening.pending()) {
+            format!("No chats match “{query}” yet. Still looking…")
+        } else if !query.is_empty() {
+            format!("No chats match “{query}”.")
+        } else if let Some(scope) = &state.scope {
+            let here = scope.label(scope.reach);
+            if looking {
+                format!("Looking for chats in {here}…")
+            } else {
+                format!("No chats in {here} yet.")
+            }
+        } else {
+            "No chats yet.".to_owned()
+        }
+    }
+
     /// Why nothing is listed, and where else to look.
     fn resume_empty(&self) -> Element<'_, Message> {
         let state = &self.resume_ui;
@@ -629,32 +667,7 @@ impl Cagents {
                 })
             })
         });
-        let here = state.scope.as_ref().map(|scope| scope.label(scope.reach));
-        let mut lines = vec![if state.rows.is_empty()
-            && (state.indexing.is_some() || !state.asking.is_empty())
-        {
-            "Looking for chats…".to_owned()
-        } else if state.rows.is_empty() && state.withdrawn.is_some() {
-            "No other chats to resume.".to_owned()
-        } else if state.rows.is_empty() && state.error.is_some() {
-            // The footer says why; "none yet" would deny what it reports.
-            "No chats could be listed.".to_owned()
-        } else if state.rows.is_empty() {
-            "No chats yet. Chats with your agents appear here once they have started.".to_owned()
-        } else if !state.query.trim().is_empty()
-            && (state.indexing.is_some() || !state.asking.is_empty())
-        {
-            format!(
-                "No chats match “{}” yet. Still looking…",
-                state.query.trim()
-            )
-        } else if !state.query.trim().is_empty() {
-            format!("No chats match “{}”.", state.query.trim())
-        } else if let Some(here) = here {
-            format!("No chats in {here} yet.")
-        } else {
-            "No chats yet.".to_owned()
-        }];
+        let mut lines = vec![self.resume_empty_reason()];
         if let Some((place, count, presses)) = elsewhere {
             lines.push(format!(
                 "{} in {place}. Press Tab{} to look there.",
@@ -784,16 +797,18 @@ impl Cagents {
         shown += usize::from(last.is_some()) + usize::from(reply.is_some());
         // What the search found it by, unless the messages around it show that.
         let passage = Search::of(state).and_then(|search| {
-            let asked: Vec<_> = summary.asked.lines().collect();
-            let shown = [first, last, reply].map(Option::unwrap_or_default);
-            search.query.passage(&row.keys, &asked, &shown, LEAD)
+            let beside = [first, last, reply].map(Option::unwrap_or_default);
+            search.said_beside(row, summary, &beside)
         });
         shown += usize::from(passage.is_some());
         let between = (summary.messages() as usize).saturating_sub(shown);
-        if let Some(passage) = passage {
-            parts.push(bubble(
-                crate::ui_controls::fade_text(passage).lines(PROMPT_LINES),
-            ));
+        if let Some((by_reader, passage)) = passage {
+            let passage = crate::ui_controls::fade_text(passage).lines(PROMPT_LINES);
+            parts.push(if by_reader {
+                bubble(passage)
+            } else {
+                passage.width(Length::Fill).into()
+            });
         }
         if between > 0 && !parts.is_empty() {
             parts.push(
@@ -899,26 +914,62 @@ fn shown(excerpt: &str) -> String {
 }
 
 /// What the picker is searched for.
-struct Search<'a> {
+pub(super) struct Search<'a> {
     query: Query,
     text: &'a str,
+    heard: &'a heard::Listening,
 }
 
 impl<'a> Search<'a> {
-    fn of(state: &'a State) -> Option<Self> {
+    pub(super) fn of(state: &'a State) -> Option<Self> {
         let text = state.query.trim();
         (!text.is_empty()).then(|| Self {
             query: Query::new(text),
             text,
+            heard: &state.listening,
         })
+    }
+
+    fn fit(&self, row: &Row) -> Option<Fit> {
+        self.query
+            .fit_told(&row.keys, self.heard.told(row, &self.query))
+    }
+
+    /// What was said in `row` that it was found by and the messages `beside`
+    /// it in the preview don't show, and whether the reader said it.
+    pub(super) fn said_beside(
+        &self,
+        row: &Row,
+        summary: &scan::Summary,
+        beside: &[&str],
+    ) -> Option<(bool, String)> {
+        let heard = self.heard.passages(row);
+        let (by_reader, said): (Vec<_>, Vec<_>) = summary
+            .asked
+            .lines()
+            .map(|asked| (true, asked))
+            .chain(
+                heard
+                    .iter()
+                    .map(|heard| (heard.by_reader, heard.text.as_str())),
+            )
+            .unzip();
+        let (index, passage) = self.query.passage_of(&row.keys, &said, beside, LEAD)?;
+        Some((by_reader[index], passage))
     }
 
     /// What was said in `row`, or else which of its facts, the search found
     /// it by, when its title and place don't say why it is listed.
-    fn passage(&self, row: &Row) -> Option<String> {
+    pub(super) fn passage(&self, row: &Row) -> Option<String> {
         let passage = |texts: &[&str]| self.query.passage(&row.keys, texts, &[], ROW_LEAD);
         let summary = row.summary.as_deref();
-        let said: Vec<_> = summary.into_iter().flat_map(said).collect();
+        let heard = self.heard.passages(row).iter();
+        // Last, so a row's line stays as it is once the daemon answers.
+        let said: Vec<_> = summary
+            .into_iter()
+            .flat_map(said)
+            .chain(heard.map(|passage| passage.text.as_str()))
+            .collect();
         passage(&said).or_else(|| {
             passage(&[
                 &resume_identity(row).join(" · "),

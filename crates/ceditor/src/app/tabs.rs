@@ -440,10 +440,45 @@ impl Editor {
     }
 
     pub(super) fn push_notice(&mut self, notice: String) {
-        self.notice = Some(match self.notice.take() {
-            Some(previous) => format!("{previous}\n{notice}"),
-            None => notice,
-        });
+        add_notice(&mut self.notice, notice);
+    }
+
+    /// Shows what `source` has to say now in place of its last notice, or
+    /// takes that back with `None`.
+    pub(super) fn set_notice(&mut self, source: NoticeSource, notice: Option<String>) {
+        match notice {
+            Some(text) => {
+                let dismissed = false;
+                self.sourced_notices
+                    .insert(source, SourcedNotice { text, dismissed });
+            }
+            None => {
+                self.sourced_notices.remove(&source);
+            }
+        }
+    }
+
+    /// [`Self::set_notice`] for a condition reported again for as long as it
+    /// lasts: told once, and not again after being dismissed.
+    pub(super) fn announce(&mut self, source: NoticeSource, text: String) {
+        if self
+            .sourced_notices
+            .get(&source)
+            .is_none_or(|told| told.text != text)
+        {
+            self.set_notice(source, Some(text));
+        }
+    }
+
+    /// Every notice still to be read, as the notices list shows them.
+    pub(super) fn notices_text(&self) -> Option<String> {
+        let mut shown = self.notice.clone();
+        for notice in self.sourced_notices.values() {
+            if !notice.dismissed {
+                add_notice(&mut shown, notice.text.clone());
+            }
+        }
+        shown
     }
 
     /// Focuses the next tab in the strip, or the previous one, wrapping at

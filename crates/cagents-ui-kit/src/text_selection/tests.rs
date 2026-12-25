@@ -339,7 +339,7 @@ fn keys_go_to_the_selection_used_last() {
 }
 
 #[test]
-fn tab_never_stops_on_the_preview() {
+fn tab_stops_at_the_previews_links_and_never_at_its_text() {
     struct Stops(usize);
     impl Operation for Stops {
         fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
@@ -364,7 +364,10 @@ fn tab_never_stops_on_the_preview() {
     );
     let mut stops = Stops(0);
     ui.operate(&preview.renderer, &mut stops);
-    assert_eq!(stops.0, 0, "nothing on screen would show the focus");
+    assert_eq!(
+        stops.0, 2,
+        "its links show the focus, and its text wouldn't"
+    );
 }
 
 #[test]
@@ -554,4 +557,88 @@ fn a_reader_hears_a_paragraph_and_can_follow_its_link() {
         },
     ));
     assert_eq!(preview.links, ["https://example.com/guide"]);
+}
+
+/// Error output and other plain text over several lines, selected in iced's
+/// own text widget: a place in a later line is a place in the whole text.
+#[test]
+fn plain_text_is_selected_on_the_line_that_was_pressed() {
+    use cosmic::iced::advanced::renderer::{Headless as _, Style};
+
+    let theme = cosmic::Theme::dark();
+    let mut renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+    let mut clipboard = Recorder::default();
+    let mut cache = Some(Cache::new());
+    // Sends `events` with the pointer at `at`, and returns the frame after.
+    let mut frame = |at: Point, events: &[Event]| {
+        let text = cosmic::widget::text("日本語\nplain\n日本")
+            .size(16)
+            .line_height(cosmic::iced::Pixels(20.0))
+            .selectable();
+        let mut ui: UserInterface<'_, (), _, _> = UserInterface::build(
+            text,
+            Size::new(480.0, 600.0),
+            cache.take().expect("a cache between frames"),
+            &mut renderer,
+        );
+        let _ = ui.update(
+            events,
+            mouse::Cursor::Available(at),
+            &mut renderer,
+            &mut clipboard,
+            &mut Vec::new(),
+        );
+        ui.draw(
+            &mut renderer,
+            &theme,
+            &Style::default(),
+            mouse::Cursor::Unavailable,
+        );
+        cache = Some(ui.into_cache());
+        renderer.screenshot(Size::new(480, 600), 1.0, cosmic::iced::Color::TRANSPARENT)
+    };
+    let press = Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left));
+    let release = Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left));
+
+    for x in (2_u8..40).step_by(4) {
+        let place = Point::new(x.into(), 30.0);
+        frame(place, &[press.clone(), release.clone()]);
+    }
+    // Presses this close together count as one gesture; a press elsewhere
+    // ends it.
+    let plain = frame(Point::new(470.0, 590.0), std::slice::from_ref(&press));
+
+    let end = Point::new(470.0, 50.0);
+    let c = keyboard::Key::Character("c".into());
+    frame(Point::new(0.5, 30.0), &[press]);
+    let selected = frame(
+        end,
+        &[
+            Event::Mouse(mouse::Event::CursorMoved { position: end }),
+            release,
+            Event::Keyboard(keyboard::Event::KeyPressed {
+                key: c.clone(),
+                modified_key: c,
+                physical_key: keyboard::key::Physical::Unidentified(
+                    keyboard::key::NativeCode::Unidentified,
+                ),
+                location: keyboard::Location::Standard,
+                modifiers: keyboard::Modifiers::CTRL,
+                text: None,
+                repeat: false,
+            }),
+        ],
+    );
+    let marked: std::collections::BTreeSet<usize> = plain
+        .chunks_exact(480 * 4)
+        .zip(selected.chunks_exact(480 * 4))
+        .enumerate()
+        .filter(|(_, (before, after))| before != after)
+        .map(|(row, _)| row / 20)
+        .collect();
+    assert_eq!(
+        clipboard.last(clipboard::Kind::Standard),
+        Some("plain\n日本")
+    );
+    assert_eq!(marked.into_iter().collect::<Vec<_>>(), [1, 2]);
 }

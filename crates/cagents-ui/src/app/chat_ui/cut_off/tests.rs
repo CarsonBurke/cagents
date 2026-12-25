@@ -99,6 +99,30 @@ fn a_chat_that_lost_its_background_command_says_so_and_goes_on_once_asked() {
     assert_eq!(sent(&app).len(), 1);
 }
 
+/// The button goes with its press. A key's leaves the keyboard in the message
+/// box, where the key pressed twice sends nothing; a click moves no keyboard.
+#[test]
+fn a_key_that_has_it_go_on_leaves_the_keyboard_in_the_message_box() {
+    for clicked in [false, true] {
+        let (mut app, card, target, _handle) = answered();
+        drop(app.workspace.resize_viewport(1600.0));
+        told(&mut app, card, Some(CUT_OFF), Some(COMMANDS));
+        let composer = card_control_id(card, "chat-composer");
+        let mut window = crate::app::tests::Keyboard::new(&mut app);
+        if clicked {
+            window.click(&composer);
+        } else {
+            window.press(keyboard::key::Named::Shift);
+        }
+        let asked = app.handle_chat_ui(Action::CheckAndContinue(target));
+        assert_eq!(chat_runtime(&app, card).composer_keys_rest(), !clicked);
+        assert_eq!(
+            crate::app::tests::task_focuses(asked, &composer).0,
+            !clicked
+        );
+    }
+}
+
 /// After a restart of the computer nothing the agent ran there is left, so it
 /// needn't look for it, and the reader learns why the chat stopped.
 #[test]
@@ -106,10 +130,10 @@ fn a_chat_cut_off_by_a_restart_of_the_computer_says_so() {
     let (mut app, card, _, _handle) = answered();
     let request = |app: &Cagents| chat_runtime(app, card).cut_off_request().unwrap();
     told(&mut app, card, Some(CUT_OFF), Some(COMMANDS));
-    assert!(request(&app).contains("look at which still run"));
-    assert!(request(&app).contains("cagents inbox --all"));
     let shown = visible_text(&app, card).join("\n");
     assert!(!shown.contains("The computer restarted"), "{shown}");
+    assert!(request(&app).contains("look at which still run"));
+    assert!(request(&app).contains("cagents inbox --all"));
 
     let at = chat::now_ms().unwrap();
     told_since(&mut app, card, Some(CUT_OFF), Some(COMMANDS), Some(at));

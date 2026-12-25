@@ -83,6 +83,7 @@ pub enum Capability {
     ChatContinueOn,
     ChatClaudeSettings,
     HostedChat,
+    DeviceFileReplace,
     WorktreeRestore,
     AgentsLost,
     PresentNotices,
@@ -90,6 +91,8 @@ pub enum Capability {
     AttendedSide,
     WorktreeCreation,
     AgentStandings,
+    WatchFiles,
+    SearchFiles,
 }
 
 impl Capability {
@@ -164,6 +167,7 @@ impl Capability {
         Self::ChatContinueOn,
         Self::ChatClaudeSettings,
         Self::HostedChat,
+        Self::DeviceFileReplace,
         Self::WorktreeRestore,
         Self::AgentsLost,
         Self::PresentNotices,
@@ -171,6 +175,8 @@ impl Capability {
         Self::AttendedSide,
         Self::WorktreeCreation,
         Self::AgentStandings,
+        Self::WatchFiles,
+        Self::SearchFiles,
     ];
 
     pub(crate) fn name(self) -> &'static str {
@@ -247,6 +253,7 @@ impl Capability {
             // names one of `agent_recovery::documented_claude_setting`.
             Self::ChatClaudeSettings => "chat.claude_settings.v1",
             Self::HostedChat => "chat.hosted.v1",
+            Self::DeviceFileReplace => "device.file.replace.v1",
             Self::WorktreeRestore => "worktree.restore.v1",
             Self::AgentsLost => "agent.lost.v1",
             Self::PresentNotices => "notifications.presenter.v1",
@@ -254,6 +261,8 @@ impl Capability {
             Self::AttendedSide => "notifications.attended.v1",
             Self::WorktreeCreation => "device.worktree.creation.v1",
             Self::AgentStandings => "agent.standing.v1",
+            Self::WatchFiles => "device.files.watch.v1",
+            Self::SearchFiles => "device.files.search.v1",
         }
     }
 
