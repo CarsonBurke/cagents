@@ -307,10 +307,11 @@ by then, the chat still arrives under the other account and waits for you there,
 or is closed there; a message sent in that moment is refused and stays in the
 composer. The chat does not return to an account before that account's usage
 does. If the other account can't run it just then, the chat is opened again where
-it was and the move is tried again up to four times, or ten for an agent's run,
-with a longer pause after each. Each time, an account that hasn't failed yet goes
-first while one has usage left. A message you write while a move fails ends the
-attempts.
+it was. The conversation of an agent's run is opened again by the next attempt.
+The move is tried up to four times in all, or ten for an agent's run, with a
+longer pause after each. Each time, an account that hasn't failed yet goes first
+while one has usage left. A message you write while a move fails ends the
+attempts. A chat that said when it continues tries again then.
 
 A chat whose sign-in ran out during a turn never moves by itself. Beside **Sign
 in again** it offers **Continue on** another account that has usage left, or
