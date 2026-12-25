@@ -58,7 +58,7 @@ impl Transport for Connection<'_> {
             let search = if scoped {
                 super::patience::CHANGE
             } else {
-                TAKEOVER
+                takeover_time()
             };
             let until = Some(Instant::now() + search);
             let answer = super::patience::patiently(client, until, |client| {

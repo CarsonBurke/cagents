@@ -13,6 +13,48 @@ use crate::{
 /// crash in a row that daemon may be started only seconds later, and then has
 /// to start.
 pub const TAKEOVER: Duration = Duration::from_secs(15);
+
+/// [`TAKEOVER`], except on the thread of a test that has to wait it out and
+/// has shortened it with [`takeover_time::quick`].
+pub fn takeover_time() -> Duration {
+    #[cfg(any(test, feature = "test-support"))]
+    {
+        takeover_time::current()
+    }
+    #[cfg(not(any(test, feature = "test-support")))]
+    {
+        TAKEOVER
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+pub mod takeover_time {
+    use std::{cell::Cell, time::Duration};
+
+    /// Several of the first pauses, so that a search is still one.
+    const QUICK: Duration = Duration::from_millis(600);
+
+    thread_local! {
+        static TIME: Cell<Duration> = const { Cell::new(super::TAKEOVER) };
+    }
+
+    pub(super) fn current() -> Duration {
+        TIME.get()
+    }
+
+    /// Has clients on this thread give up sooner, until the guard drops.
+    #[must_use = "the time is restored when the guard drops"]
+    pub fn quick() -> impl Drop {
+        struct Restore(Duration);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                TIME.set(self.0);
+            }
+        }
+        Restore(TIME.replace(QUICK))
+    }
+}
+
 /// How many daemons in a row may go away over one request. One that ends
 /// whichever daemon reads it must not go on to end the next.
 const LOST_ANSWERS: usize = 3;
@@ -153,7 +195,7 @@ impl ControlClient {
         // A device's own bridge waits for its daemon.
         let bridged = crate::device::is_bridge_socket(socket);
         let mut pauses = Pauses::begin();
-        let until = Instant::now() + TAKEOVER;
+        let until = Instant::now() + takeover_time();
         let until = deadline.map_or(until, |deadline| deadline.min(until));
         loop {
             match connect_by(socket, deadline) {
@@ -240,8 +282,7 @@ impl ControlClient {
                 Err(error) if error.is_daemon_changing() => error,
                 answered => return answered,
             };
-            // A request that never left whole, or that the daemon turned away
-            // at the door, was not carried out.
+            // Of any other request nobody knows whether it was carried out.
             if self.requests_written != written && !error.is_turned_away() {
                 lost += 1;
                 if asked == Asked::Once {
@@ -252,7 +293,7 @@ impl ControlClient {
                 }
             }
             let (pauses, until) = search.get_or_insert_with(|| {
-                let until = Instant::now() + TAKEOVER;
+                let until = Instant::now() + takeover_time();
                 (
                     Pauses::begin(),
                     deadline.map_or(until, |deadline| deadline.min(until)),
@@ -440,7 +481,7 @@ mod tests {
     /// What a daemon does with the next request of a connection.
     enum Then {
         Answer(Box<ServerMessage>),
-        /// It says that it leaves, and so that it did nothing of the request.
+        /// It says only that it leaves, and may still finish the request.
         LastWord,
         /// It reads the request and goes away.
         Leave,
@@ -573,52 +614,73 @@ mod tests {
     fn a_change_a_stopping_daemon_turned_away_is_made_by_the_next() {
         let directory = tempfile::tempdir().unwrap();
         let socket = directory.path().join(SOCKET_FILE_NAME);
-        let refusal = answer(ServerMessage::Error(ProtocolError::new(
+        let draining = ProtocolError::new(
             ProtocolErrorCode::TerminalUnavailable,
             DAEMON_DRAINING,
             false,
-        )));
-        let daemons = serve(&socket, vec![vec![refusal], vec![accepted()]]);
+        );
+        let committed = ProtocolError::daemon_shutdown_committed();
+        let daemons = serve(
+            &socket,
+            vec![
+                vec![answer(ServerMessage::Error(draining))],
+                vec![answer(ServerMessage::Error(committed))],
+                vec![accepted()],
+            ],
+        );
         let mut client = connect(&socket);
         assert!(matches!(change(&mut client), Ok(ServerResponse::Accepted)));
         drop(client);
-        assert_eq!(daemons.join().unwrap().len(), 2);
+        assert_eq!(daemons.join().unwrap().len(), 3);
     }
 
-    /// A daemon that lets another take its place has done nothing of what it
-    /// hasn't answered by its last word, whether that comes to a request or in
-    /// place of a greeting.
+    /// A daemon says that it leaves before it finishes what it has begun. So a
+    /// change it hasn't answered may still be made, and only a read goes to
+    /// the next daemon.
     #[test]
-    fn what_a_daemon_leaves_undone_goes_to_the_next() {
+    fn a_last_word_is_no_proof_that_a_change_was_not_made() {
         let directory = tempfile::tempdir().unwrap();
         let socket = directory.path().join(SOCKET_FILE_NAME);
         let daemons = serve(
             &socket,
             vec![
+                // In place of a greeting: the next one is found although
+                // nobody holds a lease that says it is coming.
                 Vec::new(),
                 vec![Then::LastWord],
                 Vec::new(),
-                vec![accepted()],
+                vec![listed(), Then::LastWord],
             ],
         );
-        // It is found although nobody holds a lease that says it is coming.
         let mut client = connect(&socket);
-        assert!(matches!(change(&mut client), Ok(ServerResponse::Accepted)));
+        list(&mut client).unwrap();
+        let left = change(&mut client).unwrap_err();
+        assert!(matches!(left, ControlError::Unacknowledged(_)), "{left:?}");
+        assert!(left.may_have_been_carried_out());
         drop(client);
-        assert_eq!(daemons.join().unwrap().len(), 2);
+        let asked = daemons.join().unwrap();
+        assert!(
+            matches!(
+                asked[..],
+                [
+                    ClientRequest::Agent { .. },
+                    ClientRequest::Agent { .. },
+                    ClientRequest::SendTestNotification,
+                ]
+            ),
+            "{asked:?}"
+        );
     }
 
     #[test]
-    fn a_request_a_leaving_daemon_did_not_take_was_not_carried_out() {
+    fn a_client_that_repeats_nothing_is_not_told_that_a_change_was_not_made() {
         let directory = tempfile::tempdir().unwrap();
         let socket = directory.path().join(SOCKET_FILE_NAME);
         let daemons = serve(&socket, vec![vec![Then::LastWord]]);
-        // One that repeats nothing by itself.
         let mut client = ControlClient::connect(&socket).unwrap();
         let left = change(&mut client).unwrap_err();
-        assert!(matches!(left, ControlError::NotSent(_)), "{left:?}");
-        assert!(!left.may_have_been_carried_out());
-        assert!(left.is_daemon_changing());
+        assert!(matches!(left, ControlError::ConnectionClosed), "{left:?}");
+        assert!(left.may_have_been_carried_out());
         assert_eq!(daemons.join().unwrap().len(), 1);
     }
 

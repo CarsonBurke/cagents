@@ -3181,7 +3181,7 @@ fn connect_bridged_daemon(replaced: impl Fn() -> bool) -> io::Result<UnixStream>
     let connect =
         |path: &Path| crate::control::connect_control_socket(path, Duration::from_secs(5));
     let path = crate::terminal::ipc::daemon_socket_path()?;
-    let until = Instant::now() + crate::control::TAKEOVER;
+    let until = Instant::now() + crate::control::takeover_time();
     let mut pauses = crate::control::Pauses::begin();
     loop {
         match connect(&path) {
