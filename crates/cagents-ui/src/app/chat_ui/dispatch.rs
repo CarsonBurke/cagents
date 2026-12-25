@@ -1715,9 +1715,11 @@ impl Cagents {
             | Action::DropPrepared(..)) => return self.handle_attachment_action(action),
             Action::AppendProviderDraft(target) => {
                 if let Some(runtime) = self.chat_runtime_mut(target)
-                    && let Some(provided) = runtime.snapshot.composer.clone()
+                    && let Some(provided) = runtime.provider_draft().map(str::to_owned)
                 {
-                    runtime.append_to_draft(&provided, "\n");
+                    let offer = runtime.offer_beyond_draft(&provided, &runtime.composer.text());
+                    runtime.placed_offer = Some(provided);
+                    runtime.append_to_draft(&offer, "\n");
                 }
             }
             Action::SubmitControl(target, mode) => {
@@ -2291,6 +2293,10 @@ impl Cagents {
                     runtime.branch_picker = false;
                     runtime.fork_requested = true;
                     runtime.fork_seen = runtime.snapshot.forked.clone();
+                    runtime.going_back = match &command {
+                        Command::Branch { id: Some(id) } => runtime.back_to_before(id),
+                        _ => None,
+                    };
                 }
                 // Stopped from the keyboard, focus moves to the control
                 // just before Stop, which stays, rather than being lost with
@@ -3398,6 +3404,7 @@ impl Cagents {
                             (None, _) => {}
                         }
                         runtime.fork_requested = false;
+                        runtime.going_back = None;
                         // A setting the provider said no to, such as
                         // permissions as a turn began, is answered where it
                         // was chosen: the chat goes on as it was. One nobody

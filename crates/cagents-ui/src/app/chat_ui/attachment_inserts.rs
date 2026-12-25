@@ -2710,8 +2710,8 @@ pub(super) mod tests {
         }
     }
 
-    /// Text the provider offers is put in beside a picture still loading,
-    /// whether the person adds it to a draft or it fills an empty one.
+    /// Text from the provider is put in beside a picture still loading,
+    /// whether the person adds it to a draft or goes back to before it.
     #[test]
     fn a_picture_still_loading_stays_when_the_provider_offers_text() {
         let _admission = attachment_draft::test_admission();
@@ -2719,15 +2719,25 @@ pub(super) mod tests {
             let token = image.reference.as_ref().unwrap().token();
             for draft in ["", "Draft"] {
                 let mut app = crate::app::tests::context_inspector_test_app(false);
-                let card = live_chat_for_provider(&mut app, Provider::Claude, Some("offered"));
+                let card = live_chat_for_provider(&mut app, Provider::Omp, Some("offered"));
                 let target = chat_runtime(&app, card).target;
                 if !draft.is_empty() {
                     write(&mut app, card, draft);
                 }
                 let runtime = app.chat_runtime_mut(target).unwrap();
+                runtime.show(true);
                 let loading = runtime.begin_attachment_insert();
                 let mut snapshot = chat::Snapshot::clone(&runtime.snapshot);
                 snapshot.composer = Some("Suggested".into());
+                if draft.is_empty() {
+                    let points = &mut Arc::make_mut(&mut runtime.snapshot).branch_points;
+                    points.push(chat::BranchPoint {
+                        id: "point".into(),
+                        label: "Suggested".into(),
+                    });
+                    runtime.going_back = runtime.back_to_before("point");
+                    snapshot.session_id = Some("before".into());
+                }
                 show_chat_snapshot_for_test(&mut app, card, snapshot);
                 if !draft.is_empty() {
                     drop(app.update(Message::ChatUi(Action::AppendProviderDraft(target))));

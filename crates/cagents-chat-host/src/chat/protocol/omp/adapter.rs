@@ -1,6 +1,15 @@
 use super::*;
 
 impl Adapter for Omp {
+    fn courier_prompt(&mut self, command: Command) -> Result<Step, String> {
+        let step = self.command(command)?;
+        // Another agent's words use nothing offered to the reader.
+        if let Some(prompt) = self.interactive_prompts.back_mut() {
+            prompt.said.clear();
+        }
+        Ok(step)
+    }
+
     fn interrupt_by_reader(&mut self) -> Result<Step, String> {
         let step = self.command(Command::Interrupt)?;
         // Keep attribution separate from the provider's abort and its
@@ -67,12 +76,7 @@ impl Adapter for Omp {
         if self.lost_track {
             return chat::UnreadPrompts::Lost;
         }
-        chat::UnreadPrompts::Known(
-            self.steers
-                .iter()
-                .map(|steer| steer.message.clone())
-                .collect(),
-        )
+        chat::UnreadPrompts::Known(self.steers.iter().map(Handed::listed).collect())
     }
 
     fn command_for_run(
@@ -153,9 +157,7 @@ impl Adapter for Omp {
 
     fn initialize(&mut self) -> Result<Step, String> {
         let mut step = Step::default();
-        if let Some(mode) = self.approval_mode {
-            step.events.push(Event::PermissionMode(Some(mode.into())));
-        }
+        self.publish_approval_mode(&mut step);
         Ok(step)
     }
 
@@ -218,7 +220,6 @@ impl Adapter for Omp {
                 let mode = if self.activity.is_busy() { mode } else { PromptMode::Send };
                 let kind=match mode {PromptMode::Send=>"prompt",PromptMode::Steer=>"steer",PromptMode::Queue=>"follow_up"};
                 let mut request=self.request(kind);
-                let typed = (mode != PromptMode::Send).then(|| message.clone());
                 let ordered = super::super::image_references::ordered(&message, &attachments)?;
                 let mut prepared = Vec::with_capacity(ordered.len());
                 for attachment in ordered {
@@ -241,6 +242,7 @@ impl Adapter for Omp {
                     let mime = super::super::file_references::image_extension_mime(&ext);
                     prepared.push((attachment, path, mime));
                 }
+                let typed = message.clone();
                 let mut message = message;
                 let mut images = Vec::new();
                 let mut room = super::super::file_references::MAX_INLINE_IMAGES;
@@ -315,18 +317,18 @@ impl Adapter for Omp {
                         self.lost_track = true;
                     }
                     let id = text(&request, "id").to_owned();
-                    let mut message = chat::QueuedMessage::new(id.clone(), typed.unwrap_or_default());
-                    message.attachments = attachments;
                     handed.push_back(Handed {
                         request: id,
                         sequence: self.sequence,
                         said: text(&request, "message").into(),
-                        message,
+                        typed,
+                        attachments,
                         images: request["images"].is_array(),
                         answered: None,
                         stop: None,
                         unclear: false,
                         counted_out: false,
+                        doubted: false,
                         reading: false,
                         told: false,
                     });
@@ -820,11 +822,17 @@ impl Adapter for Omp {
                             self.configured_reasoning = None;
                             self.plan.clear();
                             self.usage = chat::Usage::default();
-                            self.leave_handed(&mut step);
-                            step.events.push(Event::Reset {
-                                reason: "OMP changed the current conversation.".into(),
-                            });
+                            self.reset_conversation(
+                                "OMP changed the current conversation.",
+                                &mut step,
+                            );
                             step.events.push(Event::Ready(false));
+                            // After the reset, which clears what is shown.
+                            self.leave_handed(
+                                state_sequence.unwrap_or(self.sequence),
+                                data,
+                                &mut step,
+                            );
                         }
                         self.session_id = Some(id.into());
                         // Every release that counts these has the Stop that
@@ -834,6 +842,7 @@ impl Adapter for Omp {
                             self.settle_overtaken(requested, data, &mut step);
                             self.forget_read(requested, data);
                         }
+                        self.doubt_live_steers(&data["queuedMessages"]["liveSteered"]);
                         let streaming = data["isStreaming"].as_bool();
                         let compacting = data["isCompacting"].as_bool();
                         let idle = streaming == Some(false) && compacting == Some(false);
@@ -936,7 +945,7 @@ impl Adapter for Omp {
                             self.load_history_when_idle(&mut step);
                         }
                         if let Some(text) = self.branch_draft.take() {
-                            step.events.push(Event::Composer { text });
+                            self.suggest_draft(text, &mut step);
                         }
                         if let Some(mode) = data["interruptMode"].as_str() {
                             step.events.push(Event::InterruptMode(mode.into()));
@@ -1194,6 +1203,7 @@ impl Adapter for Omp {
                 }
             }
             "queue_update" => {
+                self.doubt_live_steers(&frame["liveSteered"]);
                 step.writes.push(self.request("get_state"));
             }
             kind @ ("message_start" | "message_end") => {

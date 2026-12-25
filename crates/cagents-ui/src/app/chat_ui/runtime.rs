@@ -6,6 +6,7 @@ thread_local! {
 
 mod lifecycle;
 mod snapshot_install;
+pub(super) use snapshot_install::GoingBack;
 
 /// Whether taking in a publication passed over the transcript's prepared
 /// messages ([`Runtime::prepare_transcript_cache`]).
@@ -2223,6 +2224,8 @@ impl Runtime {
             prose_layout: Arc::default(),
             fork_requested: false,
             fork_seen: None,
+            going_back: None,
+            revealed_draft: None,
             file_suggestions: Default::default(),
             find: None,
             find_matches: Revised::default(),
@@ -2327,6 +2330,7 @@ impl Runtime {
             warm: None,
             error: None,
             composer_notes: composer_note::Notes::default(),
+            placed_offer: None,
             declined_started: false,
             side_question: None,
             dictation: None,

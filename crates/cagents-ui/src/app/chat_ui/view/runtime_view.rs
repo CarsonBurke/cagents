@@ -3230,9 +3230,10 @@ impl Runtime {
         }
         // The draft is copied out only where its text is shown or searched:
         // `text()` allocates the whole draft, and this runs on every frame.
-        if let Some(provided) = &snapshot.composer
+        if let Some(provided) = self.provider_draft()
             && !provided.trim().is_empty()
-            && !self.composer.text().contains(provided.as_str())
+            && self.placed_offer.as_deref() != Some(provided)
+            && !self.composer.text().contains(provided)
         {
             content.push(
                 widget::button::custom(design::body("Append provider's suggested draft"))
