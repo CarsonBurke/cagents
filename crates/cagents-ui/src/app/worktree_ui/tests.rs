@@ -1793,7 +1793,7 @@ fn restored_records_of_missing_worktrees_are_retired_once() {
         restored(&directory.path().join("removed"), Existence::Open),
         restored(&directory.path().join("deleted"), removed_outside()),
     ];
-    let retired = retire_missing_worktrees(&mut worktrees);
+    let retired = retire_missing_worktrees(&[], &mut worktrees);
     assert_eq!(
         retired
             .iter()
@@ -1803,7 +1803,46 @@ fn restored_records_of_missing_worktrees_are_retired_once() {
     );
     assert!(worktrees[0].existence.is_open());
     assert!(!worktrees[1].existence.is_open());
-    assert!(retire_missing_worktrees(&mut worktrees).is_empty());
+    assert!(retire_missing_worktrees(&[], &mut worktrees).is_empty());
+}
+
+/// A main checkout kept apart from its Git directory is still known when the
+/// app starts without it. A missing linked worktree is never taken for one.
+#[test]
+fn a_missing_separate_checkout_keeps_its_restored_record() {
+    let directory = tempfile::tempdir().unwrap();
+    let [metadata, checkout, linked] =
+        ["metadata", "repo", "linked"].map(|name| directory.path().join(name));
+    std::fs::create_dir(&metadata).unwrap();
+    let project = ProjectState {
+        id: ProjectId::new(),
+        generation: 0,
+        name: "repo".into(),
+        repository: metadata.clone(),
+        kind: ProjectKind::Git,
+        existence: Existence::Open,
+    };
+    let start = |paths: &[&Path]| {
+        let mut rows: Vec<_> = paths
+            .iter()
+            .map(|path| WorktreeState {
+                project_id: project.id,
+                ..restored(path, Existence::Open)
+            })
+            .collect();
+        let projects = std::slice::from_ref(&project);
+        let retired = retire_missing_worktrees(projects, &mut rows).len();
+        (retired, restored_primary(&project, &rows))
+    };
+    assert_eq!(start(&[&checkout]), (0, Some(checkout.clone())));
+    // Beside the Git directory's own row, neither is needed any more.
+    assert_eq!(start(&[&metadata, &linked]), (1, None));
+    assert_eq!(start(&[&checkout, &metadata]), (1, None));
+    // Without it, one of these is the main checkout's, so both stay: closing
+    // one could leave a linked worktree's as the only row.
+    assert_eq!(start(&[&checkout, &linked]), (0, None));
+    std::fs::create_dir(&linked).unwrap();
+    assert_eq!(start(&[&checkout, &linked]), (0, None));
 }
 
 #[test]
@@ -3003,6 +3042,7 @@ async fn repository_loaded_for_unchanged_roots_performs_no_canonicalize_calls() 
                 is_bare: false,
             }),
             primary: None,
+            missing_checkout: None,
             worktrees,
             canonical_paths,
             github: GitHubAvailability::NotAssociated,

@@ -2886,6 +2886,7 @@ fn repository_loads_project_only_their_affected_views() {
             },
             repository: None,
             primary: None,
+            missing_checkout: None,
             worktrees: vec![],
             canonical_paths: HashMap::new(),
             github: GitHubAvailability::NotAssociated,
