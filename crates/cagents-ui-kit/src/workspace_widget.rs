@@ -113,7 +113,8 @@ pub enum GlobalShortcut {
     /// Opens the Work pane on the work agents filed for review, while the
     /// settings offer candidates.
     OpenCandidates,
-    /// Opens the next agent to look at: waiting, failed, then unread.
+    /// Opens the next agent to look at: waiting, failed, out of usage,
+    /// unknown outcome, then unread.
     NextDecision,
     EndChat,
     PreviousDecision,
