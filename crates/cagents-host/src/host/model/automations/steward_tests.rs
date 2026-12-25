@@ -604,26 +604,56 @@ mod steward {
 
     #[test]
     fn only_items_a_run_has_or_had_lately_are_looked_up_for_a_pull_request() {
+        const MINUTE: u64 = 60 * 1000;
+        const DAY: u64 = 24 * 60 * MINUTE;
         let mut queue = Queue::new(1);
         queue.mark(&["a", "b"], Mode::Soft);
         let claim = queue.take();
         let id = queue.entry("a").id;
-        let to_note = |queue: &Queue, since| {
-            let items = queue.registry.steward_items_to_note(since).unwrap();
+        let to_note = |queue: &Queue, now| {
+            let items = queue.registry.steward_items_to_note(now).unwrap();
             items.into_iter().map(|(id, _)| id).collect::<Vec<_>>()
         };
         assert_eq!(
-            to_note(&queue, queue.now + 1_000),
+            to_note(&queue, queue.now + 2 * DAY),
             [id],
             "not one that waits"
         );
         placement_finish(&mut queue.registry, claim, queue.now + 1);
         let finished = queue.entry("a").finished_at_unix_ms.unwrap();
-        assert_eq!(to_note(&queue, finished), [id]);
-        assert!(to_note(&queue, finished + 1).is_empty());
-        let address = "https://github.com/o/r/pull/7";
-        queue.registry.steward_item_opened(id, address).unwrap();
-        assert_eq!(to_note(&queue, finished), [id], "another may follow it");
+        assert_eq!(to_note(&queue, finished + DAY), [id]);
+        assert!(to_note(&queue, finished + DAY + 1).is_empty());
+    }
+
+    /// The run merged its own. Another opened from the branch that day is other
+    /// work, and the item would say that it hasn't merged.
+    #[test]
+    fn a_pull_request_opened_long_after_the_run_does_not_replace_the_runs_own() {
+        const MINUTE: u64 = 60 * 1000;
+        let mut queue = Queue::new(1);
+        let [own, soon, later] =
+            [7, 8, 9].map(|number| format!("https://github.com/o/r/pull/{number}"));
+        queue.mark(&["a"], Mode::Merge);
+        let claim = queue.take();
+        let look = |queue: &mut Queue, now, address: &str| {
+            for (id, _) in queue.registry.steward_items_to_note(now).unwrap() {
+                queue.registry.steward_item_opened(id, address).unwrap();
+            }
+            queue.entry("a").item.pull_request
+        };
+        let now = queue.now;
+        assert_eq!(look(&mut queue, now, &own), Some(own));
+        placement_finish(&mut queue.registry, claim, now + 1);
+        let finished = queue.entry("a").finished_at_unix_ms.unwrap();
+        assert_eq!(
+            look(&mut queue, finished + 15 * MINUTE, &soon),
+            Some(soon.clone()),
+            "GitHub may be read that long after"
+        );
+        assert_eq!(
+            look(&mut queue, finished + 15 * MINUTE + 1, &later),
+            Some(soon)
+        );
     }
 
     #[test]

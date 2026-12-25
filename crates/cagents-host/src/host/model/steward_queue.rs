@@ -19,6 +19,13 @@ use crate::{
 /// says what became of what was marked without growing for good.
 const FINISHED_KEPT_MS: u64 = 30 * 24 * 60 * 60 * 1000;
 const FINISHED_KEPT: usize = 200;
+/// How long after its run a pull request is still looked for from the branch
+/// of an item that has none.
+const OPENED_WITHIN_MS: u64 = 24 * 60 * 60 * 1000;
+/// How long after its run another pull request may take the place of the one
+/// noted: GitHub is read every ten minutes while nobody looks. One opened later
+/// is other work, and what became of the run's own is kept.
+const REPLACED_WITHIN_MS: u64 = 15 * 60 * 1000;
 
 /// Schema 71. `attempt` names one try at an item: the run that gets it carries
 /// it, and an item queued again has another. A row with a `firing` and no
@@ -789,25 +796,31 @@ impl Registry {
             .map_err(|error| error.to_string())
     }
 
-    /// The items marked without a pull request that a run has, or had until
-    /// `since_ms` or later, with the one [`steward_item_opened`] noted.
+    /// The items marked without a pull request that a run has or had lately,
+    /// with the one [`steward_item_opened`] noted.
     ///
     /// [`steward_item_opened`]: Self::steward_item_opened
     pub(crate) fn steward_items_to_note(
         &self,
-        since_ms: u64,
+        now_ms: u64,
     ) -> Result<Vec<(Uuid, ItemRef)>, String> {
         let items: Vec<(String, String)> = self
             .db
             .prepare_cached(
                 "SELECT id, item FROM automation_steward_queue
-                     WHERE firing IS NOT NULL AND (finished_ms IS NULL OR finished_ms >= ?1)
-                       AND (json_extract(item, '$.pull_request') IS NULL
-                            OR json_extract(item, '$.noted') IS NOT NULL)",
+                     WHERE firing IS NOT NULL
+                       AND ((json_extract(item, '$.pull_request') IS NULL
+                             AND (finished_ms IS NULL OR finished_ms >= ?1))
+                            OR (json_extract(item, '$.noted') IS NOT NULL
+                                AND (finished_ms IS NULL OR finished_ms >= ?2)))",
             )
             .and_then(|mut query| {
                 query
-                    .query_map([since_ms], |row| Ok((row.get(0)?, row.get(1)?)))?
+                    .query_map(
+                        [OPENED_WITHIN_MS, REPLACED_WITHIN_MS]
+                            .map(|within| now_ms.saturating_sub(within)),
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )?
                     .collect::<rusqlite::Result<_>>()
             })
             .map_err(|error| error.to_string())?;

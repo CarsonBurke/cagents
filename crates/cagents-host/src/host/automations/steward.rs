@@ -178,18 +178,17 @@ pub(super) fn tick(
 }
 
 /// Has each item that was marked without a pull request, and that a run has or
-/// had within the last day, known by the one open from its branch since, or by
-/// another that took that one's place. It is then found from the pull request's
-/// own page too, rather than offered there to be queued again. Only what the
-/// Work board already knows is used: nothing is waited for or read again.
+/// had lately, known by the one open from its branch since, or by another that
+/// took that one's place. It is then found from the pull request's own page
+/// too, rather than offered there to be queued again. Only what the Work board
+/// already knows is used: nothing is waited for or read again.
 fn note_opened(host: &SharedHost, now_ms: u64) -> Result<(), String> {
-    const DAY_MS: u64 = 24 * 60 * 60 * 1000;
     let Some(work) = host.services().work() else {
         return Ok(());
     };
     let registry = agent_execution::registry(host)?;
     let registry = || registry.lock().unwrap_or_else(|p| p.into_inner());
-    let items = registry().steward_items_to_note(now_ms.saturating_sub(DAY_MS))?;
+    let items = registry().steward_items_to_note(now_ms)?;
     let mut boards = BTreeMap::new();
     for (id, item) in &items {
         let board = boards
