@@ -15,7 +15,11 @@ VERIFY_ONLY=false
 PUSH_TAG=false
 DRAFT=false
 DIST_SET=
-PROMOTE=
+# The step that works on the release on GitHub, `promote` or `offer`, and the
+# digest of the metadata that was rehearsed, which both require it to have.
+ON_GITHUB=
+REHEARSED=
+CANARIES=
 EXPECTED_METADATA=
 SMOKE_ROOTFS=
 BRIDGE_DIR=
@@ -33,15 +37,19 @@ usage() {
     printf '%s\n' \
         'Usage: scripts/publish-release [--version VERSION] [--dist DIR] [--smoke-rootfs DIR] [--bridge DIR] [--summaries FILE] [--verify-only | --push-tag | --draft]' \
         '       scripts/publish-release --version VERSION --promote SHA256 [--bridge DIR] [--summaries FILE]' \
+        '       scripts/publish-release --version VERSION --offer SHA256 --canaries FILE [--bridge DIR]' \
         'Validate an existing local bundle and publish it through authenticated gh.' \
+        'Publishing makes a prerelease, which only those who name the version get. --offer then offers it to everybody.' \
         '--draft uploads and verifies it as a draft release, and publishes nothing.' \
         '--expect-metadata SHA256 checks that the draft input is the metadata signed by the Release workflow.' \
         "--promote SHA256 publishes VERSION's existing draft, uploading nothing: it downloads the draft, verifies it" \
         "again as a bundle, and requires its own trust generation's metadata to have the SHA-256 digest SHA256," \
         'which a passing rehearsal of the draft records.' \
+        "--offer SHA256 downloads and verifies VERSION's prerelease the same way, then makes it the latest release." \
+        'It requires the results of the canaries in --canaries FILE; see docs/releasing.md#canaries.' \
         'Defaults: version from Cargo manifests; dist from CAGENTS_DIST_DIR or checkout/dist.' \
         '--verify-only validates local files and the local tag without network access.' \
-        'Every mode but --promote, whose draft was smoke-tested before it was left, installs/runs/removes artifacts in private offline rootfs copies first.' \
+        'Every mode but --promote and --offer, whose release was smoke-tested before its draft was left, installs/runs/removes artifacts in private offline rootfs copies first.' \
         '--smoke-rootfs overrides the runtime image prepared by the local release builder.' \
         "Older trust generations' metadata names carry the metadata of the release that began the next generation:" \
         '--verify-only reads those files, as published, from --bridge DIR; publication downloads them and compares any --bridge.' \
@@ -50,18 +58,23 @@ usage() {
         "--summaries FILE reads the website's curated release summaries (default: the checkout's website/releases.json);" \
         "the release body leads with VERSION's summary there, and promotion sets the body again from it." \
         'Only drafts owned by this local publisher for this exact bundle may be resumed.' \
-        'This command never builds, runs Actions, creates tags, or changes published releases.'
+        'This command never builds, runs Actions or creates tags, and changes nothing of a published release but what --offer does.'
 }
 
 while (($#)); do
     case $1 in
-        --version|--dist|--smoke-rootfs|--bridge|--promote|--expect-metadata|--summaries)
+        --version|--dist|--smoke-rootfs|--bridge|--promote|--offer|--canaries|--expect-metadata|--summaries)
             (($# >= 2)) || fail "missing value for $1"
             [[ -n $2 ]] || fail "empty value for $1"
             case $1 in
                 --version) VERSION=$2 ;; --dist) DIST_DIR=$2; DIST_SET=true ;; --smoke-rootfs) SMOKE_ROOTFS=$2 ;;
-                --bridge) BRIDGE_DIR=$2 ;; --promote) PROMOTE=$2 ;; --expect-metadata) EXPECTED_METADATA=$2 ;;
-                --summaries) SUMMARIES=$2 ;;
+                --bridge) BRIDGE_DIR=$2 ;; --expect-metadata) EXPECTED_METADATA=$2 ;; --summaries) SUMMARIES=$2 ;;
+                --promote|--offer)
+                    [[ -z $ON_GITHUB ]] || fail '--promote and --offer are two steps, each run by itself'
+                    ON_GITHUB=${1#--}
+                    REHEARSED=$2
+                    ;;
+                --canaries) CANARIES=$2 ;;
             esac
             shift 2
             ;;
@@ -78,10 +91,16 @@ if [[ -n $EXPECTED_METADATA ]]; then
     "$DRAFT" && [[ $EXPECTED_METADATA =~ ^[0-9a-f]{64}$ ]] \
         || fail '--expect-metadata takes a SHA-256 digest and is for --draft'
 fi
-if [[ -n $PROMOTE ]]; then
-    [[ $PROMOTE =~ ^[0-9a-f]{64}$ ]] || fail '--promote takes the SHA-256 of the rehearsed metadata'
+if [[ -n $ON_GITHUB ]]; then
+    [[ $REHEARSED =~ ^[0-9a-f]{64}$ ]] || fail '--promote and --offer take the SHA-256 of the rehearsed metadata'
     ! "$VERIFY_ONLY" && ! "$PUSH_TAG" && ! "$DRAFT" && [[ -z $SMOKE_ROOTFS && -z $DIST_SET ]] \
-        || fail '--promote publishes the draft on GitHub; it takes no --dist, --smoke-rootfs, --verify-only, --push-tag or --draft'
+        || fail '--promote and --offer work on the release on GitHub; they take no --dist, --smoke-rootfs, --verify-only, --push-tag or --draft'
+fi
+if [[ $ON_GITHUB == offer ]]; then
+    [[ -n $CANARIES ]] || fail '--offer needs the results of the canaries: --canaries FILE'
+    [[ -f $CANARIES ]] || fail "the results of the canaries are not at $CANARIES"
+elif [[ -n $CANARIES ]]; then
+    fail '--canaries is for --offer'
 fi
 
 for command in git jq sed sort sha256sum tar mktemp cp cmp ssh-keygen; do
@@ -117,8 +136,11 @@ TAG=v$VERSION
 # with so that it and the site's release notes say the same. Read and checked
 # now, so a malformed list stops publication before anything is uploaded. A
 # draft goes without it instead: publication sets the body again, and a tag's
-# draft must not be held up by a list that main can still correct.
-if [[ -z $SUMMARIES && -f $ROOT_DIR/website/releases.json ]]; then SUMMARIES=$ROOT_DIR/website/releases.json; fi
+# draft must not be held up by a list that main can still correct. Offering a
+# release leaves its body alone.
+if [[ $ON_GITHUB == offer ]]; then
+    [[ -z $SUMMARIES ]] || fail '--summaries is for publication; --offer leaves the release body as it is'
+elif [[ -z $SUMMARIES && -f $ROOT_DIR/website/releases.json ]]; then SUMMARIES=$ROOT_DIR/website/releases.json; fi
 SUMMARY=
 if [[ -n $SUMMARIES ]]; then
     [[ -f $SUMMARIES ]] || fail "release summaries not found: $SUMMARIES"
@@ -193,12 +215,10 @@ FILE_LISTS=false
 # bundle holds it as release-metadata.json. Published, each trust generation
 # has its own name (src/update/feed.rs): a release carries its own metadata
 # under its generation's name, and under each older generation's name the
-# metadata of the first release of the generation after it, which builds of
-# that older generation can verify and update to. Generation 1, up to 0.2.3,
-# reads release-metadata.json and accepts exactly one signature.
-metadata_name() {
-    if (($1 == 1)); then printf 'release-metadata.json\n'; else printf 'release-metadata-%s.json\n' "$1"; fi
-}
+# metadata of the first release of a later generation that everybody was
+# offered, which builds of that older generation can verify and update to.
+# Generation 1, up to 0.2.3, reads release-metadata.json and accepts exactly
+# one signature.
 
 # The trust generation of a tagged source; generation 1 predates them.
 generation_at() {
@@ -271,10 +291,32 @@ version_after() {
 if ! version_after 0.2.20 "$VERSION"; then FILE_LISTS=true; fi
 if "$FILE_LISTS"; then command -v zstd >/dev/null 2>&1 || fail 'required command not found: zstd'; fi
 
+# Before a release is offered to everybody, one computer of each platform has
+# updated to it, by naming its version, and on from it to a made-up next one.
+# Whoever ran that writes down what happened: an update that ends where nobody
+# can update any more can't be taken back.
+check_canaries() {
+    jq -es --arg version "$VERSION" --arg digest "$REHEARSED" \
+        --arg linux "$TARGET" --arg macos aarch64-apple-darwin '
+        length == 1 and (.[0]
+            | (keys == ["canaries", "metadata_sha256", "version"])
+                and .version == $version and .metadata_sha256 == $digest
+                and ([.canaries[].platform] | sort) == ([$linux, $macos] | sort)
+                and all(.canaries[]; keys == ["from_this", "platform", "to_this"]
+                    and .to_this == "passed" and .from_this == "passed"))
+    ' "$CANARIES" >/dev/null 2>&1 \
+        || fail "$CANARIES does not say that $TARGET and aarch64-apple-darwin both updated to $VERSION with metadata $REHEARSED and on from it, so it is not offered to everybody; see docs/releasing.md#canaries"
+}
+if [[ $ON_GITHUB == offer ]]; then
+    "$FILE_LISTS" || fail "$TAG has no file lists, which installed builds update from; the first release with them is v0.2.20"
+    check_canaries
+fi
+
 # Require both desktop sets from 0.2.5, including drafts created with older
-# tooling. Historical drafts and the local release path keep their contracts.
+# tooling, and from 0.2.20 of every release: one published without them could
+# never be offered to everybody. Older ones keep their contracts.
 METADATA_CHECK_OPTIONS=()
-if { "$DRAFT" || [[ -n $PROMOTE ]]; } && ! version_after 0.2.5 "$VERSION"; then
+if "$FILE_LISTS" || { { "$DRAFT" || [[ -n $ON_GITHUB ]]; } && ! version_after 0.2.5 "$VERSION"; }; then
     METADATA_CHECK_OPTIONS=(--require-assets desktop)
 fi
 
@@ -282,7 +324,7 @@ published_candidates() {
     jq -rs '
         .[][] | select(.draft == false) | .tag_name as $tag |
         ($tag | ltrimstr("v")) as $version |
-        [$tag, any(.assets[]?; .name == "cagents-\($version)-aarch64-apple-darwin.tar.gz")] | @tsv
+        [$tag, any(.assets[]?; .name == "cagents-\($version)-aarch64-apple-darwin.tar.gz"), .prerelease != true] | @tsv
     ' | sort -uV
 }
 
@@ -290,9 +332,11 @@ published_candidates() {
 # as `TAG GENERATION` lines. Publication takes them from GitHub: a tag pushed
 # but never published is no one's build, and no bridge. Read each release's
 # keys and generation at its verified commit. Releases from maintenance
-# branches count too, as their builds read this one. Offline --verify-only
-# takes every earlier release tag here.
-EARLIER=()
+# branches count too, as their builds read this one, and so do prereleases,
+# which the canaries run; but those are no bridge, as nobody else was offered
+# them, or they were taken back. Offline --verify-only takes every earlier
+# release tag here.
+EARLIER=() OFFERED=()
 declare -A EARLIER_COMMITS=() MACOS_READERS=()
 if "$VERIFY_ONLY"; then
     candidates=$(checkout_git tag --list 'v[0-9]*') || fail 'cannot list the release tags here'
@@ -302,7 +346,7 @@ else
         "repos/$REPOSITORY/releases?per_page=100" | published_candidates) \
         || fail 'cannot list the published releases'
 fi
-while IFS=$'\t' read -r earlier apple_silicon; do
+while IFS=$'\t' read -r earlier apple_silicon offered; do
     [[ $earlier =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || continue
     version_after "$VERSION" "${earlier#v}" || continue
     earlier_commit=$(checkout_git rev-parse --quiet --verify "refs/tags/$earlier^{commit}") \
@@ -312,6 +356,7 @@ while IFS=$'\t' read -r earlier apple_silicon; do
     earlier_generation=$(generation_at "$earlier_commit")
     EARLIER+=("$earlier $earlier_generation")
     EARLIER_COMMITS[$earlier]=$earlier_commit
+    if [[ $offered != false ]]; then OFFERED+=("$earlier $earlier_generation"); fi
     if [[ $apple_silicon == true ]]; then MACOS_READERS[$earlier_generation]=$earlier; fi
 done < <(sort -uV <<< "$candidates")
 if ! "$VERIFY_ONLY"; then
@@ -332,6 +377,15 @@ tags_of_generation() {
     local entry
     for entry in "${EARLIER[@]}"; do
         [[ ${entry##* } != "$1" ]] || printf '%s\n' "${entry% *}"
+    done
+}
+
+# The earlier releases of a generation after GENERATION that everybody was
+# offered, oldest first.
+offered_after_generation() {
+    local entry
+    for entry in "${OFFERED[@]}"; do
+        ((${entry##* } <= $1)) || printf '%s\n' "${entry% *}"
     done
 }
 
@@ -416,16 +470,12 @@ check_metadata() {
     verify_signature "$1/release-metadata.json" "$1/release-metadata.json.sig" "$WORK_DIR/allowed-signers" \
         || fail 'release-metadata.json.sig is not a signature by a key the tagged source trusts'
     # Every build of this generation reads this release, and so does every
-    # build of the generation before when this release begins its own: each
-    # must find a signature by a key it trusts, or it is stranded.
-    local readers=() reader
-    mapfile -t readers < <(tags_of_generation "$GENERATION")
-    if ((${#readers[@]} == 0 && GENERATION > 1)); then
-        mapfile -t readers < <(tags_of_generation "$((GENERATION - 1))")
-        # A release cannot begin generation 2 or later with no builds
-        # before it; finding none means the releases were not found.
-        ((${#readers[@]})) || fail "no release of generation $GENERATION or $((GENERATION - 1)) comes before $TAG here; fetch the release tags"
-    fi
+    # build of an older one that it leads on: each must find a signature by a
+    # key it trusts, or it is stranded.
+    local readers=() reader generation
+    for generation in "$GENERATION" "${LEADS_ON[@]}"; do
+        mapfile -t -O "${#readers[@]}" readers < <(tags_of_generation "$generation")
+    done
     for reader in "${readers[@]}"; do
         tagged_signers "${EARLIER_COMMITS[$reader]}" "$WORK_DIR/reader-signers" || fail "$reader trusts no release signing key"
         verify_signature "$1/release-metadata.json" "$1/release-metadata.json.sig" "$WORK_DIR/reader-signers" \
@@ -562,10 +612,6 @@ check_archive() {
 check_bridge() {
     local generation=$1 bridge=$2 directory=$3 name reader
     name=$(metadata_name "$generation")
-    [[ -f $directory/$name && ! -L $directory/$name && -f $directory/$name.sig && ! -L $directory/$name.sig ]] \
-        || fail "the bridge for generation $generation must hold $name and $name.sig"
-    jq -e --arg version "${bridge#v}" '.version == $version' "$directory/$name" >/dev/null 2>&1 \
-        || fail "the bridge metadata $name is not $bridge's"
     if ((generation == 1)); then
         [[ $(split_signatures "$directory/$name.sig" "$WORK_DIR/bridge-signatures") == 1 ]] \
             || fail "the bridge signature $name.sig must be exactly one signature, the only form generation 1 reads"
@@ -577,6 +623,58 @@ check_bridge() {
         tagged_signers "${EARLIER_COMMITS[$reader]}" "$WORK_DIR/bridge-signers" || fail "$reader trusts no release signing key"
         verify_signature "$directory/$name" "$directory/$name.sig" "$WORK_DIR/bridge-signers" \
             || fail "the bridge metadata $name is not signed by a key $reader trusts"
+    done
+}
+
+# What builds of each older generation read under its name, in
+# $WORK_DIR/bridges: the oldest release of a later generation that everybody was
+# offered and that leads them on itself. One that nobody was offered, or that was
+# taken back, leads nobody on. Without any, this release does.
+LEADS_ON=()
+find_bridges() {
+    local generation name bridge leaders
+    mkdir "$WORK_DIR/bridges"
+    for ((generation = 1; generation < GENERATION; generation++)); do
+        name=$(metadata_name "$generation")
+        bridge=
+        mapfile -t leaders < <(offered_after_generation "$generation")
+        if "$VERIFY_ONLY" && ((${#leaders[@]})); then
+            # Offline, the files given say which of them it is, or that nobody
+            # was offered any.
+            [[ -n $BRIDGE_DIR ]] || fail "$TAG carries ${leaders[0]}'s metadata as $name; pass the published files with --bridge DIR"
+            cp -- "$BRIDGE_DIR/$name" "$BRIDGE_DIR/$name.sig" "$WORK_DIR/bridges/" 2>/dev/null \
+                || fail "--bridge $BRIDGE_DIR must hold $name and $name.sig, as ${leaders[0]} published them"
+            bridge=v$(metadata_version "$WORK_DIR/bridges/$name")
+            [[ " ${leaders[*]} $TAG " == *" $bridge "* ]] || fail "the bridge metadata $name is not ${leaders[0]}'s"
+            [[ $bridge != "$TAG" ]] || bridge=
+        else
+            # Publication carries the bytes the bridge release serves, and a
+            # supplied copy must match them.
+            bridge=$(first_release_leading_on "$name" "$WORK_DIR/bridges" "${leaders[@]}") || exit 1
+            if [[ -n $bridge && -n $BRIDGE_DIR ]]; then
+                cmp -s -- "$BRIDGE_DIR/$name" "$WORK_DIR/bridges/$name" \
+                    && cmp -s -- "$BRIDGE_DIR/$name.sig" "$WORK_DIR/bridges/$name.sig" \
+                    || fail "--bridge $BRIDGE_DIR differs from what $bridge publishes as $name"
+            fi
+        fi
+        if [[ -n $bridge ]]; then
+            check_bridge "$generation" "$bridge" "$WORK_DIR/bridges"
+            continue
+        fi
+        # Builds of that generation will keep seeing this release even after
+        # later ones ship, so it must serve every platform they run on.
+        "$MACOS" || [[ -z ${MACOS_READERS[$generation]:-} ]] \
+            || fail "$TAG needs the Apple Silicon build to bridge trust generation $generation, which shipped it in ${MACOS_READERS[$generation]}"
+        # None before it means that the releases were not found.
+        [[ -n $(tags_of_generation "$generation") ]] \
+            || fail "no release of generation $generation comes before $TAG here; fetch the release tags"
+        if ((generation == 1)); then
+            [[ $(split_signatures "$DIST_DIR/release-metadata.json.sig" "$WORK_DIR/own-signatures") == 1 ]] \
+                || fail "$TAG begins generation $GENERATION, so its signature must be exactly one signature, the only form generation 1 reads"
+        fi
+        LEADS_ON+=("$generation")
+        cp -- "$DIST_DIR/release-metadata.json" "$WORK_DIR/bridges/$name"
+        cp -- "$DIST_DIR/release-metadata.json.sig" "$WORK_DIR/bridges/$name.sig"
     done
 }
 
@@ -620,68 +718,100 @@ check_macos_archive() {
     done < "$WORK_DIR/macos-types"
 }
 
-# What an update fetches must give exactly the archives' files.
+# What an update fetches must give exactly the archives' files. The tagged
+# source's own scripts check that: they made the lists, which are compared byte
+# for byte, and main may write them differently by now.
 check_file_lists() {
-    local directory=$1 protocol
+    local directory=$1 protocol scripts=$WORK_DIR/tagged-scripts
     local -a archives=("$directory/$FULL_ARCHIVE")
     if "$MACOS"; then archives+=("$directory/$MACOS_ARCHIVE"); fi
     protocol=$(jq -r .protocol "$directory/release-metadata.json")
-    "$ROOT_DIR/scripts/release-files" check --source-commit "$SOURCE_COMMIT" --protocol "$protocol" \
+    mkdir "$scripts"
+    checkout_git archive "$SOURCE_COMMIT" scripts | tar -xf - -C "$scripts" \
+        || fail "cannot read the scripts of $TAG"
+    "$scripts/scripts/release-files" check --source-commit "$SOURCE_COMMIT" --protocol "$protocol" \
         --files "$directory" "${archives[@]}" \
         || fail 'the file lists and pieces do not match the archives'
 }
 
-# A bundle is checked before anything is made for it; promotion makes it
-# from the draft.
-if [[ -z $PROMOTE ]]; then
+# A bundle is checked before anything is made for it; the steps on GitHub make
+# it from the release there.
+if [[ -z $ON_GITHUB ]]; then
     select_platform_assets "$DIST_DIR" ''
     check_asset_set "$DIST_DIR"
+    if "$FILE_LISTS" && ! "$MACOS"; then
+        fail "$DIST_DIR has no Apple Silicon build, and without one $TAG could never be offered to everybody; cut it again with --macos-host MAC"
+    fi
 fi
 WORK_DIR=$(mktemp -d "${TMPDIR:-/var/tmp}/cagents-publish.XXXXXX")
 cleanup() { rm -rf -- "$WORK_DIR"; }
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
 
-# The draft's assets, which promotion publishes, by name, id, size and upload
-# time: promotion refuses if any changes after it downloaded them.
-draft_assets() {
+# The assets of a release on GitHub, by name, id, size and upload time: nothing
+# is published if any changes after it was downloaded.
+served_assets() {
     jq -c '[.assets[] | {name, id, size, updated_at}] | sort_by(.name)' <<< "$1"
 }
 
-if [[ -n $PROMOTE ]]; then
-    # Promotion publishes the draft the release workflow left, which it reads
-    # back as the bundle it was made from and verifies again from the start.
+# What a release's body says from the moment everybody is offered it.
+OFFERED_MARKER='<!-- offered to everybody -->'
+# What the release on GitHub must be for the step at hand, and what to say of it.
+if [[ $ON_GITHUB == offer ]]; then
+    EXPECTED_STATE='.draft == false and .prerelease == true' WORK_NAME=prerelease
+else
+    EXPECTED_STATE='.draft == true' WORK_NAME=draft
+fi
+
+if [[ -n $ON_GITHUB ]]; then
+    # Promotion publishes the draft the release workflow left, and offering it
+    # to everybody ends the prerelease that made. Either reads the release back
+    # as the bundle it was made from and verifies it again from the start.
     command -v gh >/dev/null 2>&1 || fail 'required command not found: gh'
     export GH_HOST=github.com GH_PROMPT_DISABLED=1
     unset GH_DEBUG
-    draft=$(gh api --hostname github.com --paginate "repos/$REPOSITORY/releases?per_page=100" |
+    served_release=$(gh api --hostname github.com --paginate "repos/$REPOSITORY/releases?per_page=100" |
         jq -sce --arg tag "$TAG" '[.[][] | select(.tag_name == $tag)] | if length == 1 then .[0] else error("not one release") end') \
         || fail "there is no one release of $TAG to publish; the release workflow leaves it as a draft"
-    jq -e '.draft == true' <<< "$draft" >/dev/null || fail "$TAG is published already"
-    DRAFT_ASSETS=$(draft_assets "$draft")
-    select_platform_assets '' "$(jq -r '.assets[].name' <<< "$draft")"
-    mkdir "$WORK_DIR/draft"
-    gh release download "$TAG" --repo "$REPOSITORY" --dir "$WORK_DIR/draft" \
-        || fail "cannot download the draft of $TAG"
-    check_asset_set "$WORK_DIR/draft" --published
-    rehearsed=$(sha256sum "$WORK_DIR/draft/$OWN_METADATA")
-    rehearsed=${rehearsed%% *}
-    [[ $rehearsed == "$PROMOTE" ]] \
-        || fail "the draft of $TAG is not what was rehearsed: its $OWN_METADATA has SHA-256 $rehearsed, the rehearsal's $PROMOTE; rehearse the draft: scripts/release rehearse $VERSION --from-draft"
-    mkdir "$WORK_DIR/from-draft"
+    state=$(jq -r 'if .draft then "draft" elif .prerelease then "prerelease" else "offered" end' <<< "$served_release")
+    case $ON_GITHUB:$state in
+        promote:draft|offer:prerelease) ;;
+        promote:prerelease) fail "$TAG is published already, as a prerelease; offer it to everybody once the canaries pass" ;;
+        offer:draft) fail "$TAG is still a draft; publish it as a prerelease and update the canaries to it first" ;;
+        # Nor is a withdrawn release made the latest again.
+        *) fail "$TAG is published already, and not as a prerelease" ;;
+    esac
+    # Taken back, it is a prerelease again, and its canaries once passed.
+    jq -e --arg marker "$OFFERED_MARKER" '.body // "" | contains($marker) | not' <<< "$served_release" >/dev/null \
+        || fail "$TAG was offered to everybody before and taken back, so it is not offered again; release the next version"
+    RELEASE_ASSETS=$(served_assets "$served_release")
+    served_names=$(jq -r '.assets[].name' <<< "$served_release")
+    if [[ $ON_GITHUB == offer ]]; then
+        for archive in "$FULL_ARCHIVE" "$MACOS_ARCHIVE"; do
+            for asset in "${archive%.tar.gz}.files.json" "${archive%.tar.gz}.pieces"; do
+                grep -qxF -- "$asset" <<< "$served_names" || fail "$TAG has no $asset, which installed builds update from"
+            done
+        done
+    fi
+    select_platform_assets '' "$served_names"
+    mkdir "$WORK_DIR/release"
+    gh release download "$TAG" --repo "$REPOSITORY" --dir "$WORK_DIR/release" \
+        || fail "cannot download the $WORK_NAME of $TAG"
+    check_asset_set "$WORK_DIR/release" --published
+    served=$(sha256sum "$WORK_DIR/release/$OWN_METADATA")
+    served=${served%% *}
+    if [[ $served != "$REHEARSED" ]]; then
+        [[ $ON_GITHUB == offer ]] \
+            || fail "the draft of $TAG is not what was rehearsed: its $OWN_METADATA has SHA-256 $served, the rehearsal's $REHEARSED; rehearse the draft: scripts/release rehearse $VERSION --from-draft"
+        fail "the prerelease of $TAG is not what was rehearsed: its $OWN_METADATA has SHA-256 $served, the rehearsal's $REHEARSED"
+    fi
+    mkdir "$WORK_DIR/from-release"
     for asset in "${SHIPPED[@]}"; do
-        cp -- "$WORK_DIR/draft/$asset" "$WORK_DIR/from-draft/$asset"
+        cp -- "$WORK_DIR/release/$asset" "$WORK_DIR/from-release/$asset"
     done
-    cp -- "$WORK_DIR/draft/$OWN_METADATA" "$WORK_DIR/from-draft/release-metadata.json"
-    cp -- "$WORK_DIR/draft/$OWN_METADATA.sig" "$WORK_DIR/from-draft/release-metadata.json.sig"
-    DIST_DIR=$WORK_DIR/from-draft
-fi
-
-# The bridge must serve every platform already using the preceding generation.
-# That generation will keep seeing this release even after later ones ship.
-if ((GENERATION > PREVIOUS_GENERATION)) && ! "$MACOS"; then
-    macos_reader=${MACOS_READERS[$PREVIOUS_GENERATION]:-}
-    [[ -z $macos_reader ]] || fail "$TAG needs the Apple Silicon build to bridge trust generation $PREVIOUS_GENERATION, which shipped it in $macos_reader"
+    cp -- "$WORK_DIR/release/$OWN_METADATA" "$WORK_DIR/from-release/release-metadata.json"
+    cp -- "$WORK_DIR/release/$OWN_METADATA.sig" "$WORK_DIR/from-release/release-metadata.json.sig"
+    DIST_DIR=$WORK_DIR/from-release
 fi
 
 # A private snapshot keeps uploads and comparisons bound to the bytes validated here.
@@ -692,6 +822,7 @@ done
 DIST_DIR=$WORK_DIR/bundle
 check_asset_set "$DIST_DIR"
 check_checksums "$DIST_DIR"
+find_bridges
 check_metadata "$DIST_DIR"
 check_archive "$DIST_DIR" "$FULL_ARCHIVE" cagents dev.cagents.Cagents
 check_archive "$DIST_DIR" "$EDITOR_ARCHIVE" ceditor io.github.cagents.ceditor
@@ -700,7 +831,7 @@ if "$FILE_LISTS"; then check_file_lists "$DIST_DIR"; fi
 if "$ANDROID"; then
     "$ROOT_DIR/scripts/package-android" verify --dir "$DIST_DIR" --version "$VERSION"
 fi
-if [[ -z $PROMOTE ]]; then
+if [[ -z $ON_GITHUB ]]; then
     smoke_args=(--dist "$DIST_DIR" --version "$VERSION")
     if [[ -n $SMOKE_ROOTFS ]]; then smoke_args+=(--rootfs "$SMOKE_ROOTFS"); fi
     if ((! BUNDLED_EDITOR)); then smoke_args+=(--legacy-editor-layout); fi
@@ -708,46 +839,6 @@ if [[ -z $PROMOTE ]]; then
     "$ROOT_DIR/scripts/smoke-release-artifacts" "${smoke_args[@]}"
 fi
 
-# What builds of older generations read under their names: the first release
-# of the generation after theirs, which may be this one.
-mkdir "$WORK_DIR/bridges"
-for ((generation = 1; generation < GENERATION; generation++)); do
-    name=$(metadata_name "$generation")
-    # Not `| head -n1`, which may exit before the rest is written: that ends
-    # this script on SIGPIPE, saying nothing.
-    bridge=$(tags_of_generation "$((generation + 1))")
-    bridge=${bridge%%$'\n'*}
-    if [[ -z $bridge ]]; then
-        # This release begins its generation, so builds of the one before
-        # read its own metadata, which must then be signed the way they read.
-        ((generation == GENERATION - 1)) || fail "no release begins trust generation $((generation + 1))"
-        if ((generation == 1)); then
-            [[ $(split_signatures "$DIST_DIR/release-metadata.json.sig" "$WORK_DIR/own-signatures") == 1 ]] \
-                || fail "$TAG begins generation $GENERATION, so its signature must be exactly one signature, the only form generation 1 reads"
-        fi
-        cp -- "$DIST_DIR/release-metadata.json" "$WORK_DIR/bridges/$name"
-        cp -- "$DIST_DIR/release-metadata.json.sig" "$WORK_DIR/bridges/$name.sig"
-        continue
-    fi
-    if "$VERIFY_ONLY"; then
-        [[ -n $BRIDGE_DIR ]] || fail "$TAG carries $bridge's metadata as $name; pass the published files with --bridge DIR"
-        cp -- "$BRIDGE_DIR/$name" "$BRIDGE_DIR/$name.sig" "$WORK_DIR/bridges/" 2>/dev/null \
-            || fail "--bridge $BRIDGE_DIR must hold $name and $name.sig, as $bridge published them"
-    else
-        # Publication carries the bytes the bridge release serves, and a
-        # supplied copy must match them.
-        command -v gh >/dev/null 2>&1 || fail 'required command not found: gh'
-        GH_HOST=github.com GH_PROMPT_DISABLED=1 gh release download "$bridge" --repo "$REPOSITORY" \
-            --dir "$WORK_DIR/bridges" --pattern "$name" --pattern "$name.sig" \
-            || fail "cannot download $name from the published $bridge"
-        if [[ -n $BRIDGE_DIR ]]; then
-            cmp -s -- "$BRIDGE_DIR/$name" "$WORK_DIR/bridges/$name" \
-                && cmp -s -- "$BRIDGE_DIR/$name.sig" "$WORK_DIR/bridges/$name.sig" \
-                || fail "--bridge $BRIDGE_DIR differs from what $bridge publishes as $name"
-        fi
-    fi
-    check_bridge "$generation" "$bridge" "$WORK_DIR/bridges"
-done
 if ((GENERATION == 1)); then
     [[ $(split_signatures "$DIST_DIR/release-metadata.json.sig" "$WORK_DIR/own-signatures") == 1 ]] \
         || fail "generation 1 reads exactly one signature in release-metadata.json.sig"
@@ -809,12 +900,12 @@ BUILT_BY="Built and verified locally from \`$SOURCE_COMMIT\`."
 if [[ ${GITHUB_ACTIONS:-} == true && -n ${GITHUB_RUN_ID:-} ]]; then
     BUILT_BY="Built, signed and verified in [GitHub Actions run $GITHUB_RUN_ID](https://github.com/$REPOSITORY/actions/runs/$GITHUB_RUN_ID) from \`$SOURCE_COMMIT\`."
 fi
-if [[ -n $PROMOTE ]]; then
-    # Promotion runs elsewhere than the build; it keeps the draft's account of
-    # where the release was built.
+if [[ -n $ON_GITHUB ]]; then
+    # These steps run elsewhere than the build; they keep the release's account
+    # of where it was built. GitHub's page ends the lines of an edited one in \r\n.
     built=$(jq -r --arg commit "\`$SOURCE_COMMIT\`." \
-        '(.body // "") | split("\n") | map(select(startswith("Built") and endswith($commit))) | last // empty' <<< "$draft")
-    [[ -n $built ]] || fail "the draft of $TAG does not say where it was built from $SOURCE_COMMIT"
+        '(.body // "") | split("\n") | map(rtrimstr("\r")) | map(select(startswith("Built") and endswith($commit))) | last // empty' <<< "$served_release")
+    [[ -n $built ]] || fail "the $WORK_NAME of $TAG does not say where it was built from $SOURCE_COMMIT"
     BUILT_BY=$built
 fi
 BUNDLE_HASH=$(sha256sum "$DIST_DIR/release-metadata.json")
@@ -946,16 +1037,18 @@ release_for_tag() {
         '
 }
 
-assert_owned_draft() {
+assert_owned_release() {
     jq -e --arg tag "$TAG" --arg marker "$RELEASE_MARKER" --arg bundle "$BUNDLE_MARKER" '
-        .tag_name == $tag and .draft == true and
-        (.body | split("\n") | index($marker) != null and index($bundle) != null)
-    ' <<< "$1" >/dev/null || fail "refusing to modify a published release or a draft not owned by this local publisher for this exact bundle; to publish this bundle instead of an unpublished draft of $TAG, delete that draft on GitHub first"
+        .tag_name == $tag and '"$EXPECTED_STATE"' and
+        (.body | split("\n") | map(rtrimstr("\r")) | index($marker) != null and index($bundle) != null)
+    ' <<< "$1" >/dev/null && return
+    [[ $ON_GITHUB != offer ]] || fail "refusing to modify a release that is not the prerelease this publisher made of this exact bundle"
+    fail "refusing to modify a published release or a draft not owned by this local publisher for this exact bundle; to publish this bundle instead of an unpublished draft of $TAG, delete that draft on GitHub first"
 }
 
 releases=$(release_for_tag)
 if [[ $(jq 'length' <<< "$releases") == 0 ]]; then
-    [[ -z $PROMOTE ]] || fail "the draft of $TAG is gone"
+    [[ -z $ON_GITHUB ]] || fail "the $WORK_NAME of $TAG is gone"
     # Use the creation response: the releases listing can lag behind this write.
     release=$(gh api --hostname github.com --method POST "repos/$REPOSITORY/releases" \
         -f "tag_name=$TAG" -f "name=cagents and ceditor $TAG" \
@@ -963,7 +1056,7 @@ if [[ $(jq 'length' <<< "$releases") == 0 ]]; then
 else
     release=$(jq -c '.[0]' <<< "$releases")
 fi
-assert_owned_draft "$release"
+assert_owned_release "$release"
 RELEASE_ID=$(jq -er '.id | select(type == "number")' <<< "$release")
 
 # A previous interrupted upload may contain only part of this same bundle.
@@ -974,34 +1067,45 @@ while IFS= read -r asset; do
     for expected in "${ASSETS[@]}"; do
         [[ $asset != "$expected" ]] || found=true
     done
-    "$found" || fail "owned draft contains an unexpected asset: $asset"
+    "$found" || fail "owned $WORK_NAME contains an unexpected asset: $asset"
 done <<< "$existing_assets"
 
-read_owned_draft() {
+read_owned_release() {
     local current
     current=$(gh api --hostname github.com "repos/$REPOSITORY/releases/$RELEASE_ID") || return
-    assert_owned_draft "$current"
+    assert_owned_release "$current"
     printf '%s\n' "$current"
 }
-release=$(read_owned_draft)
-if [[ -z $PROMOTE ]]; then
+release=$(read_owned_release)
+if [[ -z $ON_GITHUB ]]; then
     upload_assets=()
     for asset in "${ASSETS[@]}"; do upload_assets+=("$WORK_DIR/upload/$asset"); done
     gh release upload "$TAG" "${upload_assets[@]}" --repo "$REPOSITORY" --clobber
 
-    release=$(read_owned_draft)
+    release=$(read_owned_release)
     actual_assets=$(jq -r '.assets[].name' <<< "$release" | sort)
     [[ $actual_assets == "$EXPECTED_ASSETS" ]] || fail 'refusing to publish: uploaded assets do not match the exact expected set'
-    DRAFT_ASSETS=$(draft_assets "$release")
+    RELEASE_ASSETS=$(served_assets "$release")
     mkdir "$WORK_DIR/downloaded"
     # gh uses authentication for private repositories and draft asset downloads.
     gh release download "$TAG" --repo "$REPOSITORY" --dir "$WORK_DIR/downloaded"
 else
-    # Promotion uploads nothing: what it compares with the release as it
-    # would have uploaded it is the draft it downloaded, still unchanged.
-    [[ $(draft_assets "$release") == "$DRAFT_ASSETS" ]] \
-        || fail "the draft of $TAG changed while it was verified; run this again"
-    mv -- "$WORK_DIR/draft" "$WORK_DIR/downloaded"
+    # These steps upload nothing: what they compare with the release as it
+    # would have been uploaded is what they downloaded, still unchanged.
+    [[ $(served_assets "$release") == "$RELEASE_ASSETS" ]] \
+        || fail "the $WORK_NAME of $TAG changed while it was verified; run this again"
+    mv -- "$WORK_DIR/release" "$WORK_DIR/downloaded"
+    # A release offered or taken back since can lead an older generation
+    # elsewhere now. A draft can name it yet; a prerelease stays as it is.
+    remedy='make and rehearse the draft again'
+    [[ $ON_GITHUB != offer ]] || remedy='release the next version'
+    for ((generation = 1; generation < GENERATION; generation++)); do
+        name=$(metadata_name "$generation")
+        leads_to=$(metadata_version "$WORK_DIR/downloaded/$name")
+        must_lead_to=$(metadata_version "$WORK_DIR/upload/$name")
+        [[ $leads_to == "$must_lead_to" ]] \
+            || fail "$TAG leads builds of trust generation $generation to ${leads_to:-nothing}, not to $must_lead_to as the releases on GitHub now ask; $remedy"
+    done
 fi
 check_asset_set "$WORK_DIR/downloaded" --published
 for asset in "${ASSETS[@]}"; do
@@ -1018,8 +1122,8 @@ cp -- "$WORK_DIR/downloaded/$OWN_METADATA.sig" "$WORK_DIR/served/release-metadat
 check_checksums "$WORK_DIR/served"
 check_metadata "$WORK_DIR/served"
 check_remote_tag
-# Publishing makes this the latest release; never above a newer one, nor a
-# second release of a version.
+# Never publish below a newer release, nor a second one of a version. Even a
+# newer prerelease counts: this one's number is used up once it is out.
 published_now=$(gh api --hostname github.com --paginate "repos/$REPOSITORY/releases?per_page=100")
 # A predecessor published during verification may introduce a new source
 # protocol or a Mac reader that needs the previous generation's bridge.
@@ -1032,19 +1136,29 @@ newer=$(jq -rs --arg id "$RELEASE_ID" '.[][] | select(.draft == false and (.id |
         version_after "$VERSION" "$published" || printf '%s\n' "$published"
     done)
 [[ -z $newer ]] || fail "refusing to publish $TAG: $(head -n1 <<< "$newer") is published already"
-release=$(read_owned_draft)
-[[ $(draft_assets "$release") == "$DRAFT_ASSETS" ]] \
-    || fail "the draft of $TAG changed while it was verified; run this again"
+release=$(read_owned_release)
+[[ $(served_assets "$release") == "$RELEASE_ASSETS" ]] \
+    || fail "the $WORK_NAME of $TAG changed while it was verified; run this again"
 if "$DRAFT"; then
     printf 'Verified %s as a draft; rehearse its update, then publish it.\n' "$TAG"
     exit 0
 fi
+if [[ $ON_GITHUB == offer ]]; then
+    jq -r --arg marker "$OFFERED_MARKER" '"\(.body // "")\n\($marker)"' <<< "$release" > "$NOTES"
+    # One request, so a cut-off leaves a prerelease or the latest release and
+    # nothing between them.
+    gh api --hostname github.com --method PATCH "repos/$REPOSITORY/releases/$RELEASE_ID" \
+        -F prerelease=false -f make_latest=true -F "body=@$NOTES" --jq .html_url
+    printf '%s is the latest release: every installed cagents offers it.\n' "$TAG"
+    exit 0
+fi
 # Publication sets the body again, so a summary that landed on main after
-# the draft was left still reaches the release.
+# the draft was left still reaches the release. As a prerelease it is what
+# only those who name its version get, until the canaries have run it.
 gh api --hostname github.com --method PATCH "repos/$REPOSITORY/releases/$RELEASE_ID" \
-    -F draft=false -F "body=@$NOTES" --jq .html_url
-if [[ -n $PROMOTE ]]; then
-    printf 'Published %s from its verified, rehearsed draft.\n' "$TAG"
+    -F draft=false -F prerelease=true -f make_latest=false -F "body=@$NOTES" --jq .html_url
+if [[ -n $ON_GITHUB ]]; then
+    printf 'Published %s from its verified, rehearsed draft, as a prerelease.\n' "$TAG"
 else
-    printf 'Published %s from verified local assets.\n' "$TAG"
+    printf 'Published %s from verified local assets, as a prerelease.\n' "$TAG"
 fi

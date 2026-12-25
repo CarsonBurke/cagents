@@ -167,6 +167,7 @@ pub(super) fn load_project(
         github: GitHubAvailability::NotAssociated,
         review_binding: None,
         head_repositories: HashMap::new(),
+        default_remote: None,
     })
 }
 
@@ -441,6 +442,10 @@ pub(super) fn load_repository_checkout(
         .iter()
         .map(|(record, _)| (record.path.clone(), record.path.canonicalize().ok()))
         .collect();
+    let default_remote = service
+        .remotes(&repository.selected_path, cancellation)
+        .ok()
+        .and_then(|remotes| crate::repository::preferred_remote(&remotes).map(str::to_owned));
     Ok(LoadedRepository {
         project: ProjectState {
             kind: Default::default(),
@@ -458,6 +463,7 @@ pub(super) fn load_repository_checkout(
         github: GitHubAvailability::Loading { confirmed: None },
         review_binding: None,
         head_repositories,
+        default_remote,
     })
 }
 
