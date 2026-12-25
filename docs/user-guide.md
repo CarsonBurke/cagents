@@ -2549,12 +2549,13 @@ path.
   and `Ctrl+End` (`Cmd+Home` and `Cmd+End` on macOS) move the chat.
 - **Ctrl+Shift+PageUp** and **Ctrl+Shift+PageDown** go to the previous and the
   next message you sent, wherever you are in the chat and with a draft in the
-  message field. Messages sent one right after another count as one. Before
-  your first message they go to the chat's start, and after your newest to its
-  end. In a subagent's transcript, which holds one request, they go to its start
-  and end. A message from before what is loaded is looked for first; the message
-  field says so when that takes a while, and dismissing the note, or scrolling,
-  leaves you where you are.
+  message field. Each press goes one message on, however quickly you press, and
+  one the other way takes the last back. Messages sent one right after another
+  count as one. Before your first message they go to the chat's start, and
+  after your newest to its end. In a subagent's transcript, which holds one
+  request, they go to its start and end. A message from before what is loaded
+  is looked for first; the message field says so when that takes a while, and
+  dismissing the note, or scrolling, leaves you where you are.
 - While an agent is working, messages you send wait in the queue above the
   composer. `Up` in an empty composer (or `Alt+Up` with a draft) takes the
   newest one back to edit, and `Ctrl+Up` (`Cmd+Up` on macOS) takes them all. Escape in the composer interrupts active

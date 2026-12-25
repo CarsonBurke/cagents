@@ -774,25 +774,41 @@ impl Cagents {
             item.index = whole.left().unwrap_or(item.index);
             item.known = whole.known_place().cloned();
         }
+        let moves = runtime.window_on_its_way();
         runtime.close_find();
         let Some(left) =
             left.filter(|left| left.subagent() == runtime.selected_subagent.as_deref())
         else {
             return Task::none();
         };
-        if left.at_end {
+        self.keep_at(target, left, moves)
+    }
+    /// Brings the reader to `place`. A window already on its way elsewhere,
+    /// as `moves` says, can't be called back, so theirs is asked for after it.
+    pub(super) fn keep_at(
+        &mut self,
+        target: Target,
+        mut place: scroll::Reading,
+        moves: bool,
+    ) -> Task<Message> {
+        if place.at_end {
             return self.handle_chat_action(Action::Latest(target));
         }
-        let away = left
+        let Some(runtime) = self.chat_runtime_mut(target) else {
+            return Task::none();
+        };
+        let away = place
             .item
             .as_ref()
             .filter(|item| {
-                !raw_items(runtime)
-                    .iter()
-                    .any(|loaded| canonical(&loaded.id) == item.id)
+                moves
+                    || !raw_items(runtime)
+                        .iter()
+                        .any(|loaded| canonical(&loaded.id) == item.id)
             })
             .map(|item| (item.index, item.at));
-        runtime.scroll_memory.go_back(left);
+        place.awaits = moves && away.is_some();
+        runtime.scroll_memory.go_back(place);
         away.map_or_else(Task::none, |(index, at)| {
             self.seek_history(target, index, Some(at))
         })
@@ -1970,28 +1986,48 @@ impl Runtime {
         if (self.find_navigation.left.as_ref()).is_some_and(|left| left.subagent() == context) {
             return;
         }
-        let mut left = self.scroll_memory.reading(context);
-        let mut place = None;
-        if let Some(left) = &mut left
-            && context.is_none()
-            && !left.at_end
-        {
-            let (_, places) = find_places(self);
-            let behind = self.find_navigation.whole.align(&places);
-            let item = left.rows().find_map(|(row, at)| {
-                let id = canonical(row);
-                Some(scroll::ReadItem {
-                    id: id.to_owned(),
-                    index: *places.get(id)? + behind,
-                    at,
-                    known: None,
-                })
-            });
-            place = item.as_ref().map(|item| item.index);
-            left.item = item;
-        }
+        let left = self.read_place();
+        let item = left.as_ref().and_then(|left| left.item.as_ref());
+        let place = item.map(|item| item.index);
         self.find_navigation.left = left;
         self.find_navigation.whole.leave(place);
+    }
+    /// Where the reader is, or is on the way to, by an item that a window can
+    /// be asked for with.
+    pub(super) fn read_place(&mut self) -> Option<scroll::Reading> {
+        if self.selected_subagent.is_some() {
+            return self
+                .scroll_memory
+                .reading(self.selected_subagent.as_deref());
+        }
+        let (_, places) = find_places(self);
+        self.scroll_memory.place_returning(&places);
+        let mut place = self.scroll_memory.reading(None)?;
+        if place.at_end {
+            return Some(place);
+        }
+        let behind = self.find_navigation.whole.align(&places);
+        let item = place.rows().find_map(|(row, at)| {
+            let id = canonical(row);
+            let index = *places.get(id)?;
+            Some(scroll::ReadItem {
+                id: id.to_owned(),
+                index: index + behind,
+                at,
+                known: Some((id.to_owned(), index)),
+            })
+        });
+        // Of a place that isn't loaded, what was known of it still holds.
+        if item.is_some() {
+            place.item = item;
+        }
+        Some(place)
+    }
+    /// Whether the window is to move, or may be moving, somewhere.
+    pub(super) fn window_on_its_way(&self) -> bool {
+        self.sought.is_some()
+            || self.deferred_page == Some(HistoryNavigation::Seek)
+            || (self.commands.iter()).any(|pending| pending.page.is_some() || pending.seeks())
     }
     /// The place a reader who closed Find is on the way back to, with what
     /// has arrived before it since, and how far below the top it was.

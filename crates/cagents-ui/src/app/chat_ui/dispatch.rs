@@ -3279,6 +3279,7 @@ impl Cagents {
                             if runtime.deferred_page != Some(HistoryNavigation::Seek) {
                                 runtime.scroll_memory.release(scroll::Edge::Start);
                                 runtime.scroll_memory.cancel_landing();
+                                runtime.scroll_memory.give_up_return();
                                 if runtime.deferred_page == Some(HistoryNavigation::ContinueSeek) {
                                     runtime.deferred_page = None;
                                 }

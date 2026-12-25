@@ -193,9 +193,14 @@ impl Memory {
     pub(super) fn landing(&self) -> Option<u64> {
         self.0.borrow().landing.map(|landing| landing.index)
     }
-    /// Where the reader is in `subagent`'s transcript, once it was laid out.
+    /// Where the reader is in `subagent`'s transcript, once it was laid out,
+    /// or the place in it they are on the way to.
     pub(super) fn reading(&self, subagent: Option<&str>) -> Option<Reading> {
         let anchor = self.0.borrow();
+        let bound = anchor.returning.as_ref();
+        if let Some(bound) = bound.filter(|bound| bound.subagent() == subagent) {
+            return Some(bound.clone());
+        }
         let context = anchor
             .contexts
             .iter()
@@ -211,6 +216,7 @@ impl Memory {
             covered: context.covered,
             at_end,
             item: None,
+            awaits: false,
         })
     }
     /// Bring the reader back to where `reading` was, once the rows they saw
@@ -235,22 +241,51 @@ impl Memory {
         let Some(mut reading) = self.reading(None) else {
             return;
         };
-        reading.top = 0.0;
+        // One near the end may never come to its place, unlike one that was
+        // read there, so nothing is said to come after it.
+        let top = reading.geometry.travel();
+        reading.top = top;
         reading.at_end = false;
+        reading.item = None;
+        reading.awaits = false;
         reading.rows = vec![Row {
             id: id.to_owned(),
-            bounds: Rectangle::new(iced::Point::new(0.0, at), Size::new(1.0, 1.0)),
+            bounds: Rectangle::new(iced::Point::new(0.0, top + at), Size::new(1.0, 1.0)),
             placeholder: false,
         }];
         self.go_back(reading);
     }
-    /// Whether the main transcript's reader is as far as it goes toward `edge`.
+    /// How far below the viewport's top the rows are that the main
+    /// transcript's reader is on the way to, if they are.
+    pub(super) fn bound_for(&self) -> Option<HashMap<String, f32>> {
+        let anchor = self.0.borrow();
+        let bound = anchor.returning.as_ref();
+        let bound = bound.filter(|bound| bound.subagent().is_none())?;
+        Some(bound.rows().map(|(id, at)| (id.to_owned(), at)).collect())
+    }
+    /// No window is on its way any more that could take the reader from the
+    /// place they were brought back to.
+    pub(super) fn windows_came(&self) {
+        let mut anchor = self.0.borrow_mut();
+        if let Some(bound) = anchor.returning.as_mut().filter(|bound| bound.awaits) {
+            bound.awaits = false;
+            anchor.revision = anchor.revision.wrapping_add(1);
+        }
+    }
+    /// The window that was to bring the reader back doesn't come.
+    pub(super) fn give_up_return(&self) {
+        let mut anchor = self.0.borrow_mut();
+        anchor.returning.take_if(|bound| bound.item.is_some());
+    }
+    /// Whether the main transcript's reader is as far as it goes toward
+    /// `edge`, and on the way to nowhere else.
     pub(super) fn at_edge(&self, edge: Edge) -> bool {
-        self.reading(None).is_some_and(|reading| match edge {
-            Edge::Start => reading.top <= 1.0,
-            // Not whether they follow it: more can come after what is loaded.
-            Edge::End | Edge::Latest => reading.geometry.travel() - reading.top <= 1.0,
-        })
+        self.bound_for().is_none()
+            && self.reading(None).is_some_and(|reading| match edge {
+                Edge::Start => reading.top <= 1.0,
+                // Not whether they follow it: more can come after what is loaded.
+                Edge::End | Edge::Latest => reading.geometry.travel() - reading.top <= 1.0,
+            })
     }
     /// How far below the viewport's top each row of the main transcript was
     /// last laid out.
@@ -1588,6 +1623,9 @@ pub(super) struct Reading {
     /// The first of the conversation's items they saw, by which the window
     /// is brought back where it moved on since.
     pub(super) item: Option<ReadItem>,
+    /// A window that may not hold it was asked for before the reader was to
+    /// go back, so that they are held there until none is on its way.
+    pub(super) awaits: bool,
 }
 #[derive(Clone)]
 pub(super) struct ReadItem {
@@ -2278,10 +2316,13 @@ impl Anchor {
         let seed = self.seed.take();
         // The saved place takes over from the one they are at, as if this
         // layout were the first since they left it.
-        let returned = self
-            .returning
-            .take_if(|reading| reading.subagent() == subagent && reading.is_among(rows));
+        let returned = (self.returning.as_ref())
+            .filter(|reading| reading.subagent() == subagent && reading.is_among(rows))
+            .cloned();
         let goes_back = returned.is_some();
+        let awaits = returned.as_ref().is_some_and(|reading| reading.awaits);
+        let more_below = (returned.as_ref())
+            .is_some_and(|reading| reading.geometry.travel() - reading.top > 0.5);
         if goes_back {
             self.landing = None;
         }
@@ -2368,6 +2409,12 @@ impl Anchor {
             return Placement::Estimated(next.travel() - position.top);
         }
         let top = position.top;
+        // What is below the place may be drawn shorter than it was until it
+        // is prepared. Left at the end that makes, they would follow it.
+        let cut_short = more_below && next.travel() - top <= 0.5;
+        if goes_back && !awaits && !cut_short {
+            self.returning = None;
+        }
         context.rested = rested.map(|rested| Rested { top, ..rested });
         // Following waits for the conversation's newest window.
         context.catches_up &= rows.is_empty() || !follow_end;
@@ -3229,6 +3276,7 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Anchored<'_> {
                         invalidate_virtual = true;
                         state.restore = false;
                         state.steady = None;
+                        anchor.returning = None;
                         if let Some(index) = anchor
                             .contexts
                             .iter()

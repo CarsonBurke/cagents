@@ -5303,6 +5303,47 @@ fn a_reader_brought_back_sees_the_rows_they_saw() {
     assert_eq!(memory.returning(), None);
 }
 
+/// A reader brought back stays on the way to their place until it can hold
+/// them: while a window that was asked for before can still take it away, and
+/// while what is below it is too short for it, whose end they don't follow.
+#[test]
+fn a_reader_brought_back_is_held_until_their_place_is_there() {
+    let lay = |memory: &Memory, laid: &[(&str, Rectangle)], height: f32, top: Option<f32>| {
+        let mut anchor = memory.0.borrow_mut();
+        anchor.layout(None, laid, geometry(height), top);
+        anchor.contexts[0].top.unwrap()
+    };
+    let window = rows(&[("a", 0.0, 2_000.0), ("b", 2_000.0, 2_000.0)]);
+    let memory = Memory::default();
+    lay(&memory, &window, 4_000.0, None);
+    lay(&memory, &window, 4_000.0, Some(3_000.0));
+    let mut reading = memory.reading(None).unwrap();
+    assert!(!reading.at_end);
+    lay(&memory, &window, 4_000.0, Some(500.0));
+
+    memory.go_back(reading.clone());
+    let cold = rows(&[("a", 0.0, 600.0), ("b", 600.0, 400.0)]);
+    assert_eq!(lay(&memory, &cold, 1_000.0, Some(500.0)), 600.0);
+    assert!(memory.bound_for().is_some() && !memory.at_edge(Edge::End));
+    assert_eq!(lay(&memory, &window, 4_000.0, Some(600.0)), 3_000.0);
+    assert!(memory.bound_for().is_none());
+
+    lay(&memory, &window, 4_000.0, Some(500.0));
+    reading.awaits = true;
+    memory.go_back(reading);
+    assert_eq!(lay(&memory, &window, 4_000.0, Some(500.0)), 3_000.0);
+    let away = rows(&[("x", 0.0, 4_000.0)]);
+    let elsewhere = lay(&memory, &away, 4_000.0, Some(3_000.0));
+    memory.windows_came();
+    assert_eq!(lay(&memory, &window, 4_000.0, Some(elsewhere)), 3_000.0);
+    assert!(memory.bound_for().is_none());
+
+    // One gone to near the end comes as near as it can, and that is it.
+    memory.go_to("b", -1_900.0);
+    assert_eq!(lay(&memory, &window, 4_000.0, Some(3_000.0)), 3_600.0);
+    assert!(memory.bound_for().is_none());
+}
+
 /// A list that comes over the top of the transcript, grows and goes covers
 /// rows rather than moving them, except at the start, where there is nothing
 /// to cover. One who follows the end stays there.
