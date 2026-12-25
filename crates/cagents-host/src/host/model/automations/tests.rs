@@ -885,8 +885,9 @@ fn disabling_before_dispatch_atomically_cancels_and_releases_unused_agent() {
             params![current.id.to_string(), encode(&current).unwrap()],
         )
         .unwrap();
+    let enabled = enable_fixture(&mut registry, &automation);
     registry
-        .set_automation_enabled(automation.id, 1, None, false, 201)
+        .set_automation_enabled(automation.id, enabled.revision, None, false, 201)
         .unwrap();
     assert!(!registry.claim_agent_dispatch(&accepted, 202).unwrap());
     let pending = registry.pending_automation_attention(100).unwrap();
@@ -1135,8 +1136,9 @@ fn attention_staging_failure_rolls_back_direct_start_failure_and_dispatch_cancel
             .unwrap();
         let accepted = claim.accepted.unwrap();
         if dispatch_cancellation {
+            let enabled = enable_fixture(&mut registry, &automation);
             registry
-                .set_automation_enabled(automation.id, 1, None, false, 201)
+                .set_automation_enabled(automation.id, enabled.revision, None, false, 201)
                 .unwrap();
         }
         let before_model = registry.model().unwrap();
@@ -1530,8 +1532,9 @@ fn disabling_after_dispatch_claim_cannot_cancel_committed_work() {
     let accepted = claim.accepted.unwrap();
     // Manual confirmation authorizes this single run while disabled.
     assert!(registry.claim_agent_dispatch(&accepted, 201).unwrap());
+    let enabled = enable_fixture(&mut registry, &automation);
     registry
-        .set_automation_enabled(automation.id, 1, None, false, 202)
+        .set_automation_enabled(automation.id, enabled.revision, None, false, 202)
         .unwrap();
     assert!(!registry.claim_agent_dispatch(&accepted, 203).unwrap());
     assert_eq!(
@@ -5142,6 +5145,142 @@ include!("history_tests.rs");
 include!("slot_wait_tests.rs");
 include!("placement_tests.rs");
 include!("steward_tests.rs");
+include!("stopped_tests.rs");
+
+/// While subagents of a finished run are at work, it says so, and what its
+/// agent said once they were done then stands as its result.
+#[test]
+fn a_run_shows_what_its_agent_said_once_its_subagents_were_done() {
+    use crate::agent_execution::MAX_RESULT_BYTES;
+    use crate::automations::STOPPED_WITH_IT;
+    let (mut registry, _directory, definition) = fixture();
+    let (_, firing, agent) = completed_run(&mut registry, definition);
+    let run = registry.agent_run(firing.run.unwrap()).unwrap();
+    registry
+        .automation_said_last(firing.id, "Too early".into(), 300)
+        .unwrap();
+    assert_eq!(registry.agent_run(run.id).unwrap(), run);
+
+    assert!(
+        registry
+            .automation_awaits_subagents(firing.id, 301)
+            .unwrap()
+    );
+    assert!(
+        !registry
+            .automation_awaits_subagents(firing.id, 302)
+            .unwrap(),
+        "it says so already"
+    );
+    assert!(
+        registry
+            .automation_firing(firing.id)
+            .unwrap()
+            .awaits_subagents()
+    );
+    let mut expected = run.clone();
+    expected.result.text = "é".repeat(MAX_RESULT_BYTES / 2);
+    expected.result.truncated = true;
+    registry
+        .automation_said_last(firing.id, "é".repeat(MAX_RESULT_BYTES), 303)
+        .unwrap();
+    assert_eq!(registry.agent_run(run.id).unwrap(), expected);
+    assert_eq!(
+        registry.automation_firing(firing.id).unwrap().diagnostic,
+        None
+    );
+    registry
+        .automation_said_last(firing.id, "Once more".into(), 304)
+        .unwrap();
+    assert_eq!(
+        registry.agent_run(run.id).unwrap(),
+        expected,
+        "a release tried again adds nothing"
+    );
+
+    registry
+        .automation_left_running(firing.id, &["npm test".into()], 305)
+        .unwrap();
+    registry
+        .finish_automation_release(firing.id, &agent, 306)
+        .unwrap();
+    assert_eq!(
+        registry.automation_firing(firing.id).unwrap().diagnostic,
+        Some(format!("{STOPPED_WITH_IT}npm test"))
+    );
+}
+
+/// A person who took the chat over has what follows to themselves, and a run
+/// whose chat can't be closed no longer says that it waits.
+#[test]
+fn a_run_whose_chat_was_taken_over_keeps_what_it_said() {
+    let (mut registry, _directory, definition) = fixture();
+    let (_, firing, agent) = completed_run(&mut registry, definition);
+    let run = registry.agent_run(firing.run.unwrap()).unwrap();
+    let own = |registry: &Registry| registry.automation_firing(firing.id).unwrap().diagnostic;
+    let mut waited = firing.clone();
+    waited.diagnostic = Some(SLOT_WAITED.into());
+    registry
+        .db
+        .execute(
+            "UPDATE automation_firings SET record=?2 WHERE id=?1",
+            params![firing.id.to_string(), encode(&waited).unwrap()],
+        )
+        .unwrap();
+    for now in [300, 310] {
+        assert!(
+            registry
+                .automation_awaits_subagents(firing.id, now)
+                .unwrap()
+        );
+        registry
+            .block_automation_release(firing.id, "Still there".into(), now + 1)
+            .unwrap();
+        assert_eq!(own(&registry).as_deref(), Some(SLOT_WAITED));
+    }
+
+    registry
+        .automation_awaits_subagents(firing.id, 320)
+        .unwrap();
+    registry
+        .db
+        .execute(
+            "INSERT INTO automation_detached_agents(agent) VALUES(?1)",
+            [agent.id.to_string()],
+        )
+        .unwrap();
+    registry
+        .automation_said_last(firing.id, "Theirs".into(), 321)
+        .unwrap();
+    assert_eq!(registry.agent_run(run.id).unwrap(), run);
+    registry
+        .finish_automation_release(firing.id, &agent, 322)
+        .unwrap();
+    assert_eq!(own(&registry).as_deref(), Some(SLOT_WAITED));
+}
+
+#[test]
+fn going_back_a_release_takes_back_that_subagents_are_at_work() {
+    let (mut registry, directory, definition) = fixture();
+    let (_, firing, _) = completed_run(&mut registry, definition);
+    assert!(
+        registry
+            .automation_awaits_subagents(firing.id, 300)
+            .unwrap()
+    );
+    drop(registry);
+    let path = directory.path().join("model.sqlite3");
+    assert!(Registry::downgrade_at(&path, 70).unwrap().is_some());
+    let left: Option<String> = Connection::open(&path)
+        .unwrap()
+        .query_row(
+            "SELECT json_extract(record,'$.diagnostic') FROM automation_firings WHERE id=?1",
+            [firing.id.to_string()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(left, None);
+}
 
 /// A page of runs carries a line of what each finished one said, which is
 /// read for the page and not saved with the run.

@@ -3294,11 +3294,18 @@ impl Cagents {
             Some(note) => Cow::Owned(format!("{tip}\n{note}")),
             None => tip,
         };
-        // Down goes from the tab into its pane, as Enter does.
-        let title_control =
-            crate::interaction::focused_unclaimed_key(title_control, move |event| {
+        // A key on it may be meant for the pane this one replaced: the tab
+        // then takes it, or Tab and Enter would act on it here. Otherwise Down
+        // goes from the tab into its pane, as Enter does.
+        let title_control = crate::interaction::focused_key(title_control, move |event| {
+            if self.typed_at_landing(id, event) {
+                Some(Message::Landing(
+                    super::keyboard_focus::LandingEvent::Typed(id),
+                ))
+            } else {
                 crate::interaction::is_plain_down(event).then_some(Message::FocusCard(id))
-            });
+            }
+        });
         let mut children = vec![tooltip(crate::reorder::handle(title_control, id), tip)];
         // In the workspace, the tab names its slot, and marks the one what
         // is opened next goes into.

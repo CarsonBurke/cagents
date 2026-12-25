@@ -9,6 +9,8 @@
 //! Lock order: `journal`, then `creations`, then `unheard`. The journal lock is held while a
 //! creation is admitted and while leftovers are settled, never while one
 //! runs, so settling can't touch a journal entry whose creation is under way.
+//! Letting go of an interrupted pull request checkout only borrows the store:
+//! it takes each creation's own lease first.
 
 use crate::{
     model::OperationId,
@@ -17,7 +19,7 @@ use crate::{
     repository::{
         CreateWorktreeRequest, PrWorktreeCreationConsent, RepositoryService,
         WorktreeOperationReport, WorktreeOperationState, WorktreeProgress, WorktreeProgressEvent,
-        WorktreeProgressStage, release_vanished_worktree_creations,
+        WorktreeProgressStage,
     },
     worktree_creation::{self, Issue, MAX_OPERATIONS, MAX_OPERATIONS_BYTES, Operation, Progress},
 };
@@ -185,6 +187,19 @@ impl Creations {
         }
     }
 
+    /// Lets go of what an interrupted checkout of `target` still holds; see
+    /// [`crate::pull_request_checkout::release_interrupted`].
+    pub(in crate::host) fn release_interrupted(
+        &self,
+        target: &crate::pull_request_checkout::CheckoutTarget,
+        cancel: &CancellationToken,
+    ) -> Result<(), String> {
+        // Git may take long over it, and nobody else has to wait: a creation's
+        // own lease and its unchanged journal entry guard each one.
+        let store = self.opened(&mut lock(&self.journal))?;
+        crate::pull_request_checkout::release_interrupted(store.as_ref(), target, cancel)
+    }
+
     /// Starts `request`, or answers how it is going if it already was.
     pub(in crate::host) fn start(
         self: &Arc<Self>,
@@ -212,9 +227,6 @@ impl Creations {
                 ));
             }
         }
-        // A worktree deleted here since leaves its name and folder free.
-        release_vanished_worktree_creations(store.as_ref(), &request.destination)
-            .map_err(|error| error.to_string())?;
         let token = CancellationToken::new();
         {
             let mut creations = lock(&self.creations);
@@ -298,6 +310,17 @@ impl Creations {
         match lock(&self.creations).get_mut(&operation) {
             Some(Creation::Finished { setup_waits, .. }) => std::mem::take(setup_waits),
             _ => false,
+        }
+    }
+
+    /// Lists the setup of what `operation` created as waiting again, since the
+    /// window that took it left before it could hear which commands to run.
+    /// Preparing it once more copies only what is missing.
+    pub(in crate::host) fn return_setup(&self, operation: OperationId) {
+        if let Some(Creation::Finished { setup_waits, .. }) =
+            lock(&self.creations).get_mut(&operation)
+        {
+            *setup_waits = true;
         }
     }
 
@@ -592,14 +615,15 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         assert!(waits(&creations).is_empty());
-        if let Some(Creation::Finished { setup_waits, .. }) =
-            lock(&creations.creations).get_mut(&operation)
-        {
-            *setup_waits = true;
-        }
+        creations.return_setup(operation);
         assert_eq!(waits(&creations), [(operation, true)]);
         assert!(creations.take_setup(operation));
         assert!(!creations.take_setup(operation));
+        assert!(waits(&creations).is_empty());
+        // That window left before it heard what to run.
+        creations.return_setup(operation);
+        assert_eq!(waits(&creations), [(operation, true)]);
+        assert!(creations.take_setup(operation));
         assert!(waits(&creations).is_empty());
         assert_eq!(creations.operations(true).unwrap().len(), 2);
     }

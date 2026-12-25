@@ -1,5 +1,6 @@
 use super::{
-    Handle, MIN_HANDLE, SharedHost, caller, directory, registry, resolve_id, routing_lineages,
+    Handle, MIN_HANDLE, SharedHost, caller, directory, earlier, registry, resolve_id,
+    routing_lineages,
 };
 use crate::{
     agent_execution::{
@@ -59,13 +60,21 @@ pub(in crate::host::agent_execution) fn compact(
     let (lineage, lineages) = {
         let store = registry.lock().unwrap_or_else(|p| p.into_inner());
         let lineages = routing_lineages(&store, &live, None)?;
-        let lineage = resolve_id(
-            &store,
-            &live,
-            &|id| lineages.get(&id).copied().unwrap_or(Lineage(id)),
-            &prefix,
-        )?
-        .ok_or_else(|| {
+        let find = |handle: &str| {
+            resolve_id(
+                &store,
+                &live,
+                &|id| lineages.get(&id).copied().unwrap_or(Lineage(id)),
+                handle,
+            )
+        };
+        let mut found = find(&prefix)?;
+        if found.is_none()
+            && let Some(first) = earlier(&store, &prefix)?
+        {
+            found = find(&first.to_string())?;
+        }
+        let lineage = found.ok_or_else(|| {
             format!("No session or agent matches {prefix}; list them with `cagents sessions --all`")
         })?;
         (lineage, lineages)

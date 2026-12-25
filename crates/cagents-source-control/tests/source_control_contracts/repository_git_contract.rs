@@ -6836,6 +6836,19 @@ fn a_skip_that_would_throw_changes_away_is_refused() {
     );
     assert_eq!(read("h.txt"), b"an agent's edit\n");
     fixture.git_in_work(&["checkout", "--", "h.txt"]);
+    // Such as a notebook's output, which its filter keeps out of commits.
+    fixture.git_in_work(&["config", "filter.strip.clean", "sed /^out/d"]);
+    let info = fixture.work().join(".git/info");
+    fs::create_dir_all(&info).unwrap();
+    fs::write(info.join("attributes"), "h.txt filter=strip\n").unwrap();
+    fixture.write("h.txt", b"base\nout mine\n");
+    let refused = skip(OperationKind::Rebase);
+    assert!(
+        matches!(refused, MutationOutcome::NotApplied { .. }),
+        "{refused:?}"
+    );
+    assert_eq!(read("h.txt"), b"base\nout mine\n");
+    fixture.git_in_work(&["checkout", "--", "h.txt"]);
     fixture.write("untracked.txt", b"stays\n");
     // What a submodule has checked out stays as it is through a reset.
     commit_in_sub();

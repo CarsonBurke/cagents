@@ -2,6 +2,8 @@
 use super::*;
 
 const MAX_EXCLUDE_BYTES: u64 = 4 * 1024 * 1024;
+/// How long another creation may take to write its rule.
+const EXCLUDE_LOCK_GRACE: Duration = Duration::from_secs(2);
 
 impl<E: ProcessExecutor> RepositoryService<E> {
     pub(crate) fn managed_primary_checkout(
@@ -221,8 +223,24 @@ impl<E: ProcessExecutor> RepositoryService<E> {
             .map_err(|error| ValidationError::Io(error.to_string()))?;
         let info = fs_safety::create_directories_beneath(&common, Path::new("info"), 0o777)
             .map_err(|error| ValidationError::Io(error.to_string()))?;
-        let mut lock = GitFileLock::acquire_beneath(&info, OsStr::new("exclude"))
-            .map_err(ValidationError::Io)?;
+        let deadline = Instant::now() + EXCLUDE_LOCK_GRACE;
+        let mut lock = loop {
+            match GitFileLock::acquire_beneath(&info, OsStr::new("exclude")) {
+                Ok(lock) => break lock,
+                Err(_) if Instant::now() < deadline && !cancellation.is_cancelled() => {
+                    thread::sleep(Duration::from_millis(20));
+                }
+                Err(error) => return Err(ValidationError::Io(error).into()),
+            }
+        };
+        // Another creation may have written the rule since the first query.
+        let output = self.run(&check, cancellation)?;
+        if output.success {
+            return Ok(());
+        }
+        if output.exit_code != Some(1) {
+            return Err(git_failure(&check, output).into());
+        }
         let mut bytes = match fs_safety::open_beneath(&lock.parent, Path::new("exclude")) {
             Ok(mut file) => {
                 if !file
@@ -246,7 +264,7 @@ impl<E: ProcessExecutor> RepositoryService<E> {
             )
             .into());
         }
-        // The first effective query already said this directory is visible.
+        // The query under the lock said this directory is visible.
         // A matching earlier line can have been cancelled by a later negation.
         // If our exact rule is already last, a higher-precedence .gitignore is
         // overriding it; preserve that file and refuse instead of adding copies.
@@ -522,6 +540,63 @@ mod tests {
         );
         assert_eq!(fs::read(&foreign).unwrap(), b"preserve");
         assert!(fs::symlink_metadata(&exclude).unwrap().is_symlink());
+        assert!(!root.join(".git/info/exclude.lock").exists());
+    }
+
+    /// Writes the rule another creation needs too, right after the first
+    /// query found it missing.
+    struct RuleArrives {
+        exclude: PathBuf,
+        written: std::sync::atomic::AtomicBool,
+    }
+
+    impl ProcessExecutor for RuleArrives {
+        fn execute(
+            &self,
+            command: &CommandSpec,
+            cancellation: &CancellationToken,
+        ) -> Result<ProcessOutput, ProcessFailure> {
+            let output = SystemProcessExecutor.execute(command, cancellation);
+            if command
+                .arguments
+                .iter()
+                .any(|argument| argument == "check-ignore")
+                && !self
+                    .written
+                    .swap(true, std::sync::atomic::Ordering::Relaxed)
+            {
+                fs::write(&self.exclude, "/.worktrees/\n").unwrap();
+            }
+            output
+        }
+    }
+
+    #[test]
+    fn a_rule_another_creation_just_wrote_is_enough() {
+        let Some(_git_fixture) = isolated_git_test(concat!(
+            module_path!(),
+            "::a_rule_another_creation_just_wrote_is_enough"
+        )) else {
+            return;
+        };
+        let (_directory, root) = fixture();
+        fs::create_dir_all(root.join(".git/info")).unwrap();
+        let exclude = root.join(".git/info/exclude");
+        let service = RepositoryService::new(
+            "git",
+            Arc::new(RuleArrives {
+                exclude: exclude.clone(),
+                written: std::sync::atomic::AtomicBool::new(false),
+            }),
+        );
+        service
+            .ensure_managed_directory_ignored(
+                &root,
+                &root.join(".worktrees"),
+                &CancellationToken::new(),
+            )
+            .unwrap();
+        assert_eq!(fs::read_to_string(&exclude).unwrap(), "/.worktrees/\n");
         assert!(!root.join(".git/info/exclude.lock").exists());
     }
 
