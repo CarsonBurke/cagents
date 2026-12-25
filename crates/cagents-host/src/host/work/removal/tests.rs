@@ -436,6 +436,9 @@ fn one_judgement_covers_a_plan_and_a_clearing() {
     let (_, judgement) = judged();
     assert!(judgement.discarded.is_some());
     assert_eq!(judgement.discarded, stays());
+    let copy = store.join("discard-one/0");
+    let copies = format!("draft from {}", copy.display());
+    assert_eq!(judgement.copies, Some(copies));
     assert_eq!(judgement.reasons(), Vec::<String>::new());
     std::fs::remove_dir_all(store).unwrap();
 

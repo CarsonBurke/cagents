@@ -87,10 +87,12 @@ pub struct Review {
 pub struct Judgement {
     /// Changes wait in the stash for this worktree, or that can't be told.
     pub stash: Option<String>,
-    /// Files discarded there that Undo can still put back and that go with it,
-    /// or that this can't be told. Only of a plan: a review says so in
+    /// Files discarded there can't be put back once it is gone, or whether there
+    /// are any can't be told. Only of a plan: a review says so in
     /// [`Content::WithDiscards`].
     pub discarded: Option<String>,
+    /// Where the copies of those files are, for a person to copy what they need.
+    pub copies: Option<String>,
     /// Why landed work isn't known to be in the project's default branch.
     pub elsewhere: Option<String>,
     /// An open pull request that merges into the worktree's branch.

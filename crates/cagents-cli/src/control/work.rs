@@ -720,20 +720,27 @@ fn remove(
     })
 }
 
-/// What to do where the daemon would refuse with `keep`, as discarded files that
-/// Undo could still put back would go. Neither `--yes` nor `--snapshot` helps
-/// then, so neither is suggested.
+/// What to do where the daemon would refuse with `keep`, as files discarded there
+/// couldn't be put back. Neither `--yes` nor `--snapshot` helps then, so neither
+/// is suggested.
 fn undo_lost_stops(
     plan: &RemovalPlan,
     judgement: Option<&Judgement>,
     keep: Keep,
-) -> Option<&'static str> {
-    (keep != Keep::Discard
-        && !matches!(plan.inspection.verdict, Verdict::Blocked(_))
-        && judgement?.discarded.is_some())
-    .then_some(
-        "To keep files discarded there, put them back with Undo first. Pass --discard --yes to remove the worktree without them and without anything unsaved in it",
-    )
+) -> Option<String> {
+    let judgement = judgement?;
+    judgement.discarded.as_ref()?;
+    if keep == Keep::Discard || matches!(plan.inspection.verdict, Verdict::Blocked(_)) {
+        return None;
+    }
+    let keeping = judgement.copies.as_ref().map_or_else(String::new, |copies| {
+        format!(
+            "To keep any, choose Undo in the window you discarded them in, if it is still open, or copy them: {copies}. "
+        )
+    });
+    Some(format!(
+        "{keeping}Pass --discard --yes to remove the worktree without them and without anything unsaved in it"
+    ))
 }
 
 /// A removal's failed request. Without an answer it may still be running.

@@ -26,6 +26,7 @@ pub(super) fn judge(
         stash: stashed(&repository, inspection, cancellation),
         // A review says this in its content, which its token binds.
         discarded: None,
+        copies: None,
         elsewhere: landing::elsewhere(snapshot, inspection, cancellation)
             .unwrap_or_else(|error| Some(format!("the default branch can't be read: {error}"))),
         base_of: snapshot

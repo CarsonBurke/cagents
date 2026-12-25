@@ -105,7 +105,7 @@ impl Handle {
             &plan.inspection,
             &self.0.cancellation,
         );
-        judgement.discarded = discards::ensure_none(&plan.inspection.path).err();
+        discards::judge(&plan.inspection.path, &mut judgement);
         Ok((plan, judgement))
     }
 

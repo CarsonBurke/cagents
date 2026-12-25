@@ -6,7 +6,9 @@ use std::{collections::BTreeSet, os::unix::ffi::OsStrExt, path::Path};
 use cagents_source_control::DiscardedFile;
 
 use super::{DISCARDING, analysis};
-use crate::{hidden_text::reveal_line, repository::RepositoryService};
+use crate::{
+    hidden_text::reveal_line, repository::RepositoryService, worktree_deletion::Judgement,
+};
 
 /// How many files a sentence names.
 const NAMED: usize = 3;
@@ -109,7 +111,19 @@ pub(in crate::host::work) fn ensure_none(path: &Path) -> Result<(), String> {
     }
 }
 
-/// The same for a person at a terminal, with the ways out.
+/// Says in `judgement`, which is of a plan, what [`ensure_none`] would refuse.
+pub(super) fn judge(path: &Path, judgement: &mut Judgement) {
+    match Discards::in_worktree(path) {
+        Ok(discards) => {
+            let lost = discards.lost();
+            judgement.copies = lost.is_some().then(|| discards.copies());
+            judgement.discarded = lost.map(|lost| format!("it {lost}"));
+        }
+        Err(error) => judgement.discarded = Some(error),
+    }
+}
+
+/// [`ensure_none`] for a person at a terminal, with the ways out.
 pub(super) fn ensure_none_or_discard(path: &Path) -> Result<(), String> {
     let discards = Discards::in_worktree(path)
         .map_err(|error| format!("Removal is refused: {error}. `--discard` {DISCARDING}"))?;

@@ -1022,7 +1022,10 @@ fn a_plan_says_what_speaks_for_the_branch() {
     );
     let judgement = Judgement {
         stash: Some("it has changes stashed on its branch".into()),
-        discarded: Some("it keeps 2 discarded files for Undo, which would be lost with it".into()),
+        discarded: Some(
+            "it keeps 2 discarded files, a and b, which can't be put back afterwards".into(),
+        ),
+        copies: Some("a from /kept/0, b from /kept/1".into()),
         elsewhere: Some("it landed in origin/part-1, not in the default branch".into()),
         base_of: Some(13),
         unread: Some("its pull requests haven't been read".into()),
@@ -1035,7 +1038,7 @@ fn a_plan_says_what_speaks_for_the_branch() {
             "It landed in origin/part-1, not in the default branch.",
             "Open pull request #13 merges into its branch.",
             "Its pull requests haven't been read.",
-            "It keeps 2 discarded files for Undo, which would be lost with it.",
+            "It keeps 2 discarded files, a and b, which can't be put back afterwards.",
         ]
     );
     assert_eq!(said(&plan, None), [UNJUDGED]);
@@ -1051,11 +1054,18 @@ fn a_plan_says_what_speaks_for_the_branch() {
         for keep in [Keep::Nothing, Keep::Snapshot] {
             let stops = undo_lost_stops(&plan, Some(&judgement), keep).unwrap();
             assert!(stops.contains("--discard --yes"), "{stops}");
+            assert!(stops.contains("copy them: a from /kept/0, b"), "{stops}");
         }
         assert_eq!(
             undo_lost_stops(&plan, Some(&judgement), Keep::Discard),
             None
         );
+        let unread = Judgement {
+            copies: None,
+            ..judgement.clone()
+        };
+        let stops = undo_lost_stops(&plan, Some(&unread), Keep::Nothing).unwrap();
+        assert!(stops.starts_with("Pass --discard --yes"), "{stops}");
         let none = Judgement::default();
         assert_eq!(undo_lost_stops(&plan, Some(&none), Keep::Nothing), None);
     }
@@ -1073,7 +1083,9 @@ fn a_plan_says_what_speaks_for_the_branch() {
 fn a_removal_repeats_what_spoke_for_the_branch() {
     let judgement = Judgement {
         stash: Some("it has changes stashed on its branch".into()),
-        discarded: Some("it keeps 1 discarded file for Undo, which would be lost with it".into()),
+        discarded: Some(
+            "it keeps 1 discarded file, draft, which can't be put back afterwards".into(),
+        ),
         unread: Some("its pull requests haven't been read".into()),
         ..Judgement::default()
     };
@@ -1089,7 +1101,7 @@ fn a_removal_repeats_what_spoke_for_the_branch() {
         human.lines().skip(1).map(str::to_owned).collect::<Vec<_>>()
     };
     const STASHED: &str = "It has changes stashed on its branch.";
-    const UNDO: &str = "It keeps 1 discarded file for Undo, which would be lost with it.";
+    const UNDO: &str = "It keeps 1 discarded file, draft, which can't be put back afterwards.";
     const DELETED: &str = "Deleted branch fix/login";
     assert_eq!(said(None, Some(&judgement)), [STASHED, UNDO]);
     assert_eq!(

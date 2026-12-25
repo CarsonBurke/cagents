@@ -716,6 +716,7 @@ pub(super) fn nothing_to_show(answer: &Answer) -> bool {
             Some(Judgement {
                 stash: None,
                 discarded: None,
+                copies: _,
                 // These are about a branch that could go.
                 elsewhere: _,
                 base_of: _,
