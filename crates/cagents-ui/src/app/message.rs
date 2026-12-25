@@ -510,12 +510,18 @@ pub enum Message {
         window: window::Id,
         size: iced::Size,
     },
+    /// Where a window has settled, where the system says so.
+    WindowMoved {
+        window: window::Id,
+        position: iced::Point,
+    },
     WindowEdgeState {
         window: window::Id,
-        filled: bool,
+        fill: window_lifecycle::WindowFill,
+        tiled: bool,
         right_edge_tiled: bool,
     },
-    WindowFilled(window::Id, bool),
+    WindowFilled(window::Id, window_lifecycle::WindowFill),
     ActivateUi {
         token: Option<String>,
     },

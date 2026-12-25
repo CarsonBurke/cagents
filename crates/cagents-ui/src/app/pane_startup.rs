@@ -772,10 +772,12 @@ impl Cagents {
         };
         iced::window::is_maximized(window)
             .then(move |maximized| {
-                iced::window::mode(window)
-                    .map(move |mode| maximized || mode == iced::window::Mode::Fullscreen)
+                iced::window::mode(window).map(move |mode| window_lifecycle::WindowFill {
+                    maximized,
+                    fullscreen: mode == iced::window::Mode::Fullscreen,
+                })
             })
-            .map(move |filled| cosmic::Action::App(Message::WindowFilled(window, filled)))
+            .map(move |fill| cosmic::Action::App(Message::WindowFilled(window, fill)))
     }
 
     /// The most panes the person lets share the workspace's width.
