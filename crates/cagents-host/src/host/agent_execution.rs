@@ -658,6 +658,24 @@ fn spawn_spec(
     let mut selected = spec.clone();
     let model = registry.lock().unwrap_or_else(|p| p.into_inner()).model()?;
     let project = crate::project_location::resolve(&spec.target.repository, Some(&model))?;
+    if matches!(destination, Destination::New(_))
+        && let Some(checkout) = spec
+            .target
+            .channel()
+            .and_then(|id| model.channel(id))
+            .filter(|channel| channel.repository == project.key)
+            .and_then(|channel| channel.checkout.as_deref())
+            .filter(|checkout| *checkout == spec.target.directory.as_path())
+        && !matches!(
+            crate::workspace_model::canonical_checkout(&project.key, checkout),
+            Ok(Some(_))
+        )
+    {
+        return Err(format!(
+            "The channel's worktree {} is no longer available; pass --directory to start elsewhere",
+            checkout.display()
+        ));
+    }
     selected.target.directory =
         std::fs::canonicalize(&spec.target.directory).map_err(|e| e.to_string())?;
     // A saved conversation goes on where it was, which its provider files it

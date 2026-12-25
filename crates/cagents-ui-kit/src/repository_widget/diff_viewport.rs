@@ -669,12 +669,10 @@ impl RepositoryRuntime {
             self.fail_file_open(card, file.path, &error);
             return Task::none();
         }
-        let diff_basis = basis.unwrap_or_else(|| {
-            if file.unstaged {
-                DiffBasis::IndexToWorktree
-            } else {
-                DiffBasis::HeadToIndex
-            }
+        let diff_basis = basis.unwrap_or(if file.unstaged {
+            DiffBasis::IndexToWorktree
+        } else {
+            DiffBasis::HeadToIndex
         });
         let path = file.path.clone();
         let reopening = self.selected.as_ref().is_some_and(|file| file.path == path);
