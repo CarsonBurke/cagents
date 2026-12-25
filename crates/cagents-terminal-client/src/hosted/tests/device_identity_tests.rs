@@ -62,6 +62,11 @@ impl BoundBridge {
     }
 }
 
+/// What a view offers a daemon on another device, which that answers in kind.
+fn offered() -> Capabilities {
+    Capabilities::only(Capability::DeviceIdentity).with(Capability::DaemonLeaving)
+}
+
 fn device_id() -> DeviceId {
     uuid::Uuid::new_v4().to_string().parse().unwrap()
 }
@@ -87,10 +92,7 @@ fn bound_device_initial_attach_refuses_older_daemon_before_resuming() {
     let hello = read_hello::<ClientEnvelope>(&mut stream, MAX_FRAME_BYTES)
         .unwrap()
         .unwrap();
-    assert_eq!(
-        hello.capabilities.unwrap(),
-        Some(Capabilities::only(Capability::DeviceIdentity))
-    );
+    assert_eq!(hello.capabilities.unwrap(), Some(offered()));
     assert_eq!(hello.device_id, Some(expected));
     assert!(matches!(
         &hello.envelope.request,
@@ -148,10 +150,7 @@ fn bound_device_initial_spawn_refuses_older_daemon_before_resuming() {
     let hello = read_hello::<ClientEnvelope>(&mut stream, MAX_FRAME_BYTES)
         .unwrap()
         .unwrap();
-    assert_eq!(
-        hello.capabilities.unwrap(),
-        Some(Capabilities::only(Capability::DeviceIdentity))
-    );
+    assert_eq!(hello.capabilities.unwrap(), Some(offered()));
     assert_eq!(hello.device_id, Some(expected));
     assert!(matches!(
         &hello.envelope.request,
@@ -196,7 +195,7 @@ fn bound_device_matching_daemon_attaches_and_preserves_reconnect_cursors() {
         HostedTerminalHandle::connect_at(bridge.socket.clone(), terminal_id, None, |_| {}).unwrap();
 
     let daemon_proof = proof("matching-daemon");
-    let identity = Capabilities::only(Capability::DeviceIdentity);
+    let identity = offered();
 
     // Initial connection: Connect withholds resume until identity is verified,
     // then Attach replays from (0, 0).
@@ -411,7 +410,7 @@ fn bound_device_attach_or_spawn_attaches_existing_after_identity_verification() 
     handle.input(b"after-attach".to_vec()).unwrap();
 
     let daemon_proof = proof("matching-spawn-existing");
-    let identity = Capabilities::only(Capability::DeviceIdentity);
+    let identity = offered();
     let mut stream = accept_connection(&bridge.listener);
     let hello = read_hello::<ClientEnvelope>(&mut stream, MAX_FRAME_BYTES)
         .unwrap()
@@ -520,7 +519,7 @@ fn bound_device_attach_or_spawn_spawns_when_probe_returns_not_found() {
     handle.input(b"after-spawn".to_vec()).unwrap();
 
     let daemon_proof = proof("matching-spawn-new");
-    let identity = Capabilities::only(Capability::DeviceIdentity);
+    let identity = offered();
     let mut stream = accept_connection(&bridge.listener);
     let hello = read_hello::<ClientEnvelope>(&mut stream, MAX_FRAME_BYTES)
         .unwrap()
@@ -582,12 +581,6 @@ fn bound_device_attach_or_spawn_spawns_when_probe_returns_not_found() {
         visibility.request,
         ClientRequest::SetVisibility { terminal_id: id, .. } if id == terminal_id
     ));
-    let input: ClientEnvelope = read_frame(&mut stream).unwrap().unwrap();
-    assert!(matches!(
-        input.request,
-        ClientRequest::Input { terminal_id: id, bytes } if id == terminal_id && bytes == *b"after-spawn"
-    ));
-
     write_frame(
         &mut stream,
         &ServerEnvelope {
@@ -604,6 +597,11 @@ fn bound_device_attach_or_spawn_spawns_when_probe_returns_not_found() {
     .unwrap();
 
     handle.wait_until_attached(Duration::from_secs(2)).unwrap();
+    let input: ClientEnvelope = read_frame(&mut stream).unwrap().unwrap();
+    assert!(matches!(
+        input.request,
+        ClientRequest::Input { terminal_id: id, bytes } if id == terminal_id && bytes == *b"after-spawn"
+    ));
     assert_eq!(handle.proof(), Some(daemon_proof));
     assert!(
         handle
@@ -626,10 +624,7 @@ fn unbound_legacy_profile_preserves_initial_connect_resume_with_older_daemon() {
     let hello = read_hello::<ClientEnvelope>(&mut stream, MAX_FRAME_BYTES)
         .unwrap()
         .unwrap();
-    assert_eq!(
-        hello.capabilities.unwrap(),
-        Some(Capabilities::only(Capability::DeviceIdentity))
-    );
+    assert_eq!(hello.capabilities.unwrap(), Some(offered()));
     assert_eq!(hello.device_id, None);
     assert_eq!(
         hello.envelope.request,
@@ -751,7 +746,7 @@ fn bound_device_rejects_unsolicited_resume_in_connected() {
     ));
 
     let daemon_proof = proof("unsolicited-resume-daemon");
-    let identity = Capabilities::only(Capability::DeviceIdentity);
+    let identity = offered();
     write_frame(
         &mut stream,
         &identity.with_device_id(
@@ -996,7 +991,7 @@ fn bound_device_attach_or_spawn_fails_on_non_not_found_probe_error() {
     .unwrap();
 
     let daemon_proof = proof("probe-unavail-daemon");
-    let identity = Capabilities::only(Capability::DeviceIdentity);
+    let identity = offered();
     let mut stream = accept_connection(&bridge.listener);
     let hello = read_hello::<ClientEnvelope>(&mut stream, MAX_FRAME_BYTES)
         .unwrap()
@@ -1092,7 +1087,7 @@ fn bound_device_retry_shared_spawns_retry_when_probe_returns_not_found() {
     .unwrap();
 
     let daemon_proof = proof("retry-shared-daemon");
-    let identity = Capabilities::only(Capability::DeviceIdentity);
+    let identity = offered();
     let mut stream = accept_connection(&bridge.listener);
     let hello = read_hello::<ClientEnvelope>(&mut stream, MAX_FRAME_BYTES)
         .unwrap()
