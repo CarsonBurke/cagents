@@ -8,7 +8,7 @@ use std::{
 /// Whether a provider may be reachable: false only where the computer has no
 /// route out, as while its Wi-Fi is off. A route says nothing of what lies
 /// beyond it, so asking the provider is what tells for certain. A test decides
-/// for itself with [`OFFLINE`], whatever the network of the computer it runs on.
+/// for itself with `OFFLINE`, whatever the network of the computer it runs on.
 pub(in crate::host) fn may_connect() -> bool {
     #[cfg(test)]
     if OFFLINE.load(std::sync::atomic::Ordering::Relaxed) {
