@@ -1025,10 +1025,11 @@ fn look_up_others<E: crate::repository::ProcessExecutor>(
         let answers = if refresh {
             gh.refresh_branch_heads(&snapshot.repository, &ask, cancellation)
         } else {
-            gh.resolve_branch_heads(&snapshot.repository, &ask, cancellation)
+            gh.resolve_changed_branch_heads(&snapshot.repository, &ask, &[], cancellation)
         };
         let read = reading.finish();
-        for (head, answer) in ask.into_iter().zip(answers) {
+        for (head, (answer, shared_at)) in ask.into_iter().zip(answers) {
+            let read = shared_at.map_or(read, |at| read.map(|read| read.shared_at(at)));
             let merged = memory
                 .others
                 .get(&head.branch)
