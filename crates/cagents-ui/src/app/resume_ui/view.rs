@@ -68,8 +68,10 @@ pub(super) fn header_height(places: bool) -> f32 {
 /// as expected; and its last exchange. Kept whatever the chosen row holds, so
 /// the panel's edge stays put while the selection moves.
 const DETAILS_HEIGHT: f32 = 4.0 * design::LINE_CAPTION + 4.0 * space::XXS + space::S;
-/// Lines of a prompt the preview shows in its bubble.
+/// Lines of a prompt the preview shows in its bubble, and characters that fit
+/// in them in the narrowest preview.
 const PROMPT_LINES: usize = 4;
+const PROMPT_IN_VIEW: usize = 140;
 
 pub(super) fn results_id() -> widget::Id {
     widget::Id::new("conversation-resume.results")
@@ -797,17 +799,26 @@ impl Cagents {
         shown += usize::from(last.is_some()) + usize::from(reply.is_some());
         // What the search found it by, unless the messages around it show that.
         let passage = Search::of(state).and_then(|search| {
-            let beside = [first, last, reply].map(Option::unwrap_or_default);
+            let prompts = [first, last].map(|prompt| in_view(prompt.unwrap_or_default()));
+            let beside: [&str; 3] = [&prompts[0], &prompts[1], reply.unwrap_or_default()];
             search.said_beside(row, summary, &beside)
         });
-        shown += usize::from(passage.is_some());
+        // It can be from one of those, further on than its bubble shows.
+        let apart = passage.as_ref().is_some_and(|(_, passage)| {
+            let passage = passage.trim_matches('…');
+            ![first, last].into_iter().flatten().any(|prompt| {
+                let words: Vec<_> = prompt.split_whitespace().collect();
+                words.join(" ").contains(passage)
+            })
+        });
+        shown += usize::from(apart);
         let between = (summary.messages() as usize).saturating_sub(shown);
         if let Some((by_reader, passage)) = passage {
-            let passage = crate::ui_controls::fade_text(passage).lines(PROMPT_LINES);
+            let passage = marked(&passage, &state.query);
             parts.push(if by_reader {
                 bubble(passage)
             } else {
-                passage.width(Length::Fill).into()
+                widget::container(passage).width(Length::Fill).into()
             });
         }
         if between > 0 && !parts.is_empty() {
@@ -964,7 +975,8 @@ impl<'a> Search<'a> {
         let passage = |texts: &[&str]| self.query.passage(&row.keys, texts, &[], ROW_LEAD);
         let summary = row.summary.as_deref();
         let heard = self.heard.passages(row).iter();
-        // Last, so a row's line stays as it is once the daemon answers.
+        // Last, so of lines that say as much a row keeps the one it had once
+        // the daemon answers.
         let said: Vec<_> = summary
             .into_iter()
             .flat_map(said)
@@ -982,6 +994,40 @@ impl<'a> Search<'a> {
     }
 }
 
+/// The start of a `prompt` that its bubble shows however narrow it is.
+fn in_view(prompt: &str) -> String {
+    let lines: Vec<_> = prompt.lines().take(PROMPT_LINES).collect();
+    lines.join("\n").chars().take(PROMPT_IN_VIEW).collect()
+}
+
+/// A short `passage` of a message, all of it, with the words of `query` set as
+/// a row sets them.
+fn marked<'a>(passage: &str, query: &str) -> Element<'a, Message> {
+    type Span = iced::advanced::text::Span<'static, (), iced::Font>;
+    let accent = design::accent_color(&cosmic::theme::active());
+    let bold = iced::Font {
+        weight: iced::font::Weight::Bold,
+        ..cosmic::font::default()
+    };
+    let mut spans: Vec<Span> = Vec::new();
+    let mut end = 0;
+    for range in written_ranges(passage, query.trim()) {
+        spans.push(Span::new(passage[end..range.start].to_owned()));
+        end = range.end;
+        let word = Span::new(passage[range].to_owned());
+        spans.push(word.font(bold).color(accent));
+    }
+    spans.push(Span::new(passage[end..].to_owned()));
+    iced::widget::rich_text(spans)
+        .size(design::TEXT_BODY)
+        .font(cosmic::font::default())
+        .line_height(iced::widget::text::LineHeight::Absolute(
+            design::LINE_BODY.into(),
+        ))
+        .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
+        .into()
+}
+
 /// One of the reader's messages, in the chat pane's bubble on its right.
 fn prompt_bubble(text: &str) -> Element<'_, Message> {
     let (text, limit) = scan::shown_excerpt(text);
@@ -992,7 +1038,7 @@ fn prompt_bubble(text: &str) -> Element<'_, Message> {
     )
 }
 
-fn bubble(text: FadeText<'_>) -> Element<'_, Message> {
+fn bubble<'a>(text: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
     widget::container(
         widget::container(text)
             .class(design::surface(
