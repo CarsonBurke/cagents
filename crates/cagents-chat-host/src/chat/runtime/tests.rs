@@ -6647,6 +6647,9 @@ fn a_search_reads_the_whole_of_a_saved_conversation() {
         );
         assert!(Instant::now() < deadline, "the start was never read");
         from = Start::Before(found.next);
+        // A search is a visible window's, which reads each page as it comes;
+        // the next is asked for only then.
+        handle.snapshot(None);
         std::thread::sleep(Duration::from_millis(5));
     };
     assert_eq!(found.matches[0].item, "said");
