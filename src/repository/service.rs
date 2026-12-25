@@ -3042,6 +3042,7 @@ impl<E: ProcessExecutor> RepositoryService<E> {
                     "--name-only",
                     "--no-renames",
                     "--ignore-submodules=none",
+                    "--diff-filter=ACDMRT",
                     "-z",
                     base,
                     "--",
