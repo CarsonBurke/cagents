@@ -1704,6 +1704,7 @@ impl Cagents {
                         text.push('\n');
                     }
                     text.push_str(provided);
+                    runtime.placed_offer = Some(provided.clone());
                     runtime.replace_draft(text_editor::Content::with_text(&text));
                     runtime.adopt_recalled_prompt();
                 }

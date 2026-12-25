@@ -4748,6 +4748,9 @@ pub(super) struct Runtime {
     /// Why something tried in this pane didn't happen, told at the
     /// composer rather than as a failure; see [`composer_note`].
     composer_notes: composer_note::Notes,
+    /// The provider's suggested draft this window has put in the composer.
+    /// The reader has edited, sent or cleared it there since.
+    placed_offer: Option<String>,
     /// A Send was turned away because another window started the
     /// conversation, which says so again once this composer gives way to it.
     /// Unlike the note, it outlives what changes the draft, such as a paste.

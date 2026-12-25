@@ -8003,71 +8003,158 @@ fn returned_draft(step: &Step) -> Option<&str> {
     })
 }
 
-/// A text OMP offered for the message box is offered until it is used, or
-/// until its conversation is left.
+/// Has an extension suggest `text` for the message box.
+fn suggest(adapter: &mut Omp, text: &str) -> Step {
+    adapter
+        .receive(json!({"type":"extension_ui_request","id":"draft",
+            "method":"set_editor_text","text":text}))
+        .unwrap()
+}
+
+/// What the message box is offered once `step` is published over `stored`.
+fn offered(stored: &mut chat::Snapshot, step: Step) -> Option<String> {
+    crate::chat::runtime::project_events_for_test(stored, step.events);
+    stored.composer.clone()
+}
+
+/// A text OMP offers for the message box stays on offer until the reader sends
+/// it: a refusal, other words or another conversation leave it there.
 #[test]
-fn an_offered_draft_goes_once_used_or_once_its_conversation_is_left() {
-    let offer = |text: &str| json!({"type":"extension_ui_request","id":"draft","method":"set_editor_text","text":text});
+fn an_offered_draft_goes_once_the_reader_has_sent_it() {
     for mode in [PromptMode::Send, PromptMode::Queue, PromptMode::Steer] {
         let mut stored = chat::Snapshot::default();
-        let mut follow = |step: Step| {
-            crate::chat::runtime::project_events_for_test(&mut stored, step.events);
-            stored.composer.clone()
-        };
         let mut adapter = working_adapter();
         if mode == PromptMode::Send {
             adapter.activity.end_turn();
         }
-        let suggested = Some("Fix the flaky test".to_owned());
-        assert_eq!(
-            follow(adapter.receive(offer("Fix the flaky test")).unwrap()),
-            suggested
-        );
-
-        // Refused, it is still to be used.
-        let (sent, step) = hand(&mut adapter, "Fix the flaky test", mode);
-        assert_eq!(follow(step), suggested, "{mode:?}");
-        let refused = adapter.receive(answer(&sent, Some("Not now"))).unwrap();
-        assert_eq!(follow(refused), suggested, "{mode:?}");
-
-        let (sent, step) = hand(&mut adapter, "Fix the flaky test", mode);
-        assert_eq!(follow(step), suggested, "{mode:?}");
-        let taken = adapter.receive(answer(&sent, None)).unwrap();
-        assert_eq!(follow(taken), None, "{mode:?}");
-        if mode == PromptMode::Send {
-            let changed = change_conversation(&mut adapter, &queues(&[], &[]));
-            assert_eq!(follow(changed), None);
+        let text = "Fix the flaky test";
+        let suggested = Some(text.to_owned());
+        let step = suggest(&mut adapter, text);
+        assert_eq!(offered(&mut stored, step), suggested);
+        for (said, refusal, left) in [
+            (text, Some("Not now"), &suggested),
+            ("Fix the flaky test, and say why", None, &None),
+        ] {
+            let (sent, step) = hand(&mut adapter, said, mode);
+            assert_eq!(offered(&mut stored, step), suggested, "{mode:?} {said}");
+            let answered = adapter.receive(answer(&sent, refusal)).unwrap();
+            assert_eq!(&offered(&mut stored, answered), left, "{mode:?} {said}");
         }
     }
+}
 
+#[test]
+fn an_offered_draft_outlasts_what_does_not_send_it() {
+    let text = "Go on with the parser";
+    let suggested = Some(text.to_owned());
     let mut stored = chat::Snapshot::default();
-    let mut follow = |step: Step| {
-        crate::chat::runtime::project_events_for_test(&mut stored, step.events);
-        stored.composer.clone()
-    };
     let mut adapter = working_adapter();
     adapter.activity.end_turn();
-    // A command can offer a text before OMP answers the command itself.
+    // A command can suggest a text before OMP answers the command itself.
     let command = adapter
         .command(Command::Slash {
             command: "/handoff".into(),
         })
-        .unwrap()
-        .writes
-        .remove(0);
-    follow(adapter.receive(offer("Go on with the parser")).unwrap());
-    let first = Some("Go on with the parser".to_owned());
+        .unwrap();
+    let step = suggest(&mut adapter, text);
+    assert_eq!(offered(&mut stored, step), suggested);
+    let step = adapter.receive(answer(&command.writes[0], None)).unwrap();
+    assert_eq!(offered(&mut stored, step), suggested);
+    // An extension can start a conversation OMP names only later.
+    for id in ["another", "another", "third"] {
+        let step = change_conversation(&mut adapter, &json!({"sessionId":id}));
+        assert_eq!(offered(&mut stored, step), suggested, "{id}");
+    }
+
+    // Another agent's message is not the reader's, whatever it says.
+    let mut adapter = working_adapter();
+    adapter.activity.end_turn();
+    let step = suggest(&mut adapter, text);
+    assert_eq!(offered(&mut stored, step), suggested);
+    let sent = adapter
+        .courier_prompt(Command::Prompt {
+            text: text.into(),
+            attachments: Vec::new(),
+            mode: PromptMode::Send,
+        })
+        .unwrap();
+    let step = adapter.receive(answer(&sent.writes[0], None)).unwrap();
+    assert_eq!(offered(&mut stored, step), suggested);
+
+    let mut adapter = working_adapter();
+    adapter.activity.end_turn();
+    let step = suggest(&mut adapter, text);
+    assert_eq!(offered(&mut stored, step), suggested);
+    let (sent, _) = hand(&mut adapter, "My own draft first", PromptMode::Send);
+    let step = adapter.receive(answer(&sent, None)).unwrap();
+    assert_eq!(offered(&mut stored, step), suggested);
+    // A newer suggestion replaces it.
+    let step = suggest(&mut adapter, "Go on with the lexer");
     assert_eq!(
-        follow(adapter.receive(answer(&command, None)).unwrap()),
-        first
+        offered(&mut stored, step).as_deref(),
+        Some("Go on with the lexer")
     );
-    // It was for the conversation the command started, named only now.
-    let none = queues(&[], &[]);
-    assert_eq!(follow(change_conversation(&mut adapter, &none)), first);
-    // OMP names the same conversation again, then another.
-    assert_eq!(follow(change_conversation(&mut adapter, &none)), first);
-    let third = change_conversation(&mut adapter, &json!({"sessionId":"third"}));
-    assert_eq!(follow(third), None);
+}
+
+/// A steer a Stop overtook uses the offer once it is known that OMP has it.
+#[test]
+fn a_stopped_steer_uses_the_offered_draft_only_if_it_arrived() {
+    for arrived in [false, true] {
+        let mut stored = chat::Snapshot::default();
+        let mut adapter = working_adapter();
+        observe_queue(&mut adapter, queues(&[], &[]));
+        let suggested = Some("Check the docs".to_owned());
+        let step = suggest(&mut adapter, "Check the docs");
+        assert_eq!(offered(&mut stored, step), suggested);
+        let (steer, _) = hand(&mut adapter, "Check the docs", PromptMode::Steer);
+        let stop = adapter.interrupt_by_reader().unwrap();
+        let step = adapter
+            .receive(restored(&stop.writes[0], &[], &[]))
+            .unwrap();
+        assert_eq!(offered(&mut stored, step), suggested);
+        let both = adapter.receive(answer(&steer, None)).unwrap();
+        let listed: &[&str] = if arrived { &["Check the docs"] } else { &[] };
+        let known = state(&mut adapter, &both, &queues(listed, &[]));
+        assert_eq!(offered(&mut stored, both), suggested);
+        assert_eq!(settled(&known, &steer).unwrap().is_ok(), arrived);
+        assert_eq!(
+            offered(&mut stored, known),
+            suggested.filter(|_| !arrived),
+            "{arrived}"
+        );
+    }
+}
+
+/// What the reader wrote is nowhere else, so nothing replaces it.
+#[test]
+fn returned_messages_and_a_suggestion_are_both_offered() {
+    let mut stored = chat::Snapshot::default();
+    let mut adapter = working_adapter();
+    let step = suggest(&mut adapter, "Go on with the parser");
+    offered(&mut stored, step);
+    let mut change = |adapter: &mut Omp, said: &str, id: &str| {
+        let (sent, _) = hand(adapter, said, PromptMode::Queue);
+        adapter.receive(answer(&sent, None)).unwrap();
+        let mut data = queues(&[], &[]);
+        data["sessionId"] = id.into();
+        let step = change_conversation(adapter, &data);
+        offered(&mut stored, step).unwrap()
+    };
+    assert_eq!(
+        change(&mut adapter, "Then the tests", "second"),
+        "Then the tests\nGo on with the parser"
+    );
+    adapter.ready = true;
+    adapter.receive(json!({"type":"agent_start"})).unwrap();
+    assert_eq!(
+        change(&mut adapter, "Check the docs", "third"),
+        "Then the tests\nCheck the docs\nGo on with the parser"
+    );
+    let step = suggest(&mut adapter, "Go on with the lexer");
+    assert_eq!(
+        offered(&mut stored, step).as_deref(),
+        Some("Then the tests\nCheck the docs\nGo on with the lexer")
+    );
 }
 
 const LEFT_UNREAD: &str = "Oh My Pi changed conversations before it read your message. Send it again if you still want it read.";

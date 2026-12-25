@@ -1129,6 +1129,11 @@ pub trait Adapter: Send {
     fn courier_steers(&self) -> bool {
         false
     }
+    /// Starts a turn with the courier's `command`, a [`Command::Prompt`]
+    /// that another agent wrote and not the person.
+    fn courier_prompt(&mut self, command: Command) -> Result<Step, String> {
+        self.command(command)
+    }
     /// Steers the courier's `command`, a steering [`Command::Prompt`], into
     /// the running turn. Unlike the person's steer, a provider's refusal is
     /// the courier's to act on, not the conversation's error.

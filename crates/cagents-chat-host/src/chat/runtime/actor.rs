@@ -1057,6 +1057,13 @@ impl Actor {
                     ..
                 }
             );
+            let courier_prompt = matches!(
+                command,
+                ActorCommand::CourierPrompt {
+                    entry: CourierEntry::Prompt,
+                    ..
+                }
+            );
             let mut written = None;
             let mut review_note = None;
             let (run, command) = match command {
@@ -1506,6 +1513,8 @@ impl Actor {
                 self.adapter.tracked_compaction()
             } else if courier_steer {
                 self.adapter.courier_steer(command)
+            } else if courier_prompt {
+                self.adapter.courier_prompt(command)
             } else {
                 match run {
                     Some(run) => self.adapter.command_for_run(run, command),

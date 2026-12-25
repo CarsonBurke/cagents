@@ -294,11 +294,9 @@ struct Omp {
     child_described: std::collections::HashSet<String>,
     child_buffer: HashMap<String, ChildBuffer>,
     child_finished: VecDeque<String>,
-    /// What goes to the message box once OMP names the conversation it moved to.
-    returned_draft: Option<String>,
-    /// How many texts have been offered for the message box.
-    drafts: u64,
-    draft_offer: Option<DraftOffer>,
+    branch_draft: Option<String>,
+    /// The texts on offer for the message box, in the order it shows them.
+    draft_offers: Vec<DraftOffer>,
     branch_request: Option<String>,
     compact_request: Option<String>,
     /// The to-do list as last published.
@@ -341,19 +339,16 @@ struct DirectPrompt {
 struct InteractivePrompt {
     id: String,
     acknowledged: bool,
-    /// [`Omp::drafts`] when it was sent. A command can offer a text before
-    /// its own answer comes, and that text is still to be used.
-    drafts: u64,
+    /// What the reader sent; empty when another agent did.
+    said: String,
 }
 
-/// The text on offer for the message box.
-#[derive(PartialEq)]
-enum DraftOffer {
-    /// An extension can start a conversation and offer its first message
-    /// before OMP has named that conversation.
-    Unplaced,
-    /// Made in the conversation OMP last named.
-    Here,
+/// A text for the message box, on offer until the reader sends it.
+struct DraftOffer {
+    text: String,
+    /// The reader's own words, which OMP dropped. Nothing else has them, so a
+    /// later suggestion joins them instead of replacing them.
+    returned: bool,
 }
 
 /// A message sent for the turn under way, which OMP holds until it reads it.
@@ -981,14 +976,52 @@ impl Omp {
         self.interactive_prompts.push_back(InteractivePrompt {
             id: text(request, "id").into(),
             acknowledged: false,
-            drafts: self.drafts,
+            said: text(request, "message").into(),
         });
     }
 
-    fn offer_draft(&mut self, text: String, step: &mut Step) {
-        self.drafts += 1;
-        self.draft_offer = Some(DraftOffer::Unplaced);
-        step.events.push(Event::Composer { text });
+    fn suggest_draft(&mut self, text: String, step: &mut Step) {
+        self.draft_offers.retain(|offer| offer.returned);
+        if !text.trim().is_empty() {
+            self.draft_offers.push(DraftOffer {
+                text,
+                returned: false,
+            });
+        }
+        self.publish_draft_offers(step);
+    }
+
+    fn return_draft(&mut self, text: String, step: &mut Step) {
+        let returned = self.draft_offers.iter().filter(|offer| offer.returned);
+        let after = returned.count();
+        self.draft_offers.insert(
+            after,
+            DraftOffer {
+                text,
+                returned: true,
+            },
+        );
+        self.publish_draft_offers(step);
+    }
+
+    /// OMP took the reader's message `said`, and with it the offers it holds.
+    fn use_draft_offers(&mut self, said: &str, step: &mut Step) {
+        let offered = self.draft_offers.len();
+        self.draft_offers
+            .retain(|offer| !said.contains(offer.text.trim()));
+        if self.draft_offers.len() != offered {
+            self.publish_draft_offers(step);
+        }
+    }
+
+    fn publish_draft_offers(&self, step: &mut Step) {
+        let texts = self.draft_offers.iter().map(|offer| offer.text.as_str());
+        let text = texts.collect::<Vec<_>>().join("\n");
+        step.events.push(if text.is_empty() {
+            Event::ComposerCleared
+        } else {
+            Event::Composer { text }
+        });
     }
 
     fn take_interactive_prompt(&mut self, request: &str) -> Option<InteractivePrompt> {
@@ -1006,9 +1039,8 @@ impl Omp {
             .find(|prompt| prompt.id == request && !prompt.acknowledged)
         {
             prompt.acknowledged = true;
-            if prompt.drafts == self.drafts && self.draft_offer.take().is_some() {
-                step.events.push(Event::ComposerCleared);
-            }
+            let said = std::mem::take(&mut prompt.said);
+            self.use_draft_offers(&said, step);
             step.prompt_acknowledgement = Some(PromptAcknowledgement::Settled {
                 request: request.into(),
                 result: Ok(()),
@@ -1113,10 +1145,13 @@ impl Omp {
     }
 
     fn settle_handed(&mut self, request: &str, result: Result<(), String>, step: &mut Step) {
-        if self
+        if let Some(prompt) = self
             .take_interactive_prompt(request)
-            .is_some_and(|prompt| !prompt.acknowledged)
+            .filter(|prompt| !prompt.acknowledged)
         {
+            if result.is_ok() {
+                self.use_draft_offers(&prompt.said, step);
+            }
             step.settle_prompt(request.into(), result);
         }
     }
@@ -1429,13 +1464,9 @@ impl Omp {
                 body,
             )));
         }
-        let mut words = typed_words(returned.iter().map(|(message, _)| message));
+        let words = typed_words(returned.iter().map(|(message, _)| message));
         if !words.is_empty() {
-            if let Some(draft) = self.returned_draft.take() {
-                words.push('\n');
-                words.push_str(&draft);
-            }
-            self.returned_draft = Some(words);
+            self.return_draft(words, step);
         }
     }
 
@@ -2742,7 +2773,7 @@ impl Omp {
                 }));
             }
             "setTitle" => {}
-            "set_editor_text" => self.offer_draft(text(frame, "text").into(), &mut step),
+            "set_editor_text" => self.suggest_draft(text(frame, "text").into(), &mut step),
             "open_url" => step.events.push(Event::OpenUrl {
                 url: frame["launchUrl"]
                     .as_str()

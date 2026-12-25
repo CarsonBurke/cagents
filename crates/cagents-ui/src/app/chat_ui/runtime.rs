@@ -2244,6 +2244,7 @@ impl Runtime {
             warm: None,
             error: None,
             composer_notes: composer_note::Notes::default(),
+            placed_offer: None,
             declined_started: false,
             side_question: None,
             dictation: None,

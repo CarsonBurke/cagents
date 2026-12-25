@@ -4543,7 +4543,7 @@ pub enum Event {
         detail: String,
     },
     Usage(Usage),
-    /// The text last offered was used, or belongs to a conversation left.
+    /// The text last offered was sent.
     ComposerCleared,
     Composer {
         text: String,

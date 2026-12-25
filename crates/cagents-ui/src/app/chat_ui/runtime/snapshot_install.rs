@@ -592,11 +592,14 @@ impl Runtime {
             .follow(&snapshot.requests, self.syntax_theme);
         self.leave_gone_request();
         self.aim_empty_draft();
-        if snapshot.composer != self.snapshot.composer
-            && self.composer.text().trim().is_empty()
-            && let Some(text) = &snapshot.composer
-        {
-            self.replace_draft(text_editor::Content::with_text(text));
+        if snapshot.composer != self.snapshot.composer {
+            self.placed_offer = None;
+            if self.composer.text().trim().is_empty()
+                && let Some(text) = &snapshot.composer
+            {
+                self.replace_draft(text_editor::Content::with_text(text));
+                self.placed_offer = Some(text.clone());
+            }
         }
         if snapshot.session_id.is_some() || self.snapshot.session_id.is_some() {
             self.session.launch.session_id = snapshot.session_id.clone();

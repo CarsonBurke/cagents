@@ -3152,6 +3152,7 @@ impl Runtime {
         // `text()` allocates the whole draft, and this runs on every frame.
         if let Some(provided) = &snapshot.composer
             && !provided.trim().is_empty()
+            && self.placed_offer.as_ref() != Some(provided)
             && !self.composer.text().contains(provided.as_str())
         {
             content.push(

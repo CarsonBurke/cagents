@@ -15882,6 +15882,42 @@ fn appended_provider_draft_leaves_history_and_persists_the_visible_text() {
     assert_eq!(app.chat_ui.drafts[&card], unsent);
 }
 
+/// Once in the composer the text is the reader's to edit or clear.
+#[test]
+fn a_provider_draft_is_offered_until_it_is_in_the_composer() {
+    let (mut app, card, _) = live_app(Some("history"));
+    write(&mut app, card, "my own draft");
+    let target = chat_runtime(&app, card).target;
+    let offers = |app: &Cagents| {
+        visible_text(app, card)
+            .iter()
+            .any(|text| text == "Append provider's suggested draft")
+    };
+    let suggest = |app: &mut Cagents, text: &str| {
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        let mut snapshot = (*runtime.snapshot).clone();
+        snapshot.generation += 1;
+        snapshot.composer = Some(text.into());
+        runtime.install_snapshot(Arc::new(snapshot), None);
+    };
+    suggest(&mut app, "provider suggestion");
+    assert!(offers(&app));
+    drop(app.update(Message::ChatUi(Action::AppendProviderDraft(target))));
+    write(&mut app, card, "provider's idea, in my words");
+    assert!(!offers(&app));
+    suggest(&mut app, "another suggestion");
+    assert!(offers(&app));
+
+    write(&mut app, card, "");
+    suggest(&mut app, "a third suggestion");
+    assert_eq!(
+        chat_runtime(&app, card).composer.text(),
+        "a third suggestion"
+    );
+    write(&mut app, card, "");
+    assert!(!offers(&app));
+}
+
 #[test]
 fn dropped_mentions_restart_completion_and_promote_the_recalled_prompt() {
     let _admission = attachment_draft::test_admission();

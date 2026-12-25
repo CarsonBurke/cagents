@@ -1,6 +1,15 @@
 use super::*;
 
 impl Adapter for Omp {
+    fn courier_prompt(&mut self, command: Command) -> Result<Step, String> {
+        let step = self.command(command)?;
+        // Another agent's words use nothing offered to the reader.
+        if let Some(prompt) = self.interactive_prompts.back_mut() {
+            prompt.said.clear();
+        }
+        Ok(step)
+    }
+
     fn interrupt_by_reader(&mut self) -> Result<Step, String> {
         let step = self.command(Command::Interrupt)?;
         // Keep attribution separate from the provider's abort and its
@@ -787,21 +796,12 @@ impl Adapter for Omp {
                                 reason: "OMP changed the current conversation.".into(),
                             });
                             step.events.push(Event::Ready(false));
-                            if self
-                                .draft_offer
-                                .take_if(|offer| *offer == DraftOffer::Here)
-                                .is_some()
-                            {
-                                step.events.push(Event::ComposerCleared);
-                            }
                             // After the reset, which clears what is shown.
                             self.leave_handed(
                                 state_sequence.unwrap_or(self.sequence),
                                 data,
                                 &mut step,
                             );
-                        } else if let Some(offer) = &mut self.draft_offer {
-                            *offer = DraftOffer::Here;
                         }
                         self.session_id = Some(id.into());
                         // Every release that counts these has the Stop that
@@ -913,8 +913,8 @@ impl Adapter for Omp {
                         } else {
                             self.load_history_when_idle(&mut step);
                         }
-                        if let Some(text) = self.returned_draft.take() {
-                            self.offer_draft(text, &mut step);
+                        if let Some(text) = self.branch_draft.take() {
+                            self.suggest_draft(text, &mut step);
                         }
                         if let Some(mode) = data["interruptMode"].as_str() {
                             step.events.push(Event::InterruptMode(mode.into()));
@@ -1060,7 +1060,7 @@ impl Adapter for Omp {
                             self.branch_request = None;
                             self.clear_children();
                             step.writes.push(self.request("get_state"));
-                            self.returned_draft = data["text"].as_str().map(str::to_owned);
+                            self.branch_draft = data["text"].as_str().map(str::to_owned);
                         }
                     }
                     "get_available_commands" => step.events.extend(self.command_catalog(data)),

@@ -2203,7 +2203,8 @@ while the turn is stopping. A command such as `/compact` leaves them waiting. A
 turn that ends by itself sends the queue as usual.
 
 If Oh My Pi moves to another conversation before it has read a message, the chat
-says so and the message returns to an empty composer.
+says so and offers the message again. An empty composer takes it at once; beside
+a draft, press **Append provider's suggested draft**.
 
 ### Branches and child agents
 
