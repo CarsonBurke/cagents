@@ -26,6 +26,19 @@ pub fn write(lines: Vec<u8>) {
     }
 }
 
+/// Logs that the window opened one more connection to its device, as
+/// `ui-trace device connection N` with how many it has opened so far. Between
+/// two latency lines, they say how many a step took, and so how many times it
+/// waited for one to be set up.
+pub fn device_connection() {
+    static OPENED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static REQUESTED: LazyLock<bool> = LazyLock::new(requested);
+    if *REQUESTED {
+        let opened = OPENED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        write(format!("ui-trace device connection {opened}\n").into_bytes());
+    }
+}
+
 /// Queues for `log` what is sent, on a thread that ends with the sender.
 fn queue(mut log: impl Write + Send + 'static) -> io::Result<mpsc::Sender<Vec<u8>>> {
     let (sender, queued) = mpsc::channel::<Vec<u8>>();
