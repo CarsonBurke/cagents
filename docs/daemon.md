@@ -337,12 +337,13 @@ A window that receives an explicitly incompatible daemon protocol shows a
 persistent explanation with the required and observed versions. **Restart
 daemon** opens the same ownership-verified confirmation used for an unresponsive
 daemon; it never restarts automatically. Confirmation stops only the pinned
-daemon and starts this window's matched sibling executable. Active hosted work
-can stop, as the confirmation explains. Connection loss does not erase the
-mismatch; a compatible reply clears it. An undecodable frame does not establish
-a protocol version. Public staged-install routing remains the preferred recovery
-path; direct daemon startup admission across surviving versions remains tracked
-in [#956](https://github.com/CarsonBurke/cagents/issues/956).
+daemon and starts the selected version, or this window's own when the selected
+one speaks another protocol. Active hosted work can stop, as the confirmation
+explains. Connection loss does not erase the mismatch; a compatible reply clears
+it. An undecodable frame does not establish a protocol version. Public
+staged-install routing remains the preferred recovery path; direct daemon startup
+admission across surviving versions remains tracked in
+[#956](https://github.com/CarsonBurke/cagents/issues/956).
 
 The application shows available updates above the workspace. Dismissing the
 notice moves it into the notices popover; it remains available there. Release
@@ -531,27 +532,27 @@ exited, without signalling any process that is still running. They reap when a
 child exits, read from a signalfd, rather than on a timer, so an idle actor
 does not wake.
 On Linux, a registered terminal holder keeps a shared 1 MiB ring of PTY
-output and a baseline: the emulator's screen and up to 128 KiB of its newest
+output and a baseline: the emulator's screens and up to 128 KiB of its newest
 scrollback, formatted at a point in that output, plus a bounded list of the
 emulator resizes and scrollback clears since. After each 512 KiB of output,
-once the parser has caught up and is between escape sequences on the primary
-screen, the daemon formats a new baseline, so the ring only has to hold the
-output since the last one. A planned handover makes the carried screen the
-baseline. The replacement daemon draws the baseline and replays the ring
-without repeating replies or bells, then processes the bytes the holder read
-while detached and resumes reading the same PTY. The shared history lives
-only as long as the holder. If the daemon dies after parsing a terminal query
-but before writing its reply, recovery does not resend that reply, since the
-child may already have received it.
+once the parser has caught up and is between escape sequences, the daemon
+formats a new baseline, so the ring only has to hold the output since the last
+one. It formats a copy of the emulator, because reading the screen a
+full-screen program covers means leaving that program's own. A planned handover
+makes the carried screen the baseline. The replacement daemon draws the
+baseline and replays the ring without repeating replies or bells, then
+processes the bytes the holder read while detached and resumes reading the same
+PTY. The shared history lives only as long as the holder. If the daemon dies
+after parsing a terminal query but before writing its reply, recovery does not
+resend that reply, since the child may already have received it.
 
-A baseline keeps what a planned handover carries; images drawn with an
-image protocol and palette colours a program set are not kept. While a
-program holds the alternate screen, or a long escape sequence such as an
-image is arriving, no baseline is taken; once 1 MiB of output has gone by
-since the last one, the history cannot be replayed until the next. The pane
-then marks the missing output after reattachment. The same fallback covers
-an interrupted PTY read and holders without shared history. A changed
-terminal theme takes a new baseline at once. The UI also warns once for that
+A baseline keeps what a planned handover carries; images drawn with an image
+protocol are not kept. While a long escape sequence such as an image is
+arriving, no baseline is taken, and none is kept of screens that take more than
+1 MiB to draw; once 1 MiB of output has gone by since the last one, the history
+cannot be replayed until the next. The pane then marks the missing output after
+reattachment. The same fallback covers an interrupted PTY read and holders
+without shared history. The UI also warns once for that
 pane and requests a redraw from foreground programs. The redraw temporarily toggles one pixel-size
 bit and restores the exact rows, columns, and pixel dimensions.
 
@@ -937,6 +938,49 @@ interrupted and are never resent. A scheduler's held working-directory file
 descriptor reaches the provider launch through the holder. After recovery,
 read-only attachment and cancellation remain available if that path changed,
 while new work and approvals still require the saved directory identity.
+
+### Helpers of other versions
+
+A Claude chat's provider runs under a helper process, `cagents-native
+--cagents-native-actor`, which holds the turn, its approvals and the outcomes
+the daemon hasn't stored yet. The helper outlives the daemon, and an update
+doesn't replace it: it keeps the version it started with until its chat closes
+or is put to rest. Any daemon can therefore meet a helper of any other version,
+older or, after going back to an earlier release, newer. So can a terminal's
+holder and a Codex server's.
+
+If you change what a helper answers or is asked:
+
+- Leave the protocol numbers alone: 2 for chat helpers, 3 for Codex holders and
+  5 for terminal holders. A daemon refuses a number it doesn't know, and with
+  it everything running behind it.
+- A terminal whose `HISTORY_VERSION` differs is still taken over, and a planned
+  handover keeps its screen and scrollback. After a daemon crash its output
+  can't be replayed: the pane marks it as missing and asks the program to
+  redraw.
+- Add a new method, or an optional field whose absence means what helpers did
+  before. Ask for it only when the helper names the capability. A helper refuses
+  a request it can't read instead of doing part of it.
+- A new word in an existing answer, such as another kind of item, state or
+  request, costs an older daemon only the part that says it. `reading.rs` in
+  `retained_actor` leaves that part out or shows that something is there; read
+  new kinds of answers through it too.
+- Who a helper is and what it owns has no such leeway. Those fields are
+  compared exactly, and a new `NativeContinuity` value makes earlier versions
+  treat the chat as one they can't keep.
+
+The answers of released helpers are kept in `released/VERSION.json` beside
+`reading.rs`, and `every_released_helper_is_read_whole` reads each of them. Add
+a release that changed them, from a shell outside cagents:
+
+```sh
+scripts/record-helper-answers BIN_DIR OUTPUT.json
+```
+
+`BIN_DIR` holds that release's `cagents` and `cagentsd`. Name the file in
+`RELEASED` in `reading_tests.rs`. When the test fails, the code has stopped
+reading a helper that people still have running; recording it again would only
+hide that.
 
 ### Switching between terminal and chat
 

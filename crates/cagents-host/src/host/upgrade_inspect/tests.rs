@@ -837,7 +837,7 @@ fn verified_retired_pane_read_from_the_real_census_has_nothing_to_preserve() {
     )
     .unwrap();
     let cleanup_only = Ok(vec![RetirementEvidence {
-        owner: retired,
+        owner: retired.clone(),
         installed: false,
         confirmed_session: None,
     }]);
@@ -850,6 +850,22 @@ fn verified_retired_pane_read_from_the_real_census_has_nothing_to_preserve() {
     )
     .unwrap();
     assert_eq!(read_retired_owners(&path), cleanup_only);
+    // A provider only a later version has still names its pane and helper.
+    db.execute(
+        r#"UPDATE native_actor_ownerships
+           SET ownership = replace(ownership, '"provider":"Claude"', '"provider":"Later"')"#,
+        [],
+    )
+    .unwrap();
+    assert_eq!(read_census(&path), Ok(vec![(card.id, retired)]));
+    assert_eq!(read_retired_owners(&path), cleanup_only);
+    db.execute(
+        "UPDATE native_actor_ownerships SET ownership = replace(ownership, '\"owner\"', '\"own\"')",
+        [],
+    )
+    .unwrap();
+    assert!(read_census(&path).is_err());
+    assert!(read_retired_owners(&path).is_err());
     drop(registry);
     assert!(read_census(&root.path().join("absent.sqlite3")).is_err());
     assert!(
