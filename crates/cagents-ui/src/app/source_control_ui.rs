@@ -733,14 +733,6 @@ impl Cagents {
             .map(|entry| &entry.model)
     }
 
-    /// The model of the checkout at `worktree`, from wherever it is loaded.
-    pub(super) fn source_control_at(&self, worktree: &Path) -> Option<&SourceControlModel> {
-        let secondary = self.inspector_sources.entries.values();
-        (self.sidebar_model.source_control.iter())
-            .chain(secondary.map(|entry| &entry.model))
-            .find(|source| source.key.canonical_path == worktree)
-    }
-
     /// Mutable counterpart to [`Self::source_control_model`].
     pub(super) fn source_control_model_mut(
         &mut self,
