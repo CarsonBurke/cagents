@@ -1115,6 +1115,7 @@ impl Runtime {
         carried: CarriedImages,
     ) -> Option<draft_input::Ready> {
         let id = receipt.id();
+        let attaches = !attachments.is_empty() || !carried.images.is_empty();
         let applying = self.attachment_inserts.admission.begin_apply(receipt)?;
         // What the drop that started it left out is still true.
         let change = self.completing(id, |runtime| {
@@ -1132,6 +1133,9 @@ impl Runtime {
             draft_input::Settled::Applied { cleanup, ready } => {
                 self.attachment_inserts.keep_moved(&cleanup.cancelled);
                 self.cleanup_attachment_input(cleanup);
+                if attaches {
+                    self.end_unattached(id);
+                }
                 ready
             }
             _ => None,
@@ -1307,7 +1311,8 @@ impl Runtime {
                 } else if failed {
                     // Who writes on may not have seen that it is missing.
                     self.drop_attempt_note();
-                    self.renew_standing(composer_note::Standing::Unattached, notice);
+                    let loading = self.attachment_inserts.admission.staging_ids();
+                    self.renew_standing(composer_note::Standing::Unattached(loading), notice);
                 } else {
                     self.note_attempt(notice);
                 }
@@ -3604,6 +3609,51 @@ pub(super) mod tests {
             drop(app.update(Message::ChatUi(Action::DismissComposerNote(target))));
             assert_eq!(chat_runtime(&app, card).composer_note(), None);
         }
+    }
+
+    /// Pasting again answers a picture that couldn't be saved. One that was
+    /// already loading beside it doesn't.
+    #[test]
+    fn a_later_paste_that_lands_ends_what_was_said_of_a_failed_one() {
+        let _admission = attachment_draft::test_admission();
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let card = live_chat_for_provider(&mut app, Provider::Claude, Some("picture-again"));
+        let target = chat_runtime(&app, card).target;
+        let handle = chat_runtime(&app, card).handle().unwrap().clone();
+        publish(&mut app, target, &handle, |snapshot| {
+            snapshot.capabilities.attachments = true;
+        });
+        let paste = |app: &mut Cagents| app.chat_runtime_mut(target).unwrap().begin_image_paste();
+        let saved = |app: &mut Cagents, job, result| {
+            drop(app.update(Message::ChatUi(Action::ImageSaved(job, result))));
+        };
+        let beside = paste(&mut app);
+        let failed = paste(&mut app);
+        saved(
+            &mut app,
+            failed,
+            Err(clipboard_image::StagingError::Failed(
+                "Cannot save the pasted image.".into(),
+            )),
+        );
+        let note = Some("Cannot save the pasted image.");
+        assert_eq!(chat_runtime(&app, card).composer_note(), note);
+
+        saved(
+            &mut app,
+            beside,
+            Ok(Attachment::file("/fixture/beside.png")),
+        );
+        let runtime = chat_runtime(&app, card);
+        assert_eq!(runtime.attachments.len(), 1);
+        assert_eq!(runtime.composer_note(), note);
+
+        let again = paste(&mut app);
+        assert_eq!(chat_runtime(&app, card).composer_note(), note);
+        saved(&mut app, again, Ok(Attachment::file("/fixture/again.png")));
+        let runtime = chat_runtime(&app, card);
+        assert_eq!(runtime.attachments.len(), 2);
+        assert_eq!(runtime.composer_note(), None);
     }
 
     #[test]

@@ -96,9 +96,10 @@ pub(super) enum Standing {
     /// changed under it. The message stays for the reader to send again,
     /// which ends it, as taking the draft away does.
     SendAgain,
-    /// An attachment for the draft couldn't be saved. Writing on doesn't
-    /// bring it, so only a send or Dismiss puts it away.
-    Unattached,
+    /// An attachment for the draft couldn't be saved while these others were
+    /// loading. Writing on doesn't bring it, nor do they; one started since
+    /// that lands ends it, as do a send and Dismiss.
+    Unattached(Vec<draft_input::InputId>),
     /// What this new chat starts with in place of the person's choices for
     /// new chats. Picking the agent, model or permissions for it ends what
     /// that settles, as does the choice being offered again.
@@ -120,7 +121,7 @@ impl Standing {
     /// together.
     fn rank(&self) -> u8 {
         match self {
-            Self::Unshared | Self::Held(_) | Self::SendAgain | Self::Unattached => 0,
+            Self::Unshared | Self::Held(_) | Self::SendAgain | Self::Unattached(_) => 0,
             Self::Replaced(_) => Self::REPLACED_RANK,
             Self::Unlisted { .. } => 2,
         }
@@ -364,6 +365,14 @@ impl Runtime {
         notes.dismissed.retain(|dismissed| dismissed != state);
     }
 
+    /// Attachment `landed` is in the draft. Started after another couldn't be
+    /// saved, it is the person's answer to that.
+    pub(super) fn end_unattached(&mut self, landed: draft_input::InputId) {
+        self.composer_notes.standing.retain(|(state, _)| {
+            !matches!(state, Standing::Unattached(loading) if !loading.contains(&landed))
+        });
+    }
+
     /// Says that the draft just put back here may have been sent already:
     /// what it begins with where it `leads`, or else some part of it.
     pub(super) fn note_may_have_arrived(&mut self, leads: bool) {
@@ -566,7 +575,7 @@ impl Runtime {
     /// Whether `state` still holds of this pane.
     fn still(&self, state: &Standing) -> bool {
         match state {
-            Standing::Unshared | Standing::Unattached => true,
+            Standing::Unshared | Standing::Unattached(_) => true,
             // Once they are on their way, they could be sent after all.
             Standing::Held(ids) => {
                 !self.followups_sending()

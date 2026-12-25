@@ -10129,7 +10129,7 @@ fn a_late_account_switch_failure_resumes_the_source_without_submitting_the_draft
 /// of its own. The conversation stays on its own account and attached,
 /// offers no restore of an account that was never removed, says plainly
 /// that the message wasn't sent, and sending again retries. A refusal for
-/// a reason of its own keeps the daemon's sentence under Details.
+/// a reason of its own gives the daemon's sentence too.
 #[test]
 fn a_busy_daemon_refusing_an_automatic_switch_keeps_the_conversation_on_its_account() {
     const REASON: &str = "The conversation history could not be prepared on the alternate account: Transcript diverged from the existing account-switch copy";
