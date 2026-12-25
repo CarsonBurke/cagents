@@ -3693,7 +3693,7 @@ impl Cagents {
             .channels
             .iter()
             .position(|channel| channel.id == id)?;
-        self.forget_view_seed(&crate::workspace_model::views::Scope::Channel(id));
+        self.forget_channel_view(id);
         let was_active = self.durable.active_channel == Some(id);
         let project_id = self.durable.channels[index].project_id;
         // Read while the channel is still listed. Only the active channel has

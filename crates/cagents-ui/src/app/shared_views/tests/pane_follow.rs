@@ -945,3 +945,62 @@ fn a_seed_names_only_panes_someone_closed() {
         );
     }
 }
+
+/// Someone moved a channel's panes to another and the channel went away, all
+/// while this window was disconnected, so one complete model tells it. The
+/// panes are where they were put: the window publishes no move out of the
+/// channel that is gone, which the registry would refuse, and none within the
+/// channel they are in, which would reorder it in every window.
+#[test]
+fn a_reconnect_after_a_channel_lost_its_panes_and_went_publishes_no_move() {
+    let (mut app, source, destination, [first, second]) = two_panes(0);
+    let (tx, rx) = test_model_channel();
+    app.workspace_model_tx = tx;
+    app.persist();
+    assert!(
+        app.shared_views
+            .baseline
+            .get(&Scope::Channel(source))
+            .is_some_and(|panes| panes.len() == 2)
+    );
+    let mut model = app.workspace_model.clone();
+    for pane in [first.id, second.id] {
+        views::transfer(
+            &mut model.views,
+            &Scope::Channel(source),
+            pane,
+            &Scope::Channel(destination),
+            None,
+        )
+        .unwrap();
+    }
+    model.sequence += 3;
+    model.channels.retain(|channel| channel.id != source);
+    model
+        .views
+        .retain(|view| view.scope != Scope::Channel(source));
+    for view in &mut model.views {
+        view.revision += 2;
+    }
+    std::iter::from_fn(|| rx.try_recv().ok()).for_each(drop);
+    deliver(&mut app, vec![ModelUpdate::Read(model)], false);
+    app.persist();
+
+    assert!(app.durable.channels.iter().all(|row| row.id != source));
+    for pane in [first.id, second.id] {
+        assert!(is_open(&app, pane));
+        assert!(holds(&app, destination, pane));
+    }
+    // Which of two baselines naming one pane is taken for its home is down to
+    // the map's order, so what published is not enough to go by.
+    assert!(
+        !app.shared_views
+            .baseline
+            .contains_key(&Scope::Channel(source))
+    );
+    let published = std::iter::from_fn(|| rx.try_recv().ok())
+        .filter(|edit| matches!(edit, ModelEdit::ChangeView { .. }))
+        .collect::<Vec<_>>();
+    assert_eq!(published, []);
+    assert!(app.shared_views.pending.is_empty());
+}
