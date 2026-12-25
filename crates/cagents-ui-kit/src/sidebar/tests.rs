@@ -24025,3 +24025,146 @@ fn a_change_row_shows_only_one_tooltip_between_its_path_and_hover_actions() {
     );
     assert_eq!(rest(on_row), (Some(path.to_owned()), 1), "back on the row");
 }
+
+#[test]
+fn escape_clears_files_filter_when_non_empty_and_propagates_when_empty() {
+    use cosmic::iced::advanced::{
+        clipboard,
+        widget::{Operation, operation},
+    };
+    use cosmic::iced::runtime::{UserInterface, user_interface::Cache};
+    use cosmic::iced::{Event, Rectangle, Size, keyboard, mouse};
+
+    #[derive(Debug, Clone)]
+    enum Out {
+        Sidebar(SidebarAction),
+        Outer,
+    }
+
+    #[derive(Default)]
+    struct Focused(Option<widget::Id>);
+    impl Operation for Focused {
+        fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
+            visit(self);
+        }
+        fn focusable(
+            &mut self,
+            id: Option<&widget::Id>,
+            _: Rectangle,
+            state: &mut dyn operation::Focusable,
+        ) {
+            if state.is_focused() {
+                self.0 = id.cloned();
+            }
+        }
+    }
+
+    let escape = Event::Keyboard(keyboard::Event::KeyPressed {
+        key: keyboard::Key::Named(keyboard::key::Named::Escape),
+        modified_key: keyboard::Key::Named(keyboard::key::Named::Escape),
+        physical_key: keyboard::key::Physical::Unidentified(
+            keyboard::key::NativeCode::Unidentified,
+        ),
+        location: keyboard::Location::Standard,
+        modifiers: keyboard::Modifiers::empty(),
+        text: None,
+        repeat: false,
+    });
+    let previous = RepoPath::parse(Path::new("other.txt")).unwrap();
+    let source = SourceControlModel::directory(main_key(), &[previous]);
+    let model = panel_model().with_source_control(Some(source));
+    let mut state = panel_state(&model);
+    state.files_filter_open = true;
+    state.files_query = "note".into();
+    let id = files_filter_focus_id(&main_key());
+    fn wrap<'a>(
+        model: &'a SidebarModel,
+        state: &'a SidebarState,
+        modal_open: bool,
+    ) -> Element<'a, Out> {
+        crate::interaction::focused_unclaimed_key(
+            worktree_sidebar(model, state, 380.0, modal_open, WorktreePanel::Files, false)
+                .map(Out::Sidebar),
+            |event| crate::ui_controls::is_escape(event).then_some(Out::Outer),
+        )
+    }
+    let size = Size::new(380.0, 600.0);
+    let mut renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+
+    let cache = {
+        let mut ui = UserInterface::build(
+            wrap(&model, &state, false),
+            size,
+            Cache::new(),
+            &mut renderer,
+        );
+        ui.operate(
+            &renderer,
+            &mut operation::focusable::focus::<()>(id.clone()),
+        );
+        let mut messages = Vec::new();
+        let _ = ui.update(
+            std::slice::from_ref(&escape),
+            mouse::Cursor::Unavailable,
+            &mut renderer,
+            &mut clipboard::Null,
+            &mut messages,
+        );
+        assert!(
+            matches!(
+                messages.as_slice(),
+                [Out::Sidebar(SidebarAction::FilesQueryChanged { key, query })]
+                    if *key == main_key() && query.is_empty()
+            ),
+            "{messages:?}"
+        );
+        let mut focused = Focused::default();
+        ui.operate(&renderer, &mut focused);
+        assert_eq!(focused.0, Some(id.clone()));
+        ui.into_cache()
+    };
+
+    state.apply(&SidebarAction::FilesQueryChanged {
+        key: main_key(),
+        query: String::new(),
+    });
+    {
+        let mut ui = UserInterface::build(wrap(&model, &state, false), size, cache, &mut renderer);
+        let mut messages = Vec::new();
+        let _ = ui.update(
+            std::slice::from_ref(&escape),
+            mouse::Cursor::Unavailable,
+            &mut renderer,
+            &mut clipboard::Null,
+            &mut messages,
+        );
+        assert!(
+            matches!(messages.as_slice(), [Out::Outer]),
+            "empty Escape should propagate: {messages:?}"
+        );
+    }
+
+    // While a modal is open, Escape must not clear the filter beneath it.
+    state.files_query = "note".into();
+    {
+        let mut ui = UserInterface::build(
+            wrap(&model, &state, true),
+            size,
+            Cache::new(),
+            &mut renderer,
+        );
+        ui.operate(&renderer, &mut operation::focusable::focus::<()>(id));
+        let mut messages = Vec::new();
+        let _ = ui.update(
+            std::slice::from_ref(&escape),
+            mouse::Cursor::Unavailable,
+            &mut renderer,
+            &mut clipboard::Null,
+            &mut messages,
+        );
+        assert!(
+            matches!(messages.as_slice(), [Out::Outer]),
+            "modal_open Escape should propagate: {messages:?}"
+        );
+    }
+}
