@@ -333,7 +333,7 @@ impl Page {
         if let Some((queue, item)) = context.steward {
             actions.push(self.steward_menu(queue, item, context));
         }
-        if Tab::admits_open(&candidate.state) {
+        if crate::candidates_ui::rows::is_open(&candidate.state) {
             actions.push(self.dismiss_menu(candidate, context));
         }
         widget::row::with_children(actions)
@@ -1699,15 +1699,6 @@ enum Entry<'a> {
     Description,
     Earlier,
     Event(&'a Event),
-}
-
-/// Whether a candidate in this state can still be dismissed.
-struct Tab;
-
-impl Tab {
-    fn admits_open(state: &CandidateState) -> bool {
-        crate::candidates_ui::rows::is_open(state)
-    }
 }
 
 fn loading<'a>(label: &'a str) -> Element<'a, Action> {

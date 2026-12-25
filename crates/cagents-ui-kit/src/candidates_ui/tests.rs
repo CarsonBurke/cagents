@@ -1737,10 +1737,7 @@ fn an_answer_for_a_page_since_left_never_lands_on_another() {
     state.update(Action::Back);
     state.open_page(second.id);
     assert_ne!(state.page_visit(), Some(left));
-    state.update(Action::Answer(
-        left,
-        page::Action::Commits("topic-1".into(), Ok(Vec::new())),
-    ));
+    state.update(Action::Answer(left, page::Action::Commits(Ok(Vec::new()))));
     state.update(Action::Answer(
         left,
         page::Action::Shown(
@@ -2724,10 +2721,9 @@ fn failed_candidate_page_and_tabs_offer_try_again_and_recover_on_reopen_or_poll(
             .any(|effect| matches!(effect, Effect::Page(page::Effect::Commits(_)))),
         "opening Commits starts a read: {effects:?}"
     );
-    state.update(Action::Page(page::Action::Commits(
-        "topic-1".into(),
-        Err("git rev-list failed".into()),
-    )));
+    state.update(Action::Page(page::Action::Commits(Err(
+        "git rev-list failed".into(),
+    ))));
     let shown = page_controls(&state);
     assert!(
         shown.iter().any(|name| name == "Try again"),
@@ -2741,10 +2737,9 @@ fn failed_candidate_page_and_tabs_offer_try_again_and_recover_on_reopen_or_poll(
         "Try again rereads Commits: {retried:?}"
     );
     // Fail again, then switch away and back: showing the tab retries automatically.
-    state.update(Action::Page(page::Action::Commits(
-        "topic-1".into(),
-        Err("git rev-list failed again".into()),
-    )));
+    state.update(Action::Page(page::Action::Commits(Err(
+        "git rev-list failed again".into(),
+    ))));
     state.update(Action::Page(page::Action::Tab(PageTab::Conversation)));
     let switched = state.update(Action::Page(page::Action::Tab(PageTab::Commits)));
     assert!(
@@ -2756,10 +2751,9 @@ fn failed_candidate_page_and_tabs_offer_try_again_and_recover_on_reopen_or_poll(
     // Fail three consecutive times on scheduled polls (backoff 2 s, 4 s, 8 s):
     // after the 3rd failure, a 5-second page poll skips retrying until the
     // 8-second backoff elapses, while an explicit RetryRead still retries at once.
-    state.update(Action::Page(page::Action::Commits(
-        "topic-1".into(),
-        Err("still unavailable 1".into()),
-    )));
+    state.update(Action::Page(page::Action::Commits(Err(
+        "still unavailable 1".into(),
+    ))));
     // 1st failure wait is 2 s (< 5 s PAGE_POLL), so the first 5 s poll retries.
     state.age_page(page::PAGE_POLL);
     let poll_ticket = state
@@ -2781,10 +2775,9 @@ fn failed_candidate_page_and_tabs_offer_try_again_and_recover_on_reopen_or_poll(
         "page poll retries Commits once its 2 s backoff elapses: {retried_1:?}"
     );
     // 2nd failure (4 s wait) -> 5 s poll retries.
-    state.update(Action::Page(page::Action::Commits(
-        "topic-1".into(),
-        Err("still unavailable 2".into()),
-    )));
+    state.update(Action::Page(page::Action::Commits(Err(
+        "still unavailable 2".into(),
+    ))));
     state.age_page(page::PAGE_POLL);
     let poll_ticket = state
         .freshen_page()
@@ -2802,10 +2795,9 @@ fn failed_candidate_page_and_tabs_offer_try_again_and_recover_on_reopen_or_poll(
         "page poll retries Commits once its 4 s backoff elapses: {retried_2:?}"
     );
     // 3rd failure (8 s wait) -> a 5 s poll must NOT hammer Git yet.
-    state.update(Action::Page(page::Action::Commits(
-        "topic-1".into(),
-        Err("still unavailable 3".into()),
-    )));
+    state.update(Action::Page(page::Action::Commits(Err(
+        "still unavailable 3".into(),
+    ))));
     state.age_page(page::PAGE_POLL);
     let poll_ticket = state
         .freshen_page()
@@ -2842,10 +2834,9 @@ fn failed_candidate_page_and_tabs_offer_try_again_and_recover_on_reopen_or_poll(
     );
     // 4th failure (16 s wait) -> an explicit RetryRead still bypasses backoff
     // immediately.
-    state.update(Action::Page(page::Action::Commits(
-        "topic-1".into(),
-        Err("still unavailable 4".into()),
-    )));
+    state.update(Action::Page(page::Action::Commits(Err(
+        "still unavailable 4".into(),
+    ))));
     let explicit = state.update(Action::Page(page::Action::RetryRead));
     assert!(
         explicit

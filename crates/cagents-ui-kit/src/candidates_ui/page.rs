@@ -327,7 +327,7 @@ pub enum Action {
     Shown(Ticket, Result<Option<Box<Shown>>, String>),
     Earlier,
     EarlierRead(Result<TimelinePage, String>),
-    Commits(String, Result<Vec<git::Commit>, String>),
+    Commits(Result<Vec<git::Commit>, String>),
     Described(HashMap<String, git::Commit>),
     Compared(Result<Arc<git::Comparison>, String>),
     /// Rendered diffs, for the render with this ticket.
@@ -411,7 +411,7 @@ impl Action {
             self,
             Self::Shown(..)
                 | Self::EarlierRead(_)
-                | Self::Commits(..)
+                | Self::Commits(_)
                 | Self::Described(_)
                 | Self::Compared(_)
                 | Self::Rendered(..)
@@ -648,18 +648,6 @@ impl Page {
         self.candidate.as_ref()
     }
 
-    pub fn tab(&self) -> PageTab {
-        self.tab
-    }
-
-    pub fn drafts(&self) -> &[Draft] {
-        &self.drafts
-    }
-
-    pub fn events(&self) -> impl Iterator<Item = &Event> {
-        self.events.values()
-    }
-
     /// Where feedback goes unless the user chooses: the author while its
     /// session lives.
     pub fn destination(&self) -> Destination {
@@ -760,11 +748,6 @@ impl Page {
         }]
     }
 
-    /// Whether a read of the candidate is in flight.
-    pub fn reading(&self) -> bool {
-        self.read.reading()
-    }
-
     #[cfg(any(test, feature = "test-support"))]
     pub(super) fn reading_ticket(&self) -> Option<Ticket> {
         self.read.in_flight()
@@ -827,7 +810,7 @@ impl Page {
                     }
                 }
             }
-            Action::Commits(_, result) => {
+            Action::Commits(result) => {
                 self.commits = match result {
                     Ok(commits) => {
                         self.commits_retry.reset();
@@ -1804,6 +1787,22 @@ impl Page {
 
     pub fn sending(&self) -> Option<&Outgoing> {
         self.sending.as_ref()
+    }
+}
+
+#[cfg(test)]
+impl Page {
+    /// Whether a read of the candidate is in flight.
+    pub(super) fn reading(&self) -> bool {
+        self.read.reading()
+    }
+
+    pub(super) fn drafts(&self) -> &[Draft] {
+        &self.drafts
+    }
+
+    pub(super) fn events(&self) -> impl Iterator<Item = &Event> {
+        self.events.values()
     }
 }
 

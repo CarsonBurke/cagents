@@ -691,19 +691,11 @@ impl Cagents {
                 },
                 move |result| page(PageAction::EarlierRead(result)),
             ),
-            PageEffect::Commits(candidate) => {
-                let branch = crate::work::branch_name(&candidate.branch)
-                    .to_string_lossy()
-                    .into_owned();
-                blocking(
-                    move || git::commits(&candidate),
-                    {
-                        let branch = branch.clone();
-                        move |result| page(PageAction::Commits(branch, result))
-                    },
-                    page(PageAction::Commits(branch, Err(GIT_FAILED.to_owned()))),
-                )
-            }
+            PageEffect::Commits(candidate) => blocking(
+                move || git::commits(&candidate),
+                move |result| page(PageAction::Commits(result)),
+                page(PageAction::Commits(Err(GIT_FAILED.to_owned()))),
+            ),
             PageEffect::Describe { project, oids } => blocking(
                 move || git::describe(&project, &oids),
                 move |described| page(PageAction::Described(described)),
