@@ -262,7 +262,7 @@ still read **Stopped** once the idle frame arrives.
 
 A resumed transcript may be damaged, as a crash leaves one. The provider
 skips each line that isn't a JSON record, as Claude Code does. It then
-goes on from the last record it could read, a simplification: Claude Code
+goes on from the last record with a UUID it could read, a simplification: Claude Code
 follows the `parentUuid` chain to its leaf. A last line cut short without a newline
 is ended first, so the next record starts its own line.
 

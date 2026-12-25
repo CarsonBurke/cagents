@@ -897,6 +897,11 @@ pub struct SavedQueue {
     /// reopened card connects through.
     #[serde(default)]
     pub stopped: bool,
+    /// Which of `messages`, by ID, the reader had asked back when the answer
+    /// was lost. A queue that ends without one of them doesn't settle it: the
+    /// provider may have let go of it, and its text is nowhere else then.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub returning: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub restored: Option<RestoredQueue>,
 }
@@ -904,6 +909,14 @@ pub struct SavedQueue {
 impl SavedQueue {
     pub fn is_empty(&self) -> bool {
         self.messages.is_empty() && self.restored.is_none()
+    }
+
+    /// Settles the messages against the queue their conversation ended with,
+    /// which names, by ID, all it still held. What is left was asked back and
+    /// isn't in it, so its text is nowhere else.
+    pub fn settle(&mut self, named: impl Fn(&str) -> bool) {
+        self.messages
+            .retain(|message| self.returning.contains(&message.id) && !named(&message.id));
     }
 }
 

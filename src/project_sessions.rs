@@ -123,21 +123,44 @@ impl ProjectSessionScope {
 
     pub fn contains(&self, directory: &Path) -> bool {
         let directory = resolve_scope_path(directory).unwrap_or_else(|| directory.to_path_buf());
-        if !self.owns(&directory) {
-            return false;
+        depth_in(&self.roots, &directory) > depth_in(&self.protected, &directory)
+            && self.worktree_of_another(&directory).is_none()
+    }
+
+    /// Protects by its own path every checkout that holds one of `directories`
+    /// and belongs to another project, for a window on another computer. It
+    /// can't read the file that says so.
+    pub fn protect_worktrees_of_missing<'a>(
+        &mut self,
+        directories: impl IntoIterator<Item = &'a Path>,
+    ) {
+        for directory in directories {
+            let directory =
+                resolve_scope_path(directory).unwrap_or_else(|| directory.to_path_buf());
+            if let Some(checkout) = self.worktree_of_another(&directory).map(Path::to_path_buf)
+                && !self.protected.contains(&checkout)
+            {
+                self.protected.push(checkout);
+            }
         }
+    }
+
+    /// The checkout inside the owned roots that holds `directory` and belongs
+    /// to a protected project. A project can't list the worktrees of a
+    /// repository that is gone, nor always a main checkout kept apart from its
+    /// Git directory. One among these is left to it by the repository its
+    /// `.git` names. No open project there, as after a rename, leaves it with
+    /// the root.
+    fn worktree_of_another<'a>(&self, directory: &'a Path) -> Option<&'a Path> {
         if self.protected.is_empty() || crate::device::is_remote() {
-            return true;
+            return None;
         }
-        // A project can't list the worktrees of a repository that is gone, nor
-        // always a main checkout kept apart from its Git directory. One among
-        // these is left to it by the repository its `.git` names. No open
-        // project there, as after a rename, leaves it with the root.
+        depth_in(&self.roots, directory)?;
         directory
             .ancestors()
             .take_while(|path| !self.roots.iter().any(|root| root == path))
-            .filter_map(crate::project_location::claimed_repository)
-            .find_map(|repository| {
+            .find_map(|path| {
+                let repository = crate::project_location::claimed_repository(path)?;
                 let repository =
                     crate::project_location::canonicalize_with_missing_tail(&repository)
                         .unwrap_or(repository);
@@ -148,28 +171,30 @@ impl ProjectSessionScope {
                         .any(|path| *path == repository || Some(path.as_path()) == checkout)
                 };
                 if claimed(&self.roots) {
-                    Some(true)
+                    Some(None)
                 } else {
-                    claimed(&self.protected).then_some(false)
+                    claimed(&self.protected).then_some(Some(path))
                 }
             })
-            .unwrap_or(true)
+            .flatten()
     }
+}
 
-    fn owns(&self, directory: &Path) -> bool {
-        let depth = |roots: &[PathBuf]| {
-            roots
-                .iter()
-                .filter(|root| directory.starts_with(root))
-                .map(|root| root.components().count())
-                .max()
-        };
-        match (depth(&self.roots), depth(&self.protected)) {
-            (Some(owned), Some(protected)) => owned > protected,
-            (Some(_), None) => true,
-            _ => false,
-        }
-    }
+/// How deep the deepest of `roots` that holds `directory` is, which owns it.
+/// `None`, less than any depth, when none does.
+fn depth_in(roots: &[PathBuf], directory: &Path) -> Option<usize> {
+    roots
+        .iter()
+        .filter(|root| directory.starts_with(root))
+        .map(|root| root.components().count())
+        .max()
+}
+
+fn is_missing(path: &Path) -> bool {
+    matches!(
+        path.symlink_metadata(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound
+    )
 }
 
 /// The directories whose sessions belong to the Git project kept under `key`:
@@ -200,11 +225,21 @@ pub fn shared_project_session_scope(
         }
         match project.kind {
             ProjectKind::Folder => protected.push(project.repository.clone()),
-            ProjectKind::Git => {
-                let worktrees = list_worktree_paths(&project.repository)
-                    .map_err(|error| format!("Could not verify worktrees owned by {} before removing this project: {error}", project.name))?;
-                protected.extend(worktrees);
-            }
+            ProjectKind::Git => match list_worktree_paths(&project.repository) {
+                Ok(worktrees) => protected.extend(worktrees),
+                // Deleted, or on a drive that isn't mounted. Its own place
+                // stays protected, and the scope finds its worktrees by it.
+                Err(_) if is_missing(&project.repository) => protected.extend([
+                    crate::workspace_model::primary_checkout(&project.repository).to_path_buf(),
+                    project.repository.clone(),
+                ]),
+                Err(error) => {
+                    return Err(format!(
+                        "Could not verify worktrees owned by {} before removing this project: {error}",
+                        project.name
+                    ));
+                }
+            },
         }
     }
     Ok(ProjectSessionScope::new(roots.to_vec(), protected))
