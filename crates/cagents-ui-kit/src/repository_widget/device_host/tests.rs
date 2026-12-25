@@ -673,6 +673,41 @@ fn a_file_the_pane_cannot_show_offers_this_computers_app() {
     }
 }
 
+/// The toolbar of a pane that shows the device's file offers this computer's
+/// app for it. A pane that can't show it offers that in its place instead, and
+/// a file on this computer isn't offered it.
+#[test]
+fn a_shown_device_file_offers_this_computers_app_in_its_toolbar() {
+    let executor = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let device = FixtureDevice::with(&[("notes.md", "text\n")]);
+    device
+        .state()
+        .files
+        .insert("data.bin".into(), vec![0, 159, 146, 150]);
+    for (path, offered) in [("notes.md", true), ("data.bin", false)] {
+        let (mut runtime, card) = device_pane(&device);
+        assert!(!runtime.offers_this_computers_app(), "no file is open");
+        executor.block_on(open(&mut runtime, card, path));
+        assert_eq!(runtime.offers_this_computers_app(), offered, "{path}");
+        runtime.set_file_host(FileHost::Local);
+        assert!(!runtime.offers_this_computers_app(), "{path}");
+    }
+
+    // Choosing it closes the commands it was chosen from.
+    let (mut runtime, card) = device_pane(&device);
+    executor.block_on(open(&mut runtime, card, "notes.md"));
+    drop(runtime.update(RepositoryAction::ToggleToolbarOverflow { card }));
+    assert!(runtime.toolbar_overflow_open);
+    drop(runtime.update(RepositoryAction::OpenDeviceFileHere {
+        card,
+        path: Path::new(WORKTREE).join("notes.md"),
+    }));
+    assert!(!runtime.toolbar_overflow_open);
+}
+
 /// A folder tab on the device lists the device's folder.
 #[test]
 fn a_device_folder_tab_lists_the_devices_folder() {

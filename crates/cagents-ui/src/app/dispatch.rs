@@ -833,7 +833,17 @@ impl Cagents {
                 if self.refuse_card_elsewhere(card) {
                     return Task::none();
                 }
-                self.open_device_file_in_system(path)
+                // The pane closes the commands it was chosen from.
+                let closed = match self.cards.get_mut(&card) {
+                    Some(CardRuntime::Repository(runtime)) => {
+                        repository_task(runtime.update(RepositoryAction::OpenDeviceFileHere {
+                            card,
+                            path: path.clone(),
+                        }))
+                    }
+                    _ => Task::none(),
+                };
+                Task::batch([closed, self.open_device_file_in_system(path)])
             }
             Message::Repository(RepositoryAction::MarkdownLink { card, uri }) => {
                 self.open_document_link(Some(card), &uri)

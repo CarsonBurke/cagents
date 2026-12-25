@@ -1249,7 +1249,8 @@ impl Cagents {
                         return ControlFlow::Break(Task::none());
                     }
                     // This computer's file manager can't reach a device's
-                    // files, so the device's file browser shows the folder.
+                    // files, so the device's file browser shows the folder,
+                    // with the keyboard on a file in it.
                     if crate::device::is_remote() {
                         let directory = self
                             .source_control_model(&key)
@@ -1257,17 +1258,25 @@ impl Cagents {
                                 source.files.iter().any(|row| row.path == path && row.directory)
                             });
                         let path = key.canonical_path.join(path.as_path());
-                        let folder = if directory {
-                            path
-                        } else {
-                            path.parent().map_or_else(|| key.canonical_path.clone(), Path::to_path_buf)
-                        };
-                        return ControlFlow::Continue(self.browse_device_folder(folder));
+                        let file = path.parent().zip(path.file_name()).filter(|_| !directory);
+                        return ControlFlow::Continue(match file {
+                            Some((folder, name)) => self.browse_device_file(
+                                folder.to_path_buf(),
+                                name.to_string_lossy().into_owned(),
+                            ),
+                            None => self.browse_device_folder(path),
+                        });
                     }
                     let path = key.canonical_path.join(path.as_path());
                     cosmic::task::future(async move {
                         Message::FileRevealed(file_manager::reveal(&path).await)
                     })
+                }
+                sidebar::FileCommand::OpenInSystemApp => {
+                    if !self.source_control_is_active(&key) {
+                        return ControlFlow::Break(Task::none());
+                    }
+                    self.open_device_file_in_system(key.canonical_path.join(path.as_path()))
                 }
                 sidebar::FileCommand::CopyPath => {
                     chat_ui::invalidate_copy_intent();

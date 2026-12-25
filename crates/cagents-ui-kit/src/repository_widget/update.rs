@@ -150,6 +150,7 @@ impl RepositoryRuntime {
                 | RepositoryAction::SetDiffIgnoreWhitespace { .. }
                 | RepositoryAction::ApplyDiffBasis { .. }
                 | RepositoryAction::OpenExternal { .. }
+                | RepositoryAction::OpenDeviceFileHere { .. }
                 | RepositoryAction::CopyImage { .. }
         ) && std::mem::take(&mut self.toolbar_overflow_open)
         {

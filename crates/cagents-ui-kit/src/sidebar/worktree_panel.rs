@@ -3328,8 +3328,10 @@ pub(super) fn change_menu(
         entries.push(None);
         let paths = file_commands(false, menus).filter(|(_, _, command)| match command {
             FileCommand::CopyPath | FileCommand::CopyRelativePath => true,
-            // A deleted file is nowhere to show.
-            FileCommand::RevealInFileManager => row.entry.kind != ChangeKind::Deleted,
+            // A deleted file is nowhere to show or open.
+            FileCommand::RevealInFileManager | FileCommand::OpenInSystemApp => {
+                row.entry.kind != ChangeKind::Deleted
+            }
             FileCommand::Rename | FileCommand::CopyFile | FileCommand::Delete => false,
         });
         entries.extend(paths.map(|(label, icon, command)| {

@@ -724,6 +724,20 @@ fn file_chrome<'a, M: Clone + 'a>(
             ));
         }
     }
+    // This computer's apps open the device's file too, once it is copied
+    // here. A pane that can't show the file offers that in the file's place.
+    if runtime.offers_this_computers_app() {
+        secondary.push(
+            icon_button(Icon::PopOut, "Open in this computer's app")
+                .on_press_maybe(runtime.can_open_external().then(|| {
+                    RepositoryAction::OpenDeviceFileHere {
+                        card,
+                        path: runtime.descriptor.worktree.join(&selected.path),
+                    }
+                }))
+                .into(),
+        );
+    }
     // The common commands stay visible. File, comparison, review and external
     // editor commands use a popover rather than clipping an icon rail.
     let primary_count = if editable { 2 } else { 1 };

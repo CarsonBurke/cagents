@@ -5170,6 +5170,22 @@ impl RepositoryRuntime {
         !self.standalone && self.selected.is_some() && !self.is_saving()
     }
 
+    /// Whether the toolbar opens the device's file in this computer's app: a
+    /// pane that can't show the file offers it in the file's place.
+    pub(super) fn offers_this_computers_app(&self) -> bool {
+        !self.standalone
+            && self.files_on_device()
+            && matches!(
+                self.document,
+                DocumentState::Editable(_)
+                    | DocumentState::Loading {
+                        predecessor: Some(_)
+                    }
+                    | DocumentState::Image { .. }
+                    | DocumentState::Pdf { .. }
+            )
+    }
+
     /// Whether the open buffer reads as Markdown, by its name, its content or
     /// the reader's choice.
     pub fn reads_as_markdown(&self) -> bool {

@@ -103,14 +103,19 @@ in an editor tab, which edits text up to 8 MiB, and **Source control** commits,
 pulls and pushes on the device. **Browse device files…** in the device menu
 browses any folder there, in a project or not: choosing a file closes it and
 opens the file in an editor tab, and choosing an image shows it over the window.
-A linked file can't be chosen there; open the folder it points to.
+A linked file can't be chosen there; open the folder it points to. An entry's
+menu copies its path on the device. `Alt+Up` (`Cmd+Up` on macOS) goes to the
+folder this one is in, and typing the start of a name goes to it. **Browse folder
+on NAME** in the menu of a file in **Files** opens its folder there with the
+keyboard on the file.
 It also runs Git status, unstaged/staged diff, stage, unstage, and commit, lists
 worktrees, and removes a clean one without forcing deletion.
 
 **Open in this computer's app** copies a file of any size here, while this
 computer's disk has room, and opens it in its usual app. It is in a file's menu
-in Device files, and in a tab whose file is binary, too large or damaged. A tab
-that couldn't read its file, or won't follow a link, doesn't offer it.
+in **Files**, **Changes** and Device files, among a tab's **More file actions**,
+and in a tab whose file is binary, too large or damaged. A tab that couldn't read
+its file, or won't follow a link, doesn't offer it.
 A file opened in this computer's app, whether text, an image, a document or
 anything larger, saves back to the device over the version it was opened from; a
 file changed there meanwhile asks which version to keep. A device on an older
