@@ -6,7 +6,11 @@
 use crate::device_service::{Entry, Operation, ReadConnection, ReadFailure, Reply, Unanswered};
 use crate::repository::{RepositoryReply, RepositoryRequest};
 use crate::repository_widget::RepositoryFile;
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    sync::atomic::AtomicBool,
+    time::Instant,
+};
 
 /// The most folders a search lists on a device whose cagents can't search by
 /// itself. Each is a request to the device, so a filter over a large tree
@@ -49,13 +53,15 @@ impl DeviceFolders {
 }
 
 /// The device's answer to a read made before the person asks for it, if it has
-/// one by the time `cancel` ends it.
+/// one by the time `cancel` ends it. `asked` is set once the device is being
+/// asked.
 pub fn repository_ahead(
     request: &RepositoryRequest,
     cancel: &crate::repository::CancellationToken,
+    asked: &AtomicBool,
 ) -> Option<RepositoryReply> {
     let request = serde_json::to_string(request).ok()?;
-    match crate::device_service::read_ahead(&Operation::Repository(request), cancel)? {
+    match crate::device_service::read_ahead(&Operation::Repository(request), cancel, asked)? {
         Reply::Repository(encoded) => serde_json::from_str(&encoded).ok(),
         _ => None,
     }
@@ -64,6 +70,10 @@ pub fn repository_ahead(
 /// One connection to a device window's device, which a read asks all it
 /// needs of: the folders it lists and the source-control requests it makes.
 pub trait DeviceSession {
+    /// Has what is asked from now on answered by `deadline`, for a read that
+    /// has waited already.
+    fn answer_by(&mut self, _deadline: Instant) {}
+
     /// The folder at `path`, as the device names it, and its entries.
     fn entries(&mut self, path: &Path) -> Result<(PathBuf, Vec<Entry>), String>;
 
@@ -123,6 +133,10 @@ fn search_folder_by_folder<Session: DeviceSession + ?Sized>(
 }
 
 impl DeviceSession for DeviceFolders {
+    fn answer_by(&mut self, deadline: Instant) {
+        self.connection.answer_by(deadline);
+    }
+
     fn entries(&mut self, path: &Path) -> Result<(PathBuf, Vec<Entry>), String> {
         let paged = self.paged;
         device_folder_entries(path, paged, |operation| {

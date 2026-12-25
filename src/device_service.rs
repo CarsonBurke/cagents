@@ -2812,17 +2812,24 @@ pub fn request_read(operation: Operation) -> Result<Reply, ReadFailure> {
 }
 
 /// The device's answer to a read made before the person asks for it, if it has
-/// one by the time `cancel` ends it. A window that keeps no connections reads
-/// nothing ahead.
+/// one by the time `cancel` ends it. `asked` is set once the device is being
+/// asked. A window that keeps no connections reads nothing ahead.
 #[cfg(feature = "ui")]
 pub fn read_ahead(
     operation: &Operation,
     cancel: &crate::process::CancellationToken,
+    asked: &std::sync::atomic::AtomicBool,
 ) -> Option<Reply> {
     let read = kept::Read::of(operation)?;
-    kept::ahead(&kept_connections()?, read, cancel, |carries| {
+    kept::ahead(&kept_connections()?, read, cancel, asked, |carries| {
         connect_selected(carries, read_failure)
     })
+}
+
+/// When a read asked now fails for want of an answer.
+#[cfg(feature = "ui")]
+pub fn read_deadline() -> std::time::Instant {
+    std::time::Instant::now() + crate::control::DEVICE_OPERATION_DEADLINE
 }
 
 /// A connection that sends several reads in turn, as a listing read page by
@@ -2904,6 +2911,12 @@ impl ReadConnection {
             return Err(ReadFailure::Failed(outdated(device)));
         }
         Ok(())
+    }
+
+    /// Has each later read answered by `deadline` rather than in a time of its
+    /// own.
+    pub fn answer_by(&mut self, deadline: std::time::Instant) {
+        self.deadline = Some(deadline);
     }
 
     pub fn request(&mut self, operation: Operation) -> Result<Reply, ReadFailure> {

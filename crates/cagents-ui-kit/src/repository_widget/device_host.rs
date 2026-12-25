@@ -10,6 +10,7 @@ use std::{
     fmt,
     io::Write,
     path::{Path, PathBuf},
+    sync::atomic::AtomicBool,
 };
 
 use super::{
@@ -45,11 +46,13 @@ pub trait DeviceFiles: Send + Sync + fmt::Debug {
 
     /// The answer to a read made before the person asks for it, if there is
     /// one by the time `cancel` ends it. A device that can't answer without
-    /// holding up the person's own reads gives none.
+    /// holding up the person's own reads gives none. `asked` is set once the
+    /// device is being asked, when waiting for this beats asking again.
     fn ahead(
         &self,
         _request: &RepositoryRequest,
         _cancel: &CancellationToken,
+        _asked: &AtomicBool,
     ) -> Option<RepositoryReply> {
         None
     }
@@ -77,8 +80,9 @@ impl DeviceFiles for SelectedDevice {
         &self,
         request: &RepositoryRequest,
         cancel: &CancellationToken,
+        asked: &AtomicBool,
     ) -> Option<RepositoryReply> {
-        crate::device_folders::repository_ahead(request, cancel)
+        crate::device_folders::repository_ahead(request, cancel, asked)
     }
 
     fn save(&self, request: FileWriteRequest) -> Result<FileWriteOutcome, FileSaveFailure> {
@@ -422,10 +426,11 @@ pub(super) fn diff_ahead(
     basis: &DiffBasis,
     old_path: Option<&Path>,
     cancel: &CancellationToken,
+    asked: &AtomicBool,
 ) -> Option<DiffContent> {
     let request = crate::diff_view::diff_request(worktree, pathspec, basis, old_path).ok()?;
     device
-        .ahead(&RepositoryRequest::Diff(request), cancel)?
+        .ahead(&RepositoryRequest::Diff(request), cancel, asked)?
         .into_diff()
         .ok()
 }

@@ -19,6 +19,8 @@ struct Reviewed {
     asked: Arc<Mutex<Vec<(String, bool)>>>,
     /// Whether what is read ahead of the person gets no answer.
     fails_ahead: bool,
+    /// The deadline of each read that was given one.
+    deadlines: Arc<Mutex<Vec<Instant>>>,
 }
 
 impl Reviewed {
@@ -55,10 +57,12 @@ impl DeviceFiles for Reviewed {
         &self,
         request: &RepositoryRequest,
         cancel: &CancellationToken,
+        asked: &AtomicBool,
     ) -> Option<RepositoryReply> {
         if cancel.is_cancelled() {
             return None;
         }
+        asked.store(true, Ordering::SeqCst);
         let answer = self.answer(request, true);
         (!self.fails_ahead).then_some(answer)
     }
@@ -69,6 +73,10 @@ impl DeviceFiles for Reviewed {
 }
 
 impl DeviceSession for Reviewed {
+    fn answer_by(&mut self, deadline: Instant) {
+        self.deadlines.lock().unwrap().push(deadline);
+    }
+
     fn entries(&mut self, _: &Path) -> Result<(PathBuf, Vec<Entry>), String> {
         panic!("nothing is listed here")
     }
@@ -192,16 +200,19 @@ async fn the_next_file_is_read_once_ahead_and_shown_without_asking_again() {
 }
 
 /// A pane that shows a.rs and has begun to read b.rs, with that read's task
-/// and token.
+/// and token. The device is being asked already if `asked_already` says so.
 async fn reading_ahead(
     device: &Reviewed,
+    asked_already: bool,
 ) -> (RepositoryRuntime, Task<RepositoryAction>, CancellationToken) {
     let mut runtime = pane(device);
     let task = step(&mut runtime, "a.rs");
     let due = settle(&mut runtime, task).await.unwrap();
     let ahead = runtime.read_ahead(due, next("b.rs"));
     let reading = runtime.read_ahead.as_ref().unwrap().reading.as_ref();
-    let cancellation = reading.unwrap().cancellation.clone();
+    let reading = reading.unwrap();
+    reading.asked.store(asked_already, Ordering::SeqCst);
+    let cancellation = reading.cancellation.clone();
     assert_eq!(device.asked(), asked(&[("a.rs", false)]));
     (runtime, ahead, cancellation)
 }
@@ -210,7 +221,7 @@ async fn reading_ahead(
 #[tokio::test]
 async fn a_step_made_before_the_next_file_is_here_takes_that_read_over() {
     let device = Reviewed::default();
-    let (mut runtime, ahead, cancellation) = reading_ahead(&device).await;
+    let (mut runtime, ahead, cancellation) = reading_ahead(&device, true).await;
     let task = step(&mut runtime, "b.rs");
     assert!(runtime.read_ahead.is_none());
     assert!(!cancellation.is_cancelled());
@@ -220,10 +231,24 @@ async fn a_step_made_before_the_next_file_is_here_takes_that_read_over() {
     assert_eq!(device.asked(), asked(&[("b.rs", true)]));
 }
 
+/// The person's own read has a connection waiting for it.
+#[tokio::test]
+async fn a_step_made_before_the_device_is_asked_asks_at_once() {
+    let device = Reviewed::default();
+    let (mut runtime, ahead, cancellation) = reading_ahead(&device, false).await;
+    let task = step(&mut runtime, "b.rs");
+    assert!(cancellation.is_cancelled());
+    settle(&mut runtime, task).await;
+    assert!(shown(&runtime));
+    settle(&mut runtime, ahead).await;
+    assert_eq!(device.asked(), asked(&[("b.rs", false)]));
+    assert!(device.deadlines.lock().unwrap().is_empty());
+}
+
 #[tokio::test]
 async fn a_step_to_another_file_ends_the_read() {
     let device = Reviewed::default();
-    let (mut runtime, ahead, cancellation) = reading_ahead(&device).await;
+    let (mut runtime, ahead, cancellation) = reading_ahead(&device, true).await;
     let task = step(&mut runtime, "c.rs");
     assert!(cancellation.is_cancelled());
     settle(&mut runtime, ahead).await;
@@ -235,7 +260,7 @@ async fn a_step_to_another_file_ends_the_read() {
 #[tokio::test]
 async fn a_read_taken_over_ends_when_the_person_goes_on() {
     let device = Reviewed::default();
-    let (mut runtime, ahead, cancellation) = reading_ahead(&device).await;
+    let (mut runtime, ahead, cancellation) = reading_ahead(&device, true).await;
     let left = step(&mut runtime, "b.rs");
     let task = step(&mut runtime, "c.rs");
     assert!(cancellation.is_cancelled());
@@ -247,21 +272,26 @@ async fn a_read_taken_over_ends_when_the_person_goes_on() {
     assert_eq!(device.asked(), asked(&[("c.rs", false)]));
 }
 
-/// Whether the read fails or its task never ran, the step asks for itself.
+/// Whether the read fails or its task never ran, the step asks for itself, by
+/// when a read begun at the step would have ended.
 #[tokio::test]
 async fn a_read_that_gives_nothing_after_the_step_is_made_again() {
     let device = Reviewed {
         fails_ahead: true,
         ..Reviewed::default()
     };
-    let (mut runtime, ahead, _) = reading_ahead(&device).await;
+    let (mut runtime, ahead, _) = reading_ahead(&device, true).await;
+    let before = crate::device_service::read_deadline();
     let task = step(&mut runtime, "b.rs");
+    let after = crate::device_service::read_deadline();
     settle(&mut runtime, ahead).await;
     settle(&mut runtime, task).await;
     assert!(shown(&runtime));
     assert_eq!(device.asked(), asked(&[("b.rs", true), ("b.rs", false)]));
+    let deadlines = std::mem::take(&mut *device.deadlines.lock().unwrap());
+    assert!(matches!(deadlines[..], [by] if before <= by && by <= after));
 
-    let (mut runtime, ahead, _) = reading_ahead(&device).await;
+    let (mut runtime, ahead, _) = reading_ahead(&device, true).await;
     let task = step(&mut runtime, "b.rs");
     drop(ahead);
     settle(&mut runtime, task).await;
@@ -285,7 +315,7 @@ async fn a_question_that_comes_after_the_person_has_gone_on_asks_nothing() {
 
 #[tokio::test]
 async fn closing_the_pane_ends_the_read() {
-    let (runtime, _ahead, cancellation) = reading_ahead(&Reviewed::default()).await;
+    let (runtime, _ahead, cancellation) = reading_ahead(&Reviewed::default(), true).await;
     drop(runtime);
     assert!(cancellation.is_cancelled());
 }

@@ -2,10 +2,10 @@
 //!
 //! Each file of a review costs a round trip to the device. Once a comparison
 //! has been on screen for a moment, the one the next step opens is read, one
-//! at a time. A step to that file made before it is here takes the read over,
-//! since asking again would put a second answer behind what the device has
-//! already sent of the first, and asks for itself only if the read gives
-//! nothing. A step to any other file ends the read.
+//! at a time. A step to that file made once the device has been asked takes
+//! the read over, since asking again would put a second answer behind what the
+//! device has already sent of the first, and asks for itself only if the read
+//! gives nothing. Before that, or to any other file, a step ends the read.
 //!
 //! Only comparisons of named commits are read ahead. What they show can't
 //! change, so one that matches what is asked for is right however long ago it
@@ -13,6 +13,7 @@
 //! comparisons are always read when they are opened.
 
 use super::*;
+use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::oneshot;
 
 #[cfg(test)]
@@ -37,6 +38,8 @@ pub(super) type Answer = oneshot::Receiver<Option<DiffContent>>;
 pub(super) struct Reading {
     pub(super) answer: Answer,
     pub(super) cancellation: CancellationToken,
+    /// Set once the device is being asked.
+    asked: Arc<AtomicBool>,
 }
 
 /// The one comparison read ahead beside the file on screen.
@@ -101,6 +104,7 @@ impl RepositoryRuntime {
             return Task::none();
         }
         let cancellation = CancellationToken::new();
+        let asked = Arc::<AtomicBool>::default();
         let (sender, answer) = oneshot::channel();
         self.read_ahead = Some(ReadAhead {
             beside: identity.generation,
@@ -108,6 +112,7 @@ impl RepositoryRuntime {
             reading: Some(Reading {
                 answer,
                 cancellation: cancellation.clone(),
+                asked: asked.clone(),
             }),
         });
         let host = self.host.clone();
@@ -121,6 +126,7 @@ impl RepositoryRuntime {
                         &next.basis,
                         next.old_path.as_deref(),
                         &cancellation,
+                        &asked,
                     )
                     .filter(was_read_whole);
                 // Nobody waits for it once the person has gone elsewhere.
@@ -143,9 +149,11 @@ impl RepositoryRuntime {
         self.read_ahead_waits.take()
     }
 
-    /// The read ahead of the comparison now asked for, done or not. Asked for
-    /// another file, the pane lets go of whatever else it holds, and ends a
-    /// read that isn't done, which leaves the link to the person's own.
+    /// The read ahead of the comparison now asked for, done or under way. Asked
+    /// for another file, the pane lets go of whatever else it holds, and ends a
+    /// read that isn't done, which leaves the link to the person's own. One
+    /// that hasn't asked the device yet, as while it still connects, would
+    /// answer later than the person's own, which has a connection left for it.
     pub(super) fn take_read_ahead(
         &mut self,
         generation: u64,
@@ -157,9 +165,11 @@ impl RepositoryRuntime {
             .read_ahead
             .take_if(|ahead| ahead.beside != generation)?;
         let next = &ahead.next;
-        let asked =
+        let wanted =
             next.path == path && next.old_path.as_deref() == old_path && next.basis == *basis;
-        ahead.reading.take_if(|_| asked)
+        ahead
+            .reading
+            .take_if(|reading| wanted && reading.asked.load(Ordering::SeqCst))
     }
 }
 

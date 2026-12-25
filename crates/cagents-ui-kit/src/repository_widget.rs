@@ -3938,7 +3938,7 @@ fn diff_task(
     font: Font,
     ignore_whitespace: bool,
     plain_first: bool,
-    ahead: Option<read_ahead::Answer>,
+    ahead: Option<(read_ahead::Answer, Instant)>,
     cancellation: CancellationToken,
 ) -> Task<RepositoryAction> {
     use cosmic::iced::futures::{SinkExt, channel::mpsc};
@@ -3949,16 +3949,16 @@ fn diff_task(
             let requested = basis.clone();
             let path = pathspec.clone();
             let replaced = cancellation.clone();
-            let read = match ahead {
-                Some(ahead) => {
-                    let content = ahead.await.ok().flatten();
+            let (read, deadline) = match ahead {
+                Some((answer, deadline)) => {
+                    let content = answer.await.ok().flatten();
                     if cancellation.is_cancelled() {
                         // The person has gone on, and its slot with them.
                         return;
                     }
-                    content
+                    (content, Some(deadline))
                 }
-                None => None,
+                None => (None, None),
             };
             let plain = tokio::task::spawn_blocking(move || {
                 let content = match read {
@@ -3969,6 +3969,7 @@ fn diff_task(
                         &pathspec,
                         &requested,
                         old_path.as_deref(),
+                        deadline,
                         &cancellation,
                     ),
                 };
@@ -4253,6 +4254,7 @@ impl ChangeSearch {
             &self.path,
             basis,
             old_path,
+            None,
             &CancellationToken::new(),
         )
     }

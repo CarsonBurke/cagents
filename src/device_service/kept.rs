@@ -17,6 +17,7 @@ use crate::control::{ControlClient, ControlError, DEVICE_OPERATION_DEADLINE};
 use crate::process::{CancellationToken, clock::since_boot};
 use crate::repository::RepositoryRequest;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -566,10 +567,13 @@ impl Drop for Reader {
 /// says nothing about the device's health. The person's own reads come first:
 /// this never uses the last kept connection, and `cancel` ends it by closing
 /// its own. It may take as long as theirs, since they may come to wait for it.
+/// `asked` is set as the question is sent: until then, giving up and asking on
+/// the connection left free is the sooner answer.
 pub(super) fn ahead<E>(
     kept: &Arc<Kept>,
     Read(read): Read<'_>,
     cancel: &CancellationToken,
+    asked: &AtomicBool,
     connect: impl FnOnce(Carries) -> Result<ControlClient, E>,
 ) -> Option<Reply> {
     // Given up while it waited for a thread.
@@ -591,7 +595,14 @@ pub(super) fn ahead<E>(
     client.expect_loss(true);
     let result = {
         let _hang_up = client.hang_up_on(cancel).ok()?;
-        client.device_read_until(read.clone(), Instant::now() + DEVICE_OPERATION_DEADLINE)
+        // Taken before `asked` is seen, so this ends before a read by whoever
+        // then waits for it would.
+        let deadline = Instant::now() + DEVICE_OPERATION_DEADLINE;
+        asked.store(true, Ordering::SeqCst);
+        if cancel.is_cancelled() {
+            return None;
+        }
+        client.device_read_until(read.clone(), deadline)
     };
     if answered(&result) && !cancel.is_cancelled() {
         client.wanted_again();

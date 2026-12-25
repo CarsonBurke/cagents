@@ -389,12 +389,16 @@ impl RepositoryRuntime {
         let pathspec = self
             .diff_pathspec()
             .unwrap_or_else(|| identity.path.clone());
-        // Leaving the file then ends the read this takes over.
+        // Leaving the file then ends the read this takes over. Both together
+        // have the time of one read.
         let (ahead, cancellation) = self
             .take_read_ahead(identity.generation, &pathspec, old_path.as_deref(), &basis)
             .map_or_else(
                 || (None, CancellationToken::new()),
-                |reading| (Some(reading.answer), reading.cancellation),
+                |reading| {
+                    let deadline = crate::device_service::read_deadline();
+                    (Some((reading.answer, deadline)), reading.cancellation)
+                },
             );
         self.set_diff_state(
             basis.clone(),

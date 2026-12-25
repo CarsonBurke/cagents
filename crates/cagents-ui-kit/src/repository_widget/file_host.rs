@@ -9,7 +9,11 @@
 //! checkout it holds open and keeps recovery copies. A device's save goes to
 //! the device through [`DeviceFiles::save`].
 
-use std::{path::Path, sync::Arc};
+use std::{
+    path::Path,
+    sync::{Arc, atomic::AtomicBool},
+    time::Instant,
+};
 
 use super::device_host;
 pub use super::device_host::DeviceFiles;
@@ -158,7 +162,9 @@ impl FileHost {
     }
 
     /// Both sides of one path's comparison, read with `git`: the pane's own,
-    /// which a pull request pane in a device window points at the device.
+    /// which a pull request pane in a device window points at the device. A
+    /// device's answer comes by `deadline`, or in the time a read has.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn diff(
         &self,
         git: &dyn PullRequestGit,
@@ -166,6 +172,7 @@ impl FileHost {
         pathspec: &Path,
         basis: &DiffBasis,
         old_path: Option<&Path>,
+        deadline: Option<Instant>,
         cancellation: &CancellationToken,
     ) -> Result<DiffContent, String> {
         match self {
@@ -173,6 +180,9 @@ impl FileHost {
                 read_repository_diff(git, worktree, pathspec, basis, old_path, cancellation)
             }
             Self::Device(device) => Self::connect(device).and_then(|mut session| {
+                if let Some(deadline) = deadline {
+                    session.answer_by(deadline);
+                }
                 device_host::diff(session.as_mut(), worktree, pathspec, basis, old_path)
             }),
         }
@@ -187,6 +197,7 @@ impl FileHost {
         basis: &DiffBasis,
         old_path: Option<&Path>,
         cancellation: &CancellationToken,
+        asked: &AtomicBool,
     ) -> Option<DiffContent> {
         match self {
             Self::Local => None,
@@ -197,6 +208,7 @@ impl FileHost {
                 basis,
                 old_path,
                 cancellation,
+                asked,
             ),
         }
     }
