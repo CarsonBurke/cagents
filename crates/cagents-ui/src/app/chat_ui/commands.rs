@@ -2197,8 +2197,8 @@ impl Runtime {
 #[cfg(test)]
 mod tests {
     use super::super::tests::{
-        KNOWN_THREAD, chat_runtime, chat_runtime_mut, composer_key_messages, live_chat,
-        live_chat_for_provider, permission_key, settle, texts, visible_text,
+        KNOWN_THREAD, chat_runtime, chat_runtime_mut, composer_key_messages, history_app_for,
+        live_chat, live_chat_for_provider, permission_key, settle, texts, visible_text,
     };
     use super::*;
 
@@ -3366,6 +3366,29 @@ mod tests {
         let saved = app.persistent_workspace();
         assert_eq!(saved.chat_unconfirmed[&card][0].text, "Only once");
         assert!(!saved.chat_drafts.contains_key(&card));
+    }
+
+    /// A message the conversation comes to show is no longer saved as not
+    /// confirmed, also where the answer to a request for the latest page is
+    /// what brings it.
+    #[test]
+    fn a_message_that_settles_with_the_latest_page_is_saved_so() {
+        for changed in [false, true] {
+            let (mut app, card, target, handle) = history_app_for(Provider::Codex);
+            super::super::tests::publish(&mut app, target, &handle, |snapshot| {
+                snapshot.has_later = true;
+            });
+            drop(app.handle_chat_ui(Action::Latest(target)));
+            let commands = &mut app.chat_runtime_mut(target).unwrap().commands;
+            commands.accepted_changed = changed;
+            let sent = commands.in_flight.as_ref().unwrap();
+            assert_eq!(sent.page, Some(view::Page::Latest));
+            let id = sent.id;
+            app.navigation_save = None;
+            drop(app.handle_chat_ui(Action::CommandFinished(target, id, Ok(()))));
+            assert_eq!(app.navigation_save.is_some(), changed);
+            assert!(!chat_runtime(&app, card).commands.accepted_changed);
+        }
     }
 
     /// A conversation in its third turn, with `texts` as the reader's
@@ -5184,6 +5207,63 @@ mod tests {
                 Some(sent.to_owned())
             );
         }
+    }
+
+    /// Why something was refused goes once the conversation has gone on to
+    /// another turn, wherever that began, rather than marking each later
+    /// turn as ended with an error.
+    #[test]
+    fn a_refusal_goes_when_the_conversation_begins_another_turn() {
+        use super::super::tests::publish;
+        for shown in [true, false] {
+            let mut app = crate::app::tests::context_inspector_test_app(false);
+            let card = live_chat(&mut app, Some(KNOWN_THREAD));
+            let target = sending(&mut app, card, "Look at the logs");
+            let refusal = "Codex is not answering";
+            settle(&mut app, card, Err(refusal.into()));
+            app.chat_runtime_mut(target).unwrap().show(shown);
+            let handle = chat_runtime(&app, card).handle().unwrap().clone();
+            publish(&mut app, target, &handle, |snapshot| {
+                snapshot.detail = "Ready".into();
+            });
+            assert_eq!(chat_runtime(&app, card).error.as_deref(), Some(refusal));
+
+            // Such as from a phone, or as a background command ends.
+            publish(&mut app, target, &handle, |snapshot| {
+                snapshot.busy = true;
+                snapshot.turn_generation += 1;
+            });
+            publish(&mut app, target, &handle, |snapshot| {
+                snapshot.busy = false;
+                snapshot.finished_at = chat::now_ms();
+            });
+            app.chat_runtime_mut(target).unwrap().show(true);
+            let runtime = chat_runtime(&app, card);
+            assert_eq!(runtime.error, None, "shown: {shown}");
+            assert_eq!(runtime.failure_ui.local_error, None);
+            assert_eq!(runtime.finished_outcome().label(), "Finished");
+        }
+    }
+
+    /// A command sent while messages wait here stays one: it isn't joined to
+    /// them as more words for the agent, and doesn't send them.
+    #[test]
+    fn a_command_does_not_join_the_messages_that_wait() {
+        let (mut app, card, target) = holding_for_the_next_turn(&["Then fix them"]);
+        end_turn(&mut app, card, chat::TURN_INTERRUPTED);
+        publish(&mut app, card, |snapshot| {
+            snapshot.capabilities.compact = true;
+        });
+        app.chat_runtime_mut(target)
+            .unwrap()
+            .replace_draft(text_editor::Content::with_text("/compact"));
+        drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Send))));
+        let runtime = chat_runtime(&app, card);
+        assert!(runtime.commands.is_idle());
+        assert_eq!(runtime.followups.len(), 1);
+        assert_eq!(runtime.composer.text().trim_end(), "/compact");
+        let note = runtime.composer_note().unwrap();
+        assert!(note.contains("messages waiting here"), "{note}");
     }
 
     /// A refused steer and a follow-up held for the next turn come back

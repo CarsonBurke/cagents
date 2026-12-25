@@ -649,29 +649,11 @@ impl Cagents {
             }
             Message::OpenRepository => {
                 self.chat_ui.awaiting_folder = None;
-                // Projects tend to sit side by side; the first one opened
-                // comes from somewhere under home.
-                let beside = (!crate::device::is_remote())
-                    .then(|| self.sidebar_model.projects.last())
-                    .flatten()
-                    .and_then(|project| project.folder().parent())
-                    .map(std::path::Path::to_owned);
-                cosmic::task::future(async {
-                let mut dialog = file_chooser::open::Dialog::new().title("Open project folder");
-                if let Some(start) = beside.filter(|path| path.is_dir()).or_else(|| directories::UserDirs::new().map(|dirs| dirs.home_dir().to_owned())) {
-                    dialog = dialog.directory(start);
-                }
-                let result = match dialog.open_folder().await {
-                    Ok(response) => response
-                        .url()
-                        .to_file_path()
-                        .map(Some)
-                        .map_err(|()| "It isn't on this computer.".into()),
-                    Err(file_chooser::Error::Cancelled) => Ok(None),
-                    Err(error) => Err(error.to_string()),
-                };
-                Message::RepositorySelected(result)
-            })
+                let beside = self.folder_beside_projects();
+                cosmic::task::future(async move {
+                    let chosen = project_ui::pick_folder("Open project folder", beside).await;
+                    Message::RepositorySelected(chosen)
+                })
             }
             Message::RepositorySelected(result) => match result {
                 Ok(Some(path)) => self.repository_load_task(path, None, true),
@@ -2875,7 +2857,7 @@ impl Cagents {
             } => {
                 let saved = self.pull_request_answered(&dialog, &result);
                 let answered = match result {
-                Ok(PullRequestCreationOutcome::Created { url, .. }) => {
+                Ok(PullRequestCreationOutcome::Created { url, pull_request, .. }) => {
                     self.status = Some(TransientNotice::success(Raised::Asked, format!(
                         "Created pull request {url}"
                     )));
@@ -2883,13 +2865,8 @@ impl Cagents {
                         Some(candidate) => self.promote_candidate(candidate, url.to_string()),
                         None => Task::none(),
                     };
-                    // The device's next read would show it; this one shows
-                    // it now.
-                    let reread = if crate::device::is_remote() {
-                        self.read_device_github(dialog.project_id, false)
-                    } else {
-                        Task::none()
-                    };
+                    let reread = self
+                        .show_created_pull_request(dialog.project_id, pull_request.as_deref());
                     // Only the page waits for an open dialog: the form this
                     // answers may itself be open again.
                     let open = cosmic::task::message(Message::OpenCreatedPullRequest(url));
@@ -3483,6 +3460,8 @@ impl Cagents {
                         rejoin,
                         self.release_owed_terminals(),
                         self.recheck_unavailable_saved_terminals(),
+                        // And the closed chats it couldn't be asked to stop.
+                        self.resume_stopping_chats_on(crate::device::DeviceKey::Primary),
                     ])
                 } else {
                     rejoin
