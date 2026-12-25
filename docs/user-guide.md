@@ -395,13 +395,16 @@ Drag it well past its narrowest to close it. While the edge has focus, the
 left and right arrow keys move it. In a pane too narrow to show both, the inspector
 floats over the side. The sidebar's edge works the same way.
 
-- **Environment** always heads the inspector. Its header names the device the
-  pane works on, or shows only its icon in a narrow inspector, and ends with
-  the pane's controls: a new terminal in its folder, open in your editor, show
-  in the file manager, and the inspector toggle. Expand it for the project, its folder and the branch with its
-  upstream.
-- **Source control**, **Files** and **Search** share one section, titled for the view shown,
-  behind a switch in its header. In a chat it shows a worktree of the chat's work
+- The header names the pane's branch and ends with the **⋯** menu and the
+  inspector toggle. The menu opens a terminal in the pane's folder, opens the
+  folder in your editor or the file manager, copies the branch, and shows the
+  folder's details: the project, its path and the branch with its upstream. For
+  a pane on another device the header names that device instead. It names the
+  pane's folder when the section beneath shows a different worktree, or when you
+  moved another section above that one. Press either for the same details.
+- **Source control**, **Files** and **Search** share one section, behind a
+  switch in the inspector's header, or in the section's own when the header
+  names a device or a folder. In a chat it shows a worktree of the chat's work
   and names its branch, after the number of the pull request in **Work** it
   belongs to. Folding it folds it in every chat in the window. In a
   terminal or an editor, which follows no chat, it opens by default, and

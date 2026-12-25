@@ -4,8 +4,8 @@ use super::*;
 
 impl Cagents {
     /// Where `card` works: its branch and project, as Projects lists them,
-    /// else its folder, with the full path, home as `~`, which its quick
-    /// actions name in their tooltips.
+    /// else its folder, with the full path, home as `~`, which the
+    /// inspector's header names.
     pub(super) fn pane_place(&self, card: CardId) -> Place {
         let Some(directory) = self.quick_action_directory(card) else {
             return Place {

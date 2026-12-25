@@ -685,7 +685,8 @@ impl Cagents {
     /// Whether what the window draws covers pane `card`'s content: an
     /// inspector over the pane, or a dialog, the workspace switcher, the
     /// palette, a rename or a chrome popup drawn in the window rather than
-    /// as a surface above it.
+    /// as a surface above it, or an inspector's menu, which reaches past its
+    /// own pane.
     /// A browser page's native surface would draw over any of them, so it
     /// is hidden while one is open.
     #[cfg(target_os = "linux")]
@@ -699,6 +700,7 @@ impl Cagents {
             || overlay_in_window
             || popup_in_window
             || self.quick_chat.is_shown()
+            || self.pane_inspectors.menu().is_some()
             || self.pane_inspector_layout(card) == Some(InspectorLayout::Overlay)
     }
 

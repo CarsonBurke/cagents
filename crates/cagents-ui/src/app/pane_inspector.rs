@@ -184,6 +184,8 @@ pub(super) struct PaneInspectors {
     uncovered: Option<CardId>,
     /// The drag resizing an inspector, from its first step to its end.
     drag: Option<WidthDrag>,
+    /// The pane whose inspector has its menu open.
+    menu: Option<CardId>,
 }
 
 /// What an incremental sync of the inspectors depends on besides the durable
@@ -400,6 +402,25 @@ impl PaneInspectors {
         self.drag.is_some_and(|drag| drag.card == card)
     }
 
+    /// The pane whose open inspector shows its menu.
+    pub(super) fn menu(&self) -> Option<CardId> {
+        self.menu.filter(|card| self.is_open(*card))
+    }
+
+    /// Opens the menu of the pane's inspector, or closes it if it is open;
+    /// returns whether it opened.
+    pub(super) fn toggle_menu(&mut self, card: CardId) -> bool {
+        self.menu = (self.menu() != Some(card)).then_some(card);
+        self.menu.is_some()
+    }
+
+    /// Closes the open menu; returns whether one was.
+    pub(super) fn close_menu(&mut self) -> bool {
+        let open = self.menu().is_some();
+        self.menu = None;
+        open
+    }
+
     pub(super) fn finish_drag(&mut self) {
         self.drag = None;
     }
@@ -431,6 +452,7 @@ impl PaneInspectors {
     ) -> bool {
         let from = self.progress(card, frame);
         self.uncovered = None;
+        self.menu = None;
         let pane = self.panes.entry(card).or_default();
         self.restored.remove(&card);
         if pane.shown() == open {
@@ -480,6 +502,7 @@ impl PaneInspectors {
         now: Instant,
     ) -> bool {
         let mut changed = false;
+        self.menu = None;
         for (card, narrow) in cards {
             let from = self.progress(card, frame);
             let restored = self.restored.remove(&card);
@@ -542,6 +565,7 @@ impl PaneInspectors {
     /// whether anything changed.
     pub(super) fn expand(&mut self, card: CardId, frame: Option<Instant>, now: Instant) -> bool {
         self.uncovered = None;
+        self.menu = None;
         let from = self.progress(card, frame);
         let Some(pane) = self.panes.get_mut(&card) else {
             return false;
@@ -569,6 +593,7 @@ impl PaneInspectors {
     /// anything changed.
     pub(super) fn collapse(&mut self, card: CardId, frame: Option<Instant>, now: Instant) -> bool {
         self.uncovered = None;
+        self.menu = None;
         let from = self.progress(card, frame);
         let Some(pane) = self.panes.get_mut(&card) else {
             return false;
@@ -600,6 +625,7 @@ impl PaneInspectors {
         now: Instant,
     ) -> bool {
         self.uncovered = None;
+        self.menu = None;
         let from = self.progress(card, frame);
         let Some(pane) = self.panes.get_mut(&card) else {
             return false;

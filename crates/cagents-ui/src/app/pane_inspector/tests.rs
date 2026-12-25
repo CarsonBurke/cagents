@@ -1675,8 +1675,8 @@ fn panel_and_controls(
 }
 
 /// The toggle ends the open card's toolbar, in the card's top-right
-/// corner at the card's padding, a toolbar control the size of the
-/// quick actions beside it and level with them.
+/// corner at the card's padding, a toolbar control level with the controls
+/// beside it.
 #[test]
 fn the_open_inspectors_toggle_ends_its_toolbar() {
     let size = iced::Size::new(1400.0, 800.0);
@@ -1706,7 +1706,7 @@ fn the_open_inspectors_toggle_ends_its_toolbar() {
         (card_right - CARD_PADDING - (toggle.x + toggle.width)).abs() <= 0.5,
         "at the card's trailing padding: {toggle:?} in {panel:?}"
     );
-    // The quick actions on its line are the same size and level with it.
+    // The controls on its line are level with it.
     let line: Vec<iced::Rectangle> = controls
         .iter()
         .filter(|(id, bounds)| {
@@ -1719,22 +1719,21 @@ fn the_open_inspectors_toggle_ends_its_toolbar() {
         })
         .map(|(_, bounds)| *bounds)
         .collect();
-    assert!(!line.is_empty(), "the toolbar holds the quick actions");
+    assert!(!line.is_empty(), "the header holds the pane's controls");
     for other in &line {
-        assert_eq!(
-            (other.y, other.height),
-            (toggle.y, toggle.height),
+        assert!(
+            (other.center_y() - toggle.center_y()).abs() <= 0.5,
             "{other:?} beside the toggle {toggle:?}"
         );
     }
-    // The Environment section's disclosure leads the line; the quick
-    // actions close up to the toggle with no gap among them.
+    // The branch leads the line; the controls close up to the toggle, with
+    // no more between any two than the view switch's own edge.
     let mut line = line;
     line.sort_by(|a, b| a.x.total_cmp(&b.x));
     let mut edge = toggle.x;
     let mut cluster = 0;
     for control in line.iter().rev() {
-        if edge - (control.x + control.width) > space::XXS + 0.5 {
+        if edge - (control.x + control.width) > 2.0 * space::XXS + 0.5 {
             break;
         }
         edge = control.x;
@@ -1743,7 +1742,7 @@ fn the_open_inspectors_toggle_ends_its_toolbar() {
     assert_eq!(
         cluster,
         line.len() - 1,
-        "only the disclosure stands apart from the toggle: {line:?} {toggle:?}"
+        "only the branch stands apart from the toggle: {line:?} {toggle:?}"
     );
     assert!(
         !controls.iter().any(|(id, _)| {
@@ -1755,6 +1754,50 @@ fn the_open_inspectors_toggle_ends_its_toolbar() {
         }),
         "Environment always heads the inspector, so it has no grip"
     );
+}
+
+/// A narrow inspector's header takes a second line rather than losing any of
+/// its controls, or the branch's room to them.
+#[test]
+fn a_narrow_inspectors_header_keeps_every_control() {
+    let mut app = super::super::tests::context_inspector_test_app(true);
+    let card = app.workspace.focused().unwrap();
+    let mut drawn = |width: f32| {
+        let size = iced::Size::new(width, 800.0);
+        drop(app.workspace.resize_viewport(size.width));
+        app.sync_pane_inspectors();
+        app.open_pane_inspector_now(card);
+        assert_eq!(
+            app.pane_inspector_layout(card),
+            Some(InspectorLayout::Docked),
+            "{width}"
+        );
+        let (panel, controls) = panel_and_controls(&app, card, size);
+        let controls: Vec<iced::Rectangle> = controls
+            .into_iter()
+            .map(|(_, bounds)| bounds)
+            .filter(|bounds| bounds.width > crate::splitter::WIDTH && bounds.x >= panel.x)
+            .collect();
+        for bounds in &controls {
+            assert!(
+                bounds.x + bounds.width <= panel.x + panel.width + 0.5,
+                "{width}: {bounds:?} in {panel:?}"
+            );
+        }
+        let lines: std::collections::BTreeSet<i32> = controls
+            .iter()
+            .map(|bounds| bounds.center_y().round() as i32)
+            .collect();
+        (controls.len(), lines.len(), panel.width)
+    };
+    let (wide, one, _) = drawn(1600.0);
+    let (narrow, two, room) = drawn(920.0);
+    assert!(
+        room < 320.0,
+        "narrow enough to need the second line: {room}"
+    );
+    assert_eq!(narrow, wide);
+    assert_eq!(two, one + 1);
 }
 
 #[test]

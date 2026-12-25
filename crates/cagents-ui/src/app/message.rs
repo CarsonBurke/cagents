@@ -816,7 +816,7 @@ pub enum Message {
     /// The search of files in this pane's inspector.
     FileSearch(CardId, crate::project_search_ui::Action),
     ContextInspector(InspectorAction),
-    /// A quick action from the top of a pane's inspector.
+    /// The menu at the top of a pane's inspector.
     InspectorToolbar(inspector_toolbar::Action),
     SelectSettingsCategory(SettingsCategory),
     SettingsSearchChanged(String),
