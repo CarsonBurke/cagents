@@ -633,8 +633,9 @@ impl Continuations {
 
     /// Decides the held runs whose conversation no limit stops any more, or
     /// has another process than the one it stopped in, or whose stop was
-    /// already left as it is, and leaves in `held` those still undecided and
-    /// those that go on with one of `waits`. Returns when to look again.
+    /// already left as it is, and leaves in `held` those still undecided,
+    /// those that go on with one of `waits` and those whose wait can't be
+    /// read. Returns when to look again.
     fn settle_held(
         &self,
         host: &SharedHost,
@@ -649,6 +650,10 @@ impl Continuations {
                 return true;
             }
             if held.may_go_on && waits.iter().any(|wait| wait.run == Some(held.run)) {
+                return true;
+            }
+            if held.may_go_on && wait_is_unreadable(host, *chat) {
+                due = sooner(due, after(now, RETRY));
                 return true;
             }
             if held.may_go_on && held.is_automation() {
@@ -813,6 +818,9 @@ impl Continuations {
         {
             return Ok(Verdict::Wait(at));
         }
+        if run.is_some() && wait_is_unreadable(host, chat) {
+            return Ok(Verdict::Wait(after(now, RETRY)));
+        }
         if self.wrote_since(chat, &stop) {
             return Ok(Verdict::Leave);
         }
@@ -867,11 +875,18 @@ impl Continuations {
             {
                 // The registry holds the run that can go on once its
                 // provider's report of the stop has settled, which may have
-                // been since `run` was read.
-                if registry.agent_has_unsettled_work(agent.id)?
-                    || registry.agent_waits_at_limit(agent.id)?
-                {
+                // been since `run` was read. One held for longer is one this
+                // version can't read.
+                if registry.agent_has_unsettled_work(agent.id)? {
                     return Ok(Verdict::Wait(after(now, SETTLING)));
+                }
+                if registry.agent_waits_at_limit(agent.id)? {
+                    let soon = if now < after(stop.at, RETRY) {
+                        SETTLING
+                    } else {
+                        RETRY
+                    };
+                    return Ok(Verdict::Wait(after(now, soon)));
                 }
                 // Its owner follows its runs, which a prompt outside them
                 // would leave behind. Where a person took it over, only a
@@ -2825,6 +2840,12 @@ fn lineage_of(host: &SharedHost, chat: TerminalId) -> Result<Lineage, String> {
     with_registry(host, |registry| {
         Ok(registry.session_lineage(chat)?.unwrap_or(Lineage(chat)))
     })
+}
+
+/// Whether it is saved how the conversation in `chat` goes on, but not in a way
+/// this version can read, as a later one can.
+fn wait_is_unreadable(host: &SharedHost, chat: TerminalId) -> bool {
+    with_registry(host, |registry| registry.limit_wait_of(chat)).is_err()
 }
 
 /// The runs a usage limit stopped, by the conversation each was in. Only an
