@@ -1570,7 +1570,7 @@ fn rendered_ordered_list_continuations_nested_items_and_table_children() {
         "10. first\n\n    continuation\n    - nested\n11. next"
     );
     assert_eq!(copy_between(&read, 1, 2, 1, 7), "ntinu");
-    assert_eq!(copy_between(&read, 1, 0, 1, 12), "    continuation");
+    assert_eq!(copy_between(&read, 1, 0, 1, 12), "continuation");
 
     // Markdown's rendered item model supports a table as the first list child.
     let body = "10. placeholder\n\n| A | B |\n|---|---|\n| α | β |";
@@ -1592,7 +1592,54 @@ fn rendered_ordered_list_continuations_nested_items_and_table_children() {
         "10. A\tB\n    α\tβ"
     );
     assert_eq!(copy_between(&read, 1, 0, 3, "β".len()), "B\nα\tβ");
+    assert_eq!(copy_between(&read, 0, 0, 0, 1), "A", "one cell is raw");
     assert_eq!(copy_between(&read, 2, "α".len(), 3, "β".len()), "\tβ");
+}
+
+/// What one block of a list gives is what is highlighted: its marker and
+/// indentation come only with a selection that takes from other blocks too.
+#[test]
+fn copying_within_one_list_item_adds_nothing() {
+    let body = "- foo bar\n- [ ] later";
+    let mut element = rendered_markdown(body, |_| {});
+    let mut tree = Tree::new(element.as_widget());
+    let read = read_rendered(&mut element, &mut tree);
+    assert_eq!(copy_between(&read, 0, 0, 0, 3), "foo");
+    assert_eq!(copy_between(&read, 1, 0, 1, 5), "later");
+    // An end that only touches the neighbouring item takes nothing from it.
+    assert_eq!(copy_between(&read, 0, 0, 1, 0), "foo bar");
+    assert_eq!(copy_between(&read, 0, 7, 1, 5), "later");
+    assert_eq!(copy_between(&read, 0, 0, 1, 5), "- foo bar\n- [ ] later");
+
+    // The same off screen, where a step's code block is copied whole.
+    let content = markdown::Content::parse("1. Run\n\n   ```\n   a\n     b\n   ```\n\n2. Check\n");
+    let mut builder = Catalog::builder();
+    builder.markdown("message", &[0], content.items());
+    let catalog = builder.finish();
+    let blocks = catalog.search_blocks();
+    let [run, code, check] = blocks.as_slice() else {
+        panic!("{blocks:?}");
+    };
+    assert_eq!(code.1.trim_end(), "a\n  b");
+    let at = |block: &(u64, Arc<str>), byte| Endpoint {
+        identity: block.0,
+        byte,
+    };
+    let (start, end) = (at(code, 0), at(code, code.1.len()));
+    for (anchor, end) in [
+        (start, end),
+        (end, start),
+        (start, at(check, 0)),
+        (at(run, run.1.len()), end),
+    ] {
+        assert_eq!(catalog.copy(anchor, end).as_deref(), Some(&*code.1));
+    }
+    assert_eq!(catalog.copy(start, at(code, 1)).as_deref(), Some("a"));
+    let all = catalog
+        .copy(at(run, 0), at(check, check.1.len()))
+        .expect("the whole list");
+    assert!(all.starts_with("1. Run\n\n   a\n     b"), "{all:?}");
+    assert!(all.ends_with("\n2. Check"), "{all:?}");
 }
 
 #[test]

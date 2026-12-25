@@ -569,6 +569,13 @@ struct Table {
     has_text: bool,
     lists: Vec<ListMarker>,
 }
+impl Table {
+    /// Whether `ranges` runs over the whole table and it holds no text, which
+    /// a copy gives as its empty cells.
+    fn empty_within(&self, ranges: &Ranges) -> bool {
+        !self.has_text && ranges.lo.0 < self.first_block && self.last_block <= ranges.hi.0
+    }
+}
 struct Ranges {
     blocks: Vec<Range<usize>>,
     lo: (usize, usize),
@@ -966,12 +973,34 @@ impl Read {
         result
     }
 
+    /// What is selected, where that is text of one block alone: exactly the
+    /// text highlighted. An end that only touches the block before or after
+    /// takes nothing from it. A selection that leaves a table's cell is the
+    /// table's to tell, since it takes the break between cells too.
+    fn copied_alone(&self, ranges: &Ranges) -> Option<String> {
+        let mut taken = self
+            .blocks
+            .iter()
+            .zip(ranges.iter())
+            .filter(|(_, range)| !range.is_empty());
+        let (block, range) = taken.next()?;
+        let alone = taken.next().is_none()
+            && (block.cell.is_none() || ranges.lo.0 == ranges.hi.0)
+            && !self.tables.values().any(|table| table.empty_within(ranges));
+        alone.then(|| block.copied(range.clone()))
+    }
+
     fn copy(&self, ranges: &Ranges) -> String {
         if let Some(catalog) = &self.catalog {
             return ranges
                 .logical
                 .and_then(|(anchor, end)| catalog.copy(anchor, end))
                 .unwrap_or_default();
+        }
+        // Markers and indentation tell blocks apart, so they are restored
+        // only where a selection takes from several.
+        if let Some(text) = self.copied_alone(ranges) {
+            return text;
         }
         let values = self.table_values(ranges);
         let mut result = String::new();
@@ -998,9 +1027,6 @@ impl Read {
                     break;
                 }
                 tables.next();
-                let fully_empty = !table.has_text
-                    && ranges.lo.0 < table.first_block
-                    && table.last_block <= ranges.hi.0;
                 if let Some(values) = values.get(&identity) {
                     let beginning = ranges.lo.0 < table.first_block
                         || (ranges.lo.0 == table.first_block && ranges.lo.1 == 0);
@@ -1009,7 +1035,7 @@ impl Read {
                         &table.lists,
                         beginning,
                     );
-                } else if fully_empty {
+                } else if table.empty_within(ranges) {
                     append(
                         self.copy_table(identity, ranges, &HashMap::new()),
                         &table.lists,

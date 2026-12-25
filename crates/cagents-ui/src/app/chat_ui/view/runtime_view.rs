@@ -2008,6 +2008,7 @@ impl Runtime {
             {
                 return;
             }
+            self.select_delivery_heading(builder, item);
             literal.catalog(builder, item, self.row_expanded(item));
             return;
         }
@@ -2032,6 +2033,7 @@ impl Runtime {
             {
                 let _ = body; // Literal Notice is indexed only from its exact accepted DTO above.
             } else {
+                self.select_delivery_heading(builder, item);
                 builder.markdown(&item.id, &[0], cached.markdown.snapshot_items());
             }
         }
@@ -2088,7 +2090,10 @@ impl Runtime {
             None => self.row_expanded(item),
         };
         if detail && raw {
-            if let Some(input) = &cached.tool_input {
+            let drawn = step::drawn_call(&item.content, cached);
+            if drawn.input
+                && let Some(input) = &cached.tool_input
+            {
                 builder.indexed(
                     &item.id,
                     &[4],
@@ -2096,7 +2101,8 @@ impl Runtime {
                     input.reader_source.prefixes(),
                 );
             }
-            if let Some(output) = &cached.tool_output
+            if drawn.output == step::DrawnOutput::Text
+                && let Some(output) = &cached.tool_output
                 && !output.text.is_empty()
             {
                 builder.indexed(

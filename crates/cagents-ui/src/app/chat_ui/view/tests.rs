@@ -9799,6 +9799,108 @@ fn multistep_card_detail_stays_prepared_across_external_item_toggle() {
     );
 }
 
+/// A selection and Find take from an opened call what its detail draws, and
+/// not the parts it leaves out as already said or meant only for the model.
+#[test]
+fn an_opened_call_selects_only_what_it_draws() {
+    use chat::ToolStatus::{Failed, Succeeded};
+    let question = r#"{"questions":[{"question":"Which port?","options":[{"label":"8080"}]}]}"#;
+    let plan = r##"{"plan":"# Retry uploads"}"##;
+    let states = r#"{"thread-a":{"status":{"type":"completed"},"message":"Docs checked"}}"#;
+    for (provider, name, input, output, status, drawn) in [
+        (
+            Provider::Claude,
+            "AskUserQuestion",
+            question,
+            "Which port? 8080",
+            Succeeded,
+            (false, true),
+        ),
+        (
+            Provider::Claude,
+            "AskUserQuestion",
+            question,
+            "Skipped",
+            Succeeded,
+            (true, true),
+        ),
+        (
+            Provider::Claude,
+            "ExitPlanMode",
+            plan,
+            "Approved · auto-accept edits",
+            Succeeded,
+            (false, false),
+        ),
+        (
+            Provider::Claude,
+            "ExitPlanMode",
+            plan,
+            "You are not in plan mode.",
+            Failed,
+            (false, true),
+        ),
+        (
+            Provider::Claude,
+            "EnterPlanMode",
+            "{}",
+            "Entered plan mode. Explore the codebase first.",
+            Succeeded,
+            (false, false),
+        ),
+        (
+            Provider::Claude,
+            "EnterPlanMode",
+            "{}",
+            "Plan mode is unavailable.",
+            Failed,
+            (false, true),
+        ),
+        (
+            Provider::Codex,
+            "wait",
+            r#"{"timeout_ms":5000}"#,
+            states,
+            Succeeded,
+            (true, false),
+        ),
+    ] {
+        let item = chat::Item {
+            id: "call".into(),
+            role: chat::Role::Assistant,
+            content: ItemContent::Tool {
+                name: name.into(),
+                input: input.into(),
+                output: output.into(),
+                status,
+            },
+            started_at: None,
+            at: None,
+        };
+        let (runtime, _handle) = frame_cost::live_runtime_of(provider, std::slice::from_ref(&item));
+        let target = runtime.target;
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        app.cards
+            .insert(target.card, CardRuntime::Chat(Box::new(runtime)));
+        // The row, and the call a card keeps folded beneath it.
+        drop(app.handle_chat_ui(Action::Toggle(target, "call".into())));
+        drop(app.handle_chat_ui(Action::Unfold(target, "call".into(), "call".into())));
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        preparation::drain_fixture(runtime);
+        assert!(runtime.row_expanded(&item));
+        let cached = &runtime.cache[&item.id];
+        assert!(cached.tool_input.is_some() && cached.tool_output.is_some());
+        let mut catalog = selection::Source::default();
+        runtime.selection_item(&mut catalog, &item, turn::Slot::Card, true);
+        let blocks = catalog.build(None).search_blocks();
+        let holds = |path: u32| {
+            let identity = selection::logical_identity(&item.id, &[path]);
+            blocks.iter().any(|(block, _)| *block == identity)
+        };
+        assert_eq!((holds(4), holds(5)), drawn, "{name}: {output}");
+    }
+}
+
 #[test]
 fn report_outcomes_require_a_canonical_task_heading() {
     for (heading, title, outcome) in [
@@ -10229,6 +10331,102 @@ fn monitor_event_output_remains_visible_and_selectable_without_expanding() {
         catalog.build(None).retained_plain_bytes() > 0,
         "visible event has selection geometry"
     );
+}
+
+/// Text drawn with a place in the selection, in the order drawn.
+#[derive(Default)]
+struct PlacedInSelection(Vec<(u64, String)>);
+
+impl iced::advanced::widget::Operation for PlacedInSelection {
+    fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn iced::advanced::widget::Operation)) {
+        visit(self);
+    }
+    fn custom(
+        &mut self,
+        _: Option<&widget::Id>,
+        _: iced::Rectangle,
+        state: &mut dyn std::any::Any,
+    ) {
+        if let Some(prose) = state.downcast_ref::<selectable_prose::State>()
+            && let Some(logical) = &prose.logical
+        {
+            self.0.push((logical.identity, prose.plain.to_string()));
+        }
+    }
+}
+
+/// A delivered message's heading goes on beneath its row where it has more
+/// lines, or a first line longer than the row carries. Each is selected in
+/// its place above the message.
+#[test]
+fn an_opened_deliverys_heading_is_selected_as_drawn() {
+    let long = "long ".repeat(300);
+    let long = long.trim_end();
+    for (kind, summary, heading) in [
+        (
+            chat::DeliveryKind::Message,
+            "Suite passes\nTwo were slow\nOne was skipped".to_owned(),
+            vec!["Two were slow\nOne was skipped".to_owned()],
+        ),
+        (
+            chat::DeliveryKind::Message,
+            format!("{long}\nlater"),
+            vec!["later".to_owned(), format!("Message from tester: {long}")],
+        ),
+        (
+            chat::DeliveryKind::Notice,
+            long.to_owned(),
+            vec![long.to_owned()],
+        ),
+        (
+            chat::DeliveryKind::Message,
+            "Suite passes".to_owned(),
+            vec![],
+        ),
+    ] {
+        let mut item = frame_cost::transcript(1).remove(0);
+        item.id = "delivery".into();
+        item.content = ItemContent::Delivery {
+            kind,
+            from: "tester".into(),
+            sender: "tester-session".into(),
+            summary,
+            body: "All the details.".into(),
+        };
+        let (mut runtime, _handle) = frame_cost::live_runtime(&[item]);
+        let item = runtime.snapshot.items[0].clone();
+        let selected = |runtime: &Runtime| {
+            let mut catalog = selection::Source::default();
+            runtime.selection_item(&mut catalog, &item, turn::Slot::Prose, true);
+            catalog
+                .build(None)
+                .search_blocks()
+                .into_iter()
+                .map(|(identity, text)| (identity, text.to_string()))
+                .collect::<Vec<_>>()
+        };
+        assert!(selected(&runtime).is_empty(), "closed, it shows none of it");
+        runtime.expanded.edit().insert(item.id.clone());
+        let selected = selected(&runtime);
+        let mut expected = heading;
+        expected.push("All the details.".into());
+        assert_eq!(
+            selected.iter().map(|(_, text)| text).collect::<Vec<_>>(),
+            expected.iter().collect::<Vec<_>>()
+        );
+        let settings = design::markdown_settings(&cosmic::Theme::dark(), design::TEXT_TRANSCRIPT);
+        let renderer = crate::app::tests::headless_renderer();
+        let mut view = runtime.delivery_view(&item, &runtime.cache[&item.id], settings);
+        let (mut tree, node) = laid_out(&mut view, &renderer, iced::Size::new(600.0, 4000.0));
+        let drawn = operated(
+            &mut view,
+            &mut tree,
+            &node,
+            &renderer,
+            PlacedInSelection::default(),
+        );
+        assert_eq!(drawn.0, selected);
+    }
 }
 
 #[test]
