@@ -386,12 +386,20 @@ pub(super) fn observed(host: &str, head: &[u8]) {
 
 /// Whether less than a fifth of the quota was left when GitHub last said, so
 /// a read nobody would miss should leave it. Unknown, it isn't low.
-pub(super) fn runs_low(host: &str) -> bool {
+pub fn runs_low(host: &str) -> bool {
     QUOTAS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .get(&(budget_key(host), resource()))
         .is_some_and(|quota| quota.reset > now() && quota.remaining < quota.limit / 5)
+}
+
+/// When it was `at`, in Unix seconds, on the clock that says `now` at
+/// `now_unix_ms`. An answer another process shared expires as if this one had
+/// asked then.
+pub fn shared_instant(now: Instant, now_unix_ms: u64, at: u64) -> Instant {
+    let age = Duration::from_millis(now_unix_ms.saturating_sub(at.saturating_mul(1000)));
+    now.checked_sub(age).unwrap_or(now)
 }
 
 #[cfg(test)]

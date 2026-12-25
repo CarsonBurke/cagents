@@ -6,6 +6,7 @@
 //! GitHub calls failing have theirs listed in a short read of their own.
 use super::repo_cache::{CachedNumbered, CachedNumberedValue, MissedRead};
 use super::*;
+use crate::work::Read;
 use std::thread;
 
 /// How long a page or search someone is waiting to see waits for these
@@ -216,7 +217,46 @@ impl PullRequest {
     /// the same commit's and explain that verdict. `known_at` is when `known`
     /// was read, in Unix milliseconds.
     pub fn keep_listed_checks(&mut self, known: &Self, known_at: Option<u64>) {
-        if only_called_failing(self)
+        if self.failure_is_explained_by(known) {
+            self.take_checks(known, known.checks_read_at.or(known_at));
+        }
+    }
+
+    /// Shows the checks of `known` where they are the same commit's and were
+    /// read after these, and otherwise what [`Self::keep_listed_checks`] does.
+    /// This came with `read` and `known` with `known_read`: GitHub can confirm
+    /// that a list hasn't changed long after its checks were read.
+    pub fn keep_newer_checks(
+        &mut self,
+        read: Option<Read>,
+        known: &Self,
+        known_read: Option<Read>,
+    ) {
+        let read_at = |row: &Self, read: Option<Read>| {
+            row.checks_read_at
+                .or(read.map(|read| read.checks_at_unix_ms))
+        };
+        let known_at = read_at(known, known_read);
+        let newer = known.number == self.number
+            && known.head_ref_oid == self.head_ref_oid
+            && known.status_check_rollup.is_some()
+            && read
+                .zip(known_read)
+                .is_some_and(|(read, known_read)| read.reader == known_read.reader)
+            && known_at > read_at(self, read);
+        // Nor does a later read that only calls them failing say more than
+        // checks that show the failure was replaced.
+        if newer && !known.failure_is_explained_by(self) {
+            self.take_checks(known, known_at);
+        } else {
+            self.keep_listed_checks(known, known_at);
+        }
+    }
+
+    /// Whether all this says is that GitHub calls its checks failing, and
+    /// `known` lists the same commit's and why.
+    fn failure_is_explained_by(&self, known: &Self) -> bool {
+        only_called_failing(self)
             && known.number == self.number
             && known.head_ref_oid == self.head_ref_oid
             && matches!(
@@ -227,9 +267,6 @@ impl PullRequest {
                 Some("FAILURE" | "ERROR")
             )
             && accounts_for_its_state(known)
-        {
-            self.take_checks(known, known.checks_read_at.or(known_at));
-        }
     }
 
     /// Shows the checks of `listed`, read at `read_at` in Unix milliseconds.
@@ -888,6 +925,39 @@ mod tests {
         // What a listing says otherwise is its own.
         let pending = row(&repository, 7, "PENDING");
         assert_eq!(kept(&pending, &known), (CheckOutcome::Pending, None));
+    }
+
+    #[test]
+    fn the_later_read_of_the_same_checks_is_shown() {
+        let repository = repository("later-checks");
+        let passing = row(&repository, 7, "SUCCESS");
+        let failing = row(&repository, 7, "FAILURE");
+        let listed = Read::new("me", 5);
+        let shown = |read: Read, known: &PullRequest, known_read: Read| {
+            let mut row = passing.clone();
+            row.keep_newer_checks(Some(read), known, Some(known_read));
+            (row.check_outcome().unwrap(), row.checks_read_at)
+        };
+        let own = (CheckOutcome::Passing, None);
+        assert_eq!(shown(listed, &failing, Read::new("me", 4)), own);
+        assert_eq!(shown(listed, &failing, listed), own);
+        let later = Read::new("me", 6);
+        let newer = (CheckOutcome::Failing, Some(6));
+        assert_eq!(shown(listed, &failing, later), newer);
+        // GitHub confirming the list doesn't make its checks any newer.
+        let confirmed = Read {
+            at_unix_ms: 9,
+            ..listed
+        };
+        assert_eq!(shown(confirmed, &failing, later), newer);
+        // Another account's, another commit's, or none say nothing of these.
+        assert_eq!(shown(listed, &failing, Read::new("other", 6)), own);
+        let mut pushed = failing.clone();
+        pushed.head_ref_oid = "b".repeat(40);
+        assert_eq!(shown(listed, &pushed, later), own);
+        let mut unread = failing.clone();
+        unread.status_check_rollup = None;
+        assert_eq!(shown(listed, &unread, later), own);
     }
 
     /// Whether a refresh that gets no answer asked about `rows`.
