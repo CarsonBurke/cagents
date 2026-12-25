@@ -216,6 +216,8 @@ report the current activity alongside the saved run. Their JSON includes a
 
 `wait` returns once every handle has settled or is waiting for input, or with `--any` once one has. An agent handle waits for its standing run and checks the live turn. An explicit run ID waits for that run's recorded outcome. `--wait` on spawn or send does the same for the run just accepted. Both are bounded by `--timeout` seconds (60 by default) and report the last known state when it passes; a waiting run is polled until then, so one answered meanwhile is not reported stale.
 
+Waiting commands outlast the background service. When an update, a crash or `cagents daemon restart` replaces it, `agent wait`, `agent spawn --wait`, `agent send --wait`, `ask`, `reply --wait`, `inbox --wait`, `command run --wait`, `automation propose --wait`, `automation proposal --wait`, `terminal wait` and `transcript --follow` go on with the one that takes over, still bounded by their timeout. They never start it on this computer, and give up once none has answered for five minutes, or at once when the new one no longer speaks their protocol.
+
 Waiting commands use exit code **0** for success, **3** for timeout, **4** for failed, cancelled or interrupted work, and **5** for input, approval or an arrived message requiring attention. General errors remain **1** and usage errors **2**. This applies to `agent wait`, `agent spawn --wait`, `agent send --wait`, and `automation propose --wait` / `automation proposal --wait` (pending at the deadline is 3; declined is 4). `terminal wait` timeout also returns 3. An uncompleted wait never returns success. With `--any`, the first ready run in polling order determines the outcome. With all handles, failure outranks input/approval, which outranks timeout, which outranks success. Results retain each run's individual outcome.
 
 `requests` lists what an agent is waiting on: each request's ID, its actions, and its fields with their choices. `answer` sends one of the listed actions, with `--field FIELD=VALUE` repeated for several fields or values. A choice is given as `requests` lists it, usually by its label, which the daemon turns into the value the agent named it by; the daemon rejects a request, action, or field the agent did not ask for. Field values are command arguments, visible to other local processes, so do not pass secrets this way. `interrupt` stops the active run and withdraws, unsent, the prompts its owner left waiting behind it, naming them; messages other sessions sent stay, and the earliest runs next. With `--json` these are `data.withdrawn` and `data.next`, run IDs that a daemon older than the command leaves out. An owner's `answer` and `interrupt` work only while the agent's latest run is active, except that it may still decline a request that run left waiting. They don't count as a person taking the agent over, so it stays under its owner's control. An agent may refuse its child's tool request or consent request (Claude's `deny`, Codex's `decline`, `cancel` or `deny`), but approves one only when nothing asks the agent itself, as in `bypassPermissions`; otherwise a person answers it in the child's pane or console in cagents. No agent gives an answer that is kept for later chats, such as **Always allow**. A person's answer to such a request, including an Oh My Pi child's question, doesn't take the child over, so the agent keeps its controls. Questions are answered as before, except that such an agent may only cancel an Oh My Pi child's, since Oh My Pi asks its tool approvals as questions. Once a person has taken the agent over in cagents or its console, an agent that owns it is refused both: its turns and the questions they raise are that person's. Secret field values the provider prefilled are never returned.
@@ -911,6 +913,174 @@ paths from the start, so each keeps its last directories (`…/repositories/note
 Session directory tables abbreviate session and agent IDs and name a shared
 project once; see [Finding other sessions](#finding-other-sessions). Session
 and whoami JSON retain their original directory metadata.
+
+## Work board, issues, automations and Linear
+
+What these commands report as JSON, and the rules a script that calls them needs.
+
+### The Work board
+
+`cagents work` is short for `cagents work ls`. With `--json` it lists the same cards the text does, so `--limit 0` reports every one. It returns the scope it
+covered as `data.scope`, each project once in `data.projects` (its name,
+primary checkout, the default branch cards compare against, and whether its
+forge could be read), the cards in `data.cards`, and how many cards of each
+column it left out as `data.omitted`. A card is a compact row: `card` is the
+name `rm`, `pin` and `unpin` take, and a fact the card lacks, such as a pull
+request, no commits ahead or no changed paths, is left out rather than given
+as null or zero. Its pull request has its number, title, check outcome and
+review, `state` unless it is open, `unpushed` when it does not contain the
+local head, and, while it is open, `unpulled` when it has commits the local
+head lacks (neither is given until Git has answered); `head` is the commit's first 12 hexadecimal digits.
+Its `holder` is the [session that holds it](user-guide.md#who-holds-a-card): `id`, `provider`,
+`title` and `state`, `limit` and `cache` as `cagents ls --json` reports them,
+`last_action` (`created`, `pushed` or `edited`) with `last_at` and `first_at`,
+`by_subagent` where only its subagents did the work, and `moved_on`. Its
+`state` is `working`, `stopping` on a turn it was told to stop, `starting` until
+its provider has come up, `waiting` for the user, `background` while something it
+started still runs, `left_running` when it finished and something it started goes on,
+`scheduled` when it goes on by itself later, `idle`, `failed`, `crashed` or `cut_off`
+when its last run went wrong and it was not tried again since,
+`limited`, `exited` when its agent has ended, `closed` when you closed it, its tab
+or its channel, or `unknown`. Its `sent_back` says what became of its pull request's
+[problems](user-guide.md#problems-go-back-to-the-agent): a `label` in words, and `needs_you`
+when nothing more happens without you.
+`--fields` names the fields of each card to keep and prints only the cards,
+each with every field named, even one the row would leave out, and
+`data.omitted`; with `holder` among them, also `data.reading_holders` and
+`data.holders_unavailable` where some holders can't be known yet. It implies `--json`; an unknown field is refused with the list
+of valid ones.
+
+With `cagents work show PR_OR_CARD --json`, `data` has the `project`, `branch`,
+`worktree`, `column` and
+`pull_request` (with its `url` and `state`, unless GitHub didn't give them), the
+`holder` and the `others`, each a session as a card's `holder` reports it, and
+the agents only `in_worktree`, with `relation` `me` on the caller's own.
+`last_action` can also be `checked_out`, `updated` or `reviewed` there.
+`reading_holders` marks an answer from a daemon that is still reading what earlier
+sessions did, and `forge_error` says why GitHub could not be asked. When GitHub
+never said which pull request it is, sessions that worked on it can be missing,
+which `holders_incomplete` marks.
+
+The default branch that cards compare against is what `upstream/HEAD` (a fork's
+parent) or else `origin/HEAD` points at, falling back to `origin/main`,
+`origin/master` or a local `main` or `master`. A card's last activity is the
+newest of its own head commit (a branch still at its base has none of its own),
+its newest changed file and the last time an agent worked in it.
+
+### Finished issues
+
+With `cagents gh issue-status N... -R OWNER/REPO --json`, `data.items` has
+each number's `state` (`finished`, `open`, `closed`, `not_found` or `unknown`),
+`finished_by`, `open_pull_requests`, `linked_merged_pull_requests` and
+`age_seconds`. Each pull request in them has its `base` branch, and
+`base_is_default` says whether that is the default one; it is false too when
+GitHub doesn't say which branch is the default. A `last_read` beside an
+`unknown` state is out of date; ask again after `data.retry_at`. If
+`open_pull_requests_complete` is false, more pull requests are linked to the
+issue than were read. The exit status is 0 when every number was answered,
+finished or not, 4 when any is unknown, and 1 when nothing could be read, as for
+a wrong repository name's form.
+
+### Automations
+
+`cagents automation list`, `history` and `audit` read 20 rows, or 50 with
+`--json`, unless given `--limit`, and a page with more after it
+ends with the command that lists the next one: History's `next` is the paired
+`--before-ms` and `--before-id` cursor, and a full `list` page continues with
+`--after` its last ID. `--json` returns the same typed results for scripts. A definition file has
+this shape (the repository must already be open):
+
+```json
+{
+  "name": "Daily review",
+  "prompt": "Review the changes and summarize risks.",
+  "agent": {
+    "provider": "Claude",
+    "account": null,
+    "target": {
+      "repository": "/absolute/project",
+      "directory": "/absolute/project",
+      "channel": null
+    },
+    "surface": "Chat",
+    "model": null,
+    "permission_mode": null,
+    "reasoning_effort": null
+  },
+  "schedule": {
+    "pattern": { "daily": { "hour": 9, "minute": 0 } },
+    "timezone": "America/Vancouver"
+  },
+  "session_mode": "fresh",
+  "precheck": null
+}
+```
+
+With `"session_mode": "reuse"`, `"reuse_minutes": 30` starts a new
+chat once the last run finished 30 minutes ago, from 1 minute to 30
+days; leave it out to keep the chat for as long as it stays open.
+
+To answer permission prompts instead of running on a schedule, replace `schedule` with
+`"permission_prompt": { "scope": "everywhere" }`, or `"project"` for the
+definition's own project only.
+`"steward_queue": { "scope": "project", "at_once": 1 }` starts it on the steward
+queue in the same way.
+
+`reasoning_effort` is optional: omit it, or use `null`, for the provider's
+default, or name a level the model offers, such as `"low"`. The app's
+**Reasoning effort** picker lists the levels of the chosen model.
+
+An omitted or `null` `account` is **Auto**: each run's account is chosen as it
+starts. `cagents automation run` says which account a run went to and why. Name
+an account to keep every run on it. `cagents automation show` then lists
+`"account_chosen": true`. An automation saved before Auto was offered lacks it.
+Editing one leaves it so while the definition names the same account; add
+`"account_chosen": true` to keep every run there.
+
+A proposal's defaults are resolved when the request is prepared, and approval
+verifies the account, where one is named, the directory and the channel again.
+Reusing a request ID returns the same definition and receipt; use a new ID for
+changed settings. After a wait ends, `cagents automation proposal UUID --wait`
+resumes reading that chat's request.
+
+`cagents automation audit` returns one receipt for each committed change:
+
+Each receipt identifies its exact revision, time, cause and actor class; these
+classes describe an admitted user management request or a system operation,
+not a person's identity. Run outcomes remain in **Run history**. Audit reads do
+not launch providers or change a schedule. The last 256 receipts per
+automation are retained, including after removal; pages contain at most 100.
+Use the audit page's `next` value as `--before SEQUENCE` for an older page.
+Earlier unrecorded or expired events remain explicitly unavailable: their actor
+and cause cannot be recovered from the current enabled state. Prompt bodies,
+launch environment and provider diagnostics are excluded from these receipts.
+Hosted chats can read only receipts committed in their own project.
+Moving a definition does not move its earlier audit receipts into the new
+project; management inspection retains the complete retained chain. Run history
+follows the same rule: a hosted chat sees only the runs that ran in its
+project.
+
+### Linear
+
+Issue reads accept an identifier, UUID, or official `https://linear.app` issue
+URL. Lists return `nodes` and `pageInfo`; check `hasNextPage` and pass its
+`endCursor` as `--cursor` to continue; the text output ends with the whole
+command that does. Pages hold 20 rows, or 50 with `--json`, unless given
+`--limit`, which goes up to 100. `issue --full` includes the first 100
+comments, attachments, children, and relations, each with pagination
+information. Use `comments`, `attachments`,
+`children`, or `relations` with `--id ENG-123` and `--cursor` to read more.
+Descriptions and comment bodies retain Markdown, including media URLs. Linear
+file-storage URLs in responses are signed for five minutes; fetch them promptly.
+
+JSON uses the regular CLI envelope: `{ "ok": true, "command": "linear.issue",
+"data": ... }`; errors go to stderr and return a nonzero exit code. Mutations
+are attempted once. A `linear_write_unconfirmed` error means the remote write
+may have succeeded: inspect its `details.writeContext` and read back the issue,
+comments, or attachments before retrying. Create/comment/relation commands
+accept `--request-id <uuid>` for reconciliation; this identifies the created
+object, rather than promising automatic retries. GraphQL partial responses are
+errors, and rate limits are reported without automatic retries.
 
 ## Terminal inventory output
 

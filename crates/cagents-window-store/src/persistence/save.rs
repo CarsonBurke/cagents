@@ -1314,7 +1314,7 @@ fn codex_cli_view(session: &crate::chat::Session, view: &TerminalSession) -> boo
     session.launch.provider == crate::agent::Provider::Codex
         && view.id == session.id
         && view.owned_codex_listener == session.owned_codex_listener
-        && exact_chat_resume(session).as_ref() == Some(&view.launch)
+        && session.launch.resumes_in_terminal(&view.launch)
         && proof.is_some()
         && proof == session.proof
 }
