@@ -39,6 +39,11 @@ impl DeviceCreations {
         self.forgotten.insert(operation);
     }
 
+    #[cfg(test)]
+    pub(super) fn is_forgotten(&self, operation: OperationId) -> bool {
+        self.forgotten.contains(&operation)
+    }
+
     /// Whether to ask the device, and if so, whether for everything.
     fn ask(&mut self, now: Instant, reconnected: bool, placed: bool) -> Option<bool> {
         let settled = !self.listed || placed;

@@ -178,6 +178,8 @@ pub(super) enum NoticeKey {
     StoredImageOpen(String),
     /// Worktrees whose deletion saved unsaved work, and bringing them back.
     WorktreeRestore(uuid::Uuid),
+    /// Copying setup files into the worktree this creation made.
+    WorktreeSetup(crate::model::OperationId),
     /// Reviewing a merged checkout before removing it.
     MergedWorktree(crate::model::WorktreeId),
     /// The device's home disk is almost full, said once until it has room.

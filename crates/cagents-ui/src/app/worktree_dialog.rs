@@ -725,7 +725,7 @@ impl Cagents {
     }
 
     pub(super) fn prepare_worktree_setup_task(
-        &self,
+        &mut self,
         operation: crate::model::OperationId,
         worktree: PathBuf,
         intent: &crate::repository::WorktreeSetupIntent,
@@ -737,20 +737,25 @@ impl Cagents {
         let (Some(primary), Some(plan)) = (intent.primary.clone(), intent.plan.clone()) else {
             return Task::none();
         };
-        cosmic::task::future(async move {
+        let Some((cancel, show)) = self.begin_worktree_setup(operation, &worktree, &plan, delay)
+        else {
+            return Task::none();
+        };
+        let prepare = cosmic::task::future(async move {
             tokio::time::sleep(delay).await;
             let target = worktree.clone();
             let result = tokio::task::spawn_blocking(move || {
-                worktree_creation::prepare_created_setup(operation, primary, target, plan)
+                worktree_creation::prepare_created_setup(operation, primary, target, plan, &cancel)
             })
             .await
-            .map_err(|error| error.to_string())
-            .and_then(|result| result);
+            .unwrap_or_else(|error| Err(Unanswered::Refused(error.to_string())));
             Message::WorktreeSetupPrepared {
+                operation,
                 worktree,
                 result: result.map(Box::new),
             }
-        })
+        });
+        Task::batch([prepare, show])
     }
 
     pub(super) fn finish_worktree_setup_prepare(
@@ -3127,6 +3132,7 @@ mod tests {
         };
         let terminals = app.cards.len();
         drop(app.update(Message::WorktreeSetupPrepared {
+            operation: OperationId::new(),
             worktree: "/tmp/worktree".into(),
             result: Ok(Box::new(prepared)),
         }));

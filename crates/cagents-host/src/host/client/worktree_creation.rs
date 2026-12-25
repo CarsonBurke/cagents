@@ -99,9 +99,11 @@ pub(super) fn answer(
         Request::Operations { settled } => creations.operations(settled).map(Reply::Operations),
         Request::PrepareSetup { operation, .. } => {
             if creations.take_setup(operation) {
-                let prepared = carry_out(request, &CancellationToken::new());
-                // Only the answer says which commands the window is to run.
-                if request_abandoned(stream, true) {
+                let preparing = creations.preparing(operation);
+                let prepared = carry_out(request, preparing.token());
+                // Only the answer says which commands the window is to run. A
+                // person who cancelled it wants no other window to go on.
+                if request_abandoned(stream, true) && !preparing.token().is_cancelled() {
                     creations.return_setup(operation);
                 }
                 prepared

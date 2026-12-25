@@ -731,9 +731,15 @@ pub enum Message {
         fingerprint: String,
         result: Result<(), String>,
     },
+    /// Copying setup files into what this creation made takes long enough to
+    /// show.
+    ShowWorktreeSetup(crate::model::OperationId),
+    CancelWorktreeSetup(crate::model::OperationId),
     WorktreeSetupPrepared {
+        operation: crate::model::OperationId,
         worktree: PathBuf,
-        result: Result<Box<crate::worktree_setup::SetupPreparation>, String>,
+        result:
+            Result<Box<crate::worktree_setup::SetupPreparation>, crate::device_service::Unanswered>,
     },
     WorktreeInputResolved {
         project_id: ProjectId,

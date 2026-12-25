@@ -2647,8 +2647,28 @@ impl Cagents {
                 self.finish_worktree_setup_trust(dialog, fingerprint, result);
                 Task::none()
             }
-            Message::WorktreeSetupPrepared { worktree, result } => {
-                self.finish_worktree_setup_prepare(worktree, result.map(|prep| *prep))
+            Message::ShowWorktreeSetup(operation) => {
+                self.show_worktree_setup(operation);
+                Task::none()
+            }
+            Message::CancelWorktreeSetup(operation) => {
+                self.cancel_worktree_setup(operation);
+                Task::none()
+            }
+            Message::WorktreeSetupPrepared {
+                operation,
+                worktree,
+                result,
+            } => {
+                let result = result.map(|prepared| *prepared);
+                match self.end_worktree_setup(operation) {
+                    Some(cancelled) => {
+                        self.finish_cancelled_worktree_setup(operation, cancelled, result)
+                    }
+                    None => {
+                        self.finish_worktree_setup_prepare(worktree, result.map_err(String::from))
+                    }
+                }
             }
             Message::WorktreeInputResolved {
                 project_id,
