@@ -150,6 +150,7 @@ JOBS = (
                        "tests/fixtures/codex-usage-resets.py", "tests/fixtures/fixture-codex.sh",
                        "tests/fixtures/fixture-gh.sh", "tests/fixtures/fixture-ssh.sh",
                        "tests/fixtures/fixture-xdg-open.sh", "tests/fixtures/neutral-host-name.c",
+                       "tests/fixtures/slept-clock.c",
                        "tests/fixtures/notification-server.py", "tests/fixtures/usage-reset-fixture.py"),
               syntax=(("bash", "scripts/native-evidence"), ("bash", "scripts/native-evidence-remote"),
                       ("bash", "scripts/git-ancestry.sh"))),

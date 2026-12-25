@@ -1685,6 +1685,8 @@ fn run_noticing(
                     Ok((stream, _)) => {
                         accept_backoff = Duration::ZERO;
                         accept_after = None;
+                        #[cfg(feature = "ui")]
+                        crate::diagnostics::ui_trace_log::device_connection();
                         if unsupported_until.is_some() {
                             forward_legacy(&mut legacy, stream);
                             continue;

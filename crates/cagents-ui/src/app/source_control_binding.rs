@@ -49,6 +49,7 @@ impl Cagents {
             return Task::batch([history, self.load_deferred_files(), secondary]);
         }
         self.cancel_source_read();
+        crate::ui_trace::forget("changes shown");
         self.reset_device_source_poll();
         self.cancel_branch_changes();
         self.history_ui.cancel();
@@ -94,6 +95,9 @@ impl Cagents {
                 &mut source,
             );
             self.sidebar_model.source_control = Some(source);
+            if !self.folder_scope(&key) {
+                crate::ui_trace::asked("changes shown");
+            }
             self.source_control_snapshot_task(key)
         };
         let secondary = self.sync_inspector_sources();
@@ -339,6 +343,7 @@ impl Cagents {
             return self.reveal_repository_pane(card);
         }
         let path = path.as_path().to_path_buf();
+        crate::ui_trace::asked("file shown");
         match self.repository_panel_destination(&key.canonical_path, &path, opener) {
             Some(card) => {
                 self.pending_panel_open = Some(PendingPanelOpen {

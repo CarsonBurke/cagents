@@ -697,6 +697,10 @@ impl RepositoryRuntime {
                 if !self.accepts_selected(&identity) {
                     return Task::none();
                 }
+                match &result {
+                    Ok(_) => crate::ui_trace::arrived("file shown"),
+                    Err(_) => crate::ui_trace::forget("file shown"),
+                }
                 if let Some(input) = self.reload_input.take() {
                     self.last_editor_input = input;
                 }

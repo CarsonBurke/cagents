@@ -307,6 +307,15 @@ launches. `ui-trace latency first conversations shown MS`, `channel shown MS`
 and `comparison shown MS` run from asking for a view to the first frame where
 nothing in the visible panes is still loading; opening another view first
 starts the time over. `palette shown MS` runs to the palette's first frame.
+`changes shown MS` runs from choosing a worktree whose Changes the window
+doesn't hold to the first frame that lists them, and `file shown MS` from
+choosing a file in a panel to the first frame with its text. Neither starts
+another over. In a window on another device, `ui-trace device connection N`
+counts each connection the window opens to it: the lines between two latencies
+say how many a step needed. To compare two revisions over a slow link, set
+[the fixture device's delay](fixtures.md#a-device), take the same steps
+with `--ui-trace`, and read the lines of both logs; run once without the delay
+too, to see that nothing got slower nearby.
 `scripts/native-evidence start SIDE --ui-trace` sets the variable for a session;
 the lines go to its `logs/ui-SIDE.log`. With the variable set, one thread writes
 these and the ordinary debug lines, so no timed step includes waiting for a busy
