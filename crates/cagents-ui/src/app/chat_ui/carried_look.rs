@@ -142,13 +142,6 @@ impl Owed {
         })
     }
 
-    /// The conversation went out of sight, which is no move of the reader's.
-    pub(in crate::app) fn look_away(&mut self, runtime: &Runtime) {
-        if let Some(begun) = &mut self.begun {
-            *begun = runtime.find_navigation.moves();
-        }
-    }
-
     /// Leaves the reader, who has gone on by themselves, where they are now.
     fn let_them_stay(&mut self) {
         self.places.spots.retain(|spot| spot.agent().is_some());
@@ -437,7 +430,11 @@ impl Runtime {
 
     /// The same for the subagents. Says whether some may still be listed.
     fn take_up_agents(&mut self, owed: &mut Owed) -> bool {
-        let waits = self.snapshot.history_loading;
+        let shown = owed.look.agent.clone();
+        // A saved page needn't list them all, but only the one that takes the
+        // pane holds the rest up until the chat is connected.
+        let (loading, connected) = (self.snapshot.history_loading, self.connected());
+        let comes = |agent: &str| loading || !connected && shown.as_deref() == Some(agent);
         let mut missing = false;
         for (agent, folds) in std::mem::take(&mut owed.look.agents) {
             if self.lists_agent(&agent) {
@@ -450,12 +447,11 @@ impl Runtime {
                 if !folds.parts.is_empty() {
                     add(self.child_unfolded.entry(agent).or_default(), folds.parts);
                 }
-            } else if waits {
+            } else if comes(&agent) {
                 missing = true;
                 owed.look.agents.insert(agent, folds);
             }
         }
-        let shown = owed.look.agent.clone();
         owed.places.spots.retain(|spot| {
             let Some(agent) = spot
                 .agent()
@@ -467,12 +463,10 @@ impl Runtime {
                 self.scroll_memory.take_up(spot.clone(), false);
                 return false;
             }
-            missing |= waits;
-            waits
+            missing |= comes(agent);
+            comes(agent)
         });
-        // A saved page needn't have them all.
-        missing
-            || (waits || !self.connected()) && shown.is_some_and(|agent| !self.lists_agent(&agent))
+        missing || (shown.as_deref()).is_some_and(|agent| !self.lists_agent(agent) && comes(agent))
     }
 
     /// Opens again what Find had opened to show its match.
@@ -518,7 +512,7 @@ impl Cagents {
         let Some(runtime) = self.chat_runtime_mut(target) else {
             return (true, Task::none());
         };
-        let moves = runtime.find_navigation.moves();
+        let moves = runtime.find_navigation.moves_in_sight();
         match owed.begun.replace(moves) {
             None => {
                 let now = runtime.conversation();
@@ -577,7 +571,8 @@ impl Cagents {
             }
         }
         // What was just shown is no move of theirs.
-        owed.begun = (self.chat_runtime(target)).map(|runtime| runtime.find_navigation.moves());
+        owed.begun =
+            (self.chat_runtime(target)).map(|runtime| runtime.find_navigation.moves_in_sight());
         (!place_comes, Task::batch(tasks))
     }
 }
@@ -886,7 +881,6 @@ mod tests {
             for visible in [false, true] {
                 let runtime = chat_runtime_mut(&mut app, card);
                 runtime.set_visible(visible).unwrap();
-                drop(app.take_up_looks());
             }
             if goes_on {
                 chat_runtime(&app, card).find_navigation.reader_moved();
