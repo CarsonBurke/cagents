@@ -2481,6 +2481,7 @@ impl Cagents {
                 resume_committed: false,
                 shared_attachment: None,
                 reopening_admission: None,
+                behind: None,
                 recovery: Some(AccountRecovery {
                     source: source.clone(),
                     committed: false,
