@@ -279,9 +279,13 @@ pub(in crate::host) fn post(
 
 /// Runs `work` holding the shared side of the upgrade checkpoint's barrier,
 /// which must see every prompt its readiness check admitted. `None`, without
-/// running it, once the daemon no longer takes work.
+/// running it, once the daemon no longer takes work. Told to end, it is about
+/// not to, and what it began now would be cut off again.
 pub(in crate::host) fn with_control<T>(host: &SharedHost, work: impl FnOnce() -> T) -> Option<T> {
-    with_open_control(host, || (!defers_for_update(host)).then(work)).flatten()
+    with_open_control(host, || {
+        (!crate::daemon::termination_requested() && !defers_for_update(host)).then(work)
+    })
+    .flatten()
 }
 
 /// Finishes already admitted work under the checkpoint barrier while the
