@@ -1962,7 +1962,7 @@ pub(in crate::host) fn choosing_mode(
         return Err(MODE_NOT_SAVED.into());
     }
     if let Some(chats) = host.services().unfinished() {
-        let before = chats.pick_mode(&conversation, mode);
+        let before = chats.pick_mode(chat, &conversation, mode);
         choosing.picked = Some((conversation, before));
     }
     Ok(choosing)

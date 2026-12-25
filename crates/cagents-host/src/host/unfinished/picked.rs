@@ -15,10 +15,11 @@ use crate::{
         Session,
         permission_mode::{PLAN, meaning},
     },
+    model::TerminalId,
 };
 
 /// What was picked for one conversation.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(in crate::host) struct Pick {
     /// The mode it was seen in since.
     had: Option<String>,
@@ -30,6 +31,8 @@ pub(in crate::host) struct Pick {
     /// Whether it was seen without `asked` before: its provider can refuse
     /// one. Not saved.
     waited: bool,
+    /// Tells it from an earlier pick of the same mode. Not saved.
+    number: u64,
 }
 
 impl Pick {
@@ -53,6 +56,8 @@ impl Pick {
 pub(super) struct Modes {
     picks: BTreeMap<String, Pick>,
     unwritten: BTreeSet<String>,
+    /// The [number](Pick::number) of the last one.
+    picked: u64,
 }
 
 /// The names `session`'s conversation can have here, the lasting one first.
@@ -102,14 +107,31 @@ impl Modes {
         };
     }
 
+    /// What was picked for `chat` before its provider named the conversation
+    /// goes on under that name, unless another was picked there since.
+    fn named(&mut self, chat: TerminalId, conversation: &str) {
+        let chat = chat.to_string();
+        if conversation != chat
+            && let Some(pick) = self.picks.get(&chat).cloned()
+        {
+            self.put(&chat, None);
+            let since = self.picks.get(conversation);
+            if since.is_none_or(|since| since.number < pick.number) {
+                self.put(conversation, Some(pick));
+            }
+        }
+    }
+
     /// Returns what it takes the place of.
     fn pick(&mut self, conversation: &str, mode: &str) -> Option<Pick> {
         let before = self.picks.get(conversation).cloned();
         // The one it had before planning is what it can go back to.
         if mode != PLAN {
+            self.picked += 1;
             let pick = Pick {
                 asked: Some(mode.to_owned()),
                 waited: false,
+                number: self.picked,
                 ..before.clone().unwrap_or_default()
             };
             self.put(conversation, Some(pick));
@@ -122,15 +144,9 @@ impl Modes {
     }
 
     fn seen(&mut self, session: &Session, instance: uuid::Uuid, mode: &str) {
-        // Its provider has named it since.
         let chat = session.id.to_string();
         let conversation = session.launch.session_id.as_ref().unwrap_or(&chat);
-        if *conversation != chat
-            && let Some(pick) = self.picks.get(&chat).cloned()
-        {
-            self.put(&chat, None);
-            self.put(conversation, Some(pick));
-        }
+        self.named(session.id, conversation);
         let Some(mut pick) = self.picks.get(conversation).cloned() else {
             return;
         };
@@ -178,10 +194,18 @@ impl super::Handle {
         changed
     }
 
-    /// Somebody picks `mode` for `conversation`. Returns what to
-    /// [put back](Self::unpick_mode) where its process doesn't take it.
-    pub(in crate::host) fn pick_mode(&self, conversation: &str, mode: &str) -> Option<Pick> {
-        self.change_modes(|modes| modes.pick(conversation, mode))
+    /// Somebody picks `mode` for `conversation`, which `chat` shows. Returns
+    /// what to [put back](Self::unpick_mode) where its process doesn't take it.
+    pub(in crate::host) fn pick_mode(
+        &self,
+        chat: TerminalId,
+        conversation: &str,
+        mode: &str,
+    ) -> Option<Pick> {
+        self.change_modes(|modes| {
+            modes.named(chat, conversation);
+            modes.pick(conversation, mode)
+        })
     }
 
     pub(in crate::host) fn unpick_mode(&self, conversation: &str, before: Option<Pick>) {
@@ -189,13 +213,56 @@ impl super::Handle {
     }
 
     /// `session`, in the process `instance`, is in `mode`.
+    #[cfg(test)]
     pub(in crate::host) fn mode_seen(&self, session: &Session, instance: uuid::Uuid, mode: &str) {
         self.change_modes(|modes| modes.seen(session, instance, mode));
+    }
+
+    /// `session`, in the process `instance`, has got the `mode` that was picked
+    /// for it. Where another was picked since, this one tells nothing.
+    pub(in crate::host) fn picked_mode_came(
+        &self,
+        session: &Session,
+        instance: uuid::Uuid,
+        mode: &str,
+    ) {
+        let provider = session.launch.provider;
+        self.change_modes(|modes| {
+            if modes
+                .of(session)
+                .is_some_and(|pick| same(provider, pick.asked.as_deref(), mode))
+            {
+                modes.seen(session, instance, mode);
+            }
+        });
+    }
+
+    /// `session`, in the process `instance`, was in `mode` when that was read,
+    /// and `before` was what was [picked](Self::pick_of) by then. Once that has
+    /// changed, the mode can be older than the one the conversation was seen in
+    /// since, and tells nothing.
+    pub(in crate::host) fn mode_read(
+        &self,
+        session: &Session,
+        instance: uuid::Uuid,
+        mode: &str,
+        before: &Pick,
+    ) {
+        self.change_modes(|modes| {
+            if modes.of(session) == Some(before) {
+                modes.seen(session, instance, mode);
+            }
+        });
     }
 
     /// `session` goes on in a terminal, where its mode can change unseen.
     pub(in crate::host) fn mode_unsure(&self, session: &Session) {
         self.change_modes(|modes| modes.unsure(session));
+    }
+
+    /// What was picked for `session`.
+    pub(in crate::host) fn pick_of(&self, session: &Session) -> Option<Pick> {
+        self.lock().modes.of(session).cloned()
     }
 
     /// Whether anything was picked for `session`.

@@ -3963,8 +3963,9 @@ impl Registry {
 
     /// Presentation identities come from each agent's first accepted task,
     /// even when its provider has never been attached by a window, or from the
-    /// saved conversation it went on with. Later runs and provider titles do
-    /// not rename the original delegated task.
+    /// saved conversation it went on with or the saved command that started it.
+    /// Later runs and provider titles do not rename the original delegated
+    /// task.
     #[cfg(test)]
     pub(crate) fn agent_labels(&self) -> Result<Vec<(AgentId, String)>, String> {
         self.agent_labels_for_schema(super::SCHEMA_VERSION)
@@ -3978,9 +3979,10 @@ impl Registry {
         let mut query = self
             .db
             .prepare_cached(&format!(
-                "SELECT a.id, a.record, r.id, r.request FROM {source} a LEFT JOIN agent_runs r
+                "SELECT a.id, a.record, r.id, r.request, {title} FROM {source} a LEFT JOIN agent_runs r
                  ON r.rowid=(SELECT min(first.rowid) FROM agent_runs first WHERE first.agent=a.id)
              ORDER BY a.rowid DESC LIMIT 1024",
+                title = super::command_runs::run_title_column(version),
             ))
             .map_err(|error| error.to_string())?;
         let rows = query
@@ -3990,15 +3992,20 @@ impl Registry {
                     row.get::<_, String>(1)?,
                     row.get::<_, Option<String>>(2)?,
                     row.get::<_, Option<String>>(3)?,
+                    row.get::<_, Option<String>>(4)?,
                 ))
             })
             .map_err(|error| error.to_string())?;
         let mut labels = Vec::new();
         for row in rows {
-            let (id, agent, run, request) = row.map_err(|error| error.to_string())?;
+            let (id, agent, run, request, command) = row.map_err(|error| error.to_string())?;
             let Some(agent) = readable("agents", &id, decode::<Agent>(&agent)) else {
                 continue;
             };
+            if let Some(title) = command.as_deref().and_then(super::command_runs::run_title) {
+                labels.push((agent.id, title));
+                continue;
+            }
             let request = run.zip(request).and_then(|(run, request)| {
                 readable("agent_runs", &run, decode::<Submit>(&request))
             });

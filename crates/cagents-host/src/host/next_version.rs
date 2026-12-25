@@ -457,6 +457,7 @@ fn keep(
     let mut sleeps = SleepWatch::new(NAP);
     let mut network = cagents_stage::network();
     let mut settled = false;
+    let mut settle_warned = SettleWarned::default();
     // Since when somebody waits for a look that has an answer.
     let mut waits_since = None;
     service::spawn("cagents-next-version", TICK, move || {
@@ -464,7 +465,7 @@ fn keep(
             return Turn::Stop;
         };
         if !settled {
-            settled = settle();
+            settled = settle(&mut settle_warned);
             // What was asked for before could not be had until now.
             if settled && waits_since.is_some() {
                 schedule.ask();
@@ -512,15 +513,41 @@ fn keep(
     Ok(keeper)
 }
 
+#[derive(Default)]
+struct SettleWarned {
+    retire: bool,
+    forget: bool,
+    renew: bool,
+}
+
+/// Whether a failed `settle` is transient and worth retrying on a later tick.
+fn retry_settle(error: &install::Error) -> bool {
+    match error {
+        install::Error::Busy => true,
+        install::Error::Io { source, .. } => matches!(
+            source.kind(),
+            io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded
+        ),
+        install::Error::NotInstalled | install::Error::Invalid(_) => false,
+    }
+}
+
 /// Renews what starts cagents from outside of its versions, once this is the
 /// version that starts. False means that it is worth another try.
-fn settle() -> bool {
-    let renew = || -> install::Result<bool> {
+fn settle(warned: &mut SettleWarned) -> bool {
+    let mut renew = || -> install::Result<bool> {
         let (install, running) = Install::of_running()?;
         if install.current()?.name() != running.name() {
             return Ok(false);
         }
-        if let Err(error) = cagents_stage::forget_copies(&install) {
+        if let Err(error) = crate::install_guard::retire_staged_owner(running.root())
+            && !std::mem::replace(&mut warned.retire, true)
+        {
+            tracing::warn!(%error, "could not remove the staged owner marker");
+        }
+        if let Err(error) = cagents_stage::forget_copies(&install)
+            && !std::mem::replace(&mut warned.forget, true)
+        {
             tracing::warn!(%error, "could not delete copies of what is stored");
         }
         let lock = install.lock()?;
@@ -535,10 +562,26 @@ fn settle() -> bool {
         }
         Ok(true)
     };
-    match renew() {
-        Ok(settled) => settled,
-        Err(install::Error::Busy) => false,
+    let outcome = renew();
+    settle_outcome(outcome, warned)
+}
+
+fn settle_outcome(outcome: install::Result<bool>, warned: &mut SettleWarned) -> bool {
+    match outcome {
+        Ok(settled) => {
+            if settled {
+                *warned = SettleWarned::default();
+            }
+            settled
+        }
         Err(install::Error::NotInstalled) => true,
+        Err(error) if retry_settle(&error) => {
+            if !matches!(error, install::Error::Busy) && !std::mem::replace(&mut warned.renew, true)
+            {
+                tracing::warn!(%error, "could not renew what starts cagents; will retry");
+            }
+            false
+        }
         Err(error) => {
             tracing::warn!(%error, "could not renew what starts cagents");
             true
@@ -866,5 +909,39 @@ sleep 60"#,
             // SAFETY: signal 0 only asks whether the process is there.
             unsafe { libc::kill(process, 0) != 0 }
         });
+    }
+
+    #[test]
+    fn settle_retries_when_disk_is_full_and_gives_up_on_permanent_errors() {
+        let io_err = |kind| install::Error::Io {
+            path: "/prefix/start".into(),
+            source: io::Error::from(kind),
+        };
+        let mut warned = SettleWarned {
+            retire: true,
+            forget: true,
+            renew: false,
+        };
+        assert!(!settle_outcome(
+            Err(io_err(io::ErrorKind::StorageFull)),
+            &mut warned
+        ));
+        assert!(warned.renew);
+        assert!(!settle_outcome(
+            Err(io_err(io::ErrorKind::QuotaExceeded)),
+            &mut warned
+        ));
+        assert!(!settle_outcome(Err(install::Error::Busy), &mut warned));
+        assert!(settle_outcome(Ok(true), &mut warned));
+        assert!(!warned.retire && !warned.forget && !warned.renew);
+
+        assert!(settle_outcome(
+            Err(io_err(io::ErrorKind::PermissionDenied)),
+            &mut warned
+        ));
+        assert!(settle_outcome(
+            Err(install::Error::NotInstalled),
+            &mut warned
+        ));
     }
 }

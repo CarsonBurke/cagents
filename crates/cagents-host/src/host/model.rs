@@ -79,8 +79,11 @@ pub(in crate::host) use late_sync::LateSync;
 pub(super) use limit_waits::{
     AutomationWait, KeptSettings, LimitWait, Moved, Unsaid, WaitPhase, WaitsFor,
 };
+#[cfg(test)]
+pub(super) use mailbox::removal_reply_id;
 pub(super) use mailbox::{
-    ClaimOutcome, ConversationClaim, MESSAGE_RUN_KEY, MessageHandoff, OrphanedConversationClaim,
+    ClaimOutcome, ConversationClaim, DispatchTarget, HookClaim, LiveRetainedClaim, MESSAGE_RUN_KEY,
+    MessageHandoff, OrphanedConversationClaim,
 };
 pub(crate) use mailbox::{DeliveredFrames, MailPosted};
 pub(in crate::host) use mailbox::{

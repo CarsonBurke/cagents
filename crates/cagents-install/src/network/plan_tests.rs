@@ -234,9 +234,21 @@ fn what_is_ready_here_is_followed_once_it_has_proven_itself_there() {
             at: 1,
             retry: None,
         }],
-        ..state
+        ..state.clone()
     };
     assert!(!follows(&went_back, "0.2.21", &there));
+    // An expired temporary try-out pause does not block following once ready.
+    let expired = State {
+        failed: vec![Failed {
+            tree: "0.2.21-1".into(),
+            version: "0.2.21".into(),
+            reason: "trying out took too long".into(),
+            at: 1,
+            retry: Some(2),
+        }],
+        ..state
+    };
+    assert!(follows(&expired, "0.2.21", &there));
 }
 
 #[test]

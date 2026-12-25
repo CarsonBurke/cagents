@@ -1106,7 +1106,7 @@ mod flow_tests {
                         .read_only_reason
                         .as_ref()
                         .unwrap()
-                        .contains("start a new conversation")
+                        .contains("Start a new chat")
                 );
                 assert!(
                     super::super::process(
