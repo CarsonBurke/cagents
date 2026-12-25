@@ -424,6 +424,7 @@ JOBS = (
               reads=(".github/workflows/*.yml", "src/agent.rs", "src/agent_execution.rs", "src/terminal/ipc.rs",
                      "src/terminal/ipc/named.rs", "crates/cagents-host/src/host/client/older_clients.rs",
                      "tests/fixtures/protocol-contract/*", "tests/fixtures/wire-formats/**")),
+        Suite("Rust items a file defines", "tests/rust_items.py", sources=("scripts/rust_items.py",)),
         Suite("Rust lanes in CI", "tests/rust_ci.py",
               sources=(*LANDING, "scripts/rust-ci", "scripts/warm_target.py", ".github/workflows/rust.yml",
                        ".github/workflows/rust-compile.yml", "scripts/cargo-lane", "scripts/cargo-incremental-retry.py",
