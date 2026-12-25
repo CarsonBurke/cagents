@@ -217,13 +217,18 @@ fn lost_codex_holder_fixture(provider_alive: bool, durable: bool, observer: Lost
         (session.disposition, session.reason.clone())
     };
     if provider_alive {
-        handle
+        // Codex went away without saying whether it took the message.
+        let unanswered = handle
             .command(crate::chat::Command::Prompt {
                 text: "Disconnect the fixture socket".into(),
                 attachments: Vec::new(),
                 mode: crate::chat::PromptMode::Send,
             })
-            .unwrap();
+            .unwrap_err();
+        assert!(
+            crate::chat::failure::unacknowledged(&unanswered),
+            "{unanswered}"
+        );
         wait_until(
             || {
                 handle
