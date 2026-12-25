@@ -86,10 +86,7 @@ impl Daemon for Connection {
     }
 }
 
-const PERSON_ONLY: &str = "Only the user can list or answer requests to schedule work";
-
 pub(super) fn list(context: &ServiceRequestContext) -> Result<CommandOutput, AppError> {
-    person_only(context, PERSON_ONLY)?;
     list_from(&mut Connection::open(context)?)
 }
 
@@ -106,7 +103,6 @@ pub(super) fn resolve(
     approved: bool,
     context: &ServiceRequestContext,
 ) -> Result<CommandOutput, AppError> {
-    person_only(context, PERSON_ONLY)?;
     resolve_with(id, revision, approved, &mut Connection::open(context)?)
 }
 
