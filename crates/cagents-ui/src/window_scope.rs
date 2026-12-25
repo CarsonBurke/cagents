@@ -19,9 +19,18 @@ pub fn start() {
             if goes_on_already(&group) || is_limited(Path::new("/sys/fs/cgroup"), &group) {
                 return;
             }
-            if let Err(error) = request() {
+            // A runtime of its own, which ends with the request.
+            let asked = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(zbus::Error::from)
+                .and_then(|runtime| runtime.block_on(request()));
+            match asked {
+                Ok(unit) => tracing::debug!(unit, "the window has a scope of its own"),
                 // systemd before 253 refuses the policy, and stops no scope.
-                tracing::debug!(%error, "the window stays in the scope it was started in");
+                Err(error) => {
+                    tracing::debug!(%error, "the window stays in the scope it was started in");
+                }
             }
         });
     if let Err(error) = started {
@@ -41,12 +50,12 @@ fn goes_on_already(group: &str) -> bool {
     group.contains("/cagents-session-")
 }
 
-/// Whether somebody limited the memory of `group` or of one above it, which
-/// the window would leave.
+/// Whether somebody limited the memory of `group`, or of one above it that the
+/// window would leave. Its new scope is in `app.slice` too.
 fn is_limited(groups: &Path, group: &str) -> bool {
     Path::new(group.trim_start_matches('/'))
         .ancestors()
-        .take_while(|group| !group.as_os_str().is_empty())
+        .take_while(|group| !group.as_os_str().is_empty() && !group.ends_with("app.slice"))
         .any(|group| {
             ["memory.max", "memory.high"].iter().any(|limit| {
                 std::fs::read_to_string(groups.join(group).join(limit))
@@ -55,7 +64,7 @@ fn is_limited(groups: &Path, group: &str) -> bool {
         })
 }
 
-fn request() -> zbus::Result<()> {
+async fn request() -> zbus::Result<String> {
     // Desktops and their portals read from the name which application it is.
     let unit = format!(
         "app-{}-{}.scope",
@@ -69,33 +78,43 @@ fn request() -> zbus::Result<()> {
         ("CollectMode", Value::from("inactive-or-failed")),
     ];
     let others: [(&str, Vec<(&str, Value<'_>)>); 0] = [];
-    zbus::blocking::Connection::session()?.call_method(
-        Some("org.freedesktop.systemd1"),
-        "/org/freedesktop/systemd1",
-        Some("org.freedesktop.systemd1.Manager"),
-        "StartTransientUnit",
-        &(unit, "fail", properties.as_slice(), others.as_slice()),
-    )?;
-    Ok(())
+    zbus::Connection::session()
+        .await?
+        .call_method(
+            Some("org.freedesktop.systemd1"),
+            "/org/freedesktop/systemd1",
+            Some("org.freedesktop.systemd1.Manager"),
+            "StartTransientUnit",
+            &(
+                unit.as_str(),
+                "fail",
+                properties.as_slice(),
+                others.as_slice(),
+            ),
+        )
+        .await?;
+    Ok(unit)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// A limit on the window's group or on any above it keeps the window
-    /// there, as a development run's does.
+    /// A limit the window would leave keeps it where it is, as a development
+    /// run's does. One on `app.slice` goes on applying to it.
     #[test]
     fn a_window_leaves_no_memory_limit() {
         let groups = tempfile::tempdir().unwrap();
-        let slice = groups.path().join("user.slice/app.slice");
+        let apps = groups.path().join("user.slice/app.slice");
+        let slice = apps.join("app-limited.slice");
         let scope = slice.join("app-window.scope");
         std::fs::create_dir_all(&scope).unwrap();
-        for group in [&slice, &scope] {
+        for group in [&apps, &slice, &scope] {
             std::fs::write(group.join("memory.max"), "max\n").unwrap();
             std::fs::write(group.join("memory.high"), "max\n").unwrap();
         }
-        let group = "/user.slice/app.slice/app-window.scope";
+        std::fs::write(apps.join("memory.max"), "1073741824\n").unwrap();
+        let group = "/user.slice/app.slice/app-limited.slice/app-window.scope";
         assert!(!is_limited(groups.path(), group));
         for (group_of, limit) in [(&scope, "memory.max"), (&slice, "memory.high")] {
             std::fs::write(group_of.join(limit), "1073741824\n").unwrap();
