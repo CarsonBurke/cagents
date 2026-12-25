@@ -321,12 +321,18 @@ fn human(
                 lines.push(format!(
                     "  {}: {}% left; {}{}",
                     remaining.window.label,
-                    super::fields::percent(remaining.remaining_fraction),
+                    cagents::account::percent_left(remaining.window.used),
                     match remaining.window.resets_at.filter(|at| *at >= 0) {
                         Some(at) => {
                             let moment = cagents::account::format_local_moment(at, now_secs);
                             format!(
-                                "resets {}{}",
+                                "{} {}{}",
+                                // The reading came after this reset.
+                                if at <= now_secs && !remaining.reset_elapsed {
+                                    "reset"
+                                } else {
+                                    "resets"
+                                },
                                 super::format::relative_time(
                                     (at as u64).saturating_mul(1000),
                                     report.sampled_at

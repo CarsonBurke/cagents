@@ -121,6 +121,17 @@ impl Runtime {
     pub(in crate::app) fn is_visible(&self) -> bool {
         self.visible.load(Ordering::Relaxed)
     }
+    /// This chat, where it is on screen with messages of the provider's
+    /// `conversation` that Find can go through.
+    pub(in crate::app) fn shows_conversation(&self, conversation: &str) -> Option<Target> {
+        (self.is_visible()
+            && self.session.launch.session_id.as_deref() == Some(conversation)
+            && self.selected_subagent.is_none()
+            && !self.awaiting_admission()
+            && !self.snapshot.items.is_empty()
+            && self.can_page())
+        .then_some(self.target)
+    }
 
     pub(in crate::app) fn set_disconnected(&mut self, disconnected: bool) {
         self.disconnected = disconnected;
