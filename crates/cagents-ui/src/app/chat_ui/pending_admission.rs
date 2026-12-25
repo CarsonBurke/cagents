@@ -1158,27 +1158,25 @@ impl Cagents {
             return;
         }
         let mut saved = self.chat_ui.waiting.remove(&card).unwrap_or_default();
-        if !runtime.complete_exit_queue {
-            if saved.stopped || saved.host == source.proof {
-                // The live reader can already have taken a queued message
-                // back while the window still held the predecessor's save.
-                saved
-                    .messages
-                    .retain(|message| !runtime.queue_taken_back(&message.id));
-                let snapshot = runtime.latest_snapshot();
-                let waiting = unaccounted(&snapshot, saved.messages);
-                if saved.stopped {
-                    runtime.restore_confirmed_queue(
-                        &snapshot,
-                        &waiting,
-                        RecoveredDelivery::Uncertain,
-                    );
-                } else {
-                    runtime.restore_waiting(waiting);
-                }
-            }
-            runtime.restore_exited_queue();
+        if runtime.complete_exit_queue {
+            // What its last queue named is in the draft by now.
+            saved.settle(|id| runtime.queue_taken_back(id));
         }
+        if saved.stopped || saved.host == source.proof {
+            // The live reader can already have taken a queued message
+            // back while the window still held the predecessor's save.
+            saved
+                .messages
+                .retain(|message| !runtime.queue_taken_back(&message.id));
+            let snapshot = runtime.latest_snapshot();
+            let waiting = unaccounted(&snapshot, saved.messages);
+            if saved.stopped {
+                runtime.restore_confirmed_queue(&snapshot, &waiting, RecoveredDelivery::Uncertain);
+            } else {
+                runtime.restore_waiting(waiting);
+            }
+        }
+        runtime.restore_exited_queue();
     }
 
     pub(in crate::app) fn chat_awaiting_admission(&self, card: CardId) -> bool {
@@ -1298,7 +1296,7 @@ impl Cagents {
                     .extend(held);
             }
         }
-        self.stash_unsent_chat(card);
+        self.stash_for_successor(card);
         self.carry_unsent_answers(card, session);
         if let Some(CardRuntime::Chat(runtime)) = self.cards.remove(&card)
             && let Some(draft) = self.chat_ui.drafts.get(&card)
@@ -1834,6 +1832,35 @@ mod tests {
                 selection: Some(text_editor::Position { line: 1, column: 0 }),
             }
         );
+    }
+
+    /// The chat's last queue can come before its place is saved. It settles
+    /// what was saved, but for a message asked back that it doesn't name.
+    #[test]
+    fn a_saved_place_returns_what_was_asked_back_after_the_last_queue() {
+        use super::super::tests::{KNOWN_THREAD, chat_runtime, live_app_for};
+        let (mut app, card, _) = live_app_for(Provider::Claude, Some(KNOWN_THREAD));
+        let source = chat_runtime(&app, card).session.clone();
+        let messages = ["settled", "asked back", "named"]
+            .map(|text| chat::QueuedMessage::new(text.into(), text.into()));
+        let named = messages[2].clone();
+        app.chat_ui.waiting.insert(
+            card,
+            SavedQueue {
+                returning: vec!["asked back".into(), "named".into()],
+                messages: messages.to_vec(),
+                stopped: true,
+                ..SavedQueue::default()
+            },
+        );
+        let receipt = CompletedChatQueue::new(source.clone(), vec![named], true).unwrap();
+        drop(app.restore_completed_chat_queues(card, vec![receipt], true));
+        app.restore_reopening_saved_queue(card, &source, &source);
+        assert_eq!(
+            chat_runtime(&app, card).composer.text().trim(),
+            "named\nasked back"
+        );
+        assert!(!app.chat_ui.waiting.contains_key(&card));
     }
 
     #[test]

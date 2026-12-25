@@ -289,6 +289,17 @@ impl Detached {
         holder.close_inner(retain, detached)
     }
 
+    /// How the server ended, once it has: for a log or the registry, and for
+    /// the chat, which also gets what it printed last.
+    #[cfg(target_os = "linux")]
+    pub(in crate::chat) fn exit_reports(&self) -> (String, String) {
+        let server = self.server_process.as_ref();
+        (
+            super::exit_status_report(&self.record, server),
+            super::exit_report(&self.record, server),
+        )
+    }
+
     fn require_cleanup_lease(&self) -> Result<(), String> {
         let paths = crate::daemon::RuntimePaths::discover().map_err(|error| error.to_string())?;
         if crate::daemon::lease_owner(&paths.lock, &self.proof)

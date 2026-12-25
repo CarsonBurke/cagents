@@ -1343,6 +1343,33 @@ impl Handle {
         }
     }
 
+    /// The permission mode the person chose last, where the provider stopped
+    /// without having shown it.
+    pub fn unanswered_permission_mode(&self) -> Option<String> {
+        match &self.0 {
+            Owner::Local(local) => local.unanswered_permission_mode(),
+            Owner::Remote(_) => None,
+        }
+    }
+
+    /// Whether the chat ended without cagents asking it to. Also true where it
+    /// only lost its connection, and the server still runs.
+    pub fn ended_by_itself(&self) -> bool {
+        match &self.0 {
+            Owner::Local(local) => local.ended_by_itself(),
+            Owner::Remote(_) => false,
+        }
+    }
+
+    /// Whether a server that ended by itself may have left work that starts as
+    /// soon as the conversation is open again.
+    pub fn may_begin_when_reopened(&self) -> bool {
+        match &self.0 {
+            Owner::Local(local) => local.may_begin_when_reopened(),
+            Owner::Remote(_) => false,
+        }
+    }
+
     pub fn local_model_settings(&self) -> Option<(Option<String>, Option<String>)> {
         let Owner::Local(local) = &self.0 else {
             return None;

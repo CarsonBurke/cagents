@@ -333,8 +333,13 @@ impl Actor {
                 // it has yet to start, is closed as it is: no turn to stop.
                 let courier_only = self.adapter.busy_only_for_courier();
                 let busy = self.state.lock().unwrap_or_else(|p| p.into_inner()).busy;
-                if busy && !courier_only && !interrupt_sent && self.pending.is_empty() {
-                    match self.adapter.command(Command::Interrupt) {
+                // One read can bring the end of the interrupted turn together
+                // with the start of another, which needs its own interrupt
+                // unless it ends with the process.
+                let unstopped = !interrupt_sent
+                    || self.adapter.unstopped_turn_runs() && !self.only_a_later_turn_runs();
+                if busy && !courier_only && unstopped && self.pending.is_empty() {
+                    match self.adapter.interrupt_for_close() {
                         Ok(step) => {
                             // A provider that names a turn only once it has
                             // started holds the stop until then, and sends it
@@ -957,6 +962,26 @@ impl Actor {
             return Err(guard.lasting);
         }
         Ok(())
+    }
+
+    /// Refuses every command the ended actor never took up, then closes the
+    /// queue, so that one sent from now on is refused as it is sent.
+    pub(super) fn refuse_queued(&mut self, reason: &str) {
+        while let Ok(request) = self.incoming.try_recv() {
+            match request {
+                CommandRequest::Actor(command, reply) => {
+                    let _effects = InputEffects(match &command {
+                        ActorCommand::RetainedProvider { effects, .. } => Some(effects.clone()),
+                        _ => None,
+                    });
+                    let _ = reply.send(Err(Rejection::Refused(reason.into())));
+                }
+                CommandRequest::CloseIfIdle(request) => {
+                    let _ = request.reply.send(Err(Rejection::Refused(reason.into())));
+                }
+            }
+        }
+        self.incoming = crossbeam_channel::never();
     }
 
     /// Returns whether this batch granted an idle close.
