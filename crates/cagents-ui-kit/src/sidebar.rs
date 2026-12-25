@@ -32,11 +32,12 @@ use crate::{
     repository::{
         BranchComparison, ChangeArea, ChangeKind, ChangedPath, CommitIdentity, CommitSummary,
         ConflictKind, DiffBasis, DirtyState, DiscardRequest, Discarded, HISTORY_PAGE_SIZE,
-        HeadState, InProgressOperation, Oid, OperationKind, PathSelection, PullHow, PushTarget,
-        RemoteRecord, RepoPath, RepositoryId, RepositorySnapshot, SavedDiscard, SnapshotDigest,
-        Stash, StatusSnapshot, TrackingState, UpstreamOthers, ValidatedBranchName,
-        ValidatedRefName, WorktreeRecord, bring_over_command, build_change_tree,
-        build_file_tree_with_directories, force_push_command, upstream_log_command,
+        HeadState, InProgressOperation, KeptDiscards, Oid, OperationKind, PathSelection, PullHow,
+        PushTarget, RemoteRecord, RepoPath, RepositoryId, RepositorySnapshot, SavedDiscard,
+        SnapshotDigest, Stash, StatusSnapshot, StrandedDiscard, TrackingState, UpstreamOthers,
+        ValidatedBranchName, ValidatedRefName, WorktreeRecord, bring_over_command,
+        build_change_tree, build_file_tree_with_directories, force_push_command,
+        upstream_log_command,
     },
     splitter::{Edge as SplitterEdge, Splitter},
     ui_controls::Icon,
@@ -4336,6 +4337,9 @@ pub struct SidebarState {
     /// Each worktree's discards that can be undone, latest last. Kept for the
     /// window's life, so moving between worktrees does not lose the offer.
     discard_undos: HashMap<ActiveWorktreeKey, Vec<SavedDiscard>>,
+    /// Each worktree's discards from before this window that can't be undone
+    /// there, though their copies are still kept, latest last.
+    stranded_discards: HashMap<ActiveWorktreeKey, Vec<StrandedDiscard>>,
     /// What each worktree's stash held when it was last read. A worktree
     /// without an entry offers no stashing: its device may not know how.
     stashes: HashMap<ActiveWorktreeKey, Vec<Stash>>,
@@ -4710,7 +4714,8 @@ pub enum SidebarAction {
     UndoDiscard {
         key: ActiveWorktreeKey,
     },
-    /// Stops offering to undo the discard `recovery` names.
+    /// Stops offering to undo the discard `recovery` names, or saying that
+    /// it can't be undone.
     DismissDiscardUndo {
         key: ActiveWorktreeKey,
         recovery: String,

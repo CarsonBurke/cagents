@@ -1931,6 +1931,31 @@ impl SidebarState {
         undos.push(undo);
     }
 
+    /// Offers what discards from before this window kept, behind any made in
+    /// it since.
+    pub fn offer_kept_discards(&mut self, key: &ActiveWorktreeKey, kept: KeptDiscards) {
+        let KeptDiscards {
+            undoable,
+            mut stranded,
+        } = kept;
+        let mut undos: Vec<_> = undoable.into_iter().rev().collect();
+        for undo in self.discard_undos.remove(key).unwrap_or_default() {
+            undos.retain(|earlier| earlier.recovery != undo.recovery);
+            undos.push(undo);
+        }
+        if !undos.is_empty() {
+            self.discard_undos.insert(key.clone(), undos);
+        }
+        stranded.reverse();
+        self.stranded_discards.insert(key.clone(), stranded);
+    }
+
+    /// The latest discard that can't be undone in this worktree, though its
+    /// copies are kept.
+    pub fn stranded_discard(&self, key: &ActiveWorktreeKey) -> Option<&StrandedDiscard> {
+        self.stranded_discards.get(key)?.last()
+    }
+
     /// Records what undoing the discard `recovery` names put back. What it
     /// refused stays on offer while its copies are kept.
     pub fn settle_discard_undo(
@@ -2710,6 +2735,9 @@ impl SidebarState {
             SidebarAction::DismissDiscardUndo { key, recovery } => {
                 if let Some(undos) = self.discard_undos.get_mut(key) {
                     undos.retain(|undo| undo.recovery != *recovery);
+                }
+                if let Some(stranded) = self.stranded_discards.get_mut(key) {
+                    stranded.retain(|stranded| stranded.saved.recovery != *recovery);
                 }
             }
             SidebarAction::RequestStageConflictMarkers {

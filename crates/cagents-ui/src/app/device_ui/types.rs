@@ -100,7 +100,6 @@ pub(in crate::app) fn sidebar_route(action: &SidebarAction) -> Option<SidebarRou
         // The review is this window's dialog, over requests it already read.
         | SidebarAction::ReviewRequest { .. }
         | SidebarAction::CancelDiscard
-        | SidebarAction::DismissDiscardUndo { .. }
         | SidebarAction::CancelGitConfirmation
         | SidebarAction::CancelPublish
         // Source control asks the device's Git through the device's daemon,
@@ -160,6 +159,7 @@ pub(in crate::app) fn sidebar_route(action: &SidebarAction) -> Option<SidebarRou
         | SidebarAction::ContinueOperation { .. }
         | SidebarAction::SkipOperation { .. }
         | SidebarAction::UndoDiscard { .. }
+        | SidebarAction::DismissDiscardUndo { .. }
         | SidebarAction::OpenBranchFile { .. } => {
             return None;
         }

@@ -3569,12 +3569,13 @@ impl Cagents {
                 } else {
                     Task::none()
                 };
-                let stashes = if changed {
-                    self.load_stashes(&read)
+                let (stashes, kept) = if changed {
+                    (self.load_stashes(&read), self.find_kept_discards(&read))
                 } else {
-                    Task::none()
+                    (Task::none(), Task::none())
                 };
-                Task::batch([loaded, found, stashes, self.review_read_changes(&read)])
+                let reviewed = self.review_read_changes(&read);
+                Task::batch([loaded, found, stashes, kept, reviewed])
             }
             Message::SecondarySourceControlLoaded {
                 key,
@@ -3594,12 +3595,13 @@ impl Cagents {
                 } else {
                     Task::none()
                 };
-                let stashes = if changed {
-                    self.load_stashes(&read)
+                let (stashes, kept) = if changed {
+                    (self.load_stashes(&read), self.find_kept_discards(&read))
                 } else {
-                    Task::none()
+                    (Task::none(), Task::none())
                 };
-                Task::batch([loaded, found, stashes, self.review_read_changes(&read)])
+                let reviewed = self.review_read_changes(&read);
+                Task::batch([loaded, found, stashes, kept, reviewed])
             }
             Message::SecondaryDirectoryFilesLoaded {
                 key,
@@ -3660,6 +3662,19 @@ impl Cagents {
                     }
                     // The next read of the worktree asks again.
                     Err(_) => self.lost_discards.entry(key).or_default().extend(lost),
+                }
+                Task::none()
+            }
+            Message::KeptDiscardsRead { key, result } => {
+                match result {
+                    Ok(kept) => self.sidebar_state.offer_kept_discards(&key, kept),
+                    // Asking a device that can't tell again won't help.
+                    Err(error) if crate::repository::predates_request(&error) => {}
+                    // The next change of the worktree asks again.
+                    Err(error) => {
+                        tracing::debug!(%error, "could not list the kept discards");
+                        self.kept_discards_asked.remove(&key);
+                    }
                 }
                 Task::none()
             }

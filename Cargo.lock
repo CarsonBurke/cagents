@@ -1285,6 +1285,7 @@ dependencies = [
  "postcard",
  "serde_json",
  "tempfile",
+ "tracing",
 ]
 
 [[package]]

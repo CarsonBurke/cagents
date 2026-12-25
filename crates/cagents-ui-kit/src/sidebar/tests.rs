@@ -18901,6 +18901,99 @@ fn a_discard_offers_undo_until_its_files_are_back() {
     assert!(state.discard_undo(&key).is_none());
 }
 
+/// The offer outlives the window that made the discard, and where it can't be
+/// made the panel says where the files are.
+#[test]
+fn a_new_window_offers_the_discards_kept_from_before_it() {
+    let key = main_key();
+    let source = source_control();
+    let mut state = SidebarState::default();
+    let saved = |recovery: &str, names: &[&str]| SavedDiscard {
+        recovery: recovery.into(),
+        paths: names
+            .iter()
+            .map(|name| RepoPath::parse(name).unwrap())
+            .collect(),
+    };
+    let notices = |state: &SidebarState| -> Vec<String> {
+        laid_out_texts(
+            worktree_panel::source_control_notices(state, &source, false, PanelScope::default())
+                .into(),
+            Size::new(300.0, 400.0),
+        )
+        .into_iter()
+        .map(|(text, _)| text)
+        .collect()
+    };
+    // One made in this window before the answer came is the latest.
+    state.offer_discard_undo(&key, saved("3", &["now.rs"]));
+    state.offer_kept_discards(
+        &key,
+        KeptDiscards {
+            undoable: vec![
+                saved("3", &["now.rs"]),
+                saved("2", &["later.rs"]),
+                saved("1", &["src/earlier.rs"]),
+            ],
+            stranded: vec![StrandedDiscard {
+                saved: saved("0", &["notes.txt"]),
+                folder: "/srv/.saved/discard-0".into(),
+                copies: vec!["0".into()],
+            }],
+        },
+    );
+    for (recovery, said) in [
+        ("3", "Discarded now.rs."),
+        ("2", "Discarded later.rs."),
+        ("1", "Discarded earlier.rs."),
+    ] {
+        assert_eq!(state.discard_undo(&key).unwrap().recovery, recovery);
+        assert!(notices(&state).contains(&said.to_owned()));
+        state.apply(&SidebarAction::DismissDiscardUndo {
+            key: key.clone(),
+            recovery: recovery.into(),
+        });
+    }
+    assert!(state.discard_undo(&key).is_none());
+    let stranded = notices(&state).concat();
+    assert!(
+        stranded.contains("Can’t undo discarding notes.txt here")
+            && stranded.contains("/srv/.saved/discard-0/0"),
+        "{stranded}"
+    );
+    state.apply(&SidebarAction::DismissDiscardUndo {
+        key: key.clone(),
+        recovery: "0".into(),
+    });
+    assert!(state.stranded_discard(&key).is_none());
+    assert!(!notices(&state).concat().contains("notes.txt"));
+
+    // A file that had been deleted has no copy, so the numbers can skip.
+    let strand = |names: &[&str], copies: &[&str]| KeptDiscards {
+        undoable: Vec::new(),
+        stranded: vec![StrandedDiscard {
+            saved: saved("4", names),
+            folder: "/srv/.saved/discard-4".into(),
+            copies: copies.iter().map(|&copy| copy.to_owned()).collect(),
+        }],
+    };
+    state.offer_kept_discards(&key, strand(&["a.rs", "src/b.rs"], &["1", "3"]));
+    let few = notices(&state).concat();
+    assert!(
+        few.contains("/srv/.saved/discard-4: 1 is a.rs, 3 is src/b.rs"),
+        "{few}"
+    );
+    state.offer_kept_discards(
+        &key,
+        strand(&["a", "b", "c", "d", "e"], &["0", "1", "2", "3", "5"]),
+    );
+    let many = notices(&state).concat();
+    assert!(
+        many.contains("original-paths after the first two"),
+        "{many}"
+    );
+}
+
 #[test]
 fn stashes_are_listed_this_branch_s_first_and_deleted_only_once_confirmed() {
     let key = main_key();

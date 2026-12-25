@@ -442,9 +442,11 @@ change. To commit only some, point at each of those files first and click the
 
 To undo a file's changes instead, point at it and click the undo arrow,
 **Discard**. It asks first, and it also removes a file that was untracked. To take a
-discard back, choose **Undo** in the panel before you close the window. A file that
-has changed since is left alone. Unstage a staged file with its **−** before you
-discard it.
+discard back, choose **Undo** in the panel, even after you restart cagents or the
+computer. A file that has changed since is left alone. If the worktree's folder was
+moved or made again since, the panel says where the discarded files are kept instead.
+They are kept for a week, or until later discards need the space. Unstage a staged
+file with its **−** before you discard it.
 
 To put every change aside for later, new files too, choose **Stash changes** at the
 top of the panel. Ignored files stay. **Stashes**, below the changes, lists what was
@@ -522,7 +524,7 @@ The Source control, Files and Search views:
   focus into it; `Escape` there returns to the file's row, or, after stepping to
   another file or staging this one, to the row of the file now up. After a discard,
   **Undo** in the panel puts the files back, except any changed since. It stays
-  until you use it, dismiss it or close the window.
+  until you use it or dismiss it.
 
 File lists support **Tree** and **Flat** modes, and filters open from their
 search icons. Change rows color their status and line counts and swap them for

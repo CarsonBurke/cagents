@@ -16,9 +16,9 @@ use std::{
     fs::{File, Metadata},
     io::{self, Read, Write},
     os::unix::{ffi::OsStrExt, fs::MetadataExt},
-    path::Path,
+    path::{Path, PathBuf},
     sync::Arc,
-    time::{Duration, SystemTime},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 const MAX_BATCHES: usize = 512;
@@ -28,13 +28,19 @@ const MAX_MANIFEST: u64 = 8 * 1024 * 1024;
 const RETENTION: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 const MANIFEST: &str = "original-paths";
 const PENDING: &str = "pending";
+/// Begins a [`FolderStamp`] that says when the folder was made, and one that
+/// doesn't.
+const STAMP_WITH_BIRTH: &str = "cagents-discard-v2";
+const STAMP: &str = "cagents-discard-v1";
 const LEFT: &str = "left-by-git";
+/// Marks a batch whose undo the person no longer wants offered.
+const DISMISSED: &str = "dismissed";
 /// Prefixes a checkout of what Git is about to write, only ever read back.
 const EXPORT: &str = "export-";
 /// Prefixes the file an undo took away from a slot's path to make room.
 const ASIDE: &str = "replaced-";
 /// What a batch holds besides one entry for each path.
-const RECORDS: usize = 3;
+const RECORDS: usize = 4;
 /// More copies than this are flushed together rather than one by one.
 #[cfg(target_os = "linux")]
 const FLUSH_TOGETHER: usize = 64;
@@ -181,7 +187,7 @@ impl Store {
         for id in self.batches()? {
             let batch = self.batch(&id)?;
             let modified = batch.metadata()?.modified()?;
-            if modified.elapsed().is_ok_and(|elapsed| elapsed >= RETENTION) {
+            if expired(modified) {
                 // One that can't go must not stop every later discard.
                 let _ = remove_batch(&self.directory, &batch);
                 continue;
@@ -230,23 +236,65 @@ impl Store {
         })
     }
 
-    /// The saved discards of this checkout, and when each last changed.
-    pub(super) fn list(&self, checkout: &Root) -> io::Result<Vec<(SystemTime, SavedDiscard)>> {
-        let mut recoveries = Vec::new();
+    /// The saved discards of this checkout, and those that seem to be its but
+    /// can't be put back into it.
+    pub(super) fn list(&self, checkout: &Root) -> io::Result<Vec<Listed>> {
+        let mut listed = Vec::new();
         for id in self.batches()? {
-            let batch = self.batch(&id)?;
-            let Some(paths) = retained_paths(&batch, checkout)? else {
-                continue;
-            };
-            if !paths.is_empty() {
-                let saved = SavedDiscard {
-                    recovery: id.into_string().expect("validated ASCII batch ID"),
-                    paths: paths.into_iter().map(|(_, path)| path).collect(),
-                };
-                recoveries.push((batch.metadata()?.modified()?, saved));
+            match self.look_at(&id, checkout) {
+                Ok(found) => listed.extend(found),
+                // A damaged one must not hide the others.
+                Err(error) => {
+                    tracing::warn!(batch = ?id, %error, "skipped an unreadable saved discard");
+                }
             }
         }
-        Ok(recoveries)
+        Ok(listed)
+    }
+
+    fn look_at(&self, id: &OsStr, checkout: &Root) -> io::Result<Option<Listed>> {
+        let batch = self.batch(id)?;
+        let Some(Retained { here, mut paths }) = Retained::read(&batch, checkout)? else {
+            return Ok(None);
+        };
+        if !here {
+            // Of a file that was deleted there is no copy to point to.
+            paths.retain(|(slot, _)| fs_safety::metadata_beneath(&batch, Path::new(slot)).is_ok());
+        }
+        if paths.is_empty() {
+            return Ok(None);
+        }
+        let changed = batch.metadata()?.modified()?;
+        let dismissed = fs_safety::metadata_beneath(&batch, Path::new(DISMISSED)).is_ok();
+        let (slots, paths) = paths
+            .into_iter()
+            .map(|(slot, path)| (slot.to_string_lossy().into_owned(), path))
+            .unzip();
+        Ok(Some(Listed {
+            changed,
+            offered: !dismissed && !expired(changed),
+            here,
+            folder: batch.path().to_path_buf(),
+            slots,
+            saved: SavedDiscard {
+                recovery: id.to_string_lossy().into_owned(),
+                paths,
+            },
+        }))
+    }
+
+    /// Marks the batch `id` names, if this store has it. That moves and
+    /// deletes nothing, so it doesn't matter which checkout asks.
+    pub(super) fn dismiss(&self, id: &str) -> io::Result<bool> {
+        let Some(batch) = self.batch_named(id)? else {
+            return Ok(false);
+        };
+        let changed = batch.metadata()?.modified()?;
+        fs_safety::open_or_create_within(&batch, OsStr::new(DISMISSED), 0o600)
+            .map_err(io::Error::other)?;
+        // The date says when the batch expires and which one goes first.
+        File::open(batch.path())?.set_modified(changed)?;
+        Ok(true)
     }
 
     pub(super) fn remove_batch(&self, batch: &Root) -> io::Result<()> {
@@ -270,24 +318,52 @@ impl Store {
         Ok(batch.kept)
     }
 
-    pub(super) fn for_restore(
-        &self,
-        checkout: &Root,
-        id: &str,
-    ) -> io::Result<Option<(Root, Vec<(OsString, RepoPath)>)>> {
+    /// The batch `id` names, or `None` when this store doesn't have it.
+    fn batch_named(&self, id: &str) -> io::Result<Option<Root>> {
         if !is_batch_id(OsStr::new(id)) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "invalid discard recovery ID",
             ));
         }
-        let batch = match fs_safety::open_directory_beneath(&self.directory, Path::new(id)) {
-            Ok(batch) => batch,
-            Err(error) if error.is_not_found() => return Ok(None),
-            Err(error) => return Err(io::Error::other(error)),
-        };
-        Ok(retained_paths(&batch, checkout)?.map(|paths| (batch, paths)))
+        match fs_safety::open_directory_beneath(&self.directory, Path::new(id)) {
+            Ok(batch) => Ok(Some(batch)),
+            Err(error) if error.is_not_found() => Ok(None),
+            Err(error) => Err(io::Error::other(error)),
+        }
     }
+
+    pub(super) fn for_restore(
+        &self,
+        checkout: &Root,
+        id: &str,
+    ) -> io::Result<Option<(Root, Vec<(OsString, RepoPath)>)>> {
+        let Some(batch) = self.batch_named(id)? else {
+            return Ok(None);
+        };
+        Ok(Retained::read(&batch, checkout)?
+            .filter(|retained| retained.here)
+            .map(|retained| (batch, retained.paths)))
+    }
+}
+
+/// A saved discard, as one checkout sees it.
+pub(super) struct Listed {
+    pub(super) changed: SystemTime,
+    pub(super) saved: SavedDiscard,
+    /// Whether to bring it up unasked: it is neither dismissed nor due to go.
+    pub(super) offered: bool,
+    /// Whether it can be put back into this checkout.
+    pub(super) here: bool,
+    /// Where its copies are.
+    pub(super) folder: PathBuf,
+    /// What the copy of each of its paths is called there.
+    pub(super) slots: Vec<String>,
+}
+
+/// Whether a batch that last changed then goes with the next discard.
+fn expired(changed: SystemTime) -> bool {
+    changed.elapsed().is_ok_and(|elapsed| elapsed >= RETENTION)
 }
 
 pub(super) struct Batch {
@@ -1164,13 +1240,86 @@ fn is_batch_id(name: &OsStr) -> bool {
         .is_some_and(|suffix| !suffix.is_empty() && suffix.iter().all(u8::is_ascii_alphanumeric))
 }
 
+/// Which folder a discard was made in, as far as that can be told later.
+///
+/// A store is only opened on its checkout's own filesystem, so the inode in a
+/// record found there is one of that same filesystem, whatever is mounted
+/// where by now. The number the kernel gives the filesystem's device adds
+/// nothing to that and can be another one after a reboot. An inode number can
+/// be used again, though, for a folder made after this one was deleted, and
+/// the time the folder was made tells those apart where the filesystem keeps
+/// it. A record without that time needs the same device as well, and a folder
+/// that isn't known to be younger than the record.
+#[derive(Clone, Copy)]
+struct FolderStamp {
+    device: u64,
+    inode: u64,
+    /// In nanoseconds since the epoch.
+    born: Option<u128>,
+}
+
+impl FolderStamp {
+    fn of(folder: &Metadata) -> Self {
+        Self {
+            device: folder.dev(),
+            inode: folder.ino(),
+            born: folder
+                .created()
+                .ok()
+                .and_then(|born| born.duration_since(UNIX_EPOCH).ok())
+                .map(|born| born.as_nanos()),
+        }
+    }
+
+    fn encode(self) -> String {
+        let Self {
+            device,
+            inode,
+            born,
+        } = self;
+        match born {
+            Some(born) => format!("{STAMP_WITH_BIRTH} {device} {inode} {born}"),
+            None => format!("{STAMP} {device} {inode}"),
+        }
+    }
+
+    fn decode(stamp: &[u8]) -> Option<Self> {
+        let mut fields = std::str::from_utf8(stamp).ok()?.split(' ');
+        let version = fields.next()?;
+        let device = fields.next()?.parse().ok()?;
+        let inode = fields.next()?.parse().ok()?;
+        let born = match version {
+            STAMP => None,
+            STAMP_WITH_BIRTH => Some(fields.next()?.parse().ok()?),
+            _ => return None,
+        };
+        fields.next().is_none().then_some(Self {
+            device,
+            inode,
+            born,
+        })
+    }
+
+    /// Whether this folder, recorded with a file made at `recorded`, is the
+    /// one `now` describes.
+    fn names(self, now: Self, recorded: Option<u128>) -> bool {
+        self.inode == now.inode
+            && match (self.born, now.born) {
+                (Some(born), now) => now == Some(born),
+                (None, None) => self.device == now.device,
+                (None, Some(born)) => {
+                    self.device == now.device && recorded.is_some_and(|recorded| born <= recorded)
+                }
+            }
+    }
+}
+
 fn encode_manifest(checkout: &Root, paths: &[RepoPath]) -> io::Result<Vec<u8>> {
     if paths.len() > MAX_FILES {
         return Err(past_limit());
     }
-    let metadata = checkout.metadata()?;
-    let mut bytes =
-        format!("cagents-discard-v1 {} {}\0", metadata.dev(), metadata.ino()).into_bytes();
+    let mut bytes = FolderStamp::of(&checkout.metadata()?).encode().into_bytes();
+    bytes.push(0);
     bytes.extend_from_slice(checkout.path().as_os_str().as_bytes());
     bytes.push(0);
     for path in paths {
@@ -1183,46 +1332,65 @@ fn encode_manifest(checkout: &Root, paths: &[RepoPath]) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn retained_paths(batch: &Root, checkout: &Root) -> io::Result<Option<Vec<(OsString, RepoPath)>>> {
-    let marker = match fs_safety::metadata_beneath(batch, Path::new(PENDING)) {
-        Ok(marker) => marker,
-        Err(error) if error.is_not_found() => return Ok(None),
-        Err(error) => return Err(io::Error::other(error)),
-    };
-    let mut receipt = match fs_safety::open_beneath(batch, Path::new(MANIFEST)) {
-        Ok(receipt) => receipt,
-        Err(error) if error.is_not_found() => return Ok(None),
-        Err(error) => return Err(io::Error::other(error)),
-    };
-    let bytes = fs_safety::read_bounded(&mut receipt, MAX_MANIFEST)?;
-    let bytes = bytes
-        .strip_suffix(&[0])
-        .ok_or_else(|| io::Error::other("incomplete discard recovery manifest"))?;
-    let mut fields = bytes.split(|byte| *byte == 0);
-    let metadata = checkout.metadata()?;
-    let stamp = format!("cagents-discard-v1 {} {}", metadata.dev(), metadata.ino());
-    if fields.next() != Some(stamp.as_bytes())
-        || fields.next().map(OsStr::from_bytes) != Some(checkout.path().as_os_str())
-    {
-        return Ok(None);
-    }
-    let mut paths = Vec::new();
-    for (position, name) in fields.enumerate() {
-        let slot = OsString::from(position.to_string());
-        for entry in [slot.clone(), absence(&slot)] {
-            match fs_safety::metadata_beneath(batch, Path::new(&entry)) {
-                Ok(metadata) if identity(&metadata) != identity(&marker) => {
-                    let path = RepoPath::from_bytes(name).map_err(io::Error::other)?;
-                    paths.push((slot, path));
-                    break;
+/// What a batch still holds, by slot, for a checkout it seems to belong to.
+struct Retained {
+    /// Whether it was saved from this very folder, at the path it is at now.
+    /// Only then may it be put back.
+    here: bool,
+    paths: Vec<(OsString, RepoPath)>,
+}
+
+impl Retained {
+    fn read(batch: &Root, checkout: &Root) -> io::Result<Option<Self>> {
+        let marker = match fs_safety::metadata_beneath(batch, Path::new(PENDING)) {
+            Ok(marker) => marker,
+            Err(error) if error.is_not_found() => return Ok(None),
+            Err(error) => return Err(io::Error::other(error)),
+        };
+        let mut receipt = match fs_safety::open_beneath(batch, Path::new(MANIFEST)) {
+            Ok(receipt) => receipt,
+            Err(error) if error.is_not_found() => return Ok(None),
+            Err(error) => return Err(io::Error::other(error)),
+        };
+        let bytes = fs_safety::read_bounded(&mut receipt, MAX_MANIFEST)?;
+        let bytes = bytes
+            .strip_suffix(&[0])
+            .ok_or_else(|| io::Error::other("incomplete discard recovery manifest"))?;
+        let mut fields = bytes.split(|byte| *byte == 0);
+        let Some(folder) = fields.next().and_then(FolderStamp::decode) else {
+            return Ok(None);
+        };
+        let same_path = fields.next().map(OsStr::from_bytes) == Some(checkout.path().as_os_str());
+        let same_folder = folder.names(
+            FolderStamp::of(&checkout.metadata()?),
+            FolderStamp::of(&marker).born,
+        );
+        // Without its time, a folder at another path may only have been given
+        // the same inode number.
+        if !same_path && !(same_folder && folder.born.is_some()) {
+            return Ok(None);
+        }
+        let mut paths = Vec::new();
+        for (position, name) in fields.enumerate() {
+            let slot = OsString::from(position.to_string());
+            for entry in [slot.clone(), absence(&slot)] {
+                match fs_safety::metadata_beneath(batch, Path::new(&entry)) {
+                    Ok(metadata) if identity(&metadata) != identity(&marker) => {
+                        let path = RepoPath::from_bytes(name).map_err(io::Error::other)?;
+                        paths.push((slot, path));
+                        break;
+                    }
+                    Ok(_) => {}
+                    Err(error) if error.is_not_found() => {}
+                    Err(error) => return Err(io::Error::other(error)),
                 }
-                Ok(_) => {}
-                Err(error) if error.is_not_found() => {}
-                Err(error) => return Err(io::Error::other(error)),
             }
         }
+        Ok(Some(Self {
+            here: same_path && same_folder,
+            paths,
+        }))
     }
-    Ok(Some(paths))
 }
 
 /// What Git wrote at each tracked path of the batch, by slot. A path without
@@ -1471,6 +1639,85 @@ mod tests {
             .unwrap();
         restore_path(&batch, &paths[0].0, None, &checkout, &path).unwrap();
         assert_eq!(fs::read(checkout.path().join("draft")).unwrap(), b"unsaved");
+    }
+
+    /// The device's number can change at a reboot, and an inode number can be
+    /// given to a folder made later.
+    #[test]
+    fn a_folder_is_known_by_its_inode_and_when_it_was_made() {
+        let made = FolderStamp {
+            device: 40,
+            inode: 7,
+            born: Some(1_790_000_000_123_456_789),
+        };
+        let rebooted = FolderStamp { device: 41, ..made };
+        let recreated = FolderStamp {
+            born: made.born.map(|born| born + 1),
+            ..made
+        };
+        let another = FolderStamp { inode: 8, ..made };
+        let recorded = FolderStamp::decode(made.encode().as_bytes()).unwrap();
+        let then = made.born;
+        assert!(recorded.names(made, then));
+        assert!(recorded.names(rebooted, then));
+        assert!(!recorded.names(recreated, then));
+        assert!(!recorded.names(another, then));
+
+        // Records from before the time was kept, and from filesystems that
+        // don't keep it.
+        let unborn = FolderStamp { born: None, ..made };
+        assert!(!recorded.names(unborn, then));
+        let recorded = FolderStamp::decode(b"cagents-discard-v1 40 7").unwrap();
+        assert_eq!(unborn.encode(), "cagents-discard-v1 40 7");
+        assert!(recorded.names(made, then));
+        assert!(recorded.names(unborn, None));
+        assert!(!recorded.names(rebooted, then));
+        assert!(!recorded.names(another, then));
+        // One made after the record can't be the one it was made for.
+        assert!(!recorded.names(recreated, then));
+        assert!(!recorded.names(made, None));
+
+        for damaged in ["", "cagents-discard-v2 40 7", "cagents-discard-v1 40 7 1"] {
+            assert!(
+                FolderStamp::decode(damaged.as_bytes()).is_none(),
+                "{damaged}"
+            );
+        }
+    }
+
+    /// A dismissed discard still expires, and makes room, when it would have.
+    #[test]
+    fn dismissing_a_discard_keeps_its_copies_and_its_date() {
+        let fixture = tempfile::tempdir().unwrap();
+        let checkout = fixture.path().canonicalize().unwrap().join("checkout");
+        fs::create_dir(&checkout).unwrap();
+        let checkout = Root::open(&checkout).unwrap();
+        let store = Store::open(&checkout, &checkout).unwrap();
+        let path = RepoPath::parse("draft").unwrap();
+        fs::write(checkout.path().join("draft"), "unsaved").unwrap();
+        let metadata = fs::metadata(checkout.path().join("draft")).unwrap();
+        let mut batch = store.begin(&checkout, std::slice::from_ref(&path)).unwrap();
+        batch
+            .preserve(&checkout, path.as_os_str(), 0, &metadata)
+            .unwrap();
+        let (id, kept) = (batch.id(), batch.directory.path().to_owned());
+        assert!(store.finish(batch).unwrap());
+        let saved = SystemTime::now() - Duration::from_secs(60 * 60);
+        File::open(&kept).unwrap().set_modified(saved).unwrap();
+
+        assert!(!store.dismiss("discard-unknown").unwrap());
+        assert!(store.dismiss(&id).unwrap());
+        let listed = store.list(&checkout).unwrap();
+        let [listed] = listed.as_slice() else {
+            panic!("expected the one discard");
+        };
+        assert!(listed.here && !listed.offered);
+        assert_eq!(listed.changed, saved);
+        assert_eq!(fs::read(kept.join("0")).unwrap(), b"unsaved");
+        store
+            .remove_batch(&store.batch(OsStr::new(&id)).unwrap())
+            .unwrap();
+        assert!(!kept.exists());
     }
 
     #[test]

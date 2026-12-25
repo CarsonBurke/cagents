@@ -1636,6 +1636,245 @@ fn a_discard_is_undone_only_in_the_worktree_it_was_made_in() {
     );
 }
 
+/// Where the store beside `worktree` keeps the discard `recovery` names.
+fn saved_beside(worktree: &Path, recovery: &str) -> PathBuf {
+    let parent = worktree.parent().unwrap();
+    let owner = fs::metadata(worktree).unwrap().uid();
+    parent
+        .join(format!(".cagents-discard-{owner}"))
+        .join(recovery)
+}
+
+/// Has the saved discard record another number for the filesystem's device,
+/// as it does when the kernel numbers it differently after a reboot.
+fn renumber_device(worktree: &Path, recovery: &str) {
+    let manifest = saved_beside(worktree, recovery).join("original-paths");
+    let recorded = fs::read(&manifest).unwrap();
+    let device = fs::metadata(worktree).unwrap().dev();
+    let (number, other) = (format!(" {device} "), format!(" {} ", device + 1));
+    let at = recorded
+        .windows(number.len())
+        .position(|field| field == number.as_bytes())
+        .unwrap();
+    let renumbered = [
+        &recorded[..at],
+        other.as_bytes(),
+        &recorded[at + number.len()..],
+    ]
+    .concat();
+    fs::write(manifest, renumbered).unwrap();
+}
+
+/// Neither a window that opens later nor a reboot loses the way back. The
+/// filesystem of the temporary folder has to keep when a folder was made.
+#[test]
+fn a_discard_can_be_undone_after_a_restart_and_a_reboot() {
+    let fixture = tempfile::tempdir().unwrap();
+    let worktree = fixture.path().join("checkout");
+    let request = mixed_changes(&worktree);
+    let cancel = CancellationToken::new();
+    let recovery = undoable(
+        Index::new(&service())
+            .discard_undoably(&request, &cancel)
+            .unwrap(),
+    );
+
+    let service = service();
+    let index = Index::new(&service);
+    let offered = || {
+        let kept = index.kept_discards(&worktree).unwrap();
+        assert!(kept.stranded.is_empty(), "{kept:?}");
+        let [saved] = kept.undoable.as_slice() else {
+            panic!("expected one discard, got {kept:?}");
+        };
+        assert_eq!(saved.recovery, recovery);
+        assert_eq!(saved.paths.len(), 5);
+    };
+    offered();
+    renumber_device(&worktree, &recovery);
+    offered();
+
+    // What was edited in between stays, and so does the copy it was not
+    // replaced with.
+    fs::write(worktree.join("modified"), "newer work\n").unwrap();
+    let undone = index
+        .restore_discarded(&worktree, None, &recovery, &cancel)
+        .unwrap();
+    assert!(
+        matches!(&undone.outcome, MutationOutcome::PartiallyApplied { paths, failures }
+            if paths.len() == 4 && failures.len() == 1),
+        "{undone:?}"
+    );
+    assert_eq!(
+        fs::read(worktree.join("modified")).unwrap(),
+        b"newer work\n"
+    );
+    assert_eq!(fs::read(worktree.join("new/file")).unwrap(), b"untracked\n");
+    assert_eq!(
+        index.kept_discards(&worktree).unwrap().undoable,
+        [SavedDiscard {
+            recovery,
+            paths: vec![path("modified")],
+        }]
+    );
+}
+
+/// A new folder at the same path may hold anything, even other work under the
+/// same names, so nothing is put into it.
+#[test]
+fn a_discard_is_not_undone_in_a_checkout_made_again_at_its_path() {
+    let fixture = tempfile::tempdir().unwrap();
+    // The answer names where the copies are without any link in the way.
+    let worktree = fixture.path().canonicalize().unwrap().join("checkout");
+    let request = mixed_changes(&worktree);
+    let service = service();
+    let index = Index::new(&service);
+    let cancel = CancellationToken::new();
+    let recovery = undoable(index.discard_undoably(&request, &cancel).unwrap());
+    fs::remove_dir_all(&worktree).unwrap();
+    mixed_changes(&worktree);
+    git(&worktree, &["restore", "."]);
+
+    assert!(index.saved_discards(&worktree).unwrap().is_empty());
+    let kept = index.kept_discards(&worktree).unwrap();
+    assert!(kept.undoable.is_empty(), "{kept:?}");
+    let [stranded] = kept.stranded.as_slice() else {
+        panic!("expected one discard, got {kept:?}");
+    };
+    assert_eq!(stranded.folder, saved_beside(&worktree, &recovery));
+    // Those that had been deleted left nothing to go and get, and each of the
+    // others is named with its own copy.
+    let mut names = stranded.saved.paths.clone();
+    names.sort();
+    assert_eq!(names, [path("link"), path("modified"), path("new/file")]);
+    for (saved, copy) in stranded.saved.paths.iter().zip(&stranded.copies) {
+        let copy = stranded.folder.join(copy);
+        match saved.as_path().to_str().unwrap() {
+            "link" => assert_eq!(fs::read_link(copy).unwrap(), Path::new("elsewhere")),
+            "modified" => assert_eq!(fs::read(copy).unwrap(), b"an hour of work\n"),
+            _ => assert_eq!(fs::read(copy).unwrap(), b"untracked\n"),
+        }
+    }
+
+    let refused = index
+        .restore_discarded(&worktree, None, &recovery, &cancel)
+        .unwrap();
+    let MutationOutcome::NotApplied { failure } = &refused.outcome else {
+        panic!("{refused:?}");
+    };
+    let said = failure.to_string();
+    assert!(
+        said.contains(&stranded.folder.display().to_string()),
+        "{said}"
+    );
+    assert_eq!(fs::read(worktree.join("modified")).unwrap(), b"committed\n");
+    assert!(stranded.folder.join("original-paths").exists());
+
+    index.dismiss_discard(&worktree, None, &recovery).unwrap();
+    assert_eq!(
+        index.kept_discards(&worktree).unwrap(),
+        KeptDiscards::default()
+    );
+}
+
+/// The filesystem of the temporary folder has to keep when a folder was made:
+/// without that nothing tells that the moved one is the same.
+#[test]
+fn a_discard_in_a_moved_checkout_is_undone_once_it_is_moved_back() {
+    let fixture = tempfile::tempdir().unwrap();
+    let parent = fixture.path().canonicalize().unwrap();
+    let (worktree, moved) = (parent.join("checkout"), parent.join("moved"));
+    fs::create_dir(&worktree).unwrap();
+    git(&worktree, &["init", "-q"]);
+    fs::write(worktree.join("draft"), "unsaved\n").unwrap();
+    let request = DiscardRequest {
+        worktree: worktree.clone(),
+        tracked: Vec::new(),
+        untracked: vec![path("draft")],
+        confirmed: true,
+    };
+    let service = service();
+    let index = Index::new(&service);
+    let cancel = CancellationToken::new();
+    let recovery = undoable(index.discard_undoably(&request, &cancel).unwrap());
+
+    fs::rename(&worktree, &moved).unwrap();
+    let kept = index.kept_discards(&moved).unwrap();
+    assert!(kept.undoable.is_empty(), "{kept:?}");
+    let [stranded] = kept.stranded.as_slice() else {
+        panic!("expected one discard, got {kept:?}");
+    };
+    assert_eq!(stranded.copies.len(), 1);
+    assert_eq!(
+        fs::read(stranded.folder.join(&stranded.copies[0])).unwrap(),
+        b"unsaved\n"
+    );
+
+    fs::rename(&moved, &worktree).unwrap();
+    assert_eq!(index.kept_discards(&worktree).unwrap().undoable.len(), 1);
+    // Dismissing the offer takes nothing away.
+    index.dismiss_discard(&worktree, None, &recovery).unwrap();
+    assert_eq!(
+        index.kept_discards(&worktree).unwrap(),
+        KeptDiscards::default()
+    );
+    let undone = index
+        .restore_discarded(&worktree, None, &recovery, &cancel)
+        .unwrap();
+    assert_eq!(undone.recovery, None, "{undone:?}");
+    assert_eq!(fs::read(worktree.join("draft")).unwrap(), b"unsaved\n");
+}
+
+/// A damaged record hides only itself, and one due to be cleared is no longer
+/// brought up, though it can still be put back.
+#[test]
+fn a_damaged_or_expired_discard_is_not_offered_and_hides_no_other() {
+    let fixture = tempfile::tempdir().unwrap();
+    let worktree = fixture.path().join("checkout");
+    fs::create_dir(&worktree).unwrap();
+    git(&worktree, &["init", "-q"]);
+    let service = service();
+    let index = Index::new(&service);
+    let cancel = CancellationToken::new();
+    let discard = |name: &str| {
+        fs::write(worktree.join(name), name).unwrap();
+        let request = DiscardRequest {
+            worktree: worktree.clone(),
+            tracked: Vec::new(),
+            untracked: vec![path(name)],
+            confirmed: true,
+        };
+        undoable(index.discard_undoably(&request, &cancel).unwrap())
+    };
+    let (damaged, old, recent) = (discard("damaged"), discard("old"), discard("recent"));
+    fs::write(
+        saved_beside(&worktree, &damaged).join("original-paths"),
+        "cut sh",
+    )
+    .unwrap();
+    let eight_days = std::time::Duration::from_secs(8 * 24 * 60 * 60);
+    fs::File::open(saved_beside(&worktree, &old))
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() - eight_days)
+        .unwrap();
+
+    let named = |saved: Vec<SavedDiscard>| -> Vec<String> {
+        saved.into_iter().map(|saved| saved.recovery).collect()
+    };
+    let kept = index.kept_discards(&worktree).unwrap();
+    assert!(kept.stranded.is_empty(), "{kept:?}");
+    assert_eq!(named(kept.undoable), std::slice::from_ref(&recent));
+    assert_eq!(
+        named(index.saved_discards(&worktree).unwrap()),
+        [recent, old.clone()]
+    );
+    let undone = index
+        .restore_discarded(&worktree, None, &old, &cancel)
+        .unwrap();
+    assert_eq!(undone.recovery, None, "{undone:?}");
+    assert_eq!(fs::read(worktree.join("old")).unwrap(), b"old");
+}
+
 /// Git calls some of its own files changed the moment it writes them: one
 /// added without its contents, and one whose filter doesn't round-trip.
 #[test]
