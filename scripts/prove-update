@@ -1485,7 +1485,7 @@ class InstalledProof(Proof):
                 leg["next_ready_ms"] = self.next_ready_ms[target]
             self.watch_windows(leg)
             return self.update(leg, target, pinned_pid, pinned_fd)
-        if ignored := [f"--{name}" for name in ("strikes", "unasked", "flushes") if getattr(self.options, name)]:
+        if ignored := [f"--{name}" for name in ("strikes", "unasked", "flushes", "steps") if getattr(self.options, name)]:
             self.record_failure("option_without_effect", "harness", f"{self.version} replaces itself from outside the "
                                 f"service, where nothing listens to {', '.join(ignored)}", kill_index=kill_index)
         self.watch_windows(leg)

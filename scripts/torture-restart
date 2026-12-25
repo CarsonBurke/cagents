@@ -1227,9 +1227,12 @@ def signal_owned_process(proc, sig, root):
 
 
 def end_root_processes(root):
-    """End whatever still runs in this root, first politely."""
-    for sig in (signal.SIGTERM, signal.SIGKILL):
-        for proc in discover_root_processes(root):
+    """End whatever still runs in this root, first politely, and what it started meanwhile."""
+    for sig in (signal.SIGTERM, *[signal.SIGKILL] * 5):
+        left = discover_root_processes(root)
+        if not left:
+            return
+        for proc in left:
             signal_owned_process(proc, sig, root)
         time.sleep(0.3)
 
