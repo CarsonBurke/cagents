@@ -10381,7 +10381,8 @@ fn a_local_chat_handshake_offers_the_identity_only_once_asked() {
     let today = Capabilities::only(ResolveExistingChat::CAPABILITY)
         .with(ChatFind::CAPABILITY)
         .with(ChatStop::CAPABILITY)
-        .with(Capability::ChatClaudeSettings);
+        .with(Capability::ChatClaudeSettings)
+        .with(Capability::DaemonLeaving);
 
     assert_eq!(handshake(&socket), (today, None));
     assert_eq!(DeviceEndpoint::LOCAL.device_id(), None);
