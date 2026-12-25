@@ -2343,7 +2343,11 @@ impl Runtime {
             None => self.row_expanded(item),
         };
         if detail && raw {
-            let drawn = step::drawn_call(&item.content, cached);
+            let drawn = step::drawn_call(
+                &item.content,
+                cached,
+                &self.session.launch.recipe.working_directory,
+            );
             if drawn.input
                 && let Some(input) = &cached.tool_input
             {
