@@ -61,7 +61,13 @@ impl CutOff {
             .unwrap_or_default();
         let running = match self.ended_by("The computer") {
             Some(ended) => {
-                format!("{ended}, so no command or subagent you had running on it still runs, though agents you started with cagents may have gone on.")
+                // A logout can leave a login of the person's own running.
+                let except = if self.restarted_at.is_none() {
+                    " except in a tmux session of the person's"
+                } else {
+                    ""
+                };
+                format!("{ended}, so no command or subagent you had running on it still runs{except}, though agents you started with cagents may have gone on.")
             }
             None => "Commands and subagents you had running may have stopped, so look at which still run before you start any again.".into(),
         };

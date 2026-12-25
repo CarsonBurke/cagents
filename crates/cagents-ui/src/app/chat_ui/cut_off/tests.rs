@@ -154,6 +154,8 @@ fn a_chat_cut_off_by_its_computer_says_what_the_computer_did() {
         let asked = request(&app);
         assert!(asked.contains(&format!("The computer {did}")), "{asked}");
         assert!(!asked.contains("look at which still run"), "{asked}");
+        // Only a restart ends what runs in a login of the person's own.
+        assert_eq!(asked.contains("tmux"), since.0.is_none(), "{asked}");
     }
 
     // Another computer is called by its name.

@@ -72,7 +72,14 @@ impl Login {
         let directory = crate::instance::project_dirs()?
             .data_local_dir()
             .to_path_buf();
-        Self::enter_at(directory, proof, manager())
+        let manager = manager()?;
+        if !is_below_manager() {
+            if let Err(error) = goes_on(&directory, proof, &manager) {
+                tracing::warn!(%error, "a later logout may be given the time of an earlier one");
+            }
+            return None;
+        }
+        Self::enter_at(directory, proof, Some(manager))
     }
 
     pub(super) fn enter_at(
@@ -151,10 +158,28 @@ impl Login {
     }
 }
 
+impl Record {
+    /// Whether it is of the user and the boot that the daemon of `proof` has.
+    fn is_of(&self, proof: &HostSessionProof) -> bool {
+        self.user == crate::daemon::current_uid() && self.boot == proof.boot_id
+    }
+}
+
+/// A daemon that isn't below `manager` found it running, as when the person
+/// came back before it was ended. A daemon that was told so by then was told
+/// too early, and when must not date a later logout.
+fn goes_on(directory: &Path, proof: &HostSessionProof, manager: &str) -> Result<(), String> {
+    let Some(mut record) = read(directory)? else {
+        return Ok(());
+    };
+    if record.is_of(proof) && record.manager == manager && record.closing_at.take().is_some() {
+        write(directory, &record)?;
+    }
+    Ok(())
+}
+
 fn entered(earlier: Option<Record>, proof: &HostSessionProof, manager: String) -> Record {
-    let user = crate::daemon::current_uid();
-    let earlier = earlier.filter(|earlier| earlier.user == user && earlier.boot == proof.boot_id);
-    let mut record = match earlier {
+    let mut record = match earlier.filter(|earlier| earlier.is_of(proof)) {
         // The person came back before the manager was ended.
         Some(same) if same.manager == manager => Record {
             closing_at: None,
@@ -166,7 +191,7 @@ fn entered(earlier: Option<Record>, proof: &HostSessionProof, manager: String) -
             Record { manager, ..before }
         }
         None => Record {
-            user,
+            user: crate::daemon::current_uid(),
             boot: proof.boot_id.clone(),
             manager,
             daemons: Vec::new(),
@@ -192,15 +217,15 @@ fn write(directory: &Path, record: &Record) -> Result<(), String> {
     private_store::save(&directory.join(RECORD), record)
 }
 
-/// The invocation ID of the user's service manager, when this process runs
-/// below it.
+#[cfg(target_os = "linux")]
+fn manager_unit() -> String {
+    format!("user@{}.service", crate::daemon::current_uid())
+}
+
+/// The invocation ID of the user's service manager, when one runs.
 #[cfg(target_os = "linux")]
 fn manager() -> Option<String> {
-    let unit = format!("user@{}.service", crate::daemon::current_uid());
-    let groups = std::fs::read_to_string("/proc/self/cgroup").ok()?;
-    if !below(&groups, &unit) {
-        return None;
-    }
+    let unit = manager_unit();
     // What systemd publishes of each running unit, as a link to nowhere. The
     // manager's own bus need not be up yet when a daemon starts with it.
     let invocation = std::fs::read_link(format!("/run/systemd/units/invocation:{unit}")).ok()?;
@@ -211,6 +236,17 @@ fn manager() -> Option<String> {
 #[cfg(not(target_os = "linux"))]
 fn manager() -> Option<String> {
     None
+}
+
+/// Whether this process ends with the user's service manager.
+#[cfg(target_os = "linux")]
+fn is_below_manager() -> bool {
+    std::fs::read_to_string("/proc/self/cgroup").is_ok_and(|groups| below(&groups, &manager_unit()))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn is_below_manager() -> bool {
+    false
 }
 
 /// Whether systemd is ending the user's login, by what logind keeps of each
@@ -329,6 +365,17 @@ mod tests {
         // No daemon was told this time, so the last known time stands.
         let last = enter("e", "fourth");
         assert_eq!(last.programs_ended_at(), Some(30));
+
+        // Told to end again, but the person came back to a daemon that runs
+        // outside the manager, so the next logout is one nobody saw.
+        last.closing(40).unwrap();
+        goes_on(&data.path().join("data"), &daemon("boot", "f"), "fourth").unwrap();
+        let unseen = enter("g", "fifth");
+        assert_eq!(unseen.programs_ended_at(), Some(30));
+        // One that finds another manager says nothing of the one that ended.
+        unseen.closing(50).unwrap();
+        goes_on(&data.path().join("data"), &daemon("boot", "h"), "sixth").unwrap();
+        assert_eq!(enter("i", "sixth").programs_ended_at(), Some(50));
 
         assert!(says_closing("NAME=someone\nSTATE=closing\nSTOPPING=yes\n"));
         assert!(!says_closing("NAME=someone\nSTATE=active\n"));
