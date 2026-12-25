@@ -11463,6 +11463,42 @@ mod repository_clone_navigation {
         app.sidebar_state.active_worktree().unwrap().clone()
     }
 
+    /// Works in a terminal of another worktree, beside the panes already open
+    /// and in view with them, which takes the panel there. They keep their
+    /// inspectors closed.
+    fn work_elsewhere(app: &mut Cagents) {
+        let elsewhere = PathBuf::from("/fixture/elsewhere");
+        app.sidebar_model.projects[0]
+            .worktrees
+            .push(SidebarWorktree::from_durable(
+                WorktreeId::new(),
+                elsewhere.clone(),
+                None,
+            ));
+        let mut terminal = terminal_card_state();
+        if let CardKind::Terminal(session) = &mut terminal.kind {
+            session.launch.working_directory = elsewhere.clone();
+        }
+        let id = terminal.id;
+        let mut cards: Vec<CardState> = app.durable.cards.iter().cloned().collect();
+        cards.push(terminal);
+        let share = 1.0 / cards.len() as f32;
+        for card in &mut cards {
+            card.width_fraction = share;
+        }
+        install_workspace(app, cards, Some(id));
+        app.cards.insert(id, CardRuntime::Loading);
+        app.index_cards();
+        app.workspace.resize_viewport(2400.0);
+        drop(app.rebind_source_control());
+        assert_eq!(
+            app.sidebar_state
+                .active_worktree()
+                .map(|key| &key.canonical_path),
+            Some(&elsewhere)
+        );
+    }
+
     fn edit(app: &mut Cagents, card: CardId) {
         drop(app.update(Message::FocusCard(card)));
         drop(
@@ -11474,6 +11510,172 @@ mod repository_clone_navigation {
             })),
         );
         assert!(runtime(app, card).blocks_navigation());
+    }
+
+    /// A pane follows a tracked change to its checkout once the burst is
+    /// over, with no panel open and no tick, and another checkout's never.
+    #[tokio::test]
+    async fn a_watched_change_refreshes_the_panes_on_its_checkout() {
+        let fixture = Fixture::new().await;
+        let (mut app, card) = fixture.app(false, false).await;
+        app.workspace.resize_viewport(2400.0);
+        let key = bind_sidebar(&mut app, &fixture, card);
+        std::fs::write(fixture.root.join("other.txt"), "changed on disk\n").unwrap();
+        let change = |worktree| crate::git_watch::Change {
+            worktrees: std::collections::BTreeSet::from([worktree]),
+            ..Default::default()
+        };
+        let lists_change = |app: &Cagents| {
+            runtime(app, card)
+                .listed_files()
+                .iter()
+                .any(|file| file.path == Path::new("other.txt") && file.unstaged)
+        };
+
+        app.apply_git_changes([(key.project_id, change(WorktreeId::new()))]);
+        assert_eq!(app.refresh_ui.source_reload.due(), None);
+        app.apply_git_changes([(key.project_id, change(key.worktree_id))]);
+        let due = app.refresh_ui.source_reload.due().expect("a read is owed");
+        assert!(!lists_change(&app));
+
+        let task = app.update(Message::RefreshUi(refresh_ui::Action::SourceReload(due)));
+        settle(&mut app, task).await;
+        assert!(lists_change(&app));
+    }
+
+    /// What changed while a diff was scrolled out of view is read as it comes
+    /// back, though moving the workspace projects nothing.
+    #[tokio::test]
+    async fn a_diff_scrolled_into_view_reads_what_changed_meanwhile() {
+        let fixture = Fixture::new().await;
+        let (mut app, card) = fixture.app(false, false).await;
+        app.workspace.resize_viewport(2400.0);
+        let key = bind_sidebar(&mut app, &fixture, card);
+        std::fs::write(fixture.root.join("other.txt"), "changed\n").unwrap();
+        read_again(&mut app, &fixture, &key, card).await;
+        let task = open_change(&mut app, &key, "other.txt", ChangeArea::Unstaged);
+        settle(&mut app, task).await;
+        let card = app.workspace.focused().unwrap();
+        assert!(app.source_control_on_screen());
+        app.cancel_source_read();
+        app.refresh_ui.source_reload = Default::default();
+
+        for _ in 0..3 {
+            drop(app.new_native_chat(crate::agent::Provider::Codex, Some(fixture.root.clone())));
+        }
+        app.workspace.resize_viewport(600.0);
+        app.workspace.native_scroll(100_000.0, 600.0);
+        assert_ne!(
+            app.workspace.visibility(card),
+            Some(VisibilityClass::Visible)
+        );
+        assert!(!app.source_control_on_screen());
+        drop(app.catch_up_shown_changes());
+        let change = crate::git_watch::Change {
+            worktrees: std::collections::BTreeSet::from([key.worktree_id]),
+            ..Default::default()
+        };
+        app.apply_git_changes([(key.project_id, change)]);
+        assert!(app.refresh_ui.source_missed);
+        app.refresh_ui.source_reload = Default::default();
+        drop(app.catch_up_shown_changes());
+        assert_eq!(app.refresh_ui.source_reload.due(), None);
+
+        app.workspace.resize_viewport(2400.0);
+        app.workspace.native_scroll(0.0, 2400.0);
+        assert!(app.catch_up_shown_changes().is_some(), "it is shown again");
+        let due = app.refresh_ui.source_reload.due().expect("a read is owed");
+        drop(app.update_refresh(refresh_ui::Action::SourceReload(due)));
+        assert!(app.refresh_ui.source_cancel.is_some());
+        assert!(!app.refresh_ui.source_missed);
+
+        // One the camera only passes is not read until it is headed for.
+        app.cancel_source_read();
+        app.workspace.resize_viewport(600.0);
+        app.workspace.focus(card).unwrap();
+        for _ in 0..240 {
+            app.workspace.tick(Duration::from_millis(16));
+        }
+        assert!(app.source_control_on_screen());
+        let last = app.workspace.order().last().unwrap();
+        app.workspace.focus(last).unwrap();
+        assert!(app.workspace.is_passing(card));
+        assert!(!app.source_control_on_screen());
+        let change = crate::git_watch::Change {
+            worktrees: std::collections::BTreeSet::from([key.worktree_id]),
+            ..Default::default()
+        };
+        app.apply_git_changes([(key.project_id, change)]);
+        drop(app.catch_up_shown_changes());
+        assert_eq!(app.refresh_ui.source_reload.due(), None);
+        app.workspace.focus(card).unwrap();
+        assert!(app.catch_up_shown_changes().is_some());
+        assert!(app.refresh_ui.source_reload.due().is_some());
+    }
+
+    /// New files are watched for beside a diff that lists them, with no panel
+    /// open, and not beside one that doesn't.
+    #[tokio::test]
+    async fn a_diff_of_an_untracked_file_has_new_ones_watched_for() {
+        let fixture = Fixture::new().await;
+        let (mut app, card) = fixture.app(false, false).await;
+        app.workspace.resize_viewport(2400.0);
+        let key = bind_sidebar(&mut app, &fixture, card);
+        std::fs::write(fixture.root.join("other.txt"), "changed\n").unwrap();
+        std::fs::write(fixture.root.join("new.txt"), "untracked\n").unwrap();
+        read_again(&mut app, &fixture, &key, card).await;
+        assert!(!app.workspace_shown());
+        for (path, area, watched) in [
+            ("other.txt", ChangeArea::Unstaged, false),
+            ("new.txt", ChangeArea::Untracked, true),
+        ] {
+            let task = open_change(&mut app, &key, path, area);
+            settle(&mut app, task).await;
+            drop(app.refresh_git_interest());
+            let interest = app
+                .refresh_ui
+                .git
+                .work
+                .get(&(key.project_id, key.worktree_id));
+            assert_eq!(
+                interest == Some(&crate::git_watch::Interest::Inspected),
+                watched,
+                "{path}"
+            );
+        }
+    }
+
+    /// They are watched for as soon as such a diff is scrolled into view,
+    /// though moving the workspace projects nothing.
+    #[tokio::test]
+    async fn an_untracked_files_diff_scrolled_into_view_has_new_ones_watched_for() {
+        let fixture = Fixture::new().await;
+        let (mut app, card) = fixture.app(false, false).await;
+        app.workspace.resize_viewport(2400.0);
+        let key = bind_sidebar(&mut app, &fixture, card);
+        std::fs::write(fixture.root.join("new.txt"), "untracked\n").unwrap();
+        read_again(&mut app, &fixture, &key, card).await;
+        let task = open_change(&mut app, &key, "new.txt", ChangeArea::Untracked);
+        settle(&mut app, task).await;
+        let watched = |app: &Cagents| {
+            let work = &app.refresh_ui.git.work;
+            work.get(&(key.project_id, key.worktree_id))
+                == Some(&crate::git_watch::Interest::Inspected)
+        };
+
+        for _ in 0..3 {
+            drop(app.new_native_chat(crate::agent::Provider::Codex, Some(fixture.root.clone())));
+        }
+        app.workspace.resize_viewport(600.0);
+        app.workspace.native_scroll(100_000.0, 600.0);
+        drop(app.catch_up_shown_changes());
+        drop(app.refresh_git_interest());
+        assert!(!watched(&app));
+
+        app.workspace.resize_viewport(2400.0);
+        app.workspace.native_scroll(0.0, 2400.0);
+        assert!(app.catch_up_shown_changes().is_some(), "it is shown again");
+        assert!(watched(&app));
     }
 
     /// Two browsers on the fixture: the first editing current.txt without
@@ -11848,6 +12050,65 @@ mod repository_clone_navigation {
         assert_shows(&app, card, "other.txt", &DiffBasis::IndexToWorktree);
     }
 
+    /// A search for the commit being read that Git failed is made again with
+    /// the next wake for changes, though its checkout has none: a device's pane
+    /// reads its list only when there are some.
+    #[tokio::test]
+    async fn a_failed_search_is_made_again_without_a_change_to_the_checkout() {
+        let fixture = Fixture::new().await;
+        let (mut app, first) = fixture.app(false, false).await;
+        app.workspace.resize_viewport(2400.0);
+        let text = changed_lines(&fixture, &[50]);
+        std::fs::write(fixture.root.join("current.txt"), text).unwrap();
+        let key = bind_sidebar(&mut app, &fixture, first);
+        read_again(&mut app, &fixture, &key, first).await;
+        let task = open_change(&mut app, &key, "current.txt", ChangeArea::Unstaged);
+        settle(&mut app, task).await;
+        let card = app.workspace.focused().unwrap();
+        let head_change = || DiffBasis::CommitToParent {
+            oid: crate::repository::Oid::parse(git(&fixture, &["rev-parse", "HEAD"])).unwrap(),
+            parent: crate::repository::Oid::parse(git(&fixture, &["rev-parse", "HEAD~1"])).ok(),
+        };
+        git(&fixture, &["commit", "-qam", "an agent's"]);
+        read_again(&mut app, &fixture, &key, card).await;
+        let committed = head_change();
+        assert_shows(&app, card, "current.txt", &committed);
+
+        git(&fixture, &["commit", "-qm", "reworded", "--amend"]);
+        let task = repository_runtime_mut(&mut app, card).refresh_visible(card);
+        let mut tasks = vec![repository_task(task)];
+        let mut failed = 0;
+        while let Some(task) = tasks.pop() {
+            let Some(mut stream) = iced::runtime::task::into_stream(task) else {
+                continue;
+            };
+            while let Some(action) = stream.next().await {
+                if let iced::runtime::Action::Output(cosmic::Action::App(Message::Repository(
+                    mut action,
+                ))) = action
+                {
+                    if let RepositoryAction::DiffBasisRefreshed { result, .. } = &mut action {
+                        *result = Err("Git didn't answer".into());
+                        failed += 1;
+                    }
+                    tasks.push(app.update(Message::Repository(action)));
+                }
+            }
+        }
+        assert_eq!(failed, 1);
+        assert_shows(&app, card, "current.txt", &committed);
+
+        app.refresh_ui.source_reload = Default::default();
+        app.refresh_ui
+            .source_reload
+            .owe_others(std::time::Instant::now(), false);
+        let due = app.refresh_ui.source_reload.due().unwrap();
+        assert!(!app.refresh_ui.changed_panes.contains(&card));
+        let task = app.update(Message::RefreshUi(refresh_ui::Action::SourceReload(due)));
+        settle(&mut app, task).await;
+        assert_shows(&app, card, "current.txt", &head_change());
+    }
+
     /// A new file an agent commits is still among the new ones, also when it is
     /// gone back to.
     #[tokio::test]
@@ -11946,6 +12207,150 @@ mod repository_clone_navigation {
         );
         assert_eq!(head(&app), git(&fixture, &["rev-parse", "elsewhere"]));
         assert_eq!(position(&app, card), "2 of 2 on branch");
+    }
+
+    /// A diff steps through its own worktree's files while the panel shows
+    /// another's, whose changes it takes over once it is worked in.
+    #[tokio::test]
+    async fn a_diff_steps_through_its_worktree_while_the_panel_shows_another() {
+        let fixture = Fixture::new().await;
+        let (mut app, first) = fixture.app(false, false).await;
+        app.workspace.resize_viewport(2400.0);
+        for name in ["current.txt", "other.txt"] {
+            std::fs::write(fixture.root.join(name), "changed\n").unwrap();
+        }
+        let key = bind_sidebar(&mut app, &fixture, first);
+        read_again(&mut app, &fixture, &key, first).await;
+        let task = open_change(&mut app, &key, "current.txt", ChangeArea::Unstaged);
+        settle(&mut app, task).await;
+        let card = app.workspace.focused().unwrap();
+
+        work_elsewhere(&mut app);
+        assert!(app.inspector_sources.entries.contains_key(&key));
+        assert_eq!(position(&app, card), "1 of 2 unstaged");
+        let task = app.step_review_file(card, true);
+        settle(&mut app, task).await;
+        assert_shows(&app, card, "other.txt", &DiffBasis::IndexToWorktree);
+        assert_eq!(position(&app, card), "2 of 2 unstaged");
+        assert!(app.source_control_is_bound(&key));
+    }
+
+    /// A branch's files stay listed beside its diff when an agent commits
+    /// while the panel shows another worktree, but not beside another branch.
+    #[tokio::test]
+    async fn a_file_of_the_branch_keeps_its_list_while_the_panel_shows_another() {
+        let fixture = Fixture::new().await;
+        for arguments in [
+            &["remote", "add", "origin", "/nowhere"][..],
+            &["update-ref", "refs/remotes/origin/main", "HEAD"],
+            &[
+                "symbolic-ref",
+                "refs/remotes/origin/HEAD",
+                "refs/remotes/origin/main",
+            ],
+            &["checkout", "-q", "--no-track", "-b", "topic", "origin/main"],
+        ] {
+            git(&fixture, arguments);
+        }
+        for name in ["current.txt", "other.txt"] {
+            std::fs::write(fixture.root.join(name), "changed\n").unwrap();
+        }
+        git(&fixture, &["commit", "-qam", "topic"]);
+        let (mut app, first) = fixture.app(false, false).await;
+        app.workspace.resize_viewport(2400.0);
+        let key = bind_sidebar(&mut app, &fixture, first);
+        read_again(&mut app, &fixture, &key, first).await;
+        let task = app.open_first_review_file(first);
+        settle(&mut app, task).await;
+        let card = app.workspace.focused().unwrap();
+        assert_eq!(position(&app, card), "1 of 2 on branch");
+
+        work_elsewhere(&mut app);
+        let read = |app: &mut Cagents| {
+            let source = SourceControlModel::ready(key.clone(), &snapshot(&fixture));
+            drop(app.secondary_source_snapshot_task(key.clone()));
+            let request = app.inspector_sources.entries[&key].generation;
+            let read = SourceControlRead::Changed(Box::new(source));
+            drop(app.secondary_source_control_loaded(key.clone(), request, Ok(read)));
+        };
+        std::fs::write(fixture.root.join("current.txt"), "changed again\n").unwrap();
+        git(&fixture, &["commit", "-qam", "an agent's"]);
+        read(&mut app);
+        assert_eq!(position(&app, card), "1 of 2 on branch");
+
+        git(&fixture, &["checkout", "-q", "-b", "sideline"]);
+        git(&fixture, &["commit", "-q", "--allow-empty", "-m", "more"]);
+        read(&mut app);
+        assert!(app.review_position(card).is_none());
+    }
+
+    /// A change the panel had yet to read as it went to another worktree is
+    /// read for the diff that stays on screen.
+    #[tokio::test]
+    async fn a_diff_reads_what_the_panel_still_owed_as_it_left() {
+        let fixture = Fixture::new().await;
+        let (mut app, first) = fixture.app(false, false).await;
+        app.workspace.resize_viewport(2400.0);
+        std::fs::write(fixture.root.join("other.txt"), "changed\n").unwrap();
+        let key = bind_sidebar(&mut app, &fixture, first);
+        read_again(&mut app, &fixture, &key, first).await;
+        let task = open_change(&mut app, &key, "other.txt", ChangeArea::Unstaged);
+        settle(&mut app, task).await;
+        app.cancel_source_read();
+        app.refresh_ui.source_reload = Default::default();
+        let change = crate::git_watch::Change {
+            worktrees: std::collections::BTreeSet::from([key.worktree_id]),
+            ..Default::default()
+        };
+        app.apply_git_changes([(key.project_id, change)]);
+
+        work_elsewhere(&mut app);
+        assert!(app.inspector_sources.entries[&key].cancel.is_some());
+    }
+
+    /// The panel, back on a worktree read meanwhile for another one's view,
+    /// reads what it draws open there and that read left out.
+    #[tokio::test]
+    async fn the_panel_reads_what_its_restored_view_opens() {
+        let target = || RepoPath::parse("target").unwrap();
+        for open in [true, false] {
+            let fixture = Fixture::new().await;
+            let (mut app, first) = fixture.app(false, false).await;
+            app.workspace.resize_viewport(2400.0);
+            std::fs::write(fixture.root.join("other.txt"), "changed\n").unwrap();
+            let key = bind_sidebar(&mut app, &fixture, first);
+            let model = || {
+                let mut snapshot = snapshot(&fixture);
+                snapshot.files.ignored_directories = vec![target()];
+                SourceControlModel::ready(key.clone(), &snapshot)
+            };
+            app.sidebar_model.source_control = Some(model());
+            let task = open_change(&mut app, &key, "other.txt", ChangeArea::Unstaged);
+            settle(&mut app, task).await;
+            let card = app.workspace.focused().unwrap();
+            if open {
+                drop(app.update(Message::Sidebar(SidebarAction::ToggleDirectory {
+                    key: key.clone(),
+                    path: target(),
+                })));
+            }
+            app.cancel_source_read();
+            app.refresh_ui.source_reload = Default::default();
+            app.refresh_ui.source_missed = false;
+
+            work_elsewhere(&mut app);
+            // An agent's edit there has it read again, for the panel's view.
+            drop(app.secondary_source_snapshot_task(key.clone()));
+            let request = app.inspector_sources.entries[&key].generation;
+            let read = SourceControlRead::Changed(Box::new(model()));
+            drop(app.secondary_source_control_loaded(key.clone(), request, Ok(read)));
+
+            drop(app.workspace.focus(card));
+            drop(app.rebind_source_control());
+            assert!(app.source_control_is_bound(&key));
+            assert_eq!(app.sidebar_state.directory_is_expanded(&target()), open);
+            assert_eq!(app.refresh_ui.source_cancel.is_some(), open);
+        }
     }
 
     /// The files of a commit are stepped through once the panel has gone back
@@ -12088,6 +12493,167 @@ mod repository_clone_navigation {
             let task = open_change(&mut app, &key, "other.txt", ChangeArea::Unstaged);
             settle(&mut app, task).await;
         }
+    }
+
+    /// An edit pressed while its worktree's changes are still being read opens
+    /// as a diff once they are, unless its reader has moved on by then.
+    #[tokio::test]
+    async fn an_edit_waits_for_its_worktrees_changes_to_be_read() {
+        use crate::repository_widget::test_support::current_change;
+
+        let fixture = Fixture::new().await;
+        let (mut app, first) = fixture.app(false, false).await;
+        let text = changed_lines(&fixture, &[10, 50, 90]);
+        std::fs::write(fixture.root.join("current.txt"), text).unwrap();
+        let key = bind_sidebar(&mut app, &fixture, first);
+        let path = fixture.root.join("current.txt");
+        let target = super::chat_ui::Target {
+            card: first,
+            generation: 0,
+        };
+        let press = |app: &mut Cagents| {
+            app.sidebar_model.source_control = Some(SourceControlModel::loading(key.clone()));
+            app.refresh_ui.source_cancel = Some(Default::default());
+            drop(app.open_edited_file(target, path.clone(), Some(50), None));
+            assert!(app.held_edit_due().is_none());
+            assert!(app.input_focus.held_edit.is_some(), "it waits");
+        };
+        let read = |app: &mut Cagents| {
+            app.refresh_ui.source_cancel = None;
+            app.sidebar_model.source_control =
+                Some(SourceControlModel::ready(key.clone(), &snapshot(&fixture)));
+        };
+
+        press(&mut app);
+        app.input_focus
+            .input_trace
+            .record(&iced::Event::Mouse(iced::mouse::Event::ButtonPressed(
+                iced::mouse::Button::Left,
+            )));
+        read(&mut app);
+        assert!(app.held_edit_due().is_none(), "they went on elsewhere");
+        assert!(app.input_focus.held_edit.is_none());
+
+        press(&mut app);
+        read(&mut app);
+        assert!(app.held_edit_due().is_some());
+        assert!(app.held_edit_due().is_none(), "opened once");
+        app.window_exit.update_prepared = true;
+        app.status = None;
+        drop(app.open_held_edit());
+        assert!(app.input_focus.held_edit.is_none());
+        assert!(app.status.is_none(), "an update is prepared, so none opens");
+
+        app.window_exit.update_prepared = false;
+        press(&mut app);
+        read(&mut app);
+        app.window_exit.update_prepared = true;
+        assert!(app.held_edit_due().is_none(), "nor is one released");
+        assert!(app.input_focus.held_edit.is_none());
+        app.window_exit.update_prepared = false;
+
+        press(&mut app);
+        read(&mut app);
+        assert!(app.held_edit_due().is_some());
+        let open = app.open_held_edit();
+        settle(&mut app, open).await;
+        let card = app.workspace.focused().unwrap();
+        assert_shows(&app, card, "current.txt", &DiffBasis::IndexToWorktree);
+        assert_eq!(current_change(runtime(&app, card)), 1);
+
+        // A change made since the last read is read before the file opens.
+        let other = fixture.root.join("other.txt");
+        std::fs::write(&other, "changed\n").unwrap();
+        drop(app.open_edited_file(target, other.clone(), None, None));
+        assert!(app.refresh_ui.source_cancel.is_some(), "a read begins");
+        assert!(app.held_edit_due().is_none(), "it waits");
+        read(&mut app);
+        assert!(app.held_edit_due().is_some());
+        let open = app.open_held_edit();
+        settle(&mut app, open).await;
+        let card = app.workspace.focused().unwrap();
+        assert_shows(&app, card, "other.txt", &DiffBasis::IndexToWorktree);
+
+        git(&fixture, &["checkout", "-q", "--", "other.txt"]);
+        read(&mut app);
+        app.status = None;
+        drop(app.open_edited_file(target, other, None, None));
+        read(&mut app);
+        assert!(app.held_edit_due().is_some());
+        drop(app.open_held_edit());
+        assert!(
+            app.status
+                .as_ref()
+                .is_some_and(|notice| notice.message.contains("No uncommitted changes"))
+        );
+
+        // A new file isn't called unchanged by a read that left those out.
+        let new = fixture.root.join("new.txt");
+        std::fs::write(&new, "new\n").unwrap();
+        app.status = None;
+        drop(app.open_edited_file(target, new, None, None));
+        let listed = RepositoryService::system("git")
+            .snapshot_with_options(
+                &fixture.root,
+                crate::repository::SnapshotOptions {
+                    untracked_changes: false,
+                    ..Default::default()
+                },
+                &CancellationToken::default(),
+            )
+            .unwrap();
+        app.refresh_ui.source_cancel = None;
+        app.sidebar_model.source_control = Some(SourceControlModel::ready(key.clone(), &listed));
+        assert!(app.held_edit_due().is_some());
+        drop(app.open_held_edit());
+        assert!(
+            app.status
+                .as_ref()
+                .is_some_and(|notice| notice.message.contains("No tracked changes"))
+        );
+    }
+
+    /// A wait for a worktree's changes ends whether they are read or not, and
+    /// scrolling meanwhile doesn't drop what was pressed.
+    #[tokio::test]
+    async fn an_edit_waits_only_so_long_for_changes_to_be_read() {
+        let fixture = Fixture::new().await;
+        let (mut app, first) = fixture.app(false, false).await;
+        let key = bind_sidebar(&mut app, &fixture, first);
+        let target = super::chat_ui::Target {
+            card: first,
+            generation: 0,
+        };
+        let press = |app: &mut Cagents| {
+            app.sidebar_model.source_control = Some(SourceControlModel::loading(key.clone()));
+            app.refresh_ui.source_cancel = Some(Default::default());
+            drop(app.open_edited_file(target, fixture.root.join("other.txt"), None, None));
+            assert!(app.held_edit_due().is_none());
+            assert!(app.input_focus.held_edit.is_some(), "it waits");
+        };
+
+        press(&mut app);
+        let held = app.input_focus.held_edit.as_mut().unwrap();
+        held.wait_out();
+        assert!(app.held_edit_due().is_some());
+        app.status = None;
+        drop(app.open_held_edit());
+        assert!(
+            app.status
+                .as_ref()
+                .is_some_and(|notice| notice.message.contains("Still reading"))
+        );
+
+        press(&mut app);
+        app.input_focus.input_trace.record(&iced::Event::Mouse(
+            iced::mouse::Event::WheelScrolled {
+                delta: iced::mouse::ScrollDelta::Lines { x: 0.0, y: -1.0 },
+            },
+        ));
+        assert!(app.held_edit_due().is_none());
+        assert!(app.input_focus.held_edit.is_some(), "it still waits");
+        app.refresh_ui.source_cancel = None;
+        assert!(app.held_edit_due().is_some());
     }
 
     /// The file whose row in `card`'s inspector has the keyboard once `task`
@@ -12456,6 +13022,221 @@ mod repository_clone_navigation {
         settle(&mut app, task).await;
         assert_shows(&app, card, "other.txt", &DiffBasis::IndexToWorktree);
         assert!(app.return_to_review_row().is_none(), "opened from a chat");
+    }
+
+    /// A comparison opened from an edit card goes back to its chat by Escape,
+    /// also after stepping to the next file, by going back and by closing it,
+    /// and only closing it takes its pane away.
+    #[tokio::test]
+    async fn a_comparison_opened_from_an_edit_card_goes_back_to_its_chat() {
+        use crate::agent::Provider;
+        use crate::app::chat_ui::tests::{chat_runtime_mut, live_chat_in};
+        use crate::chat::{FileChangeKey, FileChangeSource};
+        use crate::repository_widget::Travel;
+
+        let fixture = Fixture::new().await;
+        // Before the pane lists what has changed, which going back reads.
+        std::fs::write(fixture.root.join("third.txt"), "a third file\n").unwrap();
+        git(&fixture, &["add", "third.txt"]);
+        git(&fixture, &["commit", "-qm", "third"]);
+        for name in ["current.txt", "other.txt", "third.txt"] {
+            std::fs::write(fixture.root.join(name), "changed\n").unwrap();
+        }
+        let (mut app, card) = fixture.app(false, false).await;
+        let chat = live_chat_in(&mut app, Provider::Claude, &fixture.root, Some("edits"));
+        let target = chat_runtime_mut(&mut app, chat).target;
+        let key = bind_sidebar(&mut app, &fixture, card);
+        let snapshot = RepositoryService::system("git")
+            .snapshot_with_options(
+                &fixture.root,
+                crate::repository::SnapshotOptions::default(),
+                &CancellationToken::default(),
+            )
+            .unwrap();
+        app.sidebar_model.source_control = Some(SourceControlModel::ready(key, &snapshot));
+        let open = |app: &mut Cagents| {
+            drop(app.update(Message::FocusCard(chat)));
+            app.update(Message::ChatUi(chat_ui::Action::OpenEdit(
+                target,
+                FileChangeKey {
+                    source: FileChangeSource::Conversation,
+                    path: "current.txt".into(),
+                },
+                "e1".into(),
+                "edit-card.t1.e1.0".into(),
+            )))
+        };
+        let escape = || KeyPress::named(keyboard::key::Named::Escape).message(false);
+        let basis = DiffBasis::IndexToWorktree;
+
+        let task = open(&mut app);
+        settle(&mut app, task).await;
+        let diff = app.workspace.focused().unwrap();
+        assert_ne!(diff, chat);
+        assert_shows(&app, diff, "current.txt", &basis);
+        assert_eq!(app.review_opener(diff), Some(chat));
+        assert_eq!(app.row_opener(diff), None, "it doesn't go back by itself");
+        drop(app.update(escape()));
+        assert_eq!(app.workspace.focused(), Some(chat));
+        assert!(app.input_focus.reviewed.is_none(), "it returns once");
+        assert_shows(&app, diff, "current.txt", &basis);
+
+        let task = open(&mut app);
+        settle(&mut app, task).await;
+        assert_eq!(app.workspace.focused(), Some(diff));
+        let task = app.step_review_file(diff, true);
+        settle(&mut app, task).await;
+        assert_shows(&app, diff, "other.txt", &basis);
+        drop(app.update(escape()));
+        assert_eq!(app.workspace.focused(), Some(chat), "stepped to");
+
+        // Back goes to the comparison stepped from, and from there to the
+        // chat, though the pane showed another file earlier.
+        let task = open(&mut app);
+        settle(&mut app, task).await;
+        let task = app.step_review_file(diff, true);
+        settle(&mut app, task).await;
+        assert!(app.can_travel(Travel::Back));
+        let task = app.travel(Travel::Back);
+        settle(&mut app, task).await;
+        assert_eq!(app.workspace.focused(), Some(diff));
+        assert_shows(&app, diff, "current.txt", &basis);
+        assert!(app.can_travel(Travel::Back));
+        drop(app.travel(Travel::Back));
+        assert_eq!(app.workspace.focused(), Some(chat));
+        assert_shows(&app, diff, "current.txt", &basis);
+
+        // One who steps on and to the card's own file again goes back through
+        // both, and not to the chat from the second visit.
+        let task = open(&mut app);
+        settle(&mut app, task).await;
+        for forward in [true, false] {
+            let task = app.step_review_file(diff, forward);
+            settle(&mut app, task).await;
+        }
+        assert_shows(&app, diff, "current.txt", &basis);
+        for name in ["other.txt", "current.txt"] {
+            let task = app.travel(Travel::Back);
+            settle(&mut app, task).await;
+            assert_eq!(app.workspace.focused(), Some(diff));
+            assert_shows(&app, diff, name, &basis);
+        }
+        drop(app.travel(Travel::Back));
+        assert_eq!(app.workspace.focused(), Some(chat));
+
+        // Escape goes to the chat from part-way back too.
+        let task = open(&mut app);
+        settle(&mut app, task).await;
+        for name in ["other.txt", "third.txt"] {
+            let task = app.step_review_file(diff, true);
+            settle(&mut app, task).await;
+            assert_shows(&app, diff, name, &basis);
+        }
+        let task = app.travel(Travel::Back);
+        settle(&mut app, task).await;
+        assert_shows(&app, diff, "other.txt", &basis);
+        drop(app.update(escape()));
+        assert_eq!(app.workspace.focused(), Some(chat), "part-way back");
+
+        let task = open(&mut app);
+        settle(&mut app, task).await;
+        drop(app.update(Message::CloseCard(diff)));
+        drop(app.update(Message::CommitClose(diff)));
+        assert!(!app.card_state(diff).unwrap().existence.is_open());
+        assert_eq!(app.workspace.focused(), Some(chat));
+        assert!(app.input_focus.reviewed.is_none(), "its card was gone to");
+
+        // One who has carried on in the chat stays where they are.
+        type Goes = fn(&mut Cagents, chat_ui::Target);
+        let went: [(&str, Goes); 2] = [
+            ("scrolled", crate::app::chat_ui::tests::scroll_up),
+            ("pressed Send", |app, target| {
+                let mode = crate::chat::PromptMode::Send;
+                drop(app.update(Message::ChatUi(chat_ui::Action::Submit(target, mode))));
+            }),
+        ];
+        for (name, goes) in went {
+            let task = open(&mut app);
+            settle(&mut app, task).await;
+            let diff = app.workspace.focused().unwrap();
+            assert_ne!(diff, chat);
+            assert_eq!(app.edit_to_close_to(diff), Some(chat));
+            goes(&mut app, target);
+            drop(app.update(Message::CloseCard(diff)));
+            drop(app.update(Message::CommitClose(diff)));
+            assert!(!app.card_state(diff).unwrap().existence.is_open());
+            assert_eq!(app.workspace.focused(), Some(chat));
+            assert!(
+                app.input_focus.reviewed.is_some(),
+                "{name}: the chat wasn't brought back to the edit"
+            );
+        }
+    }
+
+    /// A comparison that waited for its worktree's changes to be read goes
+    /// back to its edit card too. Closing it leaves a chat its reader carried
+    /// on in meanwhile.
+    #[tokio::test]
+    async fn a_comparison_that_waited_goes_back_to_its_edit_card() {
+        use crate::agent::Provider;
+        use crate::app::chat_ui::tests::{chat_runtime_mut, live_chat_in, scroll_up};
+        use crate::chat::{FileChangeKey, FileChangeSource};
+
+        let fixture = Fixture::new().await;
+        std::fs::write(fixture.root.join("current.txt"), "changed\n").unwrap();
+        let (mut app, card) = fixture.app(false, false).await;
+        let chat = live_chat_in(&mut app, Provider::Claude, &fixture.root, Some("edits"));
+        let target = chat_runtime_mut(&mut app, chat).target;
+        let key = bind_sidebar(&mut app, &fixture, card);
+        let press = |app: &mut Cagents| {
+            drop(app.update(Message::FocusCard(chat)));
+            app.sidebar_model.source_control = Some(SourceControlModel::loading(key.clone()));
+            app.refresh_ui.source_cancel = Some(Default::default());
+            drop(app.handle_chat_ui(chat_ui::Action::OpenEdit(
+                target,
+                FileChangeKey {
+                    source: FileChangeSource::Conversation,
+                    path: "current.txt".into(),
+                },
+                "e1".into(),
+                "edit-card.t1.e1.0".into(),
+            )));
+            assert!(app.held_edit_due().is_none());
+            assert!(app.input_focus.held_edit.is_some(), "it waits");
+            assert_eq!(app.workspace.focused(), Some(chat));
+        };
+        let release = |app: &mut Cagents| {
+            app.refresh_ui.source_cancel = None;
+            app.sidebar_model.source_control =
+                Some(SourceControlModel::ready(key.clone(), &snapshot(&fixture)));
+            assert!(app.held_edit_due().is_some());
+            app.open_held_edit()
+        };
+
+        press(&mut app);
+        let task = release(&mut app);
+        settle(&mut app, task).await;
+        let diff = app.workspace.focused().unwrap();
+        assert_ne!(diff, chat);
+        assert_shows(&app, diff, "current.txt", &DiffBasis::IndexToWorktree);
+        assert_eq!(app.edit_to_close_to(diff), Some(chat));
+        drop(app.update(KeyPress::named(keyboard::key::Named::Escape).message(false)));
+        assert_eq!(app.workspace.focused(), Some(chat));
+        assert!(app.input_focus.reviewed.is_none(), "it was gone back to");
+
+        press(&mut app);
+        scroll_up(&mut app, target);
+        let task = release(&mut app);
+        settle(&mut app, task).await;
+        assert_eq!(app.workspace.focused(), Some(diff));
+        assert_eq!(app.edit_to_close_to(diff), None);
+        drop(app.update(Message::CloseCard(diff)));
+        drop(app.update(Message::CommitClose(diff)));
+        assert_eq!(app.workspace.focused(), Some(chat));
+        assert!(
+            app.input_focus.reviewed.is_some(),
+            "the chat was left alone"
+        );
     }
 
     /// Lines of a comparison opened from a chat's Changes panel go to whoever
@@ -12867,6 +13648,7 @@ mod repository_clone_navigation {
                 generation: 1,
                 cancel: None,
                 dirty: false,
+                read_for: None,
             },
         );
 
@@ -13049,6 +13831,7 @@ mod repository_clone_navigation {
                 generation: secondary_gen,
                 cancel: None,
                 dirty: false,
+                read_for: None,
             },
         );
         let primary_gen = app.refresh_ui.source_generation;

@@ -5,6 +5,7 @@ use crate::{
     git_watch,
     model::WorktreeId,
     repository::{HeadState, TrackingState},
+    sidebar::ReviewScope,
 };
 
 const LOCAL_WORKERS: usize = 2;
@@ -381,7 +382,7 @@ pub(super) struct State {
     ///
     /// [`Interest::Active`]: git_watch::Interest::Active
     /// [`Interest::Shown`]: git_watch::Interest::Shown
-    work: BTreeMap<(ProjectId, WorktreeId), git_watch::Interest>,
+    pub(super) work: BTreeMap<(ProjectId, WorktreeId), git_watch::Interest>,
     /// The checkout rows in view, as of the last update, while some project
     /// relies on reads rather than the watcher; empty otherwise, so that a
     /// project which loses its watch reads its stale rows in view once.
@@ -988,7 +989,8 @@ impl Cagents {
         // A Changes panel listing untracked files has its checkout report
         // paths the index does not track, too. Mark every open inspector's
         // worktree (primary and secondary) once, deduplicated by key.
-        if self.workspace_shown() && self.source_control_reads_untracked() {
+        let reads_untracked = self.source_control_reads_untracked();
+        if reads_untracked && self.workspace_shown() {
             if let Some(source) = self.sidebar_model.source_control.as_ref() {
                 work.insert(
                     (source.key.project_id, source.key.worktree_id),
@@ -1000,6 +1002,20 @@ impl Cagents {
                     (key.project_id, key.worktree_id),
                     git_watch::Interest::Inspected,
                 );
+            }
+        }
+        // So does one whose untracked files a diff steps through by itself.
+        if reads_untracked {
+            for (card, _) in self.workspace.mounted_visibility() {
+                if self.workspace.stays_visible(card)
+                    && let Some((key, ReviewScope::Changes(ChangeArea::Untracked), _)) =
+                        self.review_position(card)
+                {
+                    work.insert(
+                        (key.project_id, key.worktree_id),
+                        git_watch::Interest::Inspected,
+                    );
+                }
             }
         }
         self.refresh_ui.git.set_work(work);
@@ -1238,16 +1254,28 @@ impl Cagents {
                 self.status = Some(git_watch_unavailable(project, &name, error));
             }
             if let Some(untracked_only) = self.source_control_watch_change(project, &change) {
-                self.refresh_ui
-                    .source_reload
-                    .owe(Instant::now(), untracked_only);
+                if self.source_control_on_screen() {
+                    self.refresh_ui
+                        .source_reload
+                        .owe(Instant::now(), untracked_only);
+                } else {
+                    self.refresh_ui.source_missed = true;
+                }
             }
             if let Some(untracked_only) =
                 self.mark_secondary_inspector_watch_changes(project, &change)
             {
                 self.refresh_ui
                     .source_reload
-                    .owe(Instant::now(), untracked_only);
+                    .owe_others(Instant::now(), untracked_only);
+            }
+            if self.mark_changed_panes(|key| {
+                key.project_id == project
+                    && refresh_ui::checkout_change(&change, key.worktree_id) == Some(false)
+            }) {
+                self.refresh_ui
+                    .source_reload
+                    .owe_others(Instant::now(), false);
             }
             self.refresh_ui.git.changed(project, change);
         }

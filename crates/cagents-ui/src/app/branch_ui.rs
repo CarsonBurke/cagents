@@ -38,12 +38,26 @@ fn review_scope_words(scope: &ReviewScope) -> (&'static str, &'static str) {
     }
 }
 
+/// The branch checked out in `source`, or `None` for a detached `HEAD`.
+fn head_branch(source: &SourceControlModel) -> Option<&str> {
+    match &source.head {
+        HeadState::Branch { name, .. } => Some(name),
+        HeadState::Unborn { .. } | HeadState::Detached { .. } | HeadState::Unknown => None,
+    }
+}
+
 /// What to say of a comparison that isn't of what the list beside it holds:
 /// briefly, and in full.
 fn comparison_state(
     runtime: &RepositoryRuntime,
     source: Option<&SourceControlModel>,
 ) -> Option<(&'static str, &'static str)> {
+    if runtime.search_failed() {
+        return Some((
+            "Not checked",
+            "Git couldn’t say where this change went, so it may be out of date",
+        ));
+    }
     let shown = runtime.selected_diff_basis();
     if runtime.reviewed_basis() != shown {
         return Some(match shown {
@@ -69,6 +83,15 @@ fn comparison_state(
                 "This isn’t the latest comparison of the branch",
             ))
         }
+        (
+            DiffBasis::MergeBaseToHead { base_ref, .. },
+            Some(BranchChanges::Error {
+                base_ref: failed, ..
+            }),
+        ) if failed == base_ref && !runtime.resolves_comparison() => Some((
+            "Not checked",
+            "The branch couldn’t be compared again, so this may be out of date",
+        )),
         _ => None,
     }
 }
@@ -94,7 +117,8 @@ struct Pending {
 pub(super) struct State {
     generation: u64,
     pending: Option<Pending>,
-    cached: Option<(Identity, Arc<BranchChangesModel>)>,
+    /// The comparison last read of each worktree whose changes are loaded.
+    cached: HashMap<ActiveWorktreeKey, (Identity, Arc<BranchChangesModel>)>,
     /// The branch last read in each worktree and its comparison, which the
     /// panes showing it go on from once the branch has moved. A rebase
     /// detaches `HEAD` meanwhile.
@@ -102,6 +126,11 @@ pub(super) struct State {
 }
 
 impl State {
+    /// Whether the branch checked out in `key` is being compared.
+    pub(super) fn is_comparing(&self, key: &ActiveWorktreeKey) -> bool {
+        (self.pending.as_ref()).is_some_and(|pending| pending.identity.key == *key)
+    }
+
     /// Which comparison is under way, for the projection check: rebinding
     /// the source control cancels it.
     #[cfg(any(test, feature = "development"))]
@@ -119,6 +148,17 @@ impl State {
         if let Some(pending) = self.pending.take() {
             pending.cancellation.cancel();
         }
+    }
+
+    /// Drops the comparisons of worktrees whose changes are let go.
+    pub(super) fn retain(&mut self, loaded: impl Fn(&ActiveWorktreeKey) -> bool) {
+        self.cached.retain(|key, _| loaded(key));
+    }
+
+    /// Drops what is kept of a deleted worktree.
+    pub(super) fn forget_worktree(&mut self, worktree: crate::model::WorktreeId) {
+        self.cached.retain(|key, _| key.worktree_id != worktree);
+        self.named.retain(|key, _| key.worktree_id != worktree);
     }
 }
 
@@ -267,7 +307,7 @@ impl Cagents {
     }
 
     /// Local files/status are already published before this independent task
-    /// starts. The single-entry cache retains immutable presentation rows across
+    /// starts. The cache retains immutable presentation rows across
     /// ordinary status refreshes without cloning the file list.
     pub(super) fn refresh_branch_changes(
         &mut self,
@@ -304,7 +344,7 @@ impl Cagents {
             }
         };
         if identity.base_oid.is_some()
-            && let Some((cached, model)) = self.branch_ui.cached.as_ref()
+            && let Some((cached, model)) = self.branch_ui.cached.get(&identity.key)
             && cached == &identity
         {
             let model = Arc::clone(model);
@@ -400,7 +440,9 @@ impl Cagents {
                 let model = Arc::new(BranchChangesModel::new(comparison));
                 source.branch_changes = BranchChanges::Ready(Arc::clone(&model));
                 let follow = self.follow_branch(&identity, &model);
-                self.branch_ui.cached = Some((identity, model));
+                self.branch_ui
+                    .cached
+                    .insert(identity.key.clone(), (identity, model));
                 self.leave_empty_branch();
                 follow
             }
@@ -643,22 +685,24 @@ impl Cagents {
         Some((source.key.clone(), scope, position))
     }
 
-    /// The branch's changes, or while they are read again after a commit,
-    /// those last read.
+    /// The branch's changes, or those last read while they are read again
+    /// after a commit or can't be. A worktree the panel isn't on is compared
+    /// again only once it is, so its branch keeps those until then.
     fn listed_branch<'a>(
         &'a self,
         source: &'a SourceControlModel,
     ) -> Option<&'a BranchChangesModel> {
+        let cached = self.branch_ui.cached.get(&source.key);
         match &source.branch_changes {
-            BranchChanges::Ready(branch) => Some(branch),
-            BranchChanges::Loading(_) => self
-                .branch_ui
-                .cached
-                .as_ref()
-                .filter(|(identity, _)| identity.key == source.key)
-                .map(|(_, branch)| branch.as_ref()),
-            _ => None,
+            BranchChanges::Ready(branch) => return Some(branch),
+            BranchChanges::Loading(_) | BranchChanges::Error { .. } => cached,
+            BranchChanges::Unavailable(_) if !self.source_control_is_bound(&source.key) => cached
+                .filter(|(compared, _)| {
+                    compared.branch.is_some() && compared.branch.as_deref() == head_branch(source)
+                }),
+            BranchChanges::Unavailable(_) | BranchChanges::OnBase => None,
         }
+        .map(|(_, branch)| branch.as_ref())
     }
 
     /// Notes that the row of `path` in the panel in `opener` has just opened
@@ -676,15 +720,49 @@ impl Cagents {
                 .zip(opener)
                 .map(|(card, opener)| keyboard_focus::Reviewed {
                     card,
-                    path: path.clone(),
+                    paths: vec![path.clone()],
                     opener,
+                    edit: None,
                 });
     }
 
+    /// Notes that `edit`, a card in the transcript of `chat`, has just opened
+    /// its comparison, now in the focused pane. The pointer opens it for
+    /// someone reading the transcript too, so that leaves a place to go back
+    /// to as well.
+    pub(super) fn note_edit_opener(&mut self, chat: CardId, edit: chat_ui::OpenedEdit) {
+        let Some(card) = self.workspace.focused() else {
+            return;
+        };
+        let Some(CardRuntime::Repository(runtime)) = self.cards.get(&card) else {
+            return;
+        };
+        let Some(path) = runtime
+            .opened_from
+            .as_ref()
+            .filter(|from| from.chat == chat)
+            .and_then(|from| RepoPath::parse(&from.file).ok())
+        else {
+            return;
+        };
+        self.input_focus.reviewed = Some(keyboard_focus::Reviewed {
+            card,
+            paths: vec![path.clone()],
+            opener: chat,
+            edit: Some(keyboard_focus::ReviewedEdit {
+                path,
+                opened: edit,
+                places: None,
+            }),
+        });
+    }
+
     /// The pane whose panel the comparison `card` shows was opened from with
-    /// the keyboard. A file opened there since, or the same one to edit, was
-    /// not, so Escape in it stays there; so does Escape in a file whose
-    /// change has gone, which the pane shows to edit.
+    /// the keyboard, or the chat it was opened from by an edit card. That goes
+    /// for every comparison stepped to from it, also once its reader goes back
+    /// through them. A file opened there since, or the same one to edit, was
+    /// not, so Escape in it stays there; so does Escape in a file whose change
+    /// has gone, which the pane shows to edit.
     pub(super) fn review_opener(&self, card: CardId) -> Option<CardId> {
         let reviewed = self
             .input_focus
@@ -694,8 +772,88 @@ impl Cagents {
         let Some(CardRuntime::Repository(runtime)) = self.cards.get(&card) else {
             return None;
         };
-        (runtime.shows_diff() && runtime.selected_path() == Some(reviewed.path.as_path()))
+        let shown = runtime.selected_path()?;
+        (runtime.shows_diff() && reviewed.paths.iter().any(|path| path.as_path() == shown))
             .then_some(reviewed.opener)
+    }
+
+    /// The chat with the edit card that the comparison `card` shows was opened
+    /// from, or stepped to from, while it shows the transcript with that edit.
+    fn edit_opener(&self, card: CardId) -> Option<CardId> {
+        self.edit_opener_if(card, chat_ui::Runtime::shows_transcript_of)
+    }
+
+    /// The chat that closing the comparison `card` brings back to the edit
+    /// card it was opened from. Nobody asks for the edit by closing, so a
+    /// reader who has carried on in the chat since stays where they are;
+    /// Escape and Back do ask for it.
+    pub(super) fn edit_to_close_to(&self, card: CardId) -> Option<CardId> {
+        self.edit_opener_if(card, chat_ui::Runtime::is_still_at)
+    }
+
+    fn edit_opener_if(
+        &self,
+        card: CardId,
+        holds: fn(&chat_ui::Runtime, &chat_ui::OpenedEdit) -> bool,
+    ) -> Option<CardId> {
+        let chat = self.review_opener(card)?;
+        let edit = self.input_focus.reviewed.as_ref()?.edit.as_ref()?;
+        matches!(self.cards.get(&chat), Some(CardRuntime::Chat(runtime))
+            if holds(runtime, &edit.opened))
+        .then_some(chat)
+    }
+
+    /// Whether `card` shows the very comparison an edit card opened, which
+    /// leaves the chat as the place before it. One stepped to since has that
+    /// comparison before it, and so has the same file where its reader came to
+    /// it again from another.
+    pub(super) fn is_back_to_edit_card(&self, card: CardId) -> bool {
+        self.edit_opener(card).is_some()
+            && matches!(self.cards.get(&card), Some(CardRuntime::Repository(runtime))
+            if (self.input_focus.reviewed.as_ref())
+                .and_then(|reviewed| reviewed.edit.as_ref())
+                .is_some_and(|edit| {
+                    runtime.selected_path() == Some(edit.path.as_path())
+                        && edit.places.is_none_or(|places| runtime.places_behind() <= places)
+                }))
+    }
+
+    /// Goes back to the edit card the focused comparison was opened from, and
+    /// to where its chat was being read. The comparison stays open.
+    pub(super) fn return_to_edit_card(&mut self) -> Option<Task<Message>> {
+        let card = self.workspace.focused()?;
+        let chat = self.edit_opener(card)?;
+        if self.pane_content_inputs_blocked(card) {
+            return None;
+        }
+        let update = self.workspace.focus(chat).ok()?;
+        // The card takes the keyboard rather than the message box. A chat yet
+        // to be mounted has no card to take it, so the strip's request stays.
+        if self
+            .workspace
+            .visibility(chat)
+            .is_some_and(VisibilityClass::is_mounted)
+        {
+            self.workspace.discard_widget_focus_request(chat);
+        }
+        let viewport = self.apply_viewport(update, true, DurableChange::None);
+        // Where the card is no longer drawn the message box keeps the keyboard,
+        // and a second Escape must not stop the agent.
+        self.rest_after_answer_key(chat);
+        let pane =
+            iced::widget::operation::focus(self.card_keyboard_focus(chat)).map(cosmic::Action::App);
+        let edit = self.show_opened_edit(chat);
+        Some(Task::batch([viewport, pane.chain(edit)]))
+    }
+
+    /// Brings the reader of `chat`, which has the keyboard, back to the edit
+    /// card they opened the comparison noted last from.
+    pub(super) fn show_opened_edit(&mut self, chat: CardId) -> Task<Message> {
+        self.input_focus
+            .reviewed
+            .take()
+            .and_then(|reviewed| reviewed.edit)
+            .map_or_else(Task::none, |edit| self.return_to_edit(chat, edit.opened))
     }
 
     /// Moves the keyboard on once the diff's text that had it has left the
@@ -725,7 +883,7 @@ impl Cagents {
                     .map(cosmic::Action::App)
             }
             // The person may have chosen a control while Git was answering.
-            Some(DiffKeyboard::Finished) if self.review_opener(card).is_some() => {
+            Some(DiffKeyboard::Finished) if self.row_opener(card).is_some() => {
                 workspace_widget::offer_focus(
                     [text.clone(), text],
                     self.card_keyboard_focus(card),
@@ -760,14 +918,26 @@ impl Cagents {
         })
     }
 
-    /// Gives the keyboard back to the row the focused comparison was opened
-    /// from: the row of the file it shows now, which stepping through the
-    /// list may have changed, under **Staged** once it compares what was
-    /// staged. Until the pane has read that a file left its list, the row
-    /// that took its place there. `None` where there is no such row.
+    /// The pane whose list the comparison `card` shows was opened from. Not a
+    /// chat with an edit card, which its reader goes back to only by asking.
+    pub(super) fn row_opener(&self, card: CardId) -> Option<CardId> {
+        self.review_opener(card).filter(|_| {
+            (self.input_focus.reviewed.as_ref()).is_some_and(|reviewed| reviewed.edit.is_none())
+        })
+    }
+
+    /// Gives the keyboard back to what the focused comparison was opened from:
+    /// an edit card in a chat, or the row of the file it shows now, which
+    /// stepping through the list may have changed, under **Staged** once it
+    /// compares what was staged. Until the pane has read that a file left its
+    /// list, the row that took its place there. `None` where there is no such
+    /// row, or the chat shows another transcript than the one with the edit.
     pub(super) fn return_to_review_row(&mut self) -> Option<Task<Message>> {
         let card = self.workspace.focused()?;
-        let opener = self.review_opener(card)?;
+        if self.edit_opener(card).is_some() {
+            return self.return_to_edit_card();
+        }
+        let opener = self.row_opener(card)?;
         // The list may have stepped aside for the comparison; see
         // `reveal_repository_pane`. One the person closed stays closed.
         let aside =
@@ -994,11 +1164,27 @@ impl Cagents {
             self.input_focus
                 .reviewed
                 .as_ref()
-                .filter(|reviewed| reviewed.card == card && reviewed.path == path)
+                .filter(|reviewed| reviewed.card == card && reviewed.paths.last() == Some(&path))
                 .map(|reviewed| reviewed.opener)
         });
+        let steps_from_edit = self.is_back_to_edit_card(card);
+        let mut before = self.input_focus.reviewed.take();
+        if steps_from_edit
+            && let Some(edit) = before.as_mut().and_then(|before| before.edit.as_mut())
+            && let Some(CardRuntime::Repository(runtime)) = self.cards.get(&card)
+        {
+            edit.places = Some(runtime.places_behind());
+        }
         let opened = self.open_review_file(key, scope, file, card);
         self.set_review_opener(opener, &path);
+        if let Some(reviewed) = &mut self.input_focus.reviewed
+            && let Some(mut before) = before
+        {
+            before.paths.retain(|earlier| *earlier != path);
+            before.paths.push(path);
+            reviewed.paths = before.paths;
+            reviewed.edit = before.edit;
+        }
         opened
     }
 
@@ -1510,6 +1696,40 @@ fn saves_as_read(runtime: &RepositoryRuntime) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A diff whose commit Git couldn't be asked about says so once the quick
+    /// retries are over, and until one succeeds, not only between them.
+    #[test]
+    fn a_failed_search_is_said_until_one_succeeds() {
+        use crate::repository_widget::test_support::{follow_commit, move_head, search_answer};
+
+        let card = CardId::new();
+        let mut runtime = RepositoryRuntime::new(crate::model::RepositoryView {
+            project: crate::model::ProjectId::new(),
+            repository: "/repo/.git".into(),
+            worktree: "/repo".into(),
+            selected_file: None,
+            reveal: None,
+        });
+        follow_commit(&mut runtime);
+        let said = |runtime: &RepositoryRuntime| comparison_state(runtime, None).unwrap().0;
+        move_head(&mut runtime, "3");
+        for then in ["Committed", "Committed", "Not checked"] {
+            drop(runtime.recheck_change(card));
+            assert_eq!(said(&runtime), "Committed");
+            let answer = search_answer(&runtime, card, false);
+            drop(runtime.update(answer));
+            assert_eq!(said(&runtime), then);
+        }
+        for (head, found, then) in [("4", false, "Not checked"), ("5", true, "Committed")] {
+            move_head(&mut runtime, head);
+            drop(runtime.recheck_change(card));
+            assert_eq!(said(&runtime), "Not checked", "while it is asked again");
+            let answer = search_answer(&runtime, card, found);
+            drop(runtime.update(answer));
+            assert_eq!(said(&runtime), then);
+        }
+    }
 
     /// A comparison that can't sit beside an editor names what holds the
     /// editor open: there is nothing to save or discard in one that is loading

@@ -89,6 +89,8 @@ pub(super) struct State {
     moved: Arc<AtomicBool>,
     /// See [`State::moves`].
     moves: Arc<AtomicU64>,
+    /// How many of those were the chat going out of sight.
+    hidden: u64,
     /// See [`State::trip`].
     trips: Arc<AtomicU64>,
     /// How large the transcript was when last drawn with Find open, and how
@@ -201,6 +203,16 @@ impl State {
     /// Counts one more of [`Self::moves`].
     pub(super) fn reader_moved(&self) {
         self.moves.fetch_add(1, Ordering::AcqRel);
+    }
+    /// The chat has gone out of sight, which another pane shown in its place
+    /// does too.
+    pub(super) fn went_out_of_sight(&mut self) {
+        self.reader_moved();
+        self.hidden += 1;
+    }
+    /// How many of [`Self::moves`] the reader made in the chat itself.
+    pub(super) fn moves_in_chat(&self) -> u64 {
+        self.moves().saturating_sub(self.hidden)
     }
     /// Nothing is looked for any more. A reader who was going to no match goes
     /// on to wherever else they are going.
@@ -4015,6 +4027,11 @@ fn find_places(runtime: &Runtime) -> (whole::Window, HashMap<String, u64>) {
             && (runtime.selected_subagent.is_some() || !runtime.snapshot.has_earlier),
     };
     (window, places)
+}
+
+/// The place in the conversation of every loaded item that is drawn.
+pub(super) fn loaded_places(runtime: &Runtime) -> HashMap<String, u64> {
+    find_places(runtime).1
 }
 
 /// The group that draws `item`, if the window holds it: of several rows that

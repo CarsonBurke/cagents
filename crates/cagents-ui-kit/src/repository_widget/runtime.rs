@@ -1301,13 +1301,28 @@ impl RepositoryRuntime {
         self.load_files(card)
     }
 
+    /// The checkout is known to have changed. A watched file reads itself
+    /// again; one on a device that can't watch it is only read here.
+    pub fn refresh_changed(&mut self, card: CardId) -> Task<RepositoryAction> {
+        if !self.host.is_local()
+            && matches!(self.document, DocumentState::Editable(_))
+            && !self.document_watch.as_ref().is_some_and(FileWatch::live)
+        {
+            self.document_reload_pending = true;
+        }
+        Task::batch([
+            self.reload_changed_document(card),
+            self.refresh_visible(card),
+        ])
+    }
+
     /// Whether a file-list read is genuinely still in flight.
     ///
     /// A read whose result the shell dropped would otherwise wedge this card
     /// on `file_list_loading` for the rest of the session, and a card that
     /// silently stops refreshing is a far worse failure than one redundant
     /// Git read a minute.
-    pub(super) fn file_list_read_outstanding(&self) -> bool {
+    pub fn file_list_read_outstanding(&self) -> bool {
         self.file_list_loading
             && self
                 .file_list_started
@@ -1333,7 +1348,7 @@ impl RepositoryRuntime {
         };
         let cancellation = CancellationToken::new();
         // Replacing the job cancels the read it supersedes.
-        self.file_list_read = Some(FileListReadJob(cancellation.clone()));
+        self.file_list_read = Some(CancelOnDrop(cancellation.clone()));
         files_task(
             self.host.clone(),
             identity,
@@ -1453,8 +1468,8 @@ impl RepositoryRuntime {
         } else if self
             .departed_change()
             .is_some_and(|departed| match departed.search {
-                Search::Running => true,
-                Search::Failed => false,
+                Search::Running(_) => true,
+                Search::Failed { .. } => false,
                 Search::Nothing => !subject.changed(),
             })
         {
@@ -1543,6 +1558,7 @@ impl RepositoryRuntime {
             return None;
         }
         self.retain_displayed_diff();
+        let unchecked = self.search_failed();
         let mut shown = Arc::clone(self.shared_diff_model()?);
         if shown.sides_match() {
             // It was read after the change had gone, so it can't tell a commit
@@ -1553,24 +1569,22 @@ impl RepositoryRuntime {
         let pathspec = self.diff_pathspec()?;
         let identity = self.current_identity(card, path.clone());
         let previous = self.diff_basis.clone();
-        self.departed = Some(Departed {
-            path,
-            basis: previous.clone(),
-            old_path: old_path.clone(),
-            search: Search::Running,
-            head: self.list_head.clone().flatten(),
-        });
+        let job = CancelOnDrop(CancellationToken::new());
         let search = ChangeSearch {
             host: self.host.clone(),
             git: Arc::clone(&self.git),
             worktree: identity.worktree.clone(),
             path: pathspec,
-            old_path,
+            old_path: old_path.clone(),
             shown,
             commit: self.commit_with_change(&previous),
-            uncommitted: !previous.is_immutable(),
+            basis: previous.clone(),
+            cancellation: job.0.clone(),
         };
-        Some(cosmic::task::future(async move {
+        let basis = previous.clone();
+        let (task, running) = cosmic::task::future(async move {
+            // Letting go of the search drops this, which stops Git.
+            let _job = job;
             let result = tokio::task::spawn_blocking(move || search.run())
                 .await
                 .unwrap_or_else(|error| Err(format!("basis worker failed: {error}")));
@@ -1579,7 +1593,17 @@ impl RepositoryRuntime {
                 previous,
                 result,
             }
-        }))
+        })
+        .abortable();
+        self.departed = Some(Departed {
+            path,
+            basis,
+            old_path,
+            search: Search::Running(running.abort_on_drop()),
+            head: self.list_head.clone().flatten(),
+            unchecked,
+        });
+        Some(task)
     }
 
     /// The commit that `basis` is of, or that the change on screen was in
@@ -1602,7 +1626,7 @@ impl RepositoryRuntime {
         if identity.worktree != self.descriptor.worktree
             || self.selected_path() != Some(identity.path.as_path())
             || self.departed.as_ref().is_none_or(|departed| {
-                departed.search != Search::Running || departed.path != identity.path
+                !matches!(departed.search, Search::Running(_)) || departed.path != identity.path
             })
             || self.diff_basis != *previous
         {
@@ -1613,16 +1637,21 @@ impl RepositoryRuntime {
         let stays = self.shows_diff() || previous.is_immutable();
         if result.is_err() && stays {
             // That says nothing about the change, so its rows stay.
-            if previous.is_immutable() {
-                // The next lists try again, but not without end.
-                let head = self.departed.take().and_then(|departed| departed.head);
-                if let Some(followed) = &mut self.followed {
-                    let retries = followed.failures < MAX_SEARCH_RETRIES;
-                    followed.failures = if retries { followed.failures + 1 } else { 0 };
-                    followed.head = head.filter(|_| !retries);
+            if previous.is_immutable()
+                && let Some(followed) = &mut self.followed
+            {
+                followed.head = None;
+                if followed.failures < MAX_SEARCH_RETRIES {
+                    // The next lists try again before the pane says so.
+                    followed.failures += 1;
+                    self.departed = None;
+                    return Task::none();
                 }
-            } else if let Some(departed) = &mut self.departed {
-                departed.search = Search::Failed;
+            }
+            if let Some(departed) = &mut self.departed {
+                departed.search = Search::Failed {
+                    retry_at: Instant::now() + SEARCH_RETRY,
+                };
             }
             return Task::none();
         }
@@ -1646,7 +1675,15 @@ impl RepositoryRuntime {
                 followed.failures = 0;
                 followed.gone = gone;
             }
-            return Task::none();
+            // `HEAD` may have moved on while it was searched.
+            return self.refresh_head_basis(identity.card);
+        }
+        if found.is_none()
+            && head != self.list_head.clone().flatten()
+            && let Some(search) = self.find_committed_change(identity.card, old_path.clone())
+        {
+            // The change may be in what `HEAD` has moved to meanwhile.
+            return search;
         }
         match result {
             Ok(ResolvedBasis::Ready(basis)) if stays => {
@@ -1675,6 +1712,7 @@ impl RepositoryRuntime {
             old_path,
             search: Search::Nothing,
             head: None,
+            unchecked: false,
         });
     }
 
@@ -1718,14 +1756,14 @@ impl RepositoryRuntime {
     /// Whether the change on screen is being looked for in what is committed.
     pub(super) fn finds_change(&self) -> bool {
         self.departed_change()
-            .is_some_and(|departed| departed.search != Search::Nothing)
+            .is_some_and(|departed| matches!(departed.search, Search::Running(_)))
     }
 
     /// Whether the change that was on screen is neither in the worktree nor
     /// committed.
     pub(super) fn lost_change(&self) -> bool {
         self.departed_change()
-            .is_some_and(|departed| departed.search == Search::Nothing)
+            .is_some_and(|departed| matches!(departed.search, Search::Nothing))
     }
 
     /// Whether the change that was on screen is gone, and a step in the open
@@ -1734,10 +1772,57 @@ impl RepositoryRuntime {
         self.lost_change() && self.editable_working_tree()
     }
 
-    /// Whether Git couldn't be asked where the change on screen went.
-    pub(super) fn search_failed(&self) -> bool {
+    /// Whether Git couldn't be asked where the change on screen went, also
+    /// while it is asked again.
+    pub fn search_failed(&self) -> bool {
         self.departed_change()
-            .is_some_and(|departed| departed.search == Search::Failed)
+            .is_some_and(|departed| match departed.search {
+                Search::Failed { .. } => true,
+                Search::Running(_) => departed.unchecked,
+                Search::Nothing => false,
+            })
+    }
+
+    /// How long until the change on screen may be looked for again after Git
+    /// couldn't be asked. `None` when that isn't owed.
+    pub fn search_wait(&self) -> Option<Duration> {
+        // A commit is only looked for in the history of a `HEAD`.
+        if self.diff_basis.is_immutable() && !matches!(self.list_head, Some(Some(_))) {
+            return None;
+        }
+        match self.departed_change() {
+            Some(departed) => match departed.search {
+                Search::Failed { retry_at } => {
+                    Some(retry_at.saturating_duration_since(Instant::now()))
+                }
+                Search::Running(_) | Search::Nothing => None,
+            },
+            None => self
+                .followed()
+                .filter(|followed| {
+                    self.shows_diff() && followed.failures > 0 && followed.head.is_none()
+                })
+                .map(|_| Duration::ZERO),
+        }
+    }
+
+    /// Whether to look again for the change on screen though nothing moved
+    /// since Git couldn't be asked.
+    pub(super) fn search_due(&self) -> bool {
+        self.departed_change().is_some_and(|departed| {
+            matches!(departed.search, Search::Failed { retry_at } if Instant::now() >= retry_at)
+        })
+    }
+
+    /// Looks for the change on screen where `HEAD` is now, or again after Git
+    /// couldn't be asked. Does nothing while neither is owed.
+    pub fn recheck_change(&mut self, card: CardId) -> Task<RepositoryAction> {
+        let rebase = self.refresh_head_basis(card);
+        if self.search_due() {
+            Task::batch([rebase, self.refresh_selected_status(card)])
+        } else {
+            rebase
+        }
     }
 
     /// The comparison this pane went over to by itself, while it shows it.
@@ -5386,6 +5471,9 @@ impl RepositoryRuntime {
                     || (self.can_navigate_diff() && self.change_target(forward).is_none())
             }
             Some(DiffState::Loading { .. }) => false,
+            None if self.search_failed() => {
+                !self.can_navigate_diff() || self.change_target(forward).is_none()
+            }
             None => self.lost_change() || self.keeps_comparison(),
         }
     }
