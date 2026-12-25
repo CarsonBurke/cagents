@@ -609,3 +609,14 @@ fn long_sidebar_titles_are_chosen_by_name() {
         SettingsDecision::Persist(_)
     ));
 }
+
+#[test]
+fn resume_sessions_refusal_uses_chats_and_agents_wording() {
+    let settings = AppSettings::default();
+    assert_eq!(
+        settings_update(&settings, SettingsField::ResumeSessionsAfterReboot, "maybe"),
+        SettingsDecision::Invalid(
+            "Choose whether chats and agents reopen when this computer starts.".to_owned()
+        )
+    );
+}
