@@ -25,7 +25,7 @@ use crate::{
     account::{Account, cache::Cache, home::Homes, registry::Store},
     agent::Provider,
     host::{
-        model::{ReadonlyRegistry, ReadonlySnapshot, usage::Ran},
+        model::{ReadonlyRegistry, usage::Ran},
         service,
         state::SharedHost,
     },

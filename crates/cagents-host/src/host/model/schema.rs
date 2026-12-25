@@ -153,6 +153,15 @@ fn open_existing(path: &Path) -> Result<(Connection, i64), String> {
     let admitted_layout = require_openable(&inspected)?;
     checkpoint("inspected")?;
     let mut db = connect(path, false)?;
+    // SQLite silently falls back to read-only when opening a 0o400 database
+    // file with SQLITE_OPEN_READ_WRITE, and BEGIN IMMEDIATE downgrades to a
+    // read transaction on read-only btrees. Reject before mutating permissions.
+    if db
+        .is_readonly(rusqlite::MAIN_DB)
+        .map_err(|e| e.to_string())?
+    {
+        return Err("workspace registry is read-only".into());
+    }
     db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL;")
         .map_err(|e| e.to_string())?;
     if db
@@ -282,6 +291,15 @@ pub(super) fn downgrade(path: &Path, target: u32) -> Result<Option<u32>, String>
         return Ok(None);
     }
     let mut db = connect(path, false)?;
+    // SQLite silently falls back to read-only when opening a 0o400 database
+    // file with SQLITE_OPEN_READ_WRITE, and BEGIN IMMEDIATE downgrades to a
+    // read transaction on read-only btrees. Reject before mutating permissions.
+    if db
+        .is_readonly(rusqlite::MAIN_DB)
+        .map_err(|e| e.to_string())?
+    {
+        return Err("workspace registry is read-only".into());
+    }
     db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL;")
         .map_err(|e| e.to_string())?;
     let tx = db

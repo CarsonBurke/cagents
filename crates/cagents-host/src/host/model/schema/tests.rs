@@ -1,4 +1,4 @@
-use super::super::{ReadonlyRegistry, ReadonlySnapshot, Registry};
+use super::super::{ReadonlyRegistry, Registry};
 use super::*;
 use crate::{
     model::{ChannelId, ChannelTitleSource, ProjectKind},
@@ -2587,6 +2587,21 @@ fn readonly_database_is_refused_before_chmod() {
     assert_eq!((bytes(&path), bytes(&wal_path)), before);
 
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(FILE_MODE)).unwrap();
+    // Writable main database with a read-only WAL must also be refused by BEGIN IMMEDIATE.
+    let wal_only_error = Registry::at(&path)
+        .err()
+        .expect("a read-only WAL sidecar must be refused");
+    assert!(!wal_only_error.is_empty());
+    assert_eq!(
+        std::fs::symlink_metadata(&wal_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o400
+    );
+    assert_eq!((bytes(&path), bytes(&wal_path)), before);
+
     std::fs::set_permissions(&wal_path, std::fs::Permissions::from_mode(FILE_MODE)).unwrap();
 }
 
