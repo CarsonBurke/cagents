@@ -278,6 +278,9 @@ pub(super) struct Memory {
     asked_where_merged: BTreeMap<String, String>,
     /// Which of those pull requests' checks went unread, and when.
     unread: BTreeMap<u64, Instant>,
+    /// Reading some that weren't due with the last batch failed it, so the
+    /// next has only those that are.
+    only_due: bool,
     /// Those GitHub was still working out the merging of. Asking is what sets
     /// it to work, so each is asked about up to `MERGES_SETTLE_IN` times
     /// more, `OTHERS_MERGE_KNOWN_AFTER` apart.
@@ -299,6 +302,7 @@ impl Memory {
             unanswered: BTreeMap::new(),
             asked_where_merged: BTreeMap::new(),
             unread: BTreeMap::new(),
+            only_due: false,
             unsettled: BTreeMap::new(),
             restored_for: None,
             catching_up: false,
@@ -1127,7 +1131,9 @@ fn look_up_others<E: crate::repository::ProcessExecutor>(
 /// and those read least first. Last come those whose checks are about to be
 /// too old for the next step, which only someone reading the project sees, so
 /// they wait while nobody does or little of GitHub's quota is left. The next
-/// oldest of those fill the batch, if there is one.
+/// oldest of those fill the batch, if there is one. Should it fail, they may
+/// be why: only they count as unread, and the others are read without them at
+/// the next poll.
 fn list_other_checks<E: crate::repository::ProcessExecutor>(
     gh: &GitHubService<E>,
     memory: &mut Memory,
@@ -1148,7 +1154,8 @@ fn list_other_checks<E: crate::repository::ProcessExecutor>(
     let listed = numbers(&|found| found.state.0 == "OPEN" && !lacks_checks(found));
     let now_unix_ms = super::now_unix_ms();
     let oldest_first = aging_checks(snapshot, now_unix_ms, OTHERS_CHECKS_STAND_FOR_MS);
-    let aging = oldest_first
+    let next_oldest = aging_checks(snapshot, now_unix_ms, OTHERS_CHECKS_JOIN_AFTER_MS);
+    let aging = next_oldest
         .iter()
         .map(|(_, number)| *number)
         .collect::<BTreeSet<_>>();
@@ -1178,15 +1185,16 @@ fn list_other_checks<E: crate::repository::ProcessExecutor>(
         .filter(|number| !memory.unread.contains_key(number) && wanted.insert(*number))
         .take(crate::github::PULL_REQUEST_CHECKS_BATCH)
         .collect::<Vec<_>>();
-    if rereads && !first.is_empty() {
+    let mut along = BTreeSet::new();
+    if !first.is_empty() && !std::mem::take(&mut memory.only_due) && rereads {
         let room = crate::github::PULL_REQUEST_CHECKS_BATCH - first.len();
-        first.extend(
-            aging_checks(snapshot, now_unix_ms, OTHERS_CHECKS_JOIN_AFTER_MS)
-                .into_iter()
-                .map(|(_, number)| number)
-                .filter(|number| !memory.unread.contains_key(number) && wanted.insert(*number))
-                .take(room),
-        );
+        along = next_oldest
+            .into_iter()
+            .map(|(_, number)| number)
+            .filter(|number| !memory.unread.contains_key(number) && !wanted.contains(number))
+            .take(room)
+            .collect();
+        first.extend(&along);
     }
     let again = memory
         .unread
@@ -1211,9 +1219,16 @@ fn list_other_checks<E: crate::repository::ProcessExecutor>(
             cancellation,
         );
         let read = reading.finish();
+        let failed = answers
+            .iter()
+            .all(|answer| matches!(answer, crate::github::Numbered::Unanswered));
+        let blames_along = failed && numbers.iter().any(|number| along.contains(number));
+        memory.only_due |= blames_along;
         for (number, answer) in numbers.into_iter().zip(answers) {
             let crate::github::Numbered::PullRequest(mut full) = answer else {
-                memory.unread.insert(number, Instant::now());
+                if !blames_along || along.contains(&number) {
+                    memory.unread.insert(number, Instant::now());
+                }
                 continue;
             };
             memory.unread.remove(&number);
@@ -2168,6 +2183,15 @@ mod tests {
         assert_eq!(poll(), ["checks 1"]);
     }
 
+    /// Makes the checks held for `branch` that much older, and says when they
+    /// then were read.
+    fn age_checks(memory: &mut Memory, branch: &str, minutes: u64) -> u64 {
+        let (.., found) = memory.others.get_mut(branch).unwrap();
+        let read = found.as_mut().unwrap().1.as_mut().unwrap();
+        read.checks_at_unix_ms -= minutes * 60 * 1000;
+        read.checks_at_unix_ms
+    }
+
     /// Those read a little apart would otherwise each cost a request of their
     /// own every few minutes.
     #[test]
@@ -2183,24 +2207,68 @@ mod tests {
             let requests = std::mem::take(&mut *executor.requests.lock().unwrap());
             (requests, snapshot)
         };
-        let age = |memory: &mut Memory, branch: &str, minutes: u64| {
-            let (.., found) = memory.others.get_mut(branch).unwrap();
-            let read = found.as_mut().unwrap().1.as_mut().unwrap();
-            read.checks_at_unix_ms -= minutes * 60 * 1000;
-            read.checks_at_unix_ms
-        };
         assert_eq!(poll(&mut memory).0, ["lookup 3", "checks 3"]);
         // None is due yet.
-        let halfway = age(&mut memory, "open-3", 4);
-        let lately = age(&mut memory, "open-4", 1);
+        let halfway = age_checks(&mut memory, "open-3", 4);
+        let lately = age_checks(&mut memory, "open-4", 1);
         assert!(poll(&mut memory).0.is_empty());
-        age(&mut memory, "open-2", 7);
+        age_checks(&mut memory, "open-2", 7);
         let (requests, snapshot) = poll(&mut memory);
         assert_eq!(requests, ["checks 2"]);
         let read_at = |branch: &str| snapshot.others_read[branch].checks_at_unix_ms;
         assert!(read_at("open-2") > halfway && read_at("open-3") > halfway);
         assert_eq!(read_at("open-4"), lately);
         assert!(poll(&mut memory).0.is_empty());
+    }
+
+    /// One that wasn't due and can't be read holds up none that is.
+    #[test]
+    fn a_failed_read_is_blamed_on_those_it_took_along() {
+        let shared = SharedAnswers::new();
+        let executor = Arc::new(Others::default());
+        *executor.verdict.lock().unwrap() = Some("SUCCESS");
+        let gh = GitHubService::new("gh", executor.clone());
+        let poll = |memory: &mut Memory, checked_out: &[(PathBuf, String, String)]| {
+            look_up(&gh, checked_out, memory, vec![]);
+            std::mem::take(&mut *executor.requests.lock().unwrap())
+        };
+        // Another window has just read the checks of each.
+        let read_elsewhere = |checked_out: &[(PathBuf, String, String)]| {
+            poll(&mut Memory::default(), checked_out);
+            let now = polling::now();
+            shared.answered_elsewhere(now, "SUCCESS", now);
+            let mut memory = Memory::default();
+            assert!(poll(&mut memory, checked_out).is_empty());
+            memory
+        };
+
+        let some = checkouts([2, 3, 90].map(|number| format!("open-{number}")));
+        let mut memory = read_elsewhere(&some);
+        age_checks(&mut memory, "open-2", 7);
+        age_checks(&mut memory, "open-90", 4);
+        assert_eq!(poll(&mut memory, &some), ["checks 2"]);
+        assert_eq!(poll(&mut memory, &some), ["checks 1"]);
+        assert!(poll(&mut memory, &some).is_empty());
+        // Nor does it fail the next.
+        age_checks(&mut memory, "open-2", 7);
+        age_checks(&mut memory, "open-3", 4);
+        assert_eq!(poll(&mut memory, &some), ["checks 2"]);
+        assert_eq!(memory.unread.keys().copied().collect::<Vec<_>>(), [90]);
+
+        // While GitHub answers nothing, one more goes out, however many could
+        // be taken along, and then none until the wait is over.
+        let many = checkouts((2..22).map(|number| format!("open-{number}")));
+        let mut memory = read_elsewhere(&many);
+        age_checks(&mut memory, "open-2", 7);
+        for number in 3..22 {
+            age_checks(&mut memory, &format!("open-{number}"), 4);
+        }
+        *executor.unreadable.lock().unwrap() = true;
+        assert_eq!(poll(&mut memory, &many), ["checks 10"]);
+        assert_eq!(poll(&mut memory, &many), ["checks 1"]);
+        for _ in 0..3 {
+            assert!(poll(&mut memory, &many).is_empty());
+        }
     }
 
     /// Another window's answer can be from before this process last read the
