@@ -549,6 +549,7 @@ fn a_fenced_reanchor_receipt_can_finish_while_an_unrelated_modal_is_open() {
         composer_revision: state.discussion.composer_revision,
         context: state.context.clone().unwrap(),
         result: Ok(mapped.clone()),
+        away: false,
     });
     assert!(
         callback.allowed_while_modal(),
@@ -576,6 +577,7 @@ fn late_reanchor_cannot_retarget_a_replacement_reply() {
         composer_revision,
         context,
         result: Ok(anchor()),
+        away: false,
     }));
     let composer = state.discussion.composer.as_ref().unwrap();
     assert_eq!(
@@ -600,6 +602,7 @@ fn selecting_another_gutter_anchor_invalidates_an_inflight_mapping() {
         composer_revision,
         context,
         result: Ok(anchor()),
+        away: false,
     }));
     assert_eq!(
         state.discussion.composer.as_ref().unwrap().destination,
@@ -626,6 +629,7 @@ fn same_draft_mapping_preserves_text_typed_while_git_runs() {
         composer_revision,
         context,
         result: Ok(mapped.clone()),
+        away: false,
     }));
     let composer = state.discussion.composer.as_ref().unwrap();
     assert_eq!(composer.destination, Destination::Line(mapped));
@@ -1478,33 +1482,23 @@ fn offers_undo(state: &State) -> bool {
 #[test]
 fn a_comment_being_sent_does_not_hold_the_reader() {
     let mut state = ready();
-    let path = Path::new("file.rs");
     drop(state.update_discussion(Action::Begin(anchor())));
-    assert_eq!(state.written_on(Some(path)), None, "nothing is written");
+    assert!(state.written().is_none(), "nothing is written");
     write_draft(&mut state, "Rename this");
-    assert_eq!(state.written_on(Some(path)), Some("file.rs"));
-    assert_eq!(state.written_on(Some(Path::new("other.rs"))), None);
+    assert!(state.written().is_some());
 
     state.discussion.busy = true;
-    assert_eq!(
-        state.written_on(Some(path)),
-        Some("file.rs"),
-        "something else is being sent"
-    );
+    assert!(state.written().is_some(), "something else is being sent");
     state.discussion.sent = Some(cache::Sent::Composer);
-    assert_eq!(state.written_on(Some(path)), None);
+    assert!(state.written().is_none());
     state.discussion.busy = false;
     state.discussion.unknown = Some("The connection was lost.".into());
-    assert_eq!(state.written_on(Some(path)), None);
+    assert!(state.written().is_none());
     state.close_unwritten_comment();
     assert_eq!(state.draft_path(), Some("file.rs"));
 
     state.discussion.unknown = None;
-    assert_eq!(
-        state.written_on(Some(path)),
-        Some("file.rs"),
-        "GitHub refused it"
-    );
+    assert!(state.written().is_some(), "GitHub refused it");
 }
 
 /// A comment whose place moved shows above every file until it is put on the
@@ -1549,13 +1543,30 @@ fn putting_a_moved_comment_on_the_latest_changes_goes_to_it() {
     drop(state.update_discussion(Action::Begin(anchor())));
     write_draft(&mut state, "Rename this");
     push(&mut state, "d", &both);
-    drop(state.update_discussion(Action::Reanchored {
+    state.discussion.composer.as_mut().unwrap().preview = true;
+    let answered = state.update_discussion(Action::Reanchored {
         generation: state.generation,
         composer_revision: state.discussion.composer_revision,
         context: state.context.clone().unwrap(),
         result: Ok(anchor()),
-    }));
+        away: false,
+    });
     assert_eq!(went_to(&mut state), reveals_line_7());
+    // The person may be typing elsewhere: it gets the keyboard only if that
+    // is free once its changes are read.
+    assert_eq!(answered.units(), 0);
+    assert!(state.discussion.focus_waits);
+    assert!(!state.discussion.composer.as_ref().unwrap().preview);
+
+    // A file that waits to be compared opens before anything scrolls in it.
+    state.opening_waits = true;
+    drop(state.update_discussion(Action::ShowComposer));
+    assert!(!state.opening_waits);
+    let effects = state.take_effects();
+    let opens = |effect: &Effect| matches!(effect, Effect::OpenFile { .. });
+    let opened = effects.iter().position(opens);
+    let scrolled = effects.iter().position(|it| *it == reveals_line_7());
+    assert!(opened.is_some() && opened < scrolled, "{effects:?}");
 
     // Its lines can be found in a file the pull request changes no more, and
     // that can come out while they are looked for.
@@ -1565,6 +1576,7 @@ fn putting_a_moved_comment_on_the_latest_changes_goes_to_it() {
         composer_revision: state.discussion.composer_revision,
         context: state.context.clone().unwrap(),
         result: Ok(anchor()),
+        away: false,
     };
     for action in [answer, Action::Reanchor] {
         state.notice = None;
@@ -1573,9 +1585,9 @@ fn putting_a_moved_comment_on_the_latest_changes_goes_to_it() {
         assert!(state.composer_stale(state.discussion.composer.as_ref().unwrap()));
         assert!(state.notice.as_ref().unwrap().contains("file.rs"));
     }
-    assert_eq!(state.left_draft(), None, "every file shows it");
+    assert!(!state.left_draft(CommentRoom::Shown), "every file shows it");
+    assert!(state.left_draft(CommentRoom::Elsewhere));
     state.selected = None;
-    assert_eq!(state.left_draft(), Some("file.rs"));
     drop(state.update_discussion(Action::ShowComposer));
     assert_eq!(state.selected.as_ref().unwrap().display(), "other.rs");
 }
@@ -1697,15 +1709,25 @@ fn a_cancelled_reply_to_a_thread_that_is_gone_comes_back_on_its_line() {
         Action::Reply("thread".into()),
         Action::Edit("comment".into()),
     ] {
-        for gone in [false, true] {
+        let cut = PullRequestConversation {
+            threads_truncated: true,
+            ..Default::default()
+        };
+        for (read, gone) in [
+            (None, false),
+            (Some(PullRequestConversation::default()), true),
+            // It may still be on GitHub, which didn't return it.
+            (Some(cut), false),
+        ] {
+            let partial = read.is_some() && !gone;
             let mut state = ready();
             read_discussion(&mut state, pending_comment());
             drop(state.update_discussion(action.clone()));
             write_draft(&mut state, "Agreed");
             let open = draft(&state).unwrap();
             drop(state.update_discussion(Action::Cancel));
-            if gone {
-                read_discussion(&mut state, PullRequestConversation::default());
+            if let Some(read) = read {
+                read_discussion(&mut state, read);
             }
             drop(state.take_effects());
             drop(state.update_discussion(Action::Undo));
@@ -1720,9 +1742,243 @@ fn a_cancelled_reply_to_a_thread_that_is_gone_comes_back_on_its_line() {
             } else {
                 assert_eq!(destination, open.0);
             }
-            assert_eq!(state.take_effects(), [reveals_line_7()]);
+            let shows = if partial {
+                Effect::RevealFileDiscussion
+            } else {
+                reveals_line_7()
+            };
+            assert_eq!(state.take_effects(), [shows]);
         }
     }
+}
+
+/// What was half written on a discussion stays in reach when that is deleted,
+/// or its file leaves the changes: above every file, and where the open one
+/// can't show it, through the list of files.
+#[test]
+fn a_reply_whose_discussion_is_gone_shows_above_every_file() {
+    let above = |state: &State| {
+        state
+            .has_leading_annotation("other.rs", [9, 9])
+            .then(|| state.leading_annotation("other.rs", [9, 9]))
+            .map(crate::pull_request_review::tests::element_texts)
+    };
+    let row = |state: &State, room| {
+        state
+            .left_draft_notice(false, room)
+            .map(crate::pull_request_review::tests::element_texts)
+    };
+    let other = || RepoPath::parse("other.rs").unwrap();
+    let deleted = PullRequestConversation::default();
+    for (action, names, conversation, said) in [
+        (
+            Action::Reply("thread".into()),
+            &["file.rs", "other.rs"][..],
+            deleted.clone(),
+            "Your reply isn’t sent yet.",
+        ),
+        (
+            Action::Edit("comment".into()),
+            &["file.rs", "other.rs"][..],
+            deleted.clone(),
+            "Your edited comment isn’t sent yet.",
+        ),
+        (
+            Action::Reply("thread".into()),
+            &["other.rs"][..],
+            pending_comment(),
+            "Your reply on file.rs isn’t sent yet.",
+        ),
+    ] {
+        let mut state = ready();
+        read_discussion(&mut state, pending_comment());
+        drop(state.update_discussion(action));
+        write_draft(&mut state, "Agreed");
+        let text = draft(&state).unwrap().1;
+        let entries = names.iter().map(|name| entry(name, ChangeKind::Modified));
+        let mut next = loaded(entries.collect(), vec![]);
+        if names.len() == 1 {
+            next.context.head_oid = "d".repeat(40);
+            next.pull_request.head_ref_oid = "d".repeat(40);
+            next.range.head = Oid::parse("d".repeat(40)).unwrap();
+        }
+        state.adopt(&next);
+        state.selected = Some(other());
+
+        // What GitHub may not have listed isn't called gone. A discussion it
+        // cut short says nothing of another one, but may have had the comment.
+        if names.len() == 2 {
+            let edits = matches!(draft(&state).unwrap().0, Destination::Edit(_));
+            let mut partial = pending_comment();
+            partial.threads[0].id = "another".into();
+            partial.threads[0].comments.clear();
+            partial.threads[0].truncated = true;
+            let cut = PullRequestConversation {
+                threads_truncated: true,
+                ..Default::default()
+            };
+            for (partial, gone) in [(partial, !edits), (cut, false)] {
+                read_discussion(&mut state, partial);
+                let texts = above(&state).expect(said);
+                let says = |part: &str| texts.iter().any(|text| text.contains(part));
+                assert_eq!(says("is gone from GitHub"), gone, "{texts:?}");
+                assert_eq!(says("GitHub didn’t return"), !gone, "{texts:?}");
+                assert!(says("Copy") && says("Cancel"), "{texts:?}");
+            }
+        }
+
+        read_discussion(&mut state, conversation);
+        let texts = above(&state).expect(said);
+        for control in ["Copy", "Cancel"] {
+            assert!(texts.iter().any(|text| text == control), "{texts:?}");
+        }
+        let answers = "This answers “Rename this” on file.rs, which isn’t in the latest changes.";
+        assert_eq!(texts.iter().any(|text| text == answers), names.len() == 1);
+        assert!(state.discussed_files().everywhere, "{said}");
+        assert_eq!(row(&state, CommentRoom::Shown), None, "{said}");
+
+        // A preview gives way to the changes, and changes that can't be read
+        // to those of the next file, if there is one.
+        for room in [CommentRoom::Covered, CommentRoom::Failed] {
+            let texts = row(&state, room).expect(said);
+            assert_eq!(texts[0], said);
+            let goes = room == CommentRoom::Covered || names.len() == 2;
+            assert_eq!(texts.iter().any(|text| text == "Go to it"), goes);
+            assert_eq!(texts.iter().any(|text| text == "Cancel"), !goes);
+        }
+        drop(state.take_effects());
+        drop(state.update_discussion(Action::ShowComposer));
+        assert_eq!(state.take_effects(), [Effect::RevealFileDiscussion]);
+        if let Some(way) = state.way_to_draft(CommentRoom::Failed) {
+            drop(state.update_discussion(way));
+            assert_eq!(state.selected.as_ref().unwrap().display(), "file.rs");
+        }
+        state.selected = None;
+        assert!(row(&state, CommentRoom::Elsewhere).is_some(), "{said}");
+        drop(state.update_discussion(Action::ShowComposer));
+        assert!(state.selected.is_some());
+
+        assert_eq!(draft(&state).unwrap().1, text);
+        drop(state.update_discussion(Action::Cancel));
+        assert_eq!(draft(&state), None, "{said}");
+    }
+}
+
+/// The comment's own file may be the one that can't be read, and no other shows
+/// it then.
+#[test]
+fn a_comment_on_a_file_that_cannot_be_read_can_be_copied_and_cancelled() {
+    let mut state = ready();
+    drop(state.update_discussion(Action::Begin(anchor())));
+    write_draft(&mut state, "Rename this");
+    for (room, controls) in [
+        (CommentRoom::Shown, &[][..]),
+        (CommentRoom::Covered, &["Go to it"][..]),
+        (CommentRoom::Elsewhere, &["Go to it"][..]),
+        (CommentRoom::Failed, &["Copy", "Cancel"][..]),
+    ] {
+        let texts = state
+            .left_draft_notice(false, room)
+            .map(crate::pull_request_review::tests::element_texts)
+            .unwrap_or_default();
+        let shown: Vec<_> = texts
+            .iter()
+            .filter(|text| ["Go to it", "Copy", "Cancel"].contains(&text.as_str()))
+            .collect();
+        assert_eq!(shown, controls, "{room:?}");
+    }
+}
+
+/// Only what GitHub would have returned is called gone, and an edit that
+/// changed nothing has nothing to lose with its comment.
+#[test]
+fn a_draft_whose_comment_is_not_returned_says_why() {
+    let mut state = ready();
+    read_discussion(&mut state, pending_comment());
+    drop(state.update_discussion(Action::Edit("comment".into())));
+    let lost = |state: &State| state.lost(state.discussion.composer.as_ref().unwrap());
+    assert_eq!(lost(&state), None);
+    read_discussion(&mut state, PullRequestConversation::default());
+    assert_eq!(lost(&state), Some(Lost::Gone));
+    assert!(state.written().is_none(), "nothing was changed");
+    write_draft(&mut state, "Agreed");
+    assert!(state.written().is_some());
+
+    // GitHub shows a pending comment only to who wrote it.
+    let context = state.context.as_mut().unwrap();
+    let wrote = std::mem::replace(&mut context.viewer, "another".into());
+    assert_eq!(lost(&state), Some(Lost::OtherAccount));
+    let texts = crate::pull_request_review::tests::element_texts(
+        state.leading_annotation("file.rs", [9, 9]),
+    );
+    let says = format!("You wrote this as {wrote}. Switch back to that account to send it.");
+    assert!(texts.contains(&says), "{texts:?}");
+
+    // Back on it, what the other account was shown isn't what this one is.
+    read_discussion(&mut state, PullRequestConversation::default());
+    state.context.as_mut().unwrap().viewer = wrote;
+    assert_eq!(lost(&state), Some(Lost::Unread));
+    let edited = draft(&state);
+    drop(state.update_discussion(Action::Cancel));
+    drop(state.update_discussion(Action::Undo));
+    assert_eq!(draft(&state), edited, "it stays an edit");
+    read_discussion(&mut state, PullRequestConversation::default());
+    assert_eq!(lost(&state), Some(Lost::Gone));
+}
+
+/// A box says why it can't be sent before it is tried, on every kind of
+/// draft. What GitHub didn't return can still be answered, but not edited.
+#[test]
+fn a_draft_that_cannot_be_sent_is_not_offered_to_be() {
+    let sends = |state: &State, name: &str| {
+        let element = || state.annotation("file.rs", Some(7), Some(7), false);
+        let above = || state.leading_annotation("file.rs", [9, 9]);
+        [
+            crate::pull_request_review::tests::press_named(element, name),
+            crate::pull_request_review::tests::press_named(above, name),
+        ]
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|action| {
+            matches!(action, super::super::Action::Discussion(Action::Fenced { action, .. })
+                if matches!(*action, Action::Save | Action::SaveNow))
+        })
+    };
+    let cut = || PullRequestConversation {
+        threads_truncated: true,
+        ..Default::default()
+    };
+    for (action, name, unread) in [
+        (Action::Begin(anchor()), "Comment", true),
+        (Action::BeginFile("file.rs".into()), "Comment", true),
+        (Action::Reply("thread".into()), "Comment", true),
+        (Action::Edit("comment".into()), "Save comment", false),
+    ] {
+        let mut state = ready();
+        read_discussion(&mut state, pending_comment());
+        drop(state.update_discussion(action));
+        write_draft(&mut state, "Agreed");
+        assert!(sends(&state, name), "{name}");
+
+        let context = state.context.as_mut().unwrap();
+        let wrote = std::mem::replace(&mut context.viewer, "another".into());
+        assert!(!sends(&state, name), "{name} as another account");
+        state.context.as_mut().unwrap().viewer = wrote;
+        assert!(sends(&state, name), "{name} back on the account");
+
+        read_discussion(&mut state, cut());
+        assert_eq!(sends(&state, name), unread, "{name} not returned");
+    }
+}
+
+#[test]
+fn a_quoted_comment_is_cut_to_its_first_line() {
+    assert_eq!(first_line("\n  Why?  \nBecause."), Some("Why?".into()));
+    assert_eq!(first_line(" \n"), None);
+    let long = "é".repeat(81);
+    assert_eq!(first_line(&long), Some(format!("{}…", "é".repeat(80))));
+    assert_eq!(first_line(&long[2..]), Some("é".repeat(80)));
 }
 
 /// What another window saved over may have been sent from there.

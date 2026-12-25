@@ -1,19 +1,22 @@
 name: Rust
+# GitHub lists a run that another one started at main's newest commit, so what
+# reads the runs takes the commit from here; see `tested` in scripts/github_runs.py.
+run-name: ${{ github.event_name == 'workflow_run' && format('Rust at {0}', github.event.workflow_run.head_sha) || 'Rust' }}
 
 # Builds, lints and tests the Rust lanes scripts/rust-ci covers, on main and for
 # a branch when asked. The other lanes, and every measurement, run on the build
-# host. rust-compile.yml says sooner whether main compiles.
+# host.
 on:
-  # Everything that lands is tested here, several landings in one run when they
-  # come faster than the lanes finish. tests/lane_reads.py holds the paths left
-  # out to what no lane builds or reads.
-  push:
+  # Main is tested at each commit rust-compile.yml found to compile, so that no
+  # run is spent on one that doesn't. Several landings share a run when they come
+  # faster than the lanes finish.
+  workflow_run:
+    workflows:
+      - Rust compile
+    types:
+      - completed
     branches:
       - main
-    paths-ignore:
-      - "docs/**.md"
-      - "website/**"
-      - "mobile/**"
   # `scripts/rust-ci request` asks for lanes at a branch's exact head. Only
   # someone who can write to the repository can.
   workflow_dispatch:
@@ -34,28 +37,38 @@ permissions:
 
 concurrency:
   # A started main run finishes, and GitHub replaces one that is only queued
-  # with the newest. Runs of main take turns by number in two groups, so that
-  # while one tests, what landed since already compiles. A dispatched run waits
-  # for, and replaces, no other.
+  # with the newest. Runs of main go by number in two groups, so that while one
+  # tests, what landed since can already compile. Any other run, dispatched or
+  # with nothing to test, waits for no other and replaces none; the job's `if`
+  # below has the same condition.
   group: >-
-    rust-${{ github.event_name != 'push' && github.run_id
-    || (endsWith(github.run_number, '0') || endsWith(github.run_number, '2') || endsWith(github.run_number, '4')
-    || endsWith(github.run_number, '6') || endsWith(github.run_number, '8')) && 'main-even'
-    || 'main-odd' }}
+    rust-${{ github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push'
+    && (github.event.workflow_run.run_attempt == 1 || github.event.workflow_run.head_sha == github.sha)
+    && ((endsWith(github.run_number, '0') || endsWith(github.run_number, '2') || endsWith(github.run_number, '4')
+    || endsWith(github.run_number, '6') || endsWith(github.run_number, '8')) && 'main-even' || 'main-odd')
+    || github.run_id }}
 
 env:
   RUSTUP_TOOLCHAIN: 1.93.0
   RUSTUP_AUTO_INSTALL: "0"
   PYTHONDONTWRITEBYTECODE: "1"
 
-# Every job checks out the event's own commit. Nothing here has a secret. Each
-# lane is one job, and starts from what main's last run of it built, which only
-# a push to main leaves: no branch can put anything into another's build.
+# Every job checks out the commit that compiled, or the dispatched branch's own.
+# Nothing here has a secret. Each lane is one job, and starts from what main's
+# last run of it built, which only a run of main leaves: no branch can put
+# anything into another's build.
 jobs:
   lane:
     name: Rust ${{ matrix.lane }}
     runs-on: ubuntu-24.04
+    # `Rust compile` run again for a commit main has left behind would put that
+    # commit after newer ones, so it is tested again only while it is the newest.
+    if: >-
+      github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push'
+      && (github.event.workflow_run.run_attempt == 1 || github.event.workflow_run.head_sha == github.sha)
     timeout-minutes: 60
+    env:
+      TESTED: ${{ github.event.workflow_run.head_sha || github.sha }}
     strategy:
       fail-fast: false
       matrix:
@@ -70,6 +83,7 @@ jobs:
       - name: Check out the tested revision
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
+          ref: ${{ env.TESTED }}
           fetch-depth: 2
           persist-credentials: false
 
@@ -250,7 +264,7 @@ jobs:
         id: source
         if: steps.plan.outputs.needed == 'true' && !cancelled()
         run: |
-          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-parse HEAD)" = "$TESTED"
           git diff --exit-code
           git diff --cached --exit-code
 
@@ -259,7 +273,7 @@ jobs:
       # and where no build started there may be none, which would replace a good one.
       - name: Pack the build output for later runs
         id: keep
-        if: steps.build.outcome != 'skipped' && steps.source.outcome == 'success' && github.event_name == 'push' && !cancelled()
+        if: steps.build.outcome != 'skipped' && steps.source.outcome == 'success' && github.event_name == 'workflow_run' && !cancelled()
         timeout-minutes: 2
         continue-on-error: true
         run: python3 -I -B scripts/rust-ci keep ${{ matrix.lane }} "$RUNNER_TEMP/warm"

@@ -679,8 +679,7 @@ impl Cagents {
     ) -> TerminalPaneProps {
         let card = self.card_state(id);
         let chrome = self.card_chrome.get(&id);
-        let attention =
-            self.sidebar_state.has_card_update(id) && (!focused || self.hover_focused(id));
+        let attention = self.pane_needs_you(id, focused);
         let card_focused = self.pane_takes_keys(id, focused);
         let closing_terminal =
             self.terminal_close_state.closed_cards.contains(&id) || self.terminal_close_pending(id);
@@ -941,10 +940,20 @@ mod tests {
         step(&app, &mut tree);
         assert_eq!(terminal_pane_builds() - before, 1);
 
-        // Marking attention on unfocused `first` invalidates ONLY `first`.
+        // Plain news on unfocused `first` frames no pane and rebuilds none.
         let before = terminal_pane_builds();
         app.sidebar_state
             .restore_unread_updates(std::collections::BTreeMap::from([(first, None)]));
+        step(&app, &mut tree);
+        assert_eq!(terminal_pane_builds() - before, 0);
+
+        // Its failure frames it, which invalidates ONLY `first`.
+        let before = terminal_pane_builds();
+        app.sidebar_state
+            .set_failures(std::collections::BTreeMap::from([(
+                first,
+                crate::agent::standing::Failure::Failed,
+            )]));
         step(&app, &mut tree);
         assert_eq!(terminal_pane_builds() - before, 1);
 
