@@ -240,7 +240,7 @@ impl CloseSafetyShell {
         // rather than mistaking shell setup or echoed input for live work.
         let mut child = None;
         self.wait_for("child running sleep", || {
-            child = matching_job(pid, "sleep");
+            child = matching_job(pid, Some("sleep"));
             child.is_some()
         });
         #[cfg(target_os = "linux")]
@@ -443,7 +443,7 @@ fn ordinary_shutdown_resumes_an_already_stopped_jobs_hangup_handler() {
         // to stopped jobs can't be what resumes it, and it exits once the job
         // does, which ends the grace there.
         b"trap 'while kill -0 $(cat child.pid) 2>/dev/null; do sleep 0.05; done; exit 0' HUP; bash -c 'trap \"printf hup > stopped-hup; exit 0\" HUP; echo $$ > child.pid; while :; do sleep 0.05; done' &\n",
-        "bash",
+        Some("bash"),
     );
     shell
         .terminal
@@ -535,7 +535,7 @@ fn ordinary_shutdown_allows_a_background_jobs_hangup_handler_to_finish() {
     let child = shutdown_job(
         &shell,
         b"trap 'exit 3' HUP; bash -c 'trap \"printf hup > graceful-hup; exit 0\" HUP; echo $$ > child.pid; printf READY_GRACEFUL; while :; do sleep 0.05; done' &\n",
-        "bash",
+        Some("bash"),
     );
     let started = Instant::now();
     let outcome = shell.terminal.shutdown();
@@ -610,7 +610,7 @@ os.execl("/bin/sleep", "sleep", "60")
         .unwrap();
         b"/usr/bin/python3 setsid.py; printf 'READY_%s\\n' FORKED\n"
     };
-    let outside = shutdown_job(&shell, command, "sleep");
+    let outside = shutdown_job(&shell, command, Some("sleep"));
     // Until the process that forked it exits, it is that job's child.
     shell.wait_for_text("READY_FORKED");
     let started = Instant::now();
@@ -767,13 +767,7 @@ while time.monotonic() < deadline and not pathlib.Path("finish").exists():
     let child = shutdown_job(
         shell,
         b"/usr/bin/python3 job.py </dev/null >/dev/null 2>&1 &\n",
-        Path::new("/usr/bin/python3")
-            .canonicalize()
-            .unwrap()
-            .file_name()
-            .unwrap()
-            .to_str()
-            .unwrap(),
+        None,
     );
     shell
         .terminal
@@ -882,12 +876,7 @@ while time.monotonic() < deadline:
 "#,
     )
     .unwrap();
-    let python = Path::new("/usr/bin/python3").canonicalize().unwrap();
-    let child = shutdown_job(
-        shell,
-        b"/usr/bin/python3 job.py &\n",
-        python.file_name().unwrap().to_str().unwrap(),
-    );
+    let child = shutdown_job(shell, b"/usr/bin/python3 job.py &\n", None);
     let pid = child.0.pid() as libc::pid_t;
     let events = shell.terminal.events();
     shell.terminal.input(b"exit 3\n").unwrap();
@@ -967,7 +956,7 @@ fn assert_cleanup_obligation_retained(redirect_job_io: bool) {
         shutdown_job(
             shell,
             b"sh -c 'trap \"\" HUP; echo $$ > child.pid; exec sleep 60' </dev/null >/dev/null 2>&1 &\n",
-            "sleep",
+            Some("sleep"),
         )
     } else {
         shutdown_background_job(shell)
@@ -1116,7 +1105,7 @@ fn shutdown_background_job(shell: &CloseSafetyShell) -> ShutdownJob {
     shutdown_job(
         shell,
         b"trap 'exit 3' HUP; sh -c 'trap \"\" HUP; echo $$ > child.pid; exec sleep 60' &\n",
-        "sleep",
+        Some("sleep"),
     )
 }
 
@@ -1146,7 +1135,11 @@ fn pin_shutdown_process(pid: libc::pid_t) -> ShutdownJob {
     )
 }
 
-fn shutdown_job(shell: &CloseSafetyShell, command: &[u8], executable: &str) -> ShutdownJob {
+/// Runs `command` in the background and pins the job it records in
+/// `child.pid`: once that runs `executable`, for a job whose shell records it
+/// before becoming the job. One that records itself is already what it will
+/// be, and on a Mac python3 is a stand-in for an executable of another name.
+fn shutdown_job(shell: &CloseSafetyShell, command: &[u8], executable: Option<&str>) -> ShutdownJob {
     shell.terminal.input(command).unwrap();
     let mut child = None;
     shell.wait_for("background job readiness", || {
@@ -1162,9 +1155,14 @@ fn shutdown_job(shell: &CloseSafetyShell, command: &[u8], executable: &str) -> S
     child.unwrap()
 }
 
-fn matching_job(pid: libc::pid_t, executable: &str) -> Option<ShutdownJob> {
+fn matching_job(pid: libc::pid_t, executable: Option<&str>) -> Option<ShutdownJob> {
     let pin = crate::pinned_process::PinnedProcess::open(pid as u32).ok()?;
-    (pin.executable().ok()?.file_name() == Some(OsStr::new(executable))).then(|| ShutdownJob(pin))
+    if let Some(executable) = executable
+        && pin.executable().ok()?.file_name() != Some(OsStr::new(executable))
+    {
+        return None;
+    }
+    Some(ShutdownJob(pin))
 }
 
 #[cfg(target_os = "linux")]
@@ -1411,7 +1409,7 @@ fn retained_natural_cleanup_with_redirected_job_asks_then_stops_it() {
     let job = shutdown_job(
         &shell,
         b"trap '' HUP; sh -c 'trap \"\" HUP; echo $$ > child.pid; exec sleep 60' </dev/null >/dev/null 2>&1 &\n",
-        "sleep",
+        Some("sleep"),
     );
     shell.terminal.input(b"exit 0\n").unwrap();
     shell.wait_for("natural cleanup retention after PTY EOF", || {
@@ -1464,7 +1462,7 @@ fn a_terminal_completes_once_what_its_program_left_running_ends() {
     let job = shutdown_job(
         &shell,
         b"trap '' HUP; sh -c 'trap \"\" HUP; echo $$ > child.pid; exec sleep 60' </dev/null >/dev/null 2>&1 &\n",
-        "sleep",
+        Some("sleep"),
     );
     shell.terminal.input(b"exit 3\n").unwrap();
     shell.wait_for("natural cleanup retention after PTY EOF", || {
@@ -1492,7 +1490,7 @@ fn abandoning_retained_natural_cleanup_retires_terminal_and_leaves_job_running()
     let job = shutdown_job(
         &shell,
         b"trap '' HUP; sh -c 'trap \"\" HUP; echo $$ > child.pid; exec sleep 60' </dev/null >/dev/null 2>&1 &\n",
-        "sleep",
+        Some("sleep"),
     );
     shell.terminal.input(b"exit 0\n").unwrap();
     shell.wait_for("natural cleanup retention after PTY EOF", || {

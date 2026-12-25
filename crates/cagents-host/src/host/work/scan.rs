@@ -994,6 +994,9 @@ mod tests {
         let root = directory.path().join("repo");
         std::fs::create_dir(&root).unwrap();
         git(&root, &["init", "-q"]);
+        // What Git starts after a commit removes the records of worktrees it
+        // finds unfinished, also of one that is just being added.
+        git(&root, &["config", "maintenance.auto", "false"]);
         git(&root, &["config", "user.email", "me@example.com"]);
         std::fs::write(root.join("README"), "one\n").unwrap();
         std::fs::write(root.join(".gitignore"), "node_modules/\n").unwrap();
