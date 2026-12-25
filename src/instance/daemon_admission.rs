@@ -331,25 +331,41 @@ fn fence_holder(runtime: &Path) -> io::Result<FenceHolder> {
     }
 }
 
-/// Whether an ordinary launch at this instance's local socket would compete
-/// with an update. A daemon admission remains waitable; only authenticated
-/// inherited authority may start a daemon through an update's own fence.
-pub(crate) fn daemon_launch_is_updating(socket: &Path) -> io::Result<bool> {
+/// Who holds the launch fence for a local daemon socket.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DaemonLaunchFence {
+    Free,
+    Admission,
+    Update,
+}
+
+/// Who holds the launch fence for `socket`, when `socket` is this instance's
+/// local daemon socket and this process did not inherit an authenticated fence.
+pub(crate) fn daemon_launch_fence(socket: &Path) -> io::Result<DaemonLaunchFence> {
     let Some(runtime) = runtime_base()? else {
-        return Ok(false);
+        return Ok(DaemonLaunchFence::Free);
     };
     if socket
         != runtime
             .join(runtime_subdirectory())
             .join(crate::terminal_ipc::SOCKET_FILE_NAME)
     {
-        return Ok(false);
+        return Ok(DaemonLaunchFence::Free);
     }
     let runtime = runtime_directory()?;
     if inherited_fence()?.is_some() {
-        return Ok(false);
+        return Ok(DaemonLaunchFence::Free);
     }
-    Ok(matches!(fence_holder(&runtime)?, FenceHolder::Update))
+    Ok(match fence_holder(&runtime)? {
+        FenceHolder::Nobody(_) => DaemonLaunchFence::Free,
+        FenceHolder::Admission => DaemonLaunchFence::Admission,
+        FenceHolder::Update => DaemonLaunchFence::Update,
+    })
+}
+
+#[cfg(test)]
+fn daemon_launch_is_updating(socket: &Path) -> io::Result<bool> {
+    Ok(daemon_launch_fence(socket)? == DaemonLaunchFence::Update)
 }
 
 /// The daemon did not finish its admission within a starting window's wait.
@@ -1267,6 +1283,58 @@ mod tests {
         assert_eq!(
             owned_lock(&path, libc::LOCK_EX | libc::LOCK_NB).is_ok(),
             cfg!(target_os = "linux")
+        );
+    }
+
+    #[test]
+    fn daemon_launch_fence_distinguishes_free_admission_and_update() {
+        const CHILD: &str = "CAGENTS_TEST_DAEMON_LAUNCH_FENCE";
+        if env::var_os(CHILD).is_some() {
+            let runtime = runtime_directory().unwrap();
+            let socket = runtime
+                .join(runtime_subdirectory())
+                .join(crate::terminal_ipc::SOCKET_FILE_NAME);
+            let unrelated = runtime
+                .join("unrelated-instance")
+                .join(crate::terminal_ipc::SOCKET_FILE_NAME);
+
+            let fence = |path| daemon_launch_fence(path).unwrap();
+
+            assert_eq!(fence(&socket), DaemonLaunchFence::Free);
+            assert_eq!(fence(&unrelated), DaemonLaunchFence::Free);
+
+            let admission = AdmissionFence::acquire().unwrap();
+            assert_eq!(fence(&socket), DaemonLaunchFence::Admission);
+            assert_eq!(fence(&unrelated), DaemonLaunchFence::Free);
+            drop(admission);
+            assert_eq!(fence(&socket), DaemonLaunchFence::Free);
+
+            let update = UiUpdateGuard::acquire().unwrap();
+            assert_eq!(fence(&socket), DaemonLaunchFence::Update);
+            assert_eq!(fence(&unrelated), DaemonLaunchFence::Free);
+            drop(update);
+            assert_eq!(fence(&socket), DaemonLaunchFence::Free);
+            return;
+        }
+        let runtime = tempfile::tempdir().unwrap();
+        let name = std::thread::current().name().unwrap().to_owned();
+        let mut command = process::Command::new(env::current_exe().unwrap());
+        command
+            .args(["--exact", &name, "--nocapture"])
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", runtime.path())
+            .env("XDG_RUNTIME_DIR", runtime.path())
+            .env(CHILD, "1");
+        if let Some(authority) = env::var_os(crate::agent_execution::AUTHORITY_ENV) {
+            command.env(crate::agent_execution::AUTHORITY_ENV, authority);
+        }
+        let output = command.output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
         );
     }
 }

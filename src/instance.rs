@@ -70,7 +70,7 @@ pub use daemon_admission::DaemonAdmissionGuard;
 pub use daemon_admission::DaemonStillStarting;
 #[doc(hidden)]
 pub use daemon_admission::inherit_daemon_fence;
-pub(crate) use daemon_admission::{LaunchFence, daemon_launch_is_updating};
+pub(crate) use daemon_admission::{DaemonLaunchFence, LaunchFence, daemon_launch_fence};
 
 pub use crate::instance_identity::{
     APPLICATION_NAME, DEVELOPMENT_INSTANCE_ENV, IS_DEVELOPMENT, NAME, RUNTIME_SUBDIRECTORY,

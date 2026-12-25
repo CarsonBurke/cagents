@@ -753,9 +753,15 @@ fn join_selected_daemon(
     })
 }
 
-fn launch_is_updating(socket: &Path) -> Result<bool, HostedTerminalStartError> {
-    crate::instance::daemon_launch_is_updating(socket)
+fn launch_fence(
+    socket: &Path,
+) -> Result<crate::instance::DaemonLaunchFence, HostedTerminalStartError> {
+    crate::instance::daemon_launch_fence(socket)
         .map_err(|error| HostedTerminalStartError::HostStartup(error.to_string()))
+}
+
+fn launch_is_updating(socket: &Path) -> Result<bool, HostedTerminalStartError> {
+    Ok(launch_fence(socket)? == crate::instance::DaemonLaunchFence::Update)
 }
 
 fn refuse_update_launch(socket: &Path) -> Result<(), HostedTerminalStartError> {
@@ -1057,6 +1063,28 @@ fn another_daemon_holds_lease(socket: &Path) -> Result<bool, HostedTerminalStart
             .map_err(|error| HostedTerminalStartError::HostStartup(error.to_string()))?)
 }
 
+/// Whether another daemon this process didn't hand its own lease to is
+/// currently admitting or already holds the lease.
+///
+/// `fence` must be probed before checking the lease: a starting daemon takes
+/// `HostLease` while still holding `AdmissionFence`, so seeing `Free` here and
+/// then checking `HostLease` cannot miss the handoff between the two locks.
+fn another_daemon_is_starting(
+    socket: &Path,
+    fence: crate::instance::DaemonLaunchFence,
+) -> Result<bool, HostedTerminalStartError> {
+    if crate::daemon::lease_handoff::has_inherited_lease()
+        .map_err(|error| HostedTerminalStartError::HostStartup(error.to_string()))?
+    {
+        return Ok(false);
+    }
+    if fence == crate::instance::DaemonLaunchFence::Admission {
+        return Ok(true);
+    }
+    crate::daemon::HostLease::is_held_at(socket)
+        .map_err(|error| HostedTerminalStartError::HostStartup(error.to_string()))
+}
+
 fn daemon_startup_ready(
     socket: &Path,
     timeout: Duration,
@@ -1085,11 +1113,16 @@ fn daemon_startup_ready(
             });
         }
     }
-    refuse_update_launch(socket)?;
+    let fence = launch_fence(socket)?;
+    if fence == crate::instance::DaemonLaunchFence::Update {
+        return Err(HostedTerminalStartError::UpdateInProgress(
+            crate::instance::UpdateInProgress,
+        ));
+    }
     if let Some(status) = child_status {
-        // A concurrent launch can win the lease while our child exits. Its
-        // listener may not be bound yet; the lease proves its ownership.
-        if !another_daemon_holds_lease(socket)? {
+        // A concurrent launch can win admission or the lease while our child
+        // exits. Either lock proves another daemon is already starting.
+        if !another_daemon_is_starting(socket, fence)? {
             return Err(HostedTerminalStartError::HostExited {
                 path: socket.to_owned(),
                 status,

@@ -1660,3 +1660,89 @@ fn a_refused_update_of_another_boot_says_when_and_how_to_go_on_without_it() {
     let command = told.find(&command).unwrap();
     assert!(safe < command, "{told}");
 }
+
+#[test]
+fn exited_launcher_waits_for_concurrent_admission_before_host_lease() {
+    const CHILD: &str = "CAGENTS_TEST_CONCURRENT_ADMISSION_WAIT";
+    if std::env::var_os(CHILD).is_some() {
+        use std::os::unix::process::ExitStatusExt;
+
+        let runtime = PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR").unwrap());
+        let socket = runtime
+            .join(crate::instance::runtime_subdirectory())
+            .join(crate::terminal_ipc::SOCKET_FILE_NAME);
+        std::fs::create_dir(socket.parent().unwrap()).unwrap();
+        let timeout = Duration::from_secs(35);
+        let loser = Some(ExitStatus::from_raw(1 << 8));
+
+        let admission = crate::instance::AdmissionFence::acquire().unwrap();
+        assert!(!crate::daemon::HostLease::is_held_at(&socket).unwrap());
+        assert!(
+            daemon_startup_ready(&socket, timeout, Duration::from_secs(1), loser)
+                .unwrap()
+                .is_none(),
+            "an exited loser must wait while a concurrent admission holds the fence"
+        );
+        assert!(matches!(
+            daemon_startup_ready(&socket, timeout, timeout, loser),
+            Err(HostedTerminalStartError::HostReadyTimeout { .. })
+        ));
+        drop(admission);
+
+        assert!(matches!(
+            daemon_startup_ready(&socket, timeout, Duration::from_secs(1), loser),
+            Err(HostedTerminalStartError::HostExited { .. })
+        ));
+
+        let admission = crate::instance::AdmissionFence::acquire().unwrap();
+        let (launched_tx, launched_rx) = mpsc::channel();
+        let winner_socket = socket.clone();
+        let winner = thread::spawn(move || {
+            launched_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            // Let the loser exit and poll while only AdmissionFence is held.
+            thread::sleep(Duration::from_millis(80));
+            let lease = hold_startup_lease(&winner_socket);
+            let listener = crate::descriptor::bind(&winner_socket).unwrap();
+            drop(admission);
+            (lease, listener)
+        });
+        let mut attempts = Vec::new();
+        let stream = start_daemon_at(
+            &socket,
+            Duration::from_secs(10),
+            Path::new("fixture-daemon"),
+            true,
+            reserve_daemon_reaper,
+            |scoped| {
+                attempts.push(scoped);
+                let _ = launched_tx.send(());
+                Command::new("false").spawn()
+            },
+        )
+        .unwrap();
+        drop(stream);
+        let (_lease, _listener) = winner.join().unwrap();
+        assert_eq!(attempts, [true]);
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let name = std::thread::current().name().unwrap().to_owned();
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command
+        .args(["--exact", &name, "--nocapture"])
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", root.path())
+        .env("XDG_RUNTIME_DIR", root.path())
+        .env(CHILD, "1");
+    if let Some(authority) = std::env::var_os(crate::agent_execution::AUTHORITY_ENV) {
+        command.env(crate::agent_execution::AUTHORITY_ENV, authority);
+    }
+    let output = command.output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}

@@ -1959,3 +1959,295 @@ fn handoff_survives_cli_forwarding_and_successor_exit_without_leaking_to_childre
         let _manual_restart = HostLease::acquire(&paths, &proof()).unwrap();
     }
 }
+
+#[cfg(feature = "host")]
+#[test]
+fn concurrent_readers_wait_out_stale_pid_and_truncation_during_host_lease_acquire() {
+    use std::{sync::mpsc, time::Duration};
+
+    let root = tempdir().unwrap();
+    let paths = paths(root.path().join("runtime"));
+    prepare_runtime_directory(&paths.directory).unwrap();
+
+    let mut dead = std::process::Command::new("true").spawn().unwrap();
+    let dead_pid = dead.id();
+    assert!(dead.wait().unwrap().success());
+
+    let mut old_proof = proof();
+    old_proof.boot_id = read_boot_id().unwrap();
+    let mut new_proof = old_proof.clone();
+    new_proof.host_incarnation = HostIncarnation::new("new-incarnation");
+
+    fs::write(
+        &paths.lock,
+        lock_owner_bytes(dead_pid, &old_proof, DaemonTurn::FIRST).unwrap(),
+    )
+    .unwrap();
+    fs::set_permissions(&paths.lock, fs::Permissions::from_mode(PRIVATE_FILE_MODE)).unwrap();
+
+    let (arrived_tx, arrived_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let writer_paths = paths.clone();
+    let writer_proof = new_proof.clone();
+    let writer = std::thread::spawn(move || {
+        HostLease::acquire_before_owner_write(&writer_paths, &writer_proof, None, |_, _| {
+            arrived_tx.send(()).unwrap();
+            let _ = release_rx.recv_timeout(Duration::from_secs(5));
+            Ok(())
+        })
+    });
+
+    arrived_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    // `cagentsd.lock` is exclusively held while still naming the dead predecessor.
+    assert!(HostLease::is_held(&paths).unwrap());
+
+    let (alive_tx, alive_rx) = mpsc::channel();
+    let alive_paths = paths.clone();
+    let alive_reader = std::thread::spawn(move || {
+        alive_tx
+            .send(daemon_process_alive_at(&alive_paths))
+            .unwrap();
+    });
+
+    let (owner_tx, owner_rx) = mpsc::channel();
+    let owner_lock = paths.lock.clone();
+    let owner_proof = new_proof.clone();
+    let owner_reader = std::thread::spawn(move || {
+        owner_tx
+            .send(lease_owner(&owner_lock, &owner_proof))
+            .unwrap();
+    });
+
+    let (exe_tx, exe_rx) = mpsc::channel();
+    let exe_paths = paths.clone();
+    let exe_reader = std::thread::spawn(move || {
+        exe_tx.send(running_executable_at(&exe_paths)).unwrap();
+    });
+
+    // Readers must wait while owner publication is still in flight.
+    assert!(matches!(
+        alive_rx.recv_timeout(Duration::from_millis(25)),
+        Err(mpsc::RecvTimeoutError::Timeout)
+    ));
+    assert!(matches!(
+        owner_rx.try_recv(),
+        Err(mpsc::TryRecvError::Empty)
+    ));
+    assert!(matches!(exe_rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
+
+    release_tx.send(()).unwrap();
+    let lease = writer.join().unwrap().unwrap();
+    let alive = alive_rx
+        .recv_timeout(Duration::from_secs(5))
+        .unwrap()
+        .unwrap();
+    let owner = owner_rx
+        .recv_timeout(Duration::from_secs(5))
+        .unwrap()
+        .unwrap();
+    let executable = exe_rx
+        .recv_timeout(Duration::from_secs(5))
+        .unwrap()
+        .unwrap();
+    assert!(alive);
+    assert_eq!(owner, std::process::id());
+    assert!(executable.is_some());
+    alive_reader.join().unwrap();
+    owner_reader.join().unwrap();
+    exe_reader.join().unwrap();
+    drop(lease);
+}
+
+#[test]
+fn reader_rides_out_transient_empty_lock_and_preserves_permanent_empty_error() {
+    use std::{
+        os::unix::fs::FileExt,
+        time::{Duration, Instant},
+    };
+
+    let root = tempdir().unwrap();
+    let paths = paths(root.path().join("runtime"));
+    prepare_runtime_directory(&paths.directory).unwrap();
+
+    // Transiently empty held lock without `cagentsd.owner.lock`: reader rides
+    // out the brief truncation window once the writer populates the record.
+    let file = OpenOptions::new()
+        .create_new(true)
+        .read(true)
+        .write(true)
+        .mode(PRIVATE_FILE_MODE)
+        .custom_flags(LOCK_OPEN_FLAGS | libc::O_CLOEXEC)
+        .open(&paths.lock)
+        .unwrap();
+    let held = instance::owned_file_lock(file, libc::LOCK_EX | libc::LOCK_NB).unwrap();
+    let record = serde_json::to_vec(&serde_json::json!({
+        "pid": std::process::id(),
+        "proof": proof(),
+    }))
+    .unwrap();
+    let mut reader = OpenOptions::new()
+        .read(true)
+        .custom_flags(LOCK_OPEN_FLAGS | libc::O_CLOEXEC)
+        .open(&paths.lock)
+        .unwrap();
+    let mut retries = 0;
+    let stored: StoredLockMetadata =
+        read_lock_metadata_while_held_with(&mut reader, Duration::from_secs(5), |_| {
+            retries += 1;
+            if retries == 1 {
+                held.write_all_at(&record, 0).unwrap();
+            }
+        })
+        .unwrap();
+    assert_eq!(retries, 1);
+    assert_eq!(stored.pid, std::process::id());
+    assert!(daemon_process_alive_at(&paths).unwrap());
+
+    // Permanently empty held lock without `cagentsd.owner.lock` still fails
+    // with `PlatformError::LockMetadata(eof)` for remote status transition handling.
+    held.set_len(0).unwrap();
+    assert!(matches!(
+        daemon_process_alive_at(&paths),
+        Err(PlatformError::LockMetadata(error)) if error.is_eof()
+    ));
+
+    // Unheld `cagentsd.owner.lock` beside a `LeaseHandoff`-style dead-PID lock
+    // returns `Ok(false)` immediately without blocking on owner publication.
+    let mut dead = std::process::Command::new("true").spawn().unwrap();
+    let dead_pid = dead.id();
+    assert!(dead.wait().unwrap().success());
+    let owner_lock = OpenOptions::new()
+        .create_new(true)
+        .read(true)
+        .write(true)
+        .mode(PRIVATE_FILE_MODE)
+        .custom_flags(LOCK_OPEN_FLAGS | libc::O_CLOEXEC)
+        .open(owner_publish_lock_path(&paths.lock))
+        .unwrap();
+    drop(owner_lock);
+    let dead_record = format!("{{\"pid\":{dead_pid}}}\n");
+    held.set_len(0).unwrap();
+    held.write_all_at(dead_record.as_bytes(), 0).unwrap();
+
+    let started = Instant::now();
+    assert!(!daemon_process_alive_at(&paths).unwrap());
+    assert!(
+        started.elapsed() < Duration::from_millis(200),
+        "unheld owner lock beside a dead-PID handoff must not stall: {:?}",
+        started.elapsed()
+    );
+    drop(held);
+}
+
+#[cfg(feature = "host")]
+#[test]
+fn first_this_boot_survives_crash_before_epoch_is_settled() {
+    let root = tempdir().unwrap();
+    let paths = paths(root.path().join("runtime"));
+    let boot_a = HostSessionProof {
+        boot_id: BootId::new("00000000-0000-4000-8000-00000000000a"),
+        ..proof()
+    };
+    let boot_b = HostSessionProof {
+        boot_id: BootId::new("00000000-0000-4000-8000-00000000000b"),
+        ..proof()
+    };
+
+    // First start crashes before `open_instance_epoch` settles the boot epoch.
+    let lease1 = HostLease::acquire(&paths, &boot_a).unwrap();
+    assert!(lease1.first_this_boot());
+    drop(lease1);
+
+    // Retry on the same boot still sees `first_this_boot == true` until settled.
+    let lease2 = HostLease::acquire(&paths, &boot_a).unwrap();
+    assert!(lease2.first_this_boot());
+    settle_boot_epoch(&paths.directory);
+    drop(lease2);
+
+    // Subsequent start on the same boot sees `first_this_boot == false`.
+    let lease3 = HostLease::acquire(&paths, &boot_a).unwrap();
+    assert!(!lease3.first_this_boot());
+    drop(lease3);
+
+    // A new boot in a persistent runtime directory detects the boot change and
+    // preserves `first_this_boot` across a pre-settle crash too.
+    let lease4 = HostLease::acquire(&paths, &boot_b).unwrap();
+    assert!(lease4.first_this_boot());
+    drop(lease4);
+
+    let lease5 = HostLease::acquire(&paths, &boot_b).unwrap();
+    assert!(lease5.first_this_boot());
+    settle_boot_epoch(&paths.directory);
+    drop(lease5);
+
+    let lease6 = HostLease::acquire(&paths, &boot_b).unwrap();
+    assert!(!lease6.first_this_boot());
+    drop(lease6);
+}
+
+#[cfg(feature = "host")]
+#[test]
+fn older_daemon_lock_without_pending_marker_is_not_first_this_boot() {
+    let root = tempdir().unwrap();
+    let paths = paths(root.path().join("runtime"));
+    prepare_runtime_directory(&paths.directory).unwrap();
+
+    let mut dead = std::process::Command::new("true").spawn().unwrap();
+    let dead_pid = dead.id();
+    assert!(dead.wait().unwrap().success());
+
+    let boot_a = HostSessionProof {
+        boot_id: BootId::new("00000000-0000-4000-8000-00000000000a"),
+        ..proof()
+    };
+    fs::write(
+        &paths.lock,
+        lock_owner_bytes(dead_pid, &boot_a, DaemonTurn::FIRST).unwrap(),
+    )
+    .unwrap();
+    fs::set_permissions(&paths.lock, fs::Permissions::from_mode(PRIVATE_FILE_MODE)).unwrap();
+
+    let lease = HostLease::acquire(&paths, &boot_a).unwrap();
+    assert!(!lease.first_this_boot());
+    drop(lease);
+}
+
+#[cfg(feature = "host")]
+#[test]
+fn maintenance_before_first_daemon_preserves_first_this_boot() {
+    let root = tempdir().unwrap();
+    let same_boot = paths(root.path().join("same-boot"));
+    drop(HostLease::acquire_for_maintenance(&same_boot).unwrap());
+
+    let mut current = proof();
+    current.boot_id = read_boot_id().unwrap();
+    let lease = HostLease::acquire(&same_boot, &current).unwrap();
+    assert!(lease.first_this_boot());
+    settle_boot_epoch(&same_boot.directory);
+    drop(lease);
+
+    let second = HostLease::acquire(&same_boot, &current).unwrap();
+    assert!(!second.first_this_boot());
+    drop(second);
+
+    // A reboot in a persistent runtime directory after maintenance created a
+    // 0-byte `cagentsd.lock` also preserves `first_this_boot` across a crash.
+    let rebooted = paths(root.path().join("rebooted"));
+    drop(HostLease::acquire_for_maintenance(&rebooted).unwrap());
+    let next_boot = HostSessionProof {
+        boot_id: BootId::new("00000000-0000-4000-8000-00000000000c"),
+        ..proof()
+    };
+    let lease1 = HostLease::acquire(&rebooted, &next_boot).unwrap();
+    assert!(lease1.first_this_boot());
+    drop(lease1);
+
+    let lease2 = HostLease::acquire(&rebooted, &next_boot).unwrap();
+    assert!(lease2.first_this_boot());
+    settle_boot_epoch(&rebooted.directory);
+    drop(lease2);
+
+    let lease3 = HostLease::acquire(&rebooted, &next_boot).unwrap();
+    assert!(!lease3.first_this_boot());
+    drop(lease3);
+}

@@ -365,7 +365,7 @@ pub struct DaemonAdmission {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 struct StartupPublication {
     publication: Option<crate::update::LocalPublication>,
-    _admission: DaemonAdmission,
+    admission: DaemonAdmission,
     #[cfg(target_os = "macos")]
     recovered: Option<InstalledRestoration>,
 }
@@ -380,15 +380,19 @@ enum InstalledRestoration {
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn publish_restored_selection(host: &SharedHost, pending: &mut Option<StartupPublication>) {
+fn publish_restored_selection(
+    host: &SharedHost,
+    pending: &mut Option<StartupPublication>,
+    release_admission: bool,
+) -> Option<DaemonAdmission> {
     if pending.is_none() {
-        return;
+        return None;
     }
     use crate::terminal_ipc::StartupState;
     let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
     let readiness = state.startup_state_before_publication();
     if matches!(readiness, StartupState::Restoring { .. }) {
-        return;
+        return None;
     }
     let publication = pending.take().unwrap();
     // Linux keeps its established matched inspection route for retained work.
@@ -466,18 +470,23 @@ fn publish_restored_selection(host: &SharedHost, pending: &mut Option<StartupPub
     }
     state.set_publishing_startup(false);
     state.recheck_history_readers();
+    let admission = publication.admission;
+    drop(state);
+    let retained = if release_admission {
+        drop(admission);
+        None
+    } else {
+        Some(admission)
+    };
     #[cfg(target_os = "linux")]
+    if let Some(refresh) = refresh_editor_mime
+        && let Err(error) = std::thread::Builder::new()
+            .name("cagents-editor-mime".into())
+            .spawn(refresh)
     {
-        drop(state);
-        drop(publication._admission);
-        if let Some(refresh) = refresh_editor_mime
-            && let Err(error) = std::thread::Builder::new()
-                .name("cagents-editor-mime".into())
-                .spawn(refresh)
-        {
-            tracing::warn!(%error, "Could not schedule Ceditor file association refresh");
-        }
+        tracing::warn!(%error, "Could not schedule Ceditor file association refresh");
     }
+    retained
 }
 
 #[cfg(target_os = "macos")]
@@ -1589,6 +1598,7 @@ fn initialize_serving_host(
         .unwrap_or_else(|p| p.into_inner())
         .proof_handle();
     crate::lineage_birth::open_instance_epoch(&proof.boot_id, first_this_boot);
+    daemon::settle_boot_epoch(&paths.directory);
     // Before anything is launched or adopted: sessions launched through this
     // entry by an earlier daemon now run the CLI that speaks this protocol.
     if let Err(error) = crate::agent_execution::bundled::publish_serving_cli(&paths.directory) {
@@ -1740,10 +1750,6 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
     };
     #[cfg(not(target_os = "macos"))]
     let proof = daemon::new_host_session_proof()?;
-    // The lock outlives every daemon but not the runtime directory, which a
-    // reboot removes: without it no daemon of this instance ran this boot.
-    let first_this_boot = fs::symlink_metadata(&paths.lock)
-        .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
     let acquire_runtime = |inherited| {
         #[cfg(target_os = "macos")]
         if let Some(ready) = &ready_admission {
@@ -1762,6 +1768,7 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
                 .as_ref()
                 .is_some_and(|path| path.canonicalize().is_ok_and(|path| path == executable)));
     let lease = acquire_runtime(admission.lease.take())?;
+    let first_this_boot = lease.first_this_boot();
     // The lease excludes daemons only in this runtime directory. Before this
     // daemon restores, publishes or saves anything, it also claims the saved
     // data, which a daemon in another runtime directory may already serve.
@@ -2142,7 +2149,7 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
         }
     }
     #[cfg(all(test, target_os = "linux"))]
-    observe_fixture_startup("restore complete; release admission", None);
+    observe_fixture_startup("restore complete", None);
     #[cfg(target_os = "linux")]
     let local_publication = standby
         .as_mut()
@@ -2153,26 +2160,25 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
     });
     #[cfg(target_os = "linux")]
     let returning = false;
+    // Keep launch exclusion held until synchronous startup services finish and
+    // the accept loop is about to serve clients.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    let mut pending_publication = if local_publication.is_some() || returning {
+    let (mut pending_publication, deferred_admission) = if local_publication.is_some() || returning
+    {
         host.lifecycle().set_publishing_startup(true);
-        Some(StartupPublication {
+        let mut pending = Some(StartupPublication {
             publication: local_publication,
-            _admission: admission,
+            admission,
             #[cfg(target_os = "macos")]
             recovered: installed_restoration,
-        })
+        });
+        let retained = publish_restored_selection(&host, &mut pending, false);
+        (pending, retained)
     } else {
-        drop(admission);
-        None
+        (None, Some(admission))
     };
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    publish_restored_selection(&host, &mut pending_publication);
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    drop(admission);
-    #[cfg(all(test, target_os = "linux"))]
-    observe_fixture_startup("admission released", None);
-    crate::diagnostics::record(crate::diagnostics::Event::Ready);
+    let deferred_admission = Some(admission);
     // Restore has settled what an earlier boot left, so the claim needs to name
     // only this one. Until here, a start that ended passed the earlier on, and
     // one whose restore failed or was cut short still must.
@@ -2320,13 +2326,6 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
             .ok()
             .flatten()
     };
-    let mut schedule_service = if recovery_only || workspace_reopening(&host) {
-        None
-    } else {
-        schedules::start(&host)
-            .inspect_err(|error| tracing::warn!(%error, "scheduled runs are unavailable"))
-            .ok()
-    };
     #[cfg(all(test, target_os = "linux"))]
     observe_fixture_startup("starting Work board", None);
     let mut work_board = if recovery_only {
@@ -2357,39 +2356,6 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
             }
         }
     };
-
-    let mut account_refresh = None;
-    if !recovery_only {
-        match account_refresh::start(&host) {
-            Ok(refresh) => account_refresh = refresh,
-            Err(error) => {
-                tracing::warn!(%error, "automatic account routing usage will not refresh in the background");
-            }
-        }
-        if let Err(error) = agent_execution::account_workload::start(&host) {
-            tracing::warn!(%error, "how fast accounts are used will not be learned");
-        }
-        if let Err(error) = agent_execution::usage::start(&host) {
-            tracing::warn!(%error, "what conversations use will not be counted");
-        }
-        // The first daemon of a boot, if the person opted in, resumes what
-        // an earlier boot ran beside the accept loop.
-        let resume_host = Arc::downgrade(&host);
-        if let Err(error) = std::thread::Builder::new()
-            .name("cagents-resume-after-boot".into())
-            .spawn(move || agent_execution::resume_after_boot(resume_host))
-        {
-            tracing::warn!(%error, "sessions will not be resumed now that this computer started");
-        }
-    }
-    #[cfg(all(test, target_os = "linux"))]
-    observe_fixture_startup("startup services started", None);
-    if let Err(error) = chat::history_retirement::start(&host) {
-        tracing::warn!(%error, "Automatic history reader retirement is unavailable");
-    }
-    if let Err(error) = chat::capacity::provider_retirement::start(&host) {
-        tracing::warn!(%error, "Automatic idle provider retirement is unavailable");
-    }
     // Restoring a checkpoint above may hold the host for as long as its
     // inventory takes; from here on a hold that long is a deadlock.
     let mut stall_watch = match host.watch(lock::STALL_LIMIT) {
@@ -2415,6 +2381,55 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
     let mut accept_warned = false;
     let mut sealed_deliveries = None;
     let mut lifecycle = lifecycle::Lifecycle::new();
+    #[cfg(all(test, target_os = "linux"))]
+    observe_fixture_startup("startup services started", None);
+    drop(deferred_admission);
+    #[cfg(all(test, target_os = "linux"))]
+    observe_fixture_startup("admission released", None);
+    // Wake pre-admission services in case their initial pass saw our own
+    // startup fence and entered a retry backoff.
+    automations::wake(&host);
+    work::merged_notices::wake(&host);
+    // Start periodic and post-boot workers after releasing admission so none
+    // of them mistake our startup fence for an update.
+    let mut schedule_service = if recovery_only || workspace_reopening(&host) {
+        None
+    } else {
+        schedules::start(&host)
+            .inspect_err(|error| tracing::warn!(%error, "scheduled runs are unavailable"))
+            .ok()
+    };
+    let mut account_refresh = None;
+    if !recovery_only {
+        match account_refresh::start(&host) {
+            Ok(refresh) => account_refresh = refresh,
+            Err(error) => {
+                tracing::warn!(%error, "automatic account routing usage will not refresh in the background");
+            }
+        }
+        if let Err(error) = agent_execution::account_workload::start(&host) {
+            tracing::warn!(%error, "how fast accounts are used will not be learned");
+        }
+        if let Err(error) = agent_execution::usage::start(&host) {
+            tracing::warn!(%error, "what conversations use will not be counted");
+        }
+        // The first daemon of a boot, if the person opted in, resumes what
+        // an earlier boot ran beside the accept loop.
+        let resume_host = Arc::downgrade(&host);
+        if let Err(error) = std::thread::Builder::new()
+            .name("cagents-resume-after-boot".into())
+            .spawn(move || agent_execution::resume_after_boot(resume_host))
+        {
+            tracing::warn!(%error, "sessions will not be resumed now that this computer started");
+        }
+    }
+    if let Err(error) = chat::history_retirement::start(&host) {
+        tracing::warn!(%error, "Automatic history reader retirement is unavailable");
+    }
+    if let Err(error) = chat::capacity::provider_retirement::start(&host) {
+        tracing::warn!(%error, "Automatic idle provider retirement is unavailable");
+    }
+    crate::diagnostics::record(crate::diagnostics::Event::Ready);
     tracing::info!(
         instance = crate::instance::NAME,
         socket = %paths.socket.display(),
@@ -2448,7 +2463,7 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
     crate::update::settle_as_successor(host.proof().clone());
     loop {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
-        publish_restored_selection(&host, &mut pending_publication);
+        let _ = publish_restored_selection(&host, &mut pending_publication, true);
         #[cfg(target_os = "macos")]
         if pending_publication.is_none() {
             acknowledge_standby(standby.take());
@@ -3278,6 +3293,131 @@ mod tests {
             passed.try_recv(),
             Err(std::sync::mpsc::TryRecvError::Disconnected),
             "scope collection ran an extra pass during cancellation"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn admission_stays_held_until_startup_services_finish() {
+        use std::{
+            process::{Command, Stdio},
+            sync::{OnceLock, mpsc},
+        };
+
+        const CHILD: &str = "CAGENTS_TEST_ADMISSION_HELD_UNTIL_READY";
+        if std::env::var_os(CHILD).is_some() {
+            static PHASES: Mutex<Vec<(&'static str, bool)>> = Mutex::new(Vec::new());
+            static RELEASED: OnceLock<mpsc::Sender<Result<(), String>>> = OnceLock::new();
+
+            fn observe(phase: &'static str, _error: Option<&str>) {
+                if matches!(phase, "startup services started" | "admission released") {
+                    let runtime = crate::instance::runtime_directory().unwrap();
+                    let held = crate::instance::update_fence_held_in(&runtime).unwrap();
+                    PHASES.lock().unwrap().push((phase, held));
+                    if phase == "admission released"
+                        && let Some(released) = RELEASED.get()
+                    {
+                        let _ = released.send(Ok(()));
+                    }
+                }
+            }
+
+            let (released_tx, released_rx) = mpsc::channel();
+            RELEASED.set(released_tx.clone()).unwrap();
+            crate::fixture_startup::register(observe);
+
+            // SAFETY: this isolated subprocess is single-threaded before spawning `run`.
+            let admission = unsafe { prepare_daemon_admission() }.unwrap();
+            let (done_tx, done_rx) = mpsc::channel();
+            let host_thread = thread::spawn(move || {
+                let result = run(admission).map_err(|error| error.to_string());
+                let _ = released_tx.send(Err(format!(
+                    "host::run ended before releasing admission: {result:?}"
+                )));
+                let _ = done_tx.send(result);
+            });
+
+            released_rx
+                .recv_timeout(crate::test_timing::EVENTUALLY)
+                .unwrap()
+                .unwrap();
+            // SAFETY: `host::run` installed the SIGTERM handler before releasing admission.
+            assert_eq!(unsafe { libc::raise(libc::SIGTERM) }, 0);
+            done_rx
+                .recv_timeout(crate::test_timing::EVENTUALLY)
+                .unwrap()
+                .unwrap();
+            host_thread.join().unwrap();
+
+            let phases = PHASES.lock().unwrap().clone();
+            assert_eq!(
+                phases,
+                vec![
+                    ("startup services started", true),
+                    ("admission released", false),
+                ],
+                "admission fence must stay held through startup services and release before ready"
+            );
+            return;
+        }
+
+        struct FixtureChild(std::process::Child);
+        impl Drop for FixtureChild {
+            fn drop(&mut self) {
+                if self.0.try_wait().ok().flatten().is_none() {
+                    let _ = self.0.kill();
+                    let _ = self.0.wait();
+                }
+            }
+        }
+
+        let directory = tempfile::Builder::new().prefix("adm-").tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        for name in ["home", "run", "data", "config", "cache", "tmp"] {
+            fs::create_dir(root.join(name)).unwrap();
+            fs::set_permissions(root.join(name), fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let name = thread::current().name().unwrap().to_owned();
+        let stdout = root.join("test.stdout");
+        let stderr = root.join("test.stderr");
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
+            .args(["--exact", &name, "--nocapture", "--test-threads=1"])
+            .current_dir(&root)
+            .env_clear()
+            .env(CHILD, "1")
+            .env("HOME", root.join("home"))
+            .env("XDG_RUNTIME_DIR", root.join("run"))
+            .env("XDG_DATA_HOME", root.join("data"))
+            .env("XDG_CONFIG_HOME", root.join("config"))
+            .env("XDG_CACHE_HOME", root.join("cache"))
+            .env("TMPDIR", root.join("tmp"))
+            .env("PATH", "/usr/bin:/bin")
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(fs::File::create(&stdout).unwrap()))
+            .stderr(Stdio::from(fs::File::create(&stderr).unwrap()));
+        if let Some(authority) = std::env::var_os(crate::agent_execution::AUTHORITY_ENV) {
+            command.env(crate::agent_execution::AUTHORITY_ENV, authority);
+        }
+        let mut child = FixtureChild(command.spawn().unwrap());
+        let deadline = Instant::now() + crate::test_timing::EVENTUALLY * 2;
+        let status = loop {
+            if let Some(status) = child.0.try_wait().unwrap() {
+                break Some(status);
+            }
+            if Instant::now() >= deadline {
+                let _ = child.0.kill();
+                let _ = child.0.wait();
+                break None;
+            }
+            thread::sleep(Duration::from_millis(10));
+        };
+        let out = fs::read_to_string(&stdout).unwrap();
+        let err = fs::read_to_string(&stderr).unwrap();
+        assert!(
+            status.is_some_and(|status| status.success()),
+            "admission startup fixture failed/timed out:\n{out}\n{err}"
         );
     }
 }
