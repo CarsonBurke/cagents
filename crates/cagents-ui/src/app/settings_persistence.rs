@@ -446,7 +446,7 @@ impl Cagents {
         self.slots_ui.installed.hash(&mut stamp);
         self.durable.active_channel.hash(&mut stamp);
         self.active_workspace.hash(&mut stamp);
-        self.remembered_focus().hash(&mut stamp);
+        self.returns_to().hash(&mut stamp);
         stamp.finish()
     }
 

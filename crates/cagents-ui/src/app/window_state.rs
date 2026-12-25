@@ -271,6 +271,14 @@ impl WindowView {
     pub(super) fn read(saved: serde_json::Value) -> serde_json::Result<Self> {
         let mut view = <Self as serde::Deserialize>::deserialize(&saved)?;
         view.unknown = missing_from(saved, &serde_json::to_value(&view)?).map(Arc::new);
+        // Some of it may be known, under a name it had once. With both names
+        // the view couldn't be read.
+        if view.unknown.is_some()
+            && <Self as serde::Deserialize>::deserialize(&serde_json::to_value(Whole(&view))?)
+                .is_err()
+        {
+            view.unknown = None;
+        }
         Ok(view)
     }
 
