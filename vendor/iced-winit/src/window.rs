@@ -100,7 +100,7 @@ where
                 keyboard_layout: None,
                 state,
                 exit_on_close_request,
-                surface,
+                surface: Some(surface),
                 surface_version,
                 renderer,
                 mouse_interaction: mouse::Interaction::None,
@@ -248,7 +248,8 @@ where
     pub prev_dnd_destination_rectangles_count: usize,
     pub exit_on_close_request: bool,
     pub mouse_interaction: mouse::Interaction,
-    pub surface: C::Surface,
+    /// `None` while its graphics device is being replaced.
+    pub surface: Option<C::Surface>,
     pub surface_version: u64,
     pub renderer: P::Renderer,
     pub redraw_at: Option<Instant>,
@@ -303,6 +304,24 @@ where
 
     pub fn logical_size(&self) -> Size {
         self.state.logical_size()
+    }
+
+    /// Goes on with `compositor`, which replaces one whose device was lost.
+    /// The next frame draws the window in full.
+    pub(crate) fn replace_graphics(&mut self, compositor: &mut C) {
+        crate::recovery::discard(self.surface.take());
+        crate::recovery::discard(std::mem::replace(
+            &mut self.renderer,
+            compositor.create_renderer(),
+        ));
+
+        let size = self.state.physical_size();
+        self.surface = Some(compositor.create_surface(
+            self.raw.clone(),
+            size.width,
+            size.height,
+        ));
+        self.needs_draw = true;
     }
 
     pub fn request_redraw(&mut self, redraw_request: RedrawRequest) {

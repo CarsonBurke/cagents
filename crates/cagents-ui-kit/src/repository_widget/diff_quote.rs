@@ -3,7 +3,7 @@
 //! versions whole; a chat's has only what the agent reported of them, and
 //! writes its lines with the same functions.
 use super::diff_selection::{OLD, UNIFIED, line};
-use crate::diff_view::{DiffMode, DiffModel, DiffRowKind, FOLD_CONTEXT};
+use crate::diff_view::{DiffMode, DiffModel, DiffRowKind, FOLD_CONTEXT, PatchTarget};
 use crate::text_selection::document::Side;
 use std::fmt::Write as _;
 use std::ops::Range;
@@ -79,44 +79,140 @@ impl<'a> Lines<'a> {
         reference(self.numbers(), old_path, path, old)
     }
 
+    /// The selected removed and added lines, 0-based in their own texts.
+    fn changed(&self) -> [Vec<u32>; 2] {
+        let mut changed = [Vec::new(), Vec::new()];
+        for (old, new, changes) in self.numbers() {
+            if changes {
+                changed[0].extend(old.map(|line| line - 1));
+                changed[1].extend(new.map(|line| line - 1));
+            }
+        }
+        changed
+    }
+
+    /// How many added and removed lines are selected, as in "3 added and 1
+    /// removed line", or `None` when nothing is.
+    pub(super) fn count(&self) -> Option<String> {
+        let [removed, added] = self.changed().map(|lines| lines.len());
+        let lines = |count: usize| if count == 1 { "line" } else { "lines" };
+        match (added, removed) {
+            (0, 0) => None,
+            (added, 0) => Some(format!("{added} added {}", lines(added))),
+            (0, removed) => Some(format!("{removed} removed {}", lines(removed))),
+            (added, removed) => Some(format!(
+                "{added} added and {removed} removed {}",
+                lines(removed)
+            )),
+        }
+    }
+
+    /// Whether they are all the comparison's changes.
+    pub(super) fn takes_every_change(&self) -> bool {
+        let [removed, added] = self.changed();
+        let hunks = &self.model.hunks;
+        removed.len() == hunks.iter().map(|hunk| hunk.before.len()).sum::<usize>()
+            && added.len() == hunks.iter().map(|hunk| hunk.after.len()).sum::<usize>()
+    }
+
+    /// What making only the selected changes does to every line of the old
+    /// version, or what taking only them back does to every line of the new
+    /// one. A change that isn't selected stays as `target` has it. `None` when
+    /// the selection changes nothing.
+    fn edits(&self, target: PatchTarget) -> Option<Vec<Edit<'a>>> {
+        let [removed, added] = self.changed();
+        if removed.is_empty() && added.is_empty() {
+            return None;
+        }
+        let makes = target == PatchTarget::Before;
+        // Taking lines back leaves what making all the others would have made.
+        let made = |lines: &[u32], line: u32| lines.binary_search(&line).is_ok() == makes;
+        let old_lines: Vec<&str> = self.model.before.split_inclusive('\n').collect();
+        let new_lines: Vec<&str> = self.model.after.split_inclusive('\n').collect();
+        let mut lines = Vec::with_capacity(old_lines.len() + new_lines.len());
+        let mut at = 0;
+        for hunk in &self.model.hunks {
+            let start = hunk.before.start as usize;
+            lines.extend(old_lines[at..start].iter().copied().map(Edit::Keep));
+            let edits = replaced(
+                hunk.before
+                    .clone()
+                    .map(|line| (old_lines[line as usize], made(&removed, line))),
+                hunk.after
+                    .clone()
+                    .filter(|line| made(&added, *line))
+                    .map(|line| new_lines[line as usize]),
+            );
+            if makes {
+                lines.extend(edits);
+            } else {
+                let new = hunk
+                    .after
+                    .clone()
+                    .map(|line| (new_lines[line as usize], made(&added, line)));
+                take_back(&edits, new, &mut lines);
+            }
+            at = hunk.before.end as usize;
+        }
+        lines.extend(old_lines[at..].iter().copied().map(Edit::Keep));
+        Some(lines)
+    }
+
+    /// [`Self::edits`], unless a line without a line break would come to have
+    /// others after it: ending it would be a change nobody selected.
+    fn exact_edits(&self, target: PatchTarget) -> Result<Vec<Edit<'a>>, &'static str> {
+        let edits = self.edits(target).ok_or("No changed line is selected")?;
+        let mut left = edits.iter().filter_map(Edit::left).rev();
+        left.next();
+        if left.any(|line| !line.ends_with('\n')) {
+            return Err("Select the file’s last lines too: one has no line break");
+        }
+        Ok(edits)
+    }
+
+    /// The `@@` blocks that change `target`'s text by the selected lines
+    /// alone, for `git apply` to check and apply there, or why there are none.
+    pub(super) fn hunks(&self, target: PatchTarget) -> Result<String, &'static str> {
+        let mut hunks = String::new();
+        write_blocks(&mut hunks, [(0, self.exact_edits(target)?)]);
+        Ok(hunks)
+    }
+
+    /// The new version without the selected changes, as the byte range of it
+    /// to replace and the text replacing it.
+    pub(super) fn reversal(&self) -> Result<(Range<usize>, String), &'static str> {
+        let edits = self.exact_edits(PatchTarget::After)?;
+        let first = edits.iter().position(Edit::changes).unwrap_or(edits.len());
+        let last = edits
+            .iter()
+            .rposition(Edit::changes)
+            .map_or(first, |last| last + 1);
+        let length = |edits: &[Edit<'_>]| -> usize {
+            edits
+                .iter()
+                .map(|edit| match edit {
+                    Edit::Keep(line) | Edit::Remove(line) => line.len(),
+                    Edit::Add(_) => 0,
+                })
+                .sum()
+        };
+        let start = length(&edits[..first]);
+        let taken = &edits[first..last];
+        Ok((
+            start..start + length(taken),
+            taken.iter().filter_map(Edit::left).collect(),
+        ))
+    }
+
     /// A patch that makes only the selected changes to the old version. A
     /// removal that isn't selected is context, and an addition that isn't is
     /// left out. `None` when the selection changes nothing.
     pub(super) fn patch(&self, old_path: &Path, path: &Path) -> Option<String> {
-        let mut removed = Vec::new();
-        let mut added = Vec::new();
-        for (old, new, changed) in self.numbers() {
-            if changed {
-                removed.extend(old.map(|line| line - 1));
-                added.extend(new.map(|line| line - 1));
-            }
-        }
-        if removed.is_empty() && added.is_empty() {
-            return None;
-        }
-        let old_lines: Vec<&str> = self.model.before.split_inclusive('\n').collect();
-        let new_lines: Vec<&str> = self.model.after.split_inclusive('\n').collect();
-        let mut lines = Vec::with_capacity(old_lines.len() + added.len());
-        let mut at = 0;
-        for hunk in &self.model.hunks {
-            let start = hunk.before.start as usize;
-            lines.extend(old_lines[at..start].iter().map(|line| Edit::Keep(line)));
-            lines.extend(replaced(
-                hunk.before.clone().map(|line| {
-                    let selected = removed.binary_search(&line).is_ok();
-                    (old_lines[line as usize], selected)
-                }),
-                hunk.after
-                    .clone()
-                    .filter(|line| added.binary_search(line).is_ok())
-                    .map(|line| new_lines[line as usize]),
-            ));
-            at = hunk.before.end as usize;
-        }
-        lines.extend(old_lines[at..].iter().map(|line| Edit::Keep(line)));
+        let lines = self.edits(PatchTarget::Before)?;
+        let keeps = lines.iter().any(|edit| edit.left().is_some());
 
         let creates = self.model.absent[0];
-        let deletes = self.model.absent[1] && removed.len() == old_lines.len();
+        let deletes = self.model.absent[1] && !keeps;
         // A rename is a change of its own, which no selected line asks for.
         let name = if creates { path } else { old_path };
         let mode = if self.model.executable[usize::from(creates)] {
@@ -222,10 +318,43 @@ pub enum Edit<'a> {
     Add(&'a str),
 }
 
-impl Edit<'_> {
+impl<'a> Edit<'a> {
     const fn changes(&self) -> bool {
         !matches!(self, Self::Keep(_))
     }
+
+    /// The line, if the edit leaves one.
+    const fn left(&self) -> Option<&'a str> {
+        match *self {
+            Self::Keep(line) | Self::Add(line) => Some(line),
+            Self::Remove(_) => None,
+        }
+    }
+}
+
+/// Appends to `lines` what gets one change's `new` lines, each with whether it
+/// stays, to what `edits` makes of its old ones.
+fn take_back<'a>(
+    edits: &[Edit<'a>],
+    mut new: impl Iterator<Item = (&'a str, bool)>,
+    lines: &mut Vec<Edit<'a>>,
+) {
+    for edit in edits {
+        match *edit {
+            Edit::Keep(old) => lines.push(Edit::Add(old)),
+            Edit::Remove(_) => {}
+            Edit::Add(_) => {
+                for (line, stays) in new.by_ref() {
+                    if stays {
+                        lines.push(Edit::Keep(line));
+                        break;
+                    }
+                    lines.push(Edit::Remove(line));
+                }
+            }
+        }
+    }
+    lines.extend(new.map(|(line, _)| Edit::Remove(line)));
 }
 
 /// What the selected part of one change does to its `old` lines, each with
@@ -263,6 +392,12 @@ pub fn patch<'a>(
     runs: impl IntoIterator<Item = (usize, Vec<Edit<'a>>)>,
 ) -> String {
     let mut patch = header(path, mode, creates, deletes);
+    write_blocks(&mut patch, runs);
+    patch
+}
+
+/// The `@@` blocks of [`patch`].
+fn write_blocks<'a>(patch: &mut String, runs: impl IntoIterator<Item = (usize, Vec<Edit<'a>>)>) {
     let mut shift = 0;
     for (mut lead, lines) in runs {
         let old = |lines: &[Edit<'_>]| {
@@ -283,12 +418,11 @@ pub fn patch<'a>(
             let start = at + before.saturating_sub(FOLD_CONTEXT);
             let tail = (end + FOLD_CONTEXT).min(lines.len());
             lead += old(&lines[at..start]);
-            write_block(&mut patch, &lines[start..tail], lead, &mut shift);
+            write_block(patch, &lines[start..tail], lead, &mut shift);
             lead += old(&lines[start..tail]);
             at = tail;
         }
     }
-    patch
 }
 
 /// One `@@` block, whose first old line is `lead`. `shift` is how many lines

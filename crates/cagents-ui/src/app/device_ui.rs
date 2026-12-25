@@ -2410,6 +2410,7 @@ impl Cagents {
                 return self.update_device(Action::Open);
             }
             Action::OpenAt(path) => {
+                self.device_ui.panel = Panel::Files;
                 self.device_ui.path = path.display().to_string();
                 return self.update_device(Action::Open);
             }
@@ -2507,7 +2508,7 @@ impl Cagents {
                     saved: Some(blake3::hash(self.device_ui.original.as_bytes())),
                     unsaved: self.device_ui.dirty(),
                 };
-                return self.copy_device_file_to_system(path, Some(dialog));
+                return self.copy_device_file_to_system(path, dialog);
             }
             Action::OpenListedInSystemApp(name) => {
                 if !self.device_ui.open || self.modal_over_form_dialogs() {
@@ -2542,7 +2543,7 @@ impl Cagents {
                     saved: None,
                     unsaved: false,
                 };
-                return self.copy_device_file_to_system(path, Some(dialog));
+                return self.copy_device_file_to_system(path, dialog);
             }
             Action::Close => {
                 let was_open = self.device_ui.open;

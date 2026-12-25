@@ -45,28 +45,6 @@ reasoning and raw tool output, remove control sequences and bound the excerpt to
 never include secret field values. Observed CLI sessions can supply a chat
 name; cagents does not scrape their terminal screens for notification text.
 
-## How desktop notifications are delivered
-
-Updates from one chat coalesce briefly before desktop delivery; continuous
-updates wait at most two seconds. Unrelated chats have independent
-delivery schedules. Desktop replacement uses a stable chat identity;
-acknowledgement still uses the exact current journal notice. A stale acknowledgement
-cannot clear a later request. Replaced or acknowledged notices are withdrawn, and existing
-unread attention remains available in the application if desktop delivery fails.
-Channel and pane attention tooltips reuse the same bounded context when previews
-are enabled.
-
-Linux delivery uses the XDG notification portal. It supplies a title, plain body,
-Open action and an input-attention priority; the desktop notification server
-controls toast layout, truncation, sound and lock-screen presentation. Raising a
-Wayland window depends on the portal forwarding an activation token and the
-compositor accepting it. A backend that omits the token may route the chat
-without raising its window. These platform behaviors require native validation
-with the actual backend; a successful portal call alone does not prove that a
-toast was visible or a window was focused.
-
-Portal reference: [XDG Desktop Portal notifications](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.Notification.html).
-
 ## Notifications from another computer
 
 While a window works with a [device](devices.md), the device's notifications
@@ -131,8 +109,9 @@ cagents mobile notify status
 
 The daemon sends fresh, unacknowledged agent requests and failures. Use
 `cagents mobile notify set --finished true` to receive successful completion
-alerts too. A burst produces one alert. If the relay is unavailable, the daemon
-retries briefly and then drops the alert. The original notice stays in the
+alerts too. A burst produces one alert. Without a network, the daemon keeps
+trying for an hour and sends one alert for what is still unread. If the relay
+is busy or doesn't answer, it tries three times. The original notice stays in the
 daemon's attention list until it is acknowledged or resolved. Turning alerts
 off with `cagents mobile notify set --enabled false` discards pending relay
 work once the daemon observes the setting. A request already sent can still
@@ -217,3 +196,48 @@ share the pairing's private notification record. If that record is lost, the
 next push registration or `cagents mobile notify set --phone` makes a new one,
 and the other must be set up again: the app registers again when it next
 connects, and ntfy needs `set --phone` and `subscribe`.
+
+## How desktop notifications are delivered
+
+Updates from one chat coalesce briefly before desktop delivery; continuous
+updates wait at most two seconds. Unrelated chats have independent
+delivery schedules. Desktop replacement uses a stable chat identity;
+acknowledgement still uses the exact current journal notice. A stale acknowledgement
+cannot clear a later request. Replaced or acknowledged notices are withdrawn, and existing
+unread attention remains available in the application if desktop delivery fails.
+Channel and pane attention tooltips reuse the same bounded context when previews
+are enabled.
+
+Linux delivery uses the XDG notification portal. It supplies a title, plain body,
+Open action and an input-attention priority; the desktop notification server
+controls toast layout, truncation, sound and lock-screen presentation. Raising a
+Wayland window depends on the portal forwarding an activation token and the
+compositor accepting it. A backend that omits the token may route the chat
+without raising its window. These platform behaviors require native validation
+with the actual backend; a successful portal call alone does not prove that a
+toast was visible or a window was focused.
+
+Portal reference: [XDG Desktop Portal notifications](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.Notification.html).
+
+Chats use explicit provider turn outcomes. Terminal Codex sessions use main CLI rollout completion/cancellation
+records; Claude sessions use their exact main transcript's `end_turn` and
+PID-scoped waiting state. Unsupported providers or log formats remain activity
+indicators; idle alone never means success. Initial history is not announced.
+
+Attention and recent event identities are retained in a bounded private journal.
+Reconnects do not create one alert per window or replay historical completions.
+When the desktop is unavailable, attention remains visible on reopening. Events
+from the current daemon retry with bounded backoff, or when a window reconnects;
+restored historical records are never reannounced. A process
+crash between receipt, journal write and desktop acknowledgement can still lose
+or repeat an alert: desktop delivery and local persistence are not one transaction.
+
+OMP status comes from its terminal-title lifecycle, Codex from its local
+shared-daemon API, Claude from `agents --json` for the detected CLI and
+account, and native chats from provider protocol events. When evidence is
+unsupported or unavailable, status stays unknown; output volume alone never
+counts as working.
+
+Status queries are bounded, cached, run outside the terminal input loop, and
+never request snapshots of hidden terminals. Hidden terminals keep running
+without rendering.
