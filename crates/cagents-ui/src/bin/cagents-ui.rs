@@ -45,9 +45,7 @@ impl StartupTrouble {
     ];
 
     fn of(error: &(dyn std::error::Error + 'static)) -> Self {
-        if cagents::terminal_ipc::says_disk_is_full(&error.to_string())
-            || cagents::instance::daemon_had_no_disk_space(error)
-        {
+        if cagents::terminal_ipc::says_disk_is_full(&error.to_string()) {
             Self::DiskFull
         } else if cagents::instance::state_claim::state_in_use(error)
             .is_some_and(cagents::instance::state_claim::StateInUse::served_elsewhere)
@@ -1417,6 +1415,8 @@ mod startup_trouble_tests {
             assert_eq!(trouble, StartupTrouble::DiskFull);
             assert_eq!(trouble.words(reported).1, cagents::terminal_ipc::DISK_FULL);
         }
+        let daemon = cagents::terminal::HostedTerminalStartError::DiskFull;
+        assert_eq!(StartupTrouble::of(&daemon), StartupTrouble::DiskFull);
         let error: Box<dyn std::error::Error> = "no such file".into();
         assert_eq!(StartupTrouble::of(error.as_ref()), StartupTrouble::Failed);
     }
