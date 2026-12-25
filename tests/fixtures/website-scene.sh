@@ -2,20 +2,20 @@
 # The scene behind the website's screenshots: the website seed's ten projects,
 # three Claude Code accounts and one Codex account with usage to compare, a
 # channel where Claude Code fixes a token refresh race while Codex adds its
-# regression test, and a Work board with cards in Active, Started, In
-# review and Stale. Every login is an invented example.test address and every
+# regression test, and a Work board with cards in every column. What each
+# project is working on is written out in scripts/fixture_workspace/scenes.py.
+# Every login is an invented example.test address and every
 # path lies under the fixture's HOME, so the app shows it from ~.
 #
 # Run from a checkout on the build host, with CAGENTS_EVIDENCE_TASK naming a
 # scripts/native-evidence task (see "Native evidence" in docs/development.md):
 #
 #   scripts/native-evidence build after .
-#   tests/fixtures/website-scene.sh prepare     # once, with no session
+#   tests/fixtures/website-scene.sh prepare     # on the day, with no session
 #   scripts/native-evidence start after --width 3000 --height 1900 \
 #       --acp --codex tool-rows
 #   scripts/native-evidence nested niri msg output winit scale 2
 #   tests/fixtures/website-scene.sh live        # each session
-#   tests/fixtures/website-scene.sh board       # or this, for the Work board
 #   tests/fixtures/website-scene.sh automations # after live, for the dialog
 #   tests/fixtures/website-scene.sh cli         # after live, for the CLI frames
 #   tests/fixtures/website-scene.sh terminals   # or this, for agent terminals,
@@ -24,19 +24,26 @@
 #   tests/fixtures/website-scene.sh hero        # this instead of live
 #
 # `prepare` seeds the website profile, writes the provider homes, saves the
-# device build-server with projects and histories of its own and switches the offline forge on, so the app finds
-# avatars as it starts, then saves the seed. `live` writes the homes again, so
-# reset times count from now, dates the worktrees for the Work board
-# (website-scene.py board), links the two extra Claude Code accounts, names
-# them Work and Side project, Claude Code's own login Personal and Codex's
-# ChatGPT, and starts the channel's two chats, and a chat on the work account
-# in acme-api's feat-webhook-retries worktree. It prints the channel's id.
-# The chats finish their first turn within seconds and stay idle, so the
-# dark and light frames of a scene, taken one after the other from the same
-# window, show the same content. docs/fixtures.md ("The website
-# scene") explains how to switch theme between them. `board` only dates the
-# worktrees, for a session of the Work board alone: without live's chats, no
-# card's age is counted in minutes, so it reads the same in both frames. `cli`
+# device build-server with projects and histories of its own and switches the
+# offline forge on, so the app finds avatars as it starts, sets the dark theme
+# and what the usage meters count, then saves the seed. The seeded chats date
+# from then, so run it on the day of the pictures.
+#
+# `live` writes the homes again, so reset times count from now, dates the
+# worktrees for the Work board (website-scene.py board), links the two extra
+# Claude Code accounts, names them Work and Side project, Claude Code's own
+# login Personal and Codex's ChatGPT, and starts the channel's two chats, and
+# a chat on the work account in acme-api's feat-webhook-retries worktree.
+# Those finish their first turn within seconds and stay idle, so the dark and
+# light frames of a scene, taken one after the other from the same window,
+# show the same content. Then it starts agents for the board: Work's Claude
+# Code and Codex stay busy for 50 minutes, on acme-api's audit export and
+# billing-service's invoice PDFs, and Side project's waits for its plan's
+# approval in web-dashboard. It prints the channel's id. docs/fixtures.md
+# ("The website scene") explains how to switch theme between frames.
+#
+# Photograph the Work board after `live`. `board` is live's step that dates
+# the worktrees, by itself: it starts no agents, so no picture needs it. `cli`
 # reads every Claude Code account's usage afresh, just before the CLI frames,
 # so `cagents ls` shows what each has left. `automations` saves and enables
 # two automations in acme-api for the Automations dialog; run it after `live`,
@@ -65,35 +72,108 @@ here=$(cd -- "$(dirname -- "$0")/../.." && pwd)
 evidence() { "${CAGENTS_EVIDENCE_TOOL:-$here/scripts/native-evidence}" "$@"; }
 fixture=$CAGENTS_EVIDENCE_TASK/fixture
 
-# Links a Claude Code home, waiting while the daemon, which may still be
-# restoring the session's panes, refuses with daemon_busy. That refusal comes
-# before the link is made, so asking again cannot link the home twice.
-link() {
+# Runs a command that asks the app for something, and asks again for up to 30
+# seconds while the refusal says it may: the daemon answers daemon_busy while
+# it restores the session's panes, and store_busy while another write holds
+# its store. Each command below is one that asking again cannot do twice.
+patiently() {
     local error
     for _ in $(seq 30); do
         # The reply is on stdout; a refusal's JSON on stderr.
-        if { error=$(evidence cli --json account link claude "$1" 2>&1 >&3); } 3>&1; then
+        if { error=$("$@" 2>&1 >&3); } 3>&1; then
             return
         fi
-        jq -e '.error.details.retryable == true or .error.details.code == "daemon_busy"' <<<"$error" >/dev/null 2>&1 || break
+        jq -Rne 'any(inputs | fromjson? | (.error.details)? // empty; .retryable == true or .code == "daemon_busy")' \
+            <<<"$error" >/dev/null 2>&1 || break
         sleep 1
     done
     printf '%s\n' "$error" >&2
     return 1
+}
+# The ID a reply on stdin holds at a jq path. Stops at a reply without one.
+#
+# Take an ID in an assignment of its own, never inside another command's
+# arguments: the shell runs that command even when finding the ID failed.
+id_at() {
+    local id
+    id=$(jq -er "$1") && [ -n "$id" ] || {
+        printf 'website-scene: a reply had no ID at %s\n' "$1" >&2
+        return 1
+    }
+    printf '%s\n' "$id"
+}
+# Links a Claude Code home and prints the account's ID. Its retryable
+# refusals come before the link is made.
+link() {
+    patiently evidence cli --json account link claude "$1" |
+        id_at '[.. | strings | select(startswith("claude/"))] | first'
+}
+# The channel of that title, made unless an earlier try made it and only its
+# answer was refused: title, then channel spawn's options.
+find_or_spawn_channel() {
+    local title=$1 channels found
+    shift
+    channels=$(evidence cli --json channel list) || return
+    found=$(jq -c --arg title "$title" \
+        'first(.data.channels[] | select(.title == $title)) | {data: {channel: .}}' <<<"$channels") || return
+    if [ -n "$found" ]; then
+        printf '%s\n' "$found"
+    else
+        evidence cli --json channel spawn --title "$title" "$@"
+    fi
+}
+# A new channel's ID: project title [checkout].
+channel() {
+    local repository=$fixture/home/projects/$1
+    patiently find_or_spawn_channel "$2" --repository "$repository" ${3:+--checkout "$3"} |
+        id_at '.data.channel.id // .data.id'
+}
+# A new agent's ID: agent spawn's options and prompt. Its key makes every try
+# the same request.
+spawn_agent() {
+    local key
+    key=$(cat /proc/sys/kernel/random/uuid)
+    patiently evidence cli --json agent spawn --idempotency-key "$key" "$@" | id_at '.data.agent.id'
+}
+# An agent in a channel: channel project provider prompt [option...].
+agent() {
+    local into=$1 repository=$fixture/home/projects/$2 provider=$3 prompt=$4
+    shift 4
+    spawn_agent --provider "$provider" --channel "$into" --repository "$repository" "$@" "$prompt"
+}
+# A channel of live's, in a worktree: project title worktree.
+open_channel() {
+    channel "$1" "$2" "$fixture/home/projects/$1/.worktrees/$3"
+}
+# An agent of live's in it: channel project worktree provider prompt [option...].
+start() {
+    local into=$1 name=$2 worktree=$3 provider=$4 prompt=$5
+    shift 5
+    [ "$provider" != claude ] || set -- --model default "$@"
+    agent "$into" "$name" "$provider" "$prompt" --directory "$fixture/home/projects/$name/.worktrees/$worktree" "$@"
+}
+# The settings the pictures share: what each account has left, how much of its
+# context a chat has used, and the dark theme.
+write_settings() {
+    mkdir -p "$fixture/config/cagents-development"
+    printf '%s\n' 'schema_version = 3' 'app_theme = "dark"' 'account_usage_display = "left"' \
+        'context_usage_display = "used"' >"$fixture/config/cagents-development/settings.toml"
 }
 scene=$here/tests/fixtures/website-scene.py
 project=$fixture/home/projects/acme-api
 
 case "${1:-}" in
 prepare)
-    evidence seed --profile website --seed 4
+    # Dated from now, so chats and commits are as old as the board says.
+    now=$(date +%s)
+    evidence seed --profile website --seed 4 --epoch "$now"
     python3 -I "$scene" homes "$fixture"
     # A second computer for the device menu, named as a real one would be:
     # the fixture's ssh resolves every host under devices/ to its own daemon.
     # Its home keeps projects and agent histories of its own, which a window
     # on it lists in Resume conversation.
-    evidence seed-device build-server --profile website --seed 5
-    mkdir -p "$fixture/config/cagents-development"
+    evidence seed-device build-server --profile build-server --seed 5 --epoch "$now"
+    write_settings
     printf '%s\n' '{"devices":[{"name":"build-server","host":"build-server"}]}' \
         >"$fixture/config/cagents-development/devices.json"
     # The same calm load on every machine, below the bar's amber at 80%, and
@@ -108,28 +188,44 @@ live)
     python3 -I "$scene" homes "$fixture"
     python3 -I "$scene" code "$fixture"
     python3 -I "$scene" board "$fixture"
-    python3 -I "$scene" regression-turn "$fixture" "$project"
-    work=$(link '~/claude-work' |
-        jq -er '[.. | strings | select(startswith("claude/"))] | first')
-    link '~/claude-side' >/dev/null
+    race=$project/.worktrees/fix-token-refresh-race
+    python3 -I "$scene" regression-turn "$fixture" "$race"
+    work=$(link '~/claude-work')
+    side=$(link '~/claude-side')
     python3 -I "$scene" labels "$fixture"
-    channel=$(evidence cli --json channel spawn --repository "$project" \
-        --title 'Fix the token refresh race' | jq -er '.data.channel.id // .data.id')
-    evidence cli agent spawn --provider claude --model default --channel "$channel" \
-        --repository "$project" \
-        'Fix the token refresh race in the auth middleware, then run the focused tests.' >/dev/null
-    evidence cli agent spawn --provider codex --channel "$channel" --repository "$project" \
-        'Add a regression test for the refresh race.' >/dev/null
+    # Every agent works in a worktree: one in a project's main checkout would
+    # put a card named `main` on the Work board.
+    channel=$(open_channel acme-api 'Fix the token refresh race' fix-token-refresh-race)
+    fixer=$(start "$channel" acme-api fix-token-refresh-race claude \
+        'Fix the token refresh race in the auth middleware, then run the focused tests.')
+    tester=$(start "$channel" acme-api fix-token-refresh-race codex \
+        'Add a regression test for the refresh race.')
     # The editor's and the review's worktree, with the work account's chat.
-    evidence cli agent spawn --provider claude --model default --account "$work" \
-        --worktree "$project/.worktrees/feat-webhook-retries" \
-        'Review the empty-cart case in src/api.rs.' >/dev/null
+    review=$(open_channel acme-api 'Review the empty-cart case' feat-webhook-retries)
+    reviewer=$(start "$review" acme-api feat-webhook-retries claude \
+        'Review the empty-cart case in src/api.rs.' --account "$work")
+    # Once those have finished, agents that stay at work through the session
+    # and one that waits for its plan's approval.
+    evidence cli agent wait "$fixer" "$tester" "$reviewer" --timeout 60 >/dev/null || {
+        printf 'website-scene: the first chats have not finished; stop the session and start it again\n' >&2
+        exit 1
+    }
+    python3 -I "$scene" busy "$fixture"
+    audit=$(open_channel acme-api 'Stream the audit log export' feat-audit-export)
+    start "$audit" acme-api feat-audit-export claude 'Stream the audit log export as CSV.' --account "$work" >/dev/null
+    charts=$(open_channel web-dashboard 'Dark mode for charts' feat-chart-dark-mode)
+    start "$charts" web-dashboard feat-chart-dark-mode claude 'Plan dark mode for the charts and tables.' \
+        --account "$side" >/dev/null
+    invoices=$(open_channel billing-service 'Render invoices as PDF' feat-invoice-pdf)
+    start "$invoices" billing-service feat-invoice-pdf codex 'Render invoices as PDF, with the same totals.' >/dev/null
     printf '%s\n' "$channel"
     ;;
 hero-prepare)
-    # Once, with no session: a seed of nothing but prepare's calm load, which
-    # the daemon reads as it starts. A task with no seed starts from nothing.
+    # Once, with no session: a seed of nothing but prepare's settings and calm
+    # load, which the app and the daemon read as they start. A task with no
+    # seed starts from nothing.
     mkdir -p "$fixture/home/.claude"
+    write_settings
     printf '%s\n' 'cpu=18,memory=42,disk=57' >"$fixture/device-stats"
     evidence save-seed
     ;;
@@ -138,40 +234,34 @@ hero)
     python3 -I "$scene" homes "$fixture"
     python3 -I "$scene" hero-projects "$fixture"
     python3 -I "$scene" hero-homes "$fixture"
-    work=$(link '~/claude-work' |
-        jq -er '[.. | strings | select(startswith("claude/"))] | first')
-    side=$(link '~/claude-side' |
-        jq -er '[.. | strings | select(startswith("claude/"))] | first')
+    work=$(link '~/claude-work')
+    side=$(link '~/claude-side')
     python3 -I "$scene" labels "$fixture"
     for name in acme-api billing-service infra ml-pipeline web-dashboard; do
         evidence cli project open "$projects/$name" >/dev/null
     done
-    channel() { # project title [checkout]
-        evidence cli --json channel spawn --repository "$projects/$1" --title "$2" \
-            ${3:+--checkout "$3"} | jq -er '.data.channel.id // .data.id'
-    }
-    agent() { # channel project provider prompt [option...]
-        local into=$1 repository=$projects/$2 provider=$3 prompt=$4
-        shift 4
-        evidence cli --json agent spawn --provider "$provider" --channel "$into" \
-            --repository "$repository" "$@" "$prompt" | jq -er '[.. | objects | .agent_id? // .id? | strings] | first'
+    # An agent in a channel of its own: project title provider prompt [option...].
+    task() {
+        local into
+        into=$(channel "$1" "$2") || return
+        agent "$into" "$1" "${@:3}"
     }
     # Finished, and so unread, before the channel the window shows. Codex
     # finishes its card retries before its home switches to the busy turn.
-    agent "$(channel billing-service 'Retry declined card payments')" billing-service codex \
+    task billing-service 'Retry declined card payments' codex \
         'Retry soft card declines with backoff, and keep failing hard declines at once.' >/dev/null
-    agent "$(channel infra 'Rotate the staging certificates')" infra agy \
+    task infra 'Rotate the staging certificates' agy \
         'Rotate the staging certificates using the existing tools in staging/.' >/dev/null
-    agent "$(channel ml-pipeline 'Hold out an evaluation split')" ml-pipeline agy \
+    task ml-pipeline 'Hold out an evaluation split' agy \
         'Hold out a stratified evaluation split using the existing tools in pipeline/.' >/dev/null
-    agent "$(channel web-dashboard 'Speed up the first paint')" web-dashboard muse \
+    task web-dashboard 'Speed up the first paint' muse \
         'Profile the first paint and share your thoughts on what to defer.' >/dev/null
-    agent "$(channel web-dashboard 'Dark mode for charts')" web-dashboard claude \
+    task web-dashboard 'Dark mode for charts' claude \
         'Plan dark mode for the charts and tables.' --account "$side" >/dev/null
-    agent "$(channel acme-api 'Paginate /v2/orders')" acme-api agy \
+    task acme-api 'Paginate /v2/orders' agy \
         'Page /v2/orders by opaque cursor using the existing tools in src/api.' >/dev/null
     webhooks=$projects/acme-api/.worktrees/feat-webhook-retries
-    evidence cli agent spawn --provider claude --account "$work" --worktree "$webhooks" \
+    spawn_agent --provider claude --account "$work" --worktree "$webhooks" \
         'Retry failed webhooks with jittered backoff, up to six attempts.' >/dev/null
     race=$projects/acme-api/.worktrees/fix-token-refresh-race
     id=$(channel acme-api 'Fix the token refresh race' "$race")

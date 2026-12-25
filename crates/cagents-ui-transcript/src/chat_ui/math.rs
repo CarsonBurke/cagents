@@ -17,7 +17,7 @@
 //! it has made it. Until then a raster of the same formula at another size or
 //! color stands in, so a theme or zoom change does not blank the formulas on
 //! screen. Rasters are kept up to a byte budget, least recently drawn first
-//! out.
+//! out, but those on screen stay even when they alone are over it.
 //!
 //! A formula RaTeX cannot parse, or one needing a glyph KaTeX's fonts do not
 //! have, is not typeset: the parser shows its source as code instead, so
@@ -31,6 +31,7 @@ use ratex_types::path_command::PathCommand;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, OnceLock};
+use std::time::Instant;
 
 /// A formula's em as a multiple of the text's around it.
 ///
@@ -481,6 +482,12 @@ pub fn draw(
     );
 }
 
+/// Tells the rasterizer that the frame drawn at `now` begins, so that it keeps
+/// what the frame draws. Every formula in view may say so of one frame.
+pub fn frame(now: Instant) {
+    lock(&RASTERS.state).begin_frame(now);
+}
+
 /// Increments each time the rasterizer has made rasters, which drawing them
 /// may now show.
 pub fn rendered() -> tokio::sync::watch::Receiver<u64> {
@@ -518,7 +525,12 @@ struct RasterState {
     latest: HashMap<u64, Key>,
     bytes: usize,
     clock: u64,
-    queued: HashSet<Key>,
+    /// The frame being drawn, by the time it is drawn at.
+    frame: Option<Instant>,
+    /// The clock as the frame before that one began, and as that one did.
+    frames_began: [u64; 2],
+    /// When each raster in `queue` was last asked for.
+    queued: HashMap<Key, u64>,
     /// Newest last: what was asked for last is on screen now.
     queue: Vec<(Key, Arc<Formula>)>,
     worker: bool,
@@ -544,7 +556,7 @@ impl Rasters {
             *used = clock;
             return Some(raster.clone());
         }
-        if !state.failed.contains(&key) && state.queued.insert(key) {
+        if !state.failed.contains(&key) && state.queued.insert(key, clock).is_none() {
             state.queue.push((key, formula.clone()));
             // The rasterizer serves what is on screen: a long scroll leaves
             // a backlog that no longer is, so the oldest requests go first.
@@ -585,14 +597,12 @@ impl Rasters {
                 .ok()
                 .flatten();
             let mut state = lock(&rasters.state);
-            state.queued.remove(&key);
+            let asked = state.queued.remove(&key).unwrap_or_default();
             match raster {
                 Some(raster) => {
                     let bytes = raster.width as usize * raster.height as usize * 4;
-                    state.clock += 1;
-                    let clock = state.clock;
                     state.bytes += bytes;
-                    state.made.insert(key, (Arc::new(raster), clock));
+                    state.made.insert(key, (Arc::new(raster), asked));
                     state.latest.insert(key.formula, key);
                     if state.bytes > RASTER_BYTES {
                         state.evict();
@@ -622,12 +632,23 @@ impl Rasters {
 }
 
 impl RasterState {
+    fn begin_frame(&mut self, now: Instant) {
+        if self.frame.replace(now) != Some(now) {
+            self.frames_began = [self.frames_began[1], self.clock];
+        }
+    }
+
     /// Drops the least recently drawn rasters until a quarter of the budget
-    /// is free.
+    /// is free, or only what is on screen is left: dropped, that would be
+    /// made again at once, in place of something else on screen.
     fn evict(&mut self) {
+        // The current frame may not have drawn all of its formulas yet, so
+        // those of the frame before count as on screen too.
+        let [on_screen_since, _] = self.frames_began;
         let mut ages = self
             .made
             .iter()
+            .filter(|(_, (_, used))| *used <= on_screen_since)
             .map(|(key, (_, used))| (*used, *key))
             .collect::<Vec<_>>();
         ages.sort_unstable_by_key(|(used, _)| *used);
@@ -977,7 +998,7 @@ mod tests {
     #[test]
     #[ignore = "performance measurement; run with --ignored --nocapture"]
     fn measure_formula_costs() {
-        use std::time::{Duration, Instant};
+        use std::time::Duration;
         const CORPUS: [&str; 8] = [
             r"E = mc^2",
             r"a_t \sim \pi_\Phi(\mathcal{H}_{1:t})",
@@ -1065,6 +1086,58 @@ mod tests {
             "typeset cold: {cold:?} each; cached: {warm:?} each\n{}\ndraw lookup: {lookup:?} each",
             rasters.join("\n")
         );
+    }
+
+    #[test]
+    fn rasters_on_screen_stay_when_they_alone_are_over_the_budget() {
+        // Three of these are the whole budget.
+        const BYTES: usize = 4096 * 1024 * 4;
+        fn key(formula: u64) -> Key {
+            Key {
+                formula,
+                quarter_ppem: 68,
+                color: [255; 4],
+            }
+        }
+        fn make(state: &mut RasterState, formula: u64) {
+            state.clock += 1;
+            let raster = Raster {
+                handle: cosmic::iced::advanced::image::Handle::from_rgba(1, 1, vec![0; 4]),
+                width: 4096,
+                height: 1024,
+                pad: 0.0,
+                quarter_ppem: 68,
+            };
+            state.bytes += BYTES;
+            state
+                .made
+                .insert(key(formula), (Arc::new(raster), state.clock));
+        }
+        fn kept(state: &RasterState) -> Vec<u64> {
+            let mut kept: Vec<_> = state.made.keys().map(|key| key.formula).collect();
+            kept.sort_unstable();
+            kept
+        }
+        let start = Instant::now();
+        let at = |frame: u64| start + std::time::Duration::from_millis(frame);
+        let mut state = RasterState::default();
+        state.begin_frame(at(0));
+        make(&mut state, 0);
+        state.begin_frame(at(1));
+        for formula in 1..=3 {
+            make(&mut state, formula);
+        }
+        // A frame that has yet to draw what the one before it did, as each
+        // of its formulas says it begins.
+        state.begin_frame(at(2));
+        state.begin_frame(at(2));
+        state.evict();
+        assert_eq!(kept(&state), [1, 2, 3], "only what scrolled away went");
+        assert_eq!(state.bytes, 3 * BYTES);
+        // That frame drew none of them, so they are off screen in the next.
+        state.begin_frame(at(3));
+        state.evict();
+        assert_eq!(kept(&state), [2, 3], "down to three quarters");
     }
 
     #[test]

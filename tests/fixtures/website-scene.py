@@ -20,11 +20,17 @@ commits a realistic src/api.rs to acme-api's feat-webhook-retries worktree,
 once, and rewrites it with uncommitted work in a few hunks: an empty-cart
 total and webhook retries with backoff. The editor and the review show it.
 
+    website-scene.py busy ROOT
+
+sets what the agents started after the first chats do: Work stays busy
+exporting the audit log, Side project waits for its plan's approval and Codex
+stays busy in billing-service.
+
     website-scene.py board ROOT
 
 spreads the website seed's worktrees across the Work board. Each gets a commit
 of its own, dated so the board derives its column, and its uncommitted files
-are dated the same; some get an open, draft or approved pull request on the
+are dated the same; some get an open, draft, approved or merged pull request on the
 offline forge. Run it after the session starts, since restoring the seed
 dates every file then. The board shows the pull requests within seconds.
 
@@ -69,6 +75,7 @@ from pathlib import Path
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
 from fixture_home import require_fixture_home
+from fixture_workspace.scenes import WEBSITE
 
 import datetime
 import fcntl
@@ -108,56 +115,10 @@ CODEX = ("personal@example.test", 22, 35, 44 * 60, 3 * DAY + 22 * HOUR)
 FIRST_TURN_SECONDS = 3
 
 
-# The Work board's cards, by project and worktree: how long ago their last
-# local change was, in seconds, and their pull request as (number, title,
-# draft, approved), or None. The board shows Active within three hours, Stale
-# after seven days, and otherwise In review for a ready pull request and In
-# progress for the rest. acme-api's feat-webhook-retries keeps the seed's
+# The Work board's cards, by project and worktree, as the website profile's
+# scene writes them out. acme-api's feat-webhook-retries keeps the seed's
 # fresh changes, for the review, and stays Active.
-BOARD = {
-    "acme-api": {
-        "feat-webhook-retries": (2 * HOUR + 40 * MINUTE, None),
-        "feat-rate-limits": (20 * HOUR, (142, "Rate-limit the public API per token", False, True)),
-        "feat-dark-mode": (5 * HOUR, (137, "Add a dark theme to the admin pages", False, False)),
-        "feat-audit-export": (2 * HOUR + 10 * MINUTE, None),
-        "feat-search-facets": (DAY + 6 * HOUR, (139, "Facet search results by status and owner", True, False)),
-        "feat-bulk-import": (9 * DAY, None),
-        "docs-runbook": (16 * DAY, None),
-    },
-    "billing-service": {
-        "feat-webhook-retries": (2 * DAY, (88, "Retry failed webhooks with backoff", False, True)),
-        "feat-dark-mode": (HOUR + 30 * MINUTE, None),
-        "docs-runbook": (12 * DAY, None),
-    },
-    "ml-pipeline": {
-        "feat-webhook-retries": (3 * DAY, (51, "Notify the scheduler when a job's webhook fails", False, False)),
-        "feat-dark-mode": (DAY + 2 * HOUR, None),
-    },
-    "mobile-app": {
-        "feat-dark-mode": (6 * HOUR, (64, "Follow the system theme on iOS and Android", False, False)),
-        "feat-webhook-retries": (18 * DAY, None),
-    },
-    "web-dashboard": {
-        "feat-dark-mode": (2 * DAY, (203, "Dark mode for charts and tables", True, False)),
-        "feat-webhook-retries": (10 * DAY, None),
-    },
-    "docs-site": {"feat-dark-mode": (3 * DAY + 4 * HOUR, None)},
-    "infra": {"feat-dark-mode": (21 * DAY, None)},
-}
-# What the worktrees without a pull request committed, which names their cards.
-COMMITS = {
-    ("acme-api", "feat-webhook-retries"): "Announce placed orders to webhook endpoints",
-    ("acme-api", "feat-audit-export"): "Stream the audit log as CSV",
-    ("acme-api", "feat-bulk-import"): "Import customers from a spreadsheet",
-    ("acme-api", "docs-runbook"): "Write down how to roll back a deploy",
-    ("billing-service", "feat-dark-mode"): "Print invoices on white in the dark theme",
-    ("billing-service", "docs-runbook"): "Explain what to do when a payout stalls",
-    ("ml-pipeline", "feat-dark-mode"): "Plot training curves on a dark background",
-    ("mobile-app", "feat-webhook-retries"): "Show when a push notification was retried",
-    ("web-dashboard", "feat-webhook-retries"): "List failed webhook deliveries",
-    ("docs-site", "feat-dark-mode"): "Remember the reader's theme between pages",
-    ("infra", "feat-dark-mode"): "Give the status page a dark theme",
-}
+BOARD = {project: work.worktrees for project, work in WEBSITE.items() if work.worktrees}
 # The Automations dialog's saved automations: name, prompt, schedule pattern
 # and timezone. An enabled schedule runs whenever its time comes, so
 # automation() refuses to print one due within the hour.
@@ -342,12 +303,12 @@ def code(root):
     worktree = require_fixture_home(
         "fixture project", Path(root) / "home/projects/acme-api/.worktrees/feat-webhook-retries")
     source = worktree / "src/api.rs"
-    message = "Announce placed orders to webhook endpoints"
+    message = project["feat-webhook-retries"].title
     if git(worktree, "log", "-1", "--format=%s") != message:
         write(source, (DATA / "api-committed.rs").read_text())
         git(worktree, "add", "--", "src/api.rs")
         git(worktree, "commit", "--quiet", "--message", message,
-            at=int(time.time()) - project["feat-webhook-retries"][0])
+            at=int(time.time()) - project["feat-webhook-retries"].age)
     write(source, (DATA / "api-working.rs").read_text())
 
 
@@ -362,15 +323,14 @@ def board(root):
         if remote:
             url = git(checkout, "remote", "get-url", "origin").removesuffix(".git")
             repository = url.removeprefix("https://github.com/")
-        for slug, (age, pull_request) in worktrees.items():
+        for slug, planned in worktrees.items():
             worktree = checkout / ".worktrees" / slug
-            at = now - age
+            at = now - planned.age
             if git(worktree, "rev-list", "--count", "main..HEAD") == "0":
-                note = worktree / "notes" / f"{slug}.md"
-                write(note, f"# {slug.replace('-', ' ').capitalize()}\n")
+                note = worktree / "docs" / "changes" / f"{slug.partition('-')[2]}.md"
+                write(note, f"# {planned.title}\n")
                 git(worktree, "add", "--", str(note.relative_to(worktree)))
-                message = pull_request[1] if pull_request else COMMITS[project, slug]
-                git(worktree, "commit", "--quiet", "--message", message, at=at)
+                git(worktree, "commit", "--quiet", "--message", planned.title, at=at)
             # Uncommitted files count by their own times, and so do the
             # untracked directories that hold them.
             for entry in git(worktree, "status", "--porcelain", "-z", "--untracked-files=all").split("\0"):
@@ -380,19 +340,23 @@ def board(root):
                 while path != worktree:
                     os.utime(path, (at, at))
                     path = path.parent
-            if pull_request and repository:
-                number, title, draft, approved = pull_request
+            if planned.pull_request and repository:
+                number = planned.pull_request.number
+                merged = planned.pull_request.merged
                 updated = stamp(at)
                 seeds.append({
-                    "id": f"PR_{project}{number}", "number": number, "title": title, "body": "",
-                    "state": "OPEN", "isDraft": draft, "headRefName": slug,
+                    "id": f"PR_{project}{number}", "number": number, "title": planned.title, "body": "",
+                    "state": "MERGED" if merged else "OPEN", "isDraft": planned.pull_request.draft,
+                    "headRefName": slug,
                     "headRefOid": git(worktree, "rev-parse", "HEAD"), "baseRefName": "main",
                     "headRepositoryOwner": {"login": repository.split("/")[0]},
                     "headRepository": {"name": repository.split("/")[1]},
                     "author": {"login": "fixture"}, "createdAt": updated, "updatedAt": updated,
                     "url": f"https://github.com/{repository}/pull/{number}", "labels": [],
-                    "mergeable": "MERGEABLE", "mergeStateStatus": "CLEAN",
-                    "reviewDecision": "APPROVED" if approved else None,
+                    "mergeable": "UNKNOWN" if merged else "MERGEABLE",
+                    "mergeStateStatus": "UNKNOWN" if merged else "CLEAN",
+                    **({"mergedAt": updated, "closedAt": updated} if merged else {}),
+                    "reviewDecision": "APPROVED" if planned.pull_request.approved or merged else None,
                     "statusCheckRollup": [{
                         "__typename": "CheckRun", "name": "test", "workflowName": "CI",
                         "status": "COMPLETED", "conclusion": "SUCCESS", "startedAt": updated,
@@ -537,12 +501,13 @@ def hero_projects(root):
     write_json(root / "home" / ".config" / "fixture-forge-prs.json", seeds)
 
 
-def claude_answers(home, tools=None, reply=None, **switches):
+def claude_answers(home, tools=None, reply=None, folder=HERO, **switches):
     """Sets what a Claude Code home's next turns do: their tool calls, their
-    answer, and fixture switches such as turn_seconds or plan."""
+    answer, and fixture switches such as turn_seconds or plan. `folder` holds
+    the files that say them."""
     for source, target in ((tools, "fixture-tools.jsonl"), (reply, "fixture-reply.md")):
         if source:
-            write(home / target, (HERO / source).read_text())
+            write(home / target, (folder / source).read_text())
         else:
             (home / target).unlink(missing_ok=True)
     for switch in ("first_turn_seconds", "turn_seconds", "plan"):
@@ -551,16 +516,30 @@ def claude_answers(home, tools=None, reply=None, **switches):
         if value is None:
             target.unlink(missing_ok=True)
         else:
-            write(target, (HERO / value).read_text() if switch == "plan" else f"{value}\n")
+            write(target, (folder / value).read_text() if switch == "plan" else f"{value}\n")
 
 
-def codex_turn(root, name, worktree):
+def codex_turn(root, name, worktree, folder=HERO):
     codex = require_fixture_home("CODEX_HOME", Path(root) / "home/.codex")
-    turn = json.loads((HERO / name).read_text())
+    turn = json.loads((folder / name).read_text())
     for item in [*turn["items"], *turn.get("running", {}).get("items", [])]:
         if item.get("cwd") == "@WORKTREE@":
             item["cwd"] = str(worktree)
     write_json(codex / "fixture-turn.json", turn)
+
+
+def busy(root):
+    """What live's other agents do once the first chats have finished: Work
+    stays busy on the audit export, Side project waits for its plan's
+    approval and Codex stays busy on invoice PDFs. A chat already open keeps
+    the answers it started with."""
+    root = Path(root)
+    base = require_fixture_home("HOME", root / "home")
+    claude_answers(require_fixture_home("CLAUDE_CONFIG_DIR", base / "claude-work"),
+                   "audit-export-tools.jsonl", "audit-export-reply.md", folder=DATA, turn_seconds=3000)
+    claude_answers(require_fixture_home("CLAUDE_CONFIG_DIR", base / "claude-side"), plan="dark-mode-plan.md")
+    codex_turn(root, "invoice-pdf-running.json",
+               base / "projects/billing-service/.worktrees/feat-invoice-pdf", folder=DATA)
 
 
 def hero_homes(root):
@@ -610,6 +589,8 @@ def main():
             homes(root)
         case ["regression-turn", root, worktree]:
             regression_turn(root, worktree)
+        case ["busy", root]:
+            busy(root)
         case ["board", root]:
             board(root)
         case ["code", root]:

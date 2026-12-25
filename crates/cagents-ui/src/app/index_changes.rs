@@ -64,6 +64,9 @@ pub(super) struct IndexQueue {
     /// The mutation that was running when the first of them was clicked,
     /// whose outcome is reported with theirs.
     pub(super) behind: Option<MutationKind>,
+    /// Git refused one of them over conflict markers, and the person is being
+    /// asked about it rather than told.
+    pub(super) questioned: bool,
 }
 
 impl IndexQueue {
@@ -142,6 +145,22 @@ impl Cagents {
             .get(&key.canonical_path)
             .and_then(|mutation| mutation.queue.behind)
             .is_some_and(MutationKind::runs_long)
+    }
+
+    /// Notes that `operation` in `key` ends in a question, having staged
+    /// nothing.
+    pub(super) fn index_change_questioned(
+        &mut self,
+        key: &ActiveWorktreeKey,
+        operation: uuid::Uuid,
+    ) {
+        if let Some(running) = self
+            .source_control_mutations
+            .get_mut(&key.canonical_path)
+            .filter(|running| running.id == operation)
+        {
+            running.queue.questioned = true;
+        }
     }
 
     /// Stages or unstages `selection`, now or behind the mutation that is

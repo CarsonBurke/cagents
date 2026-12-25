@@ -8,7 +8,7 @@
 //! that does is not in any other program.
 
 use super::*;
-use crate::work::{CheckState, Read};
+use crate::work::{CheckOutcome, CheckState, Read};
 
 #[cfg(feature = "host")]
 mod acting;
@@ -306,7 +306,8 @@ impl Standing {
         let may_start = lists_none && crate::work::checks_may_start(updated, now_unix_ms);
         if may_start {
             against.push(Against::ChecksMayStart);
-        } else if checks.is_empty() && status == "UNSTABLE" {
+        } else if checks.is_empty() && status == "UNSTABLE" && !passed_when_run_again(pull_request)
+        {
             against.push(Against::Checks);
         }
         against.extend(checks);
@@ -349,9 +350,9 @@ impl Standing {
 }
 
 /// The checks of a pull request's head that haven't passed, each by its last
-/// run. One GitHub's own verdict passes over, such as an earlier run of a
-/// check since repeated, doesn't count. `None` when the answer lacks the
-/// checks or their verdict, which is not the same as having none.
+/// run for each event. One GitHub's own verdict passes over, such as an earlier
+/// run of a check since repeated, doesn't count. `None` when the answer lacks
+/// the checks or their verdict, which is not the same as having none.
 fn unpassed(pull_request: &serde_json::Value) -> Option<Vec<Against>> {
     if pull_request
         .pointer("/commits/nodes/0/commit/statusCheckRollup")?
@@ -370,37 +371,43 @@ fn unpassed(pull_request: &serde_json::Value) -> Option<Vec<Against>> {
         .unwrap_or_default()
         .saturating_sub(u64::try_from(listed).unwrap_or(u64::MAX));
     let link = Url::parse("https://github.com").expect("an address");
-    let mut last: BTreeMap<(String, String), PullRequestCheck> = BTreeMap::new();
     let checks = decode_value::<Vec<PullRequestCheckRollup>>(&row["statusCheckRollup"])
         .unwrap_or_default()
         .iter()
         .map(|check| check.summary(&link))
         .collect();
-    for check in without_replaced(checks) {
-        let name = (check.workflow.clone(), check.name.clone());
-        // GitHub writes every time in UTC, so their text orders them.
-        if (last.get(&name)).is_none_or(|earlier| earlier.started_at <= check.started_at) {
-            last.insert(name, check);
-        }
-    }
+    // GitHub writes every time in UTC, so their text orders them.
+    let last =
+        PullRequestCheck::newest_runs(without_replaced(checks), |check| check.started_at.clone());
     let mut against: Vec<Against> = Vec::new();
-    for check in last.into_values() {
+    for check in last {
         let unpassed = match check.work_state() {
             Some(CheckState::Failed | CheckState::Cancelled) => Against::FailedCheck(check.name),
             Some(CheckState::Pending) => Against::RunningCheck(check.name),
             _ => continue,
         };
-        // Two workflows can have a check of the same name.
+        // Two workflows can have a check of the same name, and one can run it
+        // for two events.
         if !against.contains(&unpassed) {
             against.push(unpassed);
         }
     }
     if unlisted > 0 {
         against.push(Against::UnlistedChecks(unlisted));
-    } else if against.is_empty() {
+    } else if against.is_empty() && !passed_when_run_again(pull_request) {
         against.push(Against::Checks);
     }
     Some(against)
+}
+
+/// Whether GitHub calls the checks failed only over cancelled ones that later
+/// runs replaced, so that its row shows they passed.
+fn passed_when_run_again(pull_request: &serde_json::Value) -> bool {
+    let mut row = pull_request.clone();
+    authored::list_checks(&mut row);
+    row["statusCheckState"] == "FAILURE"
+        && decode_value::<PullRequest>(&row)
+            .is_ok_and(|row| row.check_outcome() == Some(CheckOutcome::Passing))
 }
 
 /// A pull request the person pressed Merge on.

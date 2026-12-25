@@ -39,7 +39,7 @@ use uuid::Uuid;
 
 use super::state::{ClientId, HostLock, SharedHost};
 use crate::{
-    model::{BootId, TerminalId, agent_recovery::AgentProcessIdentity},
+    model::{BootId, RunId, TerminalId, agent_recovery::AgentProcessIdentity},
     notifications::{Event, Kind, Notice, Preferences, Presence, Snapshot, Target, TestOutcome},
 };
 
@@ -162,6 +162,10 @@ fn saved_request_key(id: Uuid) -> String {
     format!("{SAVED_REQUEST_PREFIX}{id}")
 }
 
+fn is_saved_request(event: &Event) -> bool {
+    event.evidence.key.starts_with(SAVED_REQUEST_PREFIX)
+}
+
 /// Whether the unread notice of `unread` stays when `later` arrives for the same
 /// conversation: a failure does as [`Kind::outlasts`] says, and so does a saved
 /// request, which its agent finishing leaves undecided. The person was told of
@@ -234,8 +238,11 @@ struct Pending {
 
 impl Pending {
     fn supersede(&mut self, sessions: &BTreeSet<TerminalId>) {
-        self.events
-            .retain(|target, _| !matches!(target, Target::Session(id) if sessions.contains(id)));
+        // Another turn decides no saved request.
+        self.events.retain(|target, event| {
+            !matches!(target, Target::Session(id) if sessions.contains(id))
+                || is_saved_request(event)
+        });
         for (event, receipt) in &mut self.committed_events {
             if matches!(event.target, Target::Session(id) if sessions.contains(&id)) {
                 receipt.admission.superseded = true;
@@ -313,6 +320,13 @@ impl Pending {
         };
         journal.retire(target.clone())?;
         Ok(self.retired.pop_first())
+    }
+
+    /// Mark one read notice in the journal; it stays queued if that fails.
+    fn commit_acknowledgement(&mut self, journal: &mut Journal, id: Uuid) -> Result<(), String> {
+        journal.acknowledge(id)?;
+        self.acknowledged.remove(&id);
+        Ok(())
     }
 
     /// This batch's work with `newer`, a later batch, applied after it, as if
@@ -1354,7 +1368,7 @@ pub(super) fn committed_snapshot(mut published: Snapshot) -> Snapshot {
     let Some(dirs) = crate::instance::project_dirs() else {
         return published;
     };
-    match Journal::committed_notices(&dirs.data_dir().join("agent-attention.sqlite3")) {
+    match Journal::committed_notices(&dirs.data_dir().join(FILE_NAME)) {
         Ok(notices) => combine_committed_notices(&mut published, notices),
         Err(error) => {
             tracing::debug!(%error, "could not read the committed attention journal");
@@ -1941,6 +1955,13 @@ fn settle_attention_at_shutdown(
     {
         tracing::warn!(%error, "accepted conversation reads could not settle during shutdown");
     }
+    for id in pending.acknowledged.clone() {
+        if let Err(error) = pending.commit_acknowledgement(journal, id) {
+            tracing::warn!(%error, "read notices could not settle during shutdown");
+            // Each further write could wait for a locked journal as long.
+            break;
+        }
+    }
     if let Err(error) = pending.flush_started_turns(journal) {
         tracing::warn!(%error, "confirmed turn attention could not settle during shutdown");
         return true;
@@ -2014,7 +2035,7 @@ fn session_settlement_admitted(shared: &Weak<Shared>, event: &Event) -> bool {
     };
     shared.upgrade().is_some_and(|shared| {
         let pending = shared.pending.lock().unwrap_or_else(|p| p.into_inner());
-        pending.started_turns.contains(&session)
+        pending.started_turns.contains(&session) && !is_saved_request(event)
             || pending
                 .cleared_waiting
                 .iter()
@@ -2216,6 +2237,7 @@ fn check_automation_attention(
     if !snapshot.notices.iter().any(|notice| {
         matches!(notice.event.target, Target::Automation { .. })
             && (reopening || !notice.acknowledged)
+            || tells_of_pause(notice).is_some()
     }) {
         return Ok(());
     }
@@ -2224,9 +2246,68 @@ fn check_automation_attention(
     };
     let registry = super::agent_execution::registry(&host)?;
     let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
-    reconcile_automation_attention(journal, snapshot, withdrawals, reopening, |id, sequence| {
-        registry.automation_attention_resolved(id, sequence)
-    })
+    let resolved = reconcile_automation_attention(
+        journal,
+        snapshot,
+        withdrawals,
+        reopening,
+        |id, sequence| registry.automation_attention_resolved(id, sequence),
+    );
+    let restated = drop_past_pauses(journal, snapshot, withdrawals, |run| {
+        registry.automation_pause_is_over(run)
+    });
+    resolved.and(restated)
+}
+
+/// The run `notice` is about, where it also says that the run paused its
+/// automation.
+fn tells_of_pause(notice: &Notice) -> Option<RunId> {
+    let Target::AgentRun(run) = notice.event.target else {
+        return None;
+    };
+    let content = notice.event.content.as_ref()?;
+    content
+        .preview
+        .starts_with(super::model::ITS_AUTOMATION_IS_PAUSED)
+        .then_some(run)
+}
+
+/// Has the notice of a run that paused its automation tell only of the run once
+/// the pause is `over`. Its toast can't be changed without alerting again, so
+/// that goes, and the notice stays in the app until it is read.
+fn drop_past_pauses(
+    journal: &mut Journal,
+    snapshot: &mut Snapshot,
+    withdrawals: &mut Withdrawals,
+    over: impl Fn(RunId) -> Result<bool, String>,
+) -> Result<(), String> {
+    let mut failure = None;
+    for notice in &mut snapshot.notices {
+        let Some(run) = tells_of_pause(notice) else {
+            continue;
+        };
+        let restated = over(run).and_then(|over| {
+            if !over {
+                return Ok(None);
+            }
+            let mut restated = notice.clone();
+            if let Some(content) = &mut restated.event.content {
+                content.preview.clear();
+            }
+            journal.restate(&restated).map(|()| Some(restated))
+        });
+        match restated {
+            Ok(Some(restated)) => {
+                *notice = restated;
+                if notice.delivered {
+                    withdraw_notice(withdrawals, notice);
+                }
+            }
+            Ok(None) => {}
+            Err(error) => failure = Some(error),
+        }
+    }
+    failure.map_or(Ok(()), Err)
 }
 
 fn reconcile_automation_attention(
@@ -2457,8 +2538,10 @@ impl JournalTestBridge {
     }
 }
 
+pub(super) const FILE_NAME: &str = "agent-attention.sqlite3";
+
 fn journal_path() -> Option<PathBuf> {
-    crate::instance::project_dirs().map(|dirs| dirs.data_dir().join("agent-attention.sqlite3"))
+    crate::instance::project_dirs().map(|dirs| dirs.data_dir().join(FILE_NAME))
 }
 
 async fn run(
@@ -2633,6 +2716,7 @@ async fn run(
         if pending.stopped {
             if !pending.cleared_waiting.is_empty()
                 || !pending.predecessor_reads.is_empty()
+                || !pending.acknowledged.is_empty()
                 || !pending.review_updates.is_empty()
                 || !pending.started_turns.is_empty()
                 || !pending.retained_turns.is_empty()
@@ -2912,18 +2996,24 @@ async fn run(
                 predecessor_retry = Some((due, error));
             }
         }
-        for id in std::mem::take(&mut pending.acknowledged) {
+        for id in pending.acknowledged.clone() {
             if settle_attention_at_shutdown(&shared, journal, &mut pending) {
                 return;
             }
             delivery.retain(|_, notice| notice.id != id);
-            if let Err(error) = journal.acknowledge(id) {
-                snapshot.diagnostic = Some(error);
+            // A failure retries along with conversation reads, whose own
+            // failure in this pass already set the deadline.
+            if let Err(error) = pending.commit_acknowledgement(journal, id)
+                && predecessor_retry.is_none()
+            {
+                snapshot.diagnostic = Some(error.clone());
+                predecessor_retry = Some((Instant::now() + RETRY_DELAY, error));
             }
             if let Some(notice) = snapshot.notices.iter().find(|notice| notice.id == id) {
                 withdraw_notice(&mut withdrawals, notice);
             }
         }
+        deferred.acknowledged.extend(&pending.acknowledged);
         if settle_attention_at_shutdown(&shared, journal, &mut pending) {
             return;
         }
@@ -3140,6 +3230,15 @@ async fn run(
             .map(|notice| notice.id)
             .collect::<BTreeSet<_>>();
         delivery.retain(|_, notice| !notice.acknowledged && retained.contains(&notice.id));
+        // One yet to be shown says what its notice says by now.
+        for notice in &snapshot.notices {
+            if matches!(notice.event.target, Target::AgentRun(_))
+                && let Some(waiting) = delivery.get_mut(&notice.event.target)
+                && waiting.id == notice.id
+            {
+                waiting.event.content.clone_from(&notice.event.content);
+            }
+        }
         // A delayed completion stops being a desktop alert once the user has
         // returned to that pane or disabled its category.
         delivery.retain(|_, notice| {

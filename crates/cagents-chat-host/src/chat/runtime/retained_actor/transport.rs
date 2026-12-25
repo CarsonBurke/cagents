@@ -48,6 +48,7 @@ use std::{
 pub mod startup_observation;
 
 mod commands;
+pub use commands::RetirementUnconfirmed;
 mod server;
 use server::Server;
 mod wire;
@@ -191,6 +192,10 @@ enum InputPayload {
         run: Option<crate::model::RunId>,
         command: Command,
         decline_only: bool,
+        /// See [`super::super::ActorCommand::Provider`]. The daemon checks
+        /// the request before it sends this, and the helper checks it again.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        by_agent: bool,
     },
     Mailbox {
         run: Option<crate::model::RunId>,
@@ -305,6 +310,15 @@ pub struct Resident {
     /// reports none, so its requests offer nothing in one tap.
     #[serde(default)]
     pub request_readings: BTreeMap<String, chat::RequestReading>,
+    /// Whether the helper shows and takes its requests under ids cagents
+    /// makes. One that predates them reports false and uses its provider's
+    /// own, which the attachment replaces before anyone reads them.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub binds_requests: bool,
+    /// The provider's own id for each request of such a helper, by the id it
+    /// is shown under.
+    #[serde(skip)]
+    raw_requests: BTreeMap<String, String>,
     /// Always empty. The helper words each notice itself, when it records it,
     /// and no daemon has read these; but every released daemon refuses a
     /// reply without the field, and one can adopt a newer helper.
@@ -385,6 +399,10 @@ pub struct Resident {
     /// predates it reports none.
     #[serde(default)]
     pub scheduled_turn: Option<bool>,
+    /// See [`chat::Snapshot::turn_outcome`]. A helper that predates it
+    /// reports none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_outcome: Option<crate::notifications::Kind>,
     /// Whether the conversation's own turn is under way, which `busy` also
     /// says of a subagent waiting for a decision. A helper that predates it
     /// reports none.
@@ -445,6 +463,44 @@ pub struct Resident {
     changed: u64,
 }
 impl Resident {
+    /// Shows a helper's requests under ids made for `actor`'s provider
+    /// process, when the helper doesn't.
+    fn bind_requests(&mut self, actor: uuid::Uuid) {
+        if !self.binds_requests {
+            let provider = self.provider_name(actor);
+            self.raw_requests = super::super::request_ids::bind_published(
+                &provider,
+                &mut self.requests,
+                &mut self.request_readings,
+            );
+        }
+    }
+    /// As [`Self::bind_requests`], for what the same helper said of its
+    /// conversation in a transcript.
+    fn bind_snapshot(&self, actor: uuid::Uuid, snapshot: &mut Snapshot) {
+        if !self.binds_requests {
+            super::super::request_ids::bind_published(
+                &self.provider_name(actor),
+                &mut snapshot.requests,
+                &mut snapshot.request_readings,
+            );
+        }
+    }
+    fn provider_name(&self, actor: uuid::Uuid) -> String {
+        match &self.provider_process {
+            Some(process) => format!("{actor}:{}:{}", process.pid, process.start),
+            None => actor.to_string(),
+        }
+    }
+    /// The id the helper knows the request shown as `shown` by. One that
+    /// binds its requests judges that itself.
+    fn helper_request(&self, shown: &str) -> Option<String> {
+        if self.binds_requests {
+            Some(shown.to_owned())
+        } else {
+            self.raw_requests.get(shown).cloned()
+        }
+    }
     /// What the conversation is doing, with what goes on for an agent that
     /// does nothing itself.
     pub(crate) fn status(&self) -> (ActivityState, Option<Background>) {
@@ -966,6 +1022,8 @@ impl RemoteActor {
             native_continuity: Default::default(),
             requests: Vec::new(),
             request_readings: Default::default(),
+            binds_requests: true,
+            raw_requests: BTreeMap::new(),
             notification_content: Vec::new(),
             prompt_revision: 0,
             completed: false,
@@ -1002,6 +1060,7 @@ impl RemoteActor {
             schedule: Default::default(),
             stops_schedule: false,
             scheduled_turn: Some(false),
+            turn_outcome: None,
             parent_turn: Some(false),
             stops_one_turn: true,
             ended_turn: None,
@@ -1998,12 +2057,13 @@ impl RemoteActor {
         Self::from_attached_at(attached, proof, startup, socket, notify)
     }
     fn from_attached_at(
-        attached: Attached,
+        mut attached: Attached,
         proof: HostSessionProof,
         startup: Option<StartupConnection>,
         socket: PathBuf,
         notify: impl Fn(Update) + Send + Sync + 'static,
     ) -> Result<Self, String> {
+        attached.resident.bind_requests(attached.identity.instance);
         let recovering_inputs = attached.resident.has_retirable_inputs();
         let remote = Self(Arc::new(Remote {
             close_only: attached.close_only,
@@ -2257,6 +2317,7 @@ impl RemoteActor {
         allow_closed: bool,
         before_request: Option<&Resident>,
     ) -> bool {
+        resident.bind_requests(self.0.identity.instance);
         // Serialize metadata admission and all notifications together. Notify
         // callbacks enqueue host updates; the resident lock is never held
         // while invoking them, so consumers may read the accepted projection.
@@ -2437,7 +2498,15 @@ impl RemoteActor {
     fn publish_closed(&self, snapshot: Snapshot) {
         self.publish_closed_inner(snapshot, None);
     }
-    fn publish_closed_inner(&self, snapshot: Snapshot, resident: Option<Resident>) {
+    fn publish_closed_inner(&self, mut snapshot: Snapshot, mut resident: Option<Resident>) {
+        let actor = self.0.identity.instance;
+        match &mut resident {
+            Some(resident) => {
+                resident.bind_requests(actor);
+                resident.bind_snapshot(actor, &mut snapshot);
+            }
+            None => self.state().bind_snapshot(actor, &mut snapshot),
+        }
         let snapshot_parked = snapshot.provider_parked;
         let _publication = self.0.publication.lock().unwrap_or_else(|p| p.into_inner());
         *self

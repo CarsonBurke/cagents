@@ -703,7 +703,17 @@ pub(in crate::host) fn stage_stopped_login_prompt(
     if !tool_rules_proven {
         return Err("The original prompt was kept because the stopped Antigravity launch did not pin its account's tool rules.".into());
     }
-    super::refuse_limited(limit)?;
+    if let Some(limit) = limit.filter(|limit| limit.resets_at.is_some()) {
+        let reset = limit
+            .reset
+            .as_deref()
+            .map(|reset| format!(", resets {reset}"))
+            .unwrap_or_default();
+        return Err(format!(
+            "This agent is stopped by a usage limit ({}{reset}), so its prompt was not sent. Resume it once the limit resets.",
+            limit.summary
+        ));
+    }
     store
         .adopt_acp_login_with_prompt(stopped, started, origin, &request, super::now())
         .map(Some)

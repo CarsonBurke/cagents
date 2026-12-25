@@ -2904,6 +2904,33 @@ fn muse_return_refuses_an_unrepresentable_live_mode_before_closing() {
 }
 
 #[test]
+fn a_return_whose_close_fails_leaves_an_ordinary_stopped_chat() {
+    let (host, chat_id, handle) = muse_return_actor(true);
+    let instance = host.lock().unwrap().chats[&chat_id].execution_instance();
+    // Without a registry this can't be saved, which fails the close once the
+    // provider has stopped.
+    crate::host::agent_execution::observed(
+        &host,
+        chat_id,
+        instance,
+        crate::model::RunId::new(),
+        crate::agent_execution::Update::Waiting,
+    );
+    let failure = process(&host, 1, ClientRequest::ChatReturnTerminal { chat_id }).unwrap_err();
+    assert!(
+        failure.message.contains("pending run observations"),
+        "{failure:?}"
+    );
+    assert!(handle.is_completed());
+    let state = host.lock().unwrap();
+    assert!(
+        !state.chats[&chat_id].returning_terminal(),
+        "the chat waits for a terminal that never comes, so nothing can start in it"
+    );
+    assert!(state.terminals.is_empty());
+}
+
+#[test]
 fn muse_return_leaves_a_reopenable_chat_if_its_mode_changes_during_close() {
     muse_return_during_close(false);
 }

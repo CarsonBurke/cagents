@@ -776,6 +776,9 @@ fn restore_authenticated(
         session.launch.provider,
         &session.launch.recipe,
     );
+    if let Some(previous) = host.chat_presentation().handle(id) {
+        handle.continue_from(previous.seen_generation());
+    }
     let state = host.lock().unwrap_or_else(|p| p.into_inner());
     let pair_unchanged =
         pair_projection_is_current(&state, session.terminal.as_deref(), paired.as_ref());
@@ -865,7 +868,13 @@ fn restore_authenticated(
         .handle()
         .commit_native_installation()
         .map_err(SetupError::Unavailable)?;
+    if let Some(previous) = state.chats.get(&id) {
+        record.carry_subscribers(previous, record.handle().observe_next_update());
+    }
     let retired = state.chats.insert(id, record);
+    if retired.is_some() {
+        state.chat_presentation.announce_changed(id);
+    }
     state.chat_added(id);
     if let Some(context) = execution_context {
         context.installed();
