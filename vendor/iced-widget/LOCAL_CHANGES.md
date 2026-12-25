@@ -273,3 +273,11 @@ The text moves as far as the fingers do, as in a scrollable. Upstream takes four
 pixels for a line, and moves by whole lines. Coverage:
 `ui_controls::editable::tests` in `crates/cagents-ui-kit`. Remove this when
 upstream scrolls its `TextEditor` by the pixel.
+
+## A drag past the edge of `TextEditor`
+
+`State::is_dragging` tells whether a held press is selecting text, and a window
+that loses the keyboard ends the drag. The kit's wrapper scrolls the text while
+such a drag is held past the editor's top or bottom, which upstream drops.
+Coverage: `ui_controls::editable::tests` in `crates/cagents-ui-kit`. Remove this
+when upstream's `TextEditor` scrolls under a drag.

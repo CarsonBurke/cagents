@@ -25,6 +25,7 @@
 // IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
 // CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 use crate::editor_history::{self as history, Excerpt, TextChange};
+use crate::text_selection::edge_drag::{self, EdgeDrag};
 use cosmic::iced::advanced::text::{
     Blink,
     editor::Editor as _,
@@ -2386,6 +2387,8 @@ pub struct State<Highlighter: text::Highlighter, Theme = cosmic::Theme> {
     preedit: Option<input_method::Preedit>,
     last_click: Option<mouse::Click>,
     drag_click: Option<mouse::click::Kind>,
+    /// Scrolls the text while that drag is held past the pane's edge.
+    edge_drag: EdgeDrag,
     /// Whether the keyboard has selected text here since the primary
     /// selection was last published.
     keyboard_selection: bool,
@@ -2490,6 +2493,7 @@ where
             preedit: None,
             last_click: None,
             drag_click: None,
+            edge_drag: EdgeDrag::default(),
             keyboard_selection: false,
             modifiers: keyboard::Modifiers::default(),
             scrollbar_grab: None,
@@ -2527,6 +2531,7 @@ where
             // it may have been told it held it.
             if state.content_identity != identity {
                 state.reported_focus = None;
+                state.drag_click = None;
             }
             state.content_identity = identity;
             state.pending_paste.clear();
@@ -3043,6 +3048,7 @@ where
 
         match event {
             Event::Window(window::Event::Unfocused) => {
+                state.drag_click = None;
                 if let Some(focus) = &mut state.focus {
                     focus.is_window_focused = false;
                 }
@@ -3092,6 +3098,21 @@ where
         let line_height = f32::from(
             self.line_height
                 .to_absolute(self.text_size.unwrap_or_else(|| renderer.default_size())),
+        );
+        let text_bounds = layout.bounds().shrink(self.text_padding());
+        state.edge_drag.update(
+            event,
+            cursor,
+            state.drag_click == Some(mouse::click::Kind::Single),
+            edge_drag::Text {
+                editor: layout.bounds(),
+                origin: text_bounds.position(),
+                visible: text_bounds.intersection(_viewport).unwrap_or(text_bounds),
+                line_height,
+                overflow: self.content.0.borrow().editor.overflow(),
+            },
+            shell,
+            on_edit,
         );
         if let Some(update) = Update::from_event(
             event,

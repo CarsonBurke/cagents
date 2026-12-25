@@ -2778,6 +2778,17 @@ fn perform_event(
     x: f32,
     event: Event,
 ) -> Vec<Action> {
+    perform_event_at(content, tree, renderer, Point::new(x, 12.0), event)
+}
+
+/// As [`perform_event`], with the pointer at `pointer`.
+fn perform_event_at(
+    content: &mut Content,
+    tree: &mut widget::Tree,
+    renderer: &cosmic::Renderer,
+    pointer: Point,
+    event: Event,
+) -> Vec<Action> {
     let viewport = Rectangle::with_size(WHEEL_VIEWPORT);
     let mut published = Vec::new();
     {
@@ -2791,7 +2802,7 @@ fn perform_event(
             tree,
             &event,
             Layout::new(&node),
-            mouse::Cursor::Available(Point::new(x, 12.0)),
+            mouse::Cursor::Available(pointer),
             renderer,
             &mut cosmic::iced::advanced::clipboard::Null,
             &mut Shell::new(&mut published),
@@ -2813,6 +2824,63 @@ fn wheel_editor_tree(content: &Content) -> widget::Tree {
 fn pixels_down(content: &Content, row: f32) -> f32 {
     let position = content.scroll_position();
     position.line as f32 * row + position.vertical
+}
+
+/// The next line comes into view a few pixels at a time: a caret put on the
+/// line the edge cuts off would bring in a whole one with every frame.
+#[test]
+fn a_drag_held_past_the_panes_edge_goes_on_selecting() {
+    let renderer = headless_renderer();
+    let text = (0..30).map(|n| format!("line {n}")).collect::<Vec<_>>();
+    let text = text.join("\n");
+    let mut content = Content::with_text(&text);
+    let mut tree = wheel_editor_tree(&content);
+    let mut now = Instant::now();
+    let mut send = |pointer, event: Option<mouse::Event>| {
+        let event = event.map_or_else(
+            || {
+                now += std::time::Duration::from_millis(20);
+                Event::Window(window::Event::RedrawRequested(now))
+            },
+            Event::Mouse,
+        );
+        let actions = perform_event_at(&mut content, &mut tree, &renderer, pointer, event);
+        let row = content.0.borrow().editor.buffer().metrics().line_height;
+        (actions, pixels_down(&content, row), content.selection())
+    };
+    let moved = |position| Some(mouse::Event::CursorMoved { position });
+    let start = Point::new(1.0, 12.0);
+    let above = Point::new(1.0, -10.0);
+    let below = Point::new(200.0, WHEEL_VIEWPORT.height + 10.0);
+
+    send(
+        start,
+        Some(mouse::Event::ButtonPressed(mouse::Button::Left)),
+    );
+    let (actions, mut down, _) = send(below, moved(below));
+    assert!(matches!(actions[..], [Action::Drag(_)]), "{actions:?}");
+    assert_eq!(down, 0.0);
+    let mut selected = None;
+    for frame in 0..400 {
+        let (actions, reached, selection) = send(below, None);
+        if actions.is_empty() {
+            assert!(frame > 0, "the first frame scrolls");
+            break;
+        }
+        assert!((0.0..12.0).contains(&(reached - down)), "{down}: {reached}");
+        (down, selected) = (reached, selection);
+    }
+    assert_eq!(selected.as_deref(), Some(&*text), "to the end");
+
+    // Back over the top, and let go there.
+    send(above, moved(above));
+    assert!(send(above, None).1 < down);
+    send(
+        above,
+        Some(mouse::Event::ButtonReleased(mouse::Button::Left)),
+    );
+    assert!(send(above, moved(above)).0.is_empty());
+    assert!(send(above, None).0.is_empty());
 }
 
 #[test]

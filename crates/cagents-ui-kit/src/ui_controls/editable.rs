@@ -708,10 +708,21 @@ mod tests {
         x: f32,
         event: Event,
     ) -> Vec<Message> {
+        point_down(field, tree, clipboard, (x, 0.5), event)
+    }
+
+    /// As [`point`], `down` of the field's own height from its top.
+    fn point_down<Message: Clone + 'static>(
+        field: &mut dyn Widget<Message, Theme, Renderer>,
+        tree: &mut Tree,
+        clipboard: &mut dyn Clipboard,
+        (x, down): (f32, f32),
+        event: Event,
+    ) -> Vec<Message> {
         let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
         let node = field.layout(tree, &renderer, &layout::Limits::new(Size::ZERO, FIELD));
         let layout = Layout::new(&node);
-        let position = cosmic::iced::Point::new(x, node.bounds().height / 2.0);
+        let position = cosmic::iced::Point::new(x, node.bounds().height * down);
         let mut messages = Vec::new();
         field.update(
             tree,
@@ -1160,6 +1171,56 @@ mod tests {
         let (actions, selected) = send(end, pressed(mouse::Button::Left));
         assert!(matches!(actions[..], [Action::Click(_)]), "{actions:?}");
         assert_eq!(selected, None);
+    }
+
+    #[test]
+    fn a_drag_held_past_a_text_editors_edge_goes_on_selecting() {
+        use widget::text_editor::{Action, Content};
+
+        let text = (0..20).map(|n| format!("line {n}")).collect::<Vec<_>>();
+        let text = text.join("\n");
+        let mut content = Content::with_text(&text);
+        let mut tree = editor_tree(&content);
+        let mut now = std::time::Instant::now();
+        let mut send = |at, event: Option<Event>| {
+            let event = event.unwrap_or_else(|| {
+                now += std::time::Duration::from_millis(20);
+                Event::Window(cosmic::iced::window::Event::RedrawRequested(now))
+            });
+            let actions = {
+                let mut editor = TextEditor::new("Message", &content).on_action(|action| action);
+                let mut primary = PrimarySelection(String::new());
+                point_down(&mut editor, &mut tree, &mut primary, at, event)
+            };
+            for action in &actions {
+                content.perform(action.clone());
+            }
+            (actions, content.selection())
+        };
+
+        let (above, below) = ((1.0, -0.5), (390.0, 1.5));
+        send((1.0, 0.2), Some(pressed(mouse::Button::Left)));
+        let (actions, _) = send(below, Some(moved(390.0)));
+        assert!(matches!(actions[..], [Action::Drag(_)]), "{actions:?}");
+        let (actions, _) = send(below, None);
+        assert!(
+            matches!(actions[..], [Action::Scroll { lines }, Action::Drag(_)] if lines > 0.0),
+            "{actions:?}"
+        );
+        let selected = (0..200).map(|_| send(below, None).1).last().flatten();
+        assert_eq!(selected.as_deref(), Some(&*text), "to the end");
+        assert!(send(below, None).0.is_empty(), "nothing is left to scroll");
+
+        // Back over the top, and let go outside the window on the way.
+        send(above, Some(moved(1.0)));
+        assert!(matches!(
+            send(above, None).0[..],
+            [Action::Scroll { lines }, Action::Drag(_)] if lines < 0.0
+        ));
+        let unfocused = Event::Window(cosmic::iced::window::Event::Unfocused);
+        send(above, Some(unfocused));
+        assert!(send(above, Some(moved(1.0))).0.is_empty());
+        assert!(send(above, None).0.is_empty());
     }
 
     /// Every point of a word selects it, its outer letters' outer halves too,

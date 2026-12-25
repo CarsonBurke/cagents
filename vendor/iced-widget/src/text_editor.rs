@@ -727,6 +727,11 @@ impl<Highlighter: text::Highlighter> State<Highlighter> {
         self.focus.is_some()
     }
 
+    /// cagents: whether a held press is selecting text here as it moves.
+    pub fn is_dragging(&self) -> bool {
+        self.drag_click == Some(mouse::click::Kind::Single)
+    }
+
     /// Clears focus, selection, and all interaction state.
     pub fn clear_focus(&mut self) {
         self.focus = None;
@@ -953,6 +958,8 @@ where
                     focus.is_window_focused = false;
                 }
                 state.pending_paste.clear();
+                // cagents: a release outside the window may never arrive.
+                state.drag_click = None;
             }
             Event::Window(window::Event::Focused) => {
                 if let Some(focus) = &mut state.focus {
