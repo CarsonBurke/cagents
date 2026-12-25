@@ -1205,7 +1205,8 @@ pub const WAITS_FOR_SLOT: &str =
 
 /// How the diagnostic of a new agent's first run begins, once it is settled
 /// which account the agent starts on where its project was given another while
-/// it waited. The daemon knows by this text that it is settled.
+/// it waited. The daemon knows by this text that it is settled, so rewording it
+/// would have saved runs that still wait settled again.
 pub const STARTED_ON: &str = "Started on ";
 
 /// How the diagnostic of an interrupted run begins once a person took its

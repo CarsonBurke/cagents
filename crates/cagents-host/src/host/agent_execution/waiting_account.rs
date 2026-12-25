@@ -88,14 +88,16 @@ pub(super) fn settle(
     Ok(Ok(settled))
 }
 
-/// Why `agent` can't start on `account` at all: whoever started it couldn't
-/// start one with its permissions there now, or the account is on its way out.
+/// Why `agent` can't start on `account` at all: the account is on its way out,
+/// or whoever started the agent can't be shown to be able to start one with
+/// its permissions there now. That covers a plain no and what can't be told,
+/// as from a shell or a starter that has ended.
 fn refused(host: &SharedHost, agent: &Agent, account: &Account) -> Option<&'static str> {
     if account_lifecycle::admit_agent(host, account).is_err() {
         return Some("is being removed");
     }
     (!keeps_permissions(host, agent, account).unwrap_or(false))
-        .then_some("may not start it with the permissions it was accepted with")
+        .then_some("wasn't used: cagents can't confirm that it keeps its permissions there")
 }
 
 /// Whether a new agent asked for now by whoever started `agent`, in its mode,

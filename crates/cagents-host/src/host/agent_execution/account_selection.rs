@@ -963,7 +963,7 @@ impl AccountSelection {
                     }) {
                         released_sign_in(spec.provider)
                     } else {
-                        "The selected provider account was removed. Start again with the account you want.".into()
+                        "The selected provider account was removed. Choose another account, then start again.".into()
                     }
                 }),
             None => {

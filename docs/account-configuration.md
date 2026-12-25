@@ -263,8 +263,9 @@ automation is saved with the default. Choose **Automatic** in Settings →
 Accounts to have cagents compare every account for each new chat; clear
 a project choice to inherit the provider's. Existing saved chats retain
 their previous account. A new agent that still waits for a free slot starts on
-the account its project has by then, if it can keep its permissions there,
-unless an account was named for it.
+the account its project has by then, unless an account was named for it or
+cagents can't confirm that it keeps its permission mode there. An agent of your
+own that names no mode, with no default set, takes the new account's own.
 
 While the account of a Claude or Codex chat is exhausted or signed out, its
 next message moves it to another, unless that account was chosen for the chat

@@ -193,7 +193,7 @@ fn lose(accounts: &Accounts) {
 
 const ON_WORK: &str = "Started on Work, the account its project uses now.";
 const GONE: &str =
-    "The selected provider account was removed. Start again with the account you want.";
+    "The selected provider account was removed. Choose another account, then start again.";
 
 #[test]
 fn a_waiting_agent_starts_on_the_account_its_project_uses_by_then() {
@@ -607,7 +607,7 @@ fn a_limited_agents_waiting_agent_gets_no_new_account_with_more_permissions() {
     assert_eq!(
         said.as_deref(),
         Some(
-            "Started on the account it was accepted with. Work, which its project uses now, may not start it with the permissions it was accepted with."
+            "Started on the account it was accepted with. Work, which its project uses now, wasn't used: cagents can't confirm that it keeps its permissions there."
         )
     );
     runs_on(&family.host, child.agent.id, &family.accounts.default);
