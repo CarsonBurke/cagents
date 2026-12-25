@@ -917,6 +917,9 @@ impl Cagents {
         if let Some(source) = self.source_control_model_mut(key) {
             source.set_error(None);
         }
+        if matches!(kind, MutationKind::Stage | MutationKind::Unstage) {
+            self.resolve_notice(NoticeKey::GitIndex(key.clone()));
+        }
         self.show_mutation(&key.canonical_path);
         // Their comparisons are stale until the completion refreshes them.
         for runtime in self.cards.values_mut() {

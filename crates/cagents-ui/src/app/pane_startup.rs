@@ -1324,6 +1324,7 @@ impl Cagents {
             attended: false,
             from_candidates: None,
             asking_about: Vec::new(),
+            opened_file: None,
         }
     }
 

@@ -32,7 +32,7 @@ mod typing;
 mod update;
 mod view;
 pub use device_host::{EarlierSaves, SelectedDevice, UnreachableDevice};
-pub use diff_selection::LinesRef;
+pub use diff_selection::{DiffKeyboard, LinesRef};
 pub use file_host::{DeviceFiles, FileHost};
 pub use match_target::{MatchMiss, MatchTarget};
 pub use runtime::ClosingSave;
@@ -41,9 +41,9 @@ pub use typing::LineEdit;
 #[cfg(test)]
 use view::{
     DIFF_MARKER_WIDTH, DIFF_ROW_PADDING, DiffAnnotationMeasure, DiffFold, DiffHorizontalContent,
-    DiffReviewContext, DiffScrollGeometry, DiffScrollObserver, DiffScrollPolicy,
-    DiffViewportReport, DrawnCode, completion_row, diff_fold_row, diff_header, diff_model_view,
-    diff_surface, editable_document_view, editor_surface, find_strip, inline_diff_row,
+    DiffScrollGeometry, DiffScrollObserver, DiffScrollPolicy, DiffViewportReport, DrawnCode,
+    completion_row, diff_fold_row, diff_header, diff_model_view, diff_surface,
+    editable_document_view, editor_surface, find_strip, inline_diff_row,
     inline_diff_row_with_review, pdf_document_view, replace_field_key, split_diff_row,
     split_diff_row_with_review, staging_choices,
 };
@@ -55,7 +55,7 @@ pub use view::{
     view_with_review,
 };
 use view::{
-    DiffTypography, corresponding_change, corresponding_row, diff_row_lines,
+    DiffReviewContext, DiffTypography, corresponding_change, corresponding_row, diff_row_lines,
     local_file_error_detail, read_only_detail, review_begin_anchor,
 };
 #[cfg(test)]
@@ -1292,8 +1292,13 @@ pub enum DiffTextCommand {
     /// Stages them, or unstages them in the staged comparison.
     StageLines,
     RevertLines,
+    /// [`Self::StageLines`] for the whole change that has them.
+    StageChange,
+    RevertChange,
     OpenInEditor,
     AskAgent,
+    /// Begins a review comment on the lines.
+    Comment,
     SelectAll,
     Find,
 }
@@ -2838,6 +2843,14 @@ enum Search {
 /// lists after it, before the next `HEAD`.
 const MAX_SEARCH_RETRIES: u8 = 2;
 
+/// What a comparison of `path` showed before it was read again and had no
+/// change left, which it may be before Git's list says where the change went.
+struct EmptiedDiff {
+    path: PathBuf,
+    basis: DiffBasis,
+    model: Arc<DiffModel>,
+}
+
 /// A comparison the pane went over to because an agent staged, unstaged or
 /// committed the change being read.
 #[derive(Debug, Clone, PartialEq)]
@@ -3362,6 +3375,8 @@ pub struct RepositoryRuntime {
     kept_comparison: Option<(PathBuf, DiffBasis)>,
     /// The change on screen, once Git no longer lists it.
     departed: Option<Departed>,
+    /// The change last on screen in a comparison that has none any more.
+    emptied: Option<EmptiedDiff>,
     /// The comparison the pane went over to by itself.
     followed: Option<Followed>,
     /// Whose disk and Git answer this pane's reads, listings and
@@ -3435,6 +3450,9 @@ pub struct RepositoryRuntime {
     /// A Git mutation of this worktree has been admitted and has not
     /// finished, so the comparison on screen may already be out of date.
     index_mutation_in_flight: bool,
+    /// What was last reverted, until the host has said so; see
+    /// [`RepositoryRuntime::take_reverted`].
+    reverted: Option<String>,
     /// Last comparison stays readable while Git refreshes this file, or
     /// while it is rebuilt in a new presentation.
     stale_diff: Option<RetainedDiff>,

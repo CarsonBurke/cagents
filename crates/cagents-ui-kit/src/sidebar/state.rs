@@ -2782,7 +2782,7 @@ impl SidebarState {
             SidebarAction::ToggleGitOutput { .. } => {
                 self.git_output_shown = !self.git_output_shown;
             }
-            SidebarAction::CancelPublish | SidebarAction::Push { .. } => self.publish = None,
+            SidebarAction::CancelPublish { .. } | SidebarAction::Push { .. } => self.publish = None,
             SidebarAction::TogglePullChoice { key } => {
                 self.pull_choice = match self.pull_choice.take() {
                     Some(shown) if shown == *key => None,
