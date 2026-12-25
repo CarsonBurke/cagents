@@ -95,6 +95,11 @@ pub(super) fn device_label(name: &str) -> &str {
     }
 }
 
+/// Where browsing a device starts when no folder is asked for.
+fn device_home() -> &'static PathBuf {
+    crate::device::home().unwrap_or(&STARTING_DIRECTORY)
+}
+
 /// The name of the device this window is on, or `None` for this computer.
 fn selected_device() -> Option<String> {
     crate::device::selected().map(|device| device.name.clone())
@@ -2421,9 +2426,13 @@ impl Cagents {
                 self.device_ui.refused = None;
                 self.device_ui.entries.clear();
                 self.device_ui.file_list = FileList::default();
-                // Start at home with no previously loaded folder.
+                // Start beside the last project, or at home, with no
+                // previously loaded folder.
                 self.device_ui.directory.clear();
-                self.device_ui.path.clear();
+                self.device_ui.path = self
+                    .beside_last_project()
+                    .map(|folder| folder.display().to_string())
+                    .unwrap_or_default();
                 self.device_ui.entering = None;
                 let task = self.update_device(Action::Open);
                 // Set after Open, which starts every other use as browsing.
@@ -2446,10 +2455,7 @@ impl Cagents {
                 self.device_ui.configure = false;
                 self.device_ui.notice = None;
                 if self.device_ui.path.is_empty() {
-                    self.device_ui.path = crate::device::home()
-                        .unwrap_or(&STARTING_DIRECTORY)
-                        .display()
-                        .to_string();
+                    self.device_ui.path = device_home().display().to_string();
                 }
                 Some(Operation::List {
                     path: self.device_ui.path.clone().into(),
@@ -2890,6 +2896,21 @@ impl Cagents {
                     }
                     return task;
                 }
+                // The folder beside the last project may be gone since. Until
+                // one was listed there is nothing to stay in, so the chooser
+                // starts at home instead.
+                if self.device_ui.choosing
+                    && self.device_ui.directory.as_os_str().is_empty()
+                    && let (Some(Operation::List { path }), Err(_)) = (&pending, &result)
+                    && self.beside_last_project().as_ref() == Some(path)
+                    && path != device_home()
+                {
+                    let home = device_home().clone();
+                    if !read.path_edited {
+                        self.device_ui.path = home.display().to_string();
+                    }
+                    return self.start_device_operation(Operation::List { path: home }, read);
+                }
                 // A file Read can't show as text takes the open file's place,
                 // offering this computer's app, which can.
                 if let (Some(Operation::Read { root, path }), Err(error)) = (&pending, &result)
@@ -3327,6 +3348,13 @@ impl Cagents {
         });
         self.device_ui.notice = Some(error);
         browse
+    }
+
+    /// The folder that holds the last project in the sidebar. Projects tend to
+    /// sit side by side.
+    pub(super) fn beside_last_project(&self) -> Option<PathBuf> {
+        let project = self.sidebar_model.projects.last()?;
+        project.folder().parent().map(Path::to_owned)
     }
 
     fn start_device_operation(

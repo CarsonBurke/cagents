@@ -5205,6 +5205,51 @@ fn chooser_keeps_folder_edits_when_the_home_listing_arrives() {
     assert!(!app.device_ui.busy);
 }
 
+/// The chooser on this computer starts beside the last project, and so does a
+/// device's, unless that folder is gone.
+#[test]
+fn the_chooser_starts_beside_the_last_project_or_else_at_home() {
+    let mut app = super::super::tests::context_inspector_test_app(false);
+    let listed = |app: &Cagents| match &app.device_ui.pending {
+        Some(Operation::List { path }) => path.clone(),
+        other => panic!("{other:?}"),
+    };
+    let home = device_home().clone();
+    drop(app.update_device(Action::ChooseProject));
+    assert_eq!(listed(&app), home);
+
+    let mut app = super::super::tests::context_inspector_test_app(false);
+    for name in ["first", "last"] {
+        app.sidebar_model.projects.push(SidebarProject::new(
+            ProjectId::new(),
+            RepositoryId::new(),
+            name.into(),
+            format!("/remote/{name}-projects/{name}/.git").into(),
+            Vec::new(),
+            Vec::new(),
+        ));
+    }
+    drop(app.update_device(Action::ChooseProject));
+    assert_eq!(listed(&app), Path::new("/remote/last-projects"));
+    assert_eq!(app.device_ui.path, "/remote/last-projects");
+
+    let fail = |app: &mut Cagents| {
+        drop(app.update_device(Action::Loaded {
+            generation: app.device_ui.generation,
+            result: Err("No such folder".into()),
+        }));
+    };
+    fail(&mut app);
+    assert!(app.device_ui.choosing && app.device_ui.busy);
+    assert_eq!(listed(&app), home);
+    assert_eq!(app.device_ui.path, home.display().to_string());
+    assert!(app.device_ui.notice.is_none());
+    // Home is the last resort: what stops it is said.
+    fail(&mut app);
+    assert!(!app.device_ui.busy);
+    assert_eq!(app.device_ui.notice.as_deref(), Some("No such folder"));
+}
+
 #[test]
 fn chooser_and_files_browse_the_latest_submitted_folder_after_a_directory_read() {
     for (open, first_result) in [
