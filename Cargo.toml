@@ -124,7 +124,6 @@ host = [
     "cagents-repository/host",
     "dep:blake3",
     "dep:yaml-rust",
-    "dep:croner",
     "dep:jiff",
     "dep:hmac",
     "dep:ignore",
@@ -154,7 +153,6 @@ ui = [
     "cagents-repository/ui",
     "dep:async-channel",
     "dep:blake3",
-    "dep:croner",
     "dep:ignore",
     "dep:jiff",
     "dep:rusqlite",
@@ -221,7 +219,7 @@ postcard = { workspace = true, features = ["use-std"] }
 # Shared bounded notification excerpts use the same CommonMark parser as the UI.
 pulldown-cmark.workspace = true
 rusqlite = { workspace = true, optional = true }
-croner = { workspace = true, features = ["jiff"], optional = true }
+croner = { workspace = true, features = ["jiff"] }
 jiff = { workspace = true, optional = true }
 # Named by `host` and `ui` for their features alone, as those say.
 num-traits = { version = "0.2", features = ["i128"], optional = true }
