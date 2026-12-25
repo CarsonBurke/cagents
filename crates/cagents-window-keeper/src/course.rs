@@ -47,6 +47,15 @@ pub(crate) struct Start {
     pub crashed: Option<String>,
 }
 
+impl Start {
+    /// The same program once more after its own crash, and what it can tell of that: with a
+    /// service it has tried, it would take the crash for that service's program's.
+    fn again(self, crash: Option<String>) -> (Self, Option<String>) {
+        let own = crash.filter(|_| self.tried.is_none());
+        (self, own)
+    }
+}
+
 /// How a program ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Ended {
@@ -385,9 +394,11 @@ impl Course {
                 }
                 None => {
                     let unproven = self.unproven.take().is_some_and(|until| now < until);
-                    let before = self.before.take().filter(|_| unproven);
-                    let start = before.unwrap_or(side.again);
-                    self.start_again(start, how, how.crash(), sight, now)
+                    let (start, crashed) = match self.before.take().filter(|_| unproven) {
+                        Some(before) => (before, how.crash()),
+                        None => side.again.again(how.crash()),
+                    };
+                    self.start_again(start, how, crashed, sight, now)
                 }
                 Some(stage) => {
                     self.before = Some(side.come_back());
@@ -412,10 +423,12 @@ impl Course {
                 vec![Do::End(how.status)]
             }
             None => {
+                let (start, crashed) = match self.before.take() {
+                    Some(before) => (before, crashed),
+                    None => next.side.again.again(crashed),
+                };
                 // One that was only too slow has told nobody of the crash before it.
-                let crashed = crashed.or(next.told);
-                let start = self.before.take().unwrap_or(next.side.again);
-                self.start_again(start, how, crashed, sight, now)
+                self.start_again(start, how, crashed.or(next.told), sight, now)
             }
         }
     }

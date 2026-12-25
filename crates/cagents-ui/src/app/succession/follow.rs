@@ -10,7 +10,7 @@ use std::{
 use cagents::{
     instance::{OwnedLock, owned_lock, runtime_directory},
     pinned_process::PinnedProcess,
-    terminal_ipc::any_version::{self, Ask, Hello},
+    terminal_ipc::any_version::{self, Accepted, Answer, Ask, Hello},
 };
 
 const ANSWER: Duration = Duration::from_secs(2);
@@ -67,6 +67,11 @@ impl Following {
     /// The program this window should go to and hasn't asked for.
     pub(super) fn wanted(&self) -> Option<&Wanted> {
         self.wanted.as_ref()
+    }
+
+    /// What was asked for last, unless it failed or was called off.
+    pub(super) fn asked(&self) -> Option<&Wanted> {
+        self.asked.as_ref()
     }
 
     /// See [`cagents::window_words::TRIED`].
@@ -188,9 +193,14 @@ pub(super) fn tell_of_crash(socket: PathBuf, tree: PathBuf, how: &str) -> std::i
         .name("window-crash-told".into())
         .spawn(
             move || match any_version::ask(&socket, &ask, Instant::now() + ANSWER) {
+                Ok(Answer {
+                    window_failed: Some(Accepted { accepted }),
+                    ..
+                }) => {
+                    tracing::info!(accepted, "the background service heard of a window's crash");
+                }
                 Ok(answer) => {
-                    let on_trial = answer.window_failed.is_some_and(|it| it.accepted);
-                    tracing::info!(on_trial, "the background service knows of the crash");
+                    tracing::warn!(?answer, "the background service takes no word of a crash");
                 }
                 Err(error) => tracing::warn!(%error, "nobody was told of a window's crash"),
             },

@@ -54,6 +54,13 @@ pub struct Words {
 #[error("this window is not handed over")]
 pub struct NotOurs;
 
+/// The computer this window belongs to can't be reached now. The program that
+/// has the window goes on, and nothing is wrong with this version, so no host
+/// may take this for a crash.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct Unreached(pub std::io::Error);
+
 /// Why this program ends without its window having been on screen. Its host
 /// knows, and the window goes on elsewhere, so the person needn't.
 #[derive(Debug, thiserror::Error)]
