@@ -578,12 +578,7 @@ impl Cagents {
         let request = self.inspector_sources.next_generation();
         let cancellation = CancellationToken::default();
         if let Some(entry) = self.inspector_sources.entries.get_mut(&key) {
-            if let Some(previous) = entry.cancel.take() {
-                previous.cancel();
-            }
-            entry.generation = request;
-            entry.cancel = Some(cancellation.clone());
-            entry.dirty = false;
+            entry.read_started(request, cancellation.clone());
         }
         if self.folder_scope(&key) {
             let expanded = self

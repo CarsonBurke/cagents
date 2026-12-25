@@ -10,6 +10,7 @@ use crate::{
 use cagents_git_watch::{self as git_watch, Interest, Monitor};
 use std::{
     collections::{BTreeMap, BTreeSet},
+    io::ErrorKind,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
@@ -26,6 +27,10 @@ const KEPT: Duration = Duration::from_secs(3 * 60);
 /// and how long one has to stay watched for its losses to be forgotten.
 const RETRY_LAST: Duration = Duration::from_secs(5 * 60);
 const RETRY_FIRST: Duration = Duration::from_secs(5);
+
+/// How often to look whether a checkout whose folder is gone is back, as when
+/// an agent makes its worktree again. That is one look at the folder.
+const RETRY_GONE: Duration = Duration::from_secs(10);
 
 /// How often a checkout is told of while only files Git doesn't track change,
 /// such as an ignored log beside tracked ones. Reading a checkout again takes
@@ -118,6 +123,12 @@ impl Checkout {
         self.watched = (!first).then_some(Err(reason));
     }
 
+    /// Its folder isn't there, so there is nothing to watch until it is.
+    fn gone(&mut self, reason: String, now: Instant) {
+        self.due = Some(now + RETRY_GONE);
+        self.watched = Some(Err(reason));
+    }
+
     fn notify(&self) {
         for waiting in self.waiting.values() {
             // A full channel already holds a wake.
@@ -167,7 +178,12 @@ impl CheckoutWatches {
         root: &Path,
         wake: SyncSender<()>,
     ) -> Result<Watching, String> {
-        let root = root.canonicalize().map_err(|error| error.to_string())?;
+        let root = match root.canonicalize() {
+            Ok(root) => root,
+            // Watched for, so that it is heard of once it is there.
+            Err(error) if error.kind() == ErrorKind::NotFound => root.to_path_buf(),
+            Err(error) => return Err(error.to_string()),
+        };
         let id = uuid::Uuid::new_v4();
         let mut state = lock(&self.0);
         if state.running.is_none() {
@@ -208,7 +224,35 @@ impl CheckoutWatches {
 
 /// How to watch the checkout at `root`, for a window that shows its untracked
 /// files.
-fn plan(root: &Path, previous: Option<&git_watch::Project>) -> Result<git_watch::Project, String> {
+fn plan(
+    root: &Path,
+    previous: Option<&git_watch::Project>,
+) -> Result<git_watch::Project, Unplanned> {
+    if is_gone(root) {
+        return Err(Unplanned::Gone);
+    }
+    // Removed while Git was asked about it.
+    find(root, previous).map_err(|error| {
+        if is_gone(root) {
+            Unplanned::Gone
+        } else {
+            Unplanned::Failed(error)
+        }
+    })
+}
+
+/// Why the folders of a checkout were not found.
+enum Unplanned {
+    /// It has none: the checkout was removed.
+    Gone,
+    Failed(String),
+}
+
+fn is_gone(root: &Path) -> bool {
+    matches!(root.try_exists(), Ok(false))
+}
+
+fn find(root: &Path, previous: Option<&git_watch::Project>) -> Result<git_watch::Project, String> {
     let cancel = CancellationToken::new();
     let git = RepositoryService::system("git");
     let common = git
@@ -316,7 +360,7 @@ impl State {
             .min()
     }
 
-    fn planned(&mut self, root: &Path, planned: Result<git_watch::Project, String>) {
+    fn planned(&mut self, root: &Path, planned: Result<git_watch::Project, Unplanned>) {
         let Some(checkout) = self.checkouts.get_mut(root) else {
             return;
         };
@@ -331,7 +375,19 @@ impl State {
                 checkout.plan = Some(Arc::new(planned));
                 self.configure();
             }
-            Err(error) => {
+            Err(Unplanned::Gone) => {
+                let known = checkout.observed();
+                let reason = format!("{} is not there.", root.display());
+                checkout.gone(reason, Instant::now());
+                if checkout.observed() != known {
+                    checkout.notify();
+                }
+                // Made again, its folders are others.
+                if checkout.plan.take().is_some() {
+                    self.configure();
+                }
+            }
+            Err(Unplanned::Failed(error)) => {
                 checkout.lose(error, false, Instant::now());
                 checkout.notify();
             }
@@ -519,6 +575,37 @@ mod tests {
             Observed::Unwatched("It has too many folders to watch.".into())
         );
         assert_eq!(checkout.due, Some(now + RETRY_LAST));
+    }
+
+    /// A worktree an agent removed and made again is found soon, however
+    /// long it was gone, and until then costs one look at its folder.
+    #[test]
+    fn a_checkout_that_was_removed_is_watched_soon_after_it_is_back() {
+        let folder = tempfile::tempdir().unwrap();
+        let root = folder.path().join("worktree");
+        assert!(matches!(plan(&root, None), Err(Unplanned::Gone)));
+
+        let (wake, woken) = mpsc::sync_channel(1);
+        let mut checkout = Checkout::new(Instant::now());
+        checkout.due = None;
+        checkout.waiting.insert(uuid::Uuid::new_v4(), wake);
+        let mut state = State {
+            running: None,
+            checkouts: BTreeMap::from([(root.clone(), checkout)]),
+        };
+        for look in 0..40 {
+            let before = Instant::now();
+            state.planned(&root, Err(Unplanned::Gone));
+            let checkout = &state.checkouts[&root];
+            assert!(matches!(checkout.observed(), Observed::Unwatched(_)));
+            let due = checkout.due.expect("it is looked for again");
+            assert!(due >= before + RETRY_GONE && due <= Instant::now() + RETRY_GONE);
+            // Its window is told once, not at every look.
+            assert_eq!(woken.try_recv().is_ok(), look == 0);
+        }
+
+        std::fs::create_dir(&root).unwrap();
+        assert!(!matches!(plan(&root, None), Err(Unplanned::Gone)));
     }
 
     #[test]

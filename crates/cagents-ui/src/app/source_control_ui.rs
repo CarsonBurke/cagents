@@ -34,9 +34,46 @@ pub(super) struct SecondarySource {
     pub(super) generation: u64,
     pub(super) cancel: Option<CancellationToken>,
     pub(super) dirty: bool,
+    /// The last read failed, so the rows may be older than they look.
+    failed: bool,
+    /// When a device is asked for it again though nothing reported a change.
+    pub(super) read_at: Option<Instant>,
+    poll: DeviceSourcePoll,
+}
+
+impl SecondarySource {
+    fn new(model: SourceControlModel, dirty: bool) -> Self {
+        Self {
+            model,
+            generation: 0,
+            cancel: None,
+            dirty,
+            failed: false,
+            read_at: None,
+            poll: DeviceSourcePoll::default(),
+        }
+    }
+
+    /// A read begins, which `cancel` ends.
+    pub(super) fn read_started(&mut self, generation: u64, cancel: CancellationToken) {
+        if let Some(previous) = self.cancel.replace(cancel) {
+            previous.cancel();
+        }
+        self.generation = generation;
+        self.dirty = false;
+        self.read_at = None;
+    }
 }
 
 impl InspectorSources {
+    /// When the first of them is next read from the device.
+    pub(super) fn read_due(&self) -> Option<Instant> {
+        self.entries
+            .values()
+            .filter_map(|entry| entry.read_at)
+            .min()
+    }
+
     pub(super) fn next_generation(&mut self) -> u64 {
         self.next_generation = self.next_generation.wrapping_add(1).max(1);
         self.next_generation
@@ -52,6 +89,7 @@ impl InspectorSources {
             cancel.cancel();
         }
         let needs_reload = entry.dirty
+            || entry.failed
             || had_inflight
             || matches!(entry.model.data_state, sidebar::SidebarDataState::Loading)
             || entry.model.is_reloading();
@@ -65,16 +103,12 @@ impl InspectorSources {
             cancel.cancel();
         }
         let dirty =
-            matches!(model.data_state, sidebar::SidebarDataState::Loading) || model.is_reloading();
-        self.entries.insert(
-            key,
-            SecondarySource {
-                model,
-                generation: 0,
-                cancel: None,
-                dirty,
-            },
-        );
+            !matches!(model.data_state, sidebar::SidebarDataState::Ready) || model.is_reloading();
+        let mut entry = SecondarySource::new(model, dirty);
+        if crate::device::is_remote() {
+            entry.read_at = Some(Instant::now() + DEVICE_SOURCE_READ_FOCUSED);
+        }
+        self.entries.insert(key, entry);
     }
 
     pub(super) fn retain_only(&mut self, needed: &HashSet<ActiveWorktreeKey>) {
@@ -364,6 +398,12 @@ impl Cagents {
                 .delay(self.refresh_ui.watching())
         };
         self.refresh_ui.source_reload.expedite(now + delay);
+        if regained_focus {
+            for entry in self.inspector_sources.entries.values_mut() {
+                entry.poll = DeviceSourcePoll::default();
+                entry.read_at = entry.read_at.map(|at| at.min(now));
+            }
+        }
     }
 
     /// Shows a read's status on the sidebar row of the worktree it read.
@@ -684,15 +724,9 @@ impl Cagents {
                         self.source_control_mutations.get(&key.canonical_path),
                         &mut source,
                     );
-                    self.inspector_sources.entries.insert(
-                        key.clone(),
-                        SecondarySource {
-                            model: source,
-                            generation: 0,
-                            cancel: None,
-                            dirty: false,
-                        },
-                    );
+                    self.inspector_sources
+                        .entries
+                        .insert(key.clone(), SecondarySource::new(source, false));
                     true
                 }
                 Some(entry) => {
@@ -733,12 +767,72 @@ impl Cagents {
         )
     }
 
+    /// Reads the other panes' worktrees that the device is due to be asked
+    /// for again.
+    pub(super) fn secondary_sources_due(&mut self, deadline: Instant) -> Task<Message> {
+        // A read or a closed pane may have replaced what this wake was for.
+        if self.inspector_sources.read_due() != Some(deadline) || !self.workspace_shown() {
+            return Task::none();
+        }
+        let now = Instant::now().max(deadline);
+        let mut due = Vec::new();
+        for (key, entry) in &mut self.inspector_sources.entries {
+            if entry.read_at.is_none_or(|at| at > now) {
+                continue;
+            }
+            // A mutation reads the worktree again when it finishes.
+            if entry.model.busy() {
+                entry.read_at = Some(now + DEVICE_SOURCE_READ_FOCUSED);
+                continue;
+            }
+            entry.poll.started();
+            due.push(key.clone());
+        }
+        Task::batch(
+            due.into_iter()
+                .map(|key| self.secondary_source_snapshot_task(key)),
+        )
+    }
+
+    /// Settles a read of another pane's worktree, and has a device asked for
+    /// it again as often as for the bound one: soon at first, then less often
+    /// while nothing changes, and rarely once the device reports changes or
+    /// can't be read.
+    fn secondary_source_read(&mut self, key: &ActiveWorktreeKey, failed: bool, changed: bool) {
+        let reports = self.refresh_ui.device_source_watch.reports();
+        let watching = self.refresh_ui.watching();
+        let Some(entry) = self.inspector_sources.entries.get_mut(key) else {
+            return;
+        };
+        entry.failed = failed;
+        entry.poll.finished(changed);
+        if !crate::device::is_remote() {
+            return;
+        }
+        // The results of a folder's filter stand until it changes.
+        let searched = entry
+            .model
+            .folder_listing()
+            .is_some_and(|listing| !listing.query.is_empty());
+        let wait = if failed {
+            Some(DEVICE_SOURCE_READ_FAILED)
+        } else if searched {
+            None
+        } else if reports {
+            Some(DEVICE_SOURCE_READ_WATCHED)
+        } else {
+            Some(entry.poll.delay(watching))
+        };
+        entry.read_at = wait.map(|wait| Instant::now() + wait);
+    }
+
     pub(super) fn secondary_source_control_loaded(
         &mut self,
         key: ActiveWorktreeKey,
         request: u64,
         result: Result<SourceControlRead, String>,
     ) -> Handled {
+        let shows_files = self.worktree_shows_files(&key);
         let Some(entry) = self.inspector_sources.entries.get_mut(&key) else {
             return ControlFlow::Break(Task::none());
         };
@@ -747,6 +841,13 @@ impl Cagents {
         }
         entry.cancel = None;
         let dirty_during_read = entry.dirty;
+        let failed = result.is_err();
+        // Equal rows with another digest are an edit.
+        let changed = !matches!(
+            &result,
+            Ok(SourceControlRead::Unchanged { digest: Some(digest) })
+                if entry.model.source_digest() == Some(digest)
+        );
         let status = match result {
             Ok(SourceControlRead::Changed(model)) => {
                 let mut next = *model;
@@ -760,6 +861,19 @@ impl Cagents {
                 entry.model.set_source_digest(digest);
                 entry.model.source_snapshot().map(|s| s.status.clone())
             }
+            // The rows a device last sent stay while it can't be read,
+            // unless Files would wait for a tree that isn't coming.
+            Err(error)
+                if crate::device::is_remote()
+                    && matches!(entry.model.data_state, sidebar::SidebarDataState::Ready)
+                    && (entry.model.files_built() || !shows_files) =>
+            {
+                if entry.model.is_reloading() {
+                    entry.model.set_reloading(false);
+                    self.status = Some(unrefreshed(&key, &error));
+                }
+                None
+            }
             Err(error) => {
                 let mut next = SourceControlModel::failed(key.clone(), error);
                 entry.model.carry_mutation_into(&mut next);
@@ -772,6 +886,7 @@ impl Cagents {
         if let Some(status) = status {
             self.apply_worktree_status(&key, &status);
         }
+        self.secondary_source_read(&key, failed, changed);
         let amended = self.load_amended_message(&key);
         let follow_up = if dirty_during_read {
             self.secondary_source_snapshot_task(key)
@@ -798,17 +913,41 @@ impl Cagents {
         }
         entry.cancel = None;
         let dirty_during_read = entry.dirty;
+        let failed = result.is_err();
+        let changed = !matches!(result, Ok(None));
+        // Rows another filter found would pass for this one's.
+        let current = entry
+            .model
+            .folder_listing()
+            .is_some_and(|listing| listing.query == self.sidebar_state.files_query());
         match result {
             Ok(None) => entry.model.set_reloading(false),
             Ok(Some(source)) => entry.model = *source,
+            Err(error) if crate::device::is_remote() && current => {
+                if entry.model.is_reloading() {
+                    entry.model.set_reloading(false);
+                    self.status = Some(unrefreshed(&key, &error));
+                }
+            }
             Err(error) => entry.model = SourceControlModel::failed_folder(key.clone(), error),
         }
+        self.secondary_source_read(&key, failed, changed);
         if dirty_during_read {
             self.secondary_source_snapshot_task(key)
         } else {
             Task::none()
         }
     }
+}
+
+/// Says that rows someone asked to have read again are still the old ones.
+fn unrefreshed(key: &ActiveWorktreeKey, error: &str) -> TransientNotice {
+    let location = display_path(&key.canonical_path);
+    TransientNotice::failure(
+        Raised::Asked,
+        format!("Couldn't refresh {location}, so it may be out of date"),
+        error,
+    )
 }
 
 /// How long typing in a device folder's filter must pause before the device
@@ -1800,6 +1939,16 @@ mod tests {
         sources.entries.get_mut(&key_b).unwrap().dirty = true;
         let (_, needs_reload) = sources.take_model(&key_b).expect("promoted");
         assert!(needs_reload);
+
+        // A pane whose last read failed is read again under either role.
+        let failed = SourceControlModel::failed(key_a.clone(), "Lost the connection");
+        sources.store_demoted(key_a.clone(), failed);
+        assert!(sources.entries[&key_a].dirty);
+        let kept = SourceControlModel::ready(key_b.clone(), &snapshot());
+        sources.store_demoted(key_b.clone(), kept);
+        sources.entries.get_mut(&key_b).unwrap().failed = true;
+        let (_, needs_reload) = sources.take_model(&key_b).expect("promoted");
+        assert!(needs_reload);
     }
 
     #[test]
@@ -1815,11 +1964,10 @@ mod tests {
         app.inspector_sources.entries.insert(
             key.clone(),
             SecondarySource {
-                model: SourceControlModel::loading(key.clone()),
                 generation: req,
                 cancel: Some(cancel),
                 // Simulate a git-watch event arriving while `req` was in flight.
-                dirty: true,
+                ..SecondarySource::new(SourceControlModel::loading(key.clone()), true)
             },
         );
         let handled = app.secondary_source_control_loaded(
