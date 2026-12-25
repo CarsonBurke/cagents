@@ -22,6 +22,9 @@ Create the client-side decoration frame when a window first enables
 decorations. An undecorated window can open without waiting for Adwaita to
 read the color scheme and button layout from the desktop settings portal.
 
+A window opened both maximized and full screen asks for both, so that it is
+maximized again once it leaves full screen.
+
 Cargo.toml expands the upstream workspace metadata/dependencies. Shared dpi,
 winit-core and winit-common stay on the original pinned COSMIC dependency graph.
 Remove this override when the pinned upstream includes equivalent cleanup,

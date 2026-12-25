@@ -39,6 +39,7 @@ mod fixture_test;
 mod lifecycle;
 mod lock;
 mod model;
+pub mod next_version;
 mod notifications;
 mod phone_access;
 mod private_store;
@@ -842,7 +843,7 @@ fn start_runtime_collection(
     let mut closed_session_attention = notifications::orphaned::Scan::default();
     let mut ended_actors = chat::retained_actor::EndedActorCollection::default();
     let mut model = None;
-    runtime_collector(host, RUNTIME_COLLECT_INTERVAL, move |host, first| {
+    runtime_collector(host, RUNTIME_COLLECT_INTERVAL, move |host, _| {
         if model.is_none() {
             let writer = host.services().workspace_registry();
             if let Some(writer) = writer {
@@ -909,7 +910,6 @@ fn start_runtime_collection(
             model.as_ref(),
             &mut closed_session_attention,
             &mut ended_actors,
-            first,
         )
     })
     .map(drop)
@@ -940,11 +940,8 @@ fn collect_runtime_directory(
     model: Option<&model::Registry>,
     closed_session_attention: &mut notifications::orphaned::Scan,
     ended_actors: &mut chat::retained_actor::EndedActorCollection,
-    first: bool,
 ) {
-    if !first {
-        collect_transcript_caches(root);
-    }
+    collect_transcript_caches(root);
     match service::attempt("retired actor receipt compaction", || {
         chat::retained_actor::compact_retired_receipts(&host)
     }) {
@@ -1698,7 +1695,9 @@ fn initialize_serving_host(
             None
         }
     };
-    collect_transcript_caches(&paths.directory);
+    if let Err(error) = crate::terminal::sweep_stale_report_sockets(&paths.directory) {
+        tracing::warn!(%error, "stale terminal report sockets could not be swept");
+    }
     look_for_damage();
     // Git may take long over it on a slow disk.
     let creations = host.services().worktree_creations();
@@ -1903,6 +1902,12 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
     state
         .services
         .set_background_chat_closes(Some(close_journal));
+    if let Err(error) = crate::terminal::recover_orphaned_freezes_in_runtime(
+        &paths.directory,
+        &state.proof().boot_id,
+    ) {
+        tracing::warn!(%error, "could not recover orphaned terminal freezes");
+    }
     let host: SharedHost = Arc::new(crate::host::state::HostLock::new(state));
     // Only the daemon that holds the saved state knows what the person allowed.
     if saved_state_claim.is_some() {
@@ -2301,7 +2306,7 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
             runtime_root,
             recovered_archives.as_ref().map(|scope| scope.0.clone()),
         ) {
-            tracing::warn!(%error, "runtime directory caches will be reclaimed only at startup");
+            tracing::warn!(%error, "runtime directory caches will not be reclaimed automatically");
         }
     }
     #[cfg(all(test, target_os = "linux"))]
@@ -2413,7 +2418,16 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
     };
 
     let mut account_refresh = None;
+    let mut next_version = None;
     if !recovery_only {
+        match next_version::start() {
+            Ok(keeper) => {
+                host.services()
+                    .set_next_version(keeper.as_ref().map(next_version::Keeper::handle));
+                next_version = keeper;
+            }
+            Err(error) => tracing::warn!(%error, "new versions will not be prepared"),
+        }
         match account_refresh::start(&host) {
             Ok(refresh) => account_refresh = refresh,
             Err(error) => {
@@ -2552,6 +2566,7 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
         let exit_requested = host.is_shutting_down();
         if exit_requested {
             drop(account_refresh.take());
+            drop(next_version.take());
             drop(deferred_maintenance.take());
         }
         #[cfg(target_os = "linux")]
@@ -2810,6 +2825,7 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
     }
 
     drop(account_refresh.take());
+    drop(next_version.take());
     drop(deferred_maintenance.take());
     #[cfg(target_os = "linux")]
     drop(workspace_retry.take());

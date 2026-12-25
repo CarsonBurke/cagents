@@ -424,6 +424,13 @@ ignored.
 `libcosmic_shortcuts_ignore_chords_with_other_modifiers` in
 `crates/cagents-ui-kit/src/tab_history.rs` cover every combination.
 
+# An application sets its scale before its window opens
+
+`Core::set_scale_factor` is public. Upstream sets it from `app::Settings`, which
+an application that opens its own window doesn't pass. Set by `Action::ScaleFactor`
+instead, it can come after the window is created, whose first size is then told
+at a scale of 1.
+
 # Disabled text inputs are not focus stops
 
 `TextInput::diff` clears focus when both `on_input` is `None` and
