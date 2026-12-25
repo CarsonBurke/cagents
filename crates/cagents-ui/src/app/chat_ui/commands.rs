@@ -3019,6 +3019,95 @@ mod tests {
         drop(app.update(Message::ChatUi(Action::UnconfirmedBecame(target, answers))));
     }
 
+    /// Another window can put the conversation in a new pane, which is
+    /// connected here already. A message of the old pane's that is still not
+    /// confirmed moves there, and the daemon is asked about it once from
+    /// there: the answer to the old pane's question finds no pane.
+    #[test]
+    fn a_message_moved_to_a_connected_pane_is_asked_about_from_there() {
+        use crate::workspace_model::views::{Pane, Scope, View};
+
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let old = live_chat(&mut app, Some(KNOWN_THREAD));
+        sending(&mut app, old, "Only once");
+        settle(
+            &mut app,
+            old,
+            Err(chat::failure::delivery::LOST_DELIVERY_OUTCOME.into()),
+        );
+        let runtime = chat_runtime(&app, old);
+        let [asked] = runtime.commands.unconfirmed() else {
+            panic!("it is not confirmed");
+        };
+        let key = asked.outgoing.delivery;
+
+        // The new pane shows the same conversation, connected and idle.
+        let snapshot = runtime.snapshot.as_ref().clone();
+        let mut state = app.card_state(old).unwrap().clone();
+        state.id = CardId::new();
+        let new = state.id;
+        let CardKind::Chat(session) = &state.kind else {
+            panic!("the card holds a chat");
+        };
+        let target = Target {
+            card: new,
+            generation: 1,
+        };
+        let handle = Arc::new(ClientHandle::fixture(session.clone(), snapshot));
+        let runtime = Runtime::live_for_test(target, session.clone(), handle);
+        assert!(runtime.is_connected_live());
+        app.cards.insert(new, CardRuntime::Chat(Box::new(runtime)));
+        let pane = Pane::from_card(&state, None).unwrap();
+        let channel = crate::model::ChannelId::new();
+        let durable = Arc::make_mut(&mut app.durable);
+        durable.cards.push(state);
+        durable.channels.push(crate::model::ProjectChannel {
+            id: channel,
+            project_id: crate::model::ProjectId::new(),
+            title: "Shared chat".into(),
+            title_source: Default::default(),
+            ordinal: 1,
+            shared: true,
+            cards: vec![old, new],
+            focused: None,
+            checkout: None,
+        });
+        let mut view = View::empty(channel);
+        view.revision = 1;
+        view.panes.push(pane.clone());
+        app.workspace_model.identity = uuid::Uuid::new_v4();
+        app.workspace_model.views = vec![view];
+        app.shared_views
+            .initialize(Scope::Channel(channel), vec![pane]);
+        // The old pane was shared before the new one took its place. One that
+        // wasn't would be published as a pane of its own instead.
+        app.shared_views.attached.insert(old);
+
+        drop(app.reconcile_shared_views());
+        assert!(!app.cards.contains_key(&old), "the new pane took its place");
+        let moved = |app: &Cagents| {
+            let runtime = chat_runtime(app, new);
+            assert!(runtime.commands.is_idle(), "nothing is sent again");
+            let [kept] = runtime.commands.unconfirmed() else {
+                panic!("it moved once");
+            };
+            assert_eq!(kept.outgoing.delivery, key);
+            (kept.doubt, runtime.standing(kept))
+        };
+        assert_eq!(moved(&app), (Doubt::Asked, Standing::Checking));
+
+        // Not asked again while that question is out.
+        drop(app.reconcile_shared_views());
+        assert_eq!(moved(&app).0, Doubt::Asked);
+        let runtime = chat_runtime_mut(&mut app, new);
+        assert!(runtime.commands.ask_unconfirmed().is_empty());
+
+        nobody_knows(&mut app, new);
+        assert!(matches!(moved(&app).1, Standing::Unknown(_)));
+        drop(app.reconcile_shared_views());
+        assert!(matches!(moved(&app).1, Standing::Unknown(_)));
+    }
+
     /// The daemon that was sent a message is asked what became of it, and
     /// each answer ends it where the reader can act on it. Nothing here
     /// sends it again.
