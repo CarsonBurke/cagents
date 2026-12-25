@@ -39,12 +39,12 @@ pub(super) struct SecondarySource {
     pub(super) dirty: bool,
     /// The view its last read was made for, that of the worktree the panel
     /// was bound to. `None` until this entry is read.
-    read_for: Option<SourceView>,
+    pub(super) read_for: Option<SourceView>,
 }
 
 /// What of the panel's view a read lists only when asked: untracked files,
 /// the insides of open folders, and what a folder project's filter finds.
-struct SourceView {
+pub(super) struct SourceView {
     untracked: bool,
     expanded: BTreeSet<RepoPath>,
     files_query: String,
@@ -775,14 +775,6 @@ impl Cagents {
             .entries
             .get(key)
             .map(|entry| &entry.model)
-    }
-
-    /// The model of the checkout at `worktree`, from wherever it is loaded.
-    pub(super) fn source_control_at(&self, worktree: &Path) -> Option<&SourceControlModel> {
-        let secondary = self.inspector_sources.entries.values();
-        (self.sidebar_model.source_control.iter())
-            .chain(secondary.map(|entry| &entry.model))
-            .find(|source| source.key.canonical_path == worktree)
     }
 
     /// Mutable counterpart to [`Self::source_control_model`].

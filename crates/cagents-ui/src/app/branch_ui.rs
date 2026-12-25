@@ -639,7 +639,7 @@ impl Cagents {
         runtime: &RepositoryRuntime,
         basis: &DiffBasis,
     ) -> Option<(ActiveWorktreeKey, ReviewScope, ReviewPosition<'_>)> {
-        let source = self.source_control_at(&runtime.descriptor.worktree)?;
+        let source = self.source_control_for_worktree(&runtime.descriptor.worktree)?;
         let selected = runtime.selected_path()?;
         let path = RepoPath::parse(selected).ok()?;
         let scope = match basis {
@@ -981,7 +981,7 @@ impl Cagents {
         let Some(CardRuntime::Repository(runtime)) = self.cards.get(&card) else {
             return None;
         };
-        let source = self.source_control_at(&runtime.descriptor.worktree)?;
+        let source = self.source_control_for_worktree(&runtime.descriptor.worktree)?;
         // The panel may have gone back from the commit since.
         let drawn = |scope: &ReviewScope| match scope {
             ReviewScope::Commit(oid) => {
@@ -1080,7 +1080,7 @@ impl Cagents {
         let Some(CardRuntime::Repository(runtime)) = self.cards.get(&card) else {
             return Task::none();
         };
-        let Some(source) = self.source_control_at(&runtime.descriptor.worktree) else {
+        let Some(source) = self.source_control_for_worktree(&runtime.descriptor.worktree) else {
             return Task::none();
         };
         let changed = [
@@ -1197,7 +1197,7 @@ impl Cagents {
                     DiffBasis::IndexToWorktree | DiffBasis::HeadToIndex
                 )
                 && self
-                    .source_control_at(&runtime.descriptor.worktree)
+                    .source_control_for_worktree(&runtime.descriptor.worktree)
                     .is_some())
     }
 
@@ -1251,7 +1251,7 @@ impl Cagents {
                 next_chord: chords.next_file.clone(),
             })
         });
-        let source = self.source_control_at(&runtime.descriptor.worktree);
+        let source = self.source_control_for_worktree(&runtime.descriptor.worktree);
         if let Some((state, sentence)) = comparison_state(runtime, source) {
             let stepper = stepper.get_or_insert_with(|| repository_widget::FileStepper {
                 position: String::new(),
@@ -1373,7 +1373,7 @@ impl Cagents {
             _ => return Task::none(),
         };
         let Some(key) = self
-            .source_control_at(&runtime.descriptor.worktree)
+            .source_control_for_worktree(&runtime.descriptor.worktree)
             .filter(|source| source.accepts_index_changes())
             .map(|source| source.key.clone())
         else {
