@@ -634,7 +634,12 @@ pub(crate) fn recover_orphaned_freezes_in(
             unlink_matching(&root, &name, parsed.dev, parsed.ino);
             continue;
         }
-        if !parsed.header.daemon.exited() {
+        // It gave up its lease and may still be ending.
+        if !parsed
+            .header
+            .daemon
+            .exits_within(Duration::from_millis(500))
+        {
             continue;
         }
         thaw_entries(&parsed.entries);
