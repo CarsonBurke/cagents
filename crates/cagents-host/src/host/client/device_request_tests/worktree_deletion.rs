@@ -604,6 +604,24 @@ fn a_worktree_whose_folder_is_gone_loses_only_its_record() {
     });
 }
 
+/// Unmounting a disk doesn't change its mount point. The person may still know
+/// that the worktree is gone.
+#[test]
+fn a_worktree_that_may_be_on_a_disconnected_disk_can_still_be_deleted() {
+    isolated(|fixture| {
+        std::fs::remove_dir_all(&fixture.worktree).unwrap();
+        let folder = std::fs::File::open(fixture.worktree.parent().unwrap()).unwrap();
+        folder.set_modified(std::time::UNIX_EPOCH).unwrap();
+        let review = fixture.review();
+        assert!(
+            matches!(review.content, Content::Disconnected { .. }),
+            "{review:?}"
+        );
+        fixture.deleted(&fixture.confirm(&review));
+        assert!(!fixture.registered());
+    });
+}
+
 #[test]
 fn a_missing_folder_on_a_branch_without_commits_can_be_reviewed() {
     isolated(|fixture| {
@@ -642,6 +660,13 @@ fn staged_work_outlives_a_missing_folder() {
         assert!(refused.contains("staged changes"), "{refused}");
         let refused = fixture.delete(&confirmed).unwrap_err();
         assert!(refused.contains("staged changes"), "{refused}");
+        let quoted = |path: &Path| crate::process::shell_quote(&path.to_string_lossy());
+        let remove = format!(
+            "`git -C {} worktree remove -- {}`",
+            quoted(&fixture.root),
+            quoted(&fixture.worktree)
+        );
+        assert!(refused.contains(&remove), "{refused}");
         assert!(fixture.registered());
     });
 }

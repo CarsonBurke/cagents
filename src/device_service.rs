@@ -1252,9 +1252,10 @@ fn recreate_worktree_command(
     // recreated worktree takes over. A locked record is kept as Git keeps it.
     if recorded.is_some_and(|worktree| worktree.locked) {
         return Err(format!(
-            "Git keeps a locked record of a worktree at {}. Unlock it with `git worktree unlock \
-             {}`, then recreate it again.",
+            "Git keeps a locked record of a worktree at {}. Unlock it with `git -C {} worktree \
+             unlock -- {}`, then recreate it again.",
             path.display(),
+            crate::process::shell_quote(&root.to_string_lossy()),
             crate::process::shell_quote(&path.to_string_lossy())
         ));
     }

@@ -84,6 +84,12 @@ pub enum Content {
         branch: Option<String>,
         token: String,
     },
+    /// The same, but the folder may be on a disk that isn't connected. An app
+    /// from before this can't read it, so it comes last.
+    Disconnected {
+        branch: Option<String>,
+        token: String,
+    },
 }
 
 impl Review {
@@ -92,14 +98,14 @@ impl Review {
     pub fn token(&self) -> Option<&str> {
         match &self.content {
             Content::Inspected(inspection) => inspection.token.as_deref(),
-            Content::Missing { token, .. } => Some(token),
+            Content::Missing { token, .. } | Content::Disconnected { token, .. } => Some(token),
         }
     }
 
     pub fn inspection(&self) -> Option<&Inspection> {
         match &self.content {
             Content::Inspected(inspection) => Some(inspection),
-            Content::Missing { .. } => None,
+            Content::Missing { .. } | Content::Disconnected { .. } => None,
         }
     }
 

@@ -470,7 +470,7 @@ fn delete_reviewed(
     }));
     let branch = match &review.content {
         Content::Inspected(inspection) => &inspection.branch,
-        Content::Missing { branch, .. } => branch,
+        Content::Missing { branch, .. } | Content::Disconnected { branch, .. } => branch,
     };
     let not_deleted = if branch.is_some() {
         BranchOutcome::Kept
@@ -627,7 +627,7 @@ pub(super) fn consequences(review: &Review, telling: Telling) -> Consequences {
     let mut said = Consequences::default();
     let inspection = match &review.content {
         Content::Inspected(inspection) => inspection,
-        Content::Missing { branch, .. } => {
+        Content::Missing { branch, .. } | Content::Disconnected { branch, .. } => {
             said.kept.push(match branch {
                 Some(branch) => format!(
                     "Its folder isn't there. This removes Git's record of it and keeps the \
@@ -636,9 +636,14 @@ pub(super) fn consequences(review: &Review, telling: Telling) -> Consequences {
                 None => "Its folder isn't there. This removes Git's record of it.".to_owned(),
             });
             said.lost.push(
-                "If you moved the folder or its disk isn't connected, cancel: Git needs the \
-                 record to use it again."
-                    .to_owned(),
+                if matches!(review.content, Content::Disconnected { .. }) {
+                    "It may be on a disk that isn't connected. If so, cancel and connect the \
+                     disk: Git needs the record to use it again."
+                } else {
+                    "If you moved the folder or its disk isn't connected, cancel: Git needs the \
+                     record to use it again."
+                }
+                .to_owned(),
             );
             return said;
         }

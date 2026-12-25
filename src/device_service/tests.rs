@@ -1201,11 +1201,18 @@ fn a_removed_worktree_is_recreated_on_its_own_branch_where_it_was() {
     ]);
     let locked = root.join(".worktrees/locked");
     std::fs::remove_dir_all(&locked).unwrap();
+    let error = recreate(&locked, None).unwrap_err();
     assert!(
-        recreate(&locked, None)
-            .unwrap_err()
-            .starts_with("Git keeps a locked record of a worktree at")
+        error.starts_with("Git keeps a locked record of a worktree at"),
+        "{error}"
     );
+    let quoted = |path: &std::path::Path| crate::process::shell_quote(&path.to_string_lossy());
+    let unlock = format!(
+        "`git -C {} worktree unlock -- {}`",
+        quoted(&root),
+        quoted(&locked)
+    );
+    assert!(error.contains(&unlock), "{error}");
     assert!(!locked.exists());
 
     // The project's .worktrees is never followed out of it.
