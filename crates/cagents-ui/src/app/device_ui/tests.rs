@@ -4243,8 +4243,9 @@ fn space_goes_on_with_a_name_being_typed_and_otherwise_presses_the_row() {
     );
 }
 
-/// The key and the button for the folder above leave a path being written in
-/// Directory alone. On macOS it moves the caret there, as in any field.
+/// The key for the folder above leaves a path being written in Directory
+/// alone; on macOS it moves the caret there, as in any field. The button,
+/// which nobody presses while typing, still goes up from the listed folder.
 #[test]
 fn the_parent_folders_key_leaves_a_path_being_written() {
     use iced::keyboard::{Modifiers, key::Named};
@@ -4285,7 +4286,7 @@ fn the_parent_folders_key_leaves_a_path_being_written() {
     assert_eq!(button(&app), Some(true));
     drop(app.update_device(Action::Path("/remote/pro".into())));
     assert!(!up(&app));
-    assert_eq!(button(&app), Some(false));
+    assert_eq!(button(&app), Some(true));
     assert_eq!(app.device_ui.path, "/remote/pro");
 }
 
