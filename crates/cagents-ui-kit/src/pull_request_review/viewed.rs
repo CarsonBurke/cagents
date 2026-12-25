@@ -15,13 +15,38 @@ use std::{
     },
 };
 
+/// Why a file has no viewed mark to change.
+pub(super) const UNLISTED: &str = "GitHub doesn’t list this file, so it can’t be marked viewed";
+
+/// What a mark is made on, and by whom. The base branch moving on by itself
+/// leaves it the same, and a pull request given another base only where that
+/// leaves what is compared the same.
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct Revision {
+    pull_request_id: String,
+    viewer: String,
+    head: String,
+    merge_base: Oid,
+}
+
+impl Revision {
+    pub(super) fn of(context: &ReviewContext, range: &PullRequestRange) -> Self {
+        Self {
+            pull_request_id: context.pull_request_id.clone(),
+            viewer: context.viewer.clone(),
+            head: context.head_oid.clone(),
+            merge_base: range.merge_base.clone(),
+        }
+    }
+}
+
 /// The marks of one pull request revision that GitHub hasn't answered for.
 #[derive(Clone)]
 pub(super) struct Sending {
     /// Which marks an answer is about, whatever is open by then.
     id: u64,
     /// The revision and account the marks are for, once one loaded.
-    context: Option<ReviewContext>,
+    revision: Option<Revision>,
     wanted: Arc<Mutex<BTreeMap<RepoPath, bool>>>,
     cancellation: CancellationToken,
 }
@@ -31,7 +56,7 @@ impl Default for Sending {
         static ID: AtomicU64 = AtomicU64::new(1);
         Self {
             id: ID.fetch_add(1, Ordering::Relaxed),
-            context: None,
+            revision: None,
             wanted: Arc::default(),
             cancellation: CancellationToken::new(),
         }
@@ -39,9 +64,9 @@ impl Default for Sending {
 }
 
 impl Sending {
-    pub(super) fn of(context: ReviewContext) -> Self {
+    pub(super) fn of(revision: Revision) -> Self {
         Self {
-            context: Some(context),
+            revision: Some(revision),
             ..Self::default()
         }
     }
@@ -50,10 +75,8 @@ impl Sending {
         self.id
     }
 
-    pub(super) fn is_of(&self, context: &ReviewContext) -> bool {
-        self.context
-            .as_ref()
-            .is_some_and(|own| same_diff_authority(own, context))
+    fn is_of(&self, revision: &Revision) -> bool {
+        self.revision.as_ref() == Some(revision)
     }
 
     pub(super) fn is_idle(&self) -> bool {
@@ -378,7 +401,8 @@ impl Sender {
         let cancellation = &self.sending.cancellation;
         let repository = &self.authority.target.repository;
         if cancellation.is_cancelled() {
-            refused = Some("The review revision changed before this chunk was sent.".into());
+            refused =
+                Some("The pull request or signed-in account changed before it was sent.".into());
         }
         if refused.is_none()
             && let Err(failure) = discussion::verify_authority(
@@ -466,8 +490,14 @@ impl State {
 
     /// Marks files at once and sends the marks in bounded batches, each of
     /// which reports its own answer.
-    pub(super) fn set_viewed(&mut self, indices: Vec<usize>, viewed: bool) -> ActionTask {
+    pub(super) fn set_viewed(&mut self, mut indices: Vec<usize>, viewed: bool) -> ActionTask {
         if viewed && self.refuses_unread(&indices) {
+            return ActionTask::none();
+        }
+        let asked = indices.len();
+        indices.retain(|index| self.files[*index].sync != ViewedSync::Unlisted);
+        if indices.is_empty() && asked > 0 {
+            self.notice = Some(format!("{UNLISTED}."));
             return ActionTask::none();
         }
         if indices
@@ -497,6 +527,7 @@ impl State {
             }
             // Noted now, as the answer can come after the review was left.
             let path = self.files[index].entry.path.clone();
+            self.clear_mark_notice(&path);
             self.note_mark(&path, now.as_ref().filter(|_| viewed));
             let file = &mut self.files[index];
             file.viewed = viewed;
@@ -638,7 +669,8 @@ impl State {
         if sending != self.viewed.id() {
             // Several are summed up once all of them are answered.
             if let [(path, sent, ViewedOutcome::NotApplied(message))] = &results[..] {
-                self.refused_after_leaving(number, &refused_mark(path, *sent, message));
+                let said = refused_mark(path, *sent, message);
+                self.refused_since(number, Pressed::Mark(path.clone()), said);
             }
             return;
         }
@@ -658,7 +690,8 @@ impl State {
                     // was asked, so the notice names no actor.
                     ViewedOutcome::NotApplied(message) => {
                         if index.is_some_and(|index| self.files[index].viewed == sent) {
-                            self.notice = Some(refused_mark(&path, sent, &message));
+                            let said = refused_mark(&path, sent, &message);
+                            self.keep_notice(Pressed::Mark(path.clone()), said);
                             if let Some(before) = self.before_mark.remove(&path) {
                                 self.know(&path, before);
                             }
@@ -685,10 +718,20 @@ impl State {
                 self.viewed_after_load.insert(path, (viewed, sync));
             }
         }
-        if total > 1 && !shortfall.is_empty() {
-            self.notice = Some(shortfall.summary(total));
+        if total > 1 {
+            self.report_shortfall(&shortfall, total);
         }
         self.cache_dirty = true;
+    }
+
+    /// Says what a change of several marks couldn't do, if anything. What
+    /// could only not be confirmed is answered by the next read.
+    pub(super) fn report_shortfall(&mut self, shortfall: &ViewedShortfall, total: usize) {
+        if shortfall.refused > 0 {
+            self.keep_notice(Pressed::Marks, shortfall.summary(total));
+        } else if !shortfall.is_empty() {
+            self.notice = Some(shortfall.summary(total));
+        }
     }
 
     /// Notes what GitHub just said of `files`: which changed after they were
@@ -992,14 +1035,17 @@ impl State {
         self.viewed_after_load.clear();
     }
 
-    /// Has the shell say that marks of a review since left were refused, as
-    /// nothing shows them any more. One that may have landed is read again
-    /// when that review is opened.
-    pub(super) fn refused_after_leaving(&mut self, number: u64, said: &str) {
+    /// Says that marks were refused which the review no longer shows: here if
+    /// the pull request is still open and only changed since, and through the
+    /// shell if it was left. One that may have landed is read again with the
+    /// review.
+    pub(super) fn refused_since(&mut self, number: u64, pressed: Pressed, said: String) {
         let open = self.target.as_ref();
-        if open.is_none_or(|target| target.pull_request.number != number) {
-            let said = format!("Pull request #{number}: {said}");
-            self.effects.push(Effect::Refused(said));
+        if open.is_some_and(|target| target.pull_request.number == number) {
+            self.keep_notice(pressed, said);
+        } else {
+            self.effects
+                .push(Effect::Refused(refused_in(number, &said)));
         }
     }
 
@@ -1016,14 +1062,45 @@ impl State {
     }
 
     /// Drops marks made on another revision or as another account, once
-    /// `context` is the one under review.
-    pub(super) fn keep_viewed_of(&mut self, context: &ReviewContext) {
-        if !self.viewed.is_of(context) {
+    /// `revision` is the one under review.
+    pub(super) fn keep_viewed_of(&mut self, revision: Revision) {
+        if !self.viewed.is_of(&revision) {
             self.viewed.cancel();
-            self.viewed = Sending::of(context.clone());
+            self.viewed = Sending::of(revision);
             self.viewed_after_load.clear();
         }
     }
+}
+
+impl Action {
+    /// What to say of the marks this answer refused, for a shell whose pane
+    /// closed before the answer came.
+    pub fn refused_marks(&self) -> Option<String> {
+        let (number, said) = match self {
+            Self::ViewedApplied {
+                number, results, ..
+            } => {
+                // Several are summed up once all of them are answered.
+                let [(path, sent, ViewedOutcome::NotApplied(message))] = &results[..] else {
+                    return None;
+                };
+                (number, refused_mark(path, *sent, message))
+            }
+            Self::ViewedBatchSummary {
+                number,
+                shortfall,
+                total,
+                ..
+            } if shortfall.refused > 0 => (number, shortfall.summary(*total)),
+            _ => return None,
+        };
+        Some(refused_in(*number, &said))
+    }
+}
+
+/// `said` of pull request `number`, where that isn't the one on show.
+fn refused_in(number: u64, said: &str) -> String {
+    format!("Pull request #{number}: {said}")
 }
 
 fn refused_mark(path: &RepoPath, viewed: bool, message: &str) -> String {

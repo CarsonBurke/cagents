@@ -71,27 +71,20 @@ impl Editor {
         operation_recovery::note_close_blocked_shared(&self.operation_recovery)
     }
 
-    fn recovery_checkout_census(&self) -> Result<Vec<PathBuf>, String> {
+    fn recovery_checkout_census(&self) -> Vec<PathBuf> {
         let mut census = operation_recovery::CheckoutCensus::default();
         for tab in &self.tabs {
             census.add_repository(&tab.runtime);
             census.add_projects(&tab.sidebar.projects);
         }
-        census.finish()
+        census.into_paths()
     }
 
     pub(super) fn prepare_editor_save(&mut self, card: CardId) -> bool {
-        let paths = match self.recovery_checkout_census() {
-            Ok(paths) => paths,
-            Err(error) => {
-                self.push_notice(error);
-                return false;
-            }
-        };
+        let paths = self.recovery_checkout_census();
         let window = self.operation_recovery.clone();
         self.tab_mut(card).is_some_and(|tab| {
-            operation_recovery::prepare_repository_save(&window, &mut tab.runtime, || Ok(paths))
-                .unwrap_or(false)
+            operation_recovery::prepare_repository_save(&window, &mut tab.runtime, paths)
         })
     }
 

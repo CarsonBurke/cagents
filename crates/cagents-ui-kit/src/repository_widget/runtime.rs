@@ -233,11 +233,10 @@ impl RepositoryRuntime {
         window: crate::operation_recovery::Shared,
         known: Vec<PathBuf>,
     ) -> bool {
-        if known.len() > 256
-            || self
-                .save_recovery_window
-                .as_ref()
-                .is_some_and(|original| !Arc::ptr_eq(original, &window))
+        if self
+            .save_recovery_window
+            .as_ref()
+            .is_some_and(|original| !Arc::ptr_eq(original, &window))
         {
             return false;
         }
@@ -1366,9 +1365,16 @@ impl RepositoryRuntime {
         let Some(subject) = self.subject_file() else {
             return Task::none();
         };
-        let emptied = self.basis_resolution.is_none()
-            && (!self.file_has_basis(&subject, &self.diff_basis)
-                || self.followed_commit_is_gone() && subject.holds_change());
+        let emptied =
+            !self.file_has_basis(&subject, &self.diff_basis) && self.basis_resolution.is_none();
+        if self.departed.is_none()
+            && self.followed_commit_is_gone()
+            && subject.holds_change()
+            && let Some(search) = self.find_committed_change(card, old_path.clone())
+        {
+            // What the file has now may be the commit's change, undone.
+            return search;
+        }
         if !emptied {
             // The search for a commit doesn't depend on the file's status.
             if !self.diff_basis.is_immutable() {
@@ -1405,9 +1411,7 @@ impl RepositoryRuntime {
     /// other changes, on the line being read, or to the file without any.
     fn leave_emptied_comparison(&mut self, subject: &RepositoryFile) {
         self.departed = None;
-        // A commit that was undone may leave its change staged beside others. The
-        // index has no version of a file in conflict to show.
-        let basis = if subject.conflicted || subject.unstaged && !subject.staged {
+        let basis = if subject.unstaged {
             DiffBasis::IndexToWorktree
         } else {
             DiffBasis::HeadToIndex
@@ -1450,6 +1454,7 @@ impl RepositoryRuntime {
             old_path,
             commit,
             head: None,
+            failures: 0,
             gone: false,
         });
         self.restore_native_viewport();
@@ -1457,8 +1462,8 @@ impl RepositoryRuntime {
 
     /// Looks for the change on screen in what is committed: one Git no longer
     /// lists in the last commit that changed the file, and a commit's in the
-    /// history `HEAD` has now. Its rows stay on screen meanwhile. `None` when
-    /// no rows are on screen.
+    /// history `HEAD` has now, or undone in the worktree. Its rows stay on
+    /// screen meanwhile. `None` when no rows are on screen.
     pub(super) fn find_committed_change(
         &mut self,
         card: CardId,
@@ -1469,10 +1474,6 @@ impl RepositoryRuntime {
         }
         self.retain_displayed_diff();
         let shown = Arc::clone(self.shared_diff_model()?);
-        let current = match &self.document {
-            DocumentState::Editable(document) => Some(document.saved_text.clone()),
-            _ => None,
-        };
         let path = self.selected_path()?.to_path_buf();
         let pathspec = self.diff_pathspec()?;
         let identity = self.current_identity(card, path.clone());
@@ -1491,7 +1492,6 @@ impl RepositoryRuntime {
             path: pathspec,
             old_path,
             shown,
-            current,
             commit: self.commit_with_change(&previous),
             uncommitted: !previous.is_immutable(),
         };
@@ -1539,10 +1539,12 @@ impl RepositoryRuntime {
         if result.is_err() && stays {
             // That says nothing about the change, so its rows stay.
             if previous.is_immutable() {
-                // The next `HEAD` is searched, not this one with every list.
+                // The next lists try again, but not without end.
                 let head = self.departed.take().and_then(|departed| departed.head);
                 if let Some(followed) = &mut self.followed {
-                    followed.head = head;
+                    let retries = followed.failures < MAX_SEARCH_RETRIES;
+                    followed.failures = if retries { followed.failures + 1 } else { 0 };
+                    followed.head = head.filter(|_| !retries);
                 }
             } else if let Some(departed) = &mut self.departed {
                 departed.search = Search::Failed;
@@ -1556,15 +1558,17 @@ impl RepositoryRuntime {
             return Task::none();
         };
         let found = match &result {
-            Ok(ResolvedBasis::Ready(basis)) => Some(basis),
+            // The list says when the file has other changes than were read.
+            Ok(ResolvedBasis::Ready(basis)) if self.file_has_basis(&subject, basis) => Some(basis),
             _ => None,
         };
         // Nothing holds the change now, but `HEAD` may only be passing by, as
         // in a rebase. The rows stay, and the next `HEAD` is searched too.
-        let gone = previous.is_immutable() && found.is_none() && !subject.holds_change();
+        let gone = previous.is_immutable() && found.is_none();
         if gone || found == Some(previous) {
             if let Some(followed) = &mut self.followed {
                 followed.head = head;
+                followed.failures = 0;
                 followed.gone = gone;
             }
             return Task::none();
