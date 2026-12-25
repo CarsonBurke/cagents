@@ -1039,6 +1039,12 @@ impl Registry {
                 Some(crate::automations::AWAITING_SIGN_IN) => {
                     "Cancelled while waiting for a sign-in"
                 }
+                Some(crate::automations::AWAITING_CAPACITY) => {
+                    "Cancelled while waiting for the model"
+                }
+                Some(crate::automations::AWAITING_CONNECTION) => {
+                    "Cancelled while waiting for the network"
+                }
                 Some(crate::automations::AWAITING_RETRY) => "Cancelled before it could start",
                 _ => "Cancelled while waiting for an agent slot",
             };

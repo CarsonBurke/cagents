@@ -700,3 +700,99 @@ fn a_refused_run_can_be_cancelled_before_it_starts() {
     );
     assert_eq!(registry.untold_wait(900_000).unwrap(), None);
 }
+
+#[test]
+fn cancelling_a_firing_waiting_for_its_account_or_provider_says_what_it_waited_for() {
+    use crate::automations::{
+        AWAITING_CAPACITY, AWAITING_CONNECTION, AWAITING_SIGN_IN, AWAITING_USAGE, Trigger,
+    };
+
+    let cases = [
+        (
+            AWAITING_USAGE,
+            "Waiting for usage: Work is out until Friday. The run starts by itself then.",
+            None,
+            "Cancelled while waiting for usage",
+        ),
+        (
+            AWAITING_SIGN_IN,
+            "Waiting for a sign-in: Work is signed out. Sign in to it under Accounts, and the run starts by itself.",
+            Some(crate::account::Account::system(Provider::Claude).id()),
+            "Cancelled while waiting for a sign-in",
+        ),
+        (
+            AWAITING_CAPACITY,
+            "Waiting for the model: Claude Code has no capacity for it now. The run starts by itself once it has.",
+            None,
+            "Cancelled while waiting for the model",
+        ),
+        (
+            AWAITING_CONNECTION,
+            "Waiting for the network: Claude Code lost its connection. The run starts by itself once the connection is back.",
+            None,
+            "Cancelled while waiting for the network",
+        ),
+    ];
+
+    for (wait_label, why, sign_in, expected_cancelled) in cases {
+        let (mut registry, _directory, definition) = fixture();
+        let automation = registry
+            .create_automation(definition, 100, test_identity())
+            .unwrap();
+        let has_sign_in = sign_in.is_some();
+        let route = AccountRoute::Wait {
+            wait: AccountWait {
+                why: why.into(),
+                sign_in,
+            },
+            refusal: format!("Could not start: {why}"),
+        };
+        let claim = registry
+            .claim_automation_routed(
+                automation.id,
+                automation.execution_revision,
+                None,
+                Trigger::Manual {
+                    request: Uuid::new_v4(),
+                },
+                None,
+                true,
+                None,
+                &route,
+                200,
+            )
+            .unwrap();
+        assert!(claim.created && claim.accepted.is_none());
+        assert!(claim.firing.awaits_start());
+        assert_eq!(claim.firing.waits_for(), Some(wait_label));
+        assert_eq!(claim.firing.state_label(), wait_label);
+        if has_sign_in {
+            assert!(registry.untold_wait(200).unwrap().is_some());
+        }
+
+        let cancelled = registry
+            .cancel_unstarted_automation_firing(automation.id, claim.firing.id, 250)
+            .unwrap();
+        assert_eq!(cancelled.state, FiringState::Cancelled);
+        assert_eq!(cancelled.finished_ms, Some(250));
+        assert_eq!(cancelled.diagnostic.as_deref(), Some(expected_cancelled));
+        assert_eq!(
+            registry.automation_firing(claim.firing.id).unwrap(),
+            cancelled
+        );
+        assert_eq!(
+            registry.automation(automation.id).unwrap().active_firing,
+            None
+        );
+        assert!(matches!(
+            registry
+                .retry_automation_slot(claim.firing.id, 300)
+                .unwrap(),
+            SlotRetry::Settled
+        ));
+        assert_eq!(slot_wait_rows(&registry, "agent_runs"), 0);
+        if has_sign_in {
+            assert_eq!(registry.untold_wait(250).unwrap(), None);
+        }
+    }
+}
