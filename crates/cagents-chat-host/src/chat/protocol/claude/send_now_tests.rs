@@ -809,6 +809,62 @@ fn a_turn_that_compacts_and_goes_idle_without_a_result_frees_the_conversation() 
     }
 }
 
+/// An idle conversation that shows "first" as a message Claude Code lost, and
+/// the message's ID.
+fn lost_first() -> (Claude, String) {
+    let (mut adapter, _, first) = handed_over(true);
+    idle(&mut adapter);
+    let asked = expire(&mut adapter);
+    reply(&mut adapter, &asked, "cancel_async_message", None);
+    expire(&mut adapter);
+    assert_eq!(given_back(&adapter), ["first"]);
+    (adapter, first)
+}
+
+/// A lost message makes way for a new one only once that goes: one that is
+/// refused leaves the text for the chat's end to give back.
+#[test]
+fn a_refused_message_leaves_a_lost_one_to_be_given_back() {
+    let (mut adapter, _) = lost_first();
+    while adapter.submissions.len() < chat::QueuedMessage::LIMIT {
+        queue(&mut adapter, "more", PromptMode::Queue, true);
+    }
+    for refused in [
+        "x".repeat(MAX_TEXT + 1),
+        " ".to_owned(),
+        "/resume another".to_owned(),
+    ] {
+        assert!(
+            adapter
+                .send_prompt(refused, vec![], PromptMode::Queue)
+                .is_err()
+        );
+        assert_eq!(given_back(&adapter)[0], "first");
+    }
+    queue(&mut adapter, "one more", PromptMode::Queue, true);
+    let left = given_back(&adapter);
+    assert_eq!(left.len(), chat::QueuedMessage::LIMIT);
+    assert!(!left.contains(&"first".to_owned()));
+    assert_eq!(left.last().unwrap(), "one more");
+
+    // Letting it go would not make enough room either.
+    let (mut adapter, _) = lost_first();
+    let large = queue(&mut adapter, "large", PromptMode::Queue, true);
+    adapter.submissions.get_mut(&large).unwrap().deferred_bytes = MAX_PAYLOAD;
+    assert!(
+        adapter
+            .send_prompt("next".into(), vec![], PromptMode::Queue)
+            .is_err()
+    );
+    assert_eq!(given_back(&adapter), ["first", "large"]);
+
+    // Where it does, the new one goes.
+    let (mut adapter, first) = lost_first();
+    adapter.submissions.get_mut(&first).unwrap().deferred_bytes = MAX_PAYLOAD;
+    queue(&mut adapter, "next", PromptMode::Queue, true);
+    assert_eq!(given_back(&adapter), ["next"]);
+}
+
 /// Sent again by the person, a lost message has a new one standing for it,
 /// and the chat's end doesn't give it back to be sent a third time.
 #[test]
