@@ -203,7 +203,7 @@ fn main() -> std::process::ExitCode {
             cagents::instance::report_startup_failure();
             cagents::diagnostics::record(cagents::diagnostics::Event::Exit { success: false });
             eprintln!("cagentsd: {error}");
-            std::process::ExitCode::FAILURE
+            error.exit_code().into()
         }
     }
 }

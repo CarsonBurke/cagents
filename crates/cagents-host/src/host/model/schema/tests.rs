@@ -1702,6 +1702,10 @@ fn future_delete_and_wal_refusal_preserves_database_and_wal_bytes() {
         SCHEMA_VERSION + 1
     );
     assert_eq!(Registry::at(&delete).err().as_ref(), Some(&refusal));
+    assert_eq!(
+        Registry::newer_schema_at(&delete).unwrap(),
+        Some(SCHEMA_VERSION + 1)
+    );
     assert_eq!(bytes(&delete), before);
     assert_eq!(
         std::fs::metadata(&delete).unwrap().permissions().mode() & 0o777,
@@ -1709,6 +1713,7 @@ fn future_delete_and_wal_refusal_preserves_database_and_wal_bytes() {
     );
     let path = dir.path().join("future-wal.sqlite3");
     let registry = Registry::at(&path).unwrap();
+    assert_eq!(Registry::newer_schema_at(&path).unwrap(), None);
     let writer = connect(&path, false).unwrap();
     writer
         .execute_batch(&format!(

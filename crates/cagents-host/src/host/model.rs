@@ -608,6 +608,16 @@ impl Registry {
         schema::stored_version(&Self::installed_path()?)
     }
 
+    /// The schema of this installation's store, if only a newer release can use
+    /// it.
+    pub(crate) fn newer_schema() -> Result<Option<u32>, String> {
+        Self::newer_schema_at(&Self::installed_path()?)
+    }
+
+    fn newer_schema_at(path: &Path) -> Result<Option<u32>, String> {
+        Ok(schema::stored_version(path)?.filter(|&stored| stored > SCHEMA_VERSION))
+    }
+
     /// Converts this installation's store back to schema `target`; see
     /// [`schema::downgrade`].
     pub(crate) fn downgrade(target: u32) -> Result<Option<u32>, String> {

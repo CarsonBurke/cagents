@@ -1129,6 +1129,31 @@ fn launched_daemon_that_dies_while_restoring_fails_without_its_allowance() {
     assert!(started.elapsed() < Duration::from_secs(5));
 }
 
+#[test]
+fn a_daemon_that_leaves_what_a_newer_version_saved_is_named_for_it() {
+    use std::os::unix::process::ExitStatusExt;
+
+    let named = |code: i32| {
+        name_newer_store(HostedTerminalStartError::HostExited {
+            path: "daemon.sock".into(),
+            status: ExitStatus::from_raw(code << 8),
+        })
+    };
+    let newer = named(crate::daemon::NEWER_STORE_EXIT.into());
+    assert!(
+        matches!(newer, HostedTerminalStartError::NewerStore),
+        "{newer:?}"
+    );
+    let kept = name_interrupted_update(name_full_disk(newer, || true), || {
+        panic!("an update was looked for beside a newer store")
+    });
+    assert!(matches!(kept, HostedTerminalStartError::NewerStore));
+    assert!(matches!(
+        named(1),
+        HostedTerminalStartError::HostExited { .. }
+    ));
+}
+
 /// Whether or not an update was interrupted: opening without its checkpoint
 /// would only meet the full disk again.
 #[test]
