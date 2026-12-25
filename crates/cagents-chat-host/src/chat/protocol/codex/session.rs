@@ -1216,15 +1216,27 @@ impl Codex {
     }
 
     pub(super) fn queue_after_turn(&mut self, interrupted: bool, step: &mut Step) {
-        if !interrupted {
+        if interrupted {
+            if self.stopped.is_none() {
+                self.stop_queue();
+            }
+            self.read_stopped_queue(step);
+        } else if !self
+            .pending
+            .values()
+            .any(|pending| matches!(pending, Pending::GoalStop { .. }))
+        {
+            // A goal can have begun another turn, which such a stop is for.
             self.stopped = None;
-            return;
         }
-        let Some(stopped) = &self.stopped else {
-            self.stop_queue();
-            return;
-        };
-        if !stopped.written.is_empty()
+    }
+
+    /// Reads the queue, to start it if a message was written since the stop.
+    pub(super) fn read_stopped_queue(&mut self, step: &mut Step) {
+        if self
+            .stopped
+            .as_ref()
+            .is_some_and(|stopped| !stopped.written.is_empty())
             && let Err(error) = self.read_queue(step)
         {
             tracing::debug!(%error, "Could not read the queue to start after a stop");
@@ -1239,10 +1251,13 @@ impl Codex {
         };
         if self.activity.is_busy()
             || !self.submissions.queued_any(&stopped.written)
-            || self
-                .pending
-                .values()
-                .any(|pending| matches!(pending, Pending::QueueStart))
+            // Once answered, the queue is read again or a turn is stopped.
+            || self.pending.values().any(|pending| {
+                matches!(
+                    pending,
+                    Pending::QueueStart | Pending::QueueDelete(_) | Pending::GoalStop { .. }
+                )
+            })
         {
             return Ok(());
         }

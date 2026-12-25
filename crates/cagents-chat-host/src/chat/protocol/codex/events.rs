@@ -413,6 +413,10 @@ impl Codex {
                 if releases_reservation {
                     self.publish_released_start(&mut step);
                 }
+                // What was queued behind it waits for it no longer.
+                if matches!(pending, Pending::Turn { .. }) {
+                    self.read_stopped_queue(&mut step);
+                }
                 return Ok(step);
             }
             let result = frame
@@ -583,6 +587,10 @@ impl Codex {
                     if result["initialTurnsPage"].is_object() {
                         let turn = self.page(&result["initialTurnsPage"], &mut step, false)?;
                         self.observe_latest_turn_page(&result["initialTurnsPage"], source_order);
+                        // As a stop seen here, it left the queue where it was.
+                        if result["initialTurnsPage"]["data"][0]["status"] == "interrupted" {
+                            self.stop_queue();
+                        }
                         if self.activity.is_busy() && self.turn().is_none() {
                             self.history_turn = turn;
                         }

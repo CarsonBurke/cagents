@@ -3013,6 +3013,149 @@ fn a_stop_is_over_once_another_turn_starts() {
     }
 }
 
+/// Codex can begin a goal's next turn before it hears of the stop, which then
+/// goes to that turn.
+#[test]
+fn a_message_queued_after_a_goal_is_stopped_starts_the_queue() {
+    for between_turns in [false, true] {
+        let (mut adapter, older) = turn_with_a_queue();
+        adapter
+            .receive(json!({"method":"thread/goal/updated","params":{"threadId":"thread-exact","turnId":null,
+                "goal":{"threadId":"thread-exact","objective":"Fix the build","status":"active"}}}))
+            .unwrap();
+        if between_turns {
+            queue_turn(&mut adapter, "first", "completed");
+        }
+        let stop = adapter.interrupt_by_reader().unwrap();
+        assert_eq!(stop.writes[0]["method"], "thread/goal/set");
+        let (request, since) = queue_message(&mut adapter, "since");
+        let queue = [&older, &since];
+        adapter.receive(json!({"id":request,"result":{}})).unwrap();
+        if !between_turns {
+            queue_turn(&mut adapter, "first", "completed");
+        }
+        assert!(queue_started(&mut adapter, &queue).is_none());
+        queue_turn(&mut adapter, "second", "inProgress");
+        let answered = adapter
+            .receive(json!({"id":stop.writes[0]["id"],"result":{"goal":{"objective":"Fix the build","status":"paused"}}}))
+            .unwrap();
+        assert_eq!(answered.writes[0]["method"], "turn/interrupt");
+        assert_eq!(answered.writes[0]["params"]["turnId"], "second");
+        queue_turn(&mut adapter, "second", "interrupted");
+        let started = queue_started(&mut adapter, &queue);
+        assert_eq!(started.as_deref(), Some("older"));
+    }
+}
+
+/// The goal had no turn to stop.
+#[test]
+fn a_message_queued_after_a_goal_is_stopped_between_turns_starts_the_queue() {
+    let (mut adapter, older) = turn_with_a_queue();
+    adapter
+        .receive(
+            json!({"method":"thread/goal/updated","params":{"threadId":"thread-exact","turnId":null,
+            "goal":{"threadId":"thread-exact","objective":"Fix the build","status":"active"}}}),
+        )
+        .unwrap();
+    queue_turn(&mut adapter, "first", "interrupted");
+    let stop = adapter.interrupt_by_reader().unwrap();
+    let (request, since) = queue_message(&mut adapter, "since");
+    let queue = [&older, &since];
+    adapter.receive(json!({"id":request,"result":{}})).unwrap();
+    assert!(queue_started(&mut adapter, &queue).is_none());
+    adapter
+        .receive(json!({"id":stop.writes[0]["id"],"result":{"goal":{"objective":"Fix the build","status":"paused"}}}))
+        .unwrap();
+    let started = queue_started(&mut adapter, &queue);
+    assert_eq!(started.as_deref(), Some("older"));
+}
+
+/// The stop may have come before this connection.
+#[test]
+fn a_message_queued_after_reopening_a_stopped_chat_starts_its_queue() {
+    for (status, starts) in [("interrupted", true), ("completed", false)] {
+        let mut adapter = adapter();
+        adapter.pending.insert(
+            json!("attach").to_string(),
+            Pending::Attach {
+                renamed: None,
+                source_order: 1,
+            },
+        );
+        adapter
+            .receive(json!({"id":"attach","result":{"thread":{"id":"thread-exact","status":{"type":"idle"},"canAcceptDirectInput":true},
+                "initialTurnsPage":{"data":[{"id":"last","status":status,"items":[]}],"nextCursor":null}}}))
+            .unwrap();
+        adapter
+            .receive(json!({"method":"thread/queue/changed","params":{"threadId":"thread-exact"}}))
+            .unwrap();
+        let older = json!({"id":"older","clientUserMessageId":"older",
+            "input":[{"type":"text","text":"older"}]});
+        // Opening it starts nothing.
+        assert!(queue_started(&mut adapter, &[&older]).is_none());
+        let (request, since) = queue_message(&mut adapter, "since");
+        adapter.receive(json!({"id":request,"result":{}})).unwrap();
+        let started = queue_started(&mut adapter, &[&older, &since]);
+        assert_eq!(started.as_deref(), starts.then_some("older"), "{status}");
+    }
+}
+
+/// The listing can still hold a message Codex is about to take out.
+#[test]
+fn the_queue_starts_only_once_a_message_being_removed_is_gone() {
+    for (removed, refused, starts) in [
+        ("older", false, Some("since")),
+        ("since", false, None),
+        ("since", true, Some("older")),
+    ] {
+        let (mut adapter, older) = turn_with_a_queue();
+        adapter.command(Command::Interrupt).unwrap();
+        let (request, since) = queue_message(&mut adapter, "since");
+        adapter.receive(json!({"id":request,"result":{}})).unwrap();
+        let mut queue = vec![&older, &since];
+        assert!(queue_started(&mut adapter, &queue).is_none());
+        let removal = adapter
+            .command(Command::RemoveQueued { id: removed.into() })
+            .unwrap();
+        queue_turn(&mut adapter, "first", "interrupted");
+        assert!(queue_started(&mut adapter, &queue).is_none());
+        let id = &removal.writes[0]["id"];
+        let answer = if refused {
+            json!({"id":id,"error":{"code":-32600,"message":"no"}})
+        } else {
+            queue.retain(|message| message["id"] != removed);
+            json!({"id":id,"result":{}})
+        };
+        adapter.receive(answer).unwrap();
+        let started = queue_started(&mut adapter, &queue);
+        assert_eq!(started.as_deref(), starts);
+    }
+}
+
+/// A message sent after a stop, which others are queued behind.
+#[test]
+fn the_queue_starts_when_codex_refuses_the_message_it_waited_for() {
+    let (mut adapter, older) = turn_with_a_queue();
+    adapter.command(Command::Interrupt).unwrap();
+    queue_turn(&mut adapter, "first", "interrupted");
+    let sent = adapter
+        .command(Command::Prompt {
+            text: "next".into(),
+            attachments: Vec::new(),
+            mode: PromptMode::Send,
+        })
+        .unwrap();
+    let (request, since) = queue_message(&mut adapter, "since");
+    let queue = [&older, &since];
+    adapter.receive(json!({"id":request,"result":{}})).unwrap();
+    assert!(queue_started(&mut adapter, &queue).is_none());
+    adapter
+        .receive(json!({"id":sent.writes[0]["id"],"error":{"code":-32600,"message":"no"}}))
+        .unwrap();
+    let started = queue_started(&mut adapter, &queue);
+    assert_eq!(started.as_deref(), Some("older"));
+}
+
 /// Until the queue starts, the reader can still take back what they asked.
 #[test]
 fn a_stop_or_a_removal_holds_the_queue_that_was_about_to_start() {
