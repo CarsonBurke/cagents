@@ -3098,7 +3098,12 @@ impl Cagents {
                     }
                     Ok(()) => None,
                 };
-                let result_failed = result.is_err();
+                let answer_failed = match (&pending.request, &result) {
+                    (Some(request), Err(error)) => {
+                        Some((request.clone(), chat::failure::unacknowledged(error)))
+                    }
+                    _ => None,
+                };
                 let first_prompt = match (result, unconfirmed) {
                     (Ok(()), _) => {
                         if !pending.followups.is_empty() {
@@ -3122,6 +3127,7 @@ impl Cagents {
                         }
                         if let Some(request) = &pending.request {
                             runtime.answers.retain(|(id, _), _| id != request);
+                            runtime.doubtful_answers.remove(request);
                             runtime
                                 .saved_answers
                                 .retain(|answer| &answer.request != request);
@@ -3346,9 +3352,10 @@ impl Cagents {
                         None
                     }
                 };
-                if result_failed && let Some(runtime) = self.chat_runtime_mut(target) {
-                    // An answer that didn't go, whose question went meanwhile.
-                    runtime.put_answers_back();
+                if let Some((request, in_doubt)) = answer_failed
+                    && let Some(runtime) = self.chat_runtime_mut(target)
+                {
+                    runtime.answer_failed(&request, in_doubt);
                     resave |= std::mem::take(&mut runtime.draft_echo_settled);
                 }
                 // Sent follow-ups were saved with the draft, so a restart
@@ -4741,7 +4748,7 @@ impl Cagents {
                 let Some(runtime) = self.chat_runtime_mut(target) else {
                     return Task::none();
                 };
-                // Offered only into an empty composer, for a chat that was cut
+                // Sent only from an empty composer, for a chat that was cut
                 // off or whose turn is still without an outcome: a draft
                 // written since is the reader's, and a turn begun since has
                 // made the question moot.

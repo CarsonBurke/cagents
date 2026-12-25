@@ -26,6 +26,10 @@ fn asked(request: &chat::Request, field: &chat::Field) -> String {
 const QUESTION_GONE: &str =
     "The question you were answering is no longer open. What you typed is here.";
 
+/// Said instead when an answer to it was sent and may have arrived.
+const QUESTION_GONE_IN_DOUBT: &str = "The question you answered is no longer open, and your \
+     answer may have reached the agent. What you typed is here.";
+
 /// The answer a field starts with.
 pub(super) fn initial(field: &chat::Field) -> Vec<String> {
     // A preset a choices-only field would refuse is not shown as an answer
@@ -55,6 +59,8 @@ impl Runtime {
         self.snapshot.requests.iter().flat_map(move |request| {
             request.fields.iter().filter_map(move |field| {
                 let values = self.answers.get(&(request.id.clone(), field.id.clone()))?;
+                let sent = self.doubtful_answers.contains(&request.id)
+                    || self.commands.sent_answers().any(|id| id == request.id);
                 (!field.secret && *values != initial(field)).then(|| UnsentAnswer {
                     chat: self.session.id,
                     request: request.id.clone(),
@@ -62,8 +68,9 @@ impl Runtime {
                     asked: asked(request, field),
                     values: values.clone(),
                     typed: values
-                        .last()
-                        .is_some_and(|value| field.choices.iter().all(|c| c.id != *value)),
+                        .iter()
+                        .position(|value| field.choices.iter().all(|c| c.id != *value)),
+                    sent,
                 })
             })
         })
@@ -77,15 +84,38 @@ impl Runtime {
     /// Sets aside the answers begun to questions `snapshot` no longer asks.
     pub(super) fn keep_answers_of_gone_questions(&mut self, snapshot: &Snapshot) {
         let asks = |id: &str| snapshot.requests.iter().any(|request| request.id == id);
-        if self.answers.keys().all(|(id, _)| asks(id)) {
-            return;
+        if !self.answers.keys().all(|(id, _)| asks(id)) {
+            let gone: Vec<_> = self
+                .begun_answers()
+                .filter(|answer| !asks(&answer.request))
+                .collect();
+            self.saved_answers.extend(gone);
+            self.answers.retain(|(id, _), _| asks(id));
         }
-        let gone: Vec<_> = self
-            .begun_answers()
-            .filter(|answer| !asks(&answer.request))
-            .collect();
-        self.saved_answers.extend(gone);
-        self.answers.retain(|(id, _), _| asks(id));
+        // An answer set aside says for itself whether it was sent.
+        self.doubtful_answers
+            .retain(|id| asks(id) || self.commands.answering(id));
+    }
+
+    /// The connection their answers left on is gone, with what became of them.
+    pub(super) fn doubt_sent_answers(&mut self) {
+        let sent: Vec<_> = self.commands.sent_answers().map(str::to_owned).collect();
+        self.doubtful_answers.extend(sent);
+    }
+
+    /// The answer to `request` failed, or may have arrived all the same.
+    pub(super) fn answer_failed(&mut self, request: &str, in_doubt: bool) {
+        if in_doubt {
+            self.doubtful_answers.insert(request.to_owned());
+        }
+        // One refused after an earlier one in doubt stays in doubt.
+        let sent = self.doubtful_answers.contains(request);
+        for answer in &mut self.saved_answers {
+            if answer.request == request {
+                answer.sent = sent;
+            }
+        }
+        self.put_answers_back();
     }
 
     /// Fills in the saved answers of each question that is asked again.
@@ -117,8 +147,11 @@ impl Runtime {
             }
             let values = self
                 .answers
-                .entry((saved.request, saved.field))
+                .entry((saved.request.clone(), saved.field))
                 .or_insert_with(|| initial(field));
+            if saved.sent {
+                self.doubtful_answers.insert(saved.request.clone());
+            }
             // What was answered since is newer. A refusal's note comes back
             // closed, under "Return to your note", so that none is sent unseen.
             if *values == initial(field) {
@@ -126,24 +159,38 @@ impl Runtime {
             }
         }
         // An idle agent waits for none of them. An answer still on its way
-        // may have reached it.
+        // may have reached it, and a draft still checked against what was
+        // sent has to stay as it is.
         if self.connected()
             && !snapshot.busy
+            && !snapshot.history_loading
+            && snapshot.read_only_reason.is_none()
+            && self.draft_echo.is_none()
             && snapshot.requests.is_empty()
             && !self
                 .saved_answers
                 .iter()
                 .any(|answer| self.commands.answering(&answer.request))
         {
-            let typed: Vec<_> = std::mem::take(&mut self.saved_answers)
-                .into_iter()
-                .filter(|answer| answer.typed)
-                .filter_map(|mut answer| answer.values.pop())
-                .filter(|text| !text.trim().is_empty())
-                .collect();
+            let mut sent = false;
+            let mut typed = Vec::new();
+            for mut answer in std::mem::take(&mut self.saved_answers) {
+                if let Some(at) = answer.typed.filter(|at| *at < answer.values.len()) {
+                    let text = answer.values.swap_remove(at);
+                    if !text.trim().is_empty() {
+                        sent |= answer.sent;
+                        typed.push(text);
+                    }
+                }
+            }
             if !typed.is_empty() {
-                self.prepend_to_draft(&typed.join("\n"), Vec::new());
-                self.note_attempt(QUESTION_GONE);
+                // Whoever is writing goes on where they are.
+                self.prepend_to_draft_with_selection(&typed.join("\n"), Vec::new(), true);
+                self.note_attempt(if sent {
+                    QUESTION_GONE_IN_DOUBT
+                } else {
+                    QUESTION_GONE
+                });
                 self.draft_echo_settled = true;
             }
         }
@@ -320,7 +367,7 @@ mod tests {
             assert!(answer(&app, card, "token").is_empty());
         }
 
-        // Once the agent waits for nothing, they are gone.
+        // Once the agent waits for nothing, no question is left to answer.
         let mut snapshot = (*chat_runtime(&app, card).snapshot).clone();
         snapshot.generation += 1;
         snapshot.busy = false;
@@ -382,5 +429,66 @@ mod tests {
         let held = &app.chat_ui.unsent_answers;
         assert_eq!(held.len(), 2);
         assert!(held.iter().all(|answer| answer.chat == next.id));
+    }
+
+    /// Opened again on an agent that is already idle, the words join the
+    /// draft that was saved beside them.
+    #[test]
+    fn words_typed_join_the_saved_draft_of_a_chat_opened_again() {
+        let (mut app, card) = begun();
+        let snapshot = {
+            let runtime = chat_runtime(&app, card);
+            let mut snapshot = (*runtime.snapshot).clone();
+            snapshot.busy = false;
+            snapshot.requests.clear();
+            snapshot
+        };
+        app.stash_unsent_chat(card);
+        let mut runtime = match app.cards.remove(&card) {
+            Some(CardRuntime::Chat(runtime)) => runtime,
+            _ => unreachable!("the chat is open"),
+        };
+        runtime.replace_draft(text_editor::Content::new());
+        runtime.answers.clear();
+        runtime.snapshot = Arc::new(snapshot);
+        app.restore_saved_draft(card, &mut runtime);
+        app.cards.insert(card, CardRuntime::Chat(runtime));
+        let runtime = chat_runtime(&app, card);
+        assert_eq!(
+            runtime.unsent_text().trim_end(),
+            "It has the trace\nThen tidy up"
+        );
+        assert!(runtime.saved_answers.is_empty());
+        assert_eq!(chat_composer_note_for_test(&app, card), Some(QUESTION_GONE));
+    }
+
+    /// Words are found wherever they stand among the choices, and an answer
+    /// that may have arrived says so.
+    #[test]
+    fn an_answer_in_doubt_comes_back_as_one() {
+        let (mut app, card) = begun();
+        let target = chat_runtime(&app, card).target;
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        runtime.answers.insert(
+            ("1".into(), "report".into()),
+            vec!["Neither of them".into(), "first".into()],
+        );
+        runtime.answers.remove(&("1".into(), "why".into()));
+        runtime.answer_failed("1", true);
+        let mut snapshot = (*runtime.snapshot).clone();
+        snapshot.generation += 1;
+        snapshot.busy = false;
+        snapshot.requests.clear();
+        show_chat_snapshot_for_test(&mut app, card, snapshot);
+        let runtime = chat_runtime(&app, card);
+        assert_eq!(
+            runtime.unsent_text().trim_end(),
+            "Neither of them\nThen tidy up"
+        );
+        assert!(runtime.doubtful_answers.is_empty());
+        assert_eq!(
+            chat_composer_note_for_test(&app, card),
+            Some(QUESTION_GONE_IN_DOUBT)
+        );
     }
 }

@@ -2260,10 +2260,13 @@ pub struct UnsentAnswer {
     /// A digest of what was asked, the only question it is put back to.
     pub asked: String,
     pub values: Vec<String>,
-    /// Whether the last of `values` is the person's own words rather than a
-    /// choice: those outlive a question that is never asked again.
+    /// Which of `values` is the person's own words rather than a choice:
+    /// those outlive a question that is never asked again.
     #[serde(default)]
-    pub typed: bool,
+    pub typed: Option<usize>,
+    /// Whether it was sent and nothing said that it didn't arrive.
+    #[serde(default)]
+    pub sent: bool,
 }
 
 /// A pull request a person wrote and has not created.
