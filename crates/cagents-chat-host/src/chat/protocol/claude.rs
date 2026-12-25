@@ -641,7 +641,16 @@ fn apply_spawn_attribution_with(
     }
 }
 
+const ALLOW_BYPASS_SWITCH: &str = "--allow-dangerously-skip-permissions";
+
 fn arguments(launch: &Launch) -> Result<Vec<String>, String> {
+    // SAFETY: geteuid has no preconditions and no failure state.
+    let root = unsafe { libc::geteuid() } == 0;
+    arguments_as(launch, root)
+}
+
+/// The command line, for a daemon that runs as `root` or as another user.
+fn arguments_as(launch: &Launch, root: bool) -> Result<Vec<String>, String> {
     if launch.recipe.arguments.len() > 128
         || launch
             .recipe
@@ -768,6 +777,17 @@ fn arguments(launch: &Launch) -> Result<Vec<String>, String> {
         && let Some(mode) = crate::chat::claude_configured_default_mode(&launch.recipe)
     {
         result.extend(["--permission-mode".into(), mode]);
+    }
+    // Claude Code refuses to go over to bypassPermissions later unless the
+    // session was started able to, whatever mode it starts in, so a chat could
+    // neither be switched to it nor reopened in it. A policy that forbids the
+    // mode still does. Claude Code doesn't start with this option as root.
+    if !root
+        && !result
+            .iter()
+            .any(|argument| argument == ALLOW_BYPASS_SWITCH)
+    {
+        result.push(ALLOW_BYPASS_SWITCH.into());
     }
     // Headless Claude Code omits its reasoning text unless the session asks
     // for it on the command line; its showThinkingSummaries setting is not

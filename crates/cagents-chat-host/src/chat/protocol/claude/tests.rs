@@ -14655,6 +14655,48 @@ fn launch_preserves_explicit_policy_without_replaying_or_implicitly_resuming() {
     }
 }
 
+/// Claude Code 2.1.354 refuses a later `set_permission_mode` to
+/// bypassPermissions in a session started without the option, and refuses to
+/// start with it as root.
+#[test]
+fn a_chat_in_any_mode_can_later_be_told_to_ask_nothing() {
+    let mut launch = Launch {
+        provider: Provider::Claude,
+        session_id: None,
+        recipe: crate::model::LaunchRecipe {
+            unset_environment: Default::default(),
+            program: "claude".into(),
+            arguments: Vec::new(),
+            working_directory: PathBuf::from("/tmp"),
+            environment: Default::default(),
+        },
+        draft_model: None,
+    };
+    for supplied in [
+        &["--permission-mode", "default"][..],
+        &["--permission-mode", "plan"],
+        &["--permission-mode", "bypassPermissions"],
+        &["--dangerously-skip-permissions"],
+        &[
+            "--allow-dangerously-skip-permissions",
+            "--permission-mode",
+            "auto",
+        ],
+    ] {
+        launch.recipe.arguments = supplied.iter().copied().map(str::to_owned).collect();
+        let given = |root| {
+            arguments_as(&launch, root)
+                .unwrap()
+                .iter()
+                .filter(|argument| *argument == ALLOW_BYPASS_SWITCH)
+                .count()
+        };
+        assert_eq!(given(false), 1, "{supplied:?}");
+        let named = supplied.contains(&ALLOW_BYPASS_SWITCH);
+        assert_eq!(given(true), usize::from(named), "{supplied:?}");
+    }
+}
+
 #[test]
 fn native_chat_asks_for_thinking_summaries_unless_the_launch_chooses() {
     let mut launch = Launch {

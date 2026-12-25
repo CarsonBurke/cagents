@@ -485,6 +485,20 @@ esac
                  for block in frame["message"]["content"] if block.get("type") == "tool_use"]
         self.assertEqual(calls, ["Write", "ExitPlanMode"])
 
+    def test_bypass_is_refused_later_unless_the_launch_allows_it(self):
+        frame = {"type": "control_request", "request_id": "mode",
+                 "request": {"subtype": "set_permission_mode", "mode": "bypassPermissions"}}
+        for arguments, expected in [
+            (("--permission-mode", "default"), "error"),
+            (("--permission-mode", "default", "--allow-dangerously-skip-permissions"), "success"),
+            (("--permission-mode", "bypassPermissions"), "success"),
+        ]:
+            with self.subTest(arguments=arguments):
+                result, output, _ = self.run_provider(*arguments, frames=(frame,))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                answers = [f["response"] for f in output if f.get("type") == "control_response"]
+                self.assertEqual([a["subtype"] for a in answers], [expected])
+
     def test_a_denied_tool_call_is_reported_blocked_and_fails_with_its_reason(self):
         (self.config / "fixture-tools.jsonl").write_text(
             json.dumps({"name": "Read", "input": {"file_path": "README.md"}, "result": "# Project"})
