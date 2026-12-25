@@ -1709,9 +1709,12 @@ fn slot_corner_actions_expose_replace_open_in_home_remove_and_picker_target_stat
     drop(app.update(Message::Palette(palette_ui::Action::Run(
         palette_ui::MessageBox(Box::new(pick_entry)),
     ))));
-    assert_eq!(app.slot_picker_target(), Some(a1));
+    // `fixture(true)` opens with `a2` focused, so the palette's "this slot"
+    // action targets `a2`.
+    assert_eq!(app.slot_picker_target(), Some(a2));
     assert!(app.palette_surface().is_some());
-    assert!(app.slot_corner_props(a1).picker_target);
+    assert!(app.slot_corner_props(a2).picker_target);
+    assert!(!app.slot_corner_props(a1).picker_target);
 }
 
 #[test]

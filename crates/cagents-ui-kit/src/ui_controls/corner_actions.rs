@@ -711,42 +711,50 @@ mod tests {
         assert_eq!(pill.y, 12.0);
         assert_eq!(pill.x, 400.0 - 12.0 - design::PRIMARY_CONTROL_SIZE);
 
+        let mut messages = Vec::new();
+        let send = |element: &mut Element<'static, Msg>,
+                    tree: &mut Tree,
+                    event: Event,
+                    cursor: mouse::Cursor,
+                    messages: &mut Vec<Msg>| {
+            let mut shell = Shell::new(messages);
+            element.as_widget_mut().update(
+                tree,
+                &event,
+                layout,
+                cursor,
+                &renderer,
+                &mut clipboard::Null,
+                &mut shell,
+                &viewport,
+            );
+        };
+
         // At rest (pointer in lower half of pane), actions stay hidden and a
         // click over the hidden pill coordinates passes through to content.
         let on_pill = Point::new(pill.center_x(), pill.center_y());
-        let mut messages = Vec::new();
-        let mut shell = Shell::new(&mut messages);
         let outside = Point::new(200.0, 200.0);
-        element.as_widget_mut().update(
+        send(
+            &mut element,
             &mut tree,
-            &Event::Mouse(mouse::Event::CursorMoved { position: outside }),
-            layout,
+            Event::Mouse(mouse::Event::CursorMoved { position: outside }),
             mouse::Cursor::Available(outside),
-            &renderer,
-            &mut clipboard::Null,
-            &mut shell,
-            &viewport,
+            &mut messages,
         );
         assert_eq!(fade.get(), 0.0);
-        element.as_widget_mut().update(
+        send(
+            &mut element,
             &mut tree,
-            &Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
-            layout,
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
             mouse::Cursor::Available(on_pill),
-            &renderer,
-            &mut clipboard::Null,
-            &mut shell,
-            &viewport,
+            &mut messages,
         );
-        element.as_widget_mut().update(
+        send(
+            &mut element,
             &mut tree,
-            &Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
-            layout,
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
             mouse::Cursor::Available(on_pill),
-            &renderer,
-            &mut clipboard::Null,
-            &mut shell,
-            &viewport,
+            &mut messages,
         );
         assert_eq!(messages, [Msg::Content]);
         messages.clear();
@@ -754,77 +762,56 @@ mod tests {
         // Moving into the top band starts the fade-in; after HOVER_DURATION it
         // reaches full opacity and accepts presses.
         let in_band = Point::new(80.0, 20.0);
-        let mut shell = Shell::new(&mut messages);
-        element.as_widget_mut().update(
+        send(
+            &mut element,
             &mut tree,
-            &Event::Mouse(mouse::Event::CursorMoved { position: in_band }),
-            layout,
+            Event::Mouse(mouse::Event::CursorMoved { position: in_band }),
             mouse::Cursor::Available(in_band),
-            &renderer,
-            &mut clipboard::Null,
-            &mut shell,
-            &viewport,
+            &mut messages,
         );
         let settled = Instant::now() + HOVER_DURATION + Duration::from_millis(20);
-        element.as_widget_mut().update(
+        send(
+            &mut element,
             &mut tree,
-            &Event::Window(window::Event::RedrawRequested(settled)),
-            layout,
+            Event::Window(window::Event::RedrawRequested(settled)),
             mouse::Cursor::Available(in_band),
-            &renderer,
-            &mut clipboard::Null,
-            &mut shell,
-            &viewport,
+            &mut messages,
         );
         assert_eq!(fade.get(), 1.0);
 
         messages.clear();
-        let mut shell = Shell::new(&mut messages);
-        element.as_widget_mut().update(
+        send(
+            &mut element,
             &mut tree,
-            &Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
-            layout,
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
             mouse::Cursor::Available(on_pill),
-            &renderer,
-            &mut clipboard::Null,
-            &mut shell,
-            &viewport,
+            &mut messages,
         );
-        element.as_widget_mut().update(
+        send(
+            &mut element,
             &mut tree,
-            &Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
-            layout,
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
             mouse::Cursor::Available(on_pill),
-            &renderer,
-            &mut clipboard::Null,
-            &mut shell,
-            &viewport,
+            &mut messages,
         );
         assert_eq!(messages, [Msg::Action]);
 
         // Leaving the top band hides the actions again; focusing via keyboard
         // reveals them immediately even while the pointer is elsewhere.
-        let mut shell = Shell::new(&mut messages);
-        element.as_widget_mut().update(
+        send(
+            &mut element,
             &mut tree,
-            &Event::Mouse(mouse::Event::CursorMoved { position: outside }),
-            layout,
+            Event::Mouse(mouse::Event::CursorMoved { position: outside }),
             mouse::Cursor::Available(outside),
-            &renderer,
-            &mut clipboard::Null,
-            &mut shell,
-            &viewport,
+            &mut messages,
         );
         let gone = settled + HOVER_DURATION + Duration::from_millis(20);
-        element.as_widget_mut().update(
+        send(
+            &mut element,
             &mut tree,
-            &Event::Window(window::Event::RedrawRequested(gone)),
-            layout,
+            Event::Window(window::Event::RedrawRequested(gone)),
             mouse::Cursor::Available(outside),
-            &renderer,
-            &mut clipboard::Null,
-            &mut shell,
-            &viewport,
+            &mut messages,
         );
         assert_eq!(fade.get(), 0.0);
 
@@ -835,15 +822,12 @@ mod tests {
             &mut focusable::focus::<()>(action_id),
         );
         let after_focus = gone + Duration::from_millis(1);
-        element.as_widget_mut().update(
+        send(
+            &mut element,
             &mut tree,
-            &Event::Window(window::Event::RedrawRequested(after_focus)),
-            layout,
+            Event::Window(window::Event::RedrawRequested(after_focus)),
             mouse::Cursor::Available(outside),
-            &renderer,
-            &mut clipboard::Null,
-            &mut shell,
-            &viewport,
+            &mut messages,
         );
         assert_eq!(fade.get(), 1.0);
     }
