@@ -35,7 +35,7 @@ fn failure(failure: ReadFailure) -> String {
                  missing. Open Resume again once {device} is back."
             )
         }
-        ReadFailure::Failed(message) => message,
+        ReadFailure::Unserved { message, .. } | ReadFailure::Failed(message) => message,
     }
 }
 
@@ -69,7 +69,7 @@ fn connection_failure(failure: ReadFailure) -> String {
                  {device} is back."
             )
         }
-        ReadFailure::Failed(message) => message,
+        ReadFailure::Unserved { message, .. } | ReadFailure::Failed(message) => message,
     }
 }
 

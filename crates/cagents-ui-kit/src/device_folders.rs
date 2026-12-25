@@ -114,7 +114,9 @@ impl DeviceSession for DeviceFolders {
         let paged = self.paged;
         device_folder_entries(path, paged, |operation| {
             self.request(operation).map_err(|failure| match failure {
-                ReadFailure::Failed(message) => folder_refusal(path, &message),
+                ReadFailure::Unserved { message, .. } | ReadFailure::Failed(message) => {
+                    folder_refusal(path, &message)
+                }
                 lost => read_failure(lost, "listing this folder"),
             })
         })
@@ -166,7 +168,7 @@ fn read_failure(failure: ReadFailure, doing: &str) -> String {
             tracing::warn!(%detail, "lost the device while {doing}");
             format!("Lost the connection to {device} while {doing}.")
         }
-        ReadFailure::Failed(message) => message,
+        ReadFailure::Unserved { message, .. } | ReadFailure::Failed(message) => message,
     }
 }
 

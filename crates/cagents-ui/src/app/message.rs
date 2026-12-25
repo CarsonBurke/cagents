@@ -219,7 +219,7 @@ pub enum Message {
     /// The changes and commits a device's checkouts of a project hold.
     DeviceStatusesRead {
         project_id: ProjectId,
-        result: Result<Vec<(PathBuf, StatusSnapshot)>, String>,
+        result: Result<Vec<(PathBuf, StatusSnapshot)>, crate::device_service::ReadFailure>,
     },
     /// The GitHub repository an opening project's remotes name, ahead of
     /// what gh says of it.

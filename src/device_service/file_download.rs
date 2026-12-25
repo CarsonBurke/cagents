@@ -924,7 +924,9 @@ fn fetch_failure(failure: super::ReadFailure, name: &str) -> String {
         super::ReadFailure::Disconnected { device, .. } => format!(
             "Lost the connection to {device} while opening {name}. Open it again once {device} is back."
         ),
-        super::ReadFailure::Failed(message) => message,
+        super::ReadFailure::Unserved { message, .. } | super::ReadFailure::Failed(message) => {
+            message
+        }
     }
 }
 

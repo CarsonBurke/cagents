@@ -198,7 +198,7 @@ impl Cagents {
                 }
                 Task::none()
             }
-            Err(ReadFailure::Failed(error)) => {
+            Err(ReadFailure::Unserved { message: error, .. } | ReadFailure::Failed(error)) => {
                 tracing::debug!(%card, %error, "could not read a chat's opening");
                 *state = ReadState::Settled(None);
                 Task::none()
