@@ -1088,13 +1088,13 @@ impl MessageRun {
             _ => count_terms(&every).collect::<Vec<_>>().join(" · "),
         };
         // The verb counts the messages not sent, and the leading glyph marks
-        // them, so the state's words go to how the rest stand; the tooltip
-        // says which went to whom.
+        // them, so the state's words go to how the rest stand, such as a
+        // run that failed; the tooltip says which went to whom.
         let state = if status == Some(disclosure::Status::PartlyFailed) {
             rollup(
                 states
                     .into_iter()
-                    .filter(|state| state.tone != Tone::Error)
+                    .filter(|state| state.text != "Not sent")
                     .collect(),
             )
         } else {
@@ -1157,9 +1157,9 @@ impl MessageRun {
 }
 
 /// Whether a message in `state` went to its recipient, or may have: not
-/// one refused, denied or never run.
+/// one refused, denied or never run. A prompt whose run failed went.
 fn went(state: &RowStatus) -> bool {
-    state.tone != Tone::Error && !matches!(state.text.as_ref(), "Denied" | "Not run")
+    !matches!(state.text.as_ref(), "Not sent" | "Denied" | "Not run")
 }
 
 /// How several messages stand together. Where they all stand alike that is
@@ -2640,7 +2640,10 @@ impl Runtime {
         };
         // A session the CLI refused to send to may not exist, so there is
         // no way into it; the row's detail gives the reason and the command.
-        let refused = status == ToolStatus::Failed && reading.outcome.receipt.is_none();
+        // One that began a run has a recipient, however the run went.
+        let refused = status == ToolStatus::Failed
+            && reading.outcome.receipt.is_none()
+            && reading.outcome.run.is_none();
         let open = match (listed.as_slice(), &recipient_whole.session) {
             ([agent], _) => Some(Opens::Subagent(agent.id.clone())),
             (_, Some(session)) if recipient_whole.live && !refused => {
