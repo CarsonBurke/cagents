@@ -600,9 +600,37 @@ impl DaemonAdmission {
     }
 }
 
-/// How long a daemon that was started again waits for the launch fence. Another
-/// that is starting may hold it for as long as it waits for the lease.
+/// How long a starting daemon waits for the launch fence when another
+/// admission or a starting window holds it, or when its supervisor started it
+/// again. Another daemon that is starting may hold it for as long as it waits
+/// for the lease.
 const SUCCESSOR_PATIENCE: Duration = Duration::from_secs(10);
+
+fn wait_for_daemon_admission<T>(
+    mut acquire: impl FnMut() -> io::Result<T>,
+    is_successor: bool,
+    patience: Duration,
+    mut may_wait: impl FnMut() -> bool,
+) -> io::Result<T> {
+    // A starting daemon, a worktree removal, or a starting window can hold the
+    // launch fence briefly before the daemon lease is taken. Wait those out
+    // instead of exiting early, while failing at once when an update holds it.
+    let deadline = Instant::now() + patience;
+    loop {
+        match acquire() {
+            Err(error)
+                if error.kind() == io::ErrorKind::WouldBlock
+                    && Instant::now() < deadline
+                    && !daemon::termination_requested()
+                    && (is_successor
+                        || (!crate::instance::is_update_in_progress(&error) && may_wait())) =>
+            {
+                thread::sleep(Duration::from_millis(20));
+            }
+            admission => break admission,
+        }
+    }
+}
 
 /// Authenticate startup authority before diagnostics or runtime threads exist.
 ///
@@ -623,23 +651,12 @@ pub unsafe fn prepare_daemon_admission(
     };
     #[cfg(not(target_os = "macos"))]
     let acquire = DaemonAdmissionGuard::acquire;
-    // A window that starts in this moment holds the fence too. Whoever starts
-    // a daemon looks again; one that was started again does it itself.
-    let deadline = supervision
-        .successor()
-        .map(|_| Instant::now() + SUCCESSOR_PATIENCE);
-    let admission = loop {
-        match acquire() {
-            Err(error)
-                if error.kind() == io::ErrorKind::WouldBlock
-                    && deadline.is_some_and(|deadline| Instant::now() < deadline)
-                    && !daemon::termination_requested() =>
-            {
-                thread::sleep(Duration::from_millis(20));
-            }
-            admission => break admission?,
-        }
-    };
+    let admission = wait_for_daemon_admission(
+        acquire,
+        supervision.successor().is_some(),
+        SUCCESSOR_PATIENCE,
+        crate::instance::admission_may_wait_for_fence,
+    )?;
     // The authenticated inherited launch fence belongs to the updater until
     // it has reopened and verified every saved window. A plain cold start owns
     // its own post-Ready completion instead.
@@ -3374,5 +3391,326 @@ mod tests {
             Err(std::sync::mpsc::TryRecvError::Disconnected),
             "scope collection ran an extra pass during cancellation"
         );
+    }
+
+    fn launch_fence_name() -> &'static str {
+        if crate::instance::IS_DEVELOPMENT {
+            "cagents-development-ui.lock.update"
+        } else {
+            "cagents-ui.lock.update"
+        }
+    }
+
+    fn isolated_admission_command(
+        root: &std::path::Path,
+        runtime: &std::path::Path,
+        test_name: &str,
+    ) -> crate::process::CommandSpec {
+        let command = fixture_test::retain_env(
+            crate::process::CommandSpec::new(std::env::current_exe().unwrap()),
+            fixture_test::DELEGATED_ENV,
+        );
+        let command = fixture_test::private_paths(command, root, runtime).env(
+            crate::test_fixture::DARWIN_PUBLICATION_LOCK,
+            root.join("publication.lock"),
+        );
+        fixture_test::exact(command, fixture_test::libtest_name(test_name))
+    }
+
+    struct AdmissionTestChild {
+        child: Option<std::process::Child>,
+        stdout_path: std::path::PathBuf,
+        stderr_path: std::path::PathBuf,
+    }
+
+    impl AdmissionTestChild {
+        fn spawn(spec: &crate::process::CommandSpec, root: &std::path::Path, label: &str) -> Self {
+            let stdout_path = root.join(format!("{label}.stdout"));
+            let stderr_path = root.join(format!("{label}.stderr"));
+            let stdout = fs::File::create(&stdout_path).unwrap();
+            let stderr = fs::File::create(&stderr_path).unwrap();
+            Self {
+                child: Some(
+                    spec.to_command()
+                        .stdout(stdout)
+                        .stderr(stderr)
+                        .spawn()
+                        .unwrap(),
+                ),
+                stdout_path,
+                stderr_path,
+            }
+        }
+
+        fn try_wait(&mut self) -> io::Result<Option<std::process::ExitStatus>> {
+            self.child.as_mut().expect("child still owned").try_wait()
+        }
+
+        fn logs(&self) -> (String, String) {
+            let stdout = fs::read_to_string(&self.stdout_path).unwrap_or_default();
+            let stderr = fs::read_to_string(&self.stderr_path).unwrap_or_default();
+            (stdout, stderr)
+        }
+
+        fn wait_passed(mut self, timeout: Duration) {
+            let deadline = Instant::now() + timeout;
+            loop {
+                if let Some(status) = self.try_wait().unwrap() {
+                    self.child = None;
+                    let (stdout, stderr) = self.logs();
+                    assert!(
+                        status.success()
+                            && stdout
+                                .lines()
+                                .any(|line| line.starts_with("test result: ok. 1 passed;")),
+                        "admission child failed ({status:?}):\n{stdout}\n{stderr}",
+                    );
+                    return;
+                }
+                if Instant::now() >= deadline {
+                    let (stdout, stderr) = self.logs();
+                    panic!(
+                        "admission child did not finish within {timeout:?}:\n{stdout}\n{stderr}"
+                    );
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }
+
+    impl Drop for AdmissionTestChild {
+        fn drop(&mut self) {
+            if let Some(child) = &mut self.child
+                && !matches!(child.try_wait(), Ok(Some(_)))
+            {
+                crate::process::signal_process_group(child.id(), crate::process::SIGKILL);
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+
+    fn wait_for_marker(
+        marker: &std::path::Path,
+        child: &mut AdmissionTestChild,
+        timeout: Duration,
+    ) {
+        let deadline = Instant::now() + timeout;
+        while !marker.exists() {
+            if let Some(status) = child.try_wait().unwrap() {
+                child.child = None;
+                let (stdout, stderr) = child.logs();
+                panic!(
+                    "admission child exited before creating {} ({status:?}):\n{stdout}\n{stderr}",
+                    marker.display(),
+                );
+            }
+            if Instant::now() >= deadline {
+                let (stdout, stderr) = child.logs();
+                panic!(
+                    "timed out waiting for {}:\n{stdout}\n{stderr}",
+                    marker.display(),
+                );
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn assert_still_waiting(child: &mut AdmissionTestChild, reason: &str) {
+        if let Some(status) = child.try_wait().unwrap() {
+            child.child = None;
+            let (stdout, stderr) = child.logs();
+            panic!("{reason} ({status:?}):\n{stdout}\n{stderr}");
+        }
+    }
+
+    #[test]
+    fn wait_for_daemon_admission_stops_immediately_on_update_error() {
+        let mut attempts = 0;
+        let error = wait_for_daemon_admission(
+            || -> io::Result<()> {
+                attempts += 1;
+                Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    crate::instance::UpdateInProgress,
+                ))
+            },
+            false,
+            SUCCESSOR_PATIENCE,
+            || true,
+        )
+        .unwrap_err();
+        assert_eq!(attempts, 1);
+        assert!(crate::instance::is_update_in_progress(&error));
+    }
+
+    #[test]
+    fn prepare_daemon_admission_waits_for_concurrent_admission() {
+        const MODE: &str = "CAGENTS_TEST_ADMISSION_RACE_MODE";
+        const ROOT: &str = "CAGENTS_TEST_ADMISSION_RACE_ROOT";
+        match std::env::var(MODE).as_deref() {
+            Ok("holder") => {
+                let root = std::path::PathBuf::from(std::env::var_os(ROOT).unwrap());
+                let guard = crate::instance::DaemonAdmissionGuard::acquire().unwrap();
+                fs::write(root.join("holder-ready"), b"ready").unwrap();
+                let deadline = Instant::now() + Duration::from_secs(30);
+                while !root.join("holder-release").exists() {
+                    assert!(
+                        Instant::now() < deadline,
+                        "holder did not receive release signal"
+                    );
+                    thread::sleep(Duration::from_millis(10));
+                }
+                drop(guard);
+                return;
+            }
+            Ok("waiter") => {
+                let root = std::path::PathBuf::from(std::env::var_os(ROOT).unwrap());
+                let started = Instant::now();
+                fs::write(root.join("waiter-started"), b"started").unwrap();
+                // SAFETY: isolated `--test-threads=1` child process has no other threads.
+                let admission = unsafe {
+                    prepare_daemon_admission(
+                        #[cfg(target_os = "macos")]
+                        None,
+                        Supervision::Wanted,
+                    )
+                }
+                .expect("plain start should wait out a concurrent declared admission");
+                let elapsed = started.elapsed();
+                assert!(
+                    elapsed >= Duration::from_millis(100),
+                    "waiter acquired admission before holder released ({elapsed:?})"
+                );
+                drop(admission);
+                return;
+            }
+            _ => {}
+        }
+
+        let dir = fixture_test::root("admission-wait-", &std::env::temp_dir());
+        let root = dir.path();
+        let runtime = root.join("runtime");
+        let test_name = concat!(
+            module_path!(),
+            "::prepare_daemon_admission_waits_for_concurrent_admission"
+        );
+
+        // Concurrent declared admission (another daemon before HostLease or worktree removal).
+        let holder_spec = isolated_admission_command(root, &runtime, test_name)
+            .env(MODE, "holder")
+            .env(ROOT, root);
+        let mut holder = AdmissionTestChild::spawn(&holder_spec, root, "holder");
+        wait_for_marker(
+            &root.join("holder-ready"),
+            &mut holder,
+            Duration::from_secs(15),
+        );
+
+        let waiter_spec = isolated_admission_command(root, &runtime, test_name)
+            .env(MODE, "waiter")
+            .env(ROOT, root);
+        let mut waiter = AdmissionTestChild::spawn(&waiter_spec, root, "waiter-admission");
+        wait_for_marker(
+            &root.join("waiter-started"),
+            &mut waiter,
+            Duration::from_secs(15),
+        );
+        thread::sleep(Duration::from_millis(150));
+        assert_still_waiting(
+            &mut waiter,
+            "plain daemon start exited immediately instead of waiting for concurrent admission",
+        );
+        fs::write(root.join("holder-release"), b"release").unwrap();
+        holder.wait_passed(Duration::from_secs(15));
+        waiter.wait_passed(Duration::from_secs(15));
+
+        // Shared launch-fence hold (a starting UI window).
+        fs::remove_file(root.join("waiter-started")).unwrap();
+        let window_fence = crate::instance::owned_lock(
+            &runtime.join(launch_fence_name()),
+            libc::LOCK_SH | libc::LOCK_NB,
+        )
+        .unwrap();
+        let mut waiter = AdmissionTestChild::spawn(&waiter_spec, root, "waiter-window");
+        wait_for_marker(
+            &root.join("waiter-started"),
+            &mut waiter,
+            Duration::from_secs(15),
+        );
+        thread::sleep(Duration::from_millis(150));
+        assert_still_waiting(
+            &mut waiter,
+            "plain daemon start exited immediately instead of waiting for shared window fence",
+        );
+        drop(window_fence);
+        waiter.wait_passed(Duration::from_secs(15));
+    }
+
+    #[test]
+    fn prepare_daemon_admission_fails_immediately_when_update_holds_fence() {
+        const MODE: &str = "CAGENTS_TEST_ADMISSION_UPDATE_MODE";
+        match std::env::var(MODE).as_deref() {
+            Ok("update") => {
+                assert!(!crate::instance::admission_may_wait_for_fence());
+                let started = Instant::now();
+                // SAFETY: isolated `--test-threads=1` child process has no other threads.
+                let error = unsafe {
+                    prepare_daemon_admission(
+                        #[cfg(target_os = "macos")]
+                        None,
+                        Supervision::Wanted,
+                    )
+                }
+                .err()
+                .expect("an undeclared update fence must refuse daemon admission");
+                let elapsed = started.elapsed();
+                assert!(
+                    matches!(
+                        &error,
+                        HostError::Io(io_error) if io_error.kind() == io::ErrorKind::WouldBlock
+                    ),
+                    "expected WouldBlock from update fence, got: {error:?}"
+                );
+                assert!(
+                    elapsed < Duration::from_secs(1),
+                    "update fence must fail immediately instead of waiting {SUCCESSOR_PATIENCE:?} (elapsed {elapsed:?})"
+                );
+                return;
+            }
+            Ok("inherited") => {
+                assert!(
+                    !crate::instance::admission_may_wait_for_fence(),
+                    "inherited launcher fence must never retry a failed upgrade"
+                );
+                return;
+            }
+            _ => {}
+        }
+
+        let dir = fixture_test::root("admission-update-", &std::env::temp_dir());
+        let root = dir.path();
+        let runtime = root.join("runtime");
+        let test_name = concat!(
+            module_path!(),
+            "::prepare_daemon_admission_fails_immediately_when_update_holds_fence"
+        );
+        let command = isolated_admission_command(root, &runtime, test_name).env(MODE, "update");
+        // Hold the launch fence exclusively without a declaration lock, as an
+        // update or inherited installer fence does.
+        let update = crate::instance::owned_lock(
+            &runtime.join(launch_fence_name()),
+            libc::LOCK_EX | libc::LOCK_NB,
+        )
+        .unwrap();
+        fixture_test::run(&command);
+        drop(update);
+
+        // Even with the launch fence free, an inherited launcher fence marker
+        // disables admission waiting so a failed SH->EX upgrade never retries.
+        let inherited = isolated_admission_command(root, &runtime, test_name)
+            .env(MODE, "inherited")
+            .env(crate::instance::DAEMON_FENCE_ENV, "198");
+        fixture_test::run(&inherited);
     }
 }

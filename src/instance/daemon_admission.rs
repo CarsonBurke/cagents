@@ -331,6 +331,28 @@ fn fence_holder(runtime: &Path) -> io::Result<FenceHolder> {
     }
 }
 
+/// Whether a starting daemon whose launch-fence acquisition got `WouldBlock`
+/// may wait and retry rather than failing at once.
+///
+/// An inherited installer or recovery fence never retries a failed upgrade,
+/// and an undeclared update fence or unreadable runtime fails immediately.
+/// Another declared admission, a starting window's shared hold, or a holder
+/// that just released the fence may be waited out.
+#[cfg(feature = "host")]
+#[doc(hidden)]
+pub fn admission_may_wait_for_fence() -> bool {
+    !has_inherited_fence()
+        && runtime_directory().is_ok_and(|runtime| admission_may_wait_for_fence_in(&runtime))
+}
+
+#[cfg(any(feature = "host", test))]
+fn admission_may_wait_for_fence_in(runtime: &Path) -> bool {
+    matches!(
+        fence_holder(runtime),
+        Ok(FenceHolder::Admission | FenceHolder::Nobody(_))
+    )
+}
+
 /// Whether an ordinary launch at this instance's local socket would compete
 /// with an update. A daemon admission remains waitable; only authenticated
 /// inherited authority may start a daemon through an update's own fence.
@@ -1079,6 +1101,44 @@ mod tests {
         assert!(matches!(
             fence_holder(runtime.path()).unwrap(),
             FenceHolder::Nobody(_)
+        ));
+    }
+
+    #[test]
+    fn admission_wait_helper_distinguishes_admissions_windows_and_updates() {
+        let runtime = tempfile::tempdir().unwrap();
+        let fence = fence_path_in(runtime.path());
+
+        // Declared admission holder (another daemon or worktree removal): wait.
+        let admission = AdmissionFence::acquire_in(runtime.path()).unwrap();
+        assert!(admission_may_wait_for_fence_in(runtime.path()));
+        drop(admission);
+
+        // Undeclared exclusive holder (update or inherited launcher fence): fail immediately.
+        let update = owned_lock(&fence, libc::LOCK_EX | libc::LOCK_NB).unwrap();
+        assert!(!admission_may_wait_for_fence_in(runtime.path()));
+        drop(update);
+
+        // Shared window lock (starting UI window): wait.
+        let window = owned_lock(&fence, libc::LOCK_SH | libc::LOCK_NB).unwrap();
+        assert_eq!(
+            AdmissionFence::acquire_in(runtime.path())
+                .err()
+                .unwrap()
+                .kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert!(admission_may_wait_for_fence_in(runtime.path()));
+        drop(window);
+
+        // Released fence: waitable after a micro-race and immediately acquirable.
+        assert!(admission_may_wait_for_fence_in(runtime.path()));
+        let acquired = AdmissionFence::acquire_in(runtime.path()).unwrap();
+        drop(acquired);
+
+        // Unreadable runtime fails immediately instead of waiting.
+        assert!(!admission_may_wait_for_fence_in(
+            &runtime.path().join("missing")
         ));
     }
 
