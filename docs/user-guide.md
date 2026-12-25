@@ -370,7 +370,9 @@ determine which models and permissions are available.
   a channel or worktree, in that order: `commit` goes to the commit message,
   not to a channel with the word in its title. Common other words for a command
   find it too, such as `theme` or `new chat`, and a command that would do
-  nothing now is left out. Start the search with `>` for actions only, `/` for saved
+  nothing now is left out. **New worktree…** and **New browser** are there, and
+  for the pane in front **Copy path**, **Close other panes** and **Fork chat…**,
+  as in its tab's menu. Start the search with `>` for actions only, `/` for saved
   commands, `@` for panes, or `#` for channels and worktrees. With a file open, `:42`
   or `:42:7` goes to that line and column of it, and so does its path with them, as
   a compiler prints it. **Up** and **Down**, or
