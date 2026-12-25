@@ -1215,6 +1215,12 @@ mod tests {
         // The search asks again before the window is shown.
         assert_eq!(store.earlier_for_find(true, false), Earlier::Loading);
         assert!(!store.wants_fill());
+        // A phone that reads its own place shows this reader nothing.
+        store
+            .newest_into(&mut crate::chat::Snapshot::default())
+            .unwrap();
+        assert!(!store.wants_fill());
+        assert!(store.settles_until.is_none());
         let shown = store.window().unwrap();
         assert_eq!(shown.items[0].id, "item-0");
         assert_eq!(shown.history.before, 0);

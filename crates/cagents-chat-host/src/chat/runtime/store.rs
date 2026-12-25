@@ -369,6 +369,7 @@ struct SharedWindow {
     forward: Option<Cursor>,
     slide: Option<Slide>,
     paging: bool,
+    seeking: bool,
     reading: Reading,
     cached_earlier: bool,
     room: bool,
@@ -3324,6 +3325,7 @@ impl Store {
             forward: self.forward.take(),
             slide: self.slide.take(),
             paging: std::mem::take(&mut self.paging),
+            seeking: std::mem::take(&mut self.seeking),
             reading: std::mem::replace(&mut self.reading, Reading::Newest),
             cached_earlier: std::mem::take(&mut self.cached_earlier),
             room: std::mem::take(&mut self.room),
@@ -3344,6 +3346,7 @@ impl Store {
             forward,
             slide,
             paging,
+            seeking,
             reading,
             cached_earlier,
             room,
@@ -3361,6 +3364,7 @@ impl Store {
         self.forward = forward;
         self.slide = slide;
         self.paging = paging;
+        self.seeking = seeking;
         self.reading = reading;
         self.cached_earlier = cached_earlier;
         self.room = room;
