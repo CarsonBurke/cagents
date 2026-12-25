@@ -2992,8 +2992,9 @@ impl Registry {
 
     /// Presentation identities come from each agent's first accepted task,
     /// even when its provider has never been attached by a window, or from the
-    /// saved conversation it went on with. Later runs and provider titles do
-    /// not rename the original delegated task.
+    /// saved conversation it went on with or the saved command that started it.
+    /// Later runs and provider titles do not rename the original delegated
+    /// task.
     #[cfg(test)]
     pub(crate) fn agent_labels(&self) -> Result<Vec<(AgentId, String)>, String> {
         self.agent_labels_for_schema(super::SCHEMA_VERSION)
@@ -3004,18 +3005,33 @@ impl Registry {
         version: u32,
     ) -> Result<Vec<(AgentId, String)>, String> {
         let source = live_agent_source(version);
-        let mut query = self.db.prepare_cached(&format!(
-            "SELECT a.record, (SELECT r.request FROM agent_runs r WHERE r.agent=a.id ORDER BY r.rowid LIMIT 1)
-             FROM {source} a ORDER BY a.rowid DESC LIMIT 1024",
-        )).map_err(|error| error.to_string())?;
+        let mut query = self
+            .db
+            .prepare_cached(&format!(
+                "SELECT a.record, r.request, {title}
+               FROM {source} a
+               LEFT JOIN agent_runs r ON r.rowid = (
+                    SELECT first.rowid FROM agent_runs first
+                     WHERE first.agent = a.id ORDER BY first.rowid LIMIT 1)
+              ORDER BY a.rowid DESC LIMIT 1024",
+                title = super::command_runs::run_title_column(version),
+            ))
+            .map_err(|error| error.to_string())?;
         let rows = query
             .query_map([], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                ))
             })
             .map_err(|error| error.to_string())?;
         rows.map(|row| {
-            let (agent, request) = row.map_err(|error| error.to_string())?;
+            let (agent, request, command) = row.map_err(|error| error.to_string())?;
             let agent: Agent = decode(&agent)?;
+            if let Some(title) = command.as_deref().and_then(super::command_runs::run_title) {
+                return Ok((agent.id, title));
+            }
             let request: Option<Submit> = request.as_deref().map(decode).transpose()?;
             Ok((
                 agent.id,

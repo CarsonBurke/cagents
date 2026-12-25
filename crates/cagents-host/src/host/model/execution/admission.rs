@@ -22,6 +22,7 @@ use crate::{
     chat,
     commands::RunError,
     model::{AgentId, ChannelId, RunId},
+    workspace_model::request_title,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
@@ -40,6 +41,9 @@ pub(in crate::host) struct Selection<'a> {
     /// being refused. An automation's is refused either way: its schedule
     /// starts it.
     pub(in crate::host) waits_for_slot: bool,
+    /// What to name a channel made for a new agent, rather than after its
+    /// prompt.
+    pub(in crate::host) title: Option<&'a str>,
 }
 
 impl Registry {
@@ -146,10 +150,12 @@ impl Registry {
             .into());
         }
 
+        let title = command_runs::title_in(&tx, prepared)?;
         let selection = Selection {
             spec: selected,
             directory,
             waits_for_slot: true,
+            title: Some(&title),
             ..Default::default()
         };
         let mut execution = execution.clone();
@@ -293,10 +299,10 @@ impl Registry {
                         creator,
                     )? {
                         Some(channel) => channel,
-                        None => prompt_channel(
+                        None => titled_channel(
                             tx,
                             &agent.spec.target.repository,
-                            &request.prompt,
+                            request_title(&request.prompt),
                             &agent.spec,
                             creator,
                         )?,
@@ -373,10 +379,17 @@ impl Registry {
                     _ => None,
                 };
                 // A saved conversation's channel is named after it rather
-                // than after the prompt that goes on with it.
+                // than after the prompt that goes on with it, and a saved
+                // command's after the command.
                 let placement = match left {
                     Some(channel) => Placement::Channel(channel),
-                    None => place_new_agent(tx, spec, request.subject(), creator)?,
+                    None => {
+                        let title = selection
+                            .title
+                            .map(str::to_owned)
+                            .or_else(|| request_title(request.subject()));
+                        place_new_agent(tx, spec, title, creator)?
+                    }
                 };
                 let mut spec = spec.clone();
                 if matches!(spec.target.placement, Some(Placement::Worktree { .. })) {
@@ -1054,7 +1067,7 @@ pub(in crate::host::model) fn rehome_automation_agent(
     if let Some(channel) = preferred {
         destination.target.placement = Some(Placement::Channel(channel));
     }
-    agent.placement = place_new_agent(tx, &destination, prompt, None)?;
+    agent.placement = place_new_agent(tx, &destination, request_title(prompt), None)?;
     tx.execute(
         "UPDATE agents SET record=CASE WHEN json_extract(record,'$.process_end') IS NULL THEN ?2
              ELSE json_set(?2,'$.process_end',json_extract(record,'$.process_end')) END
@@ -1090,7 +1103,7 @@ fn unused_name(tx: &Transaction<'_>, origin: &str, name: &str) -> Result<String,
 fn place_new_agent(
     tx: &Transaction<'_>,
     spec: &Spec,
-    prompt: &str,
+    title: Option<String>,
     creator: Option<crate::agent_execution::Lineage>,
 ) -> Result<Placement, String> {
     let repository = &spec.target.repository;
@@ -1105,15 +1118,15 @@ fn place_new_agent(
         require_placement(tx, &placement, repository)?;
         Ok(placement)
     } else {
-        prompt_channel(tx, repository, prompt, spec, creator).map(Placement::Channel)
+        titled_channel(tx, repository, title, spec, creator).map(Placement::Channel)
     }
 }
 
-/// A new channel for an agent placed nowhere, named from its prompt.
-fn prompt_channel(
+/// A new channel for an agent placed nowhere, named after its work.
+fn titled_channel(
     tx: &Transaction<'_>,
     repository: &std::path::Path,
-    prompt: &str,
+    title: Option<String>,
     spec: &crate::agent_execution::Spec,
     creator: Option<crate::agent_execution::Lineage>,
 ) -> Result<ChannelId, String> {
@@ -1125,8 +1138,7 @@ fn prompt_channel(
         params![
             channel.to_string(),
             repository_key(repository)?,
-            crate::workspace_model::request_title(prompt)
-                .unwrap_or_else(|| format!("{} agent", spec.provider.label())),
+            title.unwrap_or_else(|| format!("{} agent", spec.provider.label())),
             ordinal,
             creator.map(|lineage| lineage.to_string()),
         ],

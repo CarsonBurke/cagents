@@ -1,7 +1,9 @@
 use super::*;
 use crate::{
     agent::Provider,
-    agent_execution::{Destination, Lineage, Spec, Submit, Surface, Target, Update},
+    agent_execution::{
+        Destination, HostedSession, Lineage, Placement, Spec, Submit, Surface, Target, Update,
+    },
     commands::{Accepts, Accounts, Definition, RoutingReason, Variant},
     model::{ProjectKind, TerminalId},
     workspace_model::ModelEdit,
@@ -795,4 +797,130 @@ fn a_command_runs_in_each_worktree_and_numbers_agents_of_one_name() {
         run(&here).outcome,
         RunOutcome::AlreadyRunning(run) if run.agent == first.id
     ));
+}
+
+/// The tab of an agent a saved command started says which command and what it
+/// runs on, not how the prompt made from them opens.
+#[test]
+fn an_agent_a_command_started_is_named_by_the_command() {
+    let mut fixture = Fixture::new();
+    let request = fixture.request();
+    let agent = fixture
+        .submit(&Origin::User, &request, 10)
+        .unwrap()
+        .accepted
+        .unwrap()
+        .agent;
+    let named = |registry: &Registry| registry.agent_labels().unwrap();
+    assert_eq!(
+        named(&fixture.registry),
+        [(agent.id, "Read PR · PR #12 · correctness".into())]
+    );
+    // So is the channel made for it.
+    let Placement::Channel(channel) = agent.placement else {
+        panic!("placed nowhere, it gets a channel: {:?}", agent.placement);
+    };
+    let title: String = fixture
+        .registry
+        .db
+        .query_row(
+            "SELECT title FROM channels WHERE id = ?1",
+            [channel.to_string()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(title, "Read PR · PR #12 · correctness");
+    // Every listing and notification agrees with the tab.
+    let session = HostedSession::Chat(crate::chat::Session {
+        native_continuity: Default::default(),
+        id: TerminalId::new(),
+        launch: crate::chat::Launch {
+            provider: Provider::Claude,
+            recipe: crate::model::LaunchRecipe {
+                program: "claude".into(),
+                arguments: Vec::new(),
+                working_directory: fixture.project.clone(),
+                environment: Default::default(),
+                unset_environment: Default::default(),
+            },
+            session_id: Some(Uuid::new_v4().to_string()),
+            draft_model: None,
+        },
+        proof: Some(crate::model::HostSessionProof {
+            host_session_id: crate::model::HostSessionId::new("host"),
+            boot_id: crate::model::BootId::new("boot"),
+            host_incarnation: crate::model::HostIncarnation::new("old"),
+        }),
+        terminal: None,
+        owned_codex_listener: None,
+    });
+    fixture
+        .registry
+        .reserve_agent_launch(agent.id, &session)
+        .unwrap();
+    fixture
+        .registry
+        .bind_agent(agent.id, None, session.clone())
+        .unwrap();
+    assert_eq!(
+        fixture
+            .registry
+            .saved_names(session.id())
+            .unwrap()
+            .name(Some("A provider's title")),
+        Some("Read PR · PR #12 · correctness".into())
+    );
+
+    // The command's later name is not what this one was started as.
+    let mut renamed = fixture
+        .registry
+        .command(fixture.command)
+        .unwrap()
+        .definition;
+    renamed.name = "Read closely".into();
+    fixture
+        .registry
+        .edit_command(Uuid::new_v4(), fixture.command, 1, renamed)
+        .unwrap();
+    assert_eq!(
+        named(&fixture.registry),
+        [(agent.id, "Read PR · PR #12 · correctness".into())]
+    );
+}
+
+#[test]
+fn a_command_on_no_item_is_told_apart_by_what_was_typed() {
+    let issue = Subject {
+        kind: SubjectKind::Issue,
+        repository: None,
+        number: 7,
+    };
+    assert_eq!(title("Triage", Some(&issue), None), "Triage · Issue #7");
+    assert_eq!(
+        title("Ask the codebase", None, Some("Explain the tile cache")),
+        "Ask the codebase · Explain the tile cache"
+    );
+    assert_eq!(title("Tidy up", None, None), "Tidy up");
+}
+
+/// A command sent to an agent already working leaves its name alone.
+#[test]
+fn a_command_given_to_an_agent_does_not_rename_it() {
+    let mut fixture = Fixture::new();
+    let agent = fixture
+        .registry
+        .submit_agent(
+            &Origin::User,
+            &execution(&fixture.project, None, Uuid::new_v4()),
+            5,
+        )
+        .unwrap()
+        .agent;
+    let mut request = fixture.request();
+    request.agent = Some(agent.id);
+    fixture.submit(&Origin::User, &request, 10).unwrap();
+    assert_eq!(
+        fixture.registry.agent_labels().unwrap(),
+        [(agent.id, "Read a fixture".into())]
+    );
 }
