@@ -996,7 +996,7 @@ impl Cagents {
     /// the window knows its owner. An agent's goes back to its saved page, in
     /// the agent's profile. The person's runs on and saves what it shows if
     /// they went anywhere in it; one still blank opens its saved page, but
-    /// not over another address they are typing. Answers whether the pane is
+    /// not over another address they are typing or opening. Answers whether the pane is
     /// to open again, for which the caller asks a lifecycle sweep.
     #[cfg(target_os = "linux")]
     pub(super) fn settle_stand_in(&mut self, card: CardId) -> bool {
@@ -1014,8 +1014,15 @@ impl Cagents {
         let owner = saved.map(|saved| self.browser_pane_owner(card, saved.id));
         let blank = stand_in.current_url.as_str() == crate::browser_agent::BLANK_PAGE
             && stand_in.history.len() <= 1;
-        let typing = blank && saved.is_some_and(|saved| self.other_address(card, saved));
-        if owner == Some(Owner::Unknown) || (owner == Some(Owner::Person) && typing) {
+        // An address opened before the blank page was there takes its place in
+        // the history, and shows nowhere else until its page is there.
+        let opening = stand_in
+            .history
+            .iter()
+            .any(|url| url.as_str() != crate::browser_agent::BLANK_PAGE);
+        let going_elsewhere =
+            blank && (opening || saved.is_some_and(|saved| self.other_address(card, saved)));
+        if owner == Some(Owner::Unknown) || (owner == Some(Owner::Person) && going_elsewhere) {
             return false;
         }
         let live = self.browser_agents.standing_in.remove(&card);

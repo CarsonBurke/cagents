@@ -1069,6 +1069,31 @@ mod action_tests {
         }
 
         #[tokio::test(flavor = "current_thread")]
+        async fn a_saved_page_does_not_open_over_a_page_the_person_is_opening() {
+            let spawns = BrowserHandle::record_spawns();
+            let (mut app, card, parent) = app();
+            let session = opened_blank(&mut app, card, parent).await;
+            // Opened before the blank page was there, which arrived since.
+            let inbox = Url::parse("https://person.example/inbox").unwrap();
+            app.browser_session_mut(card).unwrap().history = vec![inbox.clone()];
+            drop(app.handle_browser_event(
+                card,
+                BrowserEvent::UrlChanged(Url::parse("about:blank").unwrap()),
+            ));
+
+            app.browser_agents.recorded_persons(session.id);
+            let (task, _) = app.settle_browser_agents();
+            sweep(&mut app, task).await;
+            assert_eq!(spawns.spawns().len(), 1, "the page goes on opening");
+            assert_eq!(*saved(&app, card), session);
+
+            drop(app.handle_browser_event(card, BrowserEvent::UrlChanged(inbox.clone())));
+            assert!(app.browser_stand_in(card).is_none());
+            assert_eq!(saved(&app, card).current_url, inbox);
+            assert_eq!(spawns.spawns().len(), 1);
+        }
+
+        #[tokio::test(flavor = "current_thread")]
         async fn without_the_daemon_a_page_known_to_be_an_agents_opens_in_its_profile() {
             let spawns = BrowserHandle::record_spawns();
             let (mut app, card, parent) = app();
