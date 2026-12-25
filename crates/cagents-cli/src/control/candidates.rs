@@ -10,7 +10,10 @@ use cagents::{
         FeedbackReceipt, ListPage, MAX_TEXT_BYTES, Request, Response, SessionStatus, State,
         StewardMode, TimelinePage,
     },
-    control::grammar::candidates::{CandidateCommand, Description, FeedbackArgs},
+    control::{
+        ControlError,
+        grammar::candidates::{CandidateCommand, Description, FeedbackArgs},
+    },
 };
 use serde_json::json;
 use std::fmt::Write as _;
@@ -136,17 +139,7 @@ pub(super) fn execute(
     let response = context
         .connect()?
         .candidates(authority.clone(), request)
-        .map_err(|error| {
-            let mut error = protocol_error(error);
-            if let Some((option, id)) = retry
-                && matches!(error.kind, "timeout" | "connection")
-            {
-                error.message.push_str(&format!(
-                    ". If you retry, use {option} {id} with the same arguments"
-                ));
-            }
-            error
-        })?;
+        .map_err(|error| unanswered(error, retry))?;
     let (data, human) = match response {
         Response::Candidate(candidate) => {
             let human = format!(
@@ -176,6 +169,23 @@ pub(super) fn execute(
         data,
         human,
     })
+}
+
+/// A failed request. One without an answer may still have been carried out,
+/// and repeating it under the ID it had, which `retry` names with its option,
+/// doesn't file the candidate or start an agent on the feedback twice.
+fn unanswered(error: ControlError, retry: Option<(&str, Uuid)>) -> AppError {
+    let uncertain = error.may_have_been_carried_out();
+    let mut error = protocol_error(error);
+    if let Some((option, id)) = retry
+        && uncertain
+    {
+        error.message.push_str(&format!(
+            ". The request may have been carried out all the same. To try again without doing it twice, run the same command with {option} {id}"
+        ));
+        error.details = Some(json!({ "retry": { "option": option, "id": id } }));
+    }
+    error
 }
 
 fn absolute_path(path: Option<PathBuf>) -> Result<PathBuf, AppError> {
@@ -608,6 +618,39 @@ mod tests {
                 },
             }
         );
+    }
+
+    #[test]
+    fn an_unanswered_request_names_the_id_that_makes_a_retry_safe() {
+        use cagents::terminal_ipc::FrameError;
+        let id: Uuid = FEEDBACK_ID.parse().unwrap();
+        let timeout = || ControlError::ReplyTimeout {
+            timeout: std::time::Duration::from_secs(30),
+            error: FrameError::Io(std::io::ErrorKind::TimedOut.into()),
+        };
+        for lost in [timeout(), ControlError::ConnectionClosed] {
+            let error = unanswered(lost, Some(("--feedback-id", id)));
+            assert!(
+                error
+                    .message
+                    .ends_with(&format!("the same command with --feedback-id {id}")),
+                "{}",
+                error.message
+            );
+            assert_eq!(error.details.unwrap()["retry"]["id"], FEEDBACK_ID);
+        }
+        let error = unanswered(timeout(), Some(("--id", id)));
+        assert!(error.message.contains(&format!("--id {id}")));
+
+        // Nothing was sent, so there is nothing to do twice; and what has no
+        // ID can't be told to use one.
+        let refused = ControlError::Connect(std::io::ErrorKind::ConnectionRefused.into());
+        assert!(
+            !unanswered(refused, Some(("--id", id)))
+                .message
+                .contains("--id")
+        );
+        assert!(!unanswered(timeout(), None).message.contains("same command"));
     }
 
     #[test]

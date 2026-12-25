@@ -694,10 +694,7 @@ fn remove(
 /// A removal's failed request. Without an answer it may still be running.
 fn unanswered(error: ControlError) -> AppError {
     match error {
-        error
-            if matches!(error, ControlError::ReplyTimeout { .. })
-                || error.is_connection_closed() =>
-        {
+        error if error.may_have_been_carried_out() => {
             let program = super::format::program();
             AppError::new(
                 "work_removal_unanswered",

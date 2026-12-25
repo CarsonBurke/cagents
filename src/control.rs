@@ -308,6 +308,13 @@ impl ControlError {
         }
     }
 
+    /// Whether the daemon may have carried the request out although it never
+    /// answered. Nothing here says whether it did, so a command that hands
+    /// work over must not tell its caller simply to run it again.
+    pub fn may_have_been_carried_out(&self) -> bool {
+        matches!(self, Self::ReplyTimeout { .. }) || self.is_connection_closed()
+    }
+
     /// Whether the daemon refused an exclusive request only because another
     /// operation held it past the request's deadline. Nothing was admitted,
     /// so the same request may be sent again.

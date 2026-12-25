@@ -85,6 +85,34 @@ fn a_reply_timeout_reads_as_the_budget_it_was_given() {
     );
 }
 
+/// Only a request the daemon may have read can have been carried out.
+#[test]
+fn a_request_without_an_answer_may_have_been_carried_out() {
+    use std::io::ErrorKind;
+    let frame = |kind: ErrorKind| super::FrameError::Io(kind.into());
+    for lost in [
+        ControlError::ReplyTimeout {
+            timeout: std::time::Duration::from_secs(30),
+            error: frame(ErrorKind::TimedOut),
+        },
+        ControlError::ConnectionClosed,
+        ControlError::Frame(frame(ErrorKind::ConnectionReset)),
+    ] {
+        assert!(lost.may_have_been_carried_out(), "{lost:?}");
+    }
+    for settled in [
+        ControlError::Connect(ErrorKind::ConnectionRefused.into()),
+        ControlError::NotSent(Box::new(ControlError::ConnectionClosed)),
+        ControlError::Remote {
+            code: ProtocolErrorCode::InvalidRequest,
+            message: "no".into(),
+            retryable: false,
+        },
+    ] {
+        assert!(!settled.may_have_been_carried_out(), "{settled:?}");
+    }
+}
+
 #[test]
 fn require_empty_is_one_guarded_request_and_never_a_list_then_force() {
     let (client_stream, mut server_stream) = UnixStream::pair().unwrap();
