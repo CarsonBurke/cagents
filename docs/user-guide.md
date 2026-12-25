@@ -2936,10 +2936,14 @@ terminal and try again.
   chat you opened in a terminal, or an agent run in one, can switch to chat. If
   you typed `codex` in a shell, quit Codex and open the chat from **Resume chat**.
 
-The switch keeps the account and environment the terminal had. If cagents can't
-carry credentials or settings over safely, it refuses before it stops the
-terminal, and never uses another account instead. A switch that didn't finish holds
-back a cagents update until it is settled.
+The switch keeps the account and environment the terminal had. While Claude still
+runs there, it also keeps a stricter permission mode you chose: the chat starts in
+the one you last sent a message in. Where the project's settings or a `--settings`
+option set the mode the terminal started in, that goes only for a mode that asks
+first; choose another again in the chat. If cagents can't carry credentials or
+settings over safely, it refuses before it stops the terminal, and never uses
+another account instead. A switch that didn't finish holds back a cagents update
+until it is settled.
 
 ## Work in a chat
 
