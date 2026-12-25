@@ -12033,6 +12033,16 @@ mod repository_clone_navigation {
         // A compiler's line names the file, and no other file's does.
         assert!(app.palette_line_result("./current.txt:7:2:").is_some());
         assert!(app.palette_line_result("other.txt:7").is_none());
+        // Go to line opens on ":", which some type again.
+        for action in [
+            palette_ui::Action::OpenGoToLine,
+            palette_ui::Action::Query("::9".into()),
+            palette_ui::Action::Submit,
+        ] {
+            let task = app.update(Message::Palette(action));
+            settle(&mut app, task).await;
+        }
+        assert_eq!(caret(&app), "Ln 9, Col 1");
     }
 
     /// Four panes, none of them a repository browser, with the first focused
