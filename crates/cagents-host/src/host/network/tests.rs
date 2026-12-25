@@ -671,15 +671,16 @@ fn repeated_automatic_switch_attempts_across_restarts_stop_and_report_went_back(
         assert_eq!(status.here.updating, some("0.2.21"), "attempt {attempt}");
         assert_eq!(world.state().wanted.as_ref().unwrap().tries, attempt);
         assert!(world.supervisor().wanted().is_some());
-        world.supervisor().is_put_off();
+        world.supervisor().clear_wanted_for_test();
     }
 
     // Fourth restart sees the persisted cap, stops retrying, refuses permanently,
-    // clears wanted, and tells the person why.
+    // clears wanted and offer immediately, and tells the person how to retry.
     world.network.counted_try = None;
     let status = world.step();
     assert_eq!(world.supervisor().wanted(), None);
     assert_eq!(world.state().wanted, None);
+    assert_eq!(status.offer, None);
     assert_eq!(world.state().failed.len(), 1);
     assert_eq!(world.state().failed[0].version, "0.2.21");
     assert_eq!(world.state().failed[0].retry, None);
@@ -687,8 +688,17 @@ fn repeated_automatic_switch_attempts_across_restarts_stop_and_report_went_back(
         status.here.went_back,
         Some(WentBack {
             version: "0.2.21".into(),
-            reason: TOO_MANY_TRIES.into(),
+            reason: too_many_tries("0.2.21"),
         })
+    );
+    assert!(
+        status
+            .here
+            .went_back
+            .as_ref()
+            .unwrap()
+            .reason
+            .contains("cagents update 0.2.21")
     );
 
     // Pressing again resets tries so a person can explicitly retry.
@@ -706,7 +716,7 @@ fn repeated_automatic_switch_attempts_across_restarts_stop_and_report_went_back(
 }
 
 #[test]
-fn put_off_retries_in_the_same_daemon_do_not_exhaust_the_try_cap() {
+fn put_offs_and_blocked_preflight_never_count_against_the_try_cap() {
     let mut world = World::new();
     let lock = world.network.install.lock().unwrap();
     world
@@ -717,17 +727,39 @@ fn put_off_retries_in_the_same_daemon_do_not_exhaust_the_try_cap() {
     drop(lock);
     world.network.press("0.2.21", false, false).unwrap();
 
+    // 1. Mid-warmup put-offs (e.g. an installer grabbed the launch fence while
+    //    the replacement warmed up) uncount the try on the next step — even if
+    //    intervening step() wakeups ran while `coming.is_some()` and across
+    //    simulated daemon restarts.
     for round in 0..6 {
         let status = world.step();
         assert_eq!(status.here.updating, some("0.2.21"), "round {round}");
         assert_eq!(world.state().wanted.as_ref().unwrap().tries, 1);
         assert!(world.supervisor().wanted().is_some());
+        // Simulate the wakeup `Line::replace` sends while the replacement is
+        // still warming up (`coming.is_some()`).
+        let mid = world.step();
+        assert_eq!(mid.here.updating, some("0.2.21"), "mid round {round}");
         world.supervisor().is_put_off();
+    }
+    // Uncount the final put-off without starting another switch (unsupervised
+    // preflight blocks before counting).
+    world.supervisor().has_no_supervisor();
+    world.step();
+    assert_eq!(world.state().wanted.as_ref().unwrap().tries, 0);
+    assert!(world.state().failed.is_empty());
+
+    // 2. Repeated blocked preflight checks across restarts leave tries at 0.
+    for _ in 0..5 {
+        world.network.counted_try = None;
+        world.step();
+        assert_eq!(world.state().wanted.as_ref().unwrap().tries, 0);
     }
     assert!(world.state().failed.is_empty());
 
-    // An excused replacement put off in the same daemon also does not spend a
-    // second try when go_on retries it.
+    // 3. An excused replacement put off in the same daemon never alters the
+    //    persisted try count.
+    world.supervisor().is_after(None);
     world.network.counted_try = None;
     let lock = world.network.install.lock().unwrap();
     world
@@ -743,6 +775,13 @@ fn put_off_retries_in_the_same_daemon_do_not_exhaust_the_try_cap() {
         .is_excused_for_test(world.trees[1].program("cagentsd"));
     let status = world.step();
     assert_eq!(status.here.updating, some("0.2.21"));
+    assert_eq!(
+        world.state().wanted.as_ref().unwrap().tries,
+        MAX_SWITCH_TRIES
+    );
+    world.supervisor().is_put_off();
+    world.supervisor().has_no_supervisor();
+    world.step();
     assert_eq!(
         world.state().wanted.as_ref().unwrap().tries,
         MAX_SWITCH_TRIES

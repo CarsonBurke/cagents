@@ -1197,10 +1197,6 @@ impl State {
             return;
         }
         self.cached_viewer = Some(snapshot.viewer.clone());
-        self.notice = Some(format!(
-            "Cached review for {} · read only until GitHub answers",
-            snapshot.viewer
-        ));
         self.updated = snapshot.updated;
         self.plan_comparisons(&snapshot.range);
         self.range = Some(snapshot.range);
@@ -3942,6 +3938,9 @@ impl State {
         })
         .center(Length::Fixed(ROW_ICON_WIDTH))
         .into();
+        let back = icon_button(Icon::ChevronLeft, "Back to pull requests")
+            .on_press_maybe((!modal_open).then_some(Action::Close))
+            .into();
         let controls = crate::ui_controls::toolbar_actions(vec![
             self.more_control(with_sections, modal_open, preparing_checkout),
             icon_button(Icon::PopOut, "Open on GitHub")
@@ -3955,11 +3954,8 @@ impl State {
                         .map(Action::OpenUrl),
                 )
                 .into(),
-            icon_button(Icon::Close, "Close review")
-                .on_press_maybe((!modal_open).then_some(Action::Close))
-                .into(),
         ]);
-        widget::row::with_children(vec![identity, activity, controls])
+        widget::row::with_children(vec![back, identity, activity, controls])
             .spacing(space::S)
             .align_y(Alignment::Center)
             .padding(Padding::from([0.0, space::M]))
@@ -5191,18 +5187,21 @@ impl State {
         // Scrolling is told only when it would build other rows, not on
         // every frame it moves.
         let list: Element<'a, Action> = BROWSER_ROWS.report_scroll(
-            widget::scrollable(
-                widget::container(widget::column::with_children(rows))
-                    .padding(design::with_vertical_rail(Padding::from([
-                        space::XS,
-                        space::S,
-                    ])))
-                    .width(Length::Fill),
-            )
-            .id(self.browser_scroll_id.clone())
-            .class(cosmic::style::iced::Scrollable::Minimal)
-            .width(Length::Fill)
-            .height(Length::Fill),
+            crate::interaction::overflow_fade_y(
+                widget::scrollable(
+                    widget::container(widget::column::with_children(rows))
+                        .padding(design::with_vertical_rail(Padding::from([
+                            space::XS,
+                            space::S,
+                        ])))
+                        .width(Length::Fill),
+                )
+                .id(self.browser_scroll_id.clone())
+                .class(cosmic::style::iced::Scrollable::Minimal)
+                .width(Length::Fill)
+                .height(Length::Fill),
+                design::base,
+            ),
             &self.browser_viewport,
             windowed,
             |offset, height| Action::BrowserViewport { offset, height },
@@ -5213,49 +5212,55 @@ impl State {
             &self.browser_query,
             (!modal_open).then(|| Action::BrowserQuery(String::new())),
         );
-        let controls = widget::column::with_children(vec![
-            find,
-            crate::ui_controls::field::select(
-                &BrowserFilter::ALL,
-                Some(self.browser_filter as usize),
-                Action::BrowserFilterIndex,
-            )
-            .name("Filter pull requests")
-            .into(),
-            design::caption(if query.is_empty() {
-                format!(
-                    "{count} matching · {} loaded",
-                    match &self.list {
-                        ListState::Ready(rows) => rows.len(),
-                        _ => 0,
+        let count_caption = if !query.is_empty() {
+            Some(format!("{count} matching{}", self.browser_query_status()))
+        } else {
+            match &self.list {
+                ListState::Ready(loaded_rows) => {
+                    let loaded = loaded_rows.len();
+                    if self.browser_filter == BrowserFilter::All && count == loaded {
+                        if self.list_cursor.is_some() {
+                            Some(format!("{count} open · more on GitHub"))
+                        } else {
+                            Some(format!("{count} open"))
+                        }
+                    } else {
+                        Some(format!("{count} matching · {loaded} loaded"))
                     }
+                }
+                ListState::Idle | ListState::Loading | ListState::Failed(_) if count > 0 => {
+                    Some(format!("{count} matching · 0 loaded"))
+                }
+                ListState::Idle | ListState::Loading | ListState::Failed(_) => None,
+            }
+        };
+        let controls = widget::column::with_capacity(4)
+            .push(find)
+            .push(
+                crate::ui_controls::field::select(
+                    &BrowserFilter::ALL,
+                    Some(self.browser_filter as usize),
+                    Action::BrowserFilterIndex,
                 )
-            } else {
-                format!("{count} matching{}", self.browser_query_status())
-            })
-            .into(),
-            widget::container(widget::column::with_children(
-                self.requests
-                    .status()
-                    .map(|status| design::caption(status).into())
-                    .into_iter()
-                    .collect::<Vec<_>>(),
-            ))
-            .into(),
-        ])
-        .spacing(space::S)
-        .padding(space::M);
+                .name("Filter pull requests"),
+            )
+            .push_maybe(count_caption.map(design::caption))
+            .push_maybe(self.requests.status().map(design::caption))
+            .spacing(space::S)
+            .padding(space::M);
         let mut column = widget::column::with_children(vec![controls.into()]);
         if let Ok(number) = query.trim_start_matches('#').parse::<u64>()
             && number > 0
         {
             column = column.push(
-                crate::ui_controls::button::secondary(format!("Open #{number}")).on_press_maybe(
-                    (!modal_open).then_some(Action::BrowserFenced {
-                        generation: self.browser_generation,
-                        action: Box::new(Action::OpenNumber(number)),
-                    }),
-                ),
+                widget::container(
+                    crate::ui_controls::button::secondary(format!("Open #{number}"))
+                        .on_press_maybe((!modal_open).then_some(Action::BrowserFenced {
+                            generation: self.browser_generation,
+                            action: Box::new(Action::OpenNumber(number)),
+                        })),
+                )
+                .padding([0.0, space::M]),
             );
         }
         let mut column = column.push(list);
@@ -5339,8 +5344,11 @@ impl State {
         };
         if more {
             column = column.push(
-                crate::ui_controls::button::secondary("Load more pull requests")
-                    .on_press_maybe((!modal_open && !loading).then_some(Action::LoadMore)),
+                widget::container(
+                    crate::ui_controls::button::secondary("Load more pull requests")
+                        .on_press_maybe((!modal_open && !loading).then_some(Action::LoadMore)),
+                )
+                .padding([0.0, space::M, space::S, space::M]),
             );
         }
         column.height(Length::Fill).width(Length::Fill).into()
@@ -5675,6 +5683,11 @@ impl<'a> BrowserRow<'a> {
                 tints.push((start..line.len(), cosmic::theme::Text::Custom(tone)));
             }
         }
+        let mut tip = crate::interaction::RichTip::new(title.to_owned());
+        if !line.is_empty() {
+            tip = tip.note(line.clone());
+        }
+        let desc = line.clone();
         let mut caption = crate::ui_controls::FadeText::caption(line).width(Length::Fill);
         for (range, class) in tints {
             caption = caption.tint(range, class);
@@ -5698,17 +5711,21 @@ impl<'a> BrowserRow<'a> {
         // above a held row must not move its press or focus to another number.
         crate::ui_controls::owned(
             number,
-            button::custom(content)
-                .class(sidebar_button_style(selected))
-                .name(match status {
-                    Some(status) => format!("Review pull request #{number} {title}, {status}"),
-                    None => format!("Review pull request #{number} {title}"),
-                })
-                .selected(selected)
-                .current(selected)
-                .padding([space::XS, space::S])
-                .width(Length::Fill)
-                .on_press_maybe(on_press),
+            crate::interaction::tooltip_described(
+                button::custom(content)
+                    .class(sidebar_button_style(selected))
+                    .name(match status {
+                        Some(status) => format!("Review pull request #{number} {title}, {status}"),
+                        None => format!("Review pull request #{number} {title}"),
+                    })
+                    .selected(selected)
+                    .current(selected)
+                    .padding([space::XS, space::S])
+                    .width(Length::Fill)
+                    .on_press_maybe(on_press),
+                tip,
+                desc,
+            ),
         )
     }
 }

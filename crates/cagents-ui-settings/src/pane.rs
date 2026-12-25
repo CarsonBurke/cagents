@@ -478,8 +478,9 @@ fn pane_width_setting<'a>(value: &str) -> Setting<'a, Action> {
 
 const SAME_AS_TERMINAL: &str = "Same as the terminal";
 
-/// How many panes this window has room for whatever the setting, so a person
-/// can pick a limit that matters. Empty until the window is measured.
+/// How many panes Fit panes to window and workspace slots show at this width,
+/// so a person can pick a limit that matters without contradicting side-by-side
+/// half-window splits. Empty until the window is measured.
 fn side_by_side_detail(workspace_width: f32) -> String {
     if !workspace_width.is_finite() || workspace_width <= 0.0 {
         return String::new();
@@ -489,8 +490,8 @@ fn side_by_side_detail(workspace_width: f32) -> String {
         cagents_ui_kit::workspace::WorkspaceConfig::default(),
         *settings::PANES_SIDE_BY_SIDE.end() as usize,
     ) {
-        1 => "This window is too narrow for two.".to_owned(),
-        room => format!("This window has room for {room}."),
+        1 => "Used by Fit panes to window and workspace slots. At this width, Fit panes shows 1 at a time.".to_owned(),
+        room => format!("Used by Fit panes to window and workspace slots. At this width, Fit panes shows up to {room}."),
     }
 }
 
@@ -974,12 +975,12 @@ fn settings_category_controls<'a>(
             if let Some(face) = &updates.face {
                 update_row.extend(face.notes.as_deref().map(release_notes_button));
                 if let Some(version) = &face.offer {
-                    update_row.push(
-                        ui_controls::button::primary(format!("Update to {version}"))
+                    update_row.push(interaction::tooltip(
+                        ui_controls::button::primary("Update")
                             .id(widget::Id::new("settings.updates.update"))
-                            .on_press(Action::UpdateTo(version.clone()))
-                            .into(),
-                    );
+                            .on_press(Action::UpdateTo(version.clone())),
+                        format!("Update to {version} — chats and terminals carry on"),
+                    ));
                 }
                 update_row.extend(face.check.map(check_button));
             } else if let Some((url, _)) = installer {
@@ -1016,20 +1017,23 @@ fn settings_category_controls<'a>(
                 update_row.extend(updates.check_label.map(check_button));
             }
             let version = design::body(version);
-            let version: Element<'a, Action> = match updates.face.as_ref().and_then(|face| face.back.as_ref()) {
-                Some(back) => widget::row::with_children(vec![
-                    version.width(Length::Fill).into(),
-                    ui_controls::button::secondary(format!("Back to {back}"))
-                        .id(widget::Id::new("settings.updates.back"))
-                        .on_press(Action::GoBack(back.clone()))
-                        .into(),
-                ])
-                .align_y(Alignment::Center)
-                .spacing(space::S)
-                .width(Length::Fill)
-                .into(),
-                None => version.into(),
-            };
+            let version: Element<'a, Action> =
+                match updates.face.as_ref().and_then(|face| face.back.as_ref()) {
+                    Some(back) => widget::row::with_children(vec![
+                        version.width(Length::Fill).into(),
+                        interaction::tooltip(
+                            ui_controls::button::secondary(format!("Back to {back}"))
+                                .id(widget::Id::new("settings.updates.back"))
+                                .on_press(Action::GoBack(back.clone())),
+                            format!("Switch back to {back} — chats and terminals carry on"),
+                        ),
+                    ])
+                    .align_y(Alignment::Center)
+                    .spacing(space::S)
+                    .width(Length::Fill)
+                    .into(),
+                    None => version.into(),
+                };
             let mut fields = vec![
                 setting_field("Version", "", version).keywords("window version build"),
             ];
@@ -1087,12 +1091,16 @@ fn settings_category_controls<'a>(
                 )
                 .keywords("automatic checks check_for_updates"),
             );
-fields.push(                    toggle(
+            if updates.face.is_none() {
+                fields.push(
+                    toggle(
                         SettingsField::RelaunchAgentsOnUpgrade,
                         "cagents can’t always continue an agent in a terminal by itself. The update then stops it and shows a list of its past chats to pick yours from. When off, cagents won’t update while one is open.",
                         draft.relaunch_agents_on_upgrade,
                     )
-                    .keywords("general relaunch unresumable agents on upgrade upgrades unresumable_agents relaunch_agents_on_upgrade"));
+                    .keywords("general relaunch unresumable agents on upgrade upgrades unresumable_agents relaunch_agents_on_upgrade"),
+                );
+            }
 vec![settings_group("", "", fields),            settings_group(
                 "",
                 "",
@@ -2160,16 +2168,10 @@ fn settings_layout<'a>(
     let mut results = Vec::new();
     let mut page_description = None;
     for category in categories {
-        let filter = if context.pressed_key.is_some()
-            || settings_widgets::matches(category.label(), query)
+        let category_matched = settings_widgets::matches(category.label(), query)
             || category
                 .former_label()
-                .is_some_and(|label| settings_widgets::matches(label, query))
-        {
-            ""
-        } else {
-            query
-        };
+                .is_some_and(|label| settings_widgets::matches(label, query));
         let mut groups = settings_category_controls(category, draft, context, conflicts_only);
         // A page with one group of its own name would say it twice, once as
         // the page title and again, larger, as the section title. Its
@@ -2181,12 +2183,16 @@ fn settings_layout<'a>(
             page_description = Some(group.untitled()).filter(|detail| !detail.is_empty());
         }
         results.extend(groups.into_iter().filter_map(|group| {
-            let filter = if conflicts_only && group.title() == "Keyboard shortcuts" {
-                ""
+            // Pressed-key and conflict filters view Keyboard directly rather
+            // than cross-category search results, so keep plain group titles
+            // there while preserving breadcrumbs for category-name search.
+            if context.pressed_key.is_some()
+                || (conflicts_only && group.title() == "Keyboard shortcuts")
+            {
+                group.view(category.label(), "")
             } else {
-                filter
-            };
-            group.view(category.label(), filter)
+                group.view_matching(category.label(), query, category_matched)
+            }
         }));
     }
     if conflicts_only && results.len() == 1 {
@@ -2688,6 +2694,7 @@ fn keyboard_groups<'a>(
             .into(),
     ])
     .spacing(space::XS)
+    .wrap()
     .into();
     let mut controls =
         vec![setting_field("Filter shortcuts", "", filter_controls).label_in_control()];
@@ -2761,13 +2768,7 @@ fn keyboard_groups<'a>(
             if !fixed_shortcut_matches_pressed_key(fixed, pressed_key) {
                 continue;
             }
-            let row = widget::row::with_children(vec![
-                design::body(fixed.label)
-                    .width(Length::FillPortion(3))
-                    .into(),
-                // The keys end where a bound row's do, before the Record
-                // and Reset buttons a fixed chord has no use for, so the
-                // Keys column keeps one edge.
+            let controls: Vec<Element<'a, Action>> = vec![
                 widget::container(interaction::chords_caps(
                     fixed
                         .chords
@@ -2775,16 +2776,25 @@ fn keyboard_groups<'a>(
                         .map(|chord| interaction::KeyChord::new(*chord)),
                 ))
                 .padding([0.0, space::S])
-                .align_x(Alignment::End)
-                .width(Length::FillPortion(4))
+                .center_y(Length::Shrink)
                 .into(),
-                iced::widget::Space::new()
-                    .width(2.0 * design::COMPACT_CONTROL_SIZE + 2.0)
-                    .into(),
-                design::caption("Fixed").width(64).into(),
-            ])
-            .spacing(space::S)
-            .align_y(Alignment::Center);
+                // Match customizable shortcut rows: keys end before the Record
+                // and Reset slots and wrap cleanly beneath the label in narrow
+                // panes.
+                widget::row::with_children(vec![
+                    iced::widget::Space::new()
+                        .width(2.0 * design::COMPACT_CONTROL_SIZE + 2.0)
+                        .into(),
+                    design::caption("Fixed").width(64).into(),
+                ])
+                .spacing(space::S)
+                .align_y(Alignment::Center)
+                .into(),
+            ];
+            let row = ui_controls::labeled_controls(design::body(fixed.label), controls)
+                .min_label(SHORTCUT_LABEL_MIN_WIDTH)
+                .spacing(2.0)
+                .label_gap(space::S);
             rows.push(
                 setting_field(fixed.label, "", row.into())
                     .label_in_control()
@@ -3021,12 +3031,18 @@ mod keyboard_table_tests {
         assert_eq!(side_by_side_detail(f32::NAN), "", "unmeasured");
         assert_eq!(
             side_by_side_detail(700.0),
-            "This window is too narrow for two."
+            "Used by Fit panes to window and workspace slots. At this width, Fit panes shows 1 at a time."
         );
         // A 2560 px window less the sidebar, whatever the setting says.
-        assert_eq!(side_by_side_detail(2_300.0), "This window has room for 4.");
+        assert_eq!(
+            side_by_side_detail(2_300.0),
+            "Used by Fit panes to window and workspace slots. At this width, Fit panes shows up to 4."
+        );
         // Wider than the largest setting still names that most.
-        assert_eq!(side_by_side_detail(8_000.0), "This window has room for 8.");
+        assert_eq!(
+            side_by_side_detail(8_000.0),
+            "Used by Fit panes to window and workspace slots. At this width, Fit panes shows up to 8."
+        );
     }
 
     #[cfg(target_os = "linux")]
@@ -6120,5 +6136,67 @@ mod keyboard_table_tests {
                 "width {width}: empty Escape should propagate: {messages:?}"
             );
         }
+    }
+
+    #[test]
+    fn about_with_service_face_uses_plain_update_button_adds_back_tooltip_and_hides_legacy_relaunch_toggle()
+     {
+        let settings = AppSettings::default();
+        let draft = SettingsDraft::from_settings(&settings);
+        let invalid = HashMap::new();
+        let mut context = test_context(&invalid, DictationSettings::default());
+        context.updates.face = Some(UpdateFace {
+            stands: "0.2.21 is ready".into(),
+            offer: Some("0.2.21".into()),
+            check: None,
+            back: Some("0.2.20".into()),
+            notes: Some("https://example.invalid/release/0.2.21".into()),
+            computers: Vec::new(),
+        });
+
+        let controls = announced_in(settings_layout(
+            SettingsCategory::About,
+            &draft,
+            "",
+            &context,
+            900.0,
+        ));
+        let described = |name: &str| {
+            controls
+                .iter()
+                .filter(|control| control.name == name)
+                .find_map(|control| control.description.as_deref())
+        };
+        assert_eq!(
+            described("Update"),
+            Some("Update to 0.2.21 — chats and terminals carry on")
+        );
+        assert!(
+            !controls.iter().any(|c| c.name == "Update to 0.2.21"),
+            "About's Updates row should not repeat the version on the Update button: {controls:#?}"
+        );
+        let _ = find(&controls, "Release notes");
+
+        assert_eq!(
+            described("Back to 0.2.20"),
+            Some("Switch back to 0.2.20 — chats and terminals carry on")
+        );
+
+        let relaunch = SettingsField::RelaunchAgentsOnUpgrade.label();
+        assert!(
+            !controls.iter().any(|c| c.name.contains(relaunch)),
+            "legacy RelaunchAgentsOnUpgrade toggle must be hidden when service face is active"
+        );
+        let searched = announced_in(settings_layout(
+            SettingsCategory::About,
+            &draft,
+            "unresumable",
+            &context,
+            900.0,
+        ));
+        assert!(
+            !searched.iter().any(|c| c.name.contains(relaunch)),
+            "hidden legacy RelaunchAgentsOnUpgrade toggle must not appear in search"
+        );
     }
 }
