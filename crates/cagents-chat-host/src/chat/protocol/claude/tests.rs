@@ -16838,6 +16838,122 @@ fn a_turn_that_ends_before_its_command_says_which_command_goes_on() {
     assert_eq!(says(&lead), (ActivityState::Idle, None));
 }
 
+/// A conversation whose turn left commands running: each call's ID and the
+/// task Claude Code runs it as.
+fn lead_with_commands_left(commands: &[(&str, &str)]) -> Lead {
+    let mut lead = Lead::default();
+    for (call, task) in commands {
+        lead.receive(
+            json!({"type":"assistant","uuid":call,"message":{"id":call,"role":"assistant","content":[
+            {"type":"tool_use","id":call,"name":"Bash","input":{"command":"npm run dev","description":"Serve","run_in_background":true}}]}}),
+        );
+        lead.receive(
+            json!({"type":"system","subtype":"task_started","uuid":task,"session_id":"00000000-0000-4000-8000-000000000001","task_id":task,
+            "tool_use_id":call,"task_type":"local_bash","description":"Serve"}),
+        );
+    }
+    lead.receive(background_level(commands_running(commands)));
+    lead.receive(json!({"type":"result","subtype":"success","is_error":false,"uuid":"turn"}));
+    lead
+}
+
+fn commands_running(commands: &[(&str, &str)]) -> Value {
+    commands
+        .iter()
+        .map(|(_, task)| json!({"task_id":task,"task_type":"local_bash","description":"Serve"}))
+        .collect()
+}
+
+fn stop_background(lead: &mut Lead, item: &str) -> Result<Vec<Value>, String> {
+    let stop = Command::StopBackground { item: item.into() };
+    lead.adapter.command(stop).map(|step| step.writes)
+}
+
+fn refuse_stop(lead: &mut Lead, write: &Value) {
+    lead.receive(
+        json!({"type":"control_response","response":{"subtype":"error",
+        "request_id":write["request_id"],"error":"No task found with ID"}}),
+    );
+}
+
+/// Two commands with the same words: the row pressed names the one stopped.
+#[test]
+fn stopping_a_command_left_running_names_its_own_task() {
+    let mut lead = lead_with_commands_left(&[("one", "b-one"), ("two", "b-two")]);
+    assert!(lead.adapter.capabilities().stops_background);
+    let writes = stop_background(&mut lead, "two").unwrap();
+    assert_eq!(writes.len(), 1);
+    assert_eq!(writes[0]["type"], "control_request");
+    assert_eq!(
+        writes[0]["request"],
+        json!({"subtype":"stop_task","task_id":"b-two"})
+    );
+    // Claude Code taking it is no word that the command has ended: only its
+    // list says so.
+    lead.receive(
+        json!({"type":"control_response","response":{"subtype":"success",
+        "request_id":writes[0]["request_id"],"response":{}}}),
+    );
+    assert_eq!(lead.snapshot.left_running.len(), 2);
+    lead.receive(background_level(commands_running(&[("one", "b-one")])));
+    assert_eq!(lead.snapshot.left_running.len(), 1);
+    assert_eq!(lead.snapshot.unstopped, None);
+    assert_eq!(lead.snapshot.error, None);
+}
+
+#[test]
+fn a_command_claude_does_not_list_is_not_stopped() {
+    let mut lead = lead_with_commands_left(&[("one", "b-one"), ("two", "b-two")]);
+    assert_eq!(
+        stop_background(&mut lead, "other"),
+        Err(chat::NOT_RUNNING.into())
+    );
+    // A command that ended by itself as Stop was pressed.
+    lead.receive(background_level(commands_running(&[("one", "b-one")])));
+    assert_eq!(
+        stop_background(&mut lead, "two"),
+        Err(chat::NOT_RUNNING.into())
+    );
+    // A call that names two tasks doesn't say which was meant.
+    lead.receive(background_level(commands_running(&[
+        ("one", "b-one"),
+        ("one", "b-again"),
+    ])));
+    lead.adapter.command_task_call("b-again", "one");
+    assert!(stop_background(&mut lead, "one").is_err());
+    let mut asked = lead.adapter.controls.values();
+    assert!(!asked.any(|request| request["subtype"] == "stop_task"));
+}
+
+/// The refusal is told to whoever asked, and is no error of the conversation.
+/// It says nothing once the command has ended all the same.
+#[test]
+fn a_refused_stop_of_a_command_is_told_only_while_it_runs() {
+    let mut lead = lead_with_commands_left(&[("one", "b-one")]);
+    let first = stop_background(&mut lead, "one").unwrap();
+    let second = stop_background(&mut lead, "one").unwrap();
+    // Two windows asked: the second answer is still to come.
+    refuse_stop(&mut lead, &first[0]);
+    assert_eq!(lead.snapshot.unstopped, None);
+    refuse_stop(&mut lead, &second[0]);
+    let refused = lead.snapshot.unstopped.clone().unwrap();
+    assert_eq!(
+        (
+            refused.item.as_str(),
+            refused.attempt,
+            refused.reason.as_str()
+        ),
+        ("one", 1, "No task found with ID")
+    );
+    assert_eq!(lead.snapshot.error, None);
+
+    let last = stop_background(&mut lead, "one").unwrap();
+    lead.receive(background_level(json!([])));
+    refuse_stop(&mut lead, &last[0]);
+    assert_eq!(lead.snapshot.unstopped, Some(refused));
+    assert_eq!(lead.snapshot.error, None);
+}
+
 /// A subagent that ended its turn while its command runs leaves the
 /// conversation waiting for that command, its own work still open.
 #[test]

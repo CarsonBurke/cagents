@@ -347,6 +347,7 @@ impl Acp {
                 Ok(Step::default())
             }
             Command::StopSubagent { .. } => Err(format!("{label} cannot stop a single subagent.")),
+            Command::StopBackground { .. } => Err(chat::STOPS_ELSEWHERE.into()),
             Command::SetFastMode { .. } => Err(format!("{label} has no fast mode.")),
             Command::SetInterruptMode { .. } => Err(format!("{label} stops a turn only one way.")),
             Command::RemoveQueued { id } => {

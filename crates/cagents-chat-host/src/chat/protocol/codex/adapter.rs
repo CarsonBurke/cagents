@@ -435,6 +435,7 @@ impl Adapter for Codex {
                 self.call(&mut step, "thread/fork", json!({"threadId":self.thread,"lastTurnId":id,"excludeTurns":true}), Pending::Fork)?;
             }
             Command::BranchBefore { .. } => return Err(crate::chat::BRANCHES_ELSEWHERE.into()),
+            Command::StopBackground { item } => self.stop_background(item, &mut step)?,
             Command::Answer { request_id, action, answers } => self.answer(request_id, action, answers, &mut step)?,
             Command::SetModel { model, reasoning } => {
                 if !self.direct_input { return Err("This Codex thread does not accept direct input".into()); }

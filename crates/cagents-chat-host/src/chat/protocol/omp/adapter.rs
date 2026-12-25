@@ -305,6 +305,7 @@ impl Adapter for Omp {
             // OMP cancels one background job only through the model's own
             // `hub` tool; its RPC offers no command that stops one subagent.
             Command::StopSubagent { .. } => return Err("This OMP protocol cannot stop a single subagent".into()),
+            Command::StopBackground { .. } => return Err(crate::chat::STOPS_ELSEWHERE.into()),
             Command::SetInterruptMode { mode } => {
                 if !matches!(mode.as_str(), "immediate" | "wait") {
                     return Err("Choose immediate or wait for OMP steering".into());

@@ -319,6 +319,14 @@ pub(super) fn apply_projected_event(
                 reason,
             });
         }
+        Event::Unstopped { item, reason } => {
+            let last = state.unstopped.as_ref().map_or(0, |last| last.attempt);
+            state.unstopped = Some(crate::chat::Unstopped {
+                item,
+                attempt: last.wrapping_add(1),
+                reason,
+            });
+        }
         Event::Reset { reason } => {
             state.parent_turn_active = false;
             state.turn_confirmed = false;

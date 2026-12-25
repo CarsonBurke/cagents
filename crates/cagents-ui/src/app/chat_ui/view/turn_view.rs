@@ -763,6 +763,7 @@ impl Runtime {
             self.syntax_theme,
             self.failure_ui.revision,
             self.edits_messages(),
+            self.command_stops_fingerprint(),
         )
             .hash(&mut hasher);
         for incident in &self.failure_ui.incidents {

@@ -269,6 +269,10 @@ impl Codex {
                     self.terminals_listed(None, &mut step)?;
                     return Ok(step);
                 }
+                if let Pending::FindTerminal(row) | Pending::EndTerminal(row) = pending {
+                    self.terminal_stop_refused(row, error, &mut step)?;
+                    return Ok(step);
+                }
                 if matches!(pending, Pending::Prediction) {
                     if error["code"].as_i64() == Some(-32601) {
                         self.predictions_unsupported = true;
@@ -1253,6 +1257,10 @@ impl Codex {
                 // The child's own turn completion reports how it ended.
                 Pending::ChildUnsubscribe(_) | Pending::StopChild(_) | Pending::Prediction => {}
                 Pending::Terminals => self.terminals_listed(Some(result), &mut step)?,
+                Pending::FindTerminal(row) => self.end_terminal(row, result, &mut step)?,
+                Pending::EndTerminal(row) => {
+                    self.terminal_stop_answered(row, result, &mut step)?;
+                }
                 Pending::SideQuestion { id, .. } => {
                     let answer = match result["text"].as_str().map(str::trim) {
                         Some(text) if !text.is_empty() => chat::SideAnswer::answered(id, text),

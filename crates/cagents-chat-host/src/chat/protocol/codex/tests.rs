@@ -13236,6 +13236,127 @@ fn a_command_left_running_is_named_until_it_ends() {
     assert_eq!(codex.row("one", "build"), Some(ToolStatus::Succeeded));
 }
 
+impl Backgrounds {
+    /// One whose turn left commands running, by their item IDs.
+    fn with_left(items: &[&str]) -> Self {
+        let mut codex = Self::new();
+        codex.turn_starts("one");
+        for item in items {
+            codex.command("one", item, "npm run dev", false);
+        }
+        let asked = codex.turn_ends("one", "completed").unwrap();
+        let running = items.iter().map(|item| (*item, "npm run dev"));
+        codex.lists(&asked, &running.collect::<Vec<_>>());
+        codex
+    }
+
+    fn stop(&mut self, item: &str) -> Result<Vec<Value>, String> {
+        let item = item_key("one", item);
+        let stop = Command::StopBackground { item };
+        self.adapter.command(stop).map(|step| step.writes)
+    }
+
+    /// What is asked next once `asked` is answered with `answer`, a `result`
+    /// or an `error`.
+    fn answer(&mut self, asked: &Value, kind: &str, answer: Value) -> Vec<Value> {
+        let mut frame = json!({"id":asked["id"]});
+        frame[kind] = answer;
+        let step = self.adapter.receive(frame).unwrap();
+        crate::chat::runtime::project_events_for_test(&mut self.snapshot, step.events);
+        step.writes
+    }
+
+    fn refusal(&self) -> Option<&str> {
+        let refused = self.snapshot.unstopped.as_ref()?;
+        Some(&refused.reason)
+    }
+}
+
+/// The process ended is the one Codex lists for the row's item at that
+/// moment, whatever an earlier list called it.
+#[test]
+fn stopping_a_command_left_running_names_its_process_as_listed_now() {
+    let mut codex = Backgrounds::with_left(&["server", "watch"]);
+    assert!(codex.adapter.capabilities().stops_background);
+    let asked = codex.stop("server").unwrap();
+    assert_eq!(asked.len(), 1);
+    assert_eq!(asked[0]["method"], "thread/backgroundTerminals/list");
+    // A second press while the first is under way asks nothing more.
+    assert_eq!(codex.stop("server"), Ok(Vec::new()));
+    let ends = codex.answer(
+        &asked[0],
+        "result",
+        json!({"data":[
+            {"itemId":"watch","processId":"1","command":"npm run dev","cwd":"/tmp"},
+            {"itemId":"server","processId":"7","command":"npm run dev","cwd":"/tmp"}],"nextCursor":null}),
+    );
+    assert_eq!(ends.len(), 1);
+    assert_eq!(ends[0]["method"], "thread/backgroundTerminals/terminate");
+    assert_eq!(
+        ends[0]["params"],
+        json!({"threadId":"thread-exact","processId":"7"})
+    );
+
+    let again = codex.answer(&ends[0], "result", json!({"terminated":true}));
+    // Only the list says that it is gone.
+    assert_eq!(codex.snapshot.left_running.len(), 2);
+    codex.lists(&again[0], &[("watch", "npm run dev")]);
+    assert_eq!(codex.snapshot.left_running.len(), 1);
+    assert_eq!(codex.row("one", "server"), Some(ToolStatus::Stopped));
+    assert_eq!(codex.row("one", "watch"), Some(ToolStatus::Running));
+    assert_eq!((codex.refusal(), &codex.snapshot.error), (None, &None));
+}
+
+#[test]
+fn a_command_codex_no_longer_lists_is_not_stopped() {
+    let mut codex = Backgrounds::with_left(&["server", "watch"]);
+    assert_eq!(codex.stop("other"), Err(chat::NOT_RUNNING.into()));
+
+    // Another command took its place, words and all.
+    let asked = codex.stop("server").unwrap();
+    let listed = json!({"data":[{"itemId":"watch","processId":"1","command":"npm run dev","cwd":"/tmp"}],"nextCursor":null});
+    let again = codex.answer(&asked[0], "result", listed);
+    assert_eq!(codex.refusal(), Some(chat::NOT_RUNNING));
+    assert_eq!(again.len(), 1);
+    assert_eq!(again[0]["method"], "thread/backgroundTerminals/list");
+
+    // Two under one item don't say which was meant.
+    let twice = json!({"itemId":"watch","processId":"1","command":"npm run dev","cwd":"/tmp"});
+    let asked = codex.stop("watch").unwrap();
+    let again = codex.answer(&asked[0], "result", json!({"data":[twice, twice]}));
+    assert!(
+        again
+            .iter()
+            .all(|write| write["method"] != "thread/backgroundTerminals/terminate")
+    );
+    assert_eq!(codex.snapshot.unstopped.as_ref().unwrap().attempt, 2);
+}
+
+#[test]
+fn codex_leaving_a_command_running_is_said_and_no_error() {
+    let mut codex = Backgrounds::with_left(&["server"]);
+    let listed = json!({"data":[{"itemId":"server","processId":"7","command":"npm run dev","cwd":"/tmp"}],"nextCursor":null});
+    let asked = codex.stop("server").unwrap();
+    let ends = codex.answer(&asked[0], "result", listed.clone());
+    let again = codex.answer(&ends[0], "result", json!({"terminated":false}));
+    assert_eq!(codex.refusal(), Some("Codex left it running"));
+    codex.lists(&again[0], &[("server", "npm run dev")]);
+    assert_eq!(codex.snapshot.left_running.len(), 1);
+
+    // A Codex that cannot end one is not asked again.
+    let asked = codex.stop("server").unwrap();
+    let ends = codex.answer(&asked[0], "result", listed);
+    let unknown = json!({"code":-32601,"message":"method not found"});
+    codex.answer(&ends[0], "error", unknown);
+    assert_eq!(
+        codex.refusal(),
+        Some("This version of Codex can't stop one")
+    );
+    assert!(!codex.snapshot.capabilities.stops_background);
+    assert_eq!(codex.stop("server"), Err(chat::STOPS_ELSEWHERE.into()));
+    assert_eq!(codex.snapshot.error, None);
+}
+
 /// A command whose end was never reported stops with its turn once Codex
 /// no longer lists it, whether that turn was stopped or not.
 #[test]

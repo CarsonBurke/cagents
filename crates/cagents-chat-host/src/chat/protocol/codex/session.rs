@@ -1392,6 +1392,7 @@ impl Codex {
                 && self.direct_input
                 && !self.is_child
                 && !self.samples_unsupported,
+            stops_background: self.ready && !self.is_child && self.terminals.can_end(),
             ..Capabilities::default()
         }
     }

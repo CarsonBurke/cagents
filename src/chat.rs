@@ -1476,11 +1476,28 @@ pub struct Snapshot {
         skip_serializing_if = "crate::terminal_ipc::before_branches_before"
     )]
     pub unbranched: Option<Unbranched>,
+    /// The last [`Command::StopBackground`] that stopped nothing, which is
+    /// its asker's to be told and no failure of the conversation.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::terminal_ipc::before_background_stops"
+    )]
+    pub unstopped: Option<Unstopped>,
 }
 
 /// Why a conversation wasn't branched; see [`Snapshot::unbranched`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Unbranched {
+    /// Tells it from an earlier one that failed for the same reason.
+    pub attempt: u32,
+    pub reason: String,
+}
+
+/// Why a command left running wasn't stopped; see [`Snapshot::unstopped`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Unstopped {
+    /// The command [`Command::StopBackground`] named.
+    pub item: String,
     /// Tells it from an earlier one that failed for the same reason.
     pub attempt: u32,
     pub reason: String,
@@ -1495,39 +1512,42 @@ impl Serialize for Snapshot {
 impl<'de> Deserialize<'de> for Snapshot {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         use crate::terminal_ipc::{
-            ACP_REASONING_OBSERVATIONS, BACKGROUND_WORK, BRANCHES_BEFORE, COMPACTION_STATUS,
-            HISTORY_EXTENTS, PLAN_TURN, PROVIDER_PARKING, READER_STOP_ATTRIBUTION, SCHEDULES,
-            SEND_QUEUED_NOW, WithoutTrailing, decoding_before,
+            ACP_REASONING_OBSERVATIONS, BACKGROUND_STOPS, BACKGROUND_WORK, BRANCHES_BEFORE,
+            COMPACTION_STATUS, HISTORY_EXTENTS, PLAN_TURN, PROVIDER_PARKING,
+            READER_STOP_ATTRIBUTION, SCHEDULES, SEND_QUEUED_NOW, WithoutTrailing, decoding_before,
         };
 
         if decoding_before(SEND_QUEUED_NOW) {
-            return Self::deserialize(WithoutTrailing::new(deserializer, 10));
+            return Self::deserialize(WithoutTrailing::new(deserializer, 11));
         }
         if decoding_before(ACP_REASONING_OBSERVATIONS) {
-            return Self::deserialize(WithoutTrailing::new(deserializer, 9));
+            return Self::deserialize(WithoutTrailing::new(deserializer, 10));
         }
         if decoding_before(HISTORY_EXTENTS) {
-            return Self::deserialize(WithoutTrailing::new(deserializer, 8));
+            return Self::deserialize(WithoutTrailing::new(deserializer, 9));
         }
         if decoding_before(SCHEDULES) {
-            return Self::deserialize(WithoutTrailing::new(deserializer, 7));
+            return Self::deserialize(WithoutTrailing::new(deserializer, 8));
         }
         if decoding_before(PROVIDER_PARKING) {
-            return Self::deserialize(WithoutTrailing::new(deserializer, 6));
+            return Self::deserialize(WithoutTrailing::new(deserializer, 7));
         }
         if decoding_before(READER_STOP_ATTRIBUTION) {
-            return Self::deserialize(WithoutTrailing::new(deserializer, 5));
+            return Self::deserialize(WithoutTrailing::new(deserializer, 6));
         }
         if decoding_before(COMPACTION_STATUS) {
-            return Self::deserialize(WithoutTrailing::new(deserializer, 4));
+            return Self::deserialize(WithoutTrailing::new(deserializer, 5));
         }
         if decoding_before(PLAN_TURN) {
-            return Self::deserialize(WithoutTrailing::new(deserializer, 3));
+            return Self::deserialize(WithoutTrailing::new(deserializer, 4));
         }
         if decoding_before(BACKGROUND_WORK) {
-            return Self::deserialize(WithoutTrailing::new(deserializer, 2));
+            return Self::deserialize(WithoutTrailing::new(deserializer, 3));
         }
         if decoding_before(BRANCHES_BEFORE) {
+            return Self::deserialize(WithoutTrailing::new(deserializer, 2));
+        }
+        if decoding_before(BACKGROUND_STOPS) {
             return Self::deserialize(WithoutTrailing::new(deserializer, 1));
         }
         Self::deserialize(deserializer)
@@ -2296,6 +2316,7 @@ impl Command {
             | Self::Prompt { .. }
             | Self::Interrupt
             | Self::StopSubagent { .. }
+            | Self::StopBackground { .. }
             | Self::Answer { .. }
             | Self::RevisePlan { .. }
             | Self::SetModel { .. }
@@ -2410,6 +2431,7 @@ impl Command {
             | Self::RunScheduled { .. } => true,
             Self::Interrupt
             | Self::StopSubagent { .. }
+            | Self::StopBackground { .. }
             | Self::SetModel { .. }
             | Self::SetFastMode { .. }
             | Self::SetPermissionMode { .. }
@@ -2459,6 +2481,7 @@ impl Command {
             | Self::BranchBefore { .. }
             | Self::Interrupt
             | Self::StopSubagent { .. }
+            | Self::StopBackground { .. }
             | Self::SetModel { .. }
             | Self::SetFastMode { .. }
             | Self::SetPermissionMode { .. }
@@ -2489,6 +2512,12 @@ pub const SCHEDULE_UNOWNED: &str = "cagents keeps no schedule for this conversat
 
 /// The refusal of [`Command::BranchBefore`] by a provider that can't do it.
 pub const BRANCHES_ELSEWHERE: &str = "This chat can't start a new one from an earlier message";
+
+/// The refusal of [`Command::StopBackground`] by a provider that can't do it.
+pub const STOPS_ELSEWHERE: &str = "This chat can't stop a command by itself";
+
+/// The refusal of [`Command::StopBackground`] for a command that has ended.
+pub const NOT_RUNNING: &str = "This command is no longer running";
 
 /// The refusal of a plan's changes by a conversation with no such plan.
 pub const NO_PLAN: &str = "There is no plan here waiting to be changed";
@@ -2630,6 +2659,14 @@ pub enum Command {
     BranchBefore {
         item: String,
         name: String,
+    },
+    /// Stops the command the agent left running whose row is `item`, the way
+    /// its provider stops one: the conversation stays open and no turn
+    /// starts. Carried only where [`Capabilities::stops_background`] says so.
+    /// The command leaves [`Snapshot::left_running`] once it has ended, or
+    /// [`Snapshot::unstopped`] says why it wasn't stopped.
+    StopBackground {
+        item: String,
     },
 }
 
@@ -4232,6 +4269,13 @@ pub struct Capabilities {
         skip_serializing_if = "crate::terminal_ipc::before_branches_before"
     )]
     pub branches_before: bool,
+    /// Whether [`Command::StopBackground`] is carried: the provider can end
+    /// one command it left running by its own name for it.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::terminal_ipc::before_background_stops"
+    )]
+    pub stops_background: bool,
 }
 
 /// Omit capabilities appended after the recipient's protocol version.
@@ -4245,21 +4289,24 @@ impl Serialize for Capabilities {
 impl<'de> Deserialize<'de> for Capabilities {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         if crate::terminal_ipc::decoding_before(crate::terminal_ipc::SEND_QUEUED_NOW) {
-            return Self::deserialize(crate::terminal_ipc::WithoutTrailing::new(deserializer, 6));
+            return Self::deserialize(crate::terminal_ipc::WithoutTrailing::new(deserializer, 7));
         }
         if crate::terminal_ipc::decoding_before(crate::terminal_ipc::QUEUE_HOLDS) {
-            return Self::deserialize(crate::terminal_ipc::WithoutTrailing::new(deserializer, 5));
+            return Self::deserialize(crate::terminal_ipc::WithoutTrailing::new(deserializer, 6));
         }
         if crate::terminal_ipc::decoding_before(crate::terminal_ipc::SIDE_QUESTIONS) {
-            return Self::deserialize(crate::terminal_ipc::WithoutTrailing::new(deserializer, 4));
+            return Self::deserialize(crate::terminal_ipc::WithoutTrailing::new(deserializer, 5));
         }
         if crate::terminal_ipc::decoding_before(crate::terminal_ipc::IMAGE_REFUSAL) {
-            return Self::deserialize(crate::terminal_ipc::WithoutTrailing::new(deserializer, 3));
+            return Self::deserialize(crate::terminal_ipc::WithoutTrailing::new(deserializer, 4));
         }
         if crate::terminal_ipc::decoding_before(crate::terminal_ipc::OWNED_SCHEDULES) {
-            return Self::deserialize(crate::terminal_ipc::WithoutTrailing::new(deserializer, 2));
+            return Self::deserialize(crate::terminal_ipc::WithoutTrailing::new(deserializer, 3));
         }
         if crate::terminal_ipc::decoding_before(crate::terminal_ipc::BRANCHES_BEFORE) {
+            return Self::deserialize(crate::terminal_ipc::WithoutTrailing::new(deserializer, 2));
+        }
+        if crate::terminal_ipc::decoding_before(crate::terminal_ipc::BACKGROUND_STOPS) {
             return Self::deserialize(crate::terminal_ipc::WithoutTrailing::new(deserializer, 1));
         }
         Self::deserialize(deserializer)
@@ -4667,6 +4714,13 @@ pub enum Event {
     #[cfg(feature = "host")]
     #[serde(skip)]
     Unbranched(String),
+    /// [`Command::StopBackground`] left `item` running, for this reason.
+    #[cfg(feature = "host")]
+    #[serde(skip)]
+    Unstopped {
+        item: String,
+        reason: String,
+    },
     /// How the provider addresses a subagent, which it says only once the
     /// agent has started.
     AgentAddress(AgentAddress),

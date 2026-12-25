@@ -2056,6 +2056,7 @@ impl Runtime {
             fork_requested: false,
             fork_seen: None,
             copying: Default::default(),
+            command_stops: Default::default(),
             file_suggestions: Default::default(),
             find: None,
             find_matches: Revised::default(),

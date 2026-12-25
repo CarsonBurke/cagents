@@ -6401,6 +6401,10 @@
         [
           "branches_before",
           "Bool"
+        ],
+        [
+          "stops_background",
+          "Bool"
         ]
       ]
     },
@@ -6808,6 +6812,17 @@
               ],
               [
                 "name",
+                "Str"
+              ]
+            ]
+          }
+        ],
+        [
+          "StopBackground",
+          {
+            "Struct": [
+              [
+                "item",
                 "Str"
               ]
             ]
@@ -8103,6 +8118,14 @@
               "Container": "cagents::chat::Unbranched"
             }
           }
+        ],
+        [
+          "unstopped",
+          {
+            "Option": {
+              "Container": "cagents::chat::Unstopped"
+            }
+          }
         ]
       ]
     },
@@ -8288,6 +8311,22 @@
     },
     "cagents::chat::Unbranched": {
       "Struct": [
+        [
+          "attempt",
+          "U32"
+        ],
+        [
+          "reason",
+          "Str"
+        ]
+      ]
+    },
+    "cagents::chat::Unstopped": {
+      "Struct": [
+        [
+          "item",
+          "Str"
+        ],
         [
           "attempt",
           "U32"

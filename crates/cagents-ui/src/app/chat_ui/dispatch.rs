@@ -2237,6 +2237,9 @@ impl Cagents {
                 runtime.earlier_page_failed = false;
                 return self.follow_into_history(target, sought);
             }
+            Action::Command(target, Command::StopBackground { item }) => {
+                return self.stop_command(target, item);
+            }
             Action::Command(target, command) => {
                 let forks = matches!(
                     command,
@@ -2486,6 +2489,7 @@ impl Cagents {
                 }
                 return cancelled;
             }
+            Action::CommandStopOverdue(target, at) => self.command_stop_overdue(target, at),
             Action::DisarmInterrupt(target, at) => {
                 if let Some(runtime) = self.chat_runtime_mut(target)
                     && runtime.interrupt_armed == Some(at)
@@ -3265,6 +3269,16 @@ impl Cagents {
                         runtime.fork_requested = false;
                         runtime.note_attempt(error);
                         self.chat_ui.editing.remove(&target.card);
+                        None
+                    }
+                    // It still runs, or has ended by itself. One nobody
+                    // answered may yet end, so it goes on being waited for.
+                    (Err(error), None) if pending.stops_command().is_some() => {
+                        if let Some(item) = pending.stops_command()
+                            && !chat::failure::unacknowledged(&error)
+                        {
+                            runtime.command_not_stopped(item, &error);
+                        }
                         None
                     }
                     (Err(error), None) if is_stale_pagination_edge_error(pending.page, &error) => {

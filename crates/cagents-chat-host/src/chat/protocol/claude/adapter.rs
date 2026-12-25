@@ -659,6 +659,7 @@ impl Adapter for Claude {
                     .ok_or("Claude has not reported a task for this subagent yet")?;
                 self.control(json!({"subtype":"stop_task", "task_id":task}))
             }
+            Command::StopBackground { item } => self.stop_background(&item),
             Command::Interrupt => self.interrupt(StopBy::Daemon),
             Command::SetModel { model, reasoning } => {
                 if !self.ready {

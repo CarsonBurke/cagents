@@ -761,6 +761,17 @@ impl Claude {
                     }));
                     return Ok(step);
                 }
+                if let Some(item) = request["_cagents_item"].as_str()
+                    && string(response, "subtype") == "error"
+                {
+                    self.background_stop_refused(
+                        item,
+                        string(&request, "task_id"),
+                        string(response, "error"),
+                        &mut step,
+                    );
+                    return Ok(step);
+                }
                 if request.get(login::CHECKS).is_some() {
                     self.login_checked(&request, response, &mut step);
                     return Ok(step);

@@ -1493,11 +1493,14 @@ impl Actor {
                 continue;
             }
             let loads_earlier = command == Command::LoadEarlier;
-            // A side question's refusal, or an edited message's, is its asker's
-            // to show beside the composer, not the conversation's error.
+            // The refusal of a side question, an edited message or a stop of
+            // one command is its asker's to show beside the composer, not the
+            // conversation's error.
             let asked_aside = matches!(
                 command,
-                Command::SideQuestion(_) | Command::BranchBefore { .. }
+                Command::SideQuestion(_)
+                    | Command::BranchBefore { .. }
+                    | Command::StopBackground { .. }
             );
             let was_selecting_first_model = self.adapter.first_model_pending();
             let prepared = if scoped_interrupt {

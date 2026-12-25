@@ -83,6 +83,7 @@ impl Claude {
         wire.remove("_cagents_side");
         wire.remove("_cagents_restore_setting");
         wire.remove("_cagents_hold");
+        wire.remove("_cagents_item");
         wire.remove(login::CHECKS);
         Ok(Step {
             writes: vec![json!({"type":"control_request","request_id":id,"request":request})],
@@ -296,6 +297,7 @@ impl Claude {
             side_questions: self.side_questions,
             stops_schedule: self.owned_schedule,
             branches_before: !self.history_only && self.transcripts.is_some(),
+            stops_background: !self.history_only,
             ..Capabilities::default()
         }
     }

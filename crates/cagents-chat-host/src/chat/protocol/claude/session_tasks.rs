@@ -119,6 +119,52 @@ impl Claude {
         }
     }
 
+    /// Stops the command its row `item` started, by the task ID Claude Code
+    /// lists it under now. The call that started it is all that says which
+    /// task that is: one Claude Code no longer lists has ended, and a call
+    /// that names several says nothing of which was meant.
+    pub(super) fn stop_background(&mut self, item: &str) -> Result<Step, String> {
+        let mut tasks = self
+            .command_task_calls
+            .iter()
+            .filter(|(task, tool)| tool == item && self.lists_task(task))
+            .map(|(task, _)| task);
+        let task = tasks.next().ok_or(chat::NOT_RUNNING)?.clone();
+        if tasks.next().is_some() {
+            return Err("Claude lists more than one command under this step".into());
+        }
+        self.control(json!({"subtype":"stop_task", "task_id":task, "_cagents_item":item}))
+    }
+
+    fn lists_task(&self, task: &str) -> bool {
+        self.level_tasks.iter().any(|(listed, _)| listed == task)
+    }
+
+    /// Claude Code refused to stop `task`. That is the asker's to be told,
+    /// unless the command has ended anyway or another request to stop it is
+    /// still to be answered.
+    pub(super) fn background_stop_refused(
+        &self,
+        item: &str,
+        task: &str,
+        reason: &str,
+        step: &mut Step,
+    ) {
+        let asked_again = self
+            .controls
+            .values()
+            .any(|request| request["subtype"] == "stop_task" && request["task_id"] == task);
+        if self.lists_task(task) && !asked_again {
+            step.events.push(Event::Unstopped {
+                item: item.into(),
+                reason: match reason {
+                    "" => "Claude gave no reason".into(),
+                    reason => reason.into(),
+                },
+            });
+        }
+    }
+
     /// Reports what runs in the background besides agents, once that
     /// changes. Only the level says so: a task whose end went unseen leaves
     /// it all the same, so nothing is said to run after it stopped.

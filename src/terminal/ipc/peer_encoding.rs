@@ -372,6 +372,17 @@ pub fn before_branches_before<T>(_: &T) -> bool {
     encoding_before(BRANCHES_BEFORE)
 }
 
+/// The first protocol whose chats say whether one command left running can be
+/// stopped (`chat::Capabilities::stops_background`) and why that failed
+/// (`chat::Snapshot::unstopped`), and which carries
+/// `chat::Command::StopBackground`. A client reading an older daemon doesn't
+/// offer it.
+pub const BACKGROUND_STOPS: u16 = 332;
+
+pub fn before_background_stops<T>(_: &T) -> bool {
+    encoding_before(BACKGROUND_STOPS)
+}
+
 /// The first protocol whose snapshots say how many rows the history has
 /// dropped, and whose search results and copies name rows counting those.
 pub const TERMINAL_PRUNED_ROWS: u16 = 328;
@@ -772,6 +783,11 @@ mod tests {
                 attempt: 2,
                 reason: "Not saved".into(),
             }),
+            unstopped: Some(crate::chat::Unstopped {
+                item: "server".into(),
+                attempt: 1,
+                reason: "Not allowed".into(),
+            }),
             send_now: Some(SendNow::Requested),
             reasoning_observed_at: Some(std::sync::Arc::new(
                 [("model".into(), 5)].into_iter().collect(),
@@ -781,6 +797,7 @@ mod tests {
                 refuses_images: true,
                 stops_schedule: true,
                 branches_before: true,
+                stops_background: true,
                 ..Default::default()
             },
             schedule: crate::chat::Schedule {
@@ -821,6 +838,7 @@ mod tests {
             PLAN_TURN,
             BRANCHES_BEFORE - 1,
             BRANCHES_BEFORE,
+            BACKGROUND_STOPS,
         ] {
             let bytes = encoding_for(protocol, || {
                 postcard::to_stdvec(&(&snapshot, 42_u8)).unwrap()
@@ -863,6 +881,10 @@ mod tests {
             if protocol < BRANCHES_BEFORE {
                 expected.capabilities.branches_before = false;
                 expected.unbranched = None;
+            }
+            if protocol < BACKGROUND_STOPS {
+                expected.capabilities.stops_background = false;
+                expected.unstopped = None;
             }
             if protocol < KEPT_SCHEDULES {
                 expected.schedule.kept = false;

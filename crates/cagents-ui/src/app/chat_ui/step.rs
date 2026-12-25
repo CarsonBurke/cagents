@@ -1402,7 +1402,10 @@ impl Runtime {
             );
         }
         let open = self.row_expanded(item);
-        let mut rows = vec![self.step_button(item, cached, open, status)];
+        let mut rows = vec![command_stops::beside_stop(
+            self.step_button(item, cached, open, status),
+            self.row_stop(item),
+        )];
         if open {
             rows.push(hairline_divider());
             rows.push(

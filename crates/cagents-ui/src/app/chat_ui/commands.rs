@@ -184,6 +184,14 @@ impl PendingCommand {
         matches!(self.repeat, Some(Command::StopScheduled(_)))
     }
 
+    /// The row of the command left running that this one stops.
+    pub(super) fn stops_command(&self) -> Option<&str> {
+        match &self.repeat {
+            Some(Command::StopBackground { item }) => Some(item),
+            _ => None,
+        }
+    }
+
     /// Whether this command stops the turn.
     pub(super) fn stops_turn(&self) -> bool {
         matches!(self.repeat, Some(Command::Interrupt))

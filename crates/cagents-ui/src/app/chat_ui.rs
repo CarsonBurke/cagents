@@ -159,6 +159,7 @@ mod close_refusal;
 #[cfg(test)]
 pub(in crate::app) use close_refusal::{close_refusal_dismiss_id, close_refusal_end_id};
 mod closed_draft;
+mod command_stops;
 mod commands;
 pub(in crate::app) mod composer_box;
 use commands::ChosenModel;
@@ -4490,6 +4491,7 @@ pub(super) struct Runtime {
     fork_requested: bool,
     fork_seen: Option<String>,
     copying: edit_in_new_chat::Copying,
+    command_stops: command_stops::CommandStops,
     snapshot: Arc<Snapshot>,
     prose_layout: Arc<logical_prose::Layout>,
     provider_queue: std::cell::RefCell<prompt::ProviderQueue>,

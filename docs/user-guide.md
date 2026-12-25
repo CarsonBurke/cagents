@@ -3234,8 +3234,10 @@ preserving the original line wrapping and column coordinates.
   running: npm run dev** once it has finished what you asked. One waiting for its subagents'
   commands, or set to run again by itself, says that instead. Claude Code and
   Codex report their running commands, so one that ends or is lost is
-  no longer shown. A Claude Code agent in a terminal says only that something
-  runs in the background.
+  no longer shown. In a finished chat, **Stop** beside the line ends that
+  command and leaves the chat open; with several running, each command's own
+  row in the transcript has its Stop. A Claude Code agent in a terminal says
+  only that something runs in the background.
 - A chat is marked **failed** when its turn ended in an error, and **cut off**
   when it lost work nobody asked to stop: its daemon crashed, was ended by the system or lost
   power while the agent, or a command it had started, was running. It is

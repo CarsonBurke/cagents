@@ -554,6 +554,9 @@ pub enum Action {
     /// Asks the agent to cancel scheduled work: the provider offers no
     /// other way to.
     StopScheduled(Target, view::ScheduleStop),
+    /// A command left running, asked to stop at this time, may have been
+    /// given long enough.
+    CommandStopOverdue(Target, Instant),
     /// Runs a job or wakeup that came due while the agent had exited, as
     /// soon as the conversation can take it.
     RunMissed(Target, view::ScheduleStop),
@@ -1194,6 +1197,7 @@ impl Action {
             Self::ComposerName(..) => "ComposerName",
             Self::BranchPicker(..) => "BranchPicker",
             Self::StopScheduled(..) => "StopScheduled",
+            Self::CommandStopOverdue(..) => "CommandStopOverdue",
             Self::RunMissed(..) => "RunMissed",
             Self::ScheduleShown(..) => "ScheduleShown",
             Self::ChangesPicker(..) => "ChangesPicker",
@@ -1440,6 +1444,7 @@ impl Action {
                 | Self::RestoredPromptHistory(..)
                 | Self::ClearCopied(..)
                 | Self::DisarmInterrupt(..)
+                | Self::CommandStopOverdue(..)
                 | Self::Files(..)
                 | Self::Tick
                 | Self::AccountPicker(_, false)

@@ -24,6 +24,8 @@ pub(super) struct Terminals {
     published: Tasks,
     /// What [`Event::BackgroundCommands`] last said.
     published_commands: Vec<String>,
+    /// This server lists its terminals but cannot end one.
+    no_end: bool,
 }
 
 impl Terminals {
@@ -37,6 +39,17 @@ impl Terminals {
     /// The row of a command its ended turn left running, if `item` is one.
     pub(super) fn holds(&self, item: &str) -> bool {
         self.left.contains(item)
+    }
+
+    pub(super) fn can_end(&self) -> bool {
+        !self.no_end
+    }
+
+    /// Whether Codex last said that the command of `row` still runs.
+    fn runs(&self, row: &str) -> bool {
+        self.running
+            .iter()
+            .any(|(_, task)| task.item.as_deref() == Some(row))
     }
 }
 
@@ -160,6 +173,104 @@ impl Codex {
             .collect();
         self.publish_terminals(step);
         Ok(())
+    }
+
+    /// Stops the command of `row`. The process Codex calls it by is asked for
+    /// first, since what an earlier list called it may since be another's.
+    pub(super) fn stop_background(&mut self, row: String, step: &mut Step) -> Result<(), String> {
+        if !self.terminals.can_end() {
+            return Err(chat::STOPS_ELSEWHERE.into());
+        }
+        if !self.terminals.runs(&row) {
+            return Err(chat::NOT_RUNNING.into());
+        }
+        let asked = self.pending.values().any(|pending| {
+            matches!(pending, Pending::FindTerminal(asked) | Pending::EndTerminal(asked) if *asked == row)
+        });
+        if asked {
+            return Ok(());
+        }
+        self.call(
+            step,
+            "thread/backgroundTerminals/list",
+            json!({"threadId":self.thread,"limit":100}),
+            Pending::FindTerminal(row),
+        )
+    }
+
+    /// Ends the one terminal `listed` holds for the item of `row`, and none
+    /// if it holds no such terminal or several.
+    pub(super) fn end_terminal(
+        &mut self,
+        row: String,
+        listed: &Value,
+        step: &mut Step,
+    ) -> Result<(), String> {
+        let mut terminals = listed["data"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|terminal| terminal["itemId"].as_str() == Some(provider_item(&row)));
+        let process = match (terminals.next(), terminals.next()) {
+            (Some(terminal), None) => terminal["processId"].as_str(),
+            (None, _) => return self.terminal_unstopped(row, chat::NOT_RUNNING, step),
+            _ => None,
+        };
+        let Some(process) = process else {
+            return self.terminal_unstopped(row, "Codex didn't say which command it is", step);
+        };
+        self.call(
+            step,
+            "thread/backgroundTerminals/terminate",
+            json!({"threadId":self.thread,"processId":process}),
+            Pending::EndTerminal(row),
+        )
+    }
+
+    /// Codex answered a request to stop the command of `row`. Only the list
+    /// says that it is gone.
+    pub(super) fn terminal_stop_answered(
+        &mut self,
+        row: String,
+        result: &Value,
+        step: &mut Step,
+    ) -> Result<(), String> {
+        if result["terminated"] == true {
+            return self.list_terminals(step);
+        }
+        self.terminal_unstopped(row, "Codex left it running", step)
+    }
+
+    pub(super) fn terminal_stop_refused(
+        &mut self,
+        row: String,
+        error: &Value,
+        step: &mut Step,
+    ) -> Result<(), String> {
+        if error["code"].as_i64() == Some(-32601) {
+            self.terminals.no_end = true;
+            step.events.push(Event::Capabilities(self.capabilities()));
+            return self.terminal_unstopped(row, "This version of Codex can't stop one", step);
+        }
+        let reason = error["message"].as_str().unwrap_or("Codex gave no reason");
+        self.terminal_unstopped(row, reason, step)
+    }
+
+    /// Tells whoever asked that the command of `row` wasn't stopped, unless
+    /// it has ended by itself, and has Codex say what does run.
+    fn terminal_unstopped(
+        &mut self,
+        row: String,
+        reason: &str,
+        step: &mut Step,
+    ) -> Result<(), String> {
+        if self.terminals.runs(&row) {
+            step.events.push(Event::Unstopped {
+                item: row,
+                reason: reason.into(),
+            });
+        }
+        self.list_terminals(step)
     }
 
     /// A command ended. `item` is Codex's own name for it.

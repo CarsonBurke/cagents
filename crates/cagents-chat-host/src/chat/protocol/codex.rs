@@ -1044,6 +1044,10 @@ enum Pending {
     QueueList,
     /// The commands still running past their turns.
     Terminals,
+    /// The same list, read to stop the command of the row named.
+    FindTerminal(String),
+    /// Stopping the command of the row named.
+    EndTerminal(String),
     ChildResume(String),
     ChildUnsubscribe(String),
     ChildRpc {

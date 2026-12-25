@@ -126,6 +126,8 @@ impl Runtime {
         self.disconnected = disconnected;
         if disconnected {
             self.deferred_hold = false;
+            // Whatever the stops came to is no longer heard here.
+            self.command_stops = Default::default();
         } else {
             self.saved_view = None;
             self.connect = saved_view::Connect::default();

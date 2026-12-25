@@ -119,6 +119,7 @@ struct GlobalKey {
     reset_controls_hash: Option<u64>,
     notice_context_hash: u64,
     schedule_stops_hash: u64,
+    command_stops: u64,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -1201,6 +1202,7 @@ impl Runtime {
             reset_controls_hash,
             notice_context_hash,
             schedule_stops_hash,
+            command_stops: self.command_stops_fingerprint(),
         };
 
         let (prefix_key, prefix_specs) = self.build_prefix_specs(unloaded, reset_controls);
@@ -2019,6 +2021,7 @@ impl Runtime {
                         label
                     };
                     self.closing_row(glyph, label, failure, None)
+                        .map(|row| command_stops::beside_stop(row, self.closing_stop()))
                         .unwrap_or_else(|| widget::Space::new().into())
                 } else {
                     widget::Space::new().into()

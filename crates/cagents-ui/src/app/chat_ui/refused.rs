@@ -136,6 +136,7 @@ fn command_undone(command: &Command) -> Option<&'static str> {
         Command::Prompt { .. } | Command::Slash { .. } | Command::SideQuestion(_) => NOT_SENT,
         Command::Interrupt => "nothing was stopped",
         Command::StopSubagent { .. } => "the subagent wasn't stopped",
+        Command::StopBackground { .. } => "the command wasn't stopped",
         Command::StopScheduled(_) => "the schedule wasn't stopped",
         Command::RunMissed(_) => "nothing was run",
         Command::Answer { .. } | Command::RevisePlan { .. } => "your answer wasn't sent",
@@ -165,6 +166,17 @@ fn command_undone(command: &Command) -> Option<&'static str> {
     })
 }
 
+/// What a provider gave as its reason, ended as a sentence.
+pub(super) fn sentence(reason: &str) -> String {
+    let reason = reason.trim_end();
+    let stop = if reason.ends_with(['.', '!', '?']) {
+        ""
+    } else {
+        "."
+    };
+    format!("{reason}{stop}")
+}
+
 impl IdleResumeAction {
     /// [`command_undone`] of what waited for its chat to come back.
     fn undone(&self) -> Option<&'static str> {
@@ -188,13 +200,7 @@ impl Runtime {
             commands::Choice::PermissionMode(_) => "the permissions",
             commands::Choice::Model { .. } => "the model",
         };
-        let error = error.trim_end();
-        let stop = if error.ends_with(['.', '!', '?']) {
-            ""
-        } else {
-            "."
-        };
-        format!("Couldn't change {what}: {error}{stop}")
+        format!("Couldn't change {what}: {}", sentence(error))
     }
 }
 

@@ -394,6 +394,7 @@ impl Cagents {
                     // is still to come.
                     runtime.fork_seen = None;
                 }
+                runtime.settle_command_stops();
                 let fork = if runtime.fork_requested && runtime.snapshot.forked != runtime.fork_seen
                 {
                     runtime.fork_requested = false;
