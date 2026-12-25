@@ -21,6 +21,7 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowForward
 import androidx.compose.material.icons.outlined.CheckCircle
+import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.DoneAll
 import androidx.compose.material.icons.outlined.MarkChatUnread
 import androidx.compose.material.icons.outlined.PauseCircle
@@ -31,6 +32,7 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ElevatedCard
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -68,9 +70,11 @@ import dev.cagents.mobile.client.AgentAlerts
 import dev.cagents.mobile.client.Ask
 import dev.cagents.mobile.client.AttentionAside
 import dev.cagents.mobile.client.AttentionEntry
+import dev.cagents.mobile.client.HistoryQuery
 import dev.cagents.mobile.client.limitDetail
 import dev.cagents.mobile.client.limitHeadline
 import dev.cagents.mobile.protocol.QuickAnswer
+import dev.cagents.mobile.protocol.SavedConversation
 import dev.cagents.mobile.protocol.Surface as SessionSurface
 import kotlin.time.TimeSource
 
@@ -78,7 +82,12 @@ import kotlin.time.TimeSource
 data class Selected(val computer: String, val session: String)
 
 /** One of the computers in the list, with what its cards need of it. */
-private class AskingComputer(val on: OnComputer, val channels: Map<String, String>) {
+private class AskingComputer(
+    val on: OnComputer,
+    val channels: Map<String, String>,
+    /** Its saved chats, by the session that has each open, for what an agent said last. */
+    val chats: Map<String, SavedConversation>,
+) {
     val vm: MainViewModel get() = on.vm
     val standing: Standing get() = on.standing
     val live: Boolean get() = on.link.live
@@ -105,8 +114,11 @@ fun AttentionScreen(
     val all = everyComputer(app)
     val now = rememberNow()
     val deciding by app.deciding.collectAsStateWithLifecycle()
-    val listed = remember(all) {
-        all.map { on -> AskingComputer(on, on.link.projects.orEmpty().flatMap { project -> project.channels.map { it.id to it.title } }.toMap()) }.associateBy { it.vm.id }
+    val chats = all.associate { on -> key(on.id) { on.id to chatsBehind(on, on.standing.attention.inbox.finished) } }
+    val listed = remember(all, chats) {
+        all.map { on ->
+            AskingComputer(on, on.link.projects.orEmpty().flatMap { project -> project.channels.map { it.id to it.title } }.toMap(), chats[on.id].orEmpty())
+        }.associateBy { it.vm.id }
     }
 
     // Showing, the news in it is seen, and so is news that arrives while
@@ -144,13 +156,29 @@ fun AttentionScreen(
         )
     }
     // As the merged list has them, so no card is in it twice while the two are a moment apart.
-    val away = merged.away.mapNotNull { one -> listed[one.id]?.let { AskingComputer(OnComputer(it.vm, one), it.channels) } }
+    val away = merged.away.mapNotNull { one -> listed[one.id]?.let { AskingComputer(OnComputer(it.vm, one), it.channels, it.chats) } }
     val scroll = rememberLazyListState()
     val listedWork = listedWork(all)
     val finished = remember(merged.finished, listedWork) { FinishedWork.of(merged.finished, listedWork) }
     DestinationScaffold("Attention", all, snackbar, onComputer) { padding ->
         AttentionList(scroll, merged, finished, away, all, listed, selected, now, acts, onRead, onComputer, padding)
     }
+}
+
+/**
+ * The saved chats of [on] that its [finished] agents have open. A notice
+ * brings an agent's words only where its computer keeps them with it, and
+ * what it found is what the person skims the list for.
+ */
+@Composable
+private fun chatsBehind(on: OnComputer, finished: List<AttentionEntry>): Map<String, SavedConversation> {
+    val search = on.vm.history
+    // Asked again when another finishes, as each has said something since.
+    val silent = remember(finished) { finished.filter { it.detail == null && it.session != null }.mapTo(HashSet()) { it.key } }
+    val asks = on.link.live && on.link.history && silent.isNotEmpty()
+    LaunchedEffect(search, asks, silent) { if (asks) search.ask(HistoryQuery(), again = true) }
+    val results by search.results.collectAsStateWithLifecycle()
+    return remember(results.conversations) { results.conversations.mapNotNull { chat -> chat.session?.let { it to chat } }.toMap() }
 }
 
 @Composable
@@ -394,6 +422,10 @@ private fun AttentionCard(
         entry.ask == Ask.Stopped -> MaterialTheme.colorScheme.onSurfaceVariant
         else -> MaterialTheme.colorScheme.error
     }
+    // What it said last, for one whose notice came without its words.
+    val chat = session?.takeIf { entry.ask == Ask.Finished }?.let { on.chats[it.id] }
+    // Its section says these already, over every card.
+    val headline = limited ?: askHeadline(entry.ask).takeIf { entry.ask != Ask.Finished && entry.ask != Ask.Failed }
     // Its channel opens on its tab: a conversation, or a terminal agent's screen.
     val target = session?.takeIf(::opensOnPhone)?.id
     val channel = session?.channel?.let(on.channels::get)?.ifBlank { null }
@@ -407,7 +439,7 @@ private fun AttentionCard(
     val context = listOfNotNull(
         place.ifBlank { null },
         name?.besideIt(session.providerLabel),
-        relativeAge(session?.activeAt, now),
+        relativeAge(session?.activeAt ?: chat?.updatedAt, now),
     ).joinToString(" · ").ifBlank { null }
     val elsewhere = when {
         // The phone only shows a terminal.
@@ -418,17 +450,13 @@ private fun AttentionCard(
     }
 
     val content: @Composable () -> Unit = {
-        Row(Modifier.padding(start = 16.dp, top = 12.dp, bottom = if (entry.clearable) 4.dp else 12.dp, end = 12.dp)) {
+        Row(Modifier.padding(start = 16.dp, top = 12.dp, bottom = 12.dp, end = if (entry.clearable) 4.dp else 12.dp)) {
             Icon(askIcon(entry.ask), null, tint = accent, modifier = Modifier.padding(top = 2.dp).size(22.dp))
             Spacer(Modifier.width(14.dp))
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 // What is asked, then of which agent: the name is what tells
                 // one card from another, so it gets the room.
-                Text(
-                    limited ?: askHeadline(entry.ask),
-                    style = MaterialTheme.typography.labelLarge,
-                    color = accent,
-                )
+                headline?.let { Text(it, style = MaterialTheme.typography.labelLarge, color = accent) }
                 Text(
                     title,
                     style = MaterialTheme.typography.titleMedium,
@@ -446,7 +474,7 @@ private fun AttentionCard(
                         overflow = TextOverflow.Ellipsis,
                     )
                 }
-                (session?.takeIf { limited != null }?.let(::limitDetail) ?: entry.detail)?.let {
+                (session?.takeIf { limited != null }?.let(::limitDetail) ?: entry.detail ?: chat?.lastReply)?.let {
                     // What an approval would do is literal: a command, a path. The computer bounds it to a
                     // line whose end says what else it asks for, so all of it shows, as does what is answered here.
                     val act = limited == null && entry.ask == Ask.Approval && entry.request != null
@@ -491,15 +519,13 @@ private fun AttentionCard(
                         modifier = Modifier.align(Alignment.End).padding(top = 8.dp).heightIn(min = 48.dp),
                     ) { Text(decideLabel(entry.ask)) }
                 }
-                if (entry.clearable) {
-                    // A notice is cleared on the computer, so here and on the
-                    // desktop alike, and waits for the connection; a problem
-                    // with none is only dismissed here.
-                    TextButton(
-                        onClick = { acts.onClear(vm, entry) },
-                        enabled = live || entry.notices.isEmpty(),
-                        modifier = Modifier.align(Alignment.End).defaultMinSize(minHeight = 48.dp),
-                    ) { Text("Clear") }
+            }
+            if (entry.clearable) {
+                // A notice is cleared on the computer, so here and on the
+                // desktop alike, and waits for the connection; a problem
+                // with none is only dismissed here.
+                IconButton(onClick = { acts.onClear(vm, entry) }, enabled = live || entry.notices.isEmpty()) {
+                    Icon(Icons.Outlined.Close, "Clear", Modifier.size(20.dp), tint = LocalContentColor.current.copy(alpha = 0.7f))
                 }
             }
         }
